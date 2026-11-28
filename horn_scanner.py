@@ -34,8 +34,8 @@ PROGRESS_FILE = "progress.json"
 
 
 def horn_observation_enabled():
-    """On by default; BYBITSCANNER_HORN_OBSERVATION=0 switches it off."""
-    return os.environ.get("BYBITSCANNER_HORN_OBSERVATION", "1") != "0"
+    """Owner-paused by default; only an explicit 1 opts back in."""
+    return os.environ.get("BYBITSCANNER_HORN_OBSERVATION", "0") == "1"
 
 
 def evidence_root():
