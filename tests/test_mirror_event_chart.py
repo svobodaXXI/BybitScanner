@@ -556,3 +556,50 @@ def test_frozen_mirror_event_marker_never_moves_to_later_candle(tmp_path, monkey
         detail_index = event_index - (len(history) - 120)
         assert observed["detail"] == [[detail_index, detail_index]]
         assert not any("Свеча события отсутствует" in label for label in observed["warnings"])
+
+
+def test_all_frozen_mirror_contacts_are_marked_in_each_visible_panel(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from matplotlib.collections import PathCollection
+    from matplotlib.figure import Figure
+    from mirror_event_chart import render_mirror_chart
+
+    snapshot = _old_mirror_source_chart()
+    history = [
+        {"open_time_ms": i * 300_000, "open": 1.0, "high": 1.2,
+         "low": 0.9, "close": 1.1}
+        for i in range(300)
+    ]
+    def level(side, first, second, price, other_price, selected):
+        return {
+            "level_id": side, "side": side, "selected": selected,
+            "source": "pattern_boundary", "pattern": "Triangle Compression",
+            "anchors": [[history[first]["open_time_ms"], price],
+                        [history[second]["open_time_ms"], other_price]],
+            "boundary": {"anchor_time_ms": history[first]["open_time_ms"],
+                         "anchor_price": price, "slope_per_ms": 0.0},
+        }
+    snapshot.update(source="pattern_boundary", pattern="Triangle Compression",
+                    geometry_candles=history, candles=history[-120:],
+                    event_open_time_ms=history[-1]["open_time_ms"],
+                    levels=[level("upper", 0, 220, 1.15, 1.12, True),
+                            level("lower", 35, 250, 0.95, 0.97, False)])
+    points = []
+    original_save = Figure.savefig
+
+    def inspect_save(fig, *args, **kwargs):
+        for axis in fig.axes:
+            points.append({tuple(map(float, offset))
+                           for collection in axis.collections
+                           if isinstance(collection, PathCollection)
+                           for offset in collection.get_offsets()})
+        return original_save(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", inspect_save)
+    render_mirror_chart(snapshot, tmp_path / "all-contacts.png")
+    assert {(0, 1.15), (35, 0.95), (220, 1.12), (250, 0.97)} <= points[0]
+    assert points[1] == {(0, 1.15), (35, 0.95)}
+    assert {(40, 1.12), (70, 0.97)} <= points[2]
+    # Fitted line projection is not a substitute for the saved contact price.
+    assert (220, 1.15) not in points[0]
+    assert (250, 0.95) not in points[0]
