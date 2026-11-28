@@ -638,3 +638,47 @@ def test_mirror_chart_discloses_gap_between_exact_source_and_event(tmp_path, mon
         # prevents continuous prior-wick inspection.
         assert any("Исходная опора:" in s for s in warnings[-1])
         assert not any("Свеча события отсутствует" in s for s in warnings[-1])
+
+
+@pytest.mark.parametrize("timeframe", ["1", "5"])
+@pytest.mark.parametrize("pattern", ["Rising Wedge", "Falling Wedge", "Triangle Compression"])
+def test_engine_source_geometry_is_not_stretched_across_missing_candles(timeframe, pattern):
+    from mirror_levels.levels import levels_from_geometry
+
+    step = int(timeframe) * 60_000
+    times = [i * step for i in range(15)]
+    geometry = {
+        "upper_line": {"slope": -0.02, "intercept": 10.0,
+                       "anchor_index": 3, "second_index": 7},
+        "lower_line": {"slope": 0.01, "intercept": 8.0,
+                       "anchor_index": 5, "second_index": 9},
+        "end_index": 10,
+    }
+
+    def convert(stamps):
+        return levels_from_geometry(symbol="TESTUSDT", timeframe=timeframe,
+                                    pattern=pattern, geometry=geometry,
+                                    candle_times_ms=stamps, decision_index=12)
+
+    # A gap before both source anchors or after the decision cannot alter
+    # the source-to-decision affine mapping. A later candle is not evidence.
+    outside = [stamp + (step if i >= 2 else 0) + (step if i >= 13 else 0)
+               for i, stamp in enumerate(times)]
+    for stamps in (times, outside):
+        upper, lower = convert(stamps)
+        for level, side in ((upper, "upper"), (lower, "lower")):
+            line = geometry[f"{side}_line"]
+            for i in range(line["anchor_index"], 13):
+                assert level.price_at(stamps[i]) == pytest.approx(
+                    line["slope"] * i + line["intercept"])
+            assert level.confirmed_at_ms == stamps[12] + step
+
+    # Before the second anchor, after both second anchors, and at the
+    # decision: no partial counterpart or distorted trading source survives.
+    for gap_index in (4, 8, 11, 12):
+        damaged = [stamp + (step if i >= gap_index else 0)
+                   for i, stamp in enumerate(times)]
+        assert convert(damaged) == ()
+    duplicate = times.copy()
+    duplicate[6] = duplicate[5]
+    assert convert(duplicate) == ()
