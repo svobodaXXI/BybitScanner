@@ -292,6 +292,64 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), original)
 
 
+    def test_delayed_snapshot_yields_causal_replay_but_late_delta_is_rejected(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            box = self._record()
+            frames = tuple(
+                (stamp+40, {"topic": "orderbook.200.BTCUSDT",
+                            "type": "snapshot" if i == 0 else "delta",
+                            "ts": stamp, "cts": stamp,
+                            "data": {"s": "BTCUSDT", "u": 100+i, "seq": 200+i,
+                                     "b": [[str(p), "1"] for p in range(99, 94, -1)]
+                                     if i == 0 else [],
+                                     "a": [["101", "1"]] if i == 0 else []}})
+                for i, stamp in enumerate(range(1100, 22101, 1000))
+            )
+            trade = ObservedPrint("a", 1500, 200, "Sell", Decimal("99"),
+                                  Decimal("0.5"), received_at_ms=1540)
+            sample = {
+                "book_frames": frames,
+                "tape": {"generation": 3, "invalid_frames": 0, "prints": (trade,)},
+                "subscription_acks": {
+                    name: {"request_id": "id", "received_at_ms": 1050, "generation": 3}
+                    for name in ("orderbook.200.BTCUSDT", "publicTrade.BTCUSDT")
+                },
+            }
+            hub = SimpleNamespace(private_passive_wedge_snapshot=lambda _: sample)
+            output = path / "box.json"
+            observer = PatternFlowObserver(
+                hub, None, path / "paper.db", capture_only=True,
+                box_capture_path=output, clock_ms=lambda: 30000,
+            )
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((box, 2),)):
+                # Delta event precedes start (1141), but receipt is late.
+                # Preserve contiguous IDs rather than make a gap the reason.
+                late = (1170, {"topic": "orderbook.200.BTCUSDT", "type": "delta",
+                               "ts": 1130, "cts": 1130,
+                               "data": {"s": "BTCUSDT", "u": 101, "seq": 201,
+                                        "b": [], "a": []}})
+                sample["book_frames"] = (frames[0], late) + tuple(
+                    (received, {**frame, "data": {**frame["data"],
+                        "u": frame["data"]["u"]+1, "seq": frame["data"]["seq"]+1}})
+                    for received, frame in frames[1:]
+                )
+                observer._save_box_capture(box, 2, object())
+                self.assertFalse(output.exists())
+                sample["book_frames"] = frames
+                observer._save_box_capture(box, 2, object())
+                payload = json.loads(output.read_text())
+                self.assertEqual(payload["start_ms"], 1141)
+                self.assertEqual(payload["end_ms"], 21141)
+                self.assertEqual(payload["book_frames"][0][0], 1140)
+                replay = replay_passive_box(payload)
+                self.assertEqual(replay.status, "OBSERVED_UNATTESTED")
+                self.assertEqual(len(replay.observation.windows), 2)
+                self.assertFalse(replay.observation.trading_authorized)
+
+
 class BoxPassiveReplayTests(unittest.TestCase):
     def sample(self):
         symbol = "BTCUSDT"
