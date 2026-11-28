@@ -188,8 +188,14 @@ class OwnerControlTests(unittest.TestCase):
             for rc in (0, 2):
                 for pin, expected in (("MATCHED", "MATCHED"), ("MISMATCH", "MISMATCH"),
                                       ("private-detail", "UNPROVEN")):
+                    # This cross-platform unit test checks the status adapter.
+                    # The real POSIX pin reader is covered by Linux protocol tests.
+                    import sys
+                    from unittest.mock import Mock
+                    read = Mock(return_value=pin)
+                    fake = SimpleNamespace(read_pin_status=read)
                     with (patch.object(control, proof_name, return_value=rc) as proof,
-                          patch("tools.github_diagnostic_runtime.read_pin_status", return_value=pin) as read,
+                          patch.dict(sys.modules, {"tools.github_diagnostic_runtime": fake}),
                           redirect_stdout(StringIO()) as reply):
                         self.assertEqual(control.status(R, run=run, **{proof_arg: SHA}), rc)
                         proof.assert_called_once_with(SHA)
