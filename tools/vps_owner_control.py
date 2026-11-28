@@ -137,6 +137,18 @@ def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subpr
         return unknown
 
 
+def _print_diagnostic_pin_status(target: str) -> None:
+    """Independent local observation; never alter the owner operation verdict."""
+    try:
+        from tools.github_diagnostic_runtime import read_pin_status
+        value = read_pin_status(target)
+        if value not in ("UNCONFIGURED", "DISABLED", "MISMATCH", "MATCHED", "UNPROVEN"):
+            value = "UNPROVEN"
+    except Exception:
+        value = "UNPROVEN"
+    print("DIAGNOSTIC_PIN_STATUS=" + value)
+
+
 def status(request: str, *, run=subprocess.run, verify_sha: str = "",
            verify_start_sha: str = "") -> int:
     unit = unit_name(request)
@@ -165,7 +177,9 @@ def status(request: str, *, run=subprocess.run, verify_sha: str = "",
           for pinned in (verify_sha, verify_sha[:12])):
             print("POSTCHECK=BLOCKED_REQUEST_TARGET_MISMATCH")
             return 2
-        return verify_update(verify_sha)
+        rc = verify_update(verify_sha)
+        _print_diagnostic_pin_status(verify_sha)
+        return rc
     if state == "FINISHED_OK" and verify_start_sha:
         match = re.fullmatch(
             r"BybitScanner (start|update-and-start|update-after-readonly-stop-refusal) ([0-9a-f]{40}) origin=([A-Za-z0-9_.-]{1,64})",
@@ -174,7 +188,9 @@ def status(request: str, *, run=subprocess.run, verify_sha: str = "",
         if not match or verify_start_sha not in ("installed", match.group(2)):
             print("POSTCHECK=BLOCKED_REQUEST_TARGET_MISMATCH")
             return 2
-        return verify_start(match.group(2))
+        rc = verify_start(match.group(2))
+        _print_diagnostic_pin_status(match.group(2))
+        return rc
     return 0 if state == "FINISHED_OK" else 3 if state == "RUNNING" else 2
 
 
