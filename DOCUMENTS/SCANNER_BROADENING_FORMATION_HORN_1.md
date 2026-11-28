@@ -223,6 +223,7 @@ recovered with the G-TRI-1 method and frozen.
     - Evidence: appended and fsynced per event in `runtime/terminal/horn_observations/` (`events.jsonl`, `ohlc/`, `progress.json`), including the Wedge geometry of the same snapshot.
     - Progress: `[SCAN PROGRESS] i/N` console line per symbol/TF.
     - Off switch: `BYBITSCANNER_HORN_OBSERVATION=0`.
+    - Owner decision 2026-11-28: temporarily pause Scanner HORN detection and Telegram delivery. Default OFF; only explicit `BYBITSCANNER_HORN_OBSERVATION=1` opts back in. Preserve offline detector and evidence; no Robot/other pattern changes.
     - **Acceptance is still open:** the owner-run full Scanner pass.
 
 **HORN-2 acceptance:**
