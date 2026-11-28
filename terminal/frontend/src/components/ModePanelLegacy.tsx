@@ -30,6 +30,7 @@ import {
 } from "../orders/limitDraft";
 import { isValidSelectedVolume, type SelectedSideVolumes } from "../orders/selectedVolume";
 import { executePaperMarketCommand } from "../orders/paperMarketCommand";
+import { marketControlFeedback, marketAmountFeedback } from "../orders/marketControlFeedback";
 import { createLiveMarketAction, executeLiveMarketCommand } from "../orders/liveMarketCommand";
 import { PaperFullCloseSubmissionController } from "../orders/paperFullCloseSubmission";
 import { LiveFullCloseSubmissionController } from "../orders/liveFullCloseSubmission";
@@ -169,6 +170,7 @@ export function ModePanel({
 }) {
   const tradingInputFocus = useTradingNumericInputFocusPolicy();
   const [executionStatus, setExecutionStatus] = useState("");
+  const marketBlocked = marketControlFeedback(mutationsAllowed, liveMarketAllowed, accountWorkspaceProjection);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [openPositionsVisible, setOpenPositionsVisible] = useState(
     () => new URLSearchParams(window.location.search).get("view") === "positions",
@@ -510,6 +512,7 @@ export function ModePanel({
   const submitPaperMarket = async (side: MarketSide, amount: string) => {
     const numericAmount = Number(amount);
     if (!amount.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      setExecutionStatus(marketAmountFeedback(amount) ?? "Некорректный объём");
       return;
     }
 
@@ -551,7 +554,10 @@ export function ModePanel({
     }
     const numericAmount = Number(amount);
     if (!liveMarketAllowed || !accountWorkspaceProjection || !amount.trim()
-      || !Number.isFinite(numericAmount) || numericAmount <= 0) return;
+      || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      setExecutionStatus(marketBlocked ?? marketAmountFeedback(amount) ?? "BUY/SELL: торговый доступ не подтверждён");
+      return;
+    }
     const action = createLiveMarketAction({
       accountId: accountWorkspaceProjection.account_id,
       sessionGeneration: accountWorkspaceProjection.session_generation,
@@ -1095,6 +1101,7 @@ export function ModePanel({
             ) : null}
           </div>
 
+          {marketBlocked && <p className="paper-execution-status" role="status" data-testid="market-control-blocker">{marketBlocked}</p>}
           <p className="paper-execution-status" aria-live="polite">
             {executionStatus}
           </p>
