@@ -75,6 +75,27 @@ def _pin_release(expected_sha, root=ROOT, manifest_path=MANIFEST, *, uid=0):
             raise ValueError("diagnostic source not pinned")
 
 
+def read_pin_status(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
+                    config_dir=CONFIG_DIR, uid=0):
+    """Read only the local opt-in and exact release pin; not delivery health."""
+    try:
+        if os.geteuid() != uid:
+            return "UNPROVEN"
+        try:
+            config_dir.lstat()
+        except FileNotFoundError:
+            return "UNCONFIGURED"
+        config, _, _ = _config(config_dir, uid=uid)
+        if not config["enabled"]:
+            return "DISABLED"
+        if config["release_sha"] != expected_sha:
+            return "MISMATCH"
+        _pin_release(expected_sha, root, manifest_path, uid=uid)
+        return "MATCHED"
+    except Exception:
+        return "UNPROVEN"
+
+
 def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSACTIONS,
                       config_dir=CONFIG_DIR, state_dir=STATE_DIR,
                       unit_dir=Path("/etc/systemd/system"), uid=0):

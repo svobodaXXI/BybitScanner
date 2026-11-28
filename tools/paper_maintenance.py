@@ -200,6 +200,16 @@ def resume_installed_release(
         try:
             answer = runner(list(argv), cwd=root, capture_output=True, text=True,
                             timeout=180, check=False)
+            if argv[-1] == "tools.vps_systemd_unit_prepare" and answer.returncode == 0:
+                # Preserve only a fixed diagnostic observation, not child stdout.
+                prefix = "DIAGNOSTIC_PIN_CONTINUITY="
+                allowed = {"ADVANCED", "UNCHANGED", "SKIPPED_DISABLED",
+                           "SKIPPED_UNCONFIGURED", "BLOCKED"}
+                values = [line[len(prefix):] for line in
+                          (getattr(answer, "stdout", "") or "").splitlines()
+                          if line.startswith(prefix)]
+                value = values[0] if len(values) == 1 and values[0] in allowed else "UNPROVEN"
+                print(prefix + value, flush=True)
             return answer.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False

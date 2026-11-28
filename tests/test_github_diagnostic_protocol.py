@@ -501,6 +501,55 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         assert journal.path.read_bytes() == before_journal
 
 
+@pytest.mark.parametrize("case,expected", [
+    ("absent", "UNCONFIGURED"), ("disabled", "DISABLED"),
+    ("stale", "MISMATCH"), ("matched", "MATCHED"),
+    ("bad_source", "UNPROVEN"), ("bad_config", "UNPROVEN"),
+    ("wrong_manifest", "UNPROVEN"), ("symlink", "UNPROVEN"),
+])
+def test_read_pin_status_is_read_only(tmp_path, context, case, expected):
+    import os
+    from tools import github_diagnostic_runtime as runtime
+    from tools.vps_release_identity import git_blob_hash
+
+    _, _, _, _, issuer, responder, _, _ = context
+    target = "d" * 40
+    root, config_dir = tmp_path / "release", tmp_path / "config"
+    root.mkdir(mode=0o700)
+    blobs = {}
+    for name in (*runtime.PINNED, "terminal/runtime/paper_http_server.py"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode("ascii"))
+        path.chmod(0o644)
+        blobs[name] = git_blob_hash(path.read_bytes())
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"build_sha": "c" * 40 if case == "wrong_manifest" else target,
+                                    "blobs": blobs}))
+    manifest.chmod(0o600)
+    if case != "absent":
+        config_dir.mkdir(mode=0o700)
+        config = {"enabled": case != "disabled",
+                  "release_sha": "c" * 40 if case == "stale" else target,
+                  "audience": AUDIENCE,
+                  "issuer_public": issuer.public_key().export_key(format="raw").hex(),
+                  "responder_seed": responder.seed.hex()}
+        path = config_dir / "config.json"
+        path.write_text(json.dumps(config))
+        path.chmod(0o644 if case == "bad_config" else 0o600)
+        if case == "symlink":
+            path.rename(config_dir / "other.json")
+            path.symlink_to(config_dir / "other.json")
+    if case == "bad_source":
+        (root / runtime.PINNED[0]).write_bytes(b"changed")
+    before = {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert runtime.read_pin_status(
+        target, root=root, manifest_path=manifest, config_dir=config_dir,
+        uid=os.geteuid(),
+    ) == expected
+    assert {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
 @pytest.mark.parametrize("action,postcheck", [
     ("update", "VERIFIED_EDITOR_ONLY"),
     ("start", "VERIFIED_PAPER_READY"),

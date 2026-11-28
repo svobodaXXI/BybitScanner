@@ -170,6 +170,40 @@ class OwnerControlTests(unittest.TestCase):
             self.assertIn("POSTCHECK=BLOCKED_REQUEST_TARGET_MISMATCH", receipt.getvalue())
             check.assert_not_called()
 
+    def test_finished_status_reports_pin_without_changing_paper_verdict(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        for action, proof_name, proof_arg in (
+            ("update", "verify_update", "verify_sha"),
+            ("update-and-start", "verify_start", "verify_start_sha"),
+        ):
+            out = ("LoadState=loaded\nActiveState=active\nSubState=exited\n"
+                   "Result=success\nExecMainStatus=0\n"
+                   f"Description=BybitScanner {action} {SHA} origin=win-pc\n")
+            calls = []
+            def run(cmd, **kw):
+                calls.append(cmd)
+                return completed(cmd, out=out)
+            for rc in (0, 2):
+                for pin, expected in (("MATCHED", "MATCHED"), ("MISMATCH", "MISMATCH"),
+                                      ("private-detail", "UNPROVEN")):
+                    # This cross-platform unit test checks the status adapter.
+                    # The real POSIX pin reader is covered by Linux protocol tests.
+                    import sys
+                    from unittest.mock import Mock
+                    read = Mock(return_value=pin)
+                    fake = SimpleNamespace(read_pin_status=read)
+                    with (patch.object(control, proof_name, return_value=rc) as proof,
+                          patch.dict(sys.modules, {"tools.github_diagnostic_runtime": fake}),
+                          redirect_stdout(StringIO()) as reply):
+                        self.assertEqual(control.status(R, run=run, **{proof_arg: SHA}), rc)
+                        proof.assert_called_once_with(SHA)
+                        read.assert_called_once_with(SHA)
+                    self.assertIn("DIAGNOSTIC_PIN_STATUS=" + expected, reply.getvalue())
+                    self.assertNotIn("private-detail", reply.getvalue())
+            self.assertTrue(all(cmd[:2] == ["systemctl", "show"] for cmd in calls))
+
     def test_invalid_update_proof_does_not_skip_durable_checks(self):
         import sys
         from unittest.mock import patch, Mock
