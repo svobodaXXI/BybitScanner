@@ -260,17 +260,19 @@ class NoTradingPathTest(unittest.TestCase):
 
 
 class ScanLoopTest(unittest.TestCase):
-    def run_pass(self, *, wedge=None, horn_failure=None):
+    def run_pass(self, *, wedge=None, horn_failure=None, horn_setting="1"):
         candles = snapshot(FOUR, 112)
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {
                 "BYBITSCANNER_IKIGAI_BOX_SIGNALS": "0",
-                "BYBITSCANNER_HORN_OBSERVATION": "1",
+                "BYBITSCANNER_HORN_OBSERVATION": horn_setting or "0",
                 # HORN-only accounting fixture: MIRROR has independent inputs/errors.
                 "BYBITSCANNER_MIRROR_OBSERVATION": "0",
                 "BYBITSCANNER_HORN_EVIDENCE_DIR": os.path.join(tmp, "evidence"),
             }))
+            if horn_setting is None:
+                os.environ.pop("BYBITSCANNER_HORN_OBSERVATION", None)
             stack.enter_context(patch.object(main, "MAX_SYMBOLS", None))
             stack.enter_context(patch.object(main.config, "TELEGRAM_TEST_MODE", False))
             stack.enter_context(patch.object(main, "get_symbols", return_value=["AUSDT", "BUSDT"]))
@@ -295,6 +297,19 @@ class ScanLoopTest(unittest.TestCase):
             progress = json.loads((Path(tmp) / "evidence" / horn_scanner.PROGRESS_FILE).read_text(encoding="utf-8"))
         robot.assert_not_called()
         return out.getvalue(), observe, deliver, send_wedge, finished, progress
+
+    def test_horn_is_paused_by_default_and_explicit_zero_without_suppressing_wedge(self):
+        wedge = {"pattern": "Falling Wedge", "final_score": 90, "signal": {"approved": True}}
+        for setting in (None, "0", "invalid"):
+            with self.subTest(setting=setting):
+                _, observe, deliver, send_wedge, _, progress = self.run_pass(
+                    wedge=wedge, horn_setting=setting,
+                )
+                observe.assert_not_called()
+                deliver.assert_not_called()
+                self.assertEqual(send_wedge.call_count, 4)
+                self.assertEqual(progress["horn_found"], 0)
+                self.assertEqual(progress["horn_sent"], 0)
 
     def test_progress_is_reported_during_the_pass(self):
         output, observe, deliver, _, finished, progress = self.run_pass()
