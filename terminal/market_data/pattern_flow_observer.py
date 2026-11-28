@@ -540,8 +540,9 @@ class PatternFlowObserver:
     def _save_box_capture(self, record, ready_epoch: int, context) -> None:
         """One immutable L200 research sample, distinct from protected L1000.
 
-        Keep the first snapshot and the first full 20-second event-time
-        interval. A fragment must never occupy the one-sample output.
+        Keep the first snapshot and the fixed 20-second interval starting
+        after its actual receipt. A fragment or unavailable pre-window
+        baseline must never occupy the one-sample output.
         No inferred fill, complete source or entry authority.
         """
         path = self._box_capture_path
@@ -562,7 +563,9 @@ class PatternFlowObserver:
             known = max(record.approved_at_ms, record.updated_at_ms)
             if first[2] < known or frames[0][0] < known:
                 return
-            start = first[2] + 1
+            # Fix the start from the first snapshot alone, before looking
+            # at trades or recovery. Never backdate host availability.
+            start = max(first[2], frames[0][0]) + 1
             end = start + 20_000
             cutoff = next((i for i, (_, frame) in enumerate(frames)
                            if (_vendor_id(frame) or (0, 0, 0, 0))[2] >= end), None)
@@ -585,6 +588,16 @@ class PatternFlowObserver:
                             or identity[2] - previous[1] > 2000))):
                     return
                 previous = (received, identity[2])
+            # The native metric uses the LAST pre-start book, including
+            # any intervening deltas. A late pre-start delta invalidates
+            # this fixed window; do not drop it or move the window.
+            baseline = next(
+                (row for row in reversed(prefix) if _vendor_id(row[1])[2] < start),
+                None,
+            )
+            if (baseline is None or baseline[0] > start
+                    or start - _vendor_id(baseline[1])[2] > 2000):
+                return
             tape = snapshot["tape"]
             prints = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
             if not prints or any(not p.timestamp_ms <= p.received_at_ms <= now
