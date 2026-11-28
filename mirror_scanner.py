@@ -180,9 +180,11 @@ def collect_levels(symbol: str, timeframe: str, candles, *, wedge_result=None,
                                  candle_times_ms=times, decision_index=len(candles) - 2),
             {"parent_pattern": pattern,
              "parent_formation_id": wedge_result.get("scanner_formation_id")})
-        if pattern in ("Rising Wedge", "Falling Wedge"):
-            # Preserve the original opposite boundary as chart-only evidence.
-            # It must never become an independent MIRROR registry/tracker level.
+        if pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression"):
+            # Preserve each selected level's original opposite boundary for
+            # chart evidence, independently of registry alias reconciliation.
+            # The existing side policy still decides eligibility: one Wedge
+            # side, both Triangle sides. The nested copy is never registered.
             for level in engine_levels:
                 if not mirror_level_allowed(level):
                     continue
@@ -1228,9 +1230,9 @@ def _frozen_event_chart(symbol: str, timeframe: str, rows: Sequence[Mapping[str,
     # index, confirmation time, pattern and source all agree. Never pair levels
     # merely because they share a symbol or pattern name.
     selected_decision = selected.provenance.get("decision_index")
-    wedge = selected.pattern in ("Rising Wedge", "Falling Wedge")
+    paired_pattern = selected.pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression")
     chart_levels = list(registry.levels.values())
-    if wedge:
+    if paired_pattern:
         # The selected primary is immutable across rescans and restarts.
         # Use its own decision-time counterpart, never a newer source alias.
         chart_levels = [selected]
@@ -1279,7 +1281,7 @@ def _frozen_event_chart(symbol: str, timeframe: str, rows: Sequence[Mapping[str,
             and level.confirmed_at_ms == selected.confirmed_at_ms
             and level.source == selected.source and level.pattern == selected.pattern
         )
-        if not (wedge or is_selected or same_origin or same_frozen_geometry):
+        if not (paired_pattern or is_selected or same_origin or same_frozen_geometry):
             continue
         # Never draw a later pattern boundary on a historical MIRROR event.
         if int(level.confirmed_at_ms) > event_close_ms:
