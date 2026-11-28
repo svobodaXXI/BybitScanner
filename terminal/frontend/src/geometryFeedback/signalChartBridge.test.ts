@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initialSourceGeometryRange, projectSignalGeometry, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, restoreSavedSignalCorrection } from "./signalChartBridge";
+import { initialSourceGeometryRange, projectSignalGeometry, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, restoreSavedSignalCorrection } from "./signalChartBridge";
 import { serializeReviewDrawings } from "./geometryReviewDraft";
 
 const candles = [
@@ -14,6 +14,18 @@ const source = [
   { id: "upper", type: "ray" as const, anchors: [at(0, 12), at(2, 14)] },
   { id: "lower", type: "ray" as const, anchors: [at(0, 8), at(2, 9)] },
 ];
+
+describe("linked source overlay mode", () => {
+  it("allows explicit Robot source only in Autopilot and preserves existing paths", () => {
+    expect(linkedSignalOverlayEligible("AUTOPILOT", "AUTOPILOT")).toBe(true);
+    expect(linkedSignalOverlayEligible("AUTOPILOT", "TERMINAL")).toBe(false);
+    expect(linkedSignalOverlayEligible("AUTOPILOT", "EDITOR")).toBe(false);
+    expect(linkedSignalOverlayEligible("TERMINAL", "AUTOPILOT")).toBe(true);
+    expect(linkedSignalOverlayEligible("EDITOR", "TERMINAL")).toBe(true);
+    expect(linkedSignalOverlayEligible("EDITOR", "AUTOPILOT")).toBe(false);
+    expect(linkedSignalOverlayEligible(undefined, "AUTOPILOT")).toBe(false);
+  });
+});
 
 describe("historical editor viewport", () => {
   it("centers the immutable source pivots even if later frozen candles exist", () => {

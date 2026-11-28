@@ -27,7 +27,7 @@ import {
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
 import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
-import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
+import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
 import type { Candle } from "../contracts/marketData";
@@ -424,9 +424,7 @@ export function App() {
   // Keep account-specific geometry scoped. A verified immutable Box signal
   // is public market evidence; its read-only grid does not belong to an account.
   const terminalSignalDrawings = useMemo(() => {
-    const eligible = launchLink?.mode === "TERMINAL"
-      ? mode === "TERMINAL" || mode === "AUTOPILOT"
-      : launchLink?.mode === "EDITOR" && mode === "TERMINAL";
+    const eligible = linkedSignalOverlayEligible(launchLink?.mode, mode);
     if (!eligible || !currentSignalOverlay || accountWorkspace.switching ||
         !modeAccountSelection.ready || modeAccountSelection.pendingMode === mode ||
         !accountProjection?.account_id || !accountWorkspace.projection?.account_id)
@@ -1636,8 +1634,8 @@ export function App() {
           Исходный сигнал не указан в ссылке. Показаны текущие свечи без сохранённых линий паттерна.
         </output>
       )}
-      {((mode === "TERMINAL" && (launchLink?.mode === "TERMINAL" || launchLink?.mode === "EDITOR"))
-        || (mode === "AUTOPILOT" && !robotPosition && launchLink?.mode === "TERMINAL")) && launchLink?.signalId
+      {linkedSignalOverlayEligible(launchLink?.mode, mode)
+        && (mode !== "AUTOPILOT" || !robotPosition) && launchLink?.signalId
         && tradingSymbol === launchLink.symbol && timeframe === launchLink.timeframe && (
           <output role="status" aria-live="polite">
             {terminalSignalDrawings

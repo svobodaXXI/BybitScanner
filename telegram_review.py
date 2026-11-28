@@ -193,7 +193,7 @@ def _parse_workspace_callback(data):
     """Only a verified owner callback may request local UI opening."""
     import re
     parts = str(data).split(":")
-    if len(parts) == 4 and parts[0] == "workspace" and parts[1] in ("EDITOR", "TERMINAL") and parts[2] in ("S", "M"):
+    if len(parts) == 4 and parts[0] == "workspace" and parts[1] in ("EDITOR", "TERMINAL", "AUTOPILOT") and parts[2] in ("S", "M"):
         return ({"kind": "workspace", "mode": parts[1], "source_token": parts[3],
                  "source_kind": parts[2]}
                 if re.fullmatch(r"[0-9a-f]{24}", parts[3]) else None)

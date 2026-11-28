@@ -152,6 +152,40 @@ class WorkspaceTelegramHandoffTests(unittest.TestCase):
             "https://83.217.213.181/?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=mirror-origin%3Aabc",
         )
 
+    def test_robot_button_preserves_exact_source_direct_and_callback(self):
+        from notification import build_tradingview_keyboard
+        from urllib.parse import parse_qs, urlsplit
+        for prefix, kind in (("source-original", "S"), ("mirror-origin", "M")):
+            source_id = prefix + ":" + "a" * 24
+            with self.subTest(prefix=prefix):
+                with patch.dict("os.environ", {
+                    "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://83.217.213.181/login",
+                }, clear=True):
+                    rows = build_tradingview_keyboard("BTCUSDT", "5", signal_id=source_id)["inline_keyboard"]
+                    robot = next(b for row in rows for b in row if b["text"] == "🤖 Робот")
+                    self.assertEqual(parse_qs(urlsplit(robot["web_app"]["url"]).query), {
+                        "mode": ["AUTOPILOT"], "symbol": ["BTCUSDT"],
+                        "timeframe": ["5m"], "signal_id": [source_id],
+                    })
+                with patch.dict("os.environ", {}, clear=True):
+                    rows = build_tradingview_keyboard("BTCUSDT", "5", signal_id=source_id)["inline_keyboard"]
+                    robot = next(b for row in rows for b in row if b["text"] == "🤖 Робот")
+                self.assertEqual(robot["callback_data"], f"workspace:AUTOPILOT:{kind}:" + "a" * 24)
+                self.assertLessEqual(len(robot["callback_data"].encode("utf-8")), 64)
+                parsed = telegram_review._parse_workspace_callback(robot["callback_data"])
+                with (
+                    patch("signal_archive.load_frozen_signal_geometry", return_value={
+                        "signal_id": source_id, "symbol": "BTCUSDT", "timeframe": "5",
+                    }),
+                    patch.object(handoff, "deliver_workspace_link", return_value={"ok": True}) as deliver,
+                    patch.object(telegram_review, "_answer_callback"),
+                ):
+                    telegram_review._run_workspace_callback(
+                        {"id": "cb", "message": {"chat": {"id": 42}}}, parsed,
+                    )
+                deliver.assert_called_once_with("42", mode="AUTOPILOT", symbol="BTCUSDT",
+                                               timeframe="5m", signal_id=source_id)
+
     def test_terminal_source_callback_preserves_signal_after_archive_lookup(self):
         from notification import _owner_workspace_button
         with patch.dict("os.environ", {"BYBITSCANNER_TERMINAL_HTTPS_URL": ""}, clear=True):

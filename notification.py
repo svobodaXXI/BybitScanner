@@ -423,12 +423,13 @@ def _owner_workspace_button(mode, symbol, timeframe, signal_id=None):
             pass
     # Preserve the immutable signal identity even when only a callback can be
     # delivered; a 24-hex source handle fits Telegram's 64-byte callback limit.
-    if mode in ("EDITOR", "TERMINAL") and isinstance(signal_id, str):
+    if mode in ("EDITOR", "TERMINAL", "AUTOPILOT") and isinstance(signal_id, str):
         import re
         match = re.fullmatch(r"(source-original|mirror-origin):([0-9a-f]{24})", signal_id)
         if match:
             source_kind = "S" if match.group(1) == "source-original" else "M"
-            return {"text": "✏️ Редактор" if mode == "EDITOR" else "🖥 Терминал",
+            return {"text": {"EDITOR": "✏️ Редактор", "TERMINAL": "🖥 Терминал",
+                             "AUTOPILOT": "🤖 Робот"}[mode],
                     "callback_data": f"workspace:{mode}:{source_kind}:{match.group(2)}"}
     label = {"EDITOR": "✏️ Редактор", "TERMINAL": "🖥 Терминал",
              "AUTOPILOT": "🤖 Робот"}[mode]
@@ -489,7 +490,7 @@ def build_tradingview_keyboard(
     # is view-only navigation and must never approve or create a candidate.
     tf = {"1": "1m", "5": "5m", "15": "15m", "60": "1h", "D": "1d"}.get(timeframe, timeframe)
     if include_review_actions and tf in ("15s", "1m", "5m", "15m", "1h", "1d"):
-        keyboard.append([_owner_workspace_button("AUTOPILOT", symbol, tf)])
+        keyboard.append([_owner_workspace_button("AUTOPILOT", symbol, tf, signal_id=signal_id)])
 
     # Owner callback targets the listener on the PC, not the phone browser.
     # The listener prepares the local UI; HTTPS/QR are delivered separately.
