@@ -35,6 +35,16 @@ class WorkspaceOwnerLauncherTests(unittest.TestCase):
         self.assertEqual(args[args.index("-SignalId") + 1], signal)
 
     @patch.object(launcher.subprocess, "Popen")
+    @patch.object(launcher.Path, "is_file", return_value=True)
+    def test_robot_source_id_reaches_pc_launcher(self, exists, popen):
+        for prefix in ("source-original", "mirror-origin"):
+            signal = prefix + ":" + "a" * 24
+            launcher.request_owner_workspace_open("AUTOPILOT", "BTCUSDT", "5m", signal_id=signal)
+            args = popen.call_args.args[0]
+            self.assertEqual(args[args.index("-SignalId") + 1], signal)
+            self.assertEqual(args[args.index("-Mode") + 1], "AUTOPILOT")
+
+    @patch.object(launcher.subprocess, "Popen")
     def test_invalid_source_token_is_never_launched(self, popen):
         for mode, token in (
             ("EDITOR", "source-original:" + "bad"),

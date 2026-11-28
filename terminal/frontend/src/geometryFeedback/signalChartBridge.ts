@@ -182,6 +182,16 @@ export function initialSourceGeometryRange(
  * rejects good reviews. Projection still fails closed on invalid UTC anchors,
  * duplicate IDs, malformed prices, or geometry not present in frozen candles.
  */
+/** Explicit Robot source links reuse the same read-only projection. */
+export function linkedSignalOverlayEligible(
+  launchMode: "EDITOR" | "TERMINAL" | "AUTOPILOT" | undefined,
+  mode: "EDITOR" | "TERMINAL" | "AUTOPILOT",
+): boolean {
+  return launchMode === "TERMINAL" ? mode === "TERMINAL" || mode === "AUTOPILOT"
+    : launchMode === "EDITOR" ? mode === "TERMINAL"
+    : launchMode === "AUTOPILOT" && mode === "AUTOPILOT";
+}
+
 /** Account-specific overlays stay scoped; only the verified immutable public Box
  * grid can be shown in the linked Terminal with another selected account. */
 export function selectSignalOverlayForAccount(
