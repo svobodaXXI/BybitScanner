@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -27,7 +28,7 @@ from robot_entry_flow_evidence import (
 from terminal.domain.models import TradingAccountId
 from terminal.market_data.impulse_observation import ObservedPrint
 from terminal.market_data.pattern_flow_shadow_evidence import window_digest
-from terminal.market_data.research_l2_rest_anchor import _vendor_id
+from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.private_box_host_evidence import inspect_private_box_receipts
 from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.persistence.sqlite_store import SQLiteStore
@@ -510,6 +511,32 @@ class PatternFlowObserver:
                 "trade_bracket": [asdict(prints[0]), asdict(prints[-1])] if bracketed else None,
                 "public_trade_completeness": "UNPROVEN"}
 
+    @staticmethod
+    def _box_book_payload_valid(frames: tuple) -> bool:
+        """Reject malformed level payloads before occupying the one-shot file."""
+        baseline = frames[0][1]["data"]
+        bids = _valid_side(baseline.get("b"), descending=True)
+        asks = _valid_side(baseline.get("a"), descending=False)
+        if (not bids or not asks or len(bids) > 200 or len(asks) > 200
+                or bids[0][0] >= asks[0][0]):
+            return False
+        for _, frame in frames[1:]:
+            for side in ("b", "a"):
+                raw = frame["data"].get(side)
+                if not isinstance(raw, list) or len(raw) > 200:
+                    return False
+                seen = set()
+                for level in raw:
+                    if (not isinstance(level, list) or len(level) != 2
+                            or any(isinstance(value, bool) for value in level)):
+                        return False
+                    price, size = map(lambda value: Decimal(str(value)), level)
+                    if (not price.is_finite() or not size.is_finite()
+                            or price <= 0 or size < 0 or price in seen):
+                        return False
+                    seen.add(price)
+        return True
+
     def _save_box_capture(self, record, ready_epoch: int, context) -> None:
         """One immutable L200 research sample, distinct from protected L1000.
 
@@ -545,7 +572,7 @@ class PatternFlowObserver:
             receipt = self._passive_receipt(record.symbol.value,
                                             dict(snapshot, book_frames=prefix),
                                             require_trade_bracket=False)
-            if receipt is None:
+            if receipt is None or not self._box_book_payload_valid(prefix):
                 return
             now = self._clock()
             previous = None
