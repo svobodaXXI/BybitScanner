@@ -57,6 +57,62 @@ def test_missing_backend_never_claims_flat():
     assert result["assessment"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("endpoint,unknown_fields", [
+    ("/api/robot/state", ("robot", "recovery")),
+    ("/api/scanner/status", ("scanner",)),
+    ("/api/robot/autopilot", ("autopilot",)),
+    ("/api/open-positions", ("position_count", "coverage")),
+    ("/api/robot/protection-health", ("coverage",)),
+])
+@pytest.mark.parametrize("failure", ["timeout", "malformed"])
+def test_partial_backend_observation_preserves_independent_fields(endpoint, unknown_fields, failure):
+    source = status_payload(robot="READY")
+    baseline = observe(lambda url: source[url])
+
+    def fetch(url):
+        if url == BACKEND + endpoint:
+            if failure == "timeout":
+                raise TimeoutError("PRIVATE_FAILURE")
+            return ["PRIVATE_FAILURE"]
+        return source[url]
+
+    result = observe(fetch)
+    for field, value in baseline.items():
+        if field in unknown_fields:
+            assert result[field] == (None if field == "position_count" else "UNKNOWN")
+        elif field != "assessment":
+            assert result[field] == value
+    assert result["assessment"] == (
+        "ATTENTION" if endpoint == "/api/robot/protection-health" else "UNKNOWN")
+    assert "PRIVATE_FAILURE" not in json.dumps(result)
+    from tools.github_status_reporter import _safe_snapshot
+    assert _safe_snapshot(result) == result
+
+
+def test_malformed_positions_never_imply_flat_or_lose_backend_identity():
+    source = status_payload(robot="READY")
+    source[BACKEND + "/api/open-positions"] = {"positions": [{}]}
+    result = observe(lambda url: source[url])
+    assert result["position_count"] is None
+    assert result["coverage"] == "UNKNOWN"
+    assert result["assessment"] == "UNKNOWN"
+    assert result["backend"] == "REACHABLE"
+    assert result["backend_build_sha"] == "a" * 40
+
+
+def test_backend_safety_gate_still_precedes_runtime_observation():
+    source = status_payload()
+    source[BACKEND + "/api/health"]["paper_live_safe"] = False
+    calls = []
+    def fetch(url):
+        calls.append(url)
+        return source[url]
+    result = observe(fetch)
+    assert calls == [BACKEND + "/api/health"]
+    assert result["backend"] == "SAFETY_FLAG_FAILED"
+    assert result["position_count"] is None
+
+
 def test_delivery_retries_persisted_event_without_trading(tmp_path):
     data = status_payload()
     token = _token_file(tmp_path)

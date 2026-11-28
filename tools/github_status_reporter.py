@@ -62,66 +62,66 @@ def observe(fetch=_get) -> dict:
                    "backend_build_sha": "UNKNOWN", "robot": "UNKNOWN",
                    "recovery": "UNKNOWN", "scanner": "UNKNOWN", "autopilot": "UNKNOWN",
                    "position_count": None, "coverage": "UNKNOWN", "assessment": "UNKNOWN"}
-    try:
-        health = fetch(BACKEND + "/api/health")
-        if (health.get("ok") is not True or health.get("component") != "paper_backend"
-                or health.get("mode") != "paper"):
-            return unavailable
-        if health.get("paper_live_safe") is not True:
-            # The API is reachable but its explicit safety claim failed.
-            # Publish a coarse incident without trusting any further runtime fields.
-            return {**unavailable, "backend": "SAFETY_FLAG_FAILED",
-                    "assessment": "ATTENTION"}
-        robot = fetch(BACKEND + "/api/robot/state")
-        scanner = fetch(BACKEND + "/api/scanner/status")
-        autopilot = fetch(BACKEND + "/api/robot/autopilot")
-        positions = fetch(BACKEND + "/api/open-positions").get("positions")
-        coverage = fetch(BACKEND + "/api/robot/protection-health")
-        if not isinstance(positions, list) or len(positions) > 100_000:
-            return unavailable
-        if any(not isinstance(p, dict) or not isinstance(p.get("symbol"), str)
-               for p in positions):
-            return unavailable
-        sha = health.get("build_sha")
-        digest = sha if type(sha) is str and SHA.fullmatch(sha) else "UNKNOWN"
-        covered = coverage.get("covered_symbols")
-        if not positions:
-            protection = "NOT_APPLICABLE"
-        elif (coverage.get("healthy") is True and isinstance(covered, list)
-              and all(type(s) is str for s in covered)
-              and {p["symbol"] for p in positions}.issubset(set(covered))):
-            # A coverage report is NOT independent proof that STOP/TAKE will execute.
-            protection = "REPORTED_COVERED"
-        elif isinstance(covered, list) and coverage.get("healthy") in (True, False):
-            protection = "REPORTED_MISSING"
-        else:
-            protection = "UNKNOWN"
-        result = {
-            "backend": "REACHABLE",
-            "telegram": "UNAVAILABLE",
-            "backend_build_sha": digest,
-            "robot": _enum(robot.get("mode"), _MODES["robot"]),
-            "recovery": _enum(robot.get("recovery_status"), _MODES["recovery"]),
-            "scanner": _enum(scanner.get("mode"), _MODES["scanner"]),
-            "autopilot": _enum(autopilot.get("mode"), _MODES["autopilot"]),
-            "position_count": len(positions),
-            "coverage": protection,
-        }
+    def read(url):
         try:
-            tg = fetch(TELEGRAM + "/health")
-            if tg.get("component") == "telegram_monitoring" and tg.get("status") == "ready":
-                result["telegram"] = "READY"
+            value = fetch(url)
+            return value if isinstance(value, dict) else {}
         except Exception:
-            pass
-        uncertain = any(result[k] == "UNKNOWN" for k in
-                        ("robot", "recovery", "scanner", "autopilot"))
-        incident = (result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
-                    or (len(positions) > 0 and protection != "REPORTED_COVERED")
-                    or result["telegram"] == "UNAVAILABLE")
-        result["assessment"] = "UNKNOWN" if uncertain else "ATTENTION" if incident else "OBSERVED"
-        return result
-    except Exception:
+            return {}
+
+    health = read(BACKEND + "/api/health")
+    if (health.get("ok") is not True or health.get("component") != "paper_backend"
+            or health.get("mode") != "paper"):
         return unavailable
+    if health.get("paper_live_safe") is not True:
+        # Do not trust any further backend runtime fields without the safety gate.
+        return {**unavailable, "backend": "SAFETY_FLAG_FAILED",
+                "assessment": "ATTENTION"}
+
+    robot = read(BACKEND + "/api/robot/state")
+    scanner = read(BACKEND + "/api/scanner/status")
+    autopilot = read(BACKEND + "/api/robot/autopilot")
+    positions = read(BACKEND + "/api/open-positions").get("positions")
+    coverage = read(BACKEND + "/api/robot/protection-health")
+    valid_positions = (isinstance(positions, list) and len(positions) <= 100_000
+                       and all(isinstance(p, dict) and isinstance(p.get("symbol"), str)
+                               for p in positions))
+    count = len(positions) if valid_positions else None
+    sha = health.get("build_sha")
+    digest = sha if type(sha) is str and SHA.fullmatch(sha) else "UNKNOWN"
+    covered = coverage.get("covered_symbols")
+    if count is None:
+        protection = "UNKNOWN"
+    elif count == 0:
+        protection = "NOT_APPLICABLE"
+    elif (isinstance(covered, list) and all(type(s) is str for s in covered)
+          and type(coverage.get("healthy")) is bool):
+        # A coverage report is NOT independent proof that STOP/TAKE will execute.
+        protection = ("REPORTED_COVERED" if coverage["healthy"]
+                      and {p["symbol"] for p in positions}.issubset(set(covered))
+                      else "REPORTED_MISSING")
+    else:
+        protection = "UNKNOWN"
+    tg = read(TELEGRAM + "/health")
+    result = {
+        "backend": "REACHABLE",
+        "telegram": ("READY" if tg.get("component") == "telegram_monitoring"
+                     and tg.get("status") == "ready" else "UNAVAILABLE"),
+        "backend_build_sha": digest,
+        "robot": _enum(robot.get("mode"), _MODES["robot"]),
+        "recovery": _enum(robot.get("recovery_status"), _MODES["recovery"]),
+        "scanner": _enum(scanner.get("mode"), _MODES["scanner"]),
+        "autopilot": _enum(autopilot.get("mode"), _MODES["autopilot"]),
+        "position_count": count,
+        "coverage": protection,
+    }
+    uncertain = (count is None or any(result[k] == "UNKNOWN" for k in
+                 ("backend_build_sha", "robot", "recovery", "scanner", "autopilot")))
+    incident = (result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
+                or (count is not None and count > 0 and protection != "REPORTED_COVERED")
+                or result["telegram"] == "UNAVAILABLE")
+    result["assessment"] = "UNKNOWN" if uncertain else "ATTENTION" if incident else "OBSERVED"
+    return result
 
 
 def _safe_snapshot(raw: dict) -> dict:
