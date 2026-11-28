@@ -901,6 +901,138 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.monitor._store = lambda: self.store
         return stale, trade_id, obligation
 
+    def _settled_emergency_unknown_receipt(self):
+        """Reproduce the VPS CLOSED L-shape with a retained pre-dispatch intent."""
+        from terminal.application.command_identity import robot_emergency_close_identity
+        from terminal.domain.models import Controller, Origin
+        from terminal.domain.states import CommandState
+        from terminal.persistence.sqlite_store import CommandRecord
+
+        candidate, _ = self.store.create_robot_candidate(
+            candidate_id="candidate-emergency", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=_l_shape_snapshot(), approved_at_ms=1, updated_at_ms=1,
+        )
+        key = PositionKey(ACCOUNT_ID, Category.LINEAR, candidate.symbol, 0)
+        entry_order = OrderId("emergency-entry")
+        self.executor._apply_fill(
+            SYMBOL, OrderSide.BUY, Decimal("40"), Decimal("3.7465"), order_id=entry_order,
+        )
+        first, = self.store.load_executions_for_order(ACCOUNT_ID, entry_order)
+        position = self.store.get_position_projection(key)
+        entry_at = first.exchange_timestamp_ms
+        trade_id = "robot-trade-" + candidate.candidate_id
+        self.store.create_robot_trade(
+            trade_id=trade_id, trading_account_id=ACCOUNT_ID, candidate_id=candidate.candidate_id,
+            symbol=candidate.symbol, direction="LONG", pattern="L-shape", source_timeframe="1",
+            signal_time_ms=1, entry_time_ms=entry_at, entry_path="LIMIT", actual_wv=Decimal("0.6"),
+            average_entry=first.price.value, stop_price=Decimal("3.72"), take_price=Decimal("3.82"),
+            entry_quantity=first.quantity.value, entry_position_version=position.version,
+            created_at_ms=entry_at+2,
+        )
+        candidate = self.store.get_robot_candidate(candidate.candidate_id)
+        action = robot_protection.emergency_close_request(candidate.candidate_id, SYMBOL).client_action_id.value
+        identity = robot_emergency_close_identity(action, SYMBOL)
+        intent = {
+            "candidate_id": candidate.candidate_id, "account_id": "paper", "symbol": SYMBOL,
+            "direction": "LONG", "entry_path": "LIMIT", "entry_order_ids": [entry_order.value],
+            "entry_execution_ids": [first.dedup_key.exec_id.value], "entry_quantity": "40",
+            "average_entry": "3.7465", "entry_position_version": position.version,
+            "client_action_id": action, "command_id": identity.command_id.value,
+            "order_link_id": identity.order_link_id, "dispatch_outcome": "UNKNOWN",
+        }
+        attempted = entry_at+5
+        candidate = self.store.save_robot_candidate_state(
+            candidate.candidate_id, status="OPEN", expected_revision=candidate.state_revision,
+            updated_at_ms=attempted, robot_state={"execution": {
+                "emergency_close_pending": True, "emergency_close_attempted_at_ms": attempted,
+                "emergency_close_intent": intent,
+            }},
+        )
+        order = OrderId("paper-order-" + identity.order_link_id)
+        self.store.persist_command_before_submit(CommandRecord(
+            identity.command_id, identity.order_link_id, ACCOUNT_ID, Category.LINEAR,
+            candidate.symbol, 0, "create_market", OrderSide.SELL,
+            Notional(Decimal("149.86")), None, Quantity(Decimal("40")),
+            Origin.TERMINAL_MANUAL, Controller.MANUAL, CommandState.ADMITTED, 1, None,
+            attempted+1, attempted+1,
+        ))
+        for version, previous, following in (
+            (1, CommandState.ADMITTED, CommandState.SUBMITTING),
+            (2, CommandState.SUBMITTING, CommandState.ACKNOWLEDGED),
+        ):
+            self.store.transition_command_state(
+                identity.command_id, previous, following, expected_version=version,
+                reason="fixture", occurred_at_ms=attempted+version+1,
+                exchange_order_id=order if following is CommandState.ACKNOWLEDGED else None,
+            )
+        exit_at = attempted+4
+        last = Execution(
+            ExecutionDedupKey(ACCOUNT_ID, Category.LINEAR, ExecutionId("exact-close")),
+            order, candidate.symbol, OrderSide.SELL, Price(Decimal("3.73073")),
+            Quantity(Decimal("40")), Decimal("0"), exit_at,
+        )
+        self.store.apply_execution_once(last, PositionProjectionUpdate(
+            position_key=key, side=PositionSide.FLAT, quantity=Quantity(Decimal("0")),
+            average_entry=None, realized_pnl=Decimal("-0.6308"), accumulated_fee=Decimal("0"),
+            engaged_notional=Notional(Decimal("0")), sync_state="synced",
+            expected_version=position.version, updated_at_ms=exit_at,
+        ), command_id=identity.command_id)
+        self.store.transition_command_state(
+            identity.command_id, CommandState.ACKNOWLEDGED, CommandState.FILLED,
+            expected_version=3, reason="fixture", occurred_at_ms=exit_at+1,
+        )
+        self.store.close_robot_trade(
+            trade_id, exit_time_ms=exit_at, exit_price=last.price.value, exit_reason="MANUAL",
+            realized_pnl_usdt=Decimal("-0.6308"), realized_pnl_pct=Decimal("-0.42"),
+            fees_costs_usdt=Decimal("0"), updated_at_ms=exit_at+2,
+        )
+        return candidate, identity, key, first, last
+
+    def test_closed_emergency_unknown_receipt_retires_only_derived_fence(self):
+        candidate, identity, key, first, last = self._settled_emergency_unknown_receipt()
+        before = self.store.get_robot_candidate(candidate.candidate_id)
+        self.assertEqual(before.status, "CLOSED")
+        self.assertEqual(self.store.robot_account_quarantines(ACCOUNT_ID), {})
+        reader = SQLiteStore.open_reader(self.db_path)
+        try:
+            self.assertEqual(reader.robot_account_quarantines(ACCOUNT_ID), {})
+            with reader.read_snapshot():
+                self.assertEqual(reader.robot_account_quarantines(ACCOUNT_ID), {})
+        finally:
+            reader.close()
+        self.assertEqual(self.store.get_robot_candidate(candidate.candidate_id), before)
+        # A later, independent fill must not resurrect the old marker.
+        self.clock.value = last.exchange_timestamp_ms + 100
+        self.executor._apply_fill(
+            SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("4"), order_id=OrderId("new-lot"),
+        )
+        self.assertEqual(self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, key.symbol), ())
+
+    def test_closed_emergency_unknown_receipt_rejects_contradictory_evidence(self):
+        from dataclasses import replace
+        from terminal.domain.states import CommandState
+
+        candidate, identity, key, first, last = self._settled_emergency_unknown_receipt()
+        command = self.store.get_command(identity.command_id)
+        position = self.store.get_position_projection(key)
+        trade = self.store.get_robot_trade("robot-trade-" + candidate.candidate_id)
+        expected = (candidate.candidate_id,)
+        for method, value in (
+            ("get_command", None),
+            ("get_command", replace(command, current_state=CommandState.UNKNOWN)),
+            ("get_command", replace(command, normalized_quantity=Quantity(Decimal("39")))),
+            ("get_position_projection", replace(position, version=position.version+1)),
+            ("get_position_projection", replace(position, sync_state="unknown")),
+            ("get_robot_trade", replace(trade, exit_time_ms=last.exchange_timestamp_ms+1)),
+            ("get_robot_trade", replace(trade, entry_quantity=Decimal("39"))),
+            ("load_executions_for_symbol", (first, replace(last, order_id=OrderId("foreign-close")))),
+            ("load_executions_for_symbol", (first, replace(last, quantity=Quantity(Decimal("39"))))),
+            ("load_executions_for_symbol", (first, replace(first, exchange_timestamp_ms=first.exchange_timestamp_ms+1), last)),
+        ):
+            with self.subTest(method=method, value=value), patch.object(self.store, method, return_value=value):
+                self.assertEqual(self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, key.symbol), expected)
+
     def test_box_emergency_intent_quarantines_exact_symbol_across_status(self):
         """An unproven Box EXIT-0 is durable even if candidate becomes terminal."""
         raw = box_snapshot()
