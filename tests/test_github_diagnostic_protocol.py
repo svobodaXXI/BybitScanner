@@ -517,7 +517,7 @@ def test_read_pin_status_is_read_only(tmp_path, context, case, expected):
     root, config_dir = tmp_path / "release", tmp_path / "config"
     root.mkdir(mode=0o700)
     blobs = {}
-    for name in runtime.PINNED:
+    for name in (*runtime.PINNED, "terminal/runtime/paper_http_server.py"):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(name.encode("ascii"))
