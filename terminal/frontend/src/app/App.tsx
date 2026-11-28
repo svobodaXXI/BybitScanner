@@ -26,7 +26,7 @@ import {
   matchesColdLaunchSnapshot, coldLaunchTimingText, type ColdLaunchTiming,
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
-import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
+import { parseSignalWorkspaceLink, type SignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
 import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
@@ -140,7 +140,8 @@ export function App() {
   const [robotMarkers, setRobotMarkers] = useState<{
     symbol: string; tradeId: string; markers: RobotTradeMarker[]; origin: RobotPositionOrigin | null;
   } | null>(null);
-  const [frozenSignal, setFrozenSignal] = useState<{
+  const [loadedFrozenSignal, setFrozenSignal] = useState<{
+    launch: SignalWorkspaceLink;
     candles: Candle[];
     sourceCandles: Candle[];
     sourceBoundaries: TimestampDrawing[];
@@ -156,12 +157,24 @@ export function App() {
     savedCorrectedPattern: GeometryReviewDraft["corrected_pattern"] | null;
     savedReviewNote: string | null;
   } | null>(null);
-  const [frozenGeometryStatus, setFrozenGeometryStatus] = useState<"loading" | "unavailable" | "ready">("loading");
+  // A render after navigation must never display the previous launch's source,
+  // even before the new effect runs or if the new archive lookup fails.
+  const frozenSignal = loadedFrozenSignal?.launch === launchLink ? loadedFrozenSignal : null;
+  const [geometryReceipt, setGeometryReceipt] = useState<{
+    launch: SignalWorkspaceLink; status: "unavailable" | "ready";
+  } | null>(null);
+  const frozenGeometryStatus = geometryReceipt?.launch === launchLink
+    ? geometryReceipt.status : "loading";
   const [showCurrentEditorChart, setShowCurrentEditorChart] = useState(false);
   const [ownerChartCandles, setOwnerChartCandles] = useState<Candle[] | null>(null);
   const [ownerChartError, setOwnerChartError] = useState("");
   useEffect(() => {
     const link = launchLink;
+    setShowCurrentEditorChart(false);
+    setOwnerChartCandles(null);
+    setOwnerChartError("");
+    setFrozenSignal(null);
+    setGeometryReceipt(null);
     if (!link || !link.signalId) return;
     const controller = new AbortController();
     const load = async () => {
@@ -252,6 +265,7 @@ export function App() {
         }
         if (!controller.signal.aborted) {
           setFrozenSignal({
+            launch: link,
             candles: reviewCandles, sourceCandles: candles,
             sourceBoundaries: boundaries, context: savedContext,
             ...projected, editableDrawings, signalId: link.signalId!,
@@ -263,11 +277,11 @@ export function App() {
             savedCorrectedPattern: isEditorReviewPattern(restoredPattern) ? restoredPattern : null,
             savedReviewNote: savedReview?.submission?.note ?? null,
           });
-          setFrozenGeometryStatus("ready");
+          setGeometryReceipt({ launch: link, status: "ready" });
         }
       } catch {
         // No live-candle refit or symbol-only fallback for missing source lines.
-        if (!controller.signal.aborted) setFrozenGeometryStatus("unavailable");
+        if (!controller.signal.aborted) setGeometryReceipt({ launch: link, status: "unavailable" });
       }
     };
     void load();
@@ -1768,7 +1782,7 @@ export function App() {
             if (expanded.length === current.candles.length)
               throw new Error("Новых закрытых свечей пока нет");
             setFrozenSignal((previous) =>
-              previous?.signalId === current.signalId &&
+              previous?.launch === current.launch && previous.signalId === current.signalId &&
               previous.snapshotRevision === current.snapshotRevision
                 ? { ...previous, candles: expanded, context: {
                     asOfMs: data.as_of_ms, barsSha256: data.bars_sha256,

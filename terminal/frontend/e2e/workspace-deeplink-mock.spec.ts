@@ -220,6 +220,82 @@ test("frozen Editor geometry reviews source even when browser draft storage is b
 });
 
 
+
+test("reused Editor never exposes signal A while B loads or an archive is unavailable", async ({ page }) => {
+  const a = "source:BTCUSDT:5:editor-a";
+  const b = "source:BTCUSDT:5:editor-b";
+  const missing = "source:BTCUSDT:5:editor-missing";
+  let releaseB!: () => void;
+  const pendingB = new Promise<void>(resolve => { releaseB = resolve; });
+  const requested: string[] = [];
+  await page.route("**/api/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === "/api/workspace/signal-geometry") {
+      const id = url.searchParams.get("signal_id") ?? "";
+      requested.push(id);
+      if (id === b) await pendingB;
+      if (id !== a && id !== b) {
+        await route.fulfill({ status: 404, contentType: "application/json", body: '{"ok":false}' });
+        return;
+      }
+      await route.fulfill({ json: {
+        ok: true, snapshot_revision: (id === a ? "a" : "c").repeat(64),
+        bars_sha256: "b".repeat(64), latest_review: null,
+        original_pattern: id === a ? "Rising Wedge" : "Falling Wedge",
+        snapshot: {
+          schema_version: 1, signal_id: id, symbol: "BTCUSDT", timeframe: "5",
+          bars: [
+            { open_time_ms: 1800000000000, open: 100, high: 115, low: 95, close: 110 },
+            { open_time_ms: 1800000300000, open: 110, high: 116, low: 96, close: 102 },
+            { open_time_ms: 1800000600000, open: 102, high: 117, low: 97, close: 111 },
+          ],
+          boundaries: [
+            { boundary_id: "upper", kind: "ray", anchors: [
+              { bar_open_time_ms: 1800000000000, price: 115 },
+              { bar_open_time_ms: 1800000600000, price: id === a ? 117 : 113 },
+            ] },
+            { boundary_id: "lower", kind: "ray", anchors: [
+              { bar_open_time_ms: 1800000000000, price: 95 },
+              { bar_open_time_ms: 1800000600000, price: id === a ? 97 : 92 },
+            ] },
+          ],
+        },
+      }});
+      return;
+    }
+    if (url.pathname === "/api/workspace/symbol" && request.method() === "POST") {
+      await route.fulfill({ json: { ok: true, symbol: "BTCUSDT", generation: 101 } });
+      return;
+    }
+    await route.fulfill({ status: 503, contentType: "application/json", body: '{"ok":false}' });
+  });
+  const target = (id: string) => "/?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=" + encodeURIComponent(id);
+  const navigate = async (id: string) => page.evaluate(url => {
+    history.replaceState({}, "", url);
+    window.dispatchEvent(new Event("pageshow"));
+  }, target(id));
+  const pattern = page.getByRole("combobox", { name: "Правильный паттерн" });
+  const save = page.getByRole("button", { name: "Передать исправление" });
+  await page.goto(target(a));
+  await expect(pattern).toHaveValue("Rising Wedge");
+  try {
+    await navigate(b);
+    await expect.poll(() => requested).toContain(b);
+    await expect(page.getByText("Загрузка сохранённых линий исходного сигнала…")).toBeVisible();
+    await expect(pattern).toHaveCount(0);
+    await expect(save).toHaveCount(0);
+  } finally {
+    releaseB();
+  }
+  await expect(pattern).toHaveValue("Falling Wedge");
+  await navigate(missing);
+  await expect(page.getByText("Исходная геометрия недоступна. Текущие свечи не заменяют исходный сигнал.")).toBeVisible();
+  await expect(pattern).toHaveCount(0);
+  await expect(save).toHaveCount(0);
+});
+
+
 test("Editor saved correction survives a fresh open with original Scanner rays unchanged", async ({ page }) => {
   const signalId = "source:BTCUSDT:5:saved-review-roundtrip";
   const original = [
