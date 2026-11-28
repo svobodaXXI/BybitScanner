@@ -76,6 +76,7 @@ from terminal.application.live_account_reconciliation import (
     LiveAccountReconciliationError,
 )
 from terminal.application.robot_admission import active_robot_owner_candidate_ids
+from terminal.application.mirror_liquidity_observer import first_fill_receipt
 from terminal.application.robot_manual_close_proof import (
     manual_close_intent_links, prove_robot_manual_close,
 )
@@ -871,6 +872,10 @@ class PaperRuntime:
             raise RuntimeError("PAPER runtime requires the authoritative paper account")
         account_id = self._paper_account_id
         self._robot_incident_dir = Path(database_path).parent / "robot_incidents"
+        # Opt-in research only; no change to admission or matching decisions.
+        self._mirror_liquidity_observation = os.environ.get(
+            "BYBITSCANNER_MIRROR_LIQUIDITY_OBSERVATION", ""
+        ) == "1"
         # Coverage-loss fences this process created (symbol -> (prior status,
         # version, reason)) and the symbols whose recovery has been proven since.
         self._continuity_fence_origin: dict[str, tuple[str, int, str]] = {}
@@ -2271,6 +2276,7 @@ class PaperRuntime:
         """
         applied = 0
         fenced_entry_ids: frozenset[str] | None = None
+        observed_entries = {} if getattr(self, "_mirror_liquidity_observation", False) else None
         active_orders = self.store.load_active_paper_limits(self._account_id, symbol)
         # An old manual or Box LIMIT can outlive a Robot close quarantine.
         # No LIMIT is intrinsically reduce-only: even an owned Box EXIT could
@@ -2289,6 +2295,7 @@ class PaperRuntime:
                 fenced_entry_ids = self._robot_entry_limit_ids_fenced_by_admission(
                     symbol, active_orders,
                     event_received_at_ms=book.received_at_ms,
+                    **({"observed_entries": observed_entries} if observed_entries is not None else {}),
                 )
             if order.order_id.value in fenced_entry_ids:
                 continue
@@ -2297,9 +2304,39 @@ class PaperRuntime:
             )
             if result is not None and result.apply_result is ExecutionApplyResult.APPLIED:
                 applied += 1
+                if observed_entries is not None:
+                    self._observe_mirror_first_fill(
+                        observed_entries.get(order.order_id.value), order, book, result, match_event_id,
+                    )
         return applied
 
-    def _robot_linked_entry_limits(self, symbol: Symbol) -> dict[str, object]:
+    def _observe_mirror_first_fill(self, candidate, order, book, result, match_event_id) -> None:
+        """Best effort only; never await diagnostics or change a trading result."""
+        try:
+            facts = first_fill_receipt(candidate, order, book, result, match_event_id)
+            if facts is None:
+                return
+            candidate_id = candidate.candidate_id
+            symbol = order.symbol.value
+            directory = self._robot_incident_dir / "liquidity_shield"
+            def write():
+                if not record_robot_incident(
+                    incident_type="MIRROR_LIQUIDITY_OBSERVATION",
+                    stage="first_entry_fill", reason_code=facts["classification"],
+                    symbol=symbol, pattern="MIRROR", candidate_id=candidate_id,
+                    facts=facts, incident_dir=directory,
+                    timestamp_ms=facts["executed_at_ms"],
+                ):
+                    raise RuntimeError("liquidity observation write failed")
+            submit = getattr(self, "_diagnostic_submit", None) or _DIAGNOSTICS_WRITER.submit
+            submit(write)
+        except Exception:
+            # Missing receipts are UNKNOWN when joined to the execution denominator.
+            pass
+
+    def _robot_linked_entry_limits(
+        self, symbol: Symbol, *, observed_entries: dict | None = None,
+    ) -> dict[str, object]:
         """ENTRY LIMIT id -> admission stamp, for live Robot candidates on ``symbol``.
 
         The stamp is the runtime-state version in which the monitor last
@@ -2322,6 +2359,10 @@ class PaperRuntime:
                 order_id = execution.get("limit_order_id")
                 if isinstance(order_id, str) and order_id.strip():
                     linked[order_id.strip()] = stamp
+                    if observed_entries is not None:
+                        key = order_id.strip()
+                        # Do not attest ownership if multiple candidates claim this order.
+                        observed_entries[key] = None if key in observed_entries else candidate
                 continue
             if (
                 phase != "BOX_ENTRY_READY"
@@ -2352,6 +2393,7 @@ class PaperRuntime:
 
     def _robot_entry_limit_ids_fenced_by_admission(
         self, symbol: Symbol, active_orders, *, event_received_at_ms: int | None = None,
+        observed_entries: dict | None = None,
     ) -> frozenset[str]:
         """Robot ENTRY LIMIT ids that must not fill on this book event (#608).
 
@@ -2372,7 +2414,9 @@ class PaperRuntime:
         EXIT/TAKE LIMITs, STOP/TAKE protection and non-Robot LIMITs are never listed.
         """
         robot_entries = self.store.load_active_robot_entry_orders(self._account_id, symbol)
-        linked = self._robot_linked_entry_limits(symbol)
+        linked = self._robot_linked_entry_limits(
+            symbol, **({"observed_entries": observed_entries} if observed_entries is not None else {}),
+        )
         if not robot_entries and not linked:
             return frozenset()
         state = self.store.get_robot_runtime_state(self._paper_account_id)
