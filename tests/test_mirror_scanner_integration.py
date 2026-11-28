@@ -728,6 +728,60 @@ def test_wedge_chart_retains_original_counterpart_without_registering_it(
     assert all(row["open_time_ms"] <= 30 * M for row in chart["geometry_candles"])
 
 
+@pytest.mark.parametrize("selected_side", ["upper", "lower"])
+def test_triangle_chart_preserves_exact_pair_after_opposite_alias(selected_side, fixed_levels):
+    from mirror_levels.levels import LevelRegistry
+
+    source_frame = frame(flat_bars(30))
+    geometry = {
+        "upper_line": {"anchor_index": 0, "second_index": 15,
+                       "slope": -0.02, "intercept": 104.0},
+        "lower_line": {"anchor_index": 1, "second_index": 16,
+                       "slope": 0.02, "intercept": 96.0},
+        "end_index": 16,
+    }
+    levels = [lv for lv in fixed_levels["original"](
+        "TESTUSDT", "1", source_frame,
+        wedge_result={"pattern": "Triangle Compression", "geometry": geometry,
+                      "scanner_formation_id": "original"})
+        if lv.pattern == "Triangle Compression"]
+    assert len(levels) == 2
+    assert all(ms.mirror_level_allowed(lv) for lv in levels)
+    selected = next(lv for lv in levels if lv.side == selected_side)
+    opposite = next(lv for lv in levels if lv.side != selected_side)
+
+    # The other side already has a near-identical registered primary from
+    # a distinct formation. Normal registry reconciliation must not change.
+    earlier = line_level(
+        symbol="TESTUSDT", timeframe="1", pattern="Triangle Compression",
+        side=opposite.side, first=(opposite.anchors[0][0], opposite.anchors[0][1] + 0.01),
+        second=(opposite.anchors[1][0], opposite.anchors[1][1] + 0.01),
+        confirmed_at_ms=29*M,
+        provenance={"parent_formation_id": "earlier", "decision_index": 28})
+    registry = LevelRegistry()
+    registry.add(earlier)
+    for lv in levels:
+        registry.add(lv, merge_tolerance=0.05, prefer_existing=True)
+    assert set(registry.levels) == {earlier.level_id, selected.level_id}
+    assert registry.get(opposite.level_id) == earlier
+    registry = LevelRegistry.from_dict(registry.to_dict())
+
+    # Even if the selected level also has an alias from that earlier
+    # formation, the image must never borrow its unrelated opposite ray.
+    record = {"sources": [ms._source_entry(selected), ms._source_entry(earlier)],
+              "naked_retest": {"breakout": {"open_time_ms": 31*M}}}
+    rows = ms.closed_rows(frame(flat_bars(33)).iloc[:-1], "1")
+    chart = ms._frozen_event_chart("TESTUSDT", "1", rows, registry,
+                                   selected.level_id, record, "breakout")
+    assert {lv["level_id"] for lv in chart["levels"]} == {selected.level_id, opposite.level_id}
+    assert [lv["level_id"] for lv in chart["levels"] if lv["selected"]] == [selected.level_id]
+    visual, = [lv for lv in chart["levels"] if not lv["selected"]]
+    assert visual == {**selected.provenance["chart_only_counterpart"], "selected": False}
+    assert visual["anchors"] == opposite.to_dict()["anchors"]
+    assert all(row["open_time_ms"] <= 31*M for row in chart["geometry_candles"])
+    assert set(registry.levels) == {earlier.level_id, selected.level_id}
+
+
 def test_legacy_engine_wedge_without_end_cannot_prove_freshness():
     level = line_level(symbol="TESTUSDT", timeframe="1",
                        pattern="Falling Wedge", side="upper",
