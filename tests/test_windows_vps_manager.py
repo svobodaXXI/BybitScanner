@@ -623,6 +623,50 @@ class TestWindowsVpsManager(unittest.TestCase):
         self.assertTrue(all(call.args[0] == command for call in run.call_args_list))
         self.assertNotIn(" submit ", " ".join(map(str, run.call_args_list)))
 
+    def test_gui_watcher_preserves_lost_unit_receipt_instead_of_stale_running(self):
+        req = "a" * 32
+        command = ["ssh", "status-only"]
+        running = subprocess.CompletedProcess(
+            command, 3, "REQUEST_ID=" + req + "\nSTATUS=RUNNING\n", "")
+        for receipt in (
+            "STATUS=UNPROVEN REQUEST_ID=" + req + "\n"
+            "REQUEST_INTENT=RECORDED\nINTENT_ACTION=update-and-start\n"
+            "INTENT_TARGET_SHA=" + "b" * 40 + "\n"
+            "RECOVERY_BOUNDARY=DISPATCH_UNPROVEN; no retry\n",
+            "REQUEST_ID=" + req + "\nSTATUS=UNPROVEN\n",
+        ):
+            with self.subTest(receipt=receipt):
+                unknown = subprocess.CompletedProcess(command, 2, receipt, "")
+                run = Mock(side_effect=[running, unknown, unknown, unknown])
+                state, details = watch_owner_request(
+                    command, req, initially_submitted=True, run=run,
+                    sleep=lambda _: None)
+                self.assertEqual(state, "submitted")  # accepted, outcome unknown
+                self.assertIn(receipt.strip(), details)
+                self.assertNotIn("STATUS=RUNNING", details)
+                self.assertIn("STATUS_UNPROVEN", details)
+                self.assertEqual(run.call_count, 4)
+                self.assertTrue(all(call.args[0] == command for call in run.call_args_list))
+
+    def test_gui_watcher_does_not_preserve_unknown_receipt_for_other_uuid(self):
+        req = "a" * 32
+        command = ["ssh", "status-only"]
+        for receipt in (
+            "STATUS=UNPROVEN REQUEST_ID=" + "c" * 32 + "\n",
+            "REQUEST_ID=" + "c" * 32 + "\nSTATUS=UNPROVEN\n",
+            "STATUS=UNPROVEN REQUEST_ID=" + req + "\nREQUEST_ID=" + "c" * 32 + "\n",
+            "STATUS=UNPROVEN REQUEST_ID=" + req + "\nSTATUS=FINISHED_OK\n",
+        ):
+            with self.subTest(receipt=receipt):
+                run = Mock(return_value=subprocess.CompletedProcess(
+                    command, 2, receipt + "REQUEST_INTENT=RECORDED\n", ""))
+                state, details = watch_owner_request(
+                    command, req, initially_submitted=False, run=run,
+                    sleep=lambda _: None)
+                self.assertEqual(state, "unproven")
+                self.assertNotIn("REQUEST_INTENT=RECORDED", details)
+                self.assertEqual(run.call_count, 3)
+
     def test_gui_watcher_unknown_submission_not_upgraded_to_success(self):
         req = "b" * 32
         command = ["ssh", "status-only"]
