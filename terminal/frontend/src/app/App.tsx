@@ -346,7 +346,7 @@ export function App() {
       });
     });
     return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
-  }, [mode, timeframe, market, coldOutput]);
+  }, [mode, timeframe, tradingSymbol, market.workspace?.generation, market.workspace?.interval, market.workspace?.state, market.source, market.candles.length > 0, coldOutput]);
   // Observe the already-accepted market snapshot, not an unvalidated socket event.
   useEffect(() => marketDataStore.subscribe(() => {
     const timing = navigationTiming.current;
