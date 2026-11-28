@@ -473,3 +473,45 @@ def test_mirror_old_source_never_accepts_conflicting_or_invented_bars():
     # candles, never invent the missing pivot or silently drop saved context.
     truncated = snapshot["geometry_candles"][-125:]
     assert _visible_event_candles({**snapshot, "geometry_candles": truncated}) is truncated
+
+
+@pytest.mark.parametrize("missing_side", ["upper", "lower"])
+def test_missing_second_anchor_marks_mirror_contour_incomplete(tmp_path, monkeypatch, missing_side):
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+    from mirror_event_chart import render_mirror_chart
+
+    snapshot = _old_mirror_source_chart()
+    history = snapshot["geometry_candles"]
+    snapshot.update(source="pattern_boundary", pattern="Triangle Compression")
+
+    def level(side, second_index, price, slope):
+        t1, t2 = history[0]["open_time_ms"], history[second_index]["open_time_ms"]
+        return {"level_id": side, "side": side, "selected": side == "upper",
+                "source": "pattern_boundary", "pattern": snapshot["pattern"],
+                "anchors": [[t1, price], [t2, price + slope * (t2 - t1)]],
+                "boundary": {"anchor_time_ms": t1, "anchor_price": price,
+                             "slope_per_ms": slope}}
+
+    snapshot["levels"] = [level("upper", 20, 1.15, -1e-10),
+                          level("lower", 30, 0.95, 1e-10)]
+    captures = []
+    original_save = Figure.savefig
+
+    def inspect_save(fig, *args, **kwargs):
+        captures.append([t.get_text() for t in fig.axes[0].texts])
+        return original_save(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", inspect_save)
+    render_mirror_chart(snapshot, tmp_path / "complete-two-anchor.png")
+    assert not any("Контур паттерна неполон" in s for s in captures[-1])
+
+    # A hole in the frozen window removes only the second contact of one
+    # boundary. Both first contacts and the event remain exact and visible.
+    missing = 20 if missing_side == "upper" else 30
+    retained = [bar for i, bar in enumerate(history) if i != missing]
+    snapshot.update(geometry_candles=retained, candles=retained[-120:])
+    render_mirror_chart(snapshot, tmp_path / "missing-second-anchor.png")
+    assert any("Контур паттерна неполон" in s for s in captures[-1])
+    assert any("недостаточно доказательств" in s for s in captures[-1])
+    assert any("Исходная опора:" in s for s in captures[-1])
