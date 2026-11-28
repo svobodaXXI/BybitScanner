@@ -753,6 +753,9 @@ try {
       boundaries: [{ boundary_id: "lower", kind: "segment", anchors: [
         { bar_open_time_ms: t, price: 99 },
         { bar_open_time_ms: t + 300000, price: 100 },
+      ] }, { boundary_id: "box_fibonacci", kind: "fibonacci", anchors: [
+        { bar_open_time_ms: t, price: 99 },
+        { bar_open_time_ms: t + 300000, price: 100 },
       ] }],
     },
   };
@@ -832,6 +835,7 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "0");
   assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-original-geometry"), "0");
+  assert.equal(await page.locator('[data-paper-fibonacci-count="1"]').count(), 0);
   await page.waitForFunction(() => !document.querySelector('[aria-label="Хронология PAPER и D2"]'));
   assert.equal(await factualJournal.count(), 0, "no future PAPER fill or D2 observation leaks on rewind");
   assert.doesNotMatch(await factNote.innerText(), /Falling Wedge/);
@@ -840,6 +844,8 @@ try {
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "2");
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visibleOriginalGeometry === "1");
+  await page.waitForFunction(() =>
+    document.querySelector(".replay-drawing-layer")?.dataset.paperFibonacciCount === "1");
   assert.match(await factualJournal.innerText(), /RISK_OK/);
   assert.equal(await rows.count(), 4, "factual events reappear only after the original candle closes");
   await page.getByRole("button", { name: "Пауза", exact: true }).click();

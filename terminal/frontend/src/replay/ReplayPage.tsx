@@ -10,7 +10,7 @@ import {
 } from "./replayModel";
 import { visibleExecutionMarkers, TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR } from "./executionMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { rayEndPoint } from "../chart/drawingGeometry";
@@ -110,6 +110,9 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   const displayCandles = useMemo(() => timeframe === "1h"
     ? completeHourlyCandles(shown.candles) : shown.candles, [shown.candles, timeframe]);
   const pricePrecision = useMemo(() => replayPricePrecision(shown.candles), [shown.candles]);
+  const paperFibonacci = useMemo(() => visiblePaperFibonacci(
+    paperFacts, paperOverlay, shown.lastTimeMs,
+  ), [paperFacts, paperOverlay, shown.lastTimeMs]);
   // Build a frozen visual-only record once per archive. Each already
   // revealed provisional line persists as drawn; rewinding masks its future.
   const earlyTimeline = useMemo(() => earlyGeometryTimeline(document), [document]);
@@ -345,6 +348,8 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         }));
         if (latest) overlays.push({ boundary: latest.previous_boundary, dashed: true });
         for (const { boundary, dashed } of overlays) {
+          // Native Fibonacci belongs to DrawingOverlay, never the ray painter.
+          if (boundary.kind === "fibonacci") continue;
           const first = boundary.anchors[0];
           const last = boundary.anchors[boundary.anchors.length - 1];
           const startAt = boundary.kind === "horizontal"
@@ -390,24 +395,15 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
           const logical = chartLogicalAtTime(at, displayCandles);
           return logical === null ? null : api.timeScale().logicalToCoordinate(logical as Logical);
         };
-        const xa = xAt(boxPlan.a_time_ms), xb = xAt(boxPlan.b_time_ms);
-        const ya = candleSeries.priceToCoordinate(Number(boxPlan.anchors.a_price));
-        const yb = candleSeries.priceToCoordinate(Number(boxPlan.anchors.b_price));
+        const xb = xAt(boxPlan.b_time_ms);
         context.strokeStyle = "#d08cf0";
         context.fillStyle = "#d08cf0";
         context.lineWidth = 1.25;
         context.font = "11px sans-serif";
         context.setLineDash([3, 4]);
-        if (xa !== null && xb !== null && ya !== null && yb !== null) {
-          context.beginPath(); context.moveTo(xa, ya); context.lineTo(xb, yb); context.stroke();
-          context.fillText("A", xa + 4, ya - 4); context.fillText("B", xb + 4, yb - 4);
-          paintedBoxPlan++;
-        }
-        const levels: [string, string][] = [
-          ["F1.0", boxPlan.fibonacci.f1], ["F1.618", boxPlan.fibonacci.f1618],
-          ["F2.618", boxPlan.fibonacci.f2618],
-          ...boxPlan.limit_prices.map((price, i): [string, string] => ["P" + (i + 1), price]),
-        ];
+        // These are the actual frozen planned entry prices, not Fibonacci
+        // coefficients. Keep them separate from the native shared grid.
+        const levels = boxPlan.limit_prices.map((price, i): [string, string] => ["P" + (i + 1), price]);
         if (xb !== null) for (const [label, price] of levels) {
           const y = candleSeries.priceToCoordinate(Number(price));
           if (y === null || xb >= priceWidth) continue;
@@ -599,8 +595,9 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
           aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-visible-original-geometry="0" data-visible-observations="0" data-visible-blue-risk="0" />
         {pricePaneHeight > 0 && displayCandles.length > 0 &&
           <div className={`replay-drawing-layer tool-${drawingTool}`} style={{ height: pricePaneHeight }}
-            data-drawing-count={drawings.length}>
-            <DrawingOverlay drawings={drawings} selectedId={selectedId} tool={drawingTool}
+            data-drawing-count={drawings.length} data-paper-fibonacci-count={paperFibonacci.length}>
+            <DrawingOverlay drawings={drawings} referenceDrawings={paperFibonacci}
+              priceFormatter={price => price.toFixed(pricePrecision)} selectedId={selectedId} tool={drawingTool}
               magnet={false} candles={[]} coordinates={drawingCoordinates}
               onCommit={onDrawingsChange} onSelect={onSelectDrawing}
               onDrawingGesture={onDrawingGesture} onDrawingComplete={() => {}} />
@@ -1461,7 +1458,7 @@ export function ReplayPage() {
           ? `; ещё ${paperFacts.execution_allocations.length - 8} исполнений в исходном JSON` : ""}
         {" · "}CLOSE не доказывает STOP или TAKE: причина закрытия отсутствует в экспорте.
         {" · "}JSON без криптографической подписи; не виртуальные сделки и не решения Robot.
-        {paperFacts.box_plan_geometry && " · Лиловые A/B, F1.0/F1.618/F2.618 и P1–P4: сохранённый план Box (не архив Telegram, не фактические исполнения)"} 
+        {paperFacts.box_plan_geometry && " · Fibonacci из проверенных A/B, P1–P4 — сохранённый план Box (не архив Telegram, не фактические исполнения). Если уровни противоречат анкерам, сетка не рисуется"} 
         {paperSetupContext && (
           paperSetupContext.status !== "EXACT_D2_LINK"
             ? " · D2: нет подтверждённой связи с исходным setup" +

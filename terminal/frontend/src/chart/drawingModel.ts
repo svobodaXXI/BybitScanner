@@ -1,4 +1,5 @@
 export const DRAWING_SCHEMA_VERSION = 1;
+export const DEFAULT_DRAWING_STYLE = { color: "#e0b45b", lineWidth: 1.5 } as const;
 export const FIBONACCI_LEVELS = [
   0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236,
 ] as const;
@@ -49,7 +50,7 @@ export const createDrawing = (
     `drawing-${Date.now()}-${Math.random()}`,
   type,
   anchors: [anchor],
-  style: { color: "#e0b45b", lineWidth: 1.5 },
+  style: { ...DEFAULT_DRAWING_STYLE },
   locked: false,
   hidden: false,
 });
@@ -127,7 +128,7 @@ export function originalEditableDrawings(reference: readonly DrawingObject[]): D
     ...drawing,
     id: `editable:${drawing.id}`,
     anchors: drawing.anchors.map((anchor) => ({ ...anchor })),
-    style: { color: "#e0b45b", lineWidth: 1.5 },
+    style: { ...DEFAULT_DRAWING_STYLE },
     locked: false,
     hidden: false,
     referenceStroke: undefined,
