@@ -120,7 +120,9 @@ def observe(fetch=_get) -> dict:
     incident = (result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
                 or (count is not None and count > 0 and protection != "REPORTED_COVERED")
                 or result["telegram"] == "UNAVAILABLE")
-    result["assessment"] = "UNKNOWN" if uncertain else "ATTENTION" if incident else "OBSERVED"
+    # A known incident remains actionable even if another source is unknown.
+    # The individual fields still disclose exactly which evidence is missing.
+    result["assessment"] = "ATTENTION" if incident else "UNKNOWN" if uncertain else "OBSERVED"
     return result
 
 

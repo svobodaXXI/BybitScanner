@@ -89,6 +89,36 @@ def test_partial_backend_observation_preserves_independent_fields(endpoint, unkn
     assert _safe_snapshot(result) == result
 
 
+@pytest.mark.parametrize("incident,unknown_endpoint", [
+    ("recovery", "/api/scanner/status"),
+    ("protection", "/api/robot/autopilot"),
+    ("telegram", "/api/open-positions"),
+])
+def test_known_incident_not_masked_by_independent_unknown(incident, unknown_endpoint):
+    source = status_payload(robot="READY")
+    if incident == "recovery":
+        source[BACKEND + "/api/robot/state"]["recovery_status"] = "RECONCILIATION_REQUIRED"
+    elif incident == "protection":
+        source[BACKEND + "/api/robot/protection-health"]["healthy"] = False
+    else:
+        source.pop(TELEGRAM + "/health")
+    source.pop(BACKEND + unknown_endpoint)
+
+    result = observe(lambda url: source[url])
+    assert result["assessment"] == "ATTENTION"
+    assert result["backend"] == "REACHABLE"
+    if incident == "recovery":
+        assert result["recovery"] == "RECONCILIATION_REQUIRED"
+        assert result["scanner"] == "UNKNOWN"
+    elif incident == "protection":
+        assert result["coverage"] == "REPORTED_MISSING"
+        assert result["autopilot"] == "UNKNOWN"
+    else:
+        assert result["telegram"] == "UNAVAILABLE"
+        assert result["position_count"] is None
+        assert result["coverage"] == "UNKNOWN"
+
+
 def test_malformed_positions_never_imply_flat_or_lose_backend_identity():
     source = status_payload(robot="READY")
     source[BACKEND + "/api/open-positions"] = {"positions": [{}]}
