@@ -398,7 +398,11 @@ def test_issuer_rejects_invalid_authorization_header(monkeypatch, token):
 
 @pytest.mark.parametrize("defect", [None, "disabled", "missing_receipt", "wrong_predecessor",
                                     "changed_unit", "wrong_installed_bytes", "unprotected_pin",
-                                    "missing_journal"])
+                                    "missing_journal", "deferred", "deferred_missing_phase",
+                                    "deferred_wrong_predecessor", "deferred_untrusted",
+                                    "deferred_conflicting", "deferred_wrong_target",
+                                    "deferred_changed_unit", "deferred_missing_journal",
+                                    "deferred_missing_intent", "deferred_unpinned_reader"])
 def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, context, defect):
     import os
     from tools import github_diagnostic_runtime as runtime
@@ -422,7 +426,8 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
     config_path.chmod(0o600)
     before_config = config_path.read_bytes()
     blobs = {}
-    for name in (*runtime.PINNED, "terminal/runtime/paper_http_server.py"):
+    for name in (*runtime.PINNED, "terminal/runtime/paper_http_server.py",
+                 "tools/paper_maintenance.py"):
         file = root / name
         file.parent.mkdir(parents=True, exist_ok=True)
         data = name.encode("ascii")
@@ -443,7 +448,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
     (transactions / ".release.lock").touch(mode=0o600)
     if defect == "wrong_predecessor":
         previous["build_sha"] = "e" * 40
-    if defect == "changed_unit":
+    if defect in ("changed_unit", "deferred_changed_unit"):
         previous["blobs"]["deploy/systemd/" + runtime.NAMES[0]] = "f" * 40
     for name, data in (("old.json", previous), ("target.json", target_manifest)):
         file = transaction / name
@@ -452,19 +457,33 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
     intent = transactions / (".stop-invoked-" + target)
     intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
     intent.chmod(0o600)
-    if defect != "missing_receipt":
+    exceptional = bool(defect and defect.startswith("deferred"))
+    if defect != "missing_receipt" and (not exceptional or defect == "deferred_conflicting"):
         receipt = transactions / (".stop-confirmed-" + target)
         receipt.write_bytes(f"CANONICAL_ALL_STOP_CONFIRMED:{old}:{target}\n".encode("ascii"))
         receipt.chmod(0o600)
+    if exceptional:
+        for phase in ("deferred", "continuation-invoked", "completed"):
+            if defect == "deferred_missing_phase" and phase == "continuation-invoked":
+                continue
+            path = transactions / (".known-natural-drain-" + phase + "-" + target)
+            predecessor = "e" * 40 if defect == "deferred_wrong_predecessor" else old
+            successor = "f" * 40 if defect == "deferred_wrong_target" else target
+            path.write_bytes(f"KNOWN_NATURAL_DRAIN:{phase}:{predecessor}:{successor}\n".encode("ascii"))
+            path.chmod(0o666 if defect == "deferred_untrusted" and phase == "completed" else 0o600)
+        if defect == "deferred_missing_intent":
+            intent.unlink()
+        if defect == "deferred_unpinned_reader":
+            (root / "tools/paper_maintenance.py").chmod(0o664)
     if defect == "wrong_installed_bytes":
         (root / "terminal/runtime/paper_http_server.py").write_bytes(b"changed")
     if defect == "unprotected_pin":
         (root / runtime.PINNED[0]).chmod(0o664)
-    if defect == "missing_journal":
+    if defect in ("missing_journal", "deferred_missing_journal"):
         journal.path.unlink()
     kw = dict(root=root, manifest_path=manifest_path, transactions=transactions,
               config_dir=config_dir, state_dir=state_dir, unit_dir=unit_dir, uid=os.geteuid())
-    if defect is None:
+    if defect in (None, "deferred"):
         assert runtime.carry_forward_pin(**kw) == "ADVANCED"
         assert json.loads(config_path.read_bytes()) == {**config, "release_sha": target}
         assert config_path.stat().st_mode & 0o777 == 0o600
@@ -476,7 +495,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         with pytest.raises((ValueError, OSError)):
             runtime.carry_forward_pin(**kw)
         assert config_path.read_bytes() == before_config
-    if defect == "missing_journal":
+    if defect in ("missing_journal", "deferred_missing_journal"):
         assert not journal.path.exists()
     else:
         assert journal.path.read_bytes() == before_journal
