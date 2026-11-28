@@ -449,9 +449,10 @@ class PatternFlowObserver:
             )
             if box_epoch is not None:
                 context = subscribe(symbol, capture_book=True)
-                if context is not None and getattr(context, "capture_book", False):
+                if context is not None:
                     self._flow_probe_symbol = symbol
-                    self._save_box_capture(chosen, box_epoch, context)
+                    if getattr(context, "capture_book", False):
+                        self._save_box_capture(chosen, box_epoch, context)
                 return
             context = subscribe(symbol, capture_book=True) if capture else subscribe(symbol)
             if (capture and self._capture_only and context is not None
@@ -467,7 +468,8 @@ class PatternFlowObserver:
                     self._save_wedge_capture(chosen, context)
 
     @staticmethod
-    def _passive_receipt(symbol: str, snapshot: dict | None) -> dict | None:
+    def _passive_receipt(symbol: str, snapshot: dict | None, *,
+                         require_trade_bracket: bool = True) -> dict | None:
         """Describe the locally retained interval, never exchange completeness."""
         if snapshot is None:
             return None
@@ -496,14 +498,16 @@ class PatternFlowObserver:
         # Retained prints must bracket the interval; Bybit cross-sequences
         # are not gap-free print counters. REST parity remains independent.
         prints = tape["prints"]
-        if (any(type(p.received_at_ms) is not int or p.timestamp_ms > p.received_at_ms
-                for p in prints)
-                or prints[0].received_at_ms > frames[0][0]
-                or prints[-1].received_at_ms < frames[-1][0]):
+        if any(type(p.received_at_ms) is not int or p.timestamp_ms > p.received_at_ms
+               for p in prints):
+            return None
+        bracketed = (prints[0].received_at_ms <= frames[0][0]
+                     and prints[-1].received_at_ms >= frames[-1][0])
+        if require_trade_bracket and not bracketed:
             return None
         return {"subscription_acks": acks, "trade_generation": tape["generation"],
-                "book_update_ids_contiguous": True, "trade_interval_bracketed": True,
-                "trade_bracket": [asdict(prints[0]), asdict(prints[-1])],
+                "book_update_ids_contiguous": True, "trade_interval_bracketed": bracketed,
+                "trade_bracket": [asdict(prints[0]), asdict(prints[-1])] if bracketed else None,
                 "public_trade_completeness": "UNPROVEN"}
 
     def _save_box_capture(self, record, ready_epoch: int, context) -> None:
@@ -539,7 +543,8 @@ class PatternFlowObserver:
                 return
             prefix = frames[:cutoff + 1]
             receipt = self._passive_receipt(record.symbol.value,
-                                            dict(snapshot, book_frames=prefix))
+                                            dict(snapshot, book_frames=prefix),
+                                            require_trade_bracket=False)
             if receipt is None:
                 return
             now = self._clock()
