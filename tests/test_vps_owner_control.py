@@ -323,6 +323,32 @@ class OwnerControlTests(unittest.TestCase):
             stage.assert_not_called()
         self.assertFalse(any(cmd[0] == "systemd-run" for cmd in calls))
 
+    def test_ambiguous_systemd_probe_never_reserves_or_dispatches(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        description = f"BybitScanner update {SHA} origin=win-pc"
+        for output in (
+            "LoadState=loaded\nLoadState=not-found\n",
+            "LoadState=not-found\nLoadState=not-found\n",
+            f"LoadState=loaded\nDescription=foreign\nDescription={description}\n",
+            f"LoadState=not-found\nDescription=foreign\nDescription={description}\n",
+        ):
+            with self.subTest(output=output):
+                calls = []
+
+                def run(cmd, **_kw):
+                    calls.append(cmd[0])
+                    return completed(cmd, out=output)
+
+                with (patch.object(control, "_reserve_request_intent") as reserve,
+                      redirect_stdout(StringIO()) as reply):
+                    rc = control.submit("update", SHA, R, "win-pc", run=run, uid=0)
+                self.assertEqual(rc, 2)
+                self.assertIn("SUBMISSION=UNPROVEN REQUEST_ID=" + R, reply.getvalue())
+                reserve.assert_not_called()
+                self.assertEqual(calls, ["systemctl"])
+
     def test_unknown_submission_is_never_automatically_replayed(self):
         calls = []
 

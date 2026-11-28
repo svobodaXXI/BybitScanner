@@ -4,6 +4,8 @@
  */
 import type { ReplayCandle, ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol } from "./runSetup";
+import { DEFAULT_DRAWING_STYLE, fibonacciPrices, type DrawingObject } from "../chart/drawingModel";
+import { timeToDrawingLogical } from "./replayDrawingCoordinates";
 
 export type PaperAllocation = {
   execution_id: string;
@@ -29,7 +31,7 @@ export type D2DecisionObservation = {
 };
 export type OriginalBoundary = {
   boundary_id: string;
-  kind: "ray" | "segment" | "horizontal" | "horizontal-ray";
+  kind: "ray" | "segment" | "horizontal" | "horizontal-ray" | "fibonacci";
   anchors: { bar_open_time_ms: number; price: number }[];
 };
 export type PaperOriginalGeometry = {
@@ -196,7 +198,7 @@ function parseOriginalGeometry(
     barTimes.add(stamp);
   }
   const allowed: Record<string, number> = {
-    ray: 2, segment: 2, horizontal: 1, "horizontal-ray": 1,
+    ray: 2, segment: 2, horizontal: 1, "horizontal-ray": 1, fibonacci: 2,
   };
   const ids = new Set<string>();
   const boundaries: OriginalBoundary[] = [];
@@ -437,6 +439,41 @@ export function visibleBoxPlan(facts: PaperEpisodeFacts | null, overlay: PaperOv
   const plan = facts?.box_plan_geometry;
   return overlay.status === "MATCHED" && plan && at !== null && at >= plan.decision_time_ms
     ? plan : undefined;
+}
+
+/** Adapt immutable native Fibonacci anchors to the existing drawing tool.
+ * Historical plan fallback is explicitly not an original signal. Verify its
+ * three recorded levels against the shared visual model before drawing it.
+ * Never use a later candle or an editable drawing as a source of evidence.
+ */
+export function visiblePaperFibonacci(
+  facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null,
+): DrawingObject[] {
+  if (!facts || overlay.status !== "MATCHED" || at === null) return [];
+  const original = facts.candidate_geometry?.geometry ??
+    (facts.setup_context?.status === "EXACT_D2_LINK" ? facts.setup_context.original_geometry : undefined);
+  const drawing = (id: string, anchors: OriginalBoundary["anchors"]): DrawingObject => ({
+    id, type: "fibonacci", locked: true, hidden: false,
+    anchors: anchors.map(a => ({ logical: timeToDrawingLogical(a.bar_open_time_ms), price: a.price })),
+    style: { ...DEFAULT_DRAWING_STYLE }, referenceStroke: "solid", referenceExtendRight: true,
+  });
+  if (original) return at < original.sent_at_ms ? [] : original.boundaries
+    .filter(b => b.kind === "fibonacci" && b.anchors[1].bar_open_time_ms <= at)
+    .map(b => drawing("paper-original:" + b.boundary_id, b.anchors));
+  const plan = visibleBoxPlan(facts, overlay, at);
+  if (!plan) return [];
+  const first = Number(plan.anchors.a_price), second = Number(plan.anchors.b_price);
+  const recorded = new Map([[1, Number(plan.fibonacci.f1)],
+    [1.618, Number(plan.fibonacci.f1618)], [2.618, Number(plan.fibonacci.f2618)]]);
+  if (!fibonacciPrices(first, second).every(({level, price}) => {
+    const expected = recorded.get(level);
+    return expected === undefined || (Number.isFinite(price) && Number.isFinite(expected)
+      && Math.abs(price - expected) <= 1e-8 * Math.max(Math.abs(price), Math.abs(expected)));
+  })) return [];
+  return [drawing("paper-saved-box-plan", [
+    {bar_open_time_ms: plan.a_time_ms, price: first},
+    {bar_open_time_ms: plan.b_time_ms, price: second},
+  ])];
 }
 
 /** Own immutable facts only; no remote requests, persistence or exchange access. */
