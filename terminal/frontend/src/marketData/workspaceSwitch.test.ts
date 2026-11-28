@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { requestWorkspaceActivation, matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming } from "./workspaceSwitch";
+import { requestWorkspaceActivation, matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming, matchesColdLaunchSnapshot, coldLaunchTimingText, type ColdLaunchTiming } from "./workspaceSwitch";
 import type { MarketDataSnapshot } from "../contracts/marketData";
 
 describe("transactional Workspace activation", () => {
@@ -60,6 +60,26 @@ describe("MAIN position navigation timing", () => {
     expect(matchesNavigationSnapshot(timing, { ...snapshot, candles: [] })).toBe(false);
     expect(matchesNavigationSnapshot({ ...timing, ack: undefined }, snapshot)).toBe(false);
   });
+  it("cold launch measures only ready, matching target data with a proven activation state", () => {
+    const cold: ColdLaunchTiming = {
+      symbol: "ETHUSDT", interval: "1", mode: "AUTOPILOT",
+      bootAt: 600, responseAt: 100, activation: "ack",
+      requestAt: 800, ackAt: 1200, generation: 8,
+    };
+    expect(matchesColdLaunchSnapshot(cold, snapshot)).toBe(true);
+    expect(matchesColdLaunchSnapshot({ ...cold, activation: "pending" }, snapshot)).toBe(false);
+    expect(matchesColdLaunchSnapshot({ ...cold, activation: "failed" }, snapshot)).toBe(false);
+    expect(matchesColdLaunchSnapshot({ ...cold, activation: "not-required" }, snapshot)).toBe(true);
+    expect(matchesColdLaunchSnapshot(cold, { ...snapshot, workspace: { ...snapshot.workspace!, generation: 7 } })).toBe(false);
+    expect(matchesColdLaunchSnapshot(cold, { ...snapshot, workspace: { ...snapshot.workspace!, interval: "5" } })).toBe(false);
+    expect(matchesColdLaunchSnapshot(cold, { ...snapshot, candles: [] })).toBe(false);
+    expect(coldLaunchTimingText(cold)).toContain("ответ 100 мс · SPA +500 мс · ACK 400 мс");
+    expect(coldLaunchTimingText({ ...cold, snapshotAt: 2000 }, 2100))
+      .toContain("снимок 2000 мс · кадр +100 мс · всего от навигации 2100 мс");
+    expect(coldLaunchTimingText({ ...cold, activation: "not-required", responseAt: null }))
+      .toContain("SPA 600 мс · без смены тикера");
+  });
+
   it("reports stages separately without equating ACK and chart readiness", () => {
     expect(navigationTimingText({ ...timing, ack: undefined })).toContain("ожидание ACK");
     expect(navigationTimingText(timing)).toContain("ACK 1100 мс · ожидание снимка");
