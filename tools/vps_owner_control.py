@@ -32,6 +32,19 @@ def unit_name(request: str) -> str:
     return UNIT_PREFIX + request + ".service"
 
 
+def _parse_systemd_fields(stdout: str) -> dict:
+    """Reject ambiguous properties rather than accepting the last occurrence."""
+    fields = {}
+    for line in stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key in fields:
+            return {}
+        fields[key] = value
+    return fields
+
+
 def _read_owner_fields(request: str, *, run=subprocess.run) -> dict:
     try:
         result = run(
@@ -44,14 +57,7 @@ def _read_owner_fields(request: str, *, run=subprocess.run) -> dict:
         return {}
     if result.returncode != 0:
         return {}
-    fields = {}
-    for line in result.stdout.splitlines():
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        if key in fields:
-            return {}
-        fields[key] = value
+    fields = _parse_systemd_fields(result.stdout)
     return fields if fields.get("LoadState") == "loaded" else {}
 
 
@@ -366,8 +372,7 @@ def submit(action: str, sha: str, request: str, origin: str,
     if probe.returncode != 0:
         print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
         return 2
-    fields = dict(line.split("=", 1) for line in probe.stdout.splitlines()
-                  if "=" in line)
+    fields = _parse_systemd_fields(probe.stdout)
     if fields.get("LoadState") == "loaded":
         if fields.get("Description") != description:
             print("SUBMISSION=BLOCKED_REQUEST_IDENTITY_MISMATCH REQUEST_ID=" + request)
