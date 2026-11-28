@@ -226,6 +226,19 @@ def load_control_anchor_seed(record, *, directory=None):
                         or price != Decimal(str(point["price"]))
                         or price != Decimal(str(bars[index][wick]))):
                     return None
+            # The stored coefficients are later used as the original ray.
+            # Matching archive anchor fields alone does not prove that ray:
+            # rebuild only the mathematical coefficients with the same native
+            # fitter and require exact equality, never repair the source.
+            native = fit_anchor_trendline([
+                {"index": first, "price": line["anchor_price"]},
+                {"index": second, "price": line["second_price"]},
+            ])
+            if native is None or any(
+                type(line[k]) not in (int, float) or line[k] != native[k]
+                for k in ("slope", "intercept")
+            ):
+                return None
             first_indices.append(first)
         if min(first_indices) != start:
             return None
