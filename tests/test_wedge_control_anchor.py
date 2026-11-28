@@ -151,6 +151,22 @@ class WedgeControlAnchorTest(unittest.TestCase):
             self.assertEqual(seed["established_pivots"][-1]["index"], 11)
             self.assertEqual(seed["prefix_as_of_ms"], 5100000)
             self.assertEqual(len(seed["candles"]), 16)
+            # Same archive identity, actual wick contacts and anchor fields,
+            # but a different original ray. No observational seed may escape.
+            for side in ("upper_line", "lower_line"):
+                for field, wrong in (("slope", geometry[side]["slope"] + 0.01),
+                                     ("intercept", geometry[side]["intercept"] + 0.01),
+                                     ("slope", float("nan")),
+                                     ("intercept", float("inf"))):
+                    with self.subTest(side=side, field=field, wrong=wrong):
+                        record.signal_snapshot["geometry"] = dict(
+                            geometry, **{side: dict(geometry[side], **{field: wrong})})
+                        self.assertIsNone(load_control_anchor_seed(record, directory=directory))
+                record.signal_snapshot["geometry"] = dict(
+                    geometry, **{side: {k: v for k, v in geometry[side].items() if k != "slope"}})
+                self.assertIsNone(load_control_anchor_seed(record, directory=directory))
+            record.signal_snapshot["geometry"] = geometry
+            self.assertIsNotNone(load_control_anchor_seed(record, directory=directory))
             record.signal_snapshot["geometry"] = dict(geometry, current_index=16)
             self.assertIsNone(load_control_anchor_seed(record, directory=directory))
             record.signal_snapshot["geometry"] = dict(geometry, start_index=4)
