@@ -103,10 +103,11 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
         }
         # Having two named sides alone does not prove their original pivots
         # survived the immutable OHLC snapshot.
+        retained_times = set(times)
         source_missing = any(
-            level.get("anchors") and
-            min(int(anchor[0]) for anchor in level["anchors"]) not in times
+            int(anchor[0]) not in retained_times
             for level in levels
+            for anchor in level.get("anchors", ())
         )
         incomplete_contour = two_sided and (
             source_sides != {"upper", "lower"} or source_missing)
@@ -158,9 +159,15 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                     transform=ax.transAxes, color="#fbbf24", fontsize=9,
                     bbox={"facecolor": "#111827", "edgecolor": "#fbbf24", "alpha": 0.9})
         event_t = snapshot.get("event_open_time_ms")
+        event_idx = None
         if event_t is not None:
-            event_idx = next((i for i, t in enumerate(times) if t >= int(event_t)), None)
-            if event_idx is not None:
+            # An event belongs to its exact frozen candle, not the next available bar.
+            event_idx = next((i for i, t in enumerate(times) if t == int(event_t)), None)
+            if event_idx is None:
+                ax.text(0.02, 0.18, "Свеча события отсутствует · недостаточно доказательств",
+                        transform=ax.transAxes, color="#fbbf24", fontsize=9,
+                        bbox={"facecolor": "#111827", "edgecolor": "#fbbf24", "alpha": 0.9})
+            else:
                 event_name = ("Первый ретест" if snapshot.get("event_kind") == "first_retest"
                               else "Пробой")
                 ax.axvline(event_idx, color="#e5e7eb", alpha=0.5, linestyle=":", label=event_name)
@@ -272,12 +279,11 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                                    color="#fbbf24" if level.get("selected") else "#60a5fa",
                                    linewidth=1.9 if level.get("selected") else 1.4,
                                    linestyle="-" if level.get("selected") else "--")
-            if event_t is not None:
-                event_focus = next((i for i, t in enumerate(focus_times) if t >= int(event_t)), None)
-                if event_focus is not None:
-                    detail_ax.axvline(event_focus, color="#e5e7eb", alpha=0.5, linestyle=":")
-                    detail_ax.scatter([event_focus], [float(focused[event_focus]["close"])],
-                                      color="white", s=28, marker="o", zorder=6)
+            if event_idx is not None and event_idx >= start:
+                event_focus = event_idx - start
+                detail_ax.axvline(event_focus, color="#e5e7eb", alpha=0.5, linestyle=":")
+                detail_ax.scatter([event_focus], [float(focused[event_focus]["close"])],
+                                  color="white", s=28, marker="o", zorder=6)
             zoom_left = -0.8
             detail_ax.set_xlim(zoom_left, zoom_left + (len(focused) - 1 - zoom_left) / 0.75)
             zoom_ticks = sorted(set([0, len(focused) // 4, len(focused) // 2,
