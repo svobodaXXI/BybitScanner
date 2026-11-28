@@ -5932,7 +5932,13 @@ class SQLiteStore:
                     == "CLOSED_EMERGENCY_PROTECTION_FAILURE"
             )
             if (pending is True or intent is not None) and not confirmed_closed:
-                blocked.append(str(row["candidate_id"]))
+                if not (
+                    row["status"] == "CLOSED" and isinstance(intent, dict)
+                    and self._closed_emergency_intent_terminal_proven(
+                        trading_account_id, symbol, str(row["candidate_id"]), intent,
+                    )
+                ):
+                    blocked.append(str(row["candidate_id"]))
             box_intent = execution.get("box_emergency_close_intent")
             if "box_emergency_close_intent" in execution:
                 if (
@@ -5973,6 +5979,153 @@ class SQLiteStore:
                 )
             blocked.append(str(row["candidate_id"]))
         return tuple(sorted(set(blocked)))
+
+    def _closed_emergency_intent_terminal_proven(
+        self, account: TradingAccountId, symbol: Symbol,
+        candidate_id: str, intent: dict[str, object],
+    ) -> bool:
+        """Retire a derived fence, never the UNKNOWN intent or trade history.
+
+        Narrow PAPER case: one attested entry fill and the exact full-close
+        command's one opposite fill, already recorded as a CLOSED trade.
+        Later unrelated lifecycles must reconcile to the position watermark.
+        No dispatch, repair, admission transition or economic reattribution.
+        """
+        from terminal.application.command_identity import robot_emergency_close_identity
+        from robot_protection import emergency_close_request
+
+        if not self._connection.in_transaction:
+            with self.read_snapshot():
+                return self._closed_emergency_intent_terminal_proven(
+                    account, symbol, candidate_id, intent)
+        candidate = self.get_robot_candidate(candidate_id)
+        if (account.value != "paper" or candidate is None
+                or candidate.trading_account_id != account or candidate.symbol != symbol
+                or candidate.status != "CLOSED"
+                or candidate.signal_snapshot.get("pattern") not in {
+                    "Rising Wedge", "Falling Wedge", "L-shape", "MIRROR"}
+                or candidate.robot_state is None):
+            return False
+        execution = candidate.robot_state.get("execution")
+        if (not isinstance(execution, dict)
+                or execution.get("emergency_close_intent") != intent
+                or execution.get("emergency_close_pending") is not True
+                or intent.get("dispatch_outcome") != "UNKNOWN"
+                or intent.get("account_id") != account.value
+                or intent.get("candidate_id") != candidate_id
+                or intent.get("symbol") != symbol.value):
+            return False
+        attempted = execution.get("emergency_close_attempted_at_ms")
+        direction = intent.get("direction")
+        entry_path = intent.get("entry_path")
+        version = intent.get("entry_position_version")
+        orders = intent.get("entry_order_ids")
+        execs = intent.get("entry_execution_ids")
+        if (direction not in {"LONG", "SHORT"} or entry_path not in {"LIMIT", "MARKET"}
+                or type(attempted) is not int or type(version) is not int or version < 1
+                or not isinstance(orders, list) or len(orders) != 1
+                or not isinstance(execs, list) or len(execs) != 1
+                or any(type(x) is not str or not x for x in orders + execs)):
+            return False
+        try:
+            quantity = Decimal(str(intent["entry_quantity"]))
+            average = Decimal(str(intent["average_entry"]))
+        except (KeyError, ValueError, InvalidOperation, TypeError):
+            return False
+        if not (quantity.is_finite() and average.is_finite() and quantity > 0 and average > 0):
+            return False
+        action = emergency_close_request(candidate_id, symbol.value).client_action_id.value
+        identity = robot_emergency_close_identity(action, symbol.value)
+        if (intent.get("client_action_id") != action
+                or intent.get("command_id") != identity.command_id.value
+                or intent.get("order_link_id") != identity.order_link_id):
+            return False
+        command = self.get_command(identity.command_id)
+        entry_side = OrderSide.BUY if direction == "LONG" else OrderSide.SELL
+        exit_side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
+        if (command is None or command.trading_account_id != account
+                or command.symbol != symbol or command.category is not Category.LINEAR
+                or command.position_idx != 0 or command.command_kind != "create_market"
+                or command.order_link_id != identity.order_link_id
+                or command.current_state is not CommandState.FILLED
+                or command.side is not exit_side or command.exchange_order_id is None
+                or command.normalized_quantity is None
+                or command.normalized_quantity.value != quantity
+                or command.created_at_ms < attempted
+                or command.exchange_order_id.value in orders):
+            return False
+        entry = self.load_executions_for_order(account, OrderId(orders[0]))
+        closing = self.load_executions_for_order(account, command.exchange_order_id)
+        if len(entry) != 1 or len(closing) != 1:
+            return False
+        first, last = entry[0], closing[0]
+        if (first.dedup_key.exec_id.value != execs[0]
+                or first.side is not entry_side or last.side is not exit_side
+                or first.quantity.value != quantity or last.quantity.value != quantity
+                or first.price.value != average
+                or not first.exchange_timestamp_ms <= attempted <= command.created_at_ms
+                        <= last.exchange_timestamp_ms <= command.updated_at_ms
+                or first.exchange_timestamp_ms >= last.exchange_timestamp_ms):
+            return False
+        trade = self.get_robot_trade("robot-trade-" + candidate_id)
+        if (trade is None or trade.candidate_id != candidate_id
+                or trade.trading_account_id != account or trade.symbol != symbol
+                or trade.direction != direction or trade.entry_path != entry_path
+                or trade.pattern != candidate.signal_snapshot.get("pattern")
+                or trade.entry_position_version != version or trade.entry_quantity != quantity
+                or trade.average_entry != average or trade.entry_time_ms != first.exchange_timestamp_ms
+                or trade.exit_time_ms != last.exchange_timestamp_ms
+                or trade.exit_price != last.price.value
+                or trade.exit_reason not in {"MANUAL", "EMERGENCY_CLOSE", "EMERGENCY_PROTECTION_FAILURE"}
+                or trade.fees_costs_usdt != first.fee + last.fee
+                or trade.realized_pnl_usdt != quantity * (
+                    last.price.value - average if direction == "LONG" else average - last.price.value)):
+            return False
+        fills = self.load_executions_for_symbol(account, symbol)
+        if any(f.dedup_key.category is not Category.LINEAR
+               or f.dedup_key.trading_account_id != account or f.symbol != symbol
+               for f in fills):
+            return False
+        if any(a.exchange_timestamp_ms >= b.exchange_timestamp_ms
+               for a, b in zip(fills, fills[1:])):
+            return False
+        def net(items):
+            return sum((f.quantity.value if f.side is OrderSide.BUY else -f.quantity.value
+                        for f in items), Decimal(0))
+        prior = [f for f in fills if f.exchange_timestamp_ms < first.exchange_timestamp_ms]
+        window = [f for f in fills if first.exchange_timestamp_ms <= f.exchange_timestamp_ms
+                  <= last.exchange_timestamp_ms]
+        suffix = [f for f in fills if f.exchange_timestamp_ms > last.exchange_timestamp_ms]
+        if (net(prior) != 0 or window != [first, last]
+                or any(f.order_id.value in orders + [command.exchange_order_id.value] for f in suffix)):
+            return False
+        position = self.get_position_projection(PositionKey(account, Category.LINEAR, symbol, 0))
+        remaining = net(suffix)
+        side = PositionSide.LONG if remaining > 0 else PositionSide.SHORT if remaining < 0 else PositionSide.FLAT
+        if (position is None or position.sync_state != "synced"
+                or position.version != version + 1 + len(suffix)
+                or position.updated_at_ms < (suffix[-1] if suffix else last).exchange_timestamp_ms
+                or position.side is not side or position.quantity.value != abs(remaining)
+                or (remaining == 0 and (position.average_entry is not None
+                                        or position.engaged_notional.value != 0))):
+            return False
+        settled_at = last.exchange_timestamp_ms
+        later_limits = {o.order_id.value for o in self.load_active_paper_limits(account, symbol)
+                        if o.created_at_ms > settled_at and o.order_id.value not in orders}
+        return not (
+            any(c.approved_at_ms is None or c.approved_at_ms <= settled_at
+                for c in self.load_active_robot_candidates_for_symbol(account, symbol))
+            or any(o.order_id.value not in later_limits
+                   for o in self.load_active_paper_limits(account, symbol))
+            or any(oid not in later_limits for oid in self.load_active_robot_entry_orders(account, symbol))
+            or any(c.trading_account_id == account and c.symbol == symbol
+                   and (c.created_at_ms <= settled_at or c.command_id == identity.command_id
+                        or c.order_link_id == identity.order_link_id)
+                   for c in self.load_unfinished_commands())
+            or any(o.symbol == symbol for o in self.load_unresolved_paper_protection_obligations(account))
+            or any(t.symbol == symbol and (t.candidate_id == candidate_id or t.entry_time_ms <= settled_at)
+                   for t in self.load_open_robot_trades(account))
+        )
 
     def _box_emergency_intent_terminal_proven(
         self, account: TradingAccountId, symbol: Symbol,
