@@ -603,3 +603,38 @@ def test_all_frozen_mirror_contacts_are_marked_in_each_visible_panel(tmp_path, m
     # Fitted line projection is not a substitute for the saved contact price.
     assert (220, 1.15) not in points[0]
     assert (250, 0.95) not in points[0]
+
+
+@pytest.mark.parametrize("timeframe", ["1", "5"])
+def test_mirror_chart_discloses_gap_between_exact_source_and_event(tmp_path, monkeypatch, timeframe):
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+    from mirror_event_chart import render_mirror_chart
+
+    snapshot = _old_mirror_source_chart()
+    step = int(timeframe) * 60_000
+    history = [
+        {"open_time_ms": i * step, "open": 1.0, "high": 1.2,
+         "low": 0.9, "close": 1.1}
+        for i in range(40)
+    ]
+    snapshot.update(timeframe=timeframe, event_open_time_ms=history[-1]["open_time_ms"])
+    snapshot["levels"][0]["anchors"] = [[history[5]["open_time_ms"], 1.0]]
+    snapshot["levels"][0]["boundary"]["anchor_time_ms"] = history[5]["open_time_ms"]
+    warnings = []
+    original_save = Figure.savefig
+
+    def inspect_save(fig, *args, **kwargs):
+        warnings.append([label.get_text() for label in fig.axes[0].texts])
+        return original_save(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", inspect_save)
+    for removed in (None, 2, 20):
+        retained = [bar for i, bar in enumerate(history) if i != removed]
+        snapshot.update(geometry_candles=retained, candles=retained)
+        render_mirror_chart(snapshot, tmp_path / f"gap-{removed}.png")
+        assert any("Разрыв истории свечей" in s for s in warnings[-1]) == (removed == 20)
+        # Both the exact source and event survive; only the interior gap
+        # prevents continuous prior-wick inspection.
+        assert any("Исходная опора:" in s for s in warnings[-1])
+        assert not any("Свеча события отсутствует" in s for s in warnings[-1])
