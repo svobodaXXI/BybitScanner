@@ -103,10 +103,11 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
         }
         # Having two named sides alone does not prove their original pivots
         # survived the immutable OHLC snapshot.
+        retained_times = set(times)
         source_missing = any(
-            level.get("anchors") and
-            min(int(anchor[0]) for anchor in level["anchors"]) not in times
+            int(anchor[0]) not in retained_times
             for level in levels
+            for anchor in level.get("anchors", ())
         )
         incomplete_contour = two_sided and (
             source_sides != {"upper", "lower"} or source_missing)
