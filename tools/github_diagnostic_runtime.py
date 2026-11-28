@@ -78,13 +78,11 @@ def _pin_release(expected_sha, root=ROOT, manifest_path=MANIFEST, *, uid=0):
 def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSACTIONS,
                       config_dir=CONFIG_DIR, state_dir=STATE_DIR,
                       unit_dir=Path("/etc/systemd/system"), uid=0):
-    """Continue an existing opt-in across one proven ordinary owner UPDATE.
+    """Continue an existing opt-in across one proven owner UPDATE.
 
     No activation, polling, journal recreation or trading/service action.
     The canonical install lock and receipt bind the previous and new SHA.
     """
-    from tools.paper_maintenance import _confirmed_stop_receipt
-
     if os.geteuid() != uid:
         raise ValueError("owner required")
     if not os.path.lexists(config_dir):
@@ -120,12 +118,31 @@ def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSAC
                 raise ValueError("unprotected target transaction")
             previous = _manifest(_trusted_file(transaction / "old.json", uid))
             successor = _manifest(_trusted_file(transaction / "target.json", uid))
-            if (previous["build_sha"] != old_sha or successor != manifest
-                    or not _confirmed_stop_receipt(transactions, target, old_sha, uid=uid)):
-                raise ValueError("ordinary owner transition unproven")
+            if previous["build_sha"] != old_sha or successor != manifest:
+                raise ValueError("owner transition identity unproven")
             if verify_release(root, manifest_path, require_protected_manifest=(uid == 0)) != target:
                 raise ValueError("installed release unproven")
             _pin_release(target, root, manifest_path, uid=uid)
+            reader = "tools/paper_maintenance.py"
+            if manifest["blobs"].get(reader) != git_blob_hash(
+                _trusted_file(_safe_file(root, reader), uid)
+            ):
+                raise ValueError("release receipt reader not pinned")
+            from tools.paper_maintenance import _confirmed_stop_receipt, _known_drain_receipt
+
+            # The initial failed STOP never becomes an ordinary success.
+            # Its same-target deferred continuation has its own three
+            # immutable, exact predecessor/target receipts.
+            ordinary = _confirmed_stop_receipt(transactions, target, old_sha, uid=uid)
+            phases = tuple(
+                _known_drain_receipt(transactions, target, old_sha, phase=phase, uid=uid)
+                for phase in ("deferred", "continuation-invoked", "completed")
+            )
+            if ordinary:
+                if any(phases):
+                    raise ValueError("conflicting owner transition receipts")
+            elif not all(phases):
+                raise ValueError("owner transition unproven")
             info = unit_dir.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
                 raise ValueError("unprotected unit directory")

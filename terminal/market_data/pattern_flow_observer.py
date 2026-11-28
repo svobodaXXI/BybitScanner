@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -27,6 +28,8 @@ from robot_entry_flow_evidence import (
 from terminal.domain.models import TradingAccountId
 from terminal.market_data.impulse_observation import ObservedPrint
 from terminal.market_data.pattern_flow_shadow_evidence import window_digest
+from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
+from terminal.market_data.private_box_host_evidence import inspect_private_box_receipts
 from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -173,6 +176,35 @@ def read_active_pattern_candidates(database_path: Path) -> tuple:
         connection.close()
 
 
+def read_box_capture_hosts(database_path: Path, now_ms: int) -> tuple:
+    """Exact eligible Box hosts and READY epoch from one query-only snapshot."""
+    path = Path(database_path)
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro", uri=True,
+        timeout=1, isolation_level=None,
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        store = SQLiteStore(connection, path, 1000)
+        with store.read_snapshot():
+            state = store.get_robot_runtime_state(_PAPER)
+            if (state is None or state.mode != "ROBOT_RUNNING"
+                    or state.recovery_status != "READY"):
+                return ()
+            return tuple(
+                (record, state.version)
+                for record in store.load_robot_candidates_by_status(_PAPER, ("APPROVED",))
+                if record.candidate_id.startswith("box-robot-")
+                and inspect_private_box_receipts(
+                    store.get_robot_candidate, lambda _: None,
+                    candidate_id=record.candidate_id, observed_at_ms=now_ms,
+                ).status == "NO_RECEIPT"
+            )
+    finally:
+        connection.close()
+
+
 def _open_wedge_flow_scope(record) -> bool:
     """Causal OPEN source observation only; no authority over its actual trade."""
     try:
@@ -273,6 +305,7 @@ class PatternFlowObserver:
         *, clock_ms: Callable[[], int] | None = None,
         get_candidates: Callable[[], tuple] | None = None,
         wedge_capture_path: Path | None = None,
+        box_capture_path: Path | None = None,
         capture_only: bool = False,
     ) -> None:
         self._hub = hub
@@ -295,9 +328,14 @@ class PatternFlowObserver:
         self._started = False
         self._flow_probe_symbol: str | None = None
         self._wedge_capture_path = wedge_capture_path
+        # Never consume the trading flow slot, even if both opt-ins are set.
+        self._box_capture_path = box_capture_path if capture_only else None
         # Private opt-in recorder only: no certified flow or Robot advice.
         self._capture_only = capture_only
-        self._capture_host_key: tuple[str, int, int, str] | None = None
+        # Same owner-approved dual opt-in as the canonical PAPER entry.
+        # Capture-only and legacy source-only modes retain their old ordering.
+        self._prioritize_early_wedge = not capture_only and impulse_early_paper_enabled()
+        self._capture_host_key: tuple | None = None
 
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
@@ -330,7 +368,8 @@ class PatternFlowObserver:
             if self._capture_only:
                 # Record only approved, still pre-breakout Wedges. Never
                 # consume the OPEN/retest priority reserved for Robot flow.
-                if (record.status != "APPROVED"
+                if ((self._box_capture_path is not None and self._wedge_capture_path is None)
+                        or record.status != "APPROVED"
                         or record.signal_snapshot.get("pattern")
                         not in ("Falling Wedge", "Rising Wedge")
                         or (record.robot_state or {}).get("phase") != "WAITING_BREAKOUT"):
@@ -357,13 +396,32 @@ class PatternFlowObserver:
             }
             if phase not in warmable[pattern]:
                 continue
+            breakout_ms = (
+                canonical_host_breakout_known_at_ms(record)
+                if self._prioritize_early_wedge
+                and pattern in ("Falling Wedge", "Rising Wedge")
+                and phase == "WAITING_RETEST" else None
+            )
+            early = breakout_ms is not None and breakout_ms <= self._clock()
             score = (
-                -1 if _open_wedge_flow_scope(record)
+                -2 if _open_wedge_flow_scope(record)
+                else -1 if early
                 else 0 if existing_pattern_entry_scope(record) is not None else 1,
                 str(record.candidate_id),
             )
             if priority is None or score < priority:
                 chosen, priority = record, score
+        box_epoch = None
+        # Existing Wedge/trading flow always wins. A Box may use only the
+        # idle capture-only slot, and the original protected Box witness
+        # remains independent. No full context or protected lease is created.
+        if chosen is None and self._box_capture_path is not None and not self._box_capture_path.exists():
+            try:
+                hosts = read_box_capture_hosts(self._db_path, self._clock())
+            except Exception:
+                hosts = ()  # also releases any prior Box lease below
+            if hosts:
+                chosen, box_epoch = min(hosts, key=lambda pair: pair[0].candidate_id)
         symbol = chosen.symbol.value if chosen is not None else None
         if self._capture_only:
             # A same-symbol APPROVED host can replace its predecessor while
@@ -373,7 +431,7 @@ class PatternFlowObserver:
             # protected SymbolContexts and Robot admission untouched.
             key = (
                 chosen.candidate_id, chosen.state_revision,
-                chosen.updated_at_ms, chosen.snapshot_sha256,
+                chosen.updated_at_ms, chosen.snapshot_sha256, box_epoch,
             ) if chosen is not None else None
             if key != self._capture_host_key and self._flow_probe_symbol is not None:
                 self._release_flow_probe(self._flow_probe_symbol)
@@ -390,6 +448,13 @@ class PatternFlowObserver:
                 and chosen.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")
                 and (chosen.robot_state or {}).get("phase") == "WAITING_BREAKOUT"
             )
+            if box_epoch is not None:
+                context = subscribe(symbol, capture_book=True)
+                if context is not None:
+                    self._flow_probe_symbol = symbol
+                    if getattr(context, "capture_book", False):
+                        self._save_box_capture(chosen, box_epoch, context)
+                return
             context = subscribe(symbol, capture_book=True) if capture else subscribe(symbol)
             if (capture and self._capture_only and context is not None
                     and not getattr(context, "capture_book", False)):
@@ -403,13 +468,188 @@ class PatternFlowObserver:
                 if capture:
                     self._save_wedge_capture(chosen, context)
 
+    @staticmethod
+    def _passive_receipt(symbol: str, snapshot: dict | None, *,
+                         require_trade_bracket: bool = True) -> dict | None:
+        """Describe the locally retained interval, never exchange completeness."""
+        if snapshot is None:
+            return None
+        frames, tape = snapshot["book_frames"], snapshot["tape"]
+        acks = snapshot["subscription_acks"]
+        topics = (f"orderbook.200.{symbol}", f"publicTrade.{symbol}")
+        if (len(frames) < 2 or not tape["prints"] or tape["invalid_frames"] != 0
+                or any(topic not in acks or acks[topic]["generation"] != tape["generation"]
+                       or acks[topic]["received_at_ms"] > frames[0][0] for topic in topics)):
+            return None
+        prior = None
+        for index, (received, frame) in enumerate(frames):
+            identity = _vendor_id(frame)
+            if (identity is None or frame.get("topic") != topics[0]
+                    or frame["data"].get("s") != symbol
+                    or frame.get("type") != ("snapshot" if index == 0 else "delta")):
+                return None
+            u, seq, cts, ts = identity
+            if not cts <= ts <= received:
+                return None
+            if prior is not None and not (u == prior[0] + 1 and seq > prior[1]
+                                         and cts >= prior[2] and ts >= prior[3]
+                                         and received >= prior[4]):
+                return None
+            prior = (u, seq, cts, ts, received)
+        # Retained prints must bracket the interval; Bybit cross-sequences
+        # are not gap-free print counters. REST parity remains independent.
+        prints = tape["prints"]
+        if any(type(p.received_at_ms) is not int or p.timestamp_ms > p.received_at_ms
+               for p in prints):
+            return None
+        bracketed = (prints[0].received_at_ms <= frames[0][0]
+                     and prints[-1].received_at_ms >= frames[-1][0])
+        if require_trade_bracket and not bracketed:
+            return None
+        return {"subscription_acks": acks, "trade_generation": tape["generation"],
+                "book_update_ids_contiguous": True, "trade_interval_bracketed": bracketed,
+                "trade_bracket": [asdict(prints[0]), asdict(prints[-1])] if bracketed else None,
+                "public_trade_completeness": "UNPROVEN"}
+
+    @staticmethod
+    def _box_book_payload_valid(frames: tuple) -> bool:
+        """Reject malformed level payloads before occupying the one-shot file."""
+        baseline = frames[0][1]["data"]
+        bids = _valid_side(baseline.get("b"), descending=True)
+        asks = _valid_side(baseline.get("a"), descending=False)
+        if (not bids or not asks or len(bids) > 200 or len(asks) > 200
+                or bids[0][0] >= asks[0][0]):
+            return False
+        for _, frame in frames[1:]:
+            for side in ("b", "a"):
+                raw = frame["data"].get(side)
+                if not isinstance(raw, list) or len(raw) > 200:
+                    return False
+                seen = set()
+                for level in raw:
+                    if (not isinstance(level, list) or len(level) != 2
+                            or any(isinstance(value, bool) for value in level)):
+                        return False
+                    price, size = map(lambda value: Decimal(str(value)), level)
+                    if (not price.is_finite() or not size.is_finite()
+                            or price <= 0 or size < 0 or price in seen):
+                        return False
+                    seen.add(price)
+        return True
+
+    def _save_box_capture(self, record, ready_epoch: int, context) -> None:
+        """One immutable L200 research sample, distinct from protected L1000.
+
+        Keep the first snapshot and the first full 20-second event-time
+        interval. A fragment must never occupy the one-sample output.
+        No inferred fill, complete source or entry authority.
+        """
+        path = self._box_capture_path
+        if path is None or path.exists() or self._stop.is_set():
+            return
+        try:
+            snapshot = self._hub.private_passive_wedge_snapshot(context)
+            if snapshot is None:
+                return
+            frames = snapshot["book_frames"]
+            if len(frames) < 2:
+                return
+            first = _vendor_id(frames[0][1])
+            if first is None:
+                return
+            # The post-approval/post-revision snapshot is the baseline,
+            # not an event observed before the immutable host was knowable.
+            known = max(record.approved_at_ms, record.updated_at_ms)
+            if first[2] < known or frames[0][0] < known:
+                return
+            start = first[2] + 1
+            end = start + 20_000
+            cutoff = next((i for i, (_, frame) in enumerate(frames)
+                           if (_vendor_id(frame) or (0, 0, 0, 0))[2] >= end), None)
+            if cutoff is None:
+                return
+            prefix = frames[:cutoff + 1]
+            receipt = self._passive_receipt(record.symbol.value,
+                                            dict(snapshot, book_frames=prefix),
+                                            require_trade_bracket=False)
+            if receipt is None or not self._box_book_payload_valid(prefix):
+                return
+            now = self._clock()
+            previous = None
+            for received, frame in prefix:
+                identity = _vendor_id(frame)
+                if (not known <= identity[2] <= identity[3] <= received <= now
+                        or received - identity[3] > 2000
+                        or (previous is not None and (
+                            received - previous[0] > 2000
+                            or identity[2] - previous[1] > 2000))):
+                    return
+                previous = (received, identity[2])
+            tape = snapshot["tape"]
+            prints = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
+            if not prints or any(not p.timestamp_ms <= p.received_at_ms <= now
+                                 for p in prints):
+                return
+
+            def still_authorized():
+                if self._stop.is_set():
+                    return False
+                current = self._hub.private_passive_wedge_snapshot(context)
+                if (current is None or current["tape"]["generation"] != tape["generation"]
+                        or current["subscription_acks"] != snapshot["subscription_acks"]
+                        or not current["book_frames"]
+                        or current["book_frames"][0] is not frames[0]):
+                    return False
+                return any(
+                    epoch == ready_epoch and item.candidate_id == record.candidate_id
+                    and item.state_revision == record.state_revision
+                    and item.updated_at_ms == record.updated_at_ms
+                    and item.snapshot_sha256 == record.snapshot_sha256
+                    for item, epoch in read_box_capture_hosts(self._db_path, self._clock())
+                )
+
+            payload = json.dumps({
+                "schema": "PAPER_BOX_PASSIVE_L200_V1",
+                "candidate_id": record.candidate_id,
+                "state_revision": record.state_revision,
+                "snapshot_sha256": record.snapshot_sha256,
+                "approved_at_ms": record.approved_at_ms,
+                "candidate_updated_at_ms": record.updated_at_ms,
+                "symbol": record.symbol.value,
+                "direction": record.signal_snapshot["identity"]["direction"],
+                "captured_at_ms": now,
+                "start_ms": start, "end_ms": end, "depth": 200,
+                "book_frames": prefix,
+                "prints": [asdict(p) for p in prints],
+                "passive_receipt": receipt,
+                "source_complete": False, "trading_authorized": False,
+            }, default=str, separators=(",", ":")).encode("utf-8")
+            if len(payload) > 8 * 1024 * 1024 or not still_authorized():
+                return
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                    temporary = Path(output.name)
+                    output.write(payload)
+                if still_authorized():
+                    try:
+                        os.link(temporary, path)
+                    except FileExistsError:
+                        pass
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        except Exception as error:
+            LOGGER.warning("Box passive capture skipped: %s", type(error).__name__)
+
     def _save_wedge_capture(self, record, context) -> None:
         path = self._wedge_capture_path
         if path is None or not getattr(context, "capture_book", False):
             return
         try:
-            frames = tuple(context.book_frames)
-            tape = context.impulse_observation.snapshot()
+            snapshot = getattr(self._hub, "private_passive_wedge_snapshot", lambda _: None)(context)
+            frames = snapshot["book_frames"] if snapshot is not None else tuple(context.book_frames)
+            tape = snapshot["tape"] if snapshot is not None else context.impulse_observation.snapshot()
             if (len(frames) < 2 or not tape["prints"]
                     or tape.get("invalid_frames") != 0
                     or not context.book_frames or context.book_frames[0] is not frames[0]
@@ -450,6 +690,7 @@ class PatternFlowObserver:
                 "signal_snapshot": record.signal_snapshot,
                 "robot_state": record.robot_state,
                 "trade_generation": tape["generation"],
+                "passive_receipt": self._passive_receipt(record.symbol.value, snapshot),
                 "source_complete": False,
                 "trading_authorized": False,
                 "book_frames": frames,
@@ -719,6 +960,12 @@ class PatternFlowObserver:
             self._attempted = {k for k in self._attempted if k[2] >= closed - 60_000}
             self._attempted.add(key)
             attempts += 1
+            def outcome(reason: str) -> None:
+                # One attempt per candidate/revision/window, fixed codes only.
+                LOGGER.warning(
+                    "ROBOT_IMPULSE_SOURCE candidate_id=%s revision=%s reason=%s",
+                    record.candidate_id, record.state_revision, reason,
+                )
             context = contexts[record.symbol.value]
             # This method is available on real PublicTradeObservation, and
             # only when this opt-in observer was explicitly created. Never
@@ -730,12 +977,14 @@ class PatternFlowObserver:
                 enable_window()
             if (context.trades_subscription_state != "SUBSCRIBED"
                     or context.trade_bootstrap_complete is not True):
+                outcome("SUBSCRIPTION_NOT_READY")
                 continue
             before = context.impulse_observation.snapshot()
             # Hub SymbolContext.generation is not the publicTrade cursor.
             # Only PublicTradeObservation's own before/after generation
             # comparison proves absence of a reconnect during REST reads.
             if before.get("invalid_frames") != 0:
+                outcome("INVALID_FRAMES")
                 continue
             # Without BOTH closed-minute prints, independent parity cannot
             # succeed. Avoid network calls and ingress pressure entirely.
@@ -745,6 +994,7 @@ class PatternFlowObserver:
                                for p in prints)
                     or not any(closed - 60_000 <= p.timestamp_ms < closed
                                for p in prints)):
+                outcome("TWO_CLOSED_MINUTES_MISSING")
                 continue
             try:
                 recent = self._json("/v5/market/recent-trade", params={
@@ -773,6 +1023,7 @@ class PatternFlowObserver:
                         or after.get("generation") != before.get("generation")
                         or after.get("invalid_frames") != before.get("invalid_frames")
                         or original != observed):
+                    outcome("SOURCE_CHANGED_DURING_CERTIFICATION")
                     continue
                 # OPEN Wedge needs certified FADING facts, not a fresh
                 # standalone acceleration/entry signal.
@@ -783,11 +1034,13 @@ class PatternFlowObserver:
                     source_only=open_wedge,
                 )
                 if result is None:
+                    outcome("CERTIFICATE_OR_DIRECTION_REJECTED")
                     continue
                 source = result["flow_source"]
                 observed_flow = result["flow_observation"]
                 transition = observed_flow["transition"]
                 if not isinstance(transition, FlowTransition):
+                    outcome("TRANSITION_UNPROVEN")
                     continue
                 receipt = CandidateBoundFlowEvidence(
                     candidate_id=record.candidate_id,
@@ -813,8 +1066,10 @@ class PatternFlowObserver:
                         receipt, context.impulse_observation,
                         before["generation"],
                     )
+                outcome("CERTIFIED")
                 return 1
             except Exception as error:
+                outcome("SOURCE_ATTEMPT_ERROR")
                 LOGGER.warning(
                     "Pattern flow read-only source unavailable: %s",
                     type(error).__name__,

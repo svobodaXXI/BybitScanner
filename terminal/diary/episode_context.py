@@ -1,7 +1,7 @@
 """Optional read-only, exact-ID D2 context for a selected PAPER trade episode.
 
-No guessed signal matches by symbol/time. D2's setup-instance link is the
-ONLY supported join. D2 events are research decision observations, NOT the
+No guessed signal matches by symbol/time. D2 and exact Robot candidate
+lineage are independent proofs; neither substitutes for the other. D2 events are research decision observations, NOT the
 complete Robot runtime journal. Feature/risk snapshot references are NOT
 signal geometry. Never create, migrate or write a D2/PAPER database here.
 """
@@ -226,6 +226,26 @@ def attach_verified_original_geometry(
             or type(opened_at_ms) is not int or opened_at_ms <= 0):
         return setup_context
 
+    if setup.get("symbol") != symbol:
+        return setup_context
+    original = _verified_archive_geometry(
+        candidate_id=candidate_id, symbol=symbol, timeframe=setup.get("timeframe"),
+        pattern=setup.get("pattern"), opened_at_ms=opened_at_ms,
+        linkage_basis="D2_SETUP_ID_EQUALS_ARCHIVED_CANDIDATE_ID",
+    )
+    if original is None:
+        return setup_context
+    return {**setup_context, "geometry_status": "ORIGINAL_ARCHIVE_HASH_VERIFIED",
+            "original_geometry": original}
+
+
+def _verified_archive_geometry(*, candidate_id, symbol, timeframe, pattern,
+                               opened_at_ms, linkage_basis, signal_time_ms=None):
+    if (not isinstance(candidate_id, str) or not 1 <= len(candidate_id) <= 128
+            or not isinstance(timeframe, str) or not timeframe
+            or not isinstance(pattern, str) or not pattern
+            or type(opened_at_ms) is not int or opened_at_ms <= 0):
+        return None
     # Reuse archive's existing original-image and canonical geometry checks.
     # Both only read files and never access live price, Robot, PAPER or MAIN.
     from signal_archive import load_frozen_signal_geometry, load_original_signal
@@ -233,47 +253,249 @@ def attach_verified_original_geometry(
 
     meta = load_original_signal([candidate_id])
     if meta is None:
-        return setup_context
+        return None
     if (meta.get("candidate_id") != candidate_id
-            or meta.get("symbol") != symbol or setup.get("symbol") != symbol
-            or meta.get("timeframe") != setup.get("timeframe")
-            or meta.get("pattern") != setup.get("pattern")):
-        return setup_context
+            or meta.get("symbol") != symbol
+            or meta.get("timeframe") != timeframe
+            or meta.get("pattern") != pattern):
+        return None
     sent_ms = meta.get("sent_at_ms")
-    if type(sent_ms) is not int or sent_ms < 0 or sent_ms > opened_at_ms:
-        return setup_context
+    if (type(sent_ms) is not int or sent_ms < 0 or sent_ms > opened_at_ms
+            or (signal_time_ms is not None and not 0 <= signal_time_ms <= sent_ms)):
+        return None
 
     frozen = load_frozen_signal_geometry(candidate_id)
     if frozen is None:
-        return setup_context
+        return None
     try:
         _, digest = validate_snapshot(
             frozen, candidate_id=candidate_id,
-            symbol=symbol, timeframe=str(setup["timeframe"]),
+            symbol=symbol, timeframe=timeframe,
         )
     except (ValueError, TypeError, KeyError):
-        return setup_context
+        return None
     if digest != meta.get("geometry_sha256"):
-        return setup_context
+        return None
     bars = frozen.get("bars")
     if (not isinstance(bars, list) or not bars
             or type(bars[-1].get("open_time_ms")) is not int
             or bars[-1]["open_time_ms"] > sent_ms):
-        return setup_context
+        return None
 
     # Export observational geometry as-is. Do not mix with corrected owner
     # geometry, simulated Scanner lines, nor inferred decision chronology.
     return {
-        **setup_context,
-        "geometry_status": "ORIGINAL_ARCHIVE_HASH_VERIFIED",
-        "original_geometry": {
-            "schema": "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1",
-            "source": "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE",
-            "linkage_basis": "D2_SETUP_ID_EQUALS_ARCHIVED_CANDIDATE_ID",
-            "integrity": "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF",
-            "signal_id": candidate_id,
-            "sent_at_ms": sent_ms,
-            "sha256": digest,
-            "snapshot": frozen,
-        },
+        "schema": "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1",
+        "source": "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE",
+        "linkage_basis": linkage_basis,
+        "integrity": "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF",
+        "signal_id": candidate_id,
+        "sent_at_ms": sent_ms,
+        "sha256": digest,
+        "snapshot": frozen,
     }
+
+
+def _exact_candidate_proof(snapshot, projection, d2_context):
+    """Independent observational archive proof, never a D2 setup or decisions.
+
+    The caller has already authorized and projected this exact closed episode
+    from the same PAPER snapshot. Only autonomous Robot episodes qualify.
+    An actual conflicting or unreadable D2 link is not treated as absent.
+    """
+    from .wedge_lineage import attach_verified_wedge_signals
+    from .robot_pattern_lineage import attach_verified_robot_pattern_signals
+
+    if (d2_context.get("status") not in {"D2_STORE_ABSENT", "NO_EXACT_EPISODE_LINK"}
+            or projection.get("account_id") != "paper"
+            or projection.get("owner") != "ROBOT" or projection.get("cohort") != "ROBOT"
+            or projection.get("source_revision") != getattr(snapshot, "source_revision", None)
+            or getattr(snapshot, "wedge_evidence", None) is None):
+        return None
+    row = {**projection, "execution_count": len(projection["execution_allocations"])}
+    report = {"account_id": "paper", "owner": "ROBOT",
+              "source_revision": snapshot.source_revision, "closed_episodes": [row]}
+    report = attach_verified_wedge_signals(snapshot, report)
+    report = attach_verified_robot_pattern_signals(snapshot, report)
+    proof = report["closed_episodes"][0].get("verified_signal")
+    if (not isinstance(proof, dict) or proof.get("status") != "PROVEN"
+            or proof.get("trade_episode_id") != projection["trade_episode_id"]
+            or proof.get("source_revision") != snapshot.source_revision
+            or proof.get("evidence_scope") not in {
+                "EXACT_WEDGE_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+                "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE"}):
+        return None
+    return proof
+
+
+def project_exact_box_plan_geometry(snapshot, projection, d2_context):
+    """Read-only planned anchors/grid, NOT an original Telegram archive."""
+    evidence = getattr(snapshot, "wedge_evidence", None)
+    if not isinstance(evidence, dict) or not evidence.get("box_handoffs"):
+        return None
+    proof = _exact_candidate_proof(snapshot, projection, d2_context)
+    if proof is None or proof.get("pattern") != "IKIGAI_BOX":
+        return None
+    links = [link for link in evidence["box_handoffs"]
+             if link.get("robot_candidate_id") == proof.get("candidate_id")]
+    if len(links) != 1:
+        return None
+    link = links[0]
+    frozen = link.get("frozen_plan")
+    if not isinstance(frozen, dict):
+        return None
+    identity = frozen["identity"]
+    if (identity["symbol"] != projection["symbol"]
+            or identity["direction"] != projection["side"]
+            or identity["timeframe"] not in {"1", "5"}
+            or proof["source_timeframe"] not in {
+                identity["timeframe"], identity["timeframe"] + "m"}
+            or frozen["decision_time_ms"] > projection["opened_at_ms"]):
+        return None
+    return {
+        "schema": "BYBITSCANNER_FROZEN_BOX_PLAN_GEOMETRY_V1",
+        "source": "VERIFIED_DURABLE_BOX_PLAN_NOT_ORIGINAL_ARCHIVE",
+        "trade_episode_id": projection["trade_episode_id"],
+        "source_revision": snapshot.source_revision,
+        "source_candidate_id": link["source_candidate_id"],
+        "robot_candidate_id": link["robot_candidate_id"],
+        "symbol": identity["symbol"], "side": identity["direction"],
+        "timeframe": identity["timeframe"], **{
+            key: frozen[key] for key in (
+                "source_snapshot_sha256", "decision_time_ms", "anchors",
+                "fibonacci", "limit_prices",
+            )
+        },
+        "a_time_ms": identity["a_time_ms"], "b_time_ms": identity["b_time_ms"],
+    }
+
+
+def project_exact_candidate_archive_geometry(snapshot, projection, d2_context):
+    """Exact archived signal only; no fabricated geometry or D2 link."""
+    proof = _exact_candidate_proof(snapshot, projection, d2_context)
+    if proof is None:
+        return None
+    candidate_id = proof.get("candidate_id")
+    trades = [t for t in snapshot.wedge_evidence["trades"]
+              if t.get("trading_account_id") == "paper"
+              and t.get("candidate_id") == candidate_id]
+    if len(trades) != 1:
+        return None
+    trade = trades[0]
+    signal_time_ms = trade.get("signal_time_ms")
+    if (type(signal_time_ms) is not int or signal_time_ms < 0
+            or trade.get("symbol") != projection["symbol"]
+            or trade.get("direction") != projection["side"]
+            or trade.get("pattern") != proof.get("pattern")
+            or trade.get("source_timeframe") != proof.get("source_timeframe")):
+        return None
+    geometry = _verified_archive_geometry(
+        candidate_id=candidate_id, symbol=projection["symbol"],
+        timeframe=proof.get("source_timeframe"), pattern=proof.get("pattern"),
+        opened_at_ms=projection["opened_at_ms"], signal_time_ms=signal_time_ms,
+        linkage_basis="EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+    )
+    if geometry is None:
+        return None
+    return {"verified_signal": proof, "signal_time_ms": signal_time_ms,
+            "geometry": geometry}
+
+
+def project_wedge_revision_history(database_path, projection):
+    """Expose recorded geometry events on the existing exact episode facts path.
+
+    This is observational geometry, not a D2 strategy decision, simulated
+    fill, or inferred Robot lifecycle action. Missing/invalid evidence never
+    suppresses the independently verified execution facts.
+    """
+    if (projection.get("account_id") != "paper"
+            or projection.get("owner") != "ROBOT"
+            or projection.get("cohort") != "ROBOT"):
+        return None
+    original = (projection.get("candidate_geometry") or {}).get("geometry")
+    if original is None:
+        original = (projection.get("setup_context") or {}).get("original_geometry")
+    return project_source_wedge_revisions(
+        database_path, original, symbol=projection.get("symbol"),
+        side=projection.get("side"), through_ms=projection.get("closed_at_ms"),
+    )
+
+
+def project_source_wedge_revisions(database_path, original, *, symbol, side, through_ms):
+    """Same observational history for exact archive and authorized owner chart."""
+    from geometry.wedge_revision_journal import load_revisions
+    from decimal import Decimal
+    import sqlite3
+
+    try:
+        if not isinstance(original, dict) or type(through_ms) is not int:
+            return None
+        source = original["snapshot"]
+        candidate_id, digest = original["signal_id"], original["sha256"]
+        if (source["signal_id"] != candidate_id
+                or source["symbol"] != symbol):
+            return None
+        interval = {"1": 60000, "5": 300000}.get(source["timeframe"])
+        family = {"LONG": "falling", "SHORT": "rising"}.get(side)
+        if interval is None or family is None:
+            return None
+        seed = {"candidate_id": candidate_id, "source_geometry_sha256": digest}
+        records = load_revisions(database_path, seed)
+        if not records:
+            return None
+        strict = "upper" if family == "falling" else "lower"
+        opposite = "lower" if strict == "upper" else "upper"
+        boundaries = {b["boundary_id"]: b for b in source["boundaries"]}
+        if any(boundaries[side]["kind"] != "ray" for side in (strict, opposite)):
+            return None
+        first_bar = source["bars"][0]["open_time_ms"]
+
+        def anchors(line):
+            a, b = line["anchor_index"], line["second_index"]
+            p, q = Decimal(str(line["anchor_price"])), Decimal(str(line["second_price"]))
+            if (type(a) is not int or type(b) is not int or not 0 <= a < b
+                    or not p.is_finite() or not q.is_finite() or min(p,q) <= 0):
+                raise ValueError("invalid revision anchors")
+            return [{"bar_open_time_ms": first_bar+i*interval, "price": float(price)}
+                    for i,price in ((a,p),(b,q))]
+
+        previous = boundaries[strict]["anchors"]
+        opposite_anchors = boundaries[opposite]["anchors"]
+        prior_ms = -1
+        previous_control = None
+        events = []
+        for n, record in enumerate(records, 1):
+            at = record["event_time_ms"]
+            if (record["revision"] != n or record["event"] != "Паттерн перестроен"
+                    or record["candidate_id"] != candidate_id
+                    or record["source_geometry_sha256"] != digest
+                    or record["symbol"] != symbol
+                    or record["family"] != family or record["timeframe_ms"] != interval
+                    or type(at) is not int or at < prior_ms
+                    or record["episode_start_ms"] != first_bar+record["episode_start"]*interval
+                    or anchors(record["previous_strict_line"]) != previous
+                    or anchors(record["opposite_line"]) != opposite_anchors
+                    or (previous_control is not None
+                        and record["previous_control_anchor"] != previous_control)):
+                return None
+            current = anchors(record["strict_line"])
+            if current == previous or current[0] != previous[0] or current[-1]["bar_open_time_ms"] >= at:
+                return None
+            if at > through_ms:
+                break
+            events.append({
+                **record,
+                "previous_boundary": {"boundary_id": strict, "kind": "ray", "anchors": previous},
+                "current_boundary": {"boundary_id": strict, "kind": "ray", "anchors": current},
+            })
+            previous, prior_ms = current, at
+            previous_control = record["control_anchor"]
+        if not events:
+            return None
+        return {"schema": "BYBITSCANNER_WEDGE_GEOMETRY_REVISIONS_V1",
+                "source": "ROBOT_OBSERVED_PUBLIC_TRADES",
+                "coverage": "LOCAL_OBSERVATION_NOT_COMPLETE_EXCHANGE_TAPE",
+                "candidate_id": candidate_id, "source_geometry_sha256": digest,
+                "events": events}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+        return None

@@ -1,5 +1,6 @@
 /** Read-only contract for SIMULATION event logs, independent of PAPER and order APIs. */
 import syntheticDmiFixture from "./syntheticDmiFixture.json";
+import { isReplayUsdtSymbol } from "./runSetup";
 export type ReplayKind =
   "CANDLE_CLOSED" | "WEDGE_ACCEPTED" | "WEDGE_BREAKOUT" | "WEDGE_RETEST" |
   "ENTRY_SIGNAL" | "ENTRY_FILLED" | "EXIT_FILLED";
@@ -12,6 +13,21 @@ export type ReplayCandle = {
   close: number;
   volume: number;
 };
+/** Display resolution of revealed candle prices, NOT exchange tick-size authority.
+ * Candle numbers have no guaranteed trailing zeros or instrument metadata.
+ * Use the native price format, not execution VWAP precision or trading rules.
+ */
+export function replayPricePrecision(candles: readonly ReplayCandle[]): number {
+  let precision = 2;
+  for (const candle of candles) {
+    for (const price of [candle.open, candle.high, candle.low, candle.close]) {
+      if (!Number.isFinite(price) || price <= 0) continue;
+      const [mantissa, exponent = "0"] = price.toString().split("e");
+      precision = Math.max(precision, (mantissa.split(".")[1]?.length ?? 0) - Number(exponent));
+    }
+  }
+  return Math.min(12, precision);
+}
 /** True closed H1 OHLCV bars aggregated from twelve contiguous public Bybit M5 bars.
  * Partial H1 hours and gaps are never painted: the 12th M5 close is required.
  * This is candle aggregation, not changing the chart's visual zoom.
@@ -269,7 +285,7 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
     object.demo === true ||
     object.market_data_source !== "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M" ||
     typeof object.symbol !== "string" ||
-    !/^[A-Z0-9]{3,30}USDT$/.test(object.symbol) ||
+    !isReplayUsdtSymbol(object.symbol) ||
     object.timeframe !== "5m"
   )) {
     throw new Error("Торговый прогон без подтверждённой рыночной идентичности");

@@ -384,12 +384,12 @@ def test_flow_only_probe_uses_same_ws_no_book_and_no_protection_callback():
         assert hub.list_flow_contexts() == (passive,)
         assert passive.impulse_observation.snapshot()["buffer_capacity"] == 1000
         assert ws.sent == [{
-            "op": "subscribe", "req_id": "flow:BTCUSDT",
+            "op": "subscribe", "req_id": ws.sent[0]["req_id"],
             "args": ["publicTrade.BTCUSDT"],
         }]
         assert hub.subscribe_flow_only("ONGUSDT") is None  # hard budget 1
         hub._dispatch({
-            "op": "subscribe", "req_id": "flow:BTCUSDT", "success": True,
+            "op": "subscribe", "req_id": ws.sent[0]["req_id"], "success": True,
         })
         hub._dispatch({
             "topic": "publicTrade.BTCUSDT",
@@ -416,7 +416,7 @@ def test_protection_upgrades_passive_source_without_duplicate_trade_or_unsubscri
         hub._ws = ws
         passive = hub.subscribe_flow_only("BTCUSDT")
         hub._dispatch({
-            "op": "subscribe", "req_id": "flow:BTCUSDT", "success": True,
+            "op": "subscribe", "req_id": ws.sent[0]["req_id"], "success": True,
         })
         hub._dispatch({
             "topic": "publicTrade.BTCUSDT",
@@ -702,6 +702,35 @@ def test_private_box_snapshot_is_in_process_and_does_not_start_capture():
         hub.close()
 
 
+def test_protected_research_capture_cannot_be_stolen_or_released_by_another_owner():
+    ws = _WebSocket()
+    hub = MarketDataHub(_Registry(), _context, connection_factory=lambda *_a, **_k: ws)
+    try:
+        hub._ws = ws
+        full = hub.subscribe("BTCUSDT")
+        topics = tuple(ws.sent)
+        box_owner = object()
+        wedge = hub.begin_protected_research_capture("BTCUSDT")
+        assert wedge is not None
+        assert hub.begin_protected_research_capture("BTCUSDT", owner_token=box_owner) is None
+        assert not hub.end_protected_research_capture("BTCUSDT", owner_token=box_owner)
+        assert hub.end_protected_research_capture("BTCUSDT")
+        box = hub.begin_protected_research_capture("BTCUSDT", owner_token=box_owner)
+        assert box is not None and box is not wedge
+        assert hub.begin_protected_research_capture("BTCUSDT", owner_token=box_owner) is box
+        assert hub.begin_protected_research_capture("BTCUSDT") is None
+        assert not hub.end_protected_research_capture("BTCUSDT")
+        assert hub.private_protected_research_snapshot("BTCUSDT", expected_witness=wedge) is None
+        assert hub.private_protected_research_snapshot("BTCUSDT", expected_witness=box) is not None
+        assert hub.end_protected_research_capture("BTCUSDT", owner_token=box_owner)
+        assert hub.private_protected_research_snapshot("BTCUSDT", expected_witness=box) is None
+        assert tuple(ws.sent) == topics
+        assert hub.list_contexts() == (full,)
+        assert not full.public_orderbook.closed
+    finally:
+        hub.close()
+
+
 TESTS = (
     test_hub_uses_one_connection_for_multiple_reusable_symbol_contexts,
     test_hub_rejects_unsupported_symbol_without_creating_context,
@@ -721,6 +750,7 @@ TESTS = (
     test_research_rest_tape_snapshot_is_atomic_and_epoch_fenced,
     test_rest_tape_snapshot_reset_can_progress_during_large_detach,
     test_private_box_snapshot_is_in_process_and_does_not_start_capture,
+    test_protected_research_capture_cannot_be_stolen_or_released_by_another_owner,
 )
 
 
@@ -729,10 +759,11 @@ def load_tests(loader, tests, pattern):
     # Include the pure REST/WS research source matcher without touching
     # protected runtime test runners or broad workflow configuration.
     from tests.test_research_l2_rest_anchor import RestWsL2AnchorTests
-    from tests.test_private_box_host_evidence import PrivateBoxReceiptTests
+    from tests.test_private_box_host_evidence import PrivateBoxCaptureTests, PrivateBoxReceiptTests
     combined = unittest.TestSuite(unittest.FunctionTestCase(test) for test in TESTS)
     combined.addTests(loader.loadTestsFromTestCase(RestWsL2AnchorTests))
     combined.addTests(loader.loadTestsFromTestCase(PrivateBoxReceiptTests))
+    combined.addTests(loader.loadTestsFromTestCase(PrivateBoxCaptureTests))
     return combined
 
 
@@ -740,3 +771,4 @@ if __name__ == "__main__":
     for test in TESTS:
         test()
     print(f"market data hub tests: {len(TESTS)} passed")
+

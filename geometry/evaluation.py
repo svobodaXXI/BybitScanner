@@ -25,7 +25,9 @@ from .touches import analyze_touches
 from .validation import validate_geometry
 from .model import GeometryModel
 from .pair_metrics import calculate_pair_metrics
-from .envelope_metrics import calculate_envelope_metrics
+from .envelope_metrics import (
+    calculate_envelope_metrics, evaluate_strict_wedge_wicks, is_isolated_strict_wick,
+)
 from .pre_pattern import detect_pre_pattern_impulse
 
 def evaluate_candidate_pair(
@@ -96,6 +98,35 @@ def evaluate_candidate_pair(
         lower_points[-1]["index"]
     )
 
+    # Strict containment is a construction condition, not a ranking penalty.
+    # One independently supported, body-contained wick is a lower-quality
+    # exception. No tolerance for multiple crossings or a structural contact.
+    # Falling = upper strict, rising = lower strict. Triangle stays unchanged.
+    strict_side = None
+    strict_wick_exception_index = None
+    upper_slope = upper_line.get("slope", 0)
+    lower_slope = lower_line.get("slope", 0)
+    if upper_slope > 0 and lower_slope > 0:
+        strict_side = "lower"
+    elif upper_slope < 0 and lower_slope < 0:
+        strict_side = "upper"
+
+    if strict_side is not None and candles is not None:
+        strict_line = upper_line if strict_side == "upper" else lower_line
+        strict_breaches = evaluate_strict_wedge_wicks(
+            strict_line, candles, strict_side, end_index, current_index
+        )
+        if strict_breaches is None or len(strict_breaches) > 1:
+            return None
+        if strict_breaches:
+            index = strict_breaches[0]
+            points = upper_points if strict_side == "upper" else lower_points
+            if not is_isolated_strict_wick(
+                strict_line, candles, strict_side, index, end_index, points
+            ):
+                return None
+            strict_wick_exception_index = index
+
     #
     # Apex
     #
@@ -159,6 +190,16 @@ def evaluate_candidate_pair(
 
     if pair_metrics is None:
         return None
+
+    if upper_candidate.get("triangle_closed_wick") and lower_candidate.get("triangle_closed_wick"):
+        pair_metrics["triangle_closed_wick"] = True
+
+    if strict_wick_exception_index is not None:
+        pair_metrics["strict_wick_exception_index"] = strict_wick_exception_index
+
+    hull_side = upper_candidate.get("wedge_hull_support") or lower_candidate.get("wedge_hull_support")
+    if hull_side:
+        pair_metrics["wedge_hull_support"] = hull_side
 
     pre_pattern_impulse = (
         detect_pre_pattern_impulse(

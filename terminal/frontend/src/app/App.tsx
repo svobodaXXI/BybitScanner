@@ -15,21 +15,25 @@ import {
   type DomViewportGeometry,
   recommendedLadderCenter,
 } from "../marketData/domProjection";
-import type { ChartTimeframe } from "../marketData/timeframes";
+import { BYBIT_INTERVAL_BY_TIMEFRAME, type ChartTimeframe } from "../marketData/timeframes";
+import { marketDataStore } from "../marketData/marketDataStore";
 import { setMarketSymbol, setMarketTimeframe, useMarketData } from "../marketData/useMarketData";
 import { marketApiRoutes } from "../marketData/apiRoutes";
 import {
   requestWorkspaceActivation,
+  matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming,
   type WorkspaceSemanticFailure,
+  matchesColdLaunchSnapshot, coldLaunchTimingText, type ColdLaunchTiming,
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
 import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
-import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
+import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
 import type { Candle } from "../contracts/marketData";
 import type { PaperOpenPosition } from "../contracts/trading";
 import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
+import { useMainExecutionHistory } from "../accountWorkspace/manualMainReadProjection";
 import { parseRobotPositionOrigin, type RobotPositionOrigin } from "../autopilot/robotPositionOrigin";
 import { useRobotSignalGeometry } from "../autopilot/useRobotSignalGeometry";
 import { RobotExecutionJournal } from "../components/RobotExecutionJournal";
@@ -281,6 +285,23 @@ export function App() {
   const [instruments, setInstruments] = useState<string[]>([]);
   const [workspaceSwitchError, setWorkspaceSwitchError] = useState<WorkspaceSemanticFailure | null>(null);
   const workspaceSwitchAttempt = useRef(0);
+  const navigationTiming = useRef<WorkspaceNavigationTiming | null>(null);
+  const [navigationTimingOutput, setNavigationTimingOutput] = useState<string | null>(null);
+  const [coldLaunch] = useState<ColdLaunchTiming | null>(() => {
+    if (!launchLink || launchLink.mode === "EDITOR") return null;
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    const bootAt = performance.now();
+    return {
+      symbol: launchLink.symbol, interval: BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe],
+      mode: launchLink.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink.mode,
+      bootAt,
+      responseAt: navigation && navigation.responseStart > 0 && navigation.responseStart <= bootAt
+        ? navigation.responseStart : null,
+      activation: "pending",
+    };
+  });
+  const coldTiming = useRef(coldLaunch);
+  const [coldOutput, setColdOutput] = useState<string | null>(() => coldLaunch ? coldLaunchTimingText(coldLaunch) : null);
   const [positionSide, setPositionSide] = useState<"Long" | "Short" | "Flat">("Flat");
   const [positionAverageEntry, setPositionAverageEntry] = useState<number | null>(null);
   const [selectedVolumes, setSelectedVolumes] = useState({ Buy: "", Sell: "" });
@@ -313,12 +334,57 @@ export function App() {
   );
   const market = useMarketData();
   const tradingSymbol = market.book.symbol;
+  useEffect(() => {
+    const timing = coldTiming.current;
+    if (!timing || mode !== timing.mode || BYBIT_INTERVAL_BY_TIMEFRAME[timeframe] !== timing.interval
+        || !matchesColdLaunchSnapshot(timing, market)) return;
+    if (timing.snapshotAt === undefined) {
+      timing.snapshotAt = performance.now();
+      setColdOutput(coldLaunchTimingText(timing));
+    }
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        if (coldTiming.current !== timing || !matchesColdLaunchSnapshot(timing, marketDataStore.getSnapshot())) return;
+        coldTiming.current = null;
+        setColdOutput(coldLaunchTimingText(timing, performance.now()));
+      });
+    });
+    return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
+  }, [mode, timeframe, tradingSymbol, market.workspace?.generation, market.workspace?.interval, market.workspace?.state, market.source, market.candles.length > 0, coldOutput]);
+  // Observe the already-accepted market snapshot, not an unvalidated socket event.
+  useEffect(() => marketDataStore.subscribe(() => {
+    const timing = navigationTiming.current;
+    if (!timing || timing.snapshotAt !== undefined || !matchesNavigationSnapshot(timing, marketDataStore.getSnapshot())) return;
+    timing.snapshotAt = performance.now();
+    setNavigationTimingOutput(navigationTimingText(timing));
+  }), []);
+  useEffect(() => {
+    const timing = navigationTiming.current;
+    if (mode !== "TERMINAL" || !timing || timing.snapshotAt === undefined
+        || !matchesNavigationSnapshot(timing, marketDataStore.getSnapshot())
+        || tradingSymbol !== timing.symbol || market.workspace?.generation !== timing.ack?.generation
+        || market.workspace?.interval !== timing.interval || BYBIT_INTERVAL_BY_TIMEFRAME[timeframe] !== timing.interval) return;
+    // Two frame callbacks after React committed the matching chart props.
+    // This is a frame opportunity, not a claim of physical screen paint.
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        if (navigationTiming.current !== timing) return;
+        const transport = marketDataStore.getNavigationTransportTiming?.();
+        const text = navigationTimingText(timing, performance.now()) + (transport ? ` · ${transport}` : "");
+        navigationTiming.current = null;
+        setNavigationTimingOutput(text);
+      });
+    });
+    return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
+  }, [mode, timeframe, tradingSymbol, market.workspace?.generation, market.workspace?.interval, navigationTimingOutput]);
   // Keep verified Scanner source rays and saved Editor corrections in the
   // current-candle view of the SAME linked signal/symbol/timeframe. Never
   // reinterpret a source pivot using a nearby candle or another ticker.
   const currentSignalOverlay = useMemo(() => {
     if (!launchLink?.signalId || !frozenSignal
-        || tradingSymbol !== launchLink.symbol)
+        || frozenSignal.signalId !== launchLink.signalId || tradingSymbol !== launchLink.symbol)
       return null;
     try {
       return projectVerifiedSignalOverlay(
@@ -331,7 +397,7 @@ export function App() {
   }, [launchLink, frozenSignal, tradingSymbol, timeframe, market.candles]);
   const editorCurrentOverlay = useMemo(() => {
     if (!launchLink?.signalId || !frozenSignal
-        || tradingSymbol !== launchLink.symbol)
+        || frozenSignal.signalId !== launchLink.signalId || tradingSymbol !== launchLink.symbol)
       return null;
     if (!ownerChartCandles) return currentSignalOverlay;
     try {
@@ -355,20 +421,20 @@ export function App() {
       ? scopedProjection(mode, selectedModeAccountId,
           accountWorkspace.projection, modeAccountSelection.mainProjection)
       : null;
-  // A Telegram signal is not evidence of another account's geometry.
-  // Reuse the linked rays in Terminal only when its selected account is the
-  // same explicitly scoped account as the Editor source view.
+  // Keep account-specific geometry scoped. A verified immutable Box signal
+  // is public market evidence; its read-only grid does not belong to an account.
   const terminalSignalDrawings = useMemo(() => {
     const eligible = launchLink?.mode === "TERMINAL"
       ? mode === "TERMINAL" || mode === "AUTOPILOT"
       : launchLink?.mode === "EDITOR" && mode === "TERMINAL";
     if (!eligible || !currentSignalOverlay || accountWorkspace.switching ||
         !modeAccountSelection.ready || modeAccountSelection.pendingMode === mode ||
-        !accountProjection?.account_id ||
-        accountProjection.account_id !== accountWorkspace.projection?.account_id)
+        !accountProjection?.account_id || !accountWorkspace.projection?.account_id)
       return null;
-    return currentSignalOverlay;
-  }, [mode, launchLink, currentSignalOverlay, accountWorkspace.switching,
+    return selectSignalOverlayForAccount(currentSignalOverlay,
+      accountProjection.account_id === accountWorkspace.projection.account_id,
+      mode === "TERMINAL" && timeframe === launchLink?.timeframe);
+  }, [mode, launchLink, timeframe, currentSignalOverlay, accountWorkspace.switching,
       accountWorkspace.projection?.account_id, modeAccountSelection.ready,
       modeAccountSelection.pendingMode, accountProjection?.account_id]);
   const mutationsAllowed = !accountWorkspace.switching
@@ -519,6 +585,13 @@ export function App() {
     };
   }, [mode, activeRobotTradeId, robotPosition?.symbol]);
 
+  const mainChartAccountId = mode === "TERMINAL" && !accountWorkspace.switching
+    && accountProjection?.provider === "BYBIT" && accountProjection.environment === "MAINNET"
+    && ["READY", "READ_ONLY"].includes(accountProjection.status)
+    ? accountProjection.account_id : null;
+  const mainChartPosition = mainChartAccountId !== null
+    ? projectLiveProtectionPosition(accountProjection, tradingSymbol) : null;
+  const mainExecutionHistory = useMainExecutionHistory(mainChartAccountId, tradingSymbol);
   const liveProtectionPosition = liveProtectionAllowed
     ? projectLiveProtectionPosition(accountProjection, tradingSymbol)
     : null;
@@ -549,15 +622,46 @@ export function App() {
       .catch(() => {});
     return () => controller.abort();
   }, []);
-  const switchWorkspaceSymbol = useCallback(async (nextSymbol: string) => {
+  const switchWorkspaceSymbol = useCallback(async (nextSymbol: string, measureMainPosition = false, initialLaunch = false) => {
+    const cold = initialLaunch ? coldTiming.current : null;
+    if (!initialLaunch && coldTiming.current) {
+      coldTiming.current = null;
+      setColdOutput(null);
+    }
     // Even a switch back to the currently visible symbol invalidates a pending
     // older request, whose delayed ACK must not select a stale signal.
     const attempt = ++workspaceSwitchAttempt.current;
-    if (nextSymbol === tradingSymbol) return;
+    navigationTiming.current = null;
+    setNavigationTimingOutput(null);
+    if (nextSymbol === tradingSymbol) {
+      if (cold) {
+        cold.activation = "not-required";
+        setColdOutput(coldLaunchTimingText(cold));
+      }
+      return;
+    }
+    const timing: WorkspaceNavigationTiming | null = measureMainPosition ? {
+      symbol: nextSymbol.trim().toUpperCase(), interval: BYBIT_INTERVAL_BY_TIMEFRAME[timeframe],
+      startedAt: performance.now(),
+    } : null;
+    if (timing) {
+      navigationTiming.current = timing;
+      setNavigationTimingOutput(navigationTimingText(timing));
+    }
+    if (cold) cold.requestAt = performance.now();
     const result = await requestWorkspaceActivation(nextSymbol, marketApiRoutes.workspaceSymbol);
     if (attempt !== workspaceSwitchAttempt.current) return;
     if (!result.ok) {
+      if (cold && coldTiming.current === cold) {
+        cold.activation = "failed";
+        setColdOutput(coldLaunchTimingText(cold));
+        coldTiming.current = null;
+      }
       setWorkspaceSwitchError(result.error);
+      if (timing && navigationTiming.current === timing) {
+        navigationTiming.current = null;
+        setNavigationTimingOutput(`${timing.symbol} · ошибка ACK через ${Math.round(performance.now() - timing.startedAt)} мс`);
+      }
       return;
     }
     setWorkspaceSwitchError(null);
@@ -569,21 +673,37 @@ export function App() {
     setLadderCenterPrice(null);
     setPositionSide("Flat");
     setPositionAverageEntry(null);
+    if (timing && navigationTiming.current === timing) {
+      timing.ack = { generation: result.generation, at: performance.now() };
+      setNavigationTimingOutput(navigationTimingText(timing));
+    }
+    if (cold && coldTiming.current === cold) {
+      cold.activation = "ack";
+      cold.ackAt = performance.now();
+      cold.generation = result.generation;
+      setColdOutput(coldLaunchTimingText(cold));
+    }
     setMarketSymbol(result.symbol, result.generation);
-  }, [tradingSymbol]);
+  }, [tradingSymbol, timeframe]);
   const lastAppliedLaunchSearch = useRef<string | null>(null);
   useEffect(() => {
     if (!launchLink || lastAppliedLaunchSearch.current === launchSearch) return;
+    const initialLaunch = lastAppliedLaunchSearch.current === null
+      && launchLink.symbol === coldTiming.current?.symbol
+      && BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] === coldTiming.current?.interval;
     lastAppliedLaunchSearch.current = launchSearch;
     setMode(launchLink.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink.mode);
     setTimeframe(launchLink.timeframe);
     setMarketTimeframe(launchLink.timeframe);
-    void switchWorkspaceSymbol(launchLink.symbol);
+    void switchWorkspaceSymbol(launchLink.symbol, false, initialLaunch);
   }, [launchLink, launchSearch, switchWorkspaceSymbol]);
   useEffect(() => {
     const oneWvUsdt = accountProjection?.one_wv_usdt ?? currentPaperState?.one_wv_usdt ?? null;
     if (!accountProjection || !oneWvUsdt || !isValidSelectedVolume(oneWvUsdt)) return;
-    const workspaceKey = `${accountProjection.account_id}:${accountProjection.session_generation}:${tradingSymbol}`;
+    // MAIN refresh_generation is snapshot freshness, not a new user sizing workspace.
+    const workspaceKey = accountProjection.provider === "BYBIT"
+      ? `MAIN:${accountProjection.account_id}:${tradingSymbol}`
+      : `${accountProjection.account_id}:${accountProjection.session_generation}:${tradingSymbol}`;
     if (selectedVolumeWorkspaceKey.current === workspaceKey) return;
     selectedVolumeWorkspaceKey.current = workspaceKey;
     setSelectedVolumes({ Buy: oneWvUsdt, Sell: oneWvUsdt });
@@ -745,6 +865,8 @@ export function App() {
   }, [takeDraft]);
 
   const changeTimeframe = (next: ChartTimeframe) => {
+    navigationTiming.current = null;
+    setNavigationTimingOutput(null);
     setTimeframe(next);
     setMarketTimeframe(next);
   };
@@ -1485,6 +1607,24 @@ export function App() {
           {workspaceSwitchError.message}
         </output>
       )}
+      {coldOutput && (
+        <output aria-live="polite" role="status" data-testid="cold-launch-timing">
+          {coldOutput}
+          <button type="button" aria-label="Скрыть замер запуска" onClick={() => {
+            coldTiming.current = null;
+            setColdOutput(null);
+          }}>×</button>
+        </output>
+      )}
+      {mode === "TERMINAL" && navigationTimingOutput && (
+        <output aria-live="polite" role="status" data-testid="main-position-navigation-timing">
+          {navigationTimingOutput}
+          <button type="button" aria-label="Скрыть замер перехода" onClick={() => {
+            navigationTiming.current = null;
+            setNavigationTimingOutput(null);
+          }}>×</button>
+        </output>
+      )}
       {limitSubmissionFeedback && (
         <output aria-live="polite" role="status">
           {limitSubmissionFeedback}
@@ -1797,11 +1937,15 @@ export function App() {
           }}
           onTakeEdit={beginTakeEdit}
           onTakeDelete={() => deleteProtection("TAKE")}
-          averageEntryPrice={mode === "TERMINAL" && protectionPositionSide !== "Flat" || mode === "AUTOPILOT" && robotPosition ? protectionAverageEntry : null}
+          averageEntryPrice={mainChartAccountId !== null ? mainChartPosition?.averageEntry ?? null
+            : mode === "TERMINAL" && protectionPositionSide !== "Flat" || mode === "AUTOPILOT" && robotPosition ? protectionAverageEntry : null}
+          mainTradeMarkers={mainChartAccountId !== null ? mainExecutionHistory.markers : []}
+          mainHistoryStatus={mainChartAccountId !== null ? mainExecutionHistory.status : undefined}
           readOnly={mode === "AUTOPILOT"}
           positionFooter={mode === "AUTOPILOT" ? (
             <RobotExecutionJournal
               selectedTradeId={activeRobotTradeId}
+              revisions={robotGeometry.revisions}
               markers={robotPosition && robotMarkers?.tradeId === activeRobotTradeId
                 && robotMarkers.symbol === tradingSymbol ? robotMarkers.markers : null}
             />
@@ -1950,12 +2094,15 @@ export function App() {
             setProtectionSettings(null);
             dismissTakeDraft();
           }}
-          onWorkspaceSymbolSelect={switchWorkspaceSymbol}
+          onWorkspaceSymbolSelect={(nextSymbol) => void switchWorkspaceSymbol(nextSymbol,
+            mode === "TERMINAL" && accountProjection?.provider === "BYBIT" && accountProjection.environment === "MAINNET") }
           accountOpen={accountOpen}
           onAccountToggle={() => setAccountOpen((open) => !open)}
           accountWorkspaceProjection={accountProjection}
           refreshMain={modeAccountSelection.refreshMain}
           modeAccountId={selectedModeAccountId}
+          otherWorkspaceAccountId={modeAccountSelection.ready
+            ? modeAccountSelection.preferences[mode === "AUTOPILOT" ? "TERMINAL" : "AUTOPILOT"] : null}
           onModeAccountSelect={modeAccountSelection.selectAccount}
           modeAccountError={modeAccountSelection.error}
           mutationsAllowed={mutationsAllowed}

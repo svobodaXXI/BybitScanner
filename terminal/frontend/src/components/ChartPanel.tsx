@@ -40,7 +40,9 @@ import {
   replaceSeriesDataPreservingViewport,
 } from "../chart/followLatest";
 import {
-  calculateDirectionalPinch,
+  beginDirectionalPinch,
+  advanceDirectionalPinch,
+  type DirectionalPinchState,
   scaleRangeAroundAnchor,
   translateLogicalRangeByPixels,
   translatePriceRangeByPixels,
@@ -54,7 +56,7 @@ import {
   TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR,
   visibleRobotTradeMarkers, tradeTrianglePoints, type RobotTradeMarker,
 } from "../chart/robotTradeMarkers";
-import { EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
+import { EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
 import { initialSourceGeometryRange } from "../geometryFeedback/signalChartBridge";
 import { buildOwnerChartDraftV3, buildOwnerSignalDraft, type OwnerChartDraftV3, type OwnerChartPatternV3, type OwnerChartMovement, type OwnerWedgeSubtype, type OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import type { MarketSide, PaperLimitOrder } from "../contracts/trading";
@@ -85,8 +87,7 @@ type Gesture =
   | {
       type: "pinch";
       ids: [number, number];
-      dx: number;
-      dy: number;
+      pinch: DirectionalPinchState;
       logical: number;
       price: number;
       xRange: LogicalRange;
@@ -148,6 +149,8 @@ export function ChartPanel({
   positionFooter,
   readOnly = false,
   robotTradeMarkers = [],
+  mainTradeMarkers = [],
+  mainHistoryStatus,
   editorMode = false,
   referenceDrawings = [],
   editableSeedDrawings = [],
@@ -207,6 +210,9 @@ export function ChartPanel({
   readOnly?: boolean;
   /** Confirmed Telegram card TradeMarkers. Never projected for manual/Editor. */
   robotTradeMarkers?: readonly RobotTradeMarker[];
+  /** Account-scoped MAIN factual executions; display does not grant trading rights. */
+  mainTradeMarkers?: readonly RobotTradeMarker[];
+  mainHistoryStatus?: "loading" | "ready" | "stale" | "unavailable";
   editorMode?: boolean;
   /** Read-only source geometry; only supplied from a verified signal snapshot. */
   referenceDrawings?: readonly DrawingObject[];
@@ -315,6 +321,7 @@ export function ChartPanel({
   const [reviewNote, setReviewNote] = useState(savedReviewNote ?? "");
   const [reviewPending, setReviewPending] = useState(false);
   const [reviewStatus, setReviewStatus] = useState("");
+  const [lastSavedReviewLabel, setLastSavedReviewLabel] = useState(savedReviewLabel);
   const reviewEditSequence = useRef(0);
   const [reviewDirty, setReviewDirty] = useState(() =>
     Boolean(editorMode && signalIdentity && (
@@ -339,31 +346,41 @@ export function ChartPanel({
     if (previous !== current && current !== null && !newSignalMode) markReviewEdited();
   }, [retrospectiveContext?.asOfMs, newSignalMode, markReviewEdited]);
   const submitToken = useRef<{ content: string; key: string } | null>(null);
-  const saveCorrection = async () => {
+  const saveCorrection = async (reject = false) => {
     if (newSignalMode) return;
     if (!editorMode || !signalIdentity || !snapshotRevision || !barsSha256 || !onSaveGeometryReview || reviewPending || extensionPending) return;
     try {
-      if (!correctPattern.trim()) throw new Error("Выберите правильный паттерн");
-      const patternChanged = correctPattern !== (originalPattern ?? "");
-      if (patternChanged && !isEditorReviewPattern(correctPattern))
-        throw new Error("Неподдерживаемый правильный паттерн");
-      const geometryChanged = referenceDrawings.some((reference) => {
-        const editable = drawings.find((line) => line.id === `editable:${reference.id}`);
-        return !editable || JSON.stringify(reference.anchors) !== JSON.stringify(editable.anchors);
-      });
-      const label: GeometryReviewDraft["label"] = geometryChanged ? "GEOMETRY_CORRECTED"
-        : patternChanged ? "PATTERN_CORRECTED"
-          : savedReviewLabel === "FALSE_POSITIVE" || savedReviewLabel === "UNCERTAIN"
-            ? savedReviewLabel : "CONFIRMED";
-      const draft = buildEditorGeometryReview({
+      const identity = {
         signalId: signalIdentity, snapshotRevision, barsSha256,
-        label, correctedPattern: patternChanged
-          ? correctPattern as GeometryReviewDraft["corrected_pattern"] : undefined,
         frozenCandles: candles,
-        referenceDrawings, editableDrawings: drawings,
         contextAsOfMs: retrospectiveContext?.asOfMs,
         contextBarsSha256: retrospectiveContext?.barsSha256,
-      });
+      };
+      let draft: GeometryReviewDraft;
+      if (reject) {
+        if (!referenceDrawings.length) throw new Error("Исходная геометрия недоступна");
+        // Rejection labels the immutable Scanner signal, not the local drawing
+        // draft. Neither an alternative pattern nor repaired lines are needed.
+        draft = buildGeometryReviewDraft({ ...identity, label: "FALSE_POSITIVE", drawings: [] });
+      } else {
+        if (!correctPattern.trim()) throw new Error("Выберите правильный паттерн");
+        const patternChanged = correctPattern !== (originalPattern ?? "");
+        if (patternChanged && !isEditorReviewPattern(correctPattern))
+          throw new Error("Неподдерживаемый правильный паттерн");
+        const geometryChanged = referenceDrawings.some((reference) => {
+          const editable = drawings.find((line) => line.id === `editable:${reference.id}`);
+          return !editable || JSON.stringify(reference.anchors) !== JSON.stringify(editable.anchors);
+        });
+        const label: GeometryReviewDraft["label"] = geometryChanged ? "GEOMETRY_CORRECTED"
+          : patternChanged ? "PATTERN_CORRECTED"
+            : lastSavedReviewLabel === "FALSE_POSITIVE" || lastSavedReviewLabel === "UNCERTAIN"
+              ? lastSavedReviewLabel : "CONFIRMED";
+        draft = buildEditorGeometryReview({
+          ...identity, label, correctedPattern: patternChanged
+            ? correctPattern as GeometryReviewDraft["corrected_pattern"] : undefined,
+          referenceDrawings, editableDrawings: drawings,
+        });
+      }
       const note = reviewNote.trim();
       const content = JSON.stringify({ ...draft, note });
       if (submitToken.current?.content !== content) {
@@ -372,13 +389,14 @@ export function ChartPanel({
       }
       const submittedSequence = reviewEditSequence.current;
       setReviewPending(true);
-      setReviewStatus("Сохранение исправления…");
+      setReviewStatus(reject ? "Сохранение браковки…" : "Сохранение исправления…");
       await onSaveGeometryReview({
         ...draft, note, idempotency_key: submitToken.current.key,
       });
+      setLastSavedReviewLabel(draft.label);
       if (submittedSequence === reviewEditSequence.current) {
         setReviewDirty(false);
-        setReviewStatus(label === "CONFIRMED" ? "" : "Исправление сохранено");
+        setReviewStatus(draft.label === "CONFIRMED" || draft.label === "FALSE_POSITIVE" ? "" : "Исправление сохранено");
       } else {
         setReviewDirty(true);
         setReviewStatus("");
@@ -694,10 +712,9 @@ export function ChartPanel({
     };
   }, [renderTick]);
   const visibleRobotMarkers = useMemo(
-    () => readOnly
-      ? visibleRobotTradeMarkers(robotTradeMarkers, candles, timeframe)
-      : [],
-    [readOnly, robotTradeMarkers, candles, timeframe],
+    () => editorMode ? [] : visibleRobotTradeMarkers(
+      readOnly ? robotTradeMarkers : mainTradeMarkers, candles, timeframe),
+    [editorMode, readOnly, robotTradeMarkers, mainTradeMarkers, candles, timeframe],
   );
   const robotMarkerShapes = visibleRobotMarkers.flatMap((marker, index) => {
     const x = coordinates.logicalToX(marker.logical);
@@ -758,8 +775,7 @@ export function ChartPanel({
       gesture.current = {
         type: "pinch",
         ids: [id1, id2],
-        dx: Math.abs(b.x - a.x),
-        dy: Math.abs(b.y - a.y),
+        pinch: beginDirectionalPinch(b.x - a.x, b.y - a.y),
         logical,
         price,
         xRange,
@@ -811,7 +827,12 @@ export function ChartPanel({
     event.currentTarget.setPointerCapture(event.pointerId);
     if (pointers.current.size === 2) {
       clearCrosshairTimer();
+      // A queued single-finger pan must not overwrite the new pinch viewport.
+      panBatcherRef.current?.cancel();
       touchCrosshair.current.state = { mode: "IDLE" };
+      touchCrosshair.current.pointerId = null;
+      touchCrosshair.current.last = null;
+      gesture.current = null;
       beginPinch();
       return;
     }
@@ -906,12 +927,8 @@ export function ChartPanel({
       const a = pointers.current.get(g.ids[0]),
         b = pointers.current.get(g.ids[1]);
       if (!a || !b) return;
-      const d = calculateDirectionalPinch(
-        g.dx,
-        g.dy,
-        Math.abs(b.x - a.x),
-        Math.abs(b.y - a.y),
-      );
+      const d = advanceDirectionalPinch(g.pinch, b.x - a.x, b.y - a.y);
+      g.pinch = d.state;
       if (d.axes === "X" || d.axes === "XY") {
         chart
           .timeScale()
@@ -1196,6 +1213,14 @@ export function ChartPanel({
               onClick={() => void saveCorrection()}>
               {reviewPending ? "Сохранение…" : reviewStatus.startsWith("Не удалось сохранить:") ? "Не удалось сохранить" : "Передать исправление"}
             </button>
+            {lastSavedReviewLabel === "FALSE_POSITIVE" && (
+              <output className="editor-review-success" role="status" aria-live="polite">
+                Сигнал забракован
+              </output>
+            )}
+            {reviewStatus.startsWith("Не удалось сохранить:") && (
+              <output className="editor-owner-signal-error-detail" role="alert">{reviewStatus}</output>
+            )}
             {reviewStatus === "Исправление сохранено" && !reviewDirty && (
               <output className="editor-review-success" role="status" aria-live="polite">
                 Исправление сохранено
@@ -1237,6 +1262,13 @@ export function ChartPanel({
                 disabled={reviewPending || proposalPending}
                 onClick={restoreOriginalGeometry}>
                 Вернуть исходную геометрию
+              </button>
+            )}
+            {!ownerChartMode && !newSignalMode && signalIdentity && (
+              <button type="button" className="editor-reject-signal"
+                disabled={extensionPending || reviewPending || !snapshotRevision || !barsSha256 || !onSaveGeometryReview || !referenceDrawings.length}
+                onClick={() => void saveCorrection(true)}>
+                ❌ Ошибочный сигнал
               </button>
             )}
           </div>
@@ -1312,8 +1344,17 @@ export function ChartPanel({
             </span>
           );
         })()}
+        {!editorMode && !readOnly && mainHistoryStatus && (
+          <output aria-live="polite" style={{ position: "absolute", left: 4, bottom: 32,
+            zIndex: 5, fontSize: 10, color: mainHistoryStatus === "unavailable" || mainHistoryStatus === "stale" ? "#ffdcaa" : "#8996a3",
+            background: "var(--chart-bg)", pointerEvents: "none" }}>
+            {mainHistoryStatus === "ready" ? "MAIN: исполнения за 7 суток"
+              : mainHistoryStatus === "loading" ? "MAIN: загрузка исполнений…"
+              : mainHistoryStatus === "stale" ? "MAIN: сохранённые исполнения, обновление недоступно" : "MAIN: исполнения недоступны"}
+          </output>
+        )}
         {robotMarkerShapes.length > 0 ? (
-          <svg className="robot-execution-marker-layer" aria-label="Маркеры исполнений робота"
+          <svg className="robot-execution-marker-layer" aria-label={readOnly ? "Маркеры исполнений робота" : "Маркеры исполнений MAIN"}
             aria-hidden="true" viewBox={`0 0 ${hostRef.current?.clientWidth ?? 1} ${hostRef.current?.clientHeight ?? 1}`}
             preserveAspectRatio="none">
             {robotMarkerShapes}

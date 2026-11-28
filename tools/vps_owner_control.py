@@ -7,7 +7,9 @@ so the action is not tied to the lifetime of the SSH/Termius connection.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import stat
 import re
 import subprocess
 import sys
@@ -20,7 +22,7 @@ PYTHON = REPO + "/venv/bin/python"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 ORIGIN = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
-ACTIONS = ("update", "start", "stop", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare")
+ACTIONS = ("update", "start", "stop", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal")
 UNIT_PREFIX = "bybitscanner-owner-"
 
 
@@ -31,12 +33,15 @@ def unit_name(request: str) -> str:
 
 
 def _read_owner_fields(request: str, *, run=subprocess.run) -> dict:
-    result = run(
-        ["systemctl", "show", "--no-pager",
-         "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description",
-         unit_name(request)],
-        capture_output=True, text=True, timeout=12, check=False,
-    )
+    try:
+        result = run(
+            ["systemctl", "show", "--no-pager",
+             "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description",
+             unit_name(request)],
+            capture_output=True, text=True, timeout=12, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
     if result.returncode != 0:
         return {}
     fields = {}
@@ -138,6 +143,7 @@ def status(request: str, *, run=subprocess.run, verify_sha: str = "",
     fields = _read_owner_fields(request, run=run)
     if not fields:
         print("STATUS=UNPROVEN REQUEST_ID=" + request)
+        _print_unknown_request_intent(request)
         return 2
     state = _owner_state(fields)
     print("REQUEST_ID=" + request)
@@ -162,7 +168,7 @@ def status(request: str, *, run=subprocess.run, verify_sha: str = "",
         return verify_update(verify_sha)
     if state == "FINISHED_OK" and verify_start_sha:
         match = re.fullmatch(
-            r"BybitScanner (start|update-and-start) ([0-9a-f]{40}) origin=([A-Za-z0-9_.-]{1,64})",
+            r"BybitScanner (start|update-and-start|update-after-readonly-stop-refusal) ([0-9a-f]{40}) origin=([A-Za-z0-9_.-]{1,64})",
             fields.get("Description", ""),
         )
         if not match or verify_start_sha not in ("installed", match.group(2)):
@@ -189,6 +195,105 @@ def _verified_take_closed_stage(sha: str) -> Path:
     ):
         raise ValueError("take_closed_target_stage_or_module_unproven")
     return stage
+
+
+def _owner_request_path(request: str, *, create: bool = False,
+                        root: Path | None = None, trusted_uid: int = 0) -> Path:
+    """Reuse the protected release journal; never trust a symlink or writable parent."""
+    from tools.vps_gitless_release_activate import TRANSACTIONS, _sync_directory
+    unit_name(request)
+    directory = TRANSACTIONS if root is None else root
+    parent = directory.parent
+    info = parent.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != trusted_uid
+            or info.st_mode & 0o022):
+        raise ValueError("owner_request_parent_untrusted")
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        if not create:
+            return directory / (".owner-request-" + request)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != trusted_uid
+            or info.st_mode & 0o077):
+        raise ValueError("owner_request_journal_untrusted")
+    if create:
+        _sync_directory(parent)
+    return directory / (".owner-request-" + request)
+
+
+def _read_request_intent(path: Path) -> bytes | None:
+    """Missing is distinct from corrupt/unsafe; no success is inferred from intent."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != path.parent.stat().st_uid
+            or info.st_mode & 0o077 or info.st_size > 4096):
+        raise ValueError("owner_request_intent_untrusted")
+    return path.read_bytes()
+
+
+def _print_unknown_request_intent(request: str) -> None:
+    """Recover identity only, never dispatch or infer the last completed phase.
+
+    A durable reservation predates systemd-run. It cannot distinguish a crash
+    before dispatch from a lost/failed/completed unit. Target-scoped STOP and
+    install receipts have separate canonical proof gates; do not attribute them
+    to a UUID here or authorize continuation.
+    """
+    try:
+        raw = _read_request_intent(_owner_request_path(request))
+        if raw is None:
+            print("REQUEST_INTENT=ABSENT")
+            return
+        record = json.loads(raw)
+        if not isinstance(record, dict) or set(record) != {
+            "schema", "request_id", "action", "target_sha", "origin",
+            "expected_installed_sha",
+        }:
+            raise ValueError("invalid_intent_shape")
+        action, target, origin, old = (
+            record["action"], record["target_sha"], record["origin"],
+            record["expected_installed_sha"],
+        )
+        if (type(record["schema"]) is not int or record["schema"] != 1
+                or record["request_id"] != request
+                or not isinstance(action, str) or action not in ACTIONS
+                or not isinstance(target, str) or SHA.fullmatch(target) is None
+                or not isinstance(origin, str) or ORIGIN.fullmatch(origin) is None
+                or (old is not None and (
+                    action not in ("update", "update-and-start")
+                    or not isinstance(old, str) or SHA.fullmatch(old) is None
+                    or old == target))
+                or raw != (json.dumps(record, sort_keys=True, separators=(",", ":"))
+                           + "\n").encode("ascii")):
+            raise ValueError("invalid_intent_identity")
+    except (OSError, ValueError, TypeError, UnicodeError):
+        print("REQUEST_INTENT=UNPROVEN")
+        return
+    print("REQUEST_INTENT=RECORDED")
+    print("INTENT_ACTION=" + action)
+    print("INTENT_TARGET_SHA=" + target)
+    print("INTENT_EXPECTED_INSTALLED_SHA=" + (old or "NOT_PINNED"))
+    print("RECOVERY_BOUNDARY=DISPATCH_UNPROVEN; no retry")
+
+
+def _reserve_request_intent(request: str, payload: bytes) -> None:
+    """One durable dispatch reservation, even across systemd loss/reboot.
+
+    An interruption before dispatch may strand the intent deliberately. Never
+    remove or overwrite it, and never regard it as proof of execution.
+    """
+    from tools.vps_gitless_release_activate import _sync_directory
+    path = _owner_request_path(request, create=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(path.parent)
 
 
 def submit(action: str, sha: str, request: str, origin: str,
@@ -221,11 +326,27 @@ def submit(action: str, sha: str, request: str, origin: str,
     # Legacy units with 12-digit descriptions remain queryable by status()
     # but cannot silently accept a new submission under the same UUID.
     description = "BybitScanner " + action + " " + sha + " origin=" + origin
-    probe = run(
-        ["systemctl", "show", "--no-pager",
-         "--property=LoadState,Description", unit],
-        capture_output=True, text=True, timeout=12, check=False,
-    )
+    payload = (json.dumps({
+        "schema": 1, "request_id": request, "action": action, "target_sha": sha,
+        "origin": origin, "expected_installed_sha": expected_installed_sha,
+    }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    try:
+        recorded = _read_request_intent(_owner_request_path(request))
+    except (OSError, ValueError):
+        print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
+        return 2
+    if recorded is not None and recorded != payload:
+        print("SUBMISSION=BLOCKED_REQUEST_IDENTITY_MISMATCH REQUEST_ID=" + request)
+        return 2
+    try:
+        probe = run(
+            ["systemctl", "show", "--no-pager",
+             "--property=LoadState,Description", unit],
+            capture_output=True, text=True, timeout=12, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
+        return 2
     if probe.returncode != 0:
         print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
         return 2
@@ -235,15 +356,25 @@ def submit(action: str, sha: str, request: str, origin: str,
         if fields.get("Description") != description:
             print("SUBMISSION=BLOCKED_REQUEST_IDENTITY_MISMATCH REQUEST_ID=" + request)
             return 2
+        # Legacy loaded units have no durable predecessor fingerprint.
+        if recorded is None and expected_installed_sha is not None:
+            print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
+            return 2
         print("SUBMISSION=EXISTS REQUEST_ID=" + request)
         return status(request, run=run)
     if fields.get("LoadState") != "not-found":
         print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
         return 2
 
+    if recorded is not None:
+        print("SUBMISSION=UNPROVEN; durable intent exists, never retry the action REQUEST_ID=" + request)
+        return 2
+
     # Staging is necessary only for a *new* update, never to read an
     # already-detached operation after its verified stage has been retired.
-    stage = _verified_take_closed_stage(sha) if action == "update-take-closed" else None
+    stage = (_verified_take_closed_stage(sha)
+             if action in ("update-take-closed", "update-after-readonly-stop-refusal")
+             else None)
 
     cmd = [
         "systemd-run", "--no-block", "--remain-after-exit",
@@ -255,7 +386,22 @@ def submit(action: str, sha: str, request: str, origin: str,
         *(["--expected-installed-sha", expected_installed_sha]
           if expected_installed_sha is not None else []),
     ]
-    result = run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    try:
+        _reserve_request_intent(request, payload)
+    except (OSError, ValueError):
+        # Includes concurrent reservation, incomplete writes and fsync failure.
+        # No dispatch unless this exact invocation sealed a fresh intent.
+        print("SUBMISSION=UNPROVEN REQUEST_ID=" + request)
+        return 2
+    try:
+        result = run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        # The service may already have been enqueued before the client failed.
+        # Never infer non-dispatch or try a second systemd-run.
+        print("REQUEST_ID=" + request)
+        print("UNIT=" + unit)
+        print("SUBMISSION=UNPROVEN; use status, never retry the action")
+        return 2
     print("REQUEST_ID=" + request)
     print("UNIT=" + unit)
     if result.returncode != 0:

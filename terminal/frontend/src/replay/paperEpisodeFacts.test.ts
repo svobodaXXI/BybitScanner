@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ReplayDocument } from "./replayModel";
+import { parseReplayDocument, type ReplayDocument } from "./replayModel";
+import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -81,6 +82,36 @@ const originalArchive = {
 };
 
 describe("PAPER episode facts are display-only, never SIMULATION fills", () => {
+  it("accepts the exact short ticker through facts, history, coordinates and marker matching", () => {
+    for (const symbol of ["SUSDT", "WUSDT", "ARUSDT", "BTCUSDT", "1000000MOGUSDT", "A".repeat(26) + "USDT"]) {
+      const facts = parsePaperEpisodeFacts({ ...source, symbol });
+      const history = parseReplayDocument(market(symbol));
+      expect(facts.symbol).toBe(symbol);
+      expect(history.symbol).toBe(symbol);
+      expect(parseReplayDocument({ ...market(symbol), mode: "STRATEGY",
+        market_data_source: "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M" }).symbol).toBe(symbol);
+      expect(matchPaperFactsToMarket(facts, history).markers).toHaveLength(2);
+      const start = "2026-10-01T00:00", end = "2026-10-01T23:59";
+      expect(parseRunCoordinates(symbol + " | " + start + " | " + end).symbol).toBe(symbol);
+      expect(makeWedgeRunRequest(onlyWedges(), symbol, start, end, "1000").symbol).toBe(symbol);
+      expect(parseWedgeStatus({
+        namespace: "SIMULATION", can_attempt: false, wedge_engine_available: true,
+        python_dependencies_available: true, archive_files_present: true,
+        wedge_risk_profile_present: false,
+        archive_hint: { symbol, start_utc: start, end_utc_inclusive: end },
+      }).archive_hint?.symbol).toBe(symbol);
+    }
+    for (const symbol of ["USDT", "SUSDC", "S/USDT", "sUSDT", "SUSDT\n", "A".repeat(27) + "USDT"]) {
+      expect(isReplayUsdtSymbol(symbol)).toBe(false);
+      expect(() => parsePaperEpisodeFacts({ ...source, symbol })).toThrow();
+      // Generic MARKET_ONLY archives retain their existing broader contract.
+      expect(() => parseReplayDocument({ ...market(symbol), mode: "STRATEGY",
+        market_data_source: "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M" })).toThrow();
+    }
+    const facts = parsePaperEpisodeFacts({ ...source, symbol: "SUSDT" });
+    expect(matchPaperFactsToMarket(facts, parseReplayDocument(market("WUSDT"))).status).toBe("WAIT_MARKET");
+  });
+
   it("preserves exact execution prices and maps them only onto real closed M5", () => {
     const facts = parsePaperEpisodeFacts(source);
     const history = market();
@@ -103,6 +134,24 @@ describe("PAPER episode facts are display-only, never SIMULATION fills", () => {
     ])).toHaveLength(1);
     expect(revealedPaperMarkers(overlay, [])).toEqual([]);
     expect(JSON.stringify(history.events)).toBe(original); // never modify the simulation
+  });
+
+  it("counts only causally revealed PAPER entry and exit allocations, including partials", () => {
+    const facts = parsePaperEpisodeFacts(source);
+    const doc = market();
+    const overlay = matchPaperFactsToMarket(facts, doc);
+    const candles = doc.events.map(event => event.candle!);
+    expect(visiblePaperExecutionCounts(facts, overlay, [])).toEqual({ entries: 0, exits: 0 });
+    expect(visiblePaperExecutionCounts(facts, overlay, candles.slice(0, 3))).toEqual({ entries: 1, exits: 0 });
+    expect(visiblePaperExecutionCounts(facts, overlay, candles)).toEqual({ entries: 1, exits: 1 });
+    const partials = { ...facts, execution_allocations: [
+      ...facts.execution_allocations,
+      { ...facts.execution_allocations[0], allocation_role: "INCREASE" as const },
+      { ...facts.execution_allocations[1], allocation_role: "REDUCE" as const },
+    ] };
+    expect(visiblePaperExecutionCounts(partials, overlay, candles)).toEqual({ entries: 2, exits: 2 });
+    expect(visiblePaperExecutionCounts(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), candles))
+      .toEqual({ entries: 0, exits: 0 });
   });
 
   it("maps exact M5-boundary executions to the next fully closed bar, not the past", () => {
@@ -247,4 +296,163 @@ describe("PAPER episode facts are display-only, never SIMULATION fills", () => {
     expect(facts.pnl_usdt).toBe("0E-8");
     expect(facts.execution_allocations[0].allocated_fee).toBe("0E-8");
   });
+});
+
+
+describe("PAPER mixed-controller cohorts match canonical Diary scope", () => {
+  const [open, close] = source.execution_allocations;
+  const mixed = (allocations: typeof source.execution_allocations,
+                 cohort = "JOINT_MANAGEMENT", owner = "ROBOT") =>
+    ({ ...source, cohort, owner, execution_allocations: allocations });
+  const reduce = { ...close, execution_id: "exec-reduce", order_id: "order-reduce",
+    allocation_role: "REDUCE", controller: "MANUAL", allocated_quantity: "1",
+    occurred_at_ms: open.occurred_at_ms + 1000 };
+  const increase = { ...open, execution_id: "exec-increase", order_id: "order-increase",
+    allocation_role: "INCREASE", controller: "MANUAL", allocated_quantity: "1",
+    occurred_at_ms: open.occurred_at_ms + 1000 };
+
+  it("accepts manual opening and Robot close under both joint report scopes", () => {
+    const rows = [{ ...open, controller: "MANUAL" }, close];
+    for (const owner of ["ROBOT", "MANUAL"]) {
+      const facts = parsePaperEpisodeFacts(mixed(rows, "JOINT_MANAGEMENT", owner));
+      expect(facts.execution_allocations.map(a => a.controller)).toEqual(["MANUAL", "ROBOT"]);
+      expect(facts.cohort).toBe("JOINT_MANAGEMENT");
+    }
+  });
+
+  it("replays manual open and increase, then Robot increase and close", () => {
+    const rows = [
+      { ...open, controller: "MANUAL" },
+      increase,
+      { ...increase, execution_id: "exec-robot-add", order_id: "order-robot-add",
+        controller: "ROBOT", occurred_at_ms: increase.occurred_at_ms + 1000 },
+      { ...close, allocated_quantity: "4" },
+    ];
+    const facts = parsePaperEpisodeFacts(mixed(rows));
+    expect(facts.execution_allocations).toEqual(rows);
+    expect(matchPaperFactsToMarket(facts, market()).markers).toHaveLength(4);
+  });
+
+  it("accepts manual partial reduction or increase without changing the source executions", () => {
+    for (const mid of [reduce, increase]) {
+      const rows = [open, mid, { ...close,
+        allocated_quantity: mid.allocation_role === "REDUCE" ? "1" : "3" }];
+      const facts = parsePaperEpisodeFacts(mixed(rows));
+      expect(facts.execution_allocations).toEqual(rows);
+      expect(matchPaperFactsToMarket(facts, market()).markers).toHaveLength(3);
+    }
+  });
+
+  it("accepts manual increase and manual final close as joint, not assisted", () => {
+    const rows = [open, increase, { ...close, controller: "MANUAL", allocated_quantity: "3" }];
+    expect(parsePaperEpisodeFacts(mixed(rows)).cohort).toBe("JOINT_MANAGEMENT");
+    expect(() => parsePaperEpisodeFacts(mixed(rows, "ROBOT_MANUAL_CLOSE"))).toThrow();
+  });
+
+  it("rejects mislabeled autonomous, assisted, unknown and invalid intermediate lifecycle", () => {
+    const assisted = [open, { ...close, controller: "MANUAL" }];
+    expect(parsePaperEpisodeFacts(mixed(assisted, "ROBOT_MANUAL_CLOSE")).cohort)
+      .toBe("ROBOT_MANUAL_CLOSE");
+    for (const rows of [
+      [open, close],
+      assisted,
+      [open, { ...reduce, controller: "EXTERNAL" }, close],
+      [open, { ...increase, allocation_role: "OPEN" }, close],
+    ]) expect(() => parsePaperEpisodeFacts(mixed(rows))).toThrow();
+  });
+});
+
+
+describe("Exact Robot candidate archive independent of D2", () => {
+  const d2 = { status: "D2_STORE_ABSENT", source: "TRADING_DIARY_D2",
+    geometry_status: "NOT_EXPORTED", decision_scope: "D2_OBSERVATIONS_NOT_ROBOT_RUNTIME_LOG" };
+  const candidate = {
+    verified_signal: {
+      trade_episode_id: source.trade_episode_id, source_revision: source.source_revision,
+      candidate_id: "candidate-42", pattern: "Falling Wedge", source_timeframe: "5m",
+      status: "PROVEN", provenance: "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+      evidence_scope: "EXACT_WEDGE_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+    },
+    signal_time_ms: t + 300_000,
+    geometry: { ...originalArchive, linkage_basis: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE" },
+  };
+  it("preserves original boundaries and truthful D2 absence", () => {
+    const imported = parsePaperEpisodeFacts({ ...source, setup_context: d2, candidate_geometry: candidate });
+    expect(imported.setup_context?.status).toBe("D2_STORE_ABSENT");
+    expect(imported.candidate_geometry?.geometry.boundaries[0].anchors)
+      .toEqual(originalArchive.snapshot.boundaries[0].anchors);
+    expect(imported.candidate_geometry?.pattern).toBe("Falling Wedge");
+  });
+  it("rejects mismatched revision, episode, candidate, timeframe, future time and conflicting D2", () => {
+    for (const patch of [
+      { source_revision: 4 }, { trade_episode_id: "te_" + "b".repeat(24) },
+      { candidate_id: "other" }, { source_timeframe: "1m" }, { status: "UNPROVEN" },
+    ]) expect(() => parsePaperEpisodeFacts({ ...source, setup_context: d2,
+      candidate_geometry: { ...candidate, verified_signal: { ...candidate.verified_signal, ...patch } },
+    })).toThrow();
+    expect(() => parsePaperEpisodeFacts({ ...source, setup_context: d2,
+      candidate_geometry: { ...candidate, signal_time_ms: originalArchive.sent_at_ms + 1 },
+    })).toThrow();
+    expect(() => parsePaperEpisodeFacts({ ...source, setup_context: { ...d2, status: "CONFLICTING_D2_LINK" },
+      candidate_geometry: candidate,
+    })).toThrow();
+  });
+});
+
+
+describe("Recorded wedge revisions", () => {
+  it("reveals only causal observations and rejects a conflicting chain without hiding fills", () => {
+    const old = { boundary_id: "upper", kind: "ray", anchors: [
+      {bar_open_time_ms:t,price:102},{bar_open_time_ms:t+300000,price:101},
+    ]};
+    const current = { ...old, anchors: [old.anchors[0],{bar_open_time_ms:t+600000,price:101}] };
+    const at = t+900001;
+    const d2 = { ...linkedD2, geometry_status:"ORIGINAL_ARCHIVE_HASH_VERIFIED",
+      original_geometry:{ ...originalArchive,snapshot:{...originalArchive.snapshot,boundaries:[old]}} };
+    const event = { revision:1, event:"Паттерн перестроен", event_time_ms:at,
+      candidate_id:"candidate-42",source_geometry_sha256:"a".repeat(64),family:"falling",
+      source_trade_id:"print-1",reason:"CONTROL_CONTACT",previous_extreme:"98",
+      trigger_price:"97.99",previous_boundary:old,current_boundary:current };
+    const payload = { schema:"BYBITSCANNER_WEDGE_GEOMETRY_REVISIONS_V1",
+      source:"ROBOT_OBSERVED_PUBLIC_TRADES",coverage:"LOCAL_OBSERVATION_NOT_COMPLETE_EXCHANGE_TAPE",
+      candidate_id:"candidate-42",source_geometry_sha256:"a".repeat(64),events:[event] };
+    const facts = parsePaperEpisodeFacts({...source,setup_context:d2,geometry_revisions:payload});
+    expect(visibleGeometryRevisions(facts,at-1)).toEqual([]);
+    expect(visibleGeometryRevisions(facts,at)[0].current_boundary).toEqual(current);
+    expect(visibleGeometryRevisions(facts,at)[0].previous_boundary).toEqual(old);
+    expect(visibleGeometryRevisions(facts,at-1)).toEqual([]); // rewind
+    const broken = parsePaperEpisodeFacts({...source,setup_context:d2,
+      geometry_revisions:{...payload,events:[{...event,previous_boundary:current}]}});
+    expect(broken.geometry_revisions).toBeUndefined();
+    expect(broken.execution_allocations).toHaveLength(2);
+  });
+});
+
+
+it("shows only verified saved Box plan after its decision, without converting plans to executions", () => {
+  const d2 = { status: "NO_EXACT_EPISODE_LINK", source: "TRADING_DIARY_D2",
+    geometry_status: "NOT_EXPORTED", decision_scope: "D2_OBSERVATIONS_NOT_ROBOT_RUNTIME_LOG" };
+  const box = {
+    schema: "BYBITSCANNER_FROZEN_BOX_PLAN_GEOMETRY_V1",
+    source: "VERIFIED_DURABLE_BOX_PLAN_NOT_ORIGINAL_ARCHIVE",
+    trade_episode_id: source.trade_episode_id, source_revision: source.source_revision,
+    source_candidate_id: "box-plan-" + "a".repeat(64), robot_candidate_id: "box-robot-" + "a".repeat(64),
+    source_snapshot_sha256: "b".repeat(64), symbol: source.symbol, side: source.side, timeframe: "5",
+    a_time_ms: t, b_time_ms: t + 300000, decision_time_ms: t + 600000,
+    anchors: { a_price: "112", b_price: "100" },
+    fibonacci: { f1: "100", f1618: "92", f2618: "79" },
+    limit_prices: ["94", "93.2", "92.4", "91.6"],
+  };
+  const facts = parsePaperEpisodeFacts({ ...source, setup_context: d2, box_plan_geometry: box });
+  const overlay = matchPaperFactsToMarket(facts, market());
+  expect(facts.box_plan_geometry?.fibonacci.f1618).toBe("92");
+  expect(visibleBoxPlan(facts, overlay, box.decision_time_ms - 1)).toBeUndefined();
+  expect(visibleBoxPlan(facts, overlay, box.decision_time_ms)).toEqual(facts.box_plan_geometry);
+  expect(visibleBoxPlan(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), box.decision_time_ms)).toBeUndefined();
+  for (const patch of [{ source_revision: 99 }, { robot_candidate_id: "foreign" },
+    { decision_time_ms: source.opened_at_ms + 1 }, { limit_prices: ["94"] }]) {
+    const bad = parsePaperEpisodeFacts({ ...source, setup_context: d2, box_plan_geometry: { ...box, ...patch } });
+    expect(bad.box_plan_geometry).toBeUndefined();
+    expect(bad.execution_allocations).toEqual(facts.execution_allocations);
+  }
 });

@@ -30,6 +30,8 @@ Rising Wedge hypothesis:
 """
 
 
+import math
+
 from .candidate import DEFAULT_TOLERANCE_PERCENT
 from confirmation import calculate_atr
 
@@ -1133,6 +1135,82 @@ def evaluate_body_zone_breaches(
         "lower_body_breach_early_indices": lower_body_breach_early_indices,
         "lower_body_breach_late_indices": lower_body_breach_late_indices,
     }
+
+
+def evaluate_strict_wedge_wicks(line, candles, side, end_index, current_index):
+    """Measure only the strict side from its own anchor through formation END.
+
+    No price tolerance: allow only floating-point arithmetic roundoff.
+    None means evidence unavailable; never represents a measured clean line.
+    Breakout candles after END cannot change a frozen formation.
+    """
+    if candles is None:
+        return None
+    start = line.get("anchor_index")
+    if (not isinstance(start, int) or not isinstance(end_index, int)
+            or start < 0 or end_index < start or end_index >= len(candles)
+            or (current_index is not None and end_index > current_index)):
+        return None
+    if side not in ("upper", "lower"):
+        return None
+    try:
+        slope = float(line["slope"])
+        intercept = float(line["intercept"])
+        values = candles["high" if side == "upper" else "low"].to_numpy(copy=False)
+        breaches = []
+        for i in range(start, end_index + 1):
+            actual = float(values[i])
+            projected = line_value(line, i)
+            product = slope * i
+            if not all(math.isfinite(v) for v in (actual, projected, product, intercept)):
+                return None
+            if actual <= 0 or projected <= 0:
+                return None
+            # Account for the multiply/add and line-coefficient roundoff only.
+            epsilon = 4 * (math.ulp(product) + math.ulp(intercept)
+                           + math.ulp(actual) + math.ulp(projected))
+            delta = actual - projected if side == "upper" else projected - actual
+            if delta > epsilon:
+                breaches.append(i)
+        return breaches
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, IndexError):
+        return None
+
+
+def is_isolated_strict_wick(line, candles, side, index, end_index, points):
+    """One interior wick, body contained, independently supported line.
+
+    The caller has already measured exactly one strict-side excursion.
+    Require the two actual line contacts and at least one additional
+    confirmed clean support from the native candidate. Never use the
+    anomalous candle as a contact or as the formation end. No new ATR or
+    price-distance threshold; support uses the existing candidate rule.
+    """
+    try:
+        start = line["anchor_index"]
+        second = line["second_index"]
+        if not start < index < end_index or index == second:
+            return False
+        row = candles.iloc[index]
+        o, c = float(row.open), float(row.close)
+        projected = line_value(line, index)
+        if not all(math.isfinite(v) and v > 0 for v in (o, c, projected)):
+            return False
+        body = max(o, c) if side == "upper" else min(o, c)
+        product = float(line["slope"]) * index
+        epsilon = 4 * (math.ulp(product) + math.ulp(float(line["intercept"]))
+                       + math.ulp(body) + math.ulp(projected))
+        delta = body - projected if side == "upper" else projected - body
+        if delta > epsilon:
+            return False
+        # Keep the structural pivot list intact. The exceptional wick may
+        # not itself be part of the candidate's confirmed support.
+        support = {p["index"] for p in points}
+        if index in support or not {start, second}.issubset(support):
+            return False
+        return len({i for i in support if start <= i <= end_index}) >= 3
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, IndexError):
+        return False
 
 
 def evaluate_formation_body_fit(upper_line, lower_line, candles, end_index):

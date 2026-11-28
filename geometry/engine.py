@@ -45,6 +45,10 @@ from .evaluation import (
 )
 
 from .touches import _atr_series
+from .wedge_boundaries import (
+    build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
+    build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
+)
 
 from .ranking import (
     rank_geometry
@@ -53,6 +57,7 @@ from .ranking import (
 from .triangle_boundaries import (
     anchor_order_possible,
     build_triangle_only_lines,
+    build_closed_wick_triangle_pairs,
     is_triangle_only
 )
 
@@ -217,6 +222,63 @@ def _is_candidate_fresh(
     )
 
 
+def _preserve_corrective_episode(candidates, candles):
+    """Remove a proven nested tail of the same corrective wedge episode.
+
+    The earlier pair must already be fresh and structurally admitted, have
+    a clean strict side, and share the final opposite contact with the tail.
+    The tail's START is exactly the earlier strict line's second contact.
+    The earlier preceding impulse exceeds its first counter-wave, whereas
+    the tail's local impulse does not. Otherwise keep the existing pool.
+    No score, distance threshold, or new pivot is introduced.
+    """
+    if candles is None:
+        return candidates
+
+    owners = set()
+    tails = {}
+    for i, candidate in enumerate(candidates):
+        if not candidate["fresh"]:
+            continue
+        g = candidate["geometry"]
+        pm = getattr(g, "pair_metrics", {}) or {}
+        seq = pm.get("anchor_sequence") or {}
+        family = seq.get("family")
+        side = {"falling": "high", "rising": "low"}.get(family)
+        if side is None or not seq.get("valid"):
+            continue
+        strict = g.upper_line if side == "high" else g.lower_line
+        opposite = g.lower_line if side == "high" else g.upper_line
+        origin = seq.get("impulse_origin_index")
+        start = seq.get("primary_anchor")
+        second = seq.get("secondary_anchor")
+        contact = strict.get("second_index")
+        end = g.end_index
+        if any(v is None for v in (origin, start, second, contact, end)):
+            continue
+        if not (0 <= origin < start < second <= end < len(candles)):
+            continue
+        if strict.get("anchor_index") != start or opposite.get("anchor_index") != second:
+            continue
+        if opposite.get("second_index") != end:
+            continue
+        try:
+            terminal_price = float(candles[side].iloc[start])
+            other_side = "low" if side == "high" else "high"
+            impulse = abs(terminal_price - float(candles[other_side].iloc[origin]))
+            first_wave = abs(terminal_price - float(candles[other_side].iloc[second]))
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if impulse <= first_wave:
+            tails[i] = (family, start, end)
+        elif (not candidate["strict_wick_exception"]
+              and second < contact < end):
+            owners.add((family, contact, end))
+
+    return [candidate for i, candidate in enumerate(candidates)
+            if i not in tails or tails[i] not in owners]
+
+
 def analyze_geometry(
     highs,
     lows,
@@ -320,9 +382,20 @@ def analyze_geometry(
         )
     )
 
-    upper_candidates = upper_candidates + triangle_upper
+    strict_upper, strict_lower = build_strict_wedge_support_lines(
+        highs, lows, upper_candidates, lower_candidates, candles, current_index
+    )
+    hull_upper, hull_lower = build_wedge_hull_support_lines(
+        highs, lows, upper_candidates, lower_candidates, candles, current_index
+    )
+    wick_pairs = build_closed_wick_triangle_pairs(
+        highs,lows,candles,current_index,
+        max_span=(round((current_index+1)*GEOMETRY_MAX_STRUCTURE_SPAN_RATIO)
+                  if current_index is not None else None),
+    )
+    upper_candidates = upper_candidates + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs]
 
-    lower_candidates = lower_candidates + triangle_lower
+    lower_candidates = lower_candidates + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs]
 
     if (
         not upper_candidates
@@ -349,6 +422,23 @@ def analyze_geometry(
     for upper_candidate in upper_candidates:
 
         for lower_candidate in lower_candidates:
+
+            upper_episode = (upper_candidate.get("triangle_wick_episode")
+                             if isinstance(upper_candidate, dict) else None)
+            lower_episode = (lower_candidate.get("triangle_wick_episode")
+                             if isinstance(lower_candidate, dict) else None)
+            if upper_episode != lower_episode:
+                continue
+
+            if not strict_support_pair_allowed(upper_candidate, lower_candidate):
+                continue
+            if not wedge_hull_pair_allowed(upper_candidate, lower_candidate,
+                                           highs, lows, candles, current_index):
+                continue
+            if (is_strict_wedge_support(upper_candidate) or
+                    is_strict_wedge_support(lower_candidate)) and not anchor_order_possible(
+                        upper_candidate["line"], lower_candidate["line"], highs, lows):
+                continue
 
             #
             # 3a. A Triangle-only line pairs only into a Triangle: falling
@@ -487,6 +577,13 @@ def analyze_geometry(
                 else 0
             )
 
+            # A newly recovered two-contact edge is a fresh formation
+            # alternative only. Do not introduce new stale diagnostics into
+            # the legacy fallback pool (INJ frozen control).
+            if (pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick")) and not _is_candidate_fresh(
+                    geometry, freshness_predicate):
+                continue
+
             ranked_candidates.append(
                 {
                     "geometry":
@@ -494,6 +591,9 @@ def analyze_geometry(
 
                     "mode_priority":
                         mode_priority,
+
+                    "strict_wick_exception":
+                        pair_metrics.get("strict_wick_exception_index") is not None,
 
                     "body_breaches":
                         _body_zone_breach_count(
@@ -519,7 +619,8 @@ def analyze_geometry(
     # unfiltered pool is kept so downstream detection keeps reporting the
     # same geometry with detected=False instead of losing it entirely.
     #
-    # Order: CANONICAL first (unchanged), then fewer own-anchor..END body breaches,
+    # Order: CANONICAL first (unchanged), then prefer no strict-side exception,
+    # then fewer own-anchor..END body breaches,
     # then the existing geometry_score. Scores are not recalculated.
     #
 
@@ -531,6 +632,10 @@ def analyze_geometry(
 
     if not eligible_candidates:
         eligible_candidates = ranked_candidates
+    else:
+        # Resolve proven same-episode ownership before comparing fit quality.
+        eligible_candidates = _preserve_corrective_episode(eligible_candidates, candles)
+        eligible_candidates = prefer_recovered_wedge_hulls(eligible_candidates, candles)
 
     best_geometry = None
 
@@ -540,6 +645,7 @@ def analyze_geometry(
             eligible_candidates,
             key=lambda candidate: (
                 candidate["mode_priority"],
+                not candidate["strict_wick_exception"],
                 -candidate["body_breaches"],
                 candidate["score"]
             )

@@ -23,6 +23,260 @@ from tests.test_terminal_paper_runtime import (
 )
 
 
+def _assert_synthetic_catapult_preview_then_explicit_owner_close(case, direction):
+    """Research preview is inert; separate simulated operator closes via native PAPER.
+
+    This deliberately does NOT promote a CATAPULT_FULL strategy to Robot.
+    The canonical authorized action here is MANUAL Robot Close-All, so Diary
+    must say MANUAL, not an invented CATAPULT_FULL exit reason.
+    """
+    from dataclasses import replace
+    from terminal.api.models import ClientActionId, CloseAllCommandRequest
+    from research.simulator_v2.catapult_exit_study import (
+        FrozenTrade, MarketReceipt, StudySettings, evaluate_exit,
+    )
+
+    runtime = case.runtime
+    stored_trade = runtime.store.get_robot_trade(case.trade_id)
+    position = runtime.store.get_position_projection(case.key)
+    protection = runtime.store.get_protection_projection(case.key)
+    fills_before = runtime.store.load_executions_for_symbol(
+        case.account, case.symbol,
+    )
+    case.assertEqual(len(fills_before), 1)
+    case.assertEqual(protection.status, "confirmed_active")
+    case.assertEqual(protection.stop_loss, stored_trade.stop_price)
+    case.assertEqual(protection.take_profit, stored_trade.take_price)
+    book = runtime._streamed_book(case.symbol)
+    case.assertIsNotNone(book)
+    entry_fill_ms = fills_before[0].exchange_timestamp_ms
+    decision_ms = book.received_at_ms + 20
+    case.assertLess(entry_fill_ms, decision_ms - 500)
+
+    frozen = FrozenTrade(
+        trade_id=stored_trade.trade_id, direction=direction,
+        regime="TREND_RETEST", filled_at_ms=entry_fill_ms,
+        entry_price=stored_trade.average_entry,
+        protective_stop=protection.stop_loss, initial_stop=stored_trade.stop_price,
+        remaining_qty=position.quantity.value,
+        entry_fee_for_remaining=fills_before[0].fee,
+        protection_confirmed=True,
+    )
+    exit_price = (
+        book.bids[0].price.value if direction == "LONG"
+        else book.asks[0].price.value
+    )
+    observation = MarketReceipt(
+        trade_id=stored_trade.trade_id, decision_at_ms=decision_ms,
+        book_event_ms=decision_ms - 200,
+        book_received_ms=decision_ms - 150,
+        print_event_ms=decision_ms - 180,
+        print_received_ms=decision_ms - 120,
+        book_snapshot_delta_continuous=True,
+        prints_covered=True,  # explicitly synthetic oracle, not real L2 proof
+        mark_price=exit_price,
+        best_price_since_fill=stored_trade.average_entry,
+        best_price_event_ms=entry_fill_ms,
+        best_price_received_ms=entry_fill_ms + 1,
+        directional_print_delta_usdt=Decimal("0"),
+        structure_invalidated=True,
+        structure_event_ms=decision_ms - 190,
+        structure_received_ms=decision_ms - 130,
+        price_event_ms=decision_ms - 200,
+        price_received_ms=decision_ms - 150,
+    )
+    config = StudySettings(
+        timeouts_by_regime_ms=(
+            ("PROBE", 5000), ("TREND_RETEST", 20000), ("EXHAUSTION", 7000),
+        ),
+        minimum_followthrough_r=Decimal("0.3"),
+        opposition_notional_usdt=Decimal("200"),
+        start_trailing_at_r=Decimal("1"),
+        trailing_gap_r=Decimal("0.5"),
+        partial_fraction=Decimal("0.25"),
+        exit_fee_rate=Decimal("0.0006"),
+        adverse_slippage_rate=Decimal("0.001"),
+        max_data_age_ms=500,
+    )
+    stale = replace(
+        observation, structure_event_ms=decision_ms - 2500,
+        structure_received_ms=decision_ms - 2000,
+    )
+    case.assertEqual(evaluate_exit(frozen, stale, config).action, "INSUFFICIENT")
+    preview = evaluate_exit(frozen, observation, config)
+    case.assertEqual(preview.action, "FULL_EXIT_PREVIEW")
+    case.assertEqual(preview.reason, "frozen structure invalidated")
+    case.assertFalse(preview.trading_authorized)
+    case.assertEqual(
+        len(runtime.store.load_executions_for_symbol(case.account, case.symbol)), 1,
+        "research exit proposals may not dispatch any market order",
+    )
+    case.assertEqual(runtime.store.get_protection_projection(case.key).stop_loss,
+                     stored_trade.stop_price)
+
+    # A distinct, explicit simulated owner instruction is required. This
+    # exercises the ACTUAL existing PAPER matching, ledger and fee path.
+    request = CloseAllCommandRequest(
+        ClientActionId("synthetic-explicit-owner-close-" + direction.lower()),
+    )
+    response = runtime.robot_close_all(request)
+    case.assertEqual(len(response.results), 1)
+    case.assertEqual(response.results[0].status, CommandResultStatus.COMPLETED)
+    after = runtime.store.get_position_projection(case.key)
+    case.assertEqual(after.quantity.value, Decimal("0"))
+    case.assertEqual(after.side.value, "Flat")
+    final = runtime.store.get_robot_trade(case.trade_id)
+    case.assertEqual(final.exit_reason, "MANUAL")
+    case.assertIsNotNone(final.exit_time_ms)
+    all_fills = runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(len(all_fills), 2)
+    case.assertEqual(all_fills[1].quantity.value, position.quantity.value)
+    case.assertEqual(
+        all_fills[1].side.value, "Sell" if direction == "LONG" else "Buy",
+    )
+    sign = Decimal("1") if direction == "LONG" else Decimal("-1")
+    expected_gross = (
+        sign * (all_fills[1].price.value - final.average_entry)
+        * all_fills[1].quantity.value
+    )
+    fees = sum((fill.fee for fill in all_fills), Decimal("0"))
+    case.assertEqual(final.realized_pnl_usdt, expected_gross)
+    case.assertEqual(final.fees_costs_usdt, fees)
+    case.assertEqual(
+        final.realized_pnl_pct,
+        (expected_gross - fees)
+        / (final.entry_quantity * final.average_entry) * Decimal("100"),
+    )
+    # Replaying the SAME owner request is not a second exit; legacy Close-All
+    # may report an unresolved candidate after FLAT, which is not a success
+    # claim for automatic catapult/reentry.
+    runtime.robot_close_all(request)
+    case.assertEqual(
+        len(runtime.store.load_executions_for_symbol(case.account, case.symbol)), 2,
+    )
+    case.assertEqual(runtime.store.get_position_projection(case.key).quantity.value,
+                     Decimal("0"))
+
+
+def _assert_paired_native_exit_economics(case, direction):
+    """Same frozen synthetic lot; independent PAPER baseline STOP/TAKE vs exit.
+
+    This is scenario sensitivity, NOT a causal historical backtest or a
+    production CATAPULT_FULL dispatch. No market/venue receipts are implied.
+    """
+    import sqlite3
+
+    from terminal.api.models import ClientActionId, CloseAllCommandRequest
+    from tests.test_robot_paper_acceptance import _event_book
+    from tests.test_terminal_paper_runtime import (
+        MutableBookProvider, _runtime_with_provider,
+    )
+
+    original = case.runtime.store.get_robot_trade(case.trade_id)
+    original_position = case.runtime.store.get_position_projection(case.key)
+    entry_fills = case.runtime.store.load_executions_for_symbol(
+        case.account, case.symbol,
+    )
+    case.assertEqual(len(entry_fills), 1)
+    case.assertIsNone(original.exit_time_ms)
+    case.assertGreater(original_position.quantity.value, Decimal("0"))
+
+    # Fixed, synthetic hypothetical price paths. Each restored fork starts
+    # with exactly the same entry fill, original stop, take, and coverage.
+    branch_prices = {
+        "STOP": (
+            (Decimal("63999.5"), Decimal("64000"))
+            if direction == "LONG" else
+            (Decimal("64500"), Decimal("64500.5"))
+        ),
+        "TAKE": (
+            (Decimal("65300"), Decimal("65300.5"))
+            if direction == "LONG" else
+            (Decimal("63399.5"), Decimal("63400"))
+        ),
+    }
+    results = {}
+    with tempfile.TemporaryDirectory() as folder:
+        for leg, (bid, ask) in branch_prices.items():
+            db = Path(folder) / (leg.lower() + ".sqlite3")
+            # SQLite's online backup captures a consistent pre-exit snapshot;
+            # simple filesystem copying would miss uncheckpointed WAL writes.
+            with sqlite3.connect(case.db) as src, sqlite3.connect(db) as dst:
+                src.backup(dst)
+            live_book = _crossing_book(case.symbol.value, bid=bid, ask=ask)
+            provider = MutableBookProvider(case.symbol.value, live_book)
+            fork = _runtime_with_provider(db, provider)
+            try:
+                before_fills = fork.store.load_executions_for_symbol(
+                    case.account, case.symbol,
+                )
+                case.assertEqual(before_fills, entry_fills)
+                frozen = fork.store.get_robot_trade(case.trade_id)
+                case.assertEqual(frozen.stop_price, original.stop_price)
+                case.assertEqual(frozen.take_price, original.take_price)
+                crossing = _event_book(
+                    case.symbol.value, bid=bid, ask=ask,
+                )
+                outcome = fork.evaluate_robot_protection_crossing(
+                    case.symbol.value, crossing,
+                    event_id="paired-" + direction + "-" + leg,
+                    received_at_ms=crossing.received_at_ms,
+                )
+                case.assertIsNotNone(outcome)
+                case.assertEqual(outcome.status, "RESOLVED")
+                case.assertEqual(outcome.winning_leg, leg)
+                final = fork.store.get_robot_trade(case.trade_id)
+                case.assertEqual(final.exit_reason, leg)
+                case.assertIsNotNone(final.exit_time_ms)
+                after = fork.store.get_position_projection(case.key)
+                case.assertEqual(after.quantity.value, Decimal("0"))
+                case.assertEqual(after.side.value, "Flat")
+                fills = fork.store.load_executions_for_symbol(
+                    case.account, case.symbol,
+                )
+                case.assertEqual(len(fills), 2)
+                case.assertEqual(fills[1].quantity.value,
+                                 original_position.quantity.value)
+                total_fees = sum((x.fee for x in fills), Decimal("0"))
+                case.assertEqual(final.fees_costs_usdt, total_fees)
+                case.assertGreater(final.fees_costs_usdt, Decimal("0"))
+                results[leg] = final.realized_pnl_usdt - total_fees
+            finally:
+                fork.close()
+
+    # The owner's existing TEST-ONLY manual close simulates a hypothetical
+    # immediate liquidation. Never turn the research preview into an order.
+    request = CloseAllCommandRequest(
+        ClientActionId("paired-explicit-owner-close-" + direction.lower()),
+    )
+    closed = case.runtime.robot_close_all(request)
+    case.assertEqual(len(closed.results), 1)
+    case.assertEqual(closed.results[0].status, CommandResultStatus.COMPLETED)
+    final = case.runtime.store.get_robot_trade(case.trade_id)
+    case.assertEqual(final.exit_reason, "MANUAL")
+    case.assertIsNotNone(final.exit_time_ms)
+    position = case.runtime.store.get_position_projection(case.key)
+    case.assertEqual(position.quantity.value, Decimal("0"))
+    case.assertEqual(position.side.value, "Flat")
+    fills = case.runtime.store.load_executions_for_symbol(
+        case.account, case.symbol,
+    )
+    case.assertEqual(len(fills), 2)
+    total_fees = sum((x.fee for x in fills), Decimal("0"))
+    case.assertEqual(final.fees_costs_usdt, total_fees)
+    results["EARLY_EXIT"] = final.realized_pnl_usdt - total_fees
+
+    # The same early exit helps if price subsequently hits STOP, but loses
+    # the potential upside if the original untouched TAKE would have filled.
+    case.assertLess(results["STOP"], results["EARLY_EXIT"])
+    case.assertLess(results["EARLY_EXIT"], results["TAKE"])
+    case.assertEqual(
+        len(case.runtime.store.load_executions_for_symbol(
+            case.account, case.symbol,
+        )), 2,
+    )
+
+
 class RobotBePartialOwnerPaperTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -287,6 +541,12 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
                     )
                     projection = self.runtime.store.get_protection_projection(self.key)
                     self.assertEqual(projection.stop_loss, Decimal("64000"))
+
+    def test_paired_native_paper_stop_vs_early_exit_vs_take_long(self):
+        _assert_paired_native_exit_economics(self, "LONG")
+
+    def test_synthetic_full_exit_preview_then_explicit_paper_owner_close_long(self):
+        _assert_synthetic_catapult_preview_then_explicit_owner_close(self, "LONG")
 
     def test_exact_reduce_only_partial_preserves_stop_take_and_trade(self):
         initial = len(self.runtime.store.load_executions())
@@ -817,6 +1077,12 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
         } if symbol == self.symbol.value else None
         return monitor
 
+    def test_paired_native_paper_stop_vs_early_exit_vs_take_short(self):
+        _assert_paired_native_exit_economics(self, "SHORT")
+
+    def test_synthetic_full_exit_preview_then_explicit_paper_owner_close_short(self):
+        _assert_synthetic_catapult_preview_then_explicit_owner_close(self, "SHORT")
+
     def test_short_closed_m1_partial_then_fee_aware_stop_once(self):
         from unittest.mock import patch
         from terminal.domain.models import PositionSide
@@ -850,6 +1116,74 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
             self.candidate_id,
         ).robot_state["execution"]["wedge_be_partial_intent"]
         self.assertTrue(intent["reduce_only_required"])
+
+    def test_short_partial_then_native_stop_accounts_all_fills_once(self):
+        """Synthetic SHORT partial -> fee-aware STOP -> FLAT, canonical Diary PnL."""
+        from tests.test_robot_paper_acceptance import _event_book
+
+        before = len(self.runtime.store.load_executions_for_symbol(
+            self.account, self.symbol,
+        ))
+        self.assertEqual(self._partial().status, CommandResultStatus.COMPLETED)
+        reconciled = self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id, book=self._book(), worst_case_slippage_ticks=2,
+        )
+        self.assertEqual(reconciled.status, CommandResultStatus.COMPLETED)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        self.assertLess(protection.stop_loss, Decimal("64500"))
+        self.assertGreater(protection.stop_loss, Decimal("63700.5"))
+        self.assertEqual(protection.take_profit, Decimal("63400"))
+
+        # The next book crosses the amended SHORT STOP; only the remainder
+        # closes. A repeated source event must not double-book fills or fees.
+        crossing = _event_book(
+            self.symbol.value, bid=protection.stop_loss,
+            ask=protection.stop_loss + Decimal("0.5"),
+        )
+        event_id = "short-partial-then-native-stop"
+        outcome = self.runtime.evaluate_robot_protection_crossing(
+            self.symbol.value, crossing, event_id=event_id,
+            received_at_ms=crossing.received_at_ms,
+        )
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome.status, "RESOLVED")
+        trade = self.runtime.store.get_robot_trade(self.trade_id)
+        self.assertEqual(trade.exit_reason, "STOP")
+        self.assertIsNotNone(trade.exit_time_ms)
+        position = self.runtime.store.get_position_projection(self.key)
+        self.assertEqual(position.quantity.value, Decimal("0"))
+        self.assertEqual(position.side.value, "Flat")
+        fills = self.runtime.store.load_executions_for_symbol(
+            self.account, self.symbol,
+        )
+        self.assertEqual(len(fills), before + 2)
+        self.assertEqual(
+            sum((fill.quantity.value for fill in fills[1:]), Decimal("0")),
+            self.initial_quantity,
+        )
+        expected_gross = sum(
+            ((trade.average_entry - fill.price.value) * fill.quantity.value
+             for fill in fills[1:]), Decimal("0"),
+        )
+        expected_fees = sum((fill.fee for fill in fills), Decimal("0"))
+        self.assertEqual(trade.realized_pnl_usdt, expected_gross)
+        self.assertEqual(trade.fees_costs_usdt, expected_fees)
+        self.assertEqual(
+            trade.realized_pnl_pct,
+            (expected_gross - expected_fees)
+            / (trade.entry_quantity * trade.average_entry) * Decimal("100"),
+        )
+        repeated = self.runtime.evaluate_robot_protection_crossing(
+            self.symbol.value, crossing, event_id=event_id,
+            received_at_ms=crossing.received_at_ms,
+        )
+        self.assertIsNone(repeated)
+        self.assertEqual(
+            len(self.runtime.store.load_executions_for_symbol(
+                self.account, self.symbol,
+            )),
+            before + 2,
+        )
 
     def test_short_retraced_quote_does_not_latch_or_execute(self):
         # Closed M1 low crossed +2R, but the current executable ask did not.

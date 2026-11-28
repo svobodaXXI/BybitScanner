@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 from contextlib import contextmanager
 import threading
+import time
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Callable, Mapping, Protocol
@@ -290,6 +291,11 @@ class RobotBreakoutMonitor:
             raise ValueError("L-shape impulse PAPER gate must be explicit bool")
         self._impulse_l_shape_paper_enabled = impulse_l_shape_paper_enabled
         self._get_pattern_flow_evidence = get_pattern_flow_evidence
+        # Optional PRIVATE research audit; no active poll, subscription or order path.
+        self._private_box_inspector: Callable[[str], object] | None = None
+        self._private_box_capture = None
+        self._wedge_geometry_observer = None
+        self._private_box_epoch = None
         # Resting entry LIMITs become fill-capable the moment they are durable, so
         # protection coverage for the symbol must already be listening. Without a
         # bound arm this monitor never creates a resting entry LIMIT (fail closed).
@@ -340,6 +346,106 @@ class RobotBreakoutMonitor:
             raise TypeError("pattern flow observer must be callable")
         self._get_pattern_flow_evidence = observer
 
+    def bind_private_box_inspector(self, inspector: Callable[[str], object]) -> None:
+        """Attach an on-demand read-only audit to this Robot's lifecycle."""
+        if (self._started or self._stop.is_set()
+                or self._private_box_inspector is not None):
+            raise RuntimeError("private Box inspector must bind before Robot start")
+        if not callable(inspector):
+            raise TypeError("private Box inspector must be callable")
+        self._private_box_inspector = inspector
+
+    def bind_wedge_geometry_observer(self, observer) -> None:
+        """One observational component owned by the existing PAPER monitor."""
+        if (self._started or self._stop.is_set()
+                or self._wedge_geometry_observer is not None
+                or self._account_id.value != "paper"):
+            raise RuntimeError("geometry observer must bind before PAPER Robot start")
+        self._wedge_geometry_observer = observer
+
+    def bind_private_box_capture(self, capture, path) -> None:
+        """Only the existing PAPER monitor may own the optional capture."""
+        if (self._started or self._stop.is_set()
+                or self._private_box_capture is not None
+                or self._account_id.value != "paper"):
+            raise RuntimeError("private Box capture must bind before PAPER Robot start")
+        self._private_box_capture = (capture, path)
+
+    def _private_box_capture_pass(self) -> None:
+        """Bounded observation outside the trading tick and PAPER owner thread."""
+        from terminal.market_data.private_box_host_evidence import save_first_private_box_receipt
+
+        capture, path = self._private_box_capture
+        try:
+            if path.exists():
+                capture.close()
+                return
+            store = self._store()
+
+            def ready_epoch():
+                if self._stop.is_set():
+                    return None
+                state = store.get_robot_runtime_state(self._account_id)
+                if (state is None or state.mode != "ROBOT_RUNNING"
+                        or state.recovery_status != "READY"):
+                    return None
+                return state.version
+
+            epoch = ready_epoch()
+            if epoch != self._private_box_epoch:
+                capture.close()
+                self._private_box_epoch = epoch
+            if epoch is None or path.exists():
+                capture.close()
+                return
+            ids = tuple(record.candidate_id for record in
+                        store.load_robot_candidates_by_status(self._account_id, ("APPROVED",))
+                        if record.candidate_id.startswith("box-robot-"))
+            capture.sync(store.get_robot_candidate, ids,
+                         robot_ready=ready_epoch() == epoch, observed_at_ms=self._now_ms())
+
+            def save(result, detached):
+                def still_authorized():
+                    if ready_epoch() != epoch:
+                        return False
+                    record = store.get_robot_candidate(result.candidate_id)
+                    return (record is not None and record.status == "APPROVED"
+                            and record.state_revision == result.state_revision
+                            and record.snapshot_sha256 == result.snapshot_sha256)
+
+                save_first_private_box_receipt(
+                    path, result, detached, allow_write=still_authorized,
+                )
+
+            capture.observe(store.get_robot_candidate,
+                            robot_ready=ready_epoch() == epoch,
+                            observed_at_ms=self._now_ms(), save=save,
+                            observation_clock=self._now_ms)
+            if path.exists() or ready_epoch() != epoch:
+                capture.close()
+        except Exception:
+            # Optional observation must not stall or quarantine a candidate.
+            try:
+                capture.close()
+            except Exception:
+                pass
+
+    def inspect_private_box(self, candidate_id: str):
+        """Owner-thread private request only; never called by the trading tick."""
+        from terminal.market_data.private_box_host_evidence import PrivateBoxReceiptEvidence
+
+        inspector = self._private_box_inspector
+        if not self._started or self._stop.is_set() or inspector is None:
+            return PrivateBoxReceiptEvidence("UNKNOWN")
+        try:
+            evidence = inspector(candidate_id)
+        except Exception:
+            return PrivateBoxReceiptEvidence("UNKNOWN")
+        if (not isinstance(evidence, PrivateBoxReceiptEvidence)
+                or evidence.source_complete or evidence.trading_authorized):
+            return PrivateBoxReceiptEvidence("UNKNOWN")
+        return evidence
+
     def _pattern_flow_allows_entry(self, record: RobotCandidateRecord) -> bool:
         """Fail closed at an unowned entry boundary when PAPER flow is enabled.
 
@@ -376,9 +482,18 @@ class RobotBreakoutMonitor:
             return
         self._started = True
         self._thread.start()
+        if self._wedge_geometry_observer is not None:
+            try:
+                self._wedge_geometry_observer.start()
+            except Exception as error:
+                print("[WEDGE GEOMETRY OBSERVATION DISABLED]", type(error).__name__)
 
     def close(self) -> None:
         self._stop.set()
+        if self._wedge_geometry_observer is not None:
+            self._wedge_geometry_observer.close()
+        # Release the only research callback when the canonical Robot stops.
+        self._private_box_inspector = None
         if self._started and self._thread is not threading.current_thread():
             self._thread.join(timeout=5)
         self._close_local_store()
@@ -391,7 +506,15 @@ class RobotBreakoutMonitor:
 
     def _run(self) -> None:
         try:
-            while not self._stop.wait(self._tick_interval_s):
+            next_tick = time.monotonic() + self._tick_interval_s
+            while not self._stop.wait(
+                self._tick_interval_s if self._private_box_capture is None
+                else max(0.0, min(1.0, next_tick - time.monotonic()))
+            ):
+                if (self._private_box_capture is not None
+                        and time.monotonic() < next_tick):
+                    self._private_box_capture_pass()
+                    continue
                 try:
                     self.tick()
                 except Exception as error:
@@ -399,7 +522,13 @@ class RobotBreakoutMonitor:
                         "[ROBOT BREAKOUT MONITOR LOOP ERROR] "
                         f"error={error}"
                     )
+                next_tick = time.monotonic() + self._tick_interval_s
         finally:
+            if self._private_box_capture is not None:
+                try:
+                    self._private_box_capture[0].close()
+                except Exception:
+                    pass
             self._close_local_store()
 
     @contextmanager
@@ -962,18 +1091,28 @@ class RobotBreakoutMonitor:
                 or execution.get("limit_order_id")
                 or execution.get("late_market_intent")):
             return False
-        if not self._read_admission_gate()[0]:
+        def rejected(reason: str) -> bool:
+            # Fixed diagnostic codes only; never print source payloads,
+            # exception text or account credentials. No new state writes.
+            print(f"[ROBOT IMPULSE ENTRY] candidate_id={record.candidate_id} "
+                  f"revision={record.state_revision} reason={reason}")
             return False
+
+        if not self._read_admission_gate()[0]:
+            return rejected("ADMISSION_CLOSED")
         if (self._active_other_owner_candidate_ids(record)
                 or self._pre_entry_block_reason(record) is not None):
-            return False
+            return rejected("OWNER_OR_PRE_ENTRY_BLOCK")
+        stage = "FLOW_PROVIDER_ERROR"
         try:
             receipt = self._get_pattern_flow_evidence(record)
             if receipt is None:
-                return False
+                return rejected("FLOW_RECEIPT_MISSING")
+            stage = "BOOK_PROVIDER_ERROR"
             book = self._get_market_book(record.symbol.value)
             if book is None:
-                return False
+                return rejected("BOOK_MISSING")
+            stage = "QUOTE_REJECTED"
             build_quote = (
                 robot_entry_limit.build_post_breakout_wedge_impulse_limit_research
                 if wedge else
@@ -988,11 +1127,26 @@ class RobotBreakoutMonitor:
             frozen = robot_entry_limit.freeze_post_breakout_impulse_quote(
                 quote, receipt,
             )
+        except robot_entry_limit.RobotEntryLimitError as error:
+            # Classify only exact known messages; never leak dynamic details.
+            quote_reasons = {
+                "original Wedge breakout is unproven": "BREAKOUT_UNPROVEN",
+                "candidate-bound directional flow not certified": "FLOW_NOT_CERTIFIED",
+                "fresh executable two-sided book is not proven": "BOOK_NOT_READY",
+                "book source clock is invalid": "BOOK_CLOCK_INVALID",
+                "book price is not executable at the tick": "BOOK_PRICE_INVALID",
+                "Wedge apex reached before impulse entry": "APEX_REACHED",
+                "price no longer outside pattern realization boundary": "PRICE_INSIDE_BOUNDARY",
+                "after-fee Wedge RR below post-fill owner floor": "NET_RR_BELOW_FLOOR",
+                "Wedge protective loss is not computable": "RISK_UNPROVEN",
+            }
+            return rejected(quote_reasons.get(str(error), stage)
+                            if stage == "QUOTE_REJECTED" else stage)
         except Exception:
             # No exception from optional market evidence grants an entry.
-            return False
+            return rejected(stage)
         if not self._arm_entry_coverage(record.symbol.value):
-            return False
+            return rejected("PROTECTION_COVERAGE_UNAVAILABLE")
         durable = dict(execution)
         durable["entry_mode"] = IMPULSE_EARLY_LIMIT_ENTRY_MODE
         durable["impulse_entry_intent"] = frozen

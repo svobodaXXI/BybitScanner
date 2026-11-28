@@ -3,6 +3,7 @@
  * This is a strict local display-only adapter. Uploaded JSON is not signed.
  */
 import type { ReplayCandle, ReplayDocument } from "./replayModel";
+import { isReplayUsdtSymbol } from "./runSetup";
 
 export type PaperAllocation = {
   execution_id: string;
@@ -61,6 +62,33 @@ export type PaperD2Context =
     decision_scope: "D2_OBSERVATIONS_NOT_ROBOT_RUNTIME_LOG";
   };
 
+export type PaperCandidateGeometry = {
+  pattern: string;
+  timeframe: string;
+  signal_time_ms: number;
+  geometry: PaperOriginalGeometry;
+};
+
+export type PaperBoxPlanGeometry = {
+  decision_time_ms: number;
+  a_time_ms: number;
+  b_time_ms: number;
+  anchors: { a_price: string; b_price: string };
+  fibonacci: { f1: string; f1618: string; f2618: string };
+  limit_prices: string[];
+};
+
+export type GeometryRevisionObservation = {
+  revision: number;
+  event_time_ms: number;
+  source_trade_id: string;
+  reason: "CONTROL_CONTACT" | "OUTER_ENVELOPE";
+  previous_extreme: string;
+  trigger_price: string;
+  previous_boundary: OriginalBoundary;
+  current_boundary: OriginalBoundary;
+};
+
 export type PaperEpisodeFacts = {
   schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1";
   namespace: "PAPER_READ_ONLY";
@@ -78,6 +106,9 @@ export type PaperEpisodeFacts = {
   pnl_usdt: string;
   execution_allocations: PaperAllocation[];
   setup_context?: PaperD2Context;
+  candidate_geometry?: PaperCandidateGeometry;
+  box_plan_geometry?: PaperBoxPlanGeometry;
+  geometry_revisions?: GeometryRevisionObservation[];
 };
 
 export type PaperMarker = {
@@ -128,12 +159,12 @@ function d2Text(value: unknown, label: string): string {
 
 function parseOriginalGeometry(
   raw: unknown, setup: { setup_id: string; symbol: string; timeframe: string },
-  openedAt: number,
+  openedAt: number, linkageBasis = "D2_SETUP_ID_EQUALS_ARCHIVED_CANDIDATE_ID",
 ): PaperOriginalGeometry {
   const record = object(raw);
   if (record.schema !== "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1"
       || record.source !== "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE"
-      || record.linkage_basis !== "D2_SETUP_ID_EQUALS_ARCHIVED_CANDIDATE_ID"
+      || record.linkage_basis !== linkageBasis
       || record.integrity !== "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF"
       || record.signal_id !== setup.setup_id
       || typeof record.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.sha256))
@@ -285,6 +316,129 @@ function parseD2Context(
   };
 }
 
+function parseCandidateGeometry(
+  source: unknown, facts: Record<string, unknown>, opened: number,
+  d2: PaperD2Context | undefined,
+): PaperCandidateGeometry {
+  const record = object(source);
+  const proof = object(record.verified_signal);
+  if (facts.owner !== "ROBOT" || facts.cohort !== "ROBOT" ||
+      !d2 || !["D2_STORE_ABSENT", "NO_EXACT_EPISODE_LINK"].includes(d2.status) ||
+      proof.status !== "PROVEN" || proof.trade_episode_id !== facts.trade_episode_id ||
+      proof.source_revision !== facts.source_revision ||
+      proof.provenance !== "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY" ||
+      !["EXACT_WEDGE_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+        "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE"].includes(proof.evidence_scope as string))
+    throw new Error("Архив не связан с точной сделкой Робота");
+  const candidate = d2Text(proof.candidate_id, "candidate_id");
+  const pattern = d2Text(proof.pattern, "pattern");
+  const timeframe = d2Text(proof.source_timeframe, "source_timeframe");
+  const signalTime = time(record.signal_time_ms, "signal_time_ms");
+  const geometry = parseOriginalGeometry(record.geometry, {
+    setup_id: candidate, symbol: facts.symbol as string, timeframe,
+  }, opened, "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE");
+  if (signalTime > geometry.sent_at_ms)
+    throw new Error("Время сигнала противоречит исходному архиву");
+  return { pattern, timeframe, signal_time_ms: signalTime, geometry };
+}
+
+export function parseGeometryRevisions(
+  raw: unknown, original: PaperOriginalGeometry | undefined, side: unknown, closed: number,
+): GeometryRevisionObservation[] {
+  const payload = object(raw);
+  if (!original || payload.schema !== "BYBITSCANNER_WEDGE_GEOMETRY_REVISIONS_V1" ||
+      payload.source !== "ROBOT_OBSERVED_PUBLIC_TRADES" ||
+      payload.coverage !== "LOCAL_OBSERVATION_NOT_COMPLETE_EXCHANGE_TAPE" ||
+      payload.candidate_id !== original.signal_id || payload.source_geometry_sha256 !== original.sha256 ||
+      !Array.isArray(payload.events) || !payload.events.length || payload.events.length > 2000)
+    throw new Error("Не подтверждена история перестроений");
+  const strict = side === "LONG" ? "upper" : "lower";
+  let previous = original.boundaries.find(b => b.boundary_id === strict && b.kind === "ray");
+  let lastTime = original.sent_at_ms;
+  const ids = new Set<string>();
+  const equal = (a: OriginalBoundary, b: OriginalBoundary) =>
+    a.anchors.every((v, i) => v.bar_open_time_ms === b.anchors[i]?.bar_open_time_ms &&
+                              v.price === b.anchors[i]?.price);
+  function boundary(raw: unknown, at: number): OriginalBoundary {
+    const b = object(raw);
+    if (b.boundary_id !== strict || b.kind !== "ray" ||
+        !Array.isArray(b.anchors) || b.anchors.length !== 2)
+      throw new Error("Некорректная строгая граница");
+    const anchors = b.anchors.map((v: unknown) => {
+      const a = object(v), stamp = time(a.bar_open_time_ms, "revision anchor");
+      if (stamp >= at || typeof a.price !== "number" || !Number.isFinite(a.price) || a.price <= 0)
+        throw new Error("Недопустимая точка перестроения");
+      return { bar_open_time_ms: stamp, price: a.price };
+    });
+    if (anchors[0].bar_open_time_ms >= anchors[1].bar_open_time_ms ||
+        (side === "LONG" ? anchors[0].price <= anchors[1].price : anchors[0].price >= anchors[1].price))
+      throw new Error("Нарушено направление строгой границы");
+    return { boundary_id: strict, kind: "ray", anchors };
+  }
+  return payload.events.map((rawEvent: unknown, i: number) => {
+    const e = object(rawEvent);
+    const at = time(e.event_time_ms, "revision timestamp");
+    const tradeId = id(e.source_trade_id, "revision trade");
+    const prior = decimal(e.previous_extreme, "previous extreme", true);
+    const price = decimal(e.trigger_price, "trigger", true);
+    const old = boundary(e.previous_boundary, at), current = boundary(e.current_boundary, at);
+    if (!previous || e.revision !== i+1 || e.event !== "Паттерн перестроен" ||
+        e.candidate_id !== original.signal_id || e.source_geometry_sha256 !== original.sha256 ||
+        e.family !== (side === "LONG" ? "falling" : "rising") ||
+        at < lastTime || at > closed || ids.has(tradeId) || !equal(old, previous) || equal(old,current) ||
+        old.anchors[0].bar_open_time_ms !== current.anchors[0].bar_open_time_ms ||
+        old.anchors[0].price !== current.anchors[0].price ||
+        (e.reason !== "CONTROL_CONTACT" && e.reason !== "OUTER_ENVELOPE") ||
+        (side === "LONG" ? Number(price) >= Number(prior) : Number(price) <= Number(prior)))
+      throw new Error("Нарушена история перестроений");
+    previous = current; lastTime = at; ids.add(tradeId);
+    return { revision: i+1, event_time_ms: at, source_trade_id: tradeId,
+      reason: e.reason, previous_extreme: prior, trigger_price: price,
+      previous_boundary: old, current_boundary: current };
+  });
+}
+
+export function visibleGeometryRevisions(facts: PaperEpisodeFacts | null, at: number | null) {
+  return at === null ? [] : (facts?.geometry_revisions ?? []).filter(e => e.event_time_ms <= at);
+}
+
+function parseBoxPlanGeometry(raw: unknown, facts: Record<string, unknown>, opened: number,
+  d2: PaperD2Context | undefined): PaperBoxPlanGeometry {
+  const row = object(raw);
+  if (row.schema !== "BYBITSCANNER_FROZEN_BOX_PLAN_GEOMETRY_V1" ||
+      row.source !== "VERIFIED_DURABLE_BOX_PLAN_NOT_ORIGINAL_ARCHIVE" ||
+      facts.owner !== "ROBOT" || facts.cohort !== "ROBOT" ||
+      !d2 || !["D2_STORE_ABSENT", "NO_EXACT_EPISODE_LINK"].includes(d2.status) ||
+      row.trade_episode_id !== facts.trade_episode_id || row.source_revision !== facts.source_revision ||
+      row.symbol !== facts.symbol || row.side !== facts.side ||
+      !["1", "5"].includes(row.timeframe as string) ||
+      typeof row.source_candidate_id !== "string" || !/^box-plan-[a-f0-9]{64}$/.test(row.source_candidate_id) ||
+      row.robot_candidate_id !== row.source_candidate_id.replace(/^box-plan-/, "box-robot-") ||
+      typeof row.source_snapshot_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.source_snapshot_sha256))
+    throw new Error("Неподтверждённый план Box");
+  const a = time(row.a_time_ms, "A"), b = time(row.b_time_ms, "B");
+  const decision = time(row.decision_time_ms, "decision_time_ms");
+  if (!(a < b && b <= decision && decision <= opened)) throw new Error("Хронология Box");
+  const anchors = object(row.anchors), fib = object(row.fibonacci);
+  if (!Array.isArray(row.limit_prices) || row.limit_prices.length !== 4)
+    throw new Error("Неполная сетка Box");
+  const result = {
+    decision_time_ms: decision, a_time_ms: a, b_time_ms: b,
+    anchors: { a_price: decimal(anchors.a_price, "A", true), b_price: decimal(anchors.b_price, "B", true) },
+    fibonacci: { f1: decimal(fib.f1, "F1", true), f1618: decimal(fib.f1618, "F1.618", true),
+      f2618: decimal(fib.f2618, "F2.618", true) },
+    limit_prices: row.limit_prices.map((value, i) => decimal(value, "P" + (i + 1), true)),
+  };
+  if (result.anchors.b_price !== result.fibonacci.f1) throw new Error("Несогласованные уровни Box");
+  return result;
+}
+
+export function visibleBoxPlan(facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null) {
+  const plan = facts?.box_plan_geometry;
+  return overlay.status === "MATCHED" && plan && at !== null && at >= plan.decision_time_ms
+    ? plan : undefined;
+}
+
 /** Own immutable facts only; no remote requests, persistence or exchange access. */
 export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
   const f = object(input);
@@ -302,7 +456,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     throw new Error("Категория управления не соответствует владельцу");
   if (typeof f.trade_episode_id !== "string" || !/^te_[a-f0-9]{24}$/.test(f.trade_episode_id))
     throw new Error("Недостоверный ID эпизода");
-  if (typeof f.symbol !== "string" || !/^[A-Z0-9]{3,30}USDT$/.test(f.symbol))
+  if (!isReplayUsdtSymbol(f.symbol))
     throw new Error("Неверный тикер эпизода");
   if (f.side !== "LONG" && f.side !== "SHORT")
     throw new Error("Неизвестное направление эпизода");
@@ -352,15 +506,39 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
       last.allocation_role !== "CLOSE" || first.occurred_at_ms !== opened ||
       last.occurred_at_ms !== closed)
     throw new Error("Эпизод не подтверждён как завершённый");
-  if ((f.cohort === "ROBOT" && allocations.some(a => a.controller !== "ROBOT"))
-      || (f.cohort === "MANUAL" && allocations.some(a => a.controller !== "MANUAL"))
-      || (f.cohort === "ROBOT_MANUAL_CLOSE" &&
-          (first.controller !== "ROBOT" || last.controller !== "MANUAL"))
-      || (f.cohort === "JOINT_MANAGEMENT" &&
-          (first.controller !== "ROBOT" || last.controller !== "ROBOT" ||
-           !allocations.some(a => a.controller === "MANUAL" && a.allocation_role === "INCREASE"))))
+  // Match the canonical Diary classification in ticker_finrez.py. The owner
+  // selects a report scope; it does not imply who opened a joint episode.
+  const owners = new Set(allocations.map(a => a.controller));
+  const mixed = owners.has("ROBOT") && owners.has("MANUAL");
+  const assisted = mixed && first.controller === "ROBOT" && last.controller === "MANUAL"
+    && allocations.every(a => a.controller === "ROBOT" ||
+      a.allocation_role === "REDUCE" || a.allocation_role === "CLOSE");
+  const joint = mixed && !assisted && allocations.length >= 2
+    && allocations.slice(1, -1).every(a =>
+      a.allocation_role === "INCREASE" || a.allocation_role === "REDUCE");
+  if ((f.cohort === "ROBOT" && (owners.size !== 1 || !owners.has("ROBOT")))
+      || (f.cohort === "MANUAL" && (owners.size !== 1 || !owners.has("MANUAL")))
+      || (f.cohort === "ROBOT_MANUAL_CLOSE" && !assisted)
+      || (f.cohort === "JOINT_MANAGEMENT" && !joint))
     throw new Error("Источник управления противоречит исполнениям");
 
+  const d2 = f.setup_context !== undefined
+    ? parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened) : undefined;
+  const candidate = f.candidate_geometry !== undefined
+    ? parseCandidateGeometry(f.candidate_geometry, f, opened, d2) : undefined;
+  let boxPlan: PaperBoxPlanGeometry | undefined;
+  if (f.box_plan_geometry !== undefined && !candidate) {
+    try { boxPlan = parseBoxPlanGeometry(f.box_plan_geometry, f, opened, d2); }
+    catch { boxPlan = undefined; } // Never hide valid executions for optional geometry.
+  }
+  let revisions: GeometryRevisionObservation[] | undefined;
+  if (f.geometry_revisions !== undefined && f.owner === "ROBOT" && f.cohort === "ROBOT") {
+    // Optional malformed geometry must not hide verified executions.
+    try {
+      revisions = parseGeometryRevisions(f.geometry_revisions, candidate?.geometry ??
+        (d2?.status === "EXACT_D2_LINK" ? d2.original_geometry : undefined), f.side, closed);
+    } catch { revisions = undefined; }
+  }
   return {
     schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1", namespace: "PAPER_READ_ONLY",
     account_id: "paper", owner: f.owner, cohort: f.cohort as PaperEpisodeFacts["cohort"],
@@ -368,9 +546,10 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     symbol: f.symbol, side: f.side, opened_at_ms: opened, closed_at_ms: closed,
     realized_price_pnl_usdt: realized, known_execution_fees_usdt: fees,
     pnl_usdt: pnl, execution_allocations: allocations,
-    ...(f.setup_context !== undefined ? {
-      setup_context: parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened),
-    } : {}),
+    ...(d2 ? { setup_context: d2 } : {}),
+    ...(candidate ? { candidate_geometry: candidate } : {}),
+    ...(boxPlan ? { box_plan_geometry: boxPlan } : {}),
+    ...(revisions ? { geometry_revisions: revisions } : {}),
   };
 }
 
@@ -426,4 +605,19 @@ export function revealedPaperMarkers(
   if (overlay.status !== "MATCHED") return [];
   const seen = new Set(candles.map(c => c.start_ms));
   return overlay.markers.filter(item => seen.has(item.candle_start_ms));
+}
+
+/** Count only revealed, source-proven PAPER allocations; never virtual fills. */
+export function visiblePaperExecutionCounts(
+  facts: PaperEpisodeFacts | null, overlay: PaperOverlay, candles: readonly ReplayCandle[],
+): { entries: number; exits: number } {
+  const visible = new Set(revealedPaperMarkers(overlay, candles).map(marker => marker.execution_id));
+  let entries = 0, exits = 0;
+  for (const item of facts?.execution_allocations ?? []) {
+    if (!visible.has(item.execution_id)) continue;
+    if (item.allocation_role === "OPEN" || item.allocation_role === "REVERSAL_OPEN" ||
+        item.allocation_role === "INCREASE") entries++;
+    else if (item.allocation_role === "REDUCE" || item.allocation_role === "CLOSE") exits++;
+  }
+  return { entries, exits };
 }

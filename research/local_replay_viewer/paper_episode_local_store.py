@@ -5,7 +5,7 @@ Files are addressed only by validated episode ID, not arbitrary request paths.
 """
 from __future__ import annotations
 
-import hashlib
+from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
@@ -55,32 +55,142 @@ def _root(directory: Path) -> Path:
     return directory
 
 
-def store_episode(directory: Path, raw: bytes) -> str:
-    episode_id, exact = _record(raw)
-    target = _root(directory) / (episode_id + ".json")
-    if target.is_symlink():
+def _read_exact(path: Path, episode_id: str) -> bytes | None:
+    if path.is_symlink():
         raise ValueError("symlink_episode_forbidden")
-    if target.exists():
-        previous = target.read_bytes()
-        # Equivalent JSON encoding may be re-imported, but conflicting evidence
-        # for the same stable identity is never silently replaced.
-        if previous == exact or json.loads(previous) == json.loads(exact):
-            return episode_id
-        raise LocalEpisodeConflict("episode_identity_conflict")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("invalid_episode_file")
+    raw = path.read_bytes()
+    found_id, _ = _record(raw)
+    if found_id != episode_id:
+        raise ValueError("local_episode_corrupt")
+    return raw
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _box_update(previous: bytes, incoming: bytes) -> bool:
+    """Only an exact unchanged autonomous episode plus the new frozen plan.
+
+    The global source_revision may advance independently of this closed
+    episode. All other fields, including the complete allocation list and
+    existing D2 context, must be identical. This is a local consistency gate,
+    not independent cryptographic verification of the remote plan.
+    """
+    try:
+        old, new = json.loads(previous), json.loads(incoming)
+        old_revision, revision = old["source_revision"], new["source_revision"]
+        if (type(old_revision) is not int or type(revision) is not int
+                or not 0 < old_revision <= revision
+                or new.get("owner") != "ROBOT" or new.get("cohort") != "ROBOT"
+                or "candidate_geometry" in new or "geometry_revisions" in new
+                or new["setup_context"]["status"] not in {
+                    "D2_STORE_ABSENT", "NO_EXACT_EPISODE_LINK"}
+                or new["setup_context"]["geometry_status"] != "NOT_EXPORTED"):
+            return False
+        old_plan = old.pop("box_plan_geometry", None)
+        plan = new.pop("box_plan_geometry")
+        old.pop("source_revision")
+        new.pop("source_revision")
+        if _canonical(old) != _canonical(new):
+            return False
+        if (not isinstance(plan, dict)
+                or plan.get("schema") != "BYBITSCANNER_FROZEN_BOX_PLAN_GEOMETRY_V1"
+                or plan.get("source") != "VERIFIED_DURABLE_BOX_PLAN_NOT_ORIGINAL_ARCHIVE"
+                or plan.get("trade_episode_id") != new["trade_episode_id"]
+                or type(plan.get("source_revision")) is not int
+                or plan["source_revision"] != revision
+                or plan.get("symbol") != new["symbol"] or plan.get("side") != new["side"]
+                or plan.get("side") not in {"LONG", "SHORT"}
+                or plan.get("timeframe") not in {"1", "5"}):
+            return False
+        source = plan["source_candidate_id"]
+        if (not isinstance(source, str) or not re.fullmatch(r"box-plan-[a-f0-9]{64}", source)
+                or plan.get("robot_candidate_id") != "box-robot-" + source[9:]
+                or not isinstance(plan.get("source_snapshot_sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", plan["source_snapshot_sha256"])):
+            return False
+        stamps = [plan[k] for k in ("a_time_ms", "b_time_ms", "decision_time_ms")]
+        opened = new["opened_at_ms"]
+        if (any(type(x) is not int for x in (*stamps, opened))
+                or not 0 <= stamps[0] < stamps[1] <= stamps[2] <= opened):
+            return False
+        anchors, fib, prices = plan["anchors"], plan["fibonacci"], plan["limit_prices"]
+        if (not isinstance(anchors, dict) or set(anchors) != {"a_price", "b_price"}
+                or not isinstance(fib, dict) or set(fib) != {"f1", "f1618", "f2618"}
+                or not isinstance(prices, list) or len(prices) != 4):
+            return False
+        for price in (*anchors.values(), *fib.values(), *prices):
+            if not isinstance(price, str) or len(price) > 100:
+                return False
+            number = Decimal(price)
+            if not number.is_finite() or number <= 0:
+                return False
+        if anchors["b_price"] != fib["f1"]:
+            return False
+        # A later global revision may deliver the SAME plan again. Never
+        # replace an existing plan, even with a newer revision.
+        if old_plan is not None:
+            if not isinstance(old_plan, dict) or old_plan.get("source_revision") != old_revision:
+                return False
+            old_plan = {k: v for k, v in old_plan.items() if k != "source_revision"}
+            return _canonical(old_plan) == _canonical({
+                k: v for k, v in plan.items() if k != "source_revision"
+            })
+        return True
+    except (KeyError, TypeError, ValueError, InvalidOperation, AttributeError):
+        return False
+
+
+def _publish_exclusive(directory: Path, target: Path, exact: bytes) -> bool:
     fd, temp_name = tempfile.mkstemp(prefix=".episode-", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(exact)
             stream.flush()
             os.fsync(stream.fileno())
-        # Exclusive creation: no replacement race even across viewer instances.
         try:
             os.link(temp_name, target)
         except FileExistsError:
-            return store_episode(directory, exact)
-        return episode_id
+            return False
+        return True
     finally:
         Path(temp_name).unlink(missing_ok=True)
+
+
+def _with_box_plan(directory: Path, episode_id: str, base: bytes | None) -> bytes | None:
+    supplement = _read_exact(directory / (episode_id + ".box-plan.json"), episode_id)
+    if supplement is None:
+        return base
+    if base is None or not _box_update(base, supplement):
+        raise LocalEpisodeConflict("episode_box_plan_conflict")
+    return supplement
+
+
+def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False) -> str:
+    episode_id, exact = _record(raw)
+    target = _root(directory) / (episode_id + ".json")
+    supplement = directory / (episode_id + ".box-plan.json")
+    previous = _read_exact(target, episode_id)
+    effective = _with_box_plan(directory, episode_id, previous)
+    if previous is not None:
+        if any(exact == old or json.loads(exact) == json.loads(old)
+               for old in (previous, effective) if old is not None):
+            return episode_id
+        if not trusted_box_enrichment or effective is None or not _box_update(effective, exact):
+            raise LocalEpisodeConflict("episode_identity_conflict")
+        if "box_plan_geometry" in json.loads(effective):
+            return episode_id  # exact same plan at a later global revision
+        if not _publish_exclusive(directory, supplement, exact):
+            return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment)
+        return episode_id
+    if not _publish_exclusive(directory, target, exact):
+        return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment)
+    return episode_id
 
 
 def load_episode(directory: Path, episode_id: str) -> bytes | None:
@@ -96,3 +206,41 @@ def load_episode(directory: Path, episode_id: str) -> bytes | None:
     if found_id != episode_id:
         raise ValueError("local_episode_corrupt")
     return raw
+
+def release_archive_root(here: Path) -> Path:
+    """Share facts only across verified installed desktop release layouts."""
+    here = here.resolve()
+    sha = here.parent.name
+    marker = here / "desktop-build-sha.txt"
+    if (here.name == "MachineTime" and here.parent.parent.name == "releases"
+            and here.parent.parent.parent.name == "MachineTime"
+            and re.fullmatch(r"[0-9a-f]{40}", sha)
+            and marker.is_file() and not marker.is_symlink()
+            and marker.read_text(encoding="ascii").strip() == sha):
+        root = here.parent.parent.parent / "paper-episode-facts"
+        return root
+    return here / "paper-episode-facts"
+
+
+def recover_release_episode(here: Path, episode_id: str) -> bytes | None:
+    """Read immutable facts from verified predecessors, never choose conflicts."""
+    root = release_archive_root(here)
+    result = load_episode(root, episode_id)
+    if root == here.resolve() / "paper-episode-facts":
+        return _with_box_plan(root, episode_id, result)
+    releases = here.resolve().parent.parent
+    for version in sorted(releases.iterdir()):
+        if version.is_symlink() or not re.fullmatch(r"[0-9a-f]{40}", version.name):
+            continue
+        app = version / "MachineTime"
+        if app.is_symlink() or not app.is_dir() or release_archive_root(app) != root:
+            continue
+        raw = load_episode(app / "paper-episode-facts", episode_id)
+        if raw is not None:
+            if result is not None and json.loads(result) != json.loads(raw):
+                raise LocalEpisodeConflict("episode_identity_conflict")
+            if result is None:
+                result = raw
+    if result is not None:
+        store_episode(root, result)
+    return _with_box_plan(root, episode_id, result)

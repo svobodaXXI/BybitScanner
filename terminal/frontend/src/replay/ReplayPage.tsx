@@ -4,13 +4,13 @@ import {
 } from "lightweight-charts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  completeHourlyCandles, nextClosedCandleCursor, parseReplayDocument, syntheticReplay, simulationActionJournal, visibleReplay, visibleGeometry, visibleGeometryHistory, visibleEarlyGeometry, earlyGeometryTimeline, visibleEarlyGeometryTimeline, visiblePriorLevels, visiblePriorBreaks, visibleDmi, visibleObservations,
+  replayPricePrecision, completeHourlyCandles, nextClosedCandleCursor, parseReplayDocument, syntheticReplay, simulationActionJournal, visibleReplay, visibleGeometry, visibleGeometryHistory, visibleEarlyGeometry, earlyGeometryTimeline, visibleEarlyGeometryTimeline, visiblePriorLevels, visiblePriorBreaks, visibleDmi, visibleObservations,
   visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy,
   type ReplayDocument, type ReplayEvent, type PublicScannerObservation,
 } from "./replayModel";
 import { visibleExecutionMarkers, TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR } from "./executionMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { rayEndPoint } from "../chart/drawingGeometry";
@@ -109,6 +109,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   const shown = useMemo(() => visibleReplay(document.events, cursor), [document, cursor]);
   const displayCandles = useMemo(() => timeframe === "1h"
     ? completeHourlyCandles(shown.candles) : shown.candles, [shown.candles, timeframe]);
+  const pricePrecision = useMemo(() => replayPricePrecision(shown.candles), [shown.candles]);
   // Build a frozen visual-only record once per archive. Each already
   // revealed provisional line persists as drawn; rewinding masks its future.
   const earlyTimeline = useMemo(() => earlyGeometryTimeline(document), [document]);
@@ -195,6 +196,12 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
       api.remove();
     };
   }, []);
+
+  useEffect(() => {
+    series.current?.applyOptions({
+      priceFormat: { type: "price", precision: pricePrecision, minMove: 10 ** -pricePrecision },
+    });
+  }, [pricePrecision]);
 
   useEffect(() => {
     const candleSeries = series.current;
@@ -318,16 +325,26 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
       // Source-original detector geometry is read-only archive evidence and
       // DISTINCT from the dynamically computed yellow H1 / blue M5 lines.
       // The exact anchors are never refitted to candles; no pre-signal leak.
-      const original = paperOverlay.status === "MATCHED" &&
-        paperFacts?.setup_context?.status === "EXACT_D2_LINK" &&
-        paperFacts.setup_context.geometry_status === "ORIGINAL_ARCHIVE_HASH_VERIFIED"
-        ? paperFacts.setup_context.original_geometry : undefined;
+      const original = paperOverlay.status === "MATCHED"
+        ? (paperFacts?.candidate_geometry?.geometry ??
+          (paperFacts?.setup_context?.status === "EXACT_D2_LINK" &&
+            paperFacts.setup_context.geometry_status === "ORIGINAL_ARCHIVE_HASH_VERIFIED"
+            ? paperFacts.setup_context.original_geometry : undefined))
+        : undefined;
       let paintedOriginal = 0;
       if (original && shown.lastTimeMs !== null && shown.lastTimeMs >= original.sent_at_ms
           && displayCandles.length >= 2) {
         const oldest = displayCandles[0].start_ms;
         const newest = displayCandles[displayCandles.length - 1].start_ms;
-        for (const boundary of original.boundaries) {
+        const revisions = visibleGeometryRevisions(paperFacts, shown.lastTimeMs);
+        const latest = revisions[revisions.length - 1];
+        const overlays = original.boundaries.map(boundary => ({
+          boundary: latest && boundary.boundary_id === latest.current_boundary.boundary_id
+            ? latest.current_boundary : boundary,
+          dashed: !latest || boundary.boundary_id !== latest.current_boundary.boundary_id,
+        }));
+        if (latest) overlays.push({ boundary: latest.previous_boundary, dashed: true });
+        for (const { boundary, dashed } of overlays) {
           const first = boundary.anchors[0];
           const last = boundary.anchors[boundary.anchors.length - 1];
           const startAt = boundary.kind === "horizontal"
@@ -356,11 +373,48 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
           context.beginPath();
           context.strokeStyle = "#d08cf0";
           context.lineWidth = 1.25;
-          context.setLineDash([3, 4]);
+          context.setLineDash(dashed ? [3, 4] : []);
           context.moveTo(x1, y1);
           context.lineTo(to.x, to.y);
           context.stroke();
           paintedOriginal++;
+        }
+        context.setLineDash([]);
+      }
+      // Separately labelled original saved PLAN geometry, never the Telegram
+      // archive or reconstructed pattern boundaries. No pre-decision leak.
+      const boxPlan = visibleBoxPlan(paperFacts, paperOverlay, shown.lastTimeMs);
+      let paintedBoxPlan = 0;
+      if (boxPlan && displayCandles.length >= 2) {
+        const xAt = (at: number) => {
+          const logical = chartLogicalAtTime(at, displayCandles);
+          return logical === null ? null : api.timeScale().logicalToCoordinate(logical as Logical);
+        };
+        const xa = xAt(boxPlan.a_time_ms), xb = xAt(boxPlan.b_time_ms);
+        const ya = candleSeries.priceToCoordinate(Number(boxPlan.anchors.a_price));
+        const yb = candleSeries.priceToCoordinate(Number(boxPlan.anchors.b_price));
+        context.strokeStyle = "#d08cf0";
+        context.fillStyle = "#d08cf0";
+        context.lineWidth = 1.25;
+        context.font = "11px sans-serif";
+        context.setLineDash([3, 4]);
+        if (xa !== null && xb !== null && ya !== null && yb !== null) {
+          context.beginPath(); context.moveTo(xa, ya); context.lineTo(xb, yb); context.stroke();
+          context.fillText("A", xa + 4, ya - 4); context.fillText("B", xb + 4, yb - 4);
+          paintedBoxPlan++;
+        }
+        const levels: [string, string][] = [
+          ["F1.0", boxPlan.fibonacci.f1], ["F1.618", boxPlan.fibonacci.f1618],
+          ["F2.618", boxPlan.fibonacci.f2618],
+          ...boxPlan.limit_prices.map((price, i): [string, string] => ["P" + (i + 1), price]),
+        ];
+        if (xb !== null) for (const [label, price] of levels) {
+          const y = candleSeries.priceToCoordinate(Number(price));
+          if (y === null || xb >= priceWidth) continue;
+          context.beginPath(); context.moveTo(Math.max(0, xb), y);
+          context.lineTo(priceWidth, y); context.stroke();
+          context.fillText(label, Math.max(0, priceWidth - 49), y - 3);
+          paintedBoxPlan++;
         }
         context.setLineDash([]);
       }
@@ -502,6 +556,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
       canvas.dataset.visibleFills = String(rendered);
       canvas.dataset.visiblePaperFills = String(paintedPaper);
       canvas.dataset.visibleOriginalGeometry = String(paintedOriginal);
+      canvas.dataset.visibleBoxPlanGeometry = String(paintedBoxPlan);
       canvas.dataset.visibleGeometry = String(knownLines.length);
       canvas.dataset.visibleEarlyGeometry = String(showTrendGeometry ? earlyGeometry.length : 0);
       canvas.dataset.visiblePriors = String(knownPriors.length);
@@ -614,7 +669,8 @@ export function ReplayPage() {
       start: new Date(startMs).toISOString().slice(0, 16),
       end: new Date(endExclusive - 60_000).toISOString().slice(0, 16),
       pattern: paperFacts.setup_context?.status === "EXACT_D2_LINK"
-        ? paperFacts.setup_context.setup.pattern : null,
+        ? paperFacts.setup_context.setup.pattern : paperFacts.candidate_geometry?.pattern ??
+          (paperFacts.box_plan_geometry ? "IKIGAI_BOX" : null),
     };
   }, [paperFacts]);
   const paperOverlay = useMemo(
@@ -737,10 +793,21 @@ export function ReplayPage() {
       details: "Контроллер " + item.controller + " · источник " + item.origin,
       provenance: "decision_event_id " + item.decision_event_id,
     }));
-    return [...executions, ...observations].sort((a, b) =>
+    const revisions = visibleGeometryRevisions(paperFacts, shown.lastTimeMs).map(item => ({
+      id: "geometry:" + item.revision + ":" + item.source_trade_id,
+      timeMs: item.event_time_ms,
+      category: "Robot · наблюдение геометрии",
+      summary: "Паттерн перестроен · ревизия " + item.revision,
+      details: "Экстремум " + item.previous_extreme + " → " + item.trigger_price +
+        " · " + (item.reason === "CONTROL_CONTACT" ? "контрольный анкер" : "внешняя граница"),
+      provenance: "publicTrade " + item.source_trade_id + " · локально наблюдавшийся поток",
+    }));
+    return [...executions, ...observations, ...revisions].sort((a, b) =>
       a.timeMs - b.timeMs || a.id.localeCompare(b.id));
   }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations]);
 
+  const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),
+    [paperFacts, paperOverlay, shown.candles]);
   const total = document.events.length;
   const progress = total > 0 ? Math.round(100 * cursor / total) : 0;
   const expectedM5 = useMemo(() => requestedWindow
@@ -1394,9 +1461,15 @@ export function ReplayPage() {
           ? `; ещё ${paperFacts.execution_allocations.length - 8} исполнений в исходном JSON` : ""}
         {" · "}CLOSE не доказывает STOP или TAKE: причина закрытия отсутствует в экспорте.
         {" · "}JSON без криптографической подписи; не виртуальные сделки и не решения Robot.
+        {paperFacts.box_plan_geometry && " · Лиловые A/B, F1.0/F1.618/F2.618 и P1–P4: сохранённый план Box (не архив Telegram, не фактические исполнения)"} 
         {paperSetupContext && (
           paperSetupContext.status !== "EXACT_D2_LINK"
-            ? " · D2: нет подтверждённой связи с исходным setup"
+            ? " · D2: нет подтверждённой связи с исходным setup" +
+              (paperFacts?.candidate_geometry
+                ? (shown.lastTimeMs !== null && shown.lastTimeMs >= paperFacts.candidate_geometry.geometry.sent_at_ms
+                  ? " · лиловая пунктирная: архив исходного кандидата (без журнала решений D2)"
+                  : " · архивная геометрия появится после времени исходного сигнала")
+                : "")
             : paperSetupVisible
               ? ` · D2: ${paperSetupContext.setup.pattern} · ${paperSetupContext.setup.timeframe} · версия ${paperSetupContext.setup.strategy_version}` +
                 (paperSetupContext.geometry_status !== "ORIGINAL_ARCHIVE_HASH_VERIFIED"
@@ -1411,13 +1484,17 @@ export function ReplayPage() {
         </details>
       </div>}
       <section className="replay-meta" aria-label="Состояние симулятора">
-        <div><span>Источник</span><strong>{fileLabel}</strong></div>
+        <div><span>Источник</span><strong>{paperFacts && document.mode === "MARKET_ONLY"
+          ? fileLabel.replace("без сделок", "без виртуальных сделок") : fileLabel}</strong></div>
         <div><span>Время рынка</span><strong>{simulationGraphPending ? "До начала прогона" :
           shown.lastTimeMs === null ? "До первого события" :
           new Date(shown.lastTimeMs).toLocaleString("ru-RU", { timeZone: "UTC" }) + " UTC"}</strong></div>
-        <div><span>Свечи / входы / выходы</span>
+        <div><span>Свечи / виртуальные входы / выходы</span>
           <strong>{simulationGraphPending ? "0 / 0 / 0" :
             `${shown.candles.length} / ${shown.fills.length} / ${shown.exits.length}`}</strong></div>
+        {paperFacts && <div aria-label="Фактические исполнения PAPER"><span>Исполнения PAPER · входы / выходы</span>
+          <strong>{paperOverlay.status !== "MATCHED" ? "Ожидание свечей M5" :
+            simulationGraphPending ? "0 / 0" : `${paperCounts.entries} / ${paperCounts.exits}`}</strong></div>}
       </section>
       {!simulationGraphPending && <>
       <div className="replay-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100}
@@ -1425,7 +1502,7 @@ export function ReplayPage() {
         <div style={{ width: progress + "%" }} />
       </div>
       {document.mode === "MARKET_ONLY" && <p className="replay-note" role="status" aria-label="Статус выбранных стратегий">
-        РЕАЛЬНЫЕ СВЕЧИ BYBIT · БЕЗ СДЕЛОК:
+        {paperFacts ? "РЕАЛЬНЫЕ СВЕЧИ BYBIT · БЕЗ ВИРТУАЛЬНЫХ СДЕЛОК:" : "РЕАЛЬНЫЕ СВЕЧИ BYBIT · БЕЗ СДЕЛОК:"}
         {" "}{document.market_data_source === "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M"
           ? "исторические сделки из официального публичного архива, агрегированные в закрытые 5m OHLCV"
           : "публичные свечи API Bybit"}
@@ -1622,7 +1699,7 @@ export function ReplayPage() {
               <p>Ожидаю события Scanner и Robot</p>}
             {paperTimeline.length > 0 && (
               <section aria-label="Хронология PAPER и D2" className="replay-d2-observations">
-                <strong>Фактические исполнения PAPER и наблюдения D2 · не полный журнал команд Robot</strong>
+                <strong>Фактические исполнения PAPER, наблюдения D2 и геометрии · не полный журнал команд Robot</strong>
                 {paperTimeline.map(item => (
                   <div className="replay-events-item replay-evidence-event" key={item.id}>
                     <time>{evidenceTimestampUtc(item.timeMs)}</time>

@@ -35,6 +35,8 @@ class FrozenTrade:
     remaining_qty: Decimal
     entry_fee_for_remaining: Decimal
     protection_confirmed: bool
+    # Initial structural risk is immutable; protective_stop may tighten beyond entry.
+    initial_stop: Decimal | None = None
 
     def __post_init__(self) -> None:
         if (not self.trade_id or self.direction not in ("LONG", "SHORT")
@@ -44,11 +46,14 @@ class FrozenTrade:
         for name in ("entry_price", "protective_stop", "remaining_qty"):
             _decimal(getattr(self, name), name, positive=True)
         _decimal(self.entry_fee_for_remaining, "entry_fee_for_remaining")
+        _decimal(self.initial_stop, "initial_stop", positive=True)
         if self.entry_fee_for_remaining < 0:
             raise ValueError("negative entry fee")
-        if ((self.direction == "LONG" and self.protective_stop >= self.entry_price)
-                or (self.direction == "SHORT" and self.protective_stop <= self.entry_price)):
-            raise ValueError("original STOP must be risk-reducing relative to entry")
+        sign = Decimal(1 if self.direction == "LONG" else -1)
+        if sign * (self.entry_price - self.initial_stop) <= 0:
+            raise ValueError("original STOP must be adverse relative to entry")
+        if sign * (self.protective_stop - self.initial_stop) < 0:
+            raise ValueError("current STOP must not widen frozen initial risk")
 
 
 @dataclass(frozen=True)
@@ -69,6 +74,13 @@ class MarketReceipt:
     best_price_received_ms: int
     directional_print_delta_usdt: Decimal
     structure_invalidated: bool = False
+    # Independent observed price provenance; absent historical receipt => INSUFFICIENT.
+    price_event_ms: int | None = None
+    price_received_ms: int | None = None
+    # Only needed for a structure-triggered exit. Fresh L2/prints do not
+    # prove when a distinct structural invalidation became known to Robot.
+    structure_event_ms: int | None = None
+    structure_received_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -123,7 +135,9 @@ def evaluate_exit(
     """One immutable, no-side-effect decision preview at a declared host time.
 
     This does not simulate execution or guarantee receipt completeness. An
-    upstream independent source attestor must provide the two continuity flags.
+    upstream independent source attestor must provide the two continuity flags
+    and the mark-price event/host-receipt timestamps. A price without its own
+    fresh receipt is not a defensible executable-price preview.
     In particular source-time-only historical exchange archives fail this gate.
     """
     def insufficient(why: str) -> ExitProposal:
@@ -141,12 +155,17 @@ def evaluate_exit(
         receipt.decision_at_ms, receipt.book_event_ms, receipt.book_received_ms,
         receipt.print_event_ms, receipt.print_received_ms,
         receipt.best_price_event_ms, receipt.best_price_received_ms,
+        receipt.price_event_ms, receipt.price_received_ms,
     )
     if any(type(t) is not int or t < 0 for t in times):
         return insufficient("invalid receipt time")
     if (receipt.decision_at_ms < trade.filled_at_ms
             or receipt.book_event_ms < trade.filled_at_ms
             or receipt.print_event_ms < trade.filled_at_ms
+            or receipt.price_event_ms < trade.filled_at_ms
+            or receipt.price_received_ms < receipt.price_event_ms
+            or receipt.price_received_ms > receipt.decision_at_ms
+            or receipt.decision_at_ms - receipt.price_received_ms > settings.max_data_age_ms
             or receipt.book_received_ms < receipt.book_event_ms
             or receipt.print_received_ms < receipt.print_event_ms
             or receipt.best_price_event_ms < trade.filled_at_ms
@@ -166,12 +185,23 @@ def evaluate_exit(
             or type(receipt.structure_invalidated) is not bool):
         return insufficient("invalid flow or structure evidence")
 
+    if receipt.structure_invalidated:
+        # A mere True flag is not causal proof of a new structure failure.
+        # Require independent event and host-receipt times, both after fill
+        # and no older than the same as-of decision freshness gate.
+        event, received = receipt.structure_event_ms, receipt.structure_received_ms
+        if (type(event) is not int or type(received) is not int
+                or event < trade.filled_at_ms or received < event
+                or received > receipt.decision_at_ms
+                or receipt.decision_at_ms - received > settings.max_data_age_ms):
+            return insufficient("structure invalidation receipt unproven")
+
     sign = Decimal(1 if trade.direction == "LONG" else -1)
     if sign * (receipt.best_price_since_fill - trade.entry_price) < 0:
         return insufficient("no causal favorable-price history")
     if sign * (receipt.best_price_since_fill - receipt.mark_price) < 0:
         return insufficient("favorable-price history excludes current price")
-    risk = abs(trade.entry_price - trade.protective_stop)
+    risk = abs(trade.entry_price - trade.initial_stop)
     favorable_r = sign * (receipt.best_price_since_fill - trade.entry_price) / risk
     qty = trade.remaining_qty
     projected_net = (
@@ -196,7 +226,7 @@ def evaluate_exit(
         if projected_net > 0:
             return ExitProposal("PARTIAL_EXIT_PREVIEW",
                                 "fading but projected net-positive",
-                                estimated_net_if_exited=projected_net,
+                                estimated_net_if_exited=projected_net * settings.partial_fraction,
                                 fraction_to_close=settings.partial_fraction)
         return ExitProposal("FULL_EXIT_PREVIEW",
                             "adverse flow or no timely followthrough",

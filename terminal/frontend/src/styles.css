@@ -322,6 +322,7 @@ button {
 .editor-review-fields > small {
   overflow-wrap: anywhere;
 }
+.editor-correction-export > button.editor-reject-signal,
 .editor-correction-export .editor-review-fields > button.editor-owner-signal-save-error {
   color: #ff7373;
   border-color: #ff7373;
@@ -371,6 +372,17 @@ button {
 .editor-review-layout > .editor-bottom-actions > button {
   width: 100%;
   min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.editor-review-layout > .editor-reject-signal {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: stretch;
+  align-self: end;
+  margin-top: 0.4rem;
+  min-width: 0;
+  width: 100%;
   overflow-wrap: anywhere;
   text-align: center;
 }
@@ -1608,14 +1620,49 @@ button {
 .account-card.status-reconciling small { color: #e0b862; }
 .account-card {
   padding: 0.65rem;
+  border: 1px solid #394653;
+  border-radius: 0.35rem;
+  background: #171d24;
+}
+.account-card.is-current { border-color: #8c7138; background: #252014; }
+.account-card.is-verified-current:not(.status-disconnected):not(.status-error):not(.status-reconciling) {
+  border-color: #3c7757;
+  background: #14231c;
+}
+.account-card span { color: #e0b862; font-size: 0.65rem; }
+.account-card.is-verified-current:not(.status-disconnected):not(.status-error):not(.status-reconciling) span { color: #70d49a; }
+.account-card .account-ready-status { color: #70d49a; }
+.account-card .account-robot-role { color: #a5b2bf; }
+.account-card .account-role-connected { color: #70d49a; }
+.account-card.is-verified-current .account-robot-role:not(.account-role-connected) { color: #a5b2bf; }
+.account-card.manual-main-account:not(.is-current) { cursor: default; }
+.account-refresh-button { justify-self: start; cursor: pointer; }
+.account-menu .manual-main-account button:not(:disabled) {
+  min-height: 2.75rem;
+  color: #d7e0e8;
+  border-color: #657383;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.account-menu .manual-main-account button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.account-refresh-error { color: #e88888 !important; }
+.account-add-button { cursor: pointer !important; color: #d7e0e8 !important; }
+.account-dialog .account-add-submit-button {
+  min-height: 2.7rem;
   border: 1px solid #3c7757;
   border-radius: 0.35rem;
   background: #14231c;
+  color: #8ce0ad;
+  font-weight: 700;
+  cursor: pointer;
 }
-.account-card span { color: #70d49a; font-size: 0.65rem; }
-.account-refresh-button { justify-self: start; cursor: pointer; }
-.account-refresh-error { color: #e88888 !important; }
-.account-add-button { cursor: pointer !important; color: #d7e0e8 !important; }
+.account-dialog .account-add-submit-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
 .account-dialog-backdrop {
   position: fixed;
   inset: 0;

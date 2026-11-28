@@ -358,6 +358,21 @@ def watch_owner_request(
                 if reply.returncode == 255:
                     # Auth/host-key/identity failure cannot be fixed by reconnect.
                     return state, latest + "\nSTATUS_UNPROVEN; SSH rejected; operation not resubmitted"
+                # Preserve the latest explicit unknown receipt for this UUID,
+                # including the server's durable-intent evidence. A stale
+                # RUNNING observation must not hide a lost transient unit.
+                # This is diagnostic only: accepted submission, terminal
+                # classification and the existing polling bounds stay unchanged.
+                lines = reply.stdout.strip().splitlines()
+                statuses = [line for line in lines if line.startswith("STATUS=")]
+                identities = [line for line in lines if line.startswith("REQUEST_ID=")]
+                if reply.returncode == 2 and (
+                    (statuses == ["STATUS=UNPROVEN REQUEST_ID=" + request]
+                     and not identities)
+                    or (statuses == ["STATUS=UNPROVEN"]
+                        and identities == ["REQUEST_ID=" + request])
+                ):
+                    latest = reply.stdout.strip()
                 unknown += 1
         if transient:
             transport_unknown += 1
