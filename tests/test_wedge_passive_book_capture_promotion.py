@@ -244,7 +244,9 @@ class BoxPassiveResearchTests(unittest.TestCase):
             frames = tuple(
                 (stamp, {"topic": topic, "type": "snapshot" if i == 0 else "delta",
                          "ts": stamp, "cts": stamp,
-                         "data": {"s": symbol, "u": 100+i, "seq": 200+i}})
+                         "data": {"s": symbol, "u": 100+i, "seq": 200+i,
+                                  "b": [["99", "1"]] if i == 0 else [],
+                                  "a": [["101", "1"]] if i == 0 else []}})
                 for i, stamp in enumerate(range(1100, 22101, 1000))
             )
             trade = ObservedPrint("a", 2100, 201, "Sell", Decimal("100"),
@@ -265,6 +267,11 @@ class BoxPassiveResearchTests(unittest.TestCase):
             )
             with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
                        return_value=((box, 2),)) as hosts:
+                observer._save_box_capture(box, 2, object())
+                self.assertFalse(output.exists())
+                bad_first = (frames[0][0], {**frames[0][1],
+                    "data": {**frames[0][1]["data"], "b": []}})
+                sample["book_frames"] = (bad_first,) + frames[1:]
                 observer._save_box_capture(box, 2, object())
                 self.assertFalse(output.exists())
                 sample["book_frames"] = frames
