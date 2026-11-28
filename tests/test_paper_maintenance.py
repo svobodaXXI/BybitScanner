@@ -690,6 +690,36 @@ def test_resume_installed_editor_only_from_verified_stopped_release_no_stop_or_g
     assert not any("paper-start" in " ".join(call) or "merge" in call for call in calls)
 
 
+@pytest.mark.parametrize("stdout,expected", [
+    ("READY: units\nDIAGNOSTIC_PIN_CONTINUITY=ADVANCED\n", "ADVANCED"),
+    ("READY: units\nDIAGNOSTIC_PIN_CONTINUITY=BLOCKED\n", "BLOCKED"),
+    ("READY: units\n", "UNPROVEN"),
+    ("DIAGNOSTIC_PIN_CONTINUITY=ADVANCED\nDIAGNOSTIC_PIN_CONTINUITY=BLOCKED\n", "UNPROVEN"),
+    ("DIAGNOSTIC_PIN_CONTINUITY=private-detail\n", "UNPROVEN"),
+])
+def test_resume_reports_diagnostic_continuity_without_gating_paper(capsys, stdout, expected):
+    from tools.paper_maintenance import resume_installed_release
+
+    calls, probes = [], []
+    def run(argv, **kwargs):
+        calls.append(tuple(argv))
+        return SimpleNamespace(returncode=0, stdout=stdout)
+    def ready(*_):
+        probes.append(True)
+        return len(probes) == 2
+    result = resume_installed_release(
+        "a" * 40, root=Path("/opt/BybitScanner"), env_file=None,
+        runner=run, resume_proof=lambda *_a, **_kw: "RESUME_READY: installed",
+        freeze_proof=lambda *_: "b" * 64, runtime_ready=ready,
+    )
+    assert result.startswith("READY:")
+    assert calls[0][-1] == "tools.vps_systemd_unit_prepare"
+    assert [c[-1] for c in calls[1:]] == [
+        "bybitscanner-paper-backend.service", "bybitscanner-telegram.service",
+    ]
+    assert capsys.readouterr().out.splitlines() == ["DIAGNOSTIC_PIN_CONTINUITY=" + expected]
+
+
 def test_resume_installed_editor_only_already_ready_never_mutates():
     from tools.paper_maintenance import resume_installed_release
     result = resume_installed_release(
