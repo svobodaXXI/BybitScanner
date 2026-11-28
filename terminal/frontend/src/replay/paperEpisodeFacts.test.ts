@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -440,12 +440,21 @@ it("shows only verified saved Box plan after its decision, without converting pl
     source_snapshot_sha256: "b".repeat(64), symbol: source.symbol, side: source.side, timeframe: "5",
     a_time_ms: t, b_time_ms: t + 300000, decision_time_ms: t + 600000,
     anchors: { a_price: "112", b_price: "100" },
-    fibonacci: { f1: "100", f1618: "92", f2618: "79" },
+    fibonacci: { f1: "100", f1618: "92.584", f2618: "80.584" },
     limit_prices: ["94", "93.2", "92.4", "91.6"],
   };
   const facts = parsePaperEpisodeFacts({ ...source, setup_context: d2, box_plan_geometry: box });
   const overlay = matchPaperFactsToMarket(facts, market());
-  expect(facts.box_plan_geometry?.fibonacci.f1618).toBe("92");
+  expect(facts.box_plan_geometry?.fibonacci.f1618).toBe("92.584");
+  expect(visiblePaperFibonacci(facts, overlay, box.decision_time_ms - 1)).toEqual([]);
+  expect(visiblePaperFibonacci(facts, overlay, box.decision_time_ms)).toEqual([expect.objectContaining({
+    id: "paper-saved-box-plan", type: "fibonacci", locked: true, referenceExtendRight: true,
+    anchors: [{logical: t / 300000, price: 112}, {logical: (t + 300000) / 300000, price: 100}],
+  })]);
+  const contradictory = parsePaperEpisodeFacts({ ...source, setup_context: d2,
+    box_plan_geometry: {...box, fibonacci: {...box.fibonacci, f1618: "92"}} });
+  expect(visiblePaperFibonacci(contradictory, overlay, box.decision_time_ms)).toEqual([]);
+  expect(contradictory.execution_allocations).toEqual(facts.execution_allocations);
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms - 1)).toBeUndefined();
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms)).toEqual(facts.box_plan_geometry);
   expect(visibleBoxPlan(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), box.decision_time_ms)).toBeUndefined();
@@ -455,4 +464,20 @@ it("shows only verified saved Box plan after its decision, without converting pl
     expect(bad.box_plan_geometry).toBeUndefined();
     expect(bad.execution_allocations).toEqual(facts.execution_allocations);
   }
+});
+
+
+it("passes through exact archived native Fibonacci without converting it to rays", () => {
+  const boundary = { ...originalArchive.snapshot.boundaries[0], boundary_id: "box_fibonacci", kind: "fibonacci" };
+  const facts = parsePaperEpisodeFacts({ ...source, setup_context: {
+    ...linkedD2, geometry_status: "ORIGINAL_ARCHIVE_HASH_VERIFIED",
+    original_geometry: {...originalArchive, snapshot: {...originalArchive.snapshot, boundaries: [boundary]}},
+  }});
+  const overlay = matchPaperFactsToMarket(facts, market());
+  expect(visiblePaperFibonacci(facts, overlay, originalArchive.sent_at_ms - 1)).toEqual([]);
+  expect(visiblePaperFibonacci(facts, overlay, originalArchive.sent_at_ms)).toEqual([expect.objectContaining({
+    id: "paper-original:box_fibonacci", type: "fibonacci", locked: true,
+    anchors: [{logical: t / 300000, price: 99}, {logical: (t + 300000) / 300000, price: 100}],
+  })]);
+  expect(visiblePaperFibonacci(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), originalArchive.sent_at_ms)).toEqual([]);
 });
