@@ -222,5 +222,135 @@ class MirrorEnablementTests(unittest.TestCase):
             harness.doCleanups()
 
 
+# The existing MIRROR PAPER CI runs this module. Use the production matching
+# and admission lookup paths, with a recording (non-trading) persistence sink.
+class MirrorLiquidityObservationTests(unittest.TestCase):
+    def fixture(self, direction="LONG"):
+        from terminal.domain.models import Price, Quantity, TradingAccountId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.persistence.sqlite_store import PaperLimitOrderRecord, RobotCandidateRecord
+
+        d = Decimal
+        account, symbol, oid = TradingAccountId("paper"), Symbol("TESTUSDT"), OrderId("order")
+        side = OrderSide.BUY if direction == "LONG" else OrderSide.SELL
+        plan = dict(mode="STANDALONE", decision="ATTACHED", campaign_direction=direction,
+                    entry_price="100", stop_price="99" if direction == "LONG" else "101",
+                    decided_at_ms=1000)
+        candidate = RobotCandidateRecord(
+            candidate_id="candidate", trading_account_id=account, symbol=symbol,
+            status="APPROVED", signal_snapshot={"pattern": "MIRROR"},
+            snapshot_sha256="a" * 64,
+            robot_state={"phase": "RETEST_DETECTED", "execution": {
+                "mirror": plan, "limit_order_id": oid.value, "entry_admission_version": 3}},
+            state_revision=3, approved_at_ms=900, updated_at_ms=1000)
+        order = PaperLimitOrderRecord(
+            order_id=oid, order_link_id="link", trading_account_id=account, symbol=symbol,
+            side=side, price=d("100"), quantity=d("2"), filled_quantity=d("0"),
+            time_in_force="GTC", status="open", created_at_ms=1000, updated_at_ms=1000)
+        def level(price):
+            return PriceLevel(Price(d(price)), Quantity(d("1")))
+        # Both books really match the LIMIT, partially, while the reverse
+        # best quote sits exactly on the planned STOP.
+        book = NormalizedOrderBook(
+            symbol=symbol, bids=(level("99" if direction == "LONG" else "100"),),
+            asks=(level("100" if direction == "LONG" else "101"),),
+            health=BookHealth.READY, received_at_ms=1100, available_depth=1,
+            source_generation=1, source_sequence=2, source_update_id=3,
+            source_event_at_ms=1090, source_matching_engine_cts_ms=1080)
+        return candidate, order, book
+
+    def executor(self, events):
+        from types import SimpleNamespace
+        from terminal.paper.executor import PaperLimitExecutor
+        from terminal.persistence.sqlite_store import ExecutionApplyResult
+
+        def apply(event, **kwargs):
+            events.append(event)
+            return ExecutionApplyResult.APPLIED
+        return PaperLimitExecutor(execution_engine=SimpleNamespace(apply_paper_limit_execution=apply),
+                                  clock_ms=lambda: 1200)
+
+    def test_liquidity_stop_equality_crosses_both_directions(self):
+        from terminal.application.mirror_liquidity_observer import first_fill_receipt
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                candidate, order, book = self.fixture(direction)
+                events = []
+                result = self.executor(events).execute(order=order, book=book, match_event_id="event")
+                self.assertEqual(len(events), 1)
+                receipt = first_fill_receipt(candidate, order, book, result, "event")
+                self.assertEqual(receipt["classification"], "CROSS")
+                self.assertEqual(receipt["exec_id"], events[0].exec_id.value)
+                self.assertEqual(receipt["matched_qty"], "1")
+                self.assertEqual(receipt["receipt_age_ms"], 100)
+
+    def test_liquidity_room_unknown_and_unlinked_are_distinct(self):
+        from terminal.application.mirror_liquidity_observer import first_fill_receipt
+        from terminal.domain.models import Price
+
+        c, o, b = self.fixture()
+        b = replace(b, bids=(replace(b.bids[0], price=Price(Decimal("99.1"))),))
+        r = self.executor([]).execute(order=o, book=b, match_event_id="event")
+        self.assertEqual(first_fill_receipt(c, o, b, r, "event")["classification"], "ROOM")
+        for unknown in (replace(b, source_generation=None), replace(b, received_at_ms=100)):
+            self.assertEqual(first_fill_receipt(c, o, unknown, r, "event")["classification"], "UNKNOWN")
+        self.assertIsNone(first_fill_receipt(c, replace(o, filled_quantity=Decimal("1")), b, r, "event"))
+        self.assertIsNone(first_fill_receipt(replace(c, signal_snapshot={"pattern": "IKIGAI_BOX"}), o, b, r, "event"))
+        c.robot_state["execution"]["limit_order_id"] = "other"
+        self.assertIsNone(first_fill_receipt(c, o, b, r, "event"))
+
+    def test_liquidity_owner_match_unchanged_on_disabled_enabled_full_or_failed_queue(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace as NS
+        import json
+
+        from terminal.runtime import paper_runtime
+
+        baseline = None
+        for enabled, failure in ((False, None), (True, None), (True, "full"), (True, "raise")):
+            with self.subTest(enabled=enabled, failure=failure), TemporaryDirectory() as tmp:
+                c, o, b = self.fixture()
+                events, writes = [], []
+
+                def submit(write):
+                    if failure == "raise":
+                        raise RuntimeError("diagnostics unavailable")
+                    if failure == "full":
+                        return False
+                    writes.append(write)
+                    return True
+
+                store = NS(
+                    load_active_paper_limits=lambda *args: (o,),
+                    robot_symbol_quarantine_candidate_ids=lambda *args: (),
+                    load_active_robot_entry_orders=lambda *args: {o.order_id.value: (c.candidate_id, 3)},
+                    load_active_robot_candidates_for_symbol=lambda *args: (c,),
+                    get_robot_runtime_state=lambda *args: NS(mode="ROBOT_RUNNING", recovery_status="READY", version=3),
+                )
+                rt = NS(_account_id=o.trading_account_id, _paper_account_id=o.trading_account_id,
+                        _mirror_liquidity_observation=enabled, _robot_incident_dir=Path(tmp),
+                        store=store, _limit_executor=self.executor(events), _diagnostic_submit=submit)
+                cls = paper_runtime.PaperRuntime
+                rt._robot_linked_entry_limits = lambda *a, **kw: cls._robot_linked_entry_limits(rt, *a, **kw)
+                rt._robot_entry_limit_ids_fenced_by_admission = lambda *a, **kw: cls._robot_entry_limit_ids_fenced_by_admission(rt, *a, **kw)
+                rt._observe_mirror_first_fill = lambda *a: cls._observe_mirror_first_fill(rt, *a)
+
+                self.assertEqual(cls._match_limits_only(rt, o.symbol, b, "event"), 1)
+                self.assertEqual(len(events), 1)
+                if baseline is None:
+                    baseline = events[0]
+                self.assertEqual(events[0], baseline)
+                self.assertEqual(len(writes), int(enabled and failure is None))
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+                if writes:
+                    writes[0]()
+                    files = list((Path(tmp) / "liquidity_shield").glob("*.json"))
+                    self.assertEqual(len(files), 1)
+                    facts = json.loads(files[0].read_text(encoding="utf-8"))["facts"]
+                    self.assertEqual(facts["exec_id"], baseline.exec_id.value)
+                    self.assertEqual(facts["classification"], "CROSS")
+
+
 if __name__ == "__main__":
     unittest.main()
