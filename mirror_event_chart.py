@@ -180,6 +180,19 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                 ax.axvline(event_idx, color="#e5e7eb", alpha=0.5, linestyle=":", label=event_name)
                 ax.scatter([event_idx], [float(rows[event_idx]["close"])],
                            color="#ffffff", s=28, marker="o", zorder=6)
+        # Exact contacts alone do not prove continuous history. Missing bars
+        # between the source and event prevent inspection of earlier pierces.
+        if event_t is not None:
+            from mirror_levels.levels import timeframe_ms
+            source_start = min((int(anchor[0]) for level in levels
+                                for anchor in level.get("anchors", ())),
+                               default=int(event_t))
+            evidence_times = [t for t in times if source_start <= t <= int(event_t)]
+            step = timeframe_ms(snapshot["timeframe"])
+            if any(b - a != step for a, b in zip(evidence_times, evidence_times[1:])):
+                ax.text(0.02, 0.25, "Разрыв истории свечей · прежние проколы не проверить",
+                        transform=ax.transAxes, color="#fbbf24", fontsize=9,
+                        bbox={"facecolor": "#111827", "edgecolor": "#fbbf24", "alpha": 0.9})
         # Keep the event candle around 75% of the horizontal span instead
         # of pinning it to the far right edge of the Telegram image.
         left = -0.8
