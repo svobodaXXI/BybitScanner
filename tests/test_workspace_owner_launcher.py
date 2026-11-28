@@ -34,6 +34,7 @@ class WorkspaceOwnerLauncherTests(unittest.TestCase):
         args = popen.call_args.args[0]
         self.assertEqual(args[args.index("-SignalId") + 1], signal)
 
+    @patch.object(launcher, "os", SimpleNamespace(name="nt"))
     @patch.object(launcher.subprocess, "Popen")
     @patch.object(launcher.Path, "is_file", return_value=True)
     def test_robot_source_id_reaches_pc_launcher(self, exists, popen):
