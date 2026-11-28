@@ -43,6 +43,24 @@ def _visible_event_candles(snapshot: Mapping) -> Sequence[Mapping]:
     return history
 
 
+def _mark_source_anchors(axis, times, level, color, *, label=None) -> None:
+    """Mark exact saved contacts, never a projected line origin or nearby bar."""
+    anchors = sorted(level.get("anchors") or (), key=lambda anchor: int(anchor[0]))
+    indices = {stamp: i for i, stamp in enumerate(times)}
+    for i, anchor in enumerate(anchors):
+        stamp = int(anchor[0])
+        if stamp not in indices:
+            continue
+        idx, price = indices[stamp], float(anchor[1])
+        axis.scatter([idx], [price], color=color,
+                     s=44 if level.get("selected") else 26, zorder=6)
+        if i == 0 and label:
+            date = datetime.fromtimestamp(stamp / 1000, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+            axis.annotate(f"{label}: {date}", (idx, price),
+                          xytext=(9, 13), textcoords="offset points",
+                          color=color, fontsize=8)
+
+
 def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
     """Draw only candles and geometry frozen when the MIRROR event occurred.
 
@@ -137,19 +155,8 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                            default=anchor_t)
             if selected and source_t not in times:
                 source_missing = True
-            if anchor_t in times:
-                anchor_idx = times.index(anchor_t)
-                ax.scatter([anchor_idx], [anchor_p],
-                           color=color, s=44 if selected else 20, zorder=5)
-            if selected and source_t in times:
-                source_price = next((float(anchor[1]) for anchor in level.get("anchors", ())
-                                     if int(anchor[0]) == source_t), anchor_p)
-                source_idx = times.index(source_t)
-                ax.scatter([source_idx], [source_price], color="#fbbf24", s=48, zorder=6)
-                stamp = datetime.fromtimestamp(source_t / 1000, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
-                ax.annotate(f"Исходная опора: {stamp}", (source_idx, source_price),
-                            xytext=(9, 13), textcoords="offset points",
-                            color="#fbbf24", fontsize=8)
+            _mark_source_anchors(ax, times, level, color,
+                                 label="Исходная опора" if selected else None)
         if incomplete_contour:
             ax.text(0.02, 0.11, "Контур паттерна неполон · в событии нет обеих подтверждённых границ",
                     transform=ax.transAxes, color="#fbbf24", fontsize=9,
@@ -230,17 +237,8 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                     origin_ax.plot([x for x, _ in visible], [y for _, y in visible],
                                    color=color, linewidth=1.9 if selected else 1.4,
                                    linestyle="-" if selected else "--")
-                source_anchor = min(level.get("anchors") or (), key=lambda a: int(a[0]),
-                                    default=None)
-                if source_anchor is not None and int(source_anchor[0]) in source_times:
-                    idx = source_times.index(int(source_anchor[0]))
-                    price = float(source_anchor[1])
-                    origin_ax.scatter([idx], [price], color=color, s=44, zorder=6)
-                    stamp = datetime.fromtimestamp(
-                        int(source_anchor[0]) / 1000, timezone.utc).strftime("%d.%m %H:%M UTC")
-                    origin_ax.annotate(f"{level.get('side', 'Опора')}: {stamp}",
-                                       (idx, price), xytext=(8, 12),
-                                       textcoords="offset points", color=color, fontsize=8)
+                _mark_source_anchors(origin_ax, source_times, level, color,
+                                     label=level.get("side", "Опора"))
             origin_ax.set_xlim(-0.8, max(1, len(source_rows) - 1) + 0.8)
             source_ticks = sorted(set([0, len(source_rows) // 2, len(source_rows) - 1]))
             origin_ax.set_xticks(source_ticks, [
@@ -279,6 +277,8 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                                    color="#fbbf24" if level.get("selected") else "#60a5fa",
                                    linewidth=1.9 if level.get("selected") else 1.4,
                                    linestyle="-" if level.get("selected") else "--")
+                _mark_source_anchors(detail_ax, focus_times, level,
+                                     "#fbbf24" if level.get("selected") else "#60a5fa")
             if event_idx is not None and event_idx >= start:
                 event_focus = event_idx - start
                 detail_ax.axvline(event_focus, color="#e5e7eb", alpha=0.5, linestyle=":")
