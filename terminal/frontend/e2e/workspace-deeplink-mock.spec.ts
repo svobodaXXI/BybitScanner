@@ -1,13 +1,29 @@
 import { test, expect } from "@playwright/test";
 
-for (const [mode, symbol, timeframe] of [
+for (const [mode, symbol, timeframe, warm = false] of [
   ["EDITOR", "BTCUSDT", "15m"],
   ["TERMINAL", "ETHUSDT", "5m"],
   ["AUTOPILOT", "COTIUSDT", "5m"],
+  ["AUTOPILOT", "PIEVERSEUSDT", "5m", true],
 ] as const) {
-  test(`deep-link ${mode}/${symbol} requires mock activation ACK`, async ({ page }) => {
+  test(`deep-link ${mode}/${symbol}${warm ? " via Telegram activated" : ""} requires mock activation ACK`, async ({ page }) => {
     const posts: string[] = [];
+    const orderPosts: string[] = [];
     const streamRequests: string[] = [];
+    if (warm) {
+      await page.route("https://telegram.org/js/telegram-web-app.js*", route => route.fulfill({
+        contentType: "application/javascript",
+        body: `(() => {
+          const listeners = new Map();
+          window.Telegram = { WebApp: {
+            expand() {}, ready() {},
+            onEvent(event, listener) { listeners.set(event, listener); },
+            offEvent(event, listener) { if (listeners.get(event) === listener) listeners.delete(event); }
+          }};
+          window.__emitActivated = () => listeners.get("activated")?.();
+        })();`,
+      }));
+    }
     await page.routeWebSocket("**/api/workspace/stream?*", (ws) => {
       const url = new URL(ws.url());
       const streamSymbol = url.searchParams.get("symbol");
@@ -35,6 +51,7 @@ for (const [mode, symbol, timeframe] of [
     await page.route("**/api/**", async (route) => {
       const request = route.request();
       const pathname = new URL(request.url()).pathname;
+      if (request.method() === "POST" && (pathname === "/api/market" || pathname === "/api/close-all" || pathname.startsWith("/api/manual-main/trade/"))) orderPosts.push(pathname);
       if (pathname === "/api/workspace/symbol" && request.method() === "POST") {
         const body = request.postDataJSON() as { symbol: string };
         posts.push(body.symbol);
@@ -49,7 +66,17 @@ for (const [mode, symbol, timeframe] of [
       }
       await route.fulfill({ status: 503, contentType: "application/json", body: '{"ok":false}' });
     });
-    await page.goto(`/?mode=${mode}&symbol=${symbol}&timeframe=${timeframe}`);
+    const target = `/?mode=${mode}&symbol=${symbol}&timeframe=${timeframe}`;
+    if (warm) {
+      await page.goto("/?mode=TERMINAL&symbol=ONGUSDT&timeframe=1m");
+      await expect(page.getByRole("heading", { name: "TERMINAL" })).toBeVisible();
+      await page.evaluate((url) => {
+        history.replaceState({}, "", url);
+        (window as unknown as { __emitActivated: () => void }).__emitActivated();
+      }, target);
+    } else {
+      await page.goto(target);
+    }
     if (mode === "AUTOPILOT") {
       // The current Robot screen intentionally hides the legacy "Active mode" header.
       await expect(page.getByLabel("Робот: первый экран")).toBeVisible();
@@ -66,6 +93,7 @@ for (const [mode, symbol, timeframe] of [
       // Robot view is observation-only; a Telegram deep link grants no manual order buttons.
       await expect(page.getByRole("button", { name: "BUY", exact: true })).toHaveCount(0);
     }
+    if (warm) expect(orderPosts).toEqual([]);
   });
 }
 
