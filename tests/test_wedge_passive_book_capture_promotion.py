@@ -292,5 +292,75 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), original)
 
 
+class BoxPassiveReplayTests(unittest.TestCase):
+    def sample(self):
+        symbol = "BTCUSDT"
+        topic = "orderbook.200." + symbol
+        frames = []
+        for i, stamp in enumerate(range(1000, 22001, 1000)):
+            bids = ([["99", "1"], ["98", "1"], ["97", "1"],
+                     ["96", "1"], ["95", "1"]] if i == 0
+                    else [["99", "0.5"]] if stamp in (2000, 12000)
+                    else [["99", "1"]] if stamp in (3000, 13000) else [])
+            asks = [["101", "1"]] if i == 0 else []
+            frames.append([stamp, {
+                "topic": topic, "type": "snapshot" if i == 0 else "delta",
+                "ts": stamp, "cts": stamp,
+                "data": {"s": symbol, "u": 100+i, "seq": 200+i,
+                         "b": bids, "a": asks},
+            }])
+        return {
+            "schema": "PAPER_BOX_PASSIVE_L200_V1", "depth": 200,
+            "symbol": symbol, "direction": "LONG", "source_complete": False,
+            "trading_authorized": False, "approved_at_ms": 900,
+            "candidate_updated_at_ms": 900, "start_ms": 1001, "end_ms": 21001,
+            "captured_at_ms": 23000, "book_frames": frames,
+            "prints": [
+                {"trade_id": str(i), "timestamp_ms": stamp, "sequence": i,
+                 "side": "Sell", "price": "99", "quantity": "0.5",
+                 "received_at_ms": stamp}
+                for i, stamp in enumerate((1500, 11500), 1)
+            ],
+            "passive_receipt": {
+                "trade_generation": 3, "trade_interval_bracketed": False,
+                "book_update_ids_contiguous": True, "public_trade_completeness": "UNPROVEN",
+                "subscription_acks": {
+                    name: {"generation": 3, "received_at_ms": 950}
+                    for name in (topic, "publicTrade." + symbol)
+                },
+            },
+        }
+
+    def test_exact_window_reuses_native_recovery_without_authority(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        result = replay_passive_box(self.sample())
+        self.assertEqual(result.status, "OBSERVED_UNATTESTED")
+        self.assertFalse(result.trade_interval_bracketed)
+        observation = result.observation
+        self.assertTrue(observation.repeated_recovery_observed)
+        self.assertFalse(observation.adverse_quote_break)
+        self.assertEqual([w.compatible_recovery_notional for w in observation.windows],
+                         [Decimal("49.5"), Decimal("49.5")])
+        self.assertFalse(observation.source_complete)
+        self.assertFalse(observation.trading_authorized)
+
+    def test_late_snapshot_is_not_backdated(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        payload = self.sample()
+        payload["book_frames"][0][0] = 1005
+        result = replay_passive_box(payload)
+        self.assertEqual(result.status, "BASELINE_NOT_AVAILABLE")
+        self.assertIsNone(result.observation)
+
+    def test_gap_and_missing_terminal_frame_are_not_repaired(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        payload = self.sample()
+        del payload["book_frames"][2]
+        self.assertEqual(replay_passive_box(payload).status, "BOOK_CONTINUITY_UNPROVEN")
+        payload = self.sample()
+        payload["book_frames"].pop()
+        self.assertEqual(replay_passive_box(payload).status, "WINDOW_INCOMPLETE")
+
+
 if __name__ == "__main__":
     unittest.main()
