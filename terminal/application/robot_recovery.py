@@ -26,6 +26,7 @@ from robot_restart_recovery import (
 )
 from scanner_geometry_cursor import default_scanner_geometry_cursor_provider
 from terminal.domain.models import Category, PositionKey, PositionSide, TradingAccountId
+from terminal.exchange.events import InstrumentSnapshot
 from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
 from terminal.persistence.sqlite_store import (
     ConcurrentUpdate,
@@ -67,6 +68,7 @@ class RobotRecoveryCoordinator:
         *,
         latest_geometry_index_provider: Callable[[str, Mapping[str, object]], int] | None = None,
         clock_ms: Callable[[], int],
+        instrument_provider: Callable[[str], InstrumentSnapshot] | None = None,
     ) -> None:
         self._store = store
         self._account_id = trading_account_id
@@ -74,6 +76,7 @@ class RobotRecoveryCoordinator:
             latest_geometry_index_provider or default_scanner_geometry_cursor_provider()
         )
         self._clock_ms = clock_ms
+        self._instrument_provider = instrument_provider
 
     def recover(self) -> RobotRecoveryResult:
         now_ms = self._now_ms()
@@ -423,6 +426,8 @@ class RobotRecoveryCoordinator:
                 prove_wedge_partial_remainder(
                     self._store, trade, position,
                     self._store.get_protection_projection(position_key),
+                    tick_size=(self._instrument_provider(trade.symbol.value).tick_size
+                               if self._instrument_provider is not None else None),
                 )
                 continue
 
