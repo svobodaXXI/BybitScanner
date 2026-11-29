@@ -170,6 +170,25 @@ describe("Autopilot compact first screen", () => {
     expect(await screen.findByText("+2.50 USDT")).toBeInTheDocument();
   });
 
+  it.each([
+    ["swing_zone", null, "Зеркальные уровни", "Смена роли не подтверждена"],
+    ["pattern_boundary", "Rising Wedge", "Граница паттерна · Rising Wedge", null],
+    ["swing_zone", null, null, null],
+  ])("shows the backend MIRROR label without guessing from raw %s", async (source, pattern, label, role) => {
+    mockFetch(healthyRoutes);
+    const verifiedPosition = { ...position("LSKUSDT", "Long", "1"), robot_trade_id: "robot-lsk" };
+    render(<AutopilotFirstScreen verifiedPosition={verifiedPosition} verifiedOrigin={{
+      pattern: "MIRROR", candidate_id: "candidate-lsk", signal_timeframe_minutes: 5,
+      mirror_campaign: true, mirror_level_source: source, mirror_pattern: pattern,
+      mirror_origin_label: label, mirror_role_label: role, reentry_attempt_index: null,
+    }} />);
+    const provenance = screen.getByLabelText("Происхождение выбранной сделки");
+    expect(provenance).toHaveTextContent(label || "Источник не подтверждён");
+    expect(provenance).not.toHaveTextContent(source);
+    if (role) expect(provenance).toHaveTextContent(role);
+    expect(await screen.findByText("+2.50 USDT")).toBeInTheDocument();
+  });
+
   it("collapses unselected origin and distinguishes no positions from an unverified selection", async () => {
     mockFetch({ ...healthyRoutes, "/api/open-positions": { ok: true, account_id: "paper", positions: [] } });
     render(<AutopilotFirstScreen now={() => NOW} />);
