@@ -447,6 +447,35 @@ class RenderPositionChartTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in draw.call_args_list], [40, 40, 40, 41])
         self.assertTrue(plot.call_args.kwargs["title"].endswith("| LONG | 5m"))
 
+    def test_shared_marker_path_and_style_at_both_png_dpis(self):
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import to_rgba
+        import numpy as np
+
+        for dpi in (100, 120):
+            fig, ax = plt.subplots(dpi=dpi)
+            try:
+                for side, sign, color in (("Buy", 1, "#00a152"), ("Sell", -1, "#d50000")):
+                    for filled in (True, False):
+                        chart._draw_marker(ax, 2, 1.2345, side, filled=filled)
+                        mark = ax.collections[-1]
+                        scale = np.sqrt(mark.get_sizes()[0]) * dpi / 72
+                        pixels = mark.get_paths()[0].vertices[:3] * scale
+                        np.testing.assert_allclose(pixels, [
+                            [0, 8 * sign], [-7, -6 * sign], [7, -6 * sign],
+                        ])
+                        np.testing.assert_allclose(mark.get_offsets(), [[2, 1.2345]])
+                        np.testing.assert_allclose(mark.get_edgecolor()[0],
+                                                   to_rgba("#000000" if filled else color))
+                        self.assertAlmostEqual(mark.get_linewidths()[0] * dpi / 72,
+                                               0.8 if filled else 1.8)
+                        if filled:
+                            np.testing.assert_allclose(mark.get_facecolor()[0], to_rgba(color))
+                        else:
+                            self.assertEqual(len(mark.get_facecolor()), 0)
+            finally:
+                plt.close(fig)
+
     def test_hollow_marker_has_outline_only(self):
         import matplotlib.pyplot as plt
 

@@ -53,8 +53,7 @@ import { candleCloseStatus } from "../chart/candleCloseStatus";
 import { createFrameBatcher } from "../chart/frameBatcher";
 import type { Candle } from "../contracts/marketData";
 import {
-  TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR,
-  visibleRobotTradeMarkers, tradeTrianglePoints, type RobotTradeMarker,
+  visibleRobotTradeMarkers, tradeTrianglePoints, tradeMarkerPaint, type RobotTradeMarker,
 } from "../chart/robotTradeMarkers";
 import { EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
 import { initialSourceGeometryRange } from "../geometryFeedback/signalChartBridge";
@@ -724,13 +723,10 @@ export function ChartPanel({
     const y = coordinates.priceToY(marker.price);
     if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y))
       return [];
-    const color = marker.side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
     const points = tradeTrianglePoints(x, y, marker.side);
     return [<polygon
       key={`${marker.logical}:${marker.price}:${marker.side}:${index}`}
-      points={points} fill={marker.filled ? color : "none"}
-      stroke={marker.filled ? "#000000" : color}
-      strokeWidth={marker.filled ? 0.8 : 1.8}
+      points={points} {...tradeMarkerPaint(marker.side, marker.filled)}
     />];
   });
   const relative = (event: { clientX: number; clientY: number }) => {

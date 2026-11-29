@@ -1,0 +1,21 @@
+{
+  "buyColor": "#00a152",
+  "sellColor": "#d50000",
+  "buyVertices": [
+    [
+      0,
+      -8
+    ],
+    [
+      -7,
+      6
+    ],
+    [
+      7,
+      6
+    ]
+  ],
+  "filledStroke": "#000000",
+  "filledStrokeWidth": 0.8,
+  "hollowStrokeWidth": 1.8
+}

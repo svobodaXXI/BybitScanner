@@ -6,7 +6,7 @@ import {
 } from "lightweight-charts";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
 import { fibonacciPrices } from "../chart/drawingModel";
-import { TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR, tradeTrianglePoints } from "../chart/robotTradeMarkers";
+import { tradeTrianglePoints, tradeMarkerPaint } from "../chart/robotTradeMarkers";
 import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
 import type { ChartTimeframe } from "../marketData/timeframes";
 
@@ -263,10 +263,10 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
   const [fullscreen, setFullscreen] = useState(false);
   const closeButton = useRef<HTMLButtonElement>(null);
   const fillMarkers = useRef<Array<{
-    time: UTCTimestamp; price: number; side: "Buy" | "Sell"; color: string;
+    time: UTCTimestamp; price: number; side: "Buy" | "Sell";
   }>>([]);
   const [triangles, setTriangles] = useState<Array<{
-    x: number; y: number; side: "Buy" | "Sell"; color: string;
+    x: number; y: number; side: "Buy" | "Sell";
   }>>([]);
 
   const refreshTriangles = () => {
@@ -276,7 +276,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       const x = chart.timeScale().timeToCoordinate(fill.time);
       const y = candles.priceToCoordinate(fill.price);
       return x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)
-        ? [] : [{ x, y, side: fill.side, color: fill.color }];
+        ? [] : [{ x, y, side: fill.side }];
     }));
   };
 
@@ -378,8 +378,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       const candle = Math.floor(fill.at / period) * period;
       if (!candleTimes.has(candle) || !Number.isFinite(fill.price) || fill.price <= 0 ||
           (fill.orderSide !== "Buy" && fill.orderSide !== "Sell")) continue;
-      const color = fill.orderSide === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-      markers.push({ time: utc(candle), price: fill.price, side: fill.orderSide, color });
+      markers.push({ time: utc(candle), price: fill.price, side: fill.orderSide });
     }
     fillMarkers.current = markers;
     const found = markers.length;
@@ -432,7 +431,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
           role="img" aria-hidden="true">
           {triangles.map((mark, index) => <polygon key={index}
             points={tradeTrianglePoints(mark.x, mark.y, mark.side)}
-            fill={mark.color} stroke="#000000" strokeWidth="0.8" />)}
+            {...tradeMarkerPaint(mark.side, true)} />)}
         </svg>
       </div>
       {showGeometry && visibleLines === 0 && <small role="status">

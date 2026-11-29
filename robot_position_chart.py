@@ -11,6 +11,7 @@ executions (Buy up, Sell down); a hollow triangle is a resting limit order.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from decimal import Decimal, InvalidOperation
@@ -23,6 +24,7 @@ mpl.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
 import matplotlib.transforms as mtransforms  # noqa: E402
+from matplotlib.path import Path as MarkerPath  # noqa: E402
 import mplfinance as mpf  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -40,8 +42,14 @@ logging.getLogger("matplotlib").setLevel(logging.ERROR)
 CHARTS_DIR = Path(__file__).resolve().parent / "charts" / "robot"
 MSK_OFFSET = pd.Timedelta(hours=3)
 EXIT_DEDUP_MS = 2_000
-BUY_COLOR = "#00a152"
-SELL_COLOR = "#d50000"
+# One tracked visual specification shared with Terminal/Editor/Statistics/replay.
+# The Gitless release includes tracked frontend sources; this is not runtime data.
+TRADE_MARKER_STYLE = json.loads(
+    (Path(__file__).resolve().parent / "terminal/frontend/src/chart/tradeMarkerStyle.json")
+    .read_text(encoding="utf-8")
+)
+BUY_COLOR = TRADE_MARKER_STYLE["buyColor"]
+SELL_COLOR = TRADE_MARKER_STYLE["sellColor"]
 ENTRY_COLOR = "#1e88e5"
 STOP_COLOR = "#d50000"
 TAKE_COLOR = "#00a152"
@@ -167,14 +175,25 @@ def _candle_position(times: np.ndarray, time_ms: int, candle_ms: int) -> int | N
 
 
 def _draw_marker(ax, x: int, price: float, side: str, *, filled: bool) -> None:
+    style = TRADE_MARKER_STYLE
     color = BUY_COLOR if side == "Buy" else SELL_COLOR
+    sign = 1 if side == "Buy" else -1
+    # Browser coordinates grow downwards; Matplotlib grows upwards. Its
+    # MarkerStyle normalizes custom paths to +/-0.5; restore the exact
+    # canonical pixel extent at the PNG's output DPI.
+    vertices = [(dx, -dy * sign) for dx, dy in style["buyVertices"]]
+    marker = MarkerPath(vertices + [vertices[0]], [
+        MarkerPath.MOVETO, MarkerPath.LINETO, MarkerPath.LINETO, MarkerPath.CLOSEPOLY,
+    ])
+    extent = 2 * max(abs(v) for point in vertices for v in point)
+    points_per_pixel = 72 / ax.figure.dpi
     ax.scatter(
-        [x], [price],
-        marker="^" if side == "Buy" else "v",
-        s=140,
+        [x], [price], marker=marker, s=(extent * points_per_pixel) ** 2,
         facecolors=color if filled else "none",
-        edgecolors="black" if filled else color,
-        linewidths=0.8 if filled else 1.8,
+        edgecolors=style["filledStroke"] if filled else color,
+        linewidths=points_per_pixel * (
+            style["filledStrokeWidth"] if filled else style["hollowStrokeWidth"]
+        ),
         zorder=6,
     )
 
@@ -300,6 +319,8 @@ def render_position_chart(
         plot_kwargs["addplot"] = addplots
     fig, axes = mpf.plot(df[["open", "high", "low", "close"]], **plot_kwargs)
     try:
+        # Draw the shared marker sizes in the same pixel space as savefig.
+        fig.set_dpi(120 if wide else 100)
         ax = axes[0]
         ax.set_xlabel("Время (МСК)")
 
