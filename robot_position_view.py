@@ -430,7 +430,25 @@ def _unrealized_pnl(view: PositionView) -> tuple[Decimal, Decimal] | None:
     return move * abs(view.quantity), move / view.average_entry * 100
 
 
+def mirror_position_labels(view: PositionView) -> tuple[str, str] | None:
+    """Use only attached campaign facts; a host MIRROR without proof is unknown."""
+    if not view.mirror_campaign and view.pattern != "MIRROR":
+        return None
+    from telegram_labels import mirror_origin_label, mirror_role_label
+
+    source = view.mirror_level_source if view.mirror_campaign else None
+    pattern = view.mirror_pattern if view.mirror_campaign else None
+    return (
+        mirror_origin_label(source, pattern),
+        mirror_role_label(source, retest_confirmed=view.mirror_retest_confirmed),
+    )
+
+
 def format_position_card(view: PositionView) -> str:
+    mirror_labels = mirror_position_labels(view)
+    pattern_label = mirror_labels[0] if mirror_labels else _closed_pattern_ru(view.pattern)
+    if mirror_labels and view.pattern and view.pattern != "MIRROR":
+        pattern_label += f" · {_closed_pattern_ru(view.pattern)}"
     notional = (
         abs(view.quantity) * view.average_entry
         if view.quantity is not None and view.average_entry is not None
@@ -460,7 +478,7 @@ def format_position_card(view: PositionView) -> str:
         # pattern and proven net outcome; no redundant "закрыта" status.
         lines = [
             f"{view.symbol} · {view.direction}",
-            _closed_pattern_ru(view.pattern),
+            pattern_label,
             format_trade_result(view) if view.trade is not None else "Итог: — (комиссия: —)",
             f"Объём: {volume_text}",
             f"Средний вход: {format_price(view.average_entry)}",
@@ -470,7 +488,9 @@ def format_position_card(view: PositionView) -> str:
         f"TP: {format_price(view.take_price)}",
     ]
     if view.is_open:
-        lines.append(f"Паттерн: {view.pattern or '—'}")
+        lines.append(f"Паттерн: {pattern_label if mirror_labels else view.pattern or '—'}")
+    if mirror_labels and mirror_labels[1]:
+        lines.append(mirror_labels[1])
 
     if view.entry_before_chart:
         lines.append(ENTRY_BEFORE_CHART_LINE)

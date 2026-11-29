@@ -1364,27 +1364,21 @@ def level_geometry_text(level: Mapping[str, Any]) -> str:
 
 def mirror_subtype(source: str | None, pattern: str | None, kind: str,
                    *, retest_confirmed: bool = False) -> str:
-    """Name only the selected detector's proven source, not its visual slope."""
-    from mirror_levels.levels import SOURCE_PATTERN_BOUNDARY, SOURCE_SWING_ZONE
+    """Project origin and independent role evidence from the selected level."""
+    from telegram_labels import mirror_origin_label, mirror_role_label
 
-    if source == SOURCE_PATTERN_BOUNDARY:
-        return "Граница паттерна · " + (str(pattern) if pattern else "тип не установлен")
-    if source == SOURCE_SWING_ZONE:
-        # A breakout is not yet proof that support/resistance switched roles.
-        return ("Зеркальный уровень" if kind == "first_retest" and retest_confirmed
-                else "Горизонтальный уровень · смена роли не подтверждена")
-    return "Источник уровня не подтверждён"
+    origin = mirror_origin_label(source, pattern)
+    role = mirror_role_label(source, retest_confirmed=kind == "first_retest" and retest_confirmed)
+    return "\n".join(part for part in (origin, role) if part)
 
 
 def mirror_caption(row: Mapping[str, Any], kind: str) -> str:
     """Owner card from selected level provenance; no guessed MIRROR subtype."""
 
     level = row.get("level") or {}
-    return "\n".join((
-        f"🪞 MIRROR · {row['symbol']} · {row['timeframe']}m",
-        mirror_subtype(level.get("source"), level.get("pattern"), kind,
-                       retest_confirmed=row.get("status") == STATUS_RETESTED),
-    ))
+    subtype = mirror_subtype(level.get("source"), level.get("pattern"), kind,
+                             retest_confirmed=row.get("status") == STATUS_RETESTED)
+    return f"🪞 {row['symbol']} · {row['timeframe']}m\n{subtype}"
 
 
 def frozen_mirror_card_caption(symbol: str, timeframe: str, item: Mapping[str, Any],

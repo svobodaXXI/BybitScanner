@@ -44,14 +44,16 @@ def test_mirror_subtype_uses_canonical_detector_source_not_horizontal_appearance
     assert mirror_subtype(SOURCE_PATTERN_BOUNDARY, "IKIGAI_BOX", "breakout") == (
         "Граница паттерна · IKIGAI_BOX"
     )
-    assert "смена роли не подтверждена" in mirror_subtype(
-        SOURCE_SWING_ZONE, None, "breakout"
+    assert mirror_subtype(SOURCE_SWING_ZONE, None, "breakout") == (
+        "Зеркальные уровни\nСмена роли не подтверждена"
     )
-    assert "не подтверждена" in mirror_subtype(SOURCE_SWING_ZONE, None, "first_retest")
+    assert mirror_subtype(SOURCE_SWING_ZONE, None, "first_retest") == (
+        "Зеркальные уровни\nСмена роли не подтверждена"
+    )
     assert mirror_subtype(
         SOURCE_SWING_ZONE, None, "first_retest", retest_confirmed=True
-    ) == "Зеркальный уровень"
-    assert mirror_subtype(None, None, "breakout") == "Источник уровня не подтверждён"
+    ) == "Зеркальные уровни\nСмена роли подтверждена"
+    assert mirror_subtype(None, None, "breakout") == "Источник не подтверждён"
 
 
 def test_mirror_card_shows_source_not_merged_alias_or_visual_line():
@@ -64,7 +66,7 @@ def test_mirror_card_shows_source_not_merged_alias_or_visual_line():
     }
     card = mirror_caption(row, "breakout")
     assert "Граница паттерна · Triangle Compression" in card
-    assert "Зеркальный уровень" not in card
+    assert "Зеркальные уровни" not in card
 
 
 def test_frozen_mirror_card_uses_same_original_provenance_as_chart():
@@ -79,7 +81,7 @@ def test_frozen_mirror_card_uses_same_original_provenance_as_chart():
     }
     item = {"level_id": "level-A", "kind": "breakout"}
     caption = frozen_mirror_card_caption("TESTUSDT", "5", item, event)
-    assert caption == "🪞 MIRROR · TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
+    assert caption == "🪞 TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
     # Projected level metadata may have changed while Telegram was offline.
     # The event's caption must agree with its own original chart, not today's
     # value for the same symbol/level.
@@ -166,14 +168,14 @@ def test_initial_mirror_card_is_concise_and_provenance_driven():
         "symbol": "TESTUSDT", "timeframe": "5",
         "level": {"source": "pattern_boundary", "pattern": "Rising Wedge"},
         "status": "UNTESTED", "breakout": {"direction": "UP"},
-    }, "breakout") == "🪞 MIRROR · TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
+    }, "breakout") == "🪞 TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
     assert mirror_caption({
         "symbol": "TESTUSDT", "timeframe": "5",
         "level": {"source": "swing_zone", "pattern": None},
         "status": "UNTESTED",
     }, "breakout") == (
-        "🪞 MIRROR · TESTUSDT · 5m\n"
-        "Горизонтальный уровень · смена роли не подтверждена"
+        "🪞 TESTUSDT · 5m\n"
+        "Зеркальные уровни\nСмена роли не подтверждена"
     )
 
 
