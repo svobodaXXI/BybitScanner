@@ -1147,7 +1147,7 @@ describe("Finrez first-screen UI", () => {
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
     const cards = () => Array.from(region.querySelectorAll(".diary-pattern-card"));
     expect(cards().map((card) => card.querySelector(".diary-pattern-label strong")?.textContent))
-      .toEqual(["Rising Wedge", "IKIGAI_BOX", "MIRROR", "Triangle Compression",
+      .toEqual(["Rising Wedge", "IKIGAI_BOX", "Источник не подтверждён", "Triangle Compression",
         "L-shape", "Double Top", "Double Bottom", "Falling Wedge"]);
     const bar = screen.getByRole("group", { name: "Распределение результатов паттернов" });
     expect(bar).toHaveTextContent("Прибыльных: 4");
@@ -1165,6 +1165,47 @@ describe("Finrez first-screen UI", () => {
     expect(dealBar).toHaveTextContent("Убыточных: 1");
     expect(screen.getByRole("button", { name: "Убыточные" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: /BTCUSDT/ })).toHaveTextContent("Double Bottom");
+  });
+
+  it("splits exact MIRROR origins once, keeps unknown separate, and drills into matching episodes", async () => {
+    const episodes = [
+      ["a", "2", "Зеркальные уровни"],
+      ["b", "-1", "Граница паттерна · Rising Wedge"],
+      ["c", "3", undefined],
+      ["d", "4", "Зеркальные уровни"],
+    ].map(([id, pnl_usdt, label]) => {
+      const eid = "te_" + id!.repeat(24);
+      return {
+        trade_episode_id: eid, symbol: "BTCUSDT", side: "LONG", pnl_usdt,
+        opened_at_ms: 1_793_001_000_000, closed_at_ms: 1_793_002_000_000,
+        execution_count: 2, cohort: "ROBOT", replay_evidence: "EPISODE_INDEX_ONLY",
+        verified_signal: {
+          trade_episode_id: eid, source_revision: 3, candidate_id: "candidate-" + id,
+          pattern: "MIRROR", source_timeframe: "5",
+          provenance: "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+          evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+          status: "PROVEN", mirror_origin_label: label,
+        },
+      };
+    });
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      ...finrezResponse, closed_episodes: episodes,
+      tickers: [{ symbol: "BTCUSDT", pnl_usdt: "8", trade_count: 4 }],
+    }), { status: 200 })));
+    render(<DiaryOverlay accountKey="paper:mirror-origin-groups" initialSection="PATTERNS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
+    expect(region.querySelectorAll(".diary-pattern-card")).toHaveLength(3);
+    expect(region).toHaveTextContent("Подтверждено: 4 из 4");
+    const horizontal = screen.getByRole("button", { name: "Показать все сделки по паттерну Зеркальные уровни" });
+    expect(horizontal).toHaveTextContent("сделок: 2");
+    expect(horizontal).toHaveTextContent("+6,00 USDT");
+    expect(screen.getByRole("button", { name: "Показать все сделки по паттерну Граница паттерна · Rising Wedge" })).toHaveTextContent("-1,00 USDT");
+    expect(screen.getByRole("button", { name: "Показать все сделки по паттерну Источник не подтверждён" })).toHaveTextContent("+3,00 USDT");
+    fireEvent.click(horizontal);
+    expect(await screen.findByRole("combobox", { name: "Выбор паттерна" })).toHaveValue("MIRROR:Зеркальные уровни");
+    expect(screen.getByRole("group", { name: "Распределение результатов сделок" })).toHaveTextContent("Всего: 2");
+    expect(screen.getAllByRole("button", { name: /BTCUSDT/ })).toHaveLength(2);
   });
 
   it("from all-time red patterns opens only the losing episodes of a mixed-result pattern", async () => {

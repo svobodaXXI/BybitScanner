@@ -189,10 +189,11 @@ type ClosedEpisodeLocator = {
   verified_signal?: unknown;
 };
 
-type VerifiedEpisodePattern =
+type VerifiedEpisodePattern = (
   | (VerifiedEpisodeSetup & { source: "D2" })
   | { source: "WEDGE"; pattern: string; timeframe: string; candidateId: string }
-  | { source: "ROBOT_ENTRY"; pattern: string; timeframe: string; candidateId: string };
+  | { source: "ROBOT_ENTRY"; pattern: string; timeframe: string; candidateId: string }
+) & { mirrorOriginLabel?: string; mirrorRoleLabel?: string };
 
 type FinrezTicker = { symbol: string; pnl_usdt: string; trade_count: number };
 type FinrezResponse = {
@@ -531,7 +532,30 @@ function verifiedRobotSignal(
     source: wedge ? "WEDGE" : "ROBOT_ENTRY",
     pattern: signal.pattern as string,
     timeframe: signal.source_timeframe, candidateId: signal.candidate_id,
+    ...(!wedge && typeof signal.mirror_origin_label === "string"
+      && signal.mirror_origin_label.trim() && signal.mirror_origin_label.length <= 256
+      ? { mirrorOriginLabel: signal.mirror_origin_label,
+          ...(typeof signal.mirror_role_label === "string" && signal.mirror_role_label.length <= 256
+            ? { mirrorRoleLabel: signal.mirror_role_label } : {}) }
+      : {}),
   };
+}
+
+function withD2Pattern(setup: VerifiedEpisodeSetup, deal: ClosedEpisodeLocator, report: FinrezResponse): VerifiedEpisodePattern {
+  const robot = verifiedRobotSignal(deal, report);
+  return { ...setup, source: "D2",
+    ...(robot?.pattern === setup.pattern && robot.mirrorOriginLabel
+      ? { mirrorOriginLabel: robot.mirrorOriginLabel, mirrorRoleLabel: robot.mirrorRoleLabel } : {}) };
+}
+
+/** Split only MIRROR host strategy; preserve other host strategy groups and exact PnL. */
+function episodePatternLabel(pattern: VerifiedEpisodePattern): string {
+  return pattern.pattern === "MIRROR"
+    ? pattern.mirrorOriginLabel || "Источник не подтверждён" : pattern.pattern;
+}
+function episodePatternKey(pattern: VerifiedEpisodePattern): string {
+  return pattern.pattern === "MIRROR"
+    ? "MIRROR:" + episodePatternLabel(pattern) : pattern.pattern;
 }
 
 function verifiedIndexedPattern(deal: ClosedEpisodeLocator, report: FinrezResponse): VerifiedEpisodePattern | null {
@@ -540,7 +564,7 @@ function verifiedIndexedPattern(deal: ClosedEpisodeLocator, report: FinrezRespon
       setup_context: deal.setup_context,
       execution_allocations: [{ controller: deal.opening_controller }],
     }, deal);
-    if (setup) return { ...setup, source: "D2" };
+    if (setup) return withD2Pattern(setup, deal, report);
   }
   return verifiedRobotSignal(deal, report);
 }
@@ -1153,7 +1177,7 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
       ? verifiedSetups[episodeId] : indexedVerifiedSetups[episodeId] ?? null;
   const patternFor = (deal: ClosedEpisodeLocator): VerifiedEpisodePattern | null => {
     const d2 = setupFor(deal.trade_episode_id);
-    return d2 ? { ...d2, source: "D2" } : verifiedRobotSignal(deal, report);
+    return d2 ? withD2Pattern(d2, deal, report) : verifiedRobotSignal(deal, report);
   };
   const contextDeals = useMemo(() => (report.closed_episodes ?? []).filter((deal) => {
     if (!deal.symbol.includes(tickerQuery)) return false;
@@ -1161,7 +1185,8 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
     const setup = Object.prototype.hasOwnProperty.call(verifiedSetups, deal.trade_episode_id)
       ? verifiedSetups[deal.trade_episode_id]
       : indexedVerifiedSetups[deal.trade_episode_id];
-    const pattern = setup?.pattern ?? verifiedRobotSignal(deal, report)?.pattern ?? null;
+    const verified = setup ? withD2Pattern(setup, deal, report) : verifiedRobotSignal(deal, report);
+    const pattern = verified ? episodePatternKey(verified) : null;
     if (patternFilter === NO_VERIFIED_PATTERN_FILTER) return pattern === null;
     if (patternFilter && pattern !== patternFilter) return false;
     return true;
@@ -1326,7 +1351,13 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
           <h3>Сетап и паттерн</h3>
           {selectedPattern ? (
             <dl>
-              <div><dt>Паттерн</dt><dd>{detailPatternLabel(selectedPattern.pattern)}</dd></div>
+              <div><dt>Паттерн</dt><dd>{detailPatternLabel(episodePatternLabel(selectedPattern))}</dd></div>
+              {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorOriginLabel ? (
+                <div><dt>Источник MIRROR</dt><dd>{selectedPattern.mirrorOriginLabel}</dd></div>
+              ) : null}
+              {selectedPattern.mirrorRoleLabel ? (
+                <div><dt>Роль уровня</dt><dd>{selectedPattern.mirrorRoleLabel}</dd></div>
+              ) : null}
               <div><dt>Таймфрейм</dt><dd>{detailTimeframeLabel(selectedPattern.timeframe)}</dd></div>
               {selectedPattern.source === "D2" ? (
                 <>
@@ -1424,7 +1455,7 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
                       : patternFor(deal)?.source === "WEDGE" || patternFor(deal)?.source === "ROBOT_ENTRY"
                         ? "Подтверждённый паттерн по точным идентификаторам входа Robot, не D2"
                         : "Связь сделки с паттерном пока не подтверждена"}>
-                    {compactDealPattern(patternFor(deal)?.pattern ?? null)}
+                    {compactDealPattern(patternFor(deal) ? episodePatternLabel(patternFor(deal)!) : null)}
                   </span>
                   <span className={`diary-trade-side ${deal.side.toLowerCase()}`}>{deal.side}</span>
                 </div>
@@ -1548,7 +1579,7 @@ function PatternsView({ report, symbolFilter, onSelectPattern }: {
   const [resultFilter, setResultFilter] = useState<FinrezPnlFilter>("ALL");
   const episodes = (report.closed_episodes ?? []).filter((deal) => deal.symbol.includes(tickerQuery));
   const groups = new Map<string, {
-    pattern: string; cohort: ClosedEpisodeLocator["cohort"]; deals: ClosedEpisodeLocator[];
+    pattern: string; filterKey: string; cohort: ClosedEpisodeLocator["cohort"]; deals: ClosedEpisodeLocator[];
     d2Count: number; wedgeCount: number; robotEntryCount: number;
   }>();
   let provenCount = 0;
@@ -1556,7 +1587,8 @@ function PatternsView({ report, symbolFilter, onSelectPattern }: {
     const pattern = verifiedIndexedPattern(deal, report);
     if (!pattern) continue;
     provenCount += 1;
-    const key = JSON.stringify([pattern.pattern, deal.cohort]);
+    const filterKey = episodePatternKey(pattern);
+    const key = JSON.stringify([filterKey, deal.cohort]);
     const group = groups.get(key);
     if (group) {
       group.deals.push(deal);
@@ -1564,7 +1596,7 @@ function PatternsView({ report, symbolFilter, onSelectPattern }: {
       else if (pattern.source === "WEDGE") group.wedgeCount += 1;
       else group.robotEntryCount += 1;
     } else groups.set(key, {
-      pattern: pattern.pattern, cohort: deal.cohort, deals: [deal],
+      pattern: episodePatternLabel(pattern), filterKey, cohort: deal.cohort, deals: [deal],
       d2Count: pattern.source === "D2" ? 1 : 0,
       wedgeCount: pattern.source === "WEDGE" ? 1 : 0,
       robotEntryCount: pattern.source === "ROBOT_ENTRY" ? 1 : 0,
@@ -1607,10 +1639,10 @@ function PatternsView({ report, symbolFilter, onSelectPattern }: {
               const sign = row.pnl === null ? 0 : verifiedPnlSign(row.pnl);
               return <button type="button"
                 className="diary-finrez-row diary-finrez-row-action diary-pattern-card"
-                key={JSON.stringify([row.pattern, row.cohort])}
+                key={JSON.stringify([row.filterKey, row.cohort])}
                 aria-label={`Показать все сделки по паттерну ${row.pattern}`}
                 title="Перейти к сделкам с подтверждённым паттерном"
-                onClick={() => onSelectPattern(row.pattern, resultFilter)}>
+                onClick={() => onSelectPattern(row.filterKey, resultFilter)}>
                 <span className="diary-pattern-label">
                   <strong title={row.pattern}>{row.pattern}</strong>
                   <small>{dealLabels[row.cohort]} · сделок: {row.deals.length} · прибыльных: {wins} · убыточных: {losses} · D2: {row.d2Count} · Wedge: {row.wedgeCount} · Robot ID: {row.robotEntryCount}</small>
@@ -2006,12 +2038,12 @@ export function DiaryOverlay({
   const visibleSetups = useMemo(() => setups.filter((setup) => setupFilter === "ALL" || setup.needs_attention), [setupFilter, setups]);
   const selectedTrade = useMemo(() => trades.find((trade) => trade.trade_episode_id === selectedTradeId) ?? null, [selectedTradeId, trades]);
   const finrezPatternOptions = useMemo(() => {
-    const patterns = new Set<string>();
+    const patterns = new Map<string, string>();
     for (const deal of finrez?.closed_episodes ?? []) {
-      const pattern = finrez ? verifiedIndexedPattern(deal, finrez)?.pattern : undefined;
-      if (pattern) patterns.add(pattern);
+      const pattern = finrez ? verifiedIndexedPattern(deal, finrez) : null;
+      if (pattern) patterns.set(episodePatternKey(pattern), episodePatternLabel(pattern));
     }
-    return [...patterns].sort((left, right) => left.localeCompare(right, "ru-RU"));
+    return [...patterns].sort((left, right) => left[1].localeCompare(right[1], "ru-RU"));
   }, [finrez]);
 
   return (
@@ -2091,8 +2123,8 @@ export function DiaryOverlay({
                   <select aria-label="Выбор паттерна" value={finrezPatternFilter}
                     onChange={(event) => setFinrezPatternFilter(event.target.value)}>
                     <option value="">Все паттерны</option>
-                    {finrezPatternOptions.map((pattern) => (
-                      <option key={pattern} value={pattern}>{pattern}</option>
+                    {finrezPatternOptions.map(([key, label]) => (
+                      <option key={key} value={key}>{label}</option>
                     ))}
                     <option value={NO_VERIFIED_PATTERN_FILTER}>Без подтверждённого паттерна</option>
                   </select>
