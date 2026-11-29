@@ -156,6 +156,8 @@ export function ChartPanel({
   editableSeedDrawings = [],
   signalIdentity = null,
   originalPattern = null,
+  originalMirrorOriginLabel = null,
+  originalMirrorRoleLabel = null,
   snapshotRevision = null,
   barsSha256 = null,
   savedReviewId = null,
@@ -221,6 +223,8 @@ export function ChartPanel({
   editableSeedDrawings?: readonly DrawingObject[];
   signalIdentity?: string | null;
   originalPattern?: string | null;
+  originalMirrorOriginLabel?: string | null;
+  originalMirrorRoleLabel?: string | null;
   snapshotRevision?: string | null;
   barsSha256?: string | null;
   savedReviewId?: string | null;
@@ -1189,7 +1193,7 @@ export function ChartPanel({
               onChange={(event) => { setCorrectPattern(event.target.value); markReviewEdited(); }}>
               {!originalPattern && <option value="" disabled>Выберите паттерн</option>}
               {originalPattern && !isEditorReviewPattern(originalPattern) && (
-                <option value={originalPattern}>{originalPattern} · исходный</option>
+                <option value={originalPattern}>{originalMirrorOriginLabel ?? originalPattern} · исходный</option>
               )}
               {EDITOR_REVIEW_PATTERNS.map(({ value, label }) =>
                 <option key={value} value={value}>{label}</option>
@@ -1227,7 +1231,7 @@ export function ChartPanel({
             )}
               </>
             )}
-            <small aria-label="Название исходного сигнала">{ownerChartMode ? "Мой сигнал · закрытые свечи, источник не проверен" : `Исходный сигнал: ${originalPattern ?? "тип неизвестен"}`}</small>
+            <small aria-label="Название исходного сигнала">{ownerChartMode ? "Мой сигнал · закрытые свечи, источник не проверен" : `Исходный сигнал: ${originalMirrorOriginLabel ?? originalPattern ?? "тип неизвестен"}${originalMirrorOriginLabel && originalMirrorRoleLabel ? " · " + originalMirrorRoleLabel : ""}`}</small>
             </div>
             {!ownerChartMode && (
               <div className="editor-bottom-actions">
