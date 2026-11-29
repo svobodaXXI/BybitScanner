@@ -1945,9 +1945,9 @@ describe("shared statistics trade action standard", () => {
       closed_at_ms: deal.closed_at_ms, pnl_usdt: deal.pnl_usdt,
       replay_evidence: "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
       execution_allocations: [
-        { execution_id: "fill-a", execution_price: "101.259",
+        { execution_id: "fill-a", execution_price: "101.259", order_side: "Buy",
           occurred_at_ms: 1_793_001_010_000 },
-        { execution_id: "fill-b", execution_price: "101.985",
+        { execution_id: "fill-b", execution_price: "101.985", order_side: "Sell",
           occurred_at_ms: 1_793_001_950_000 },
       ],
     };
