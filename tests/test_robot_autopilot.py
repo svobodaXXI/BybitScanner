@@ -192,6 +192,79 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
             self.assertEqual(len(decisions), 1)
             self.assertEqual(decisions[0].candidate_ref, "candidate-1")
 
+    def test_bounded_admission_summary_uses_recent_headers_only(self):
+        store = self._shadow_store()
+        try:
+            # Include both edges of a half-open interval, and tied timestamps.
+            for idx, at_ms in enumerate((1999, 2000, 2100, 2100, 2200, 2300)):
+                facts = eligible_facts(candidate_stale=(idx == 3))
+                record_auto_decision(
+                    store, trading_account_id=ACCOUNT,
+                    candidate_ref=f"candidate-{idx}", pattern="L-shape",
+                    symbol=Symbol("TESTUSDT"), timeframe="5",
+                    source_identity=f"source-{idx}", snapshot_sha256=None,
+                    facts=facts, result=evaluate_auto_admission(facts),
+                    evaluated_at_ms=at_ms,
+                )
+            expected = [
+                {"mode": "SHADOW", "outcome": OUTCOME_ALLOW,
+                 "reason_code": REASON_ELIGIBLE, "count": 2},
+                {"mode": "SHADOW", "outcome": OUTCOME_REJECT,
+                 "reason_code": REASON_CANDIDATE_STALE, "count": 1},
+            ]
+            from unittest.mock import patch
+            # Never construct/hydrate a full audit record on this read path.
+            with patch(
+                "terminal.persistence.sqlite_store._robot_auto_decision_from_row",
+                side_effect=AssertionError("unexpected full audit hydration"),
+            ):
+                got = store.summarize_recent_robot_auto_decisions(
+                    ACCOUNT, since_ms=2000, until_ms=2300, limit=3,
+                )
+            self.assertEqual(got["sample_count"], 3)
+            self.assertIs(got["truncated"], True)
+            self.assertEqual(got["oldest_sample_ms"], 2100)
+            self.assertEqual(got["latest_sample_ms"], 2200)
+            self.assertEqual(got["counts"], expected)
+            full = store.summarize_recent_robot_auto_decisions(
+                ACCOUNT, since_ms=2000, until_ms=2300, limit=4,
+            )
+            self.assertEqual(full["sample_count"], 4)
+            self.assertIs(full["truncated"], False)
+            self.assertEqual(full["counts"][0]["count"], 3)
+            empty = store.summarize_recent_robot_auto_decisions(
+                ACCOUNT, since_ms=2301, until_ms=2400,
+            )
+            self.assertEqual(empty["sample_count"], 0)
+            self.assertIs(empty["truncated"], False)
+            self.assertIsNone(empty["latest_sample_ms"])
+            self.assertEqual(empty["counts"], [])
+        finally:
+            store.close()
+        with SQLiteStore.open_reader(self.db) as reader:
+            self.assertEqual(
+                reader.summarize_recent_robot_auto_decisions(
+                    ACCOUNT, since_ms=2000, until_ms=2300, limit=3,
+                ), got,
+            )
+
+    def test_bounded_admission_summary_rejects_invalid_scope(self):
+        with self._open() as store:
+            for account, since, until, limit in (
+                (TradingAccountId("live"), 0, 1, 1),
+                (ACCOUNT, 1, 1, 1),
+                (ACCOUNT, -1, 1, 1),
+                (ACCOUNT, 0, 86_400_001, 1),
+                (ACCOUNT, 0, 1, 0),
+                (ACCOUNT, 0, 1, 2001),
+                (ACCOUNT, 0, 1, True),
+            ):
+                with self.subTest(account=account, since=since, until=until, limit=limit):
+                    with self.assertRaises(ValueError):
+                        store.summarize_recent_robot_auto_decisions(
+                            account, since_ms=since, until_ms=until, limit=limit,
+                        )
+
     def test_audit_refuses_mode_mismatch_and_off_has_no_record(self):
         with self._open() as store:
             store.initialize_robot_autopilot_state(ACCOUNT, updated_at_ms=1000)
