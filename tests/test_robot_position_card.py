@@ -150,7 +150,7 @@ class FormatPositionCardTests(unittest.TestCase):
             "L-shape": "Г-образная",
             "Double Top": "Двойная вершина",
             "Double Bottom": "Двойное дно",
-            "MIRROR": "Зеркало",
+            "MIRROR": "Источник не подтверждён",
         }
         for source, label in translations.items():
             with self.subTest(source=source):
