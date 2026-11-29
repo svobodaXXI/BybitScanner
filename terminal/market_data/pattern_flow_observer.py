@@ -512,14 +512,19 @@ class PatternFlowObserver:
                 "public_trade_completeness": "UNPROVEN"}
 
     @staticmethod
-    def _box_book_payload_valid(frames: tuple) -> bool:
-        """Reject malformed level payloads before occupying the one-shot file."""
+    def _box_book_payload_valid(frames: tuple, *, start_ms: int, direction: str) -> bool:
+        """Reject structurally unreplayable books before consuming the one-shot file."""
+        if direction not in ("LONG", "SHORT"):
+            return False
         baseline = frames[0][1]["data"]
         bids = _valid_side(baseline.get("b"), descending=True)
         asks = _valid_side(baseline.get("a"), descending=False)
         if (not bids or not asks or len(bids) > 200 or len(asks) > 200
                 or bids[0][0] >= asks[0][0]):
             return False
+        book = {"b": dict(bids), "a": dict(asks)}
+        passive = "b" if direction == "LONG" else "a"
+        baseline_depth = len(book[passive])
         for _, frame in frames[1:]:
             for side in ("b", "a"):
                 raw = frame["data"].get(side)
@@ -535,7 +540,19 @@ class PatternFlowObserver:
                             or price <= 0 or size < 0 or price in seen):
                         return False
                     seen.add(price)
-        return True
+                    if size == 0:
+                        book[side].pop(price, None)
+                    else:
+                        book[side][price] = size
+            if (not book["b"] or not book["a"]
+                    or len(book["b"]) > 200 or len(book["a"]) > 200
+                    or max(book["b"]) >= min(book["a"])):
+                return False
+            if _vendor_id(frame)[2] < start_ms:
+                baseline_depth = len(book[passive])
+        # Replay freezes five levels from the LAST pre-start state. A
+        # subsequent reduction in depth is evidence, not a rejection gate.
+        return baseline_depth >= 5
 
     def _save_box_capture(self, record, ready_epoch: int, context) -> None:
         """One immutable L200 research sample, distinct from protected L1000.
@@ -575,7 +592,9 @@ class PatternFlowObserver:
             receipt = self._passive_receipt(record.symbol.value,
                                             dict(snapshot, book_frames=prefix),
                                             require_trade_bracket=False)
-            if receipt is None or not self._box_book_payload_valid(prefix):
+            if receipt is None or not self._box_book_payload_valid(
+                    prefix, start_ms=start,
+                    direction=record.signal_snapshot["identity"]["direction"]):
                 return
             now = self._clock()
             previous = None

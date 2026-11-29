@@ -245,7 +245,8 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 (stamp, {"topic": topic, "type": "snapshot" if i == 0 else "delta",
                          "ts": stamp, "cts": stamp,
                          "data": {"s": symbol, "u": 100+i, "seq": 200+i,
-                                  "b": [["99", "1"]] if i == 0 else [],
+                                  "b": [[str(p), "1"] for p in range(99, 94, -1)]
+                                  if i == 0 else [],
                                   "a": [["101", "1"]] if i == 0 else []}})
                 for i, stamp in enumerate(range(1100, 22101, 1000))
             )
@@ -274,6 +275,16 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 sample["book_frames"] = (bad_first,) + frames[1:]
                 observer._save_box_capture(box, 2, object())
                 self.assertFalse(output.exists())
+                thin_first = (frames[0][0], {**frames[0][1],
+                    "data": {**frames[0][1]["data"], "b": [["99", "1"]]}})
+                sample["book_frames"] = (thin_first,) + frames[1:]
+                observer._save_box_capture(box, 2, object())
+                self.assertFalse(output.exists())
+                crossed = (frames[1][0], {**frames[1][1],
+                    "data": {**frames[1][1]["data"], "b": [["102", "1"]]}})
+                sample["book_frames"] = (frames[0], crossed) + frames[2:]
+                observer._save_box_capture(box, 2, object())
+                self.assertFalse(output.exists())
                 sample["book_frames"] = frames
                 hosts.return_value = ((box, 3),)
                 observer._save_box_capture(box, 2, object())
@@ -286,6 +297,8 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 self.assertFalse(data["source_complete"])
                 self.assertFalse(data["trading_authorized"])
                 self.assertFalse(data["passive_receipt"]["trade_interval_bracketed"])
+                from terminal.market_data.passive_box_replay import replay_passive_box
+                self.assertEqual(replay_passive_box(data).status, "OBSERVED_UNATTESTED")
                 original = output.read_bytes()
                 sample["book_frames"] = ()
                 observer._save_box_capture(box, 2, object())
