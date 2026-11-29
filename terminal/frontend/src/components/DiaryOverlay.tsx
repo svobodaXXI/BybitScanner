@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { marketApiRoutes } from "../marketData/apiRoutes";
 import { AccountMenu } from "./AccountMenu";
-import { OriginalEpisodeSignalChart } from "./OriginalEpisodeSignalChart";
+import { OriginalEpisodeSignalChart, type TradeExecutionPoint } from "./OriginalEpisodeSignalChart";
 import "./DiaryOverlay.css";
 
 export type DiarySection = "FINREZ" | "PATTERNS" | "DEALS" | "TRADES" | "SETUPS" | "STATISTICS" | "MIRROR";
@@ -545,7 +545,7 @@ function verifiedIndexedPattern(deal: ClosedEpisodeLocator, report: FinrezRespon
   return verifiedRobotSignal(deal, report);
 }
 
-type TradeExecutionPoint = { at: number; price: number };
+
 
 function Value({ value }: { value: string | null | undefined }) {
   return <span>{value ?? "—"}</span>;
@@ -1220,7 +1220,12 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
               !Number.isFinite(price) || price <= 0 ||
               typeof at !== "number" || !Number.isSafeInteger(at) ||
               at < deal.opened_at_ms || at > deal.closed_at_ms) return null;
-          points.push({ price, at });
+          const orderSide = entry.order_side;
+          // A marker must come from the recorded order side, never its index.
+          // Keep separately verified setup evidence even if markers are unproven.
+          if (orderSide !== "Buy" && orderSide !== "Sell")
+            return { points: [], setup: exactD2Setup(facts, deal) };
+          points.push({ price, at, orderSide });
         }
         return { points, setup: exactD2Setup(facts, deal) };
       })

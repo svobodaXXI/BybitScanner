@@ -56,8 +56,8 @@ const archived = {
 const props = {
   ...identity, side: "LONG" as const, closedAtMs: t + 4 * interval + 2000,
   executions: [
-    { at: t + 2 * interval + 2500, price: 100 },
-    { at: t + 4 * interval + 2000, price: 100.5 },
+    { at: t + 2 * interval + 2500, price: 100, orderSide: "Buy" as const },
+    { at: t + 4 * interval + 2000, price: 100.5, orderSide: "Sell" as const },
   ],
 };
 const extension = {
@@ -247,6 +247,30 @@ describe("original signal on a closed deal", () => {
       .not.toBeInTheDocument();
   });
 
+  it.each(["LONG", "SHORT"] as const)("preserves exact %s increase and reduction sides", async (side) => {
+    const opening = side === "LONG" ? "Buy" : "Sell";
+    const closing = opening === "Buy" ? "Sell" : "Buy";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/continuation?") ? extension : archived),
+        { status: 200 })));
+    render(<OriginalEpisodeSignalChart {...props} side={side} executions={[
+      { at: props.openedAtMs, price: 100, orderSide: opening },
+      { at: t + 3 * interval + 1000, price: 100.1, orderSide: opening },
+      { at: t + 3 * interval + 2000, price: 100.2, orderSide: closing },
+      { at: props.closedAtMs, price: 100.5, orderSide: closing },
+    ]} />);
+    await waitFor(() => expect(screen.getByText(/Исполнения: 4\/4/)).toBeInTheDocument());
+    const marks = [...document.querySelectorAll(".diary-chart-triangle-overlay polygon")];
+    expect(marks.map(node => node.getAttribute("fill"))).toEqual(
+      (side === "LONG" ? ["#00a152", "#00a152", "#d50000", "#d50000"]
+        : ["#d50000", "#d50000", "#00a152", "#00a152"]),
+    );
+    expect(marks.map(node => node.getAttribute("points"))).toEqual(
+      (side === "LONG" ? ["100,42 93,56 107,56", "100,42 93,56 107,56", "100,58 93,44 107,44", "100,58 93,44 107,44"]
+        : ["100,58 93,44 107,44", "100,58 93,44 107,44", "100,42 93,56 107,56", "100,42 93,56 107,56"]),
+    );
+  });
+
   it("switches to real M1 historical candles without resampling M5", async () => {
     const minute = 60_000;
     const afterMs = Math.floor(props.openedAtMs / minute) * minute - 8 * minute;
@@ -346,7 +370,7 @@ describe("original signal on a closed deal", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     render(<OriginalEpisodeSignalChart {...props} closedAtMs={lateClose}
-      executions={[props.executions[0], { at: lateClose, price: 100.5 }]} />);
+      executions={[props.executions[0], { at: lateClose, price: 100.5, orderSide: "Sell" }]} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "M1" }));
     const market = await screen.findByRole("region", { name: "Рыночный контекст M1" });
@@ -379,7 +403,7 @@ describe("original signal on a closed deal", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<OriginalEpisodeSignalChart {...props}
       closedAtMs={t + 80 * minute + 2000}
-      executions={[props.executions[0], { at: t + 80 * minute + 2000, price: 100.5 }]} />);
+      executions={[props.executions[0], { at: t + 80 * minute + 2000, price: 100.5, orderSide: "Sell" }]} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "M1" }));
     const market = await screen.findByRole("region", { name: "Рыночный контекст M1" });

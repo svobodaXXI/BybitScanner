@@ -19,7 +19,7 @@ type Boundary = { boundary_id: string; kind: "ray" | "segment" | "horizontal" | 
 type FrozenSignal = { signal_id: string; symbol: string; timeframe: string; bars: Bar[]; boundaries: Boundary[] };
 type OriginalEvidence = { snapshot: FrozenSignal; revision: string; intervalMs: number };
 
-type Execution = { at: number; price: number };
+export type TradeExecutionPoint = { at: number; price: number; orderSide: "Buy" | "Sell" };
 type EpisodeMarketScope = {
   episodeId: string; accountId: string; owner: "ROBOT" | "MANUAL"; revision: number;
 };
@@ -31,7 +31,7 @@ export type OriginalSignalChartProps = {
   side: "LONG" | "SHORT";
   openedAtMs: number;
   closedAtMs: number;
-  executions: readonly Execution[];
+  executions: readonly TradeExecutionPoint[];
   marketScope?: EpisodeMarketScope;
 };
 
@@ -249,7 +249,7 @@ export function visibleOriginalBoundarySegments(
 /** Same lightweight-charts engine / Moscow axis as Terminal, but without orders or drawing tools. */
 function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true, chartLabel }: {
   original: OriginalEvidence | null; bars: readonly Bar[]; frame: string;
-  executions: readonly Execution[]; side: OriginalSignalChartProps["side"];
+  executions: readonly TradeExecutionPoint[]; side: OriginalSignalChartProps["side"];
   showGeometry?: boolean; chartLabel?: string;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -374,15 +374,13 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     const candleTimes = new Set(bars.map(bar => bar.open_time_ms));
     const period = frameMs(frame)!;
     const markers: typeof fillMarkers.current = [];
-    executions.forEach((fill, index) => {
+    for (const fill of executions) {
       const candle = Math.floor(fill.at / period) * period;
-      if (!candleTimes.has(candle) || !Number.isFinite(fill.price) || fill.price <= 0) return;
-      const opening = index === 0;
-      const direction: "Buy" | "Sell" = (side === "LONG") === opening ? "Buy" : "Sell";
-      const color = index > 0 && index < executions.length - 1 ? "#f5d68f"
-        : direction === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-      markers.push({ time: utc(candle), price: fill.price, side: direction, color });
-    });
+      if (!candleTimes.has(candle) || !Number.isFinite(fill.price) || fill.price <= 0 ||
+          (fill.orderSide !== "Buy" && fill.orderSide !== "Sell")) continue;
+      const color = fill.orderSide === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
+      markers.push({ time: utc(candle), price: fill.price, side: fill.orderSide, color });
+    }
     fillMarkers.current = markers;
     const found = markers.length;
     setMarkerCount(found);
@@ -431,7 +429,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
           role="img" aria-hidden="true">
           {triangles.map((mark, index) => <polygon key={index}
             points={tradeTrianglePoints(mark.x, mark.y, mark.side)}
-            fill={mark.color} stroke="#10151b" strokeWidth="0.8" />)}
+            fill={mark.color} stroke="#000000" strokeWidth="0.8" />)}
         </svg>
       </div>
       {showGeometry && visibleLines === 0 && <small role="status">
