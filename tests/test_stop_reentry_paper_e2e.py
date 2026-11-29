@@ -677,3 +677,77 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
                 ), 2)
             finally:
                 runtime.close()
+
+
+def test_initial_reservation_terminal_without_trade_reproduces_reentry_wait(tmp_path):
+    """#592 diagnostic: a never-submitted primary reservation still blocks.
+
+    This is a reproducer, not the final desired behavior. The temporary DB
+    models a terminal candidate and synchronized FLAT, without any order,
+    execution, command, trade or protection history. No live runtime runs.
+    """
+    import pytest
+    from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
+    from terminal.domain.models import TradingAccountId
+    from terminal.persistence.sqlite_store import PersistenceError
+    from tests.test_stop_reentry_adapter import lshape
+
+    account = TradingAccountId("paper")
+    symbol = Symbol("LABUSDT")
+    with SQLiteStore.open(tmp_path / "paper.sqlite3") as store:
+        store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
+        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=2)
+        store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=runtime.version, updated_at_ms=3,
+        )
+        old_snapshot = lshape(breakout_ms=120_000)
+        first = store.create_robot_candidate(
+            candidate_id="first", trading_account_id=account,
+            symbol=symbol, status="APPROVED", signal_snapshot=old_snapshot,
+            approved_at_ms=200_000, updated_at_ms=200_000,
+        )
+        with store.robot_admission_transaction():
+            proposal = automatic_reentry_proposal(
+                store, account, candidate_id="first", symbol=symbol,
+                snapshot=old_snapshot, now_ms=200_000,
+            )
+            assert proposal is not None
+            assert store.create_robot_reentry_campaign(
+                account=account, campaign_id=proposal.campaign_id,
+                first_candidate_id="first", direction=proposal.direction,
+                frozen_thesis_sha256=proposal.frozen_thesis_sha256,
+                original_risk_budget_usdt=proposal.original_risk_budget_usdt,
+                reserved_risk_usdt=proposal.reserved_risk_usdt,
+                reserved_at_ms=200_000,
+            )
+        current = store.get_robot_candidate("first")
+        store.save_robot_candidate_state(
+            "first", status="INVALIDATED",
+            robot_state={"phase": "INVALIDATED", "execution": {}},
+            expected_revision=current.state_revision, updated_at_ms=300_000,
+        )
+        # Fixture only, matching the existing isolated STOP-reentry tests.
+        store._connection.execute(
+            """INSERT INTO position_projections (
+               trading_account_id,category,symbol,position_idx,side,quantity,
+               average_entry,realized_pnl,accumulated_fee,engaged_notional,
+               sync_state,version,updated_at_ms)
+               VALUES ('paper','linear','LABUSDT',0,'Flat','0',NULL,
+                       '0','0','0','synced',1,300000)"""
+        )
+        assert store.get_robot_candidate("first").status == "INVALIDATED"
+        assert not store.load_active_paper_limits(account, symbol)
+        assert not store.load_executions_for_symbol(account, symbol)
+        assert not store.load_commands_for_symbol_since(account, symbol, 0)
+        assert not store.load_robot_reentry_campaign_trades(account, "first")
+        assert store.get_robot_reentry_attempt_index(account, "first") == 1
+        with pytest.raises(
+            PersistenceError, match="new pattern was not confirmed after previous close",
+        ), store.robot_admission_transaction():
+            automatic_reentry_proposal(
+                store, account, candidate_id="second", symbol=symbol,
+                snapshot=lshape(breakout_ms=360_000), now_ms=420_000,
+            )
+        assert store.get_robot_candidate("second") is None
+        assert store.get_robot_reentry_attempt_index(account, "first") == 1
