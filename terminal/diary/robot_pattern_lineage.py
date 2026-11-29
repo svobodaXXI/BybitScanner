@@ -199,7 +199,27 @@ def attach_verified_robot_pattern_signals(
                 and setup["setup"].get("pattern") != pattern):
             enriched.append(row)
             continue
+        # The same exact candidate already proved its entry orders and episode.
+        # Reuse the Telegram origin projection; never consult a newer signal.
+        from telegram_labels import attached_mirror_metadata, mirror_origin_label, mirror_role_label
+
+        try:
+            state = json.loads(candidate.get("robot_state_json") or "null")
+        except (ValueError, TypeError):
+            state = None
+        mirror = attached_mirror_metadata(state)
+        origin = {}
+        if mirror is not None or pattern == "MIRROR":
+            source = mirror.get("mirror_level_source") if mirror is not None else None
+            level_pattern = mirror.get("mirror_pattern") if mirror is not None else None
+            origin = {
+                "mirror_origin_label": mirror_origin_label(source, level_pattern),
+                "mirror_role_label": mirror_role_label(
+                    source, retest_confirmed=mirror is not None and mirror.get("retest_confirmed") is True,
+                ) or None,
+            }
         enriched.append({**row, "verified_signal": {
+            **origin,
             "trade_episode_id": row["trade_episode_id"],
             "source_revision": snapshot.source_revision,
             "candidate_id": candidate_id,

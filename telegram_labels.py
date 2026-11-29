@@ -1,5 +1,8 @@
 """Shared Telegram emoji labels for Scanner and Robot posts."""
 
+from collections.abc import Mapping
+
+
 SCANNER_EMOJI = "📡"
 ROBOT_EMOJI = "🤖"
 
@@ -25,3 +28,11 @@ def mirror_role_label(source: str | None, *, retest_confirmed: bool) -> str:
         return ""
     return ("Смена роли подтверждена" if retest_confirmed
             else "Смена роли не подтверждена")
+
+
+
+def attached_mirror_metadata(state: object) -> Mapping | None:
+    """Read the existing ATTACHED attestation, not rejected decisions or aliases."""
+    execution = state.get("execution") if isinstance(state, Mapping) else None
+    mirror = execution.get("mirror") if isinstance(execution, Mapping) else None
+    return mirror if isinstance(mirror, Mapping) and mirror.get("decision") == "ATTACHED" else None
