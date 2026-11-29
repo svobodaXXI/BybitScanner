@@ -201,6 +201,8 @@ const mirrorResponse = {
       breakout: { direction: "DOWN", campaign_direction: "LONG", open_time_ms: 1792843800000, open: 0.12299, close: 0.12228 },
       breakout_evidence: { kind: "FULL_BODY", body_atr: 2.21 },
       level_label: "Broadening lower",
+      mirror_origin_label: "Граница паттерна · Broadening",
+      mirror_role_label: null,
       level_geometry_text: "наклонная A1 2026-10-24 05:20 UTC 0.12433 → A2 2026-10-24 09:00 UTC 0.1237",
       first_retest_text: "ещё не было (уровень свежий)",
       imbalance_text: "нет (на допуск не влияет)",
@@ -298,10 +300,26 @@ describe("DiaryOverlay", () => {
 
     expect(await screen.findByText("KNCUSDT")).toBeTruthy();
     expect(screen.getByText("КАНДИДАТ")).toBeTruthy();
+    expect(screen.getByText("Граница паттерна · Broadening")).toBeTruthy();
     expect(screen.getByText(/Уровень Broadening lower: наклонная A1/)).toBeTruthy();
     expect(screen.getByText("Ретест: ещё не было (уровень свежий)")).toBeTruthy();
     expect(screen.getByText(/PAPER NOT_AUTHORIZED/)).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith("/api/scanner/mirror-levels");
+  });
+
+  it("renders exact horizontal origin and leaves old payloads unconfirmed, without inferring from aliases", async () => {
+    const base = mirrorResponse.levels[0];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => ({
+      ok: true, json: async () => ({ ...mirrorResponse, levels: [
+        { ...base, mirror_origin_label: "Зеркальные уровни", mirror_role_label: "Смена роли не подтверждена" },
+        { ...base, level_id: "legacy", mirror_origin_label: undefined, mirror_role_label: undefined },
+      ] }),
+    })));
+    render(<DiaryOverlay accountKey="paper:mirror-origins" initialSection="MIRROR" onClose={() => {}} />);
+    expect(await screen.findByText("Зеркальные уровни")).toBeTruthy();
+    expect(screen.getByText("Смена роли не подтверждена")).toBeTruthy();
+    expect(screen.getByText("Источник не подтверждён")).toBeTruthy();
+    expect(screen.queryByText("Граница паттерна · Broadening")).not.toBeInTheDocument();
   });
 
   it("refetches after active account authority changes", async () => {
