@@ -217,12 +217,13 @@ describe("original signal on a closed deal", () => {
       new Response(JSON.stringify(url.includes("/continuation?") ? extension : archived),
         { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
-    render(<OriginalEpisodeSignalChart {...props} />);
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper", owner: "ROBOT" as const, revision: 3 };
+    render(<OriginalEpisodeSignalChart {...props} marketScope={scope} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "M5" }))
       .not.toBeDisabled());
     const editor = screen.getByRole("link", { name: "Открыть в Редакторе" });
     expect(editor).toHaveAttribute("href",
-      "?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=candidate-42");
+      "?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=candidate-42&episode_id=" + scope.episodeId + "&episode_revision=3");
     expect(editor).toHaveAttribute("target", "_blank");
     await waitFor(() => expect(document.querySelectorAll(
       ".diary-chart-triangle-overlay polygon")).toHaveLength(2));

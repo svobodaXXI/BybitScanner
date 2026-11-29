@@ -3,6 +3,7 @@
  * This is a strict local display-only adapter. Uploaded JSON is not signed.
  */
 import type { ReplayCandle, ReplayDocument } from "./replayModel";
+import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
 import { isReplayUsdtSymbol } from "./runSetup";
 import { DEFAULT_DRAWING_STYLE, fibonacciPrices, type DrawingObject } from "../chart/drawingModel";
 import { timeToDrawingLogical } from "./replayDrawingCoordinates";
@@ -613,6 +614,30 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     ...(boxPlan ? { box_plan_geometry: boxPlan } : {}),
     ...(revisions ? { geometry_revisions: revisions } : {}),
   };
+}
+
+/** Editor consumes the same immutable execution evidence as replay.
+ * The link is only a locator; both episode identity and the exact loaded
+ * original snapshot digest must agree with the authenticated facts response.
+ * Never transfer a guessed plan, a different episode, or MAIN/SIMULATION.
+ */
+export function editorEpisodeTradeMarkers(
+  input: unknown, expected: {
+    episodeId: string; revision: number; symbol: string; signalId: string; snapshotRevision: string;
+  },
+): RobotTradeMarker[] {
+  const facts = parsePaperEpisodeFacts(input);
+  const geometry = facts.candidate_geometry?.geometry ??
+    (facts.setup_context?.status === "EXACT_D2_LINK" ? facts.setup_context.original_geometry : undefined) ??
+    facts.box_plan_geometry?.original_geometry;
+  if (facts.owner !== "ROBOT" || facts.cohort !== "ROBOT" ||
+      facts.trade_episode_id !== expected.episodeId || facts.source_revision !== expected.revision ||
+      facts.symbol !== expected.symbol || !geometry ||
+      geometry.signal_id !== expected.signalId || geometry.sha256 !== expected.snapshotRevision)
+    throw new Error("Исполнения не связаны с точным исходным сигналом");
+  return facts.execution_allocations.map(a => ({
+    time_ms: a.occurred_at_ms, price: a.execution_price, side: a.order_side, filled: true,
+  }));
 }
 
 /** A timestamp is painted only on its original, independently CLOSED M5.

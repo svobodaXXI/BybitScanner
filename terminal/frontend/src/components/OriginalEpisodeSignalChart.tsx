@@ -247,10 +247,10 @@ export function visibleOriginalBoundarySegments(
 }
 
 /** Same lightweight-charts engine / Moscow axis as Terminal, but without orders or drawing tools. */
-function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true, chartLabel }: {
+function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true, chartLabel, marketScope }: {
   original: OriginalEvidence | null; bars: readonly Bar[]; frame: string;
   executions: readonly TradeExecutionPoint[]; side: OriginalSignalChartProps["side"];
-  showGeometry?: boolean; chartLabel?: string;
+  showGeometry?: boolean; chartLabel?: string; marketScope?: EpisodeMarketScope;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<IChartApi | null>(null);
@@ -416,6 +416,9 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     ? "?" + new URLSearchParams({
       mode: "EDITOR", symbol: original.snapshot.symbol,
       timeframe: sourceFrame, signal_id: original.snapshot.signal_id,
+      ...(marketScope?.accountId === "paper" && marketScope.owner === "ROBOT"
+        ? { episode_id: marketScope.episodeId, episode_revision: String(marketScope.revision) }
+        : {}),
     }).toString()
     : null;
   const editorHref = proposedEditorHref && parseSignalWorkspaceLink(proposedEditorHref)
@@ -730,7 +733,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
           aria-label={alternateFrame ? "Рыночный контекст " + timeframeLabel(frame) : "График исходного сигнала"}>
           {alternateFrame && <h4>Рыночный контекст · {timeframeLabel(frame)}</h4>}
           <InteractiveTradeChart original={original} bars={candles} frame={frame}
-            executions={executions} side={side}
+            executions={executions} side={side} marketScope={props.marketScope}
             showGeometry={!alternateFrame}
             chartLabel={alternateFrame ? "Рыночный контекст " + timeframeLabel(frame) : undefined} />
         </div>

@@ -15,6 +15,20 @@ describe("GFL editor and terminal deep link", () => {
       mode: "AUTOPILOT", symbol: "BTCUSDT", timeframe: "5m", signalId: null,
     });
   });
+  it("accepts only a complete exact closed episode locator in Editor mode", () => {
+    const prefix = "?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=sg-25";
+    const id = "te_" + "a".repeat(24);
+    expect(parseSignalWorkspaceLink(prefix + "&episode_id=" + id + "&episode_revision=3"))
+      .toEqual({ mode: "EDITOR", symbol: "BTCUSDT", timeframe: "5m", signalId: "sg-25",
+        episode: { episodeId: id, revision: 3 } });
+    for (const suffix of ["&episode_id=" + id, "&episode_revision=3",
+      "&episode_id=wrong&episode_revision=3", "&episode_id=" + id + "&episode_revision=0",
+      "&episode_id=" + id + "&episode_revision=9007199254740992",
+      "&episode_id=" + id + "&episode_revision=3&episode_revision=4"])
+      expect(parseSignalWorkspaceLink(prefix + suffix)).toBeNull();
+    expect(parseSignalWorkspaceLink(prefix.replace("EDITOR", "TERMINAL")
+      + "&episode_id=" + id + "&episode_revision=3")).toBeNull();
+  });
   it("rejects unknown modes, malformed symbols and unsupported timeframes", () => {
     for (const query of ["?mode=SCANNER&symbol=BTCUSDT&timeframe=5m",
       "?mode=EDITOR&symbol=BTCUSDT&timeframe=bad",

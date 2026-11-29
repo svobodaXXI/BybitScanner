@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, editorEpisodeTradeMarkers,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -110,6 +110,21 @@ describe("PAPER episode facts are display-only, never SIMULATION fills", () => {
     }
     const facts = parsePaperEpisodeFacts({ ...source, symbol: "SUSDT" });
     expect(matchPaperFactsToMarket(facts, parseReplayDocument(market("WUSDT"))).status).toBe("WAIT_MARKET");
+  });
+
+  it("projects only the exact episode and archive digest to Editor, keeping actual execution sides and prices", () => {
+    const d2 = { ...linkedD2, geometry_status: "ORIGINAL_ARCHIVE_HASH_VERIFIED", original_geometry: originalArchive };
+    const input = { ...source, setup_context: d2 };
+    const expected = { episodeId: source.trade_episode_id, revision: source.source_revision,
+      symbol: source.symbol, signalId: originalArchive.signal_id, snapshotRevision: originalArchive.sha256 };
+    expect(editorEpisodeTradeMarkers(input, expected)).toEqual(source.execution_allocations.map(a => ({
+      time_ms: a.occurred_at_ms, price: a.execution_price, side: a.order_side, filled: true,
+    })));
+    for (const mismatch of [{ episodeId: "te_" + "b".repeat(24) }, { revision: 4 },
+      { symbol: "ETHUSDT" }, { signalId: "other" }, { snapshotRevision: "b".repeat(64) }])
+      expect(() => editorEpisodeTradeMarkers(input, { ...expected, ...mismatch })).toThrow();
+    expect(() => editorEpisodeTradeMarkers(source, expected)).toThrow();
+    expect(() => editorEpisodeTradeMarkers({ ...input, namespace: "SIMULATION" }, expected)).toThrow();
   });
 
   it("preserves exact execution prices and maps them only onto real closed M5", () => {
