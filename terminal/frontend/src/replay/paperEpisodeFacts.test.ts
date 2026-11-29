@@ -451,6 +451,28 @@ it("shows only verified saved Box plan after its decision, without converting pl
     id: "paper-saved-box-plan", type: "fibonacci", locked: true, referenceExtendRight: true,
     anchors: [{logical: t / 300000, price: 112}, {logical: (t + 300000) / 300000, price: 100}],
   })]);
+  const sourceId = "source-original:" + "e".repeat(24);
+  const archived = {
+    ...originalArchive, signal_id: sourceId, sent_at_ms: t + 650000,
+    linkage_basis: "EXACT_BOX_PLAN_HANDLE_ORIGINAL_ARCHIVE",
+    snapshot: {
+      ...originalArchive.snapshot, signal_id: sourceId, timeframe: "5",
+      bars: [...originalArchive.snapshot.bars,
+        {open_time_ms: t + 600000, open: 100, high: 112, low: 98, close: 101}],
+      boundaries: [{boundary_id: "box_fibonacci", kind: "fibonacci", anchors: [
+        {bar_open_time_ms: t, price: 112}, {bar_open_time_ms: t + 300000, price: 100},
+      ]}],
+    },
+  };
+  const enriched = parsePaperEpisodeFacts({ ...source, setup_context: d2,
+    box_plan_geometry: {...box, original_geometry: archived} });
+  expect(enriched.box_plan_geometry?.original_geometry?.signal_id).toBe(sourceId);
+  expect(visiblePaperFibonacci(enriched, overlay, archived.sent_at_ms - 1)).toEqual([]);
+  expect(visiblePaperFibonacci(enriched, overlay, archived.sent_at_ms)[0].id).toBe("paper-original:box_fibonacci");
+  const wrong = parsePaperEpisodeFacts({ ...source, setup_context: d2,
+    box_plan_geometry: {...box, original_geometry: {...archived, sent_at_ms: box.decision_time_ms - 1}} });
+  expect(wrong.box_plan_geometry?.original_geometry).toBeUndefined();
+  expect(wrong.execution_allocations).toEqual(facts.execution_allocations);
   const contradictory = parsePaperEpisodeFacts({ ...source, setup_context: d2,
     box_plan_geometry: {...box, fibonacci: {...box.fibonacci, f1618: "92"}} });
   expect(visiblePaperFibonacci(contradictory, overlay, box.decision_time_ms)).toEqual([]);

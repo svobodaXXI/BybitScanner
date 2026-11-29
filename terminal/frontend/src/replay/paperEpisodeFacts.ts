@@ -78,6 +78,7 @@ export type PaperBoxPlanGeometry = {
   anchors: { a_price: string; b_price: string };
   fibonacci: { f1: string; f1618: string; f2618: string };
   limit_prices: string[];
+  original_geometry?: PaperOriginalGeometry;
 };
 
 export type GeometryRevisionObservation = {
@@ -432,7 +433,30 @@ function parseBoxPlanGeometry(raw: unknown, facts: Record<string, unknown>, open
     limit_prices: row.limit_prices.map((value, i) => decimal(value, "P" + (i + 1), true)),
   };
   if (result.anchors.b_price !== result.fibonacci.f1) throw new Error("Несогласованные уровни Box");
-  return result;
+  let original: PaperOriginalGeometry | undefined;
+  if (row.original_geometry !== undefined) {
+    try {
+      const rawOriginal = object(row.original_geometry);
+      const signal = rawOriginal.signal_id;
+      if (typeof signal !== "string" || !/^source-original:[a-f0-9]{24}$/.test(signal))
+        throw new Error("Неизвестный исходный ID Box");
+      const parsed = parseOriginalGeometry(rawOriginal, {
+        setup_id: signal, symbol: facts.symbol as string, timeframe: row.timeframe as string,
+      }, opened, "EXACT_BOX_PLAN_HANDLE_ORIGINAL_ARCHIVE");
+      const bars = object(rawOriginal.snapshot).bars as unknown[];
+      const boundary = parsed.boundaries[0];
+      if (parsed.sent_at_ms < decision || object(bars[bars.length - 1]).open_time_ms !== decision ||
+          parsed.boundaries.length !== 1 || boundary.kind !== "fibonacci" ||
+          boundary.boundary_id !== "box_fibonacci" ||
+          boundary.anchors[0].bar_open_time_ms !== a ||
+          boundary.anchors[1].bar_open_time_ms !== b ||
+          boundary.anchors[0].price !== Number(result.anchors.a_price) ||
+          boundary.anchors[1].price !== Number(result.anchors.b_price))
+        throw new Error("Архив Box не совпадает с доказанным планом");
+      original = parsed;
+    } catch { /* Keep verified plan and fills, never show an inconsistent archive. */ }
+  }
+  return { ...result, ...(original ? { original_geometry: original } : {}) };
 }
 
 export function visibleBoxPlan(facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null) {
@@ -451,7 +475,8 @@ export function visiblePaperFibonacci(
 ): DrawingObject[] {
   if (!facts || overlay.status !== "MATCHED" || at === null) return [];
   const original = facts.candidate_geometry?.geometry ??
-    (facts.setup_context?.status === "EXACT_D2_LINK" ? facts.setup_context.original_geometry : undefined);
+    (facts.setup_context?.status === "EXACT_D2_LINK" ? facts.setup_context.original_geometry : undefined) ??
+    facts.box_plan_geometry?.original_geometry;
   const drawing = (id: string, anchors: OriginalBoundary["anchors"]): DrawingObject => ({
     id, type: "fibonacci", locked: true, hidden: false,
     anchors: anchors.map(a => ({ logical: timeToDrawingLogical(a.bar_open_time_ms), price: a.price })),

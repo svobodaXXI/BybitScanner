@@ -103,6 +103,47 @@ class BoxPlanEnrichmentTests(unittest.TestCase):
                 self.assertEqual((directory / (eid+".json")).read_bytes(), raw)
                 self.assertFalse((directory / (eid+".box-plan.json")).exists())
 
+    def test_box_original_enrichment_is_append_only_and_rejects_conflicts(self):
+        from signal_geometry_snapshot import validate_snapshot
+        old, new = _box_documents()
+        directory = self.path / "paper-episode-facts"
+        eid = old["trade_episode_id"]
+        raw, plan_bytes = json.dumps(old).encode(), json.dumps(new).encode()
+        store_episode(directory, raw)
+        store_episode(directory, plan_bytes, trusted_box_enrichment=True)
+        enriched = deepcopy(new)
+        enriched["source_revision"] = enriched["box_plan_geometry"]["source_revision"] = 7
+        sid = "source-original:" + "c" * 24
+        snapshot = {"schema_version": 1, "signal_id": sid, "symbol": "BTCUSDT",
+                    "timeframe": "5", "bars": [
+                        {"open_time_ms": stamp, "open": 100, "high": 112, "low": 98, "close": 101}
+                        for stamp in (100, 200, 300)
+                    ], "boundaries": [{"boundary_id": "box_fibonacci", "kind": "fibonacci",
+                        "anchors": [{"bar_open_time_ms": 100, "price": 112},
+                                    {"bar_open_time_ms": 200, "price": 100}]}]}
+        _, digest = validate_snapshot(snapshot, candidate_id=sid, symbol="BTCUSDT", timeframe="5")
+        original = {"schema": "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1",
+                    "source": "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE",
+                    "linkage_basis": "EXACT_BOX_PLAN_HANDLE_ORIGINAL_ARCHIVE",
+                    "integrity": "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF",
+                    "signal_id": sid, "sent_at_ms": 400, "sha256": digest, "snapshot": snapshot}
+        enriched["box_plan_geometry"]["original_geometry"] = original
+        bad = deepcopy(enriched)
+        bad["box_plan_geometry"]["original_geometry"]["sha256"] = "d" * 64
+        with self.assertRaises(LocalEpisodeConflict):
+            store_episode(directory, json.dumps(bad).encode(), trusted_box_enrichment=True)
+        exact = json.dumps(enriched).encode()
+        store_episode(directory, exact, trusted_box_enrichment=True)
+        self.assertEqual((directory / (eid+".json")).read_bytes(), raw)
+        self.assertEqual((directory / (eid+".box-plan.json")).read_bytes(), plan_bytes)
+        self.assertEqual((directory / (eid+".box-original.json")).read_bytes(), exact)
+        self.assertEqual(recover_release_episode(self.path, eid), exact)
+        conflict = deepcopy(enriched)
+        conflict["box_plan_geometry"]["original_geometry"]["sent_at_ms"] = 401
+        with self.assertRaises(LocalEpisodeConflict):
+            store_episode(directory, json.dumps(conflict).encode(), trusted_box_enrichment=True)
+        self.assertEqual(recover_release_episode(self.path, eid), exact)
+
     def test_conflicting_predecessor_remains_blocked(self):
         root = self.path / "MachineTime"
         old, new = _box_documents()

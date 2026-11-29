@@ -1458,7 +1458,9 @@ export function ReplayPage() {
           ? `; ещё ${paperFacts.execution_allocations.length - 8} исполнений в исходном JSON` : ""}
         {" · "}CLOSE не доказывает STOP или TAKE: причина закрытия отсутствует в экспорте.
         {" · "}JSON без криптографической подписи; не виртуальные сделки и не решения Robot.
-        {paperFacts.box_plan_geometry && " · Fibonacci из проверенных A/B, P1–P4 — сохранённый план Box (не архив Telegram, не фактические исполнения). Если уровни противоречат анкерам, сетка не рисуется"} 
+        {paperFacts.box_plan_geometry && (paperFacts.box_plan_geometry.original_geometry
+          ? " · Fibonacci: проверенный оригинал Telegram; P1–P4 — сохранённый план Box, не исполнения"
+          : " · Fibonacci из проверенных A/B, P1–P4 — сохранённый план Box (не архив Telegram, не фактические исполнения). Если уровни противоречат анкерам, сетка не рисуется")}
         {paperSetupContext && (
           paperSetupContext.status !== "EXACT_D2_LINK"
             ? " · D2: нет подтверждённой связи с исходным setup" +

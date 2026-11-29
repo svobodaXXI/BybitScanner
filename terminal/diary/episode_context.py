@@ -352,7 +352,7 @@ def project_exact_box_plan_geometry(snapshot, projection, d2_context):
                 identity["timeframe"], identity["timeframe"] + "m"}
             or frozen["decision_time_ms"] > projection["opened_at_ms"]):
         return None
-    return {
+    plan = {
         "schema": "BYBITSCANNER_FROZEN_BOX_PLAN_GEOMETRY_V1",
         "source": "VERIFIED_DURABLE_BOX_PLAN_NOT_ORIGINAL_ARCHIVE",
         "trade_episode_id": projection["trade_episode_id"],
@@ -368,6 +368,61 @@ def project_exact_box_plan_geometry(snapshot, projection, d2_context):
         },
         "a_time_ms": identity["a_time_ms"], "b_time_ms": identity["b_time_ms"],
     }
+    original = _verified_box_original_geometry(
+        evidence, plan, opened_at_ms=projection["opened_at_ms"],
+    )
+    if original is not None:
+        plan["original_geometry"] = original
+    return plan
+
+
+def _verified_box_original_geometry(evidence, plan, *, opened_at_ms):
+    """Resolve the historical image-only Box handle to one intact source.
+
+    The abbreviated Telegram handle must be unique among all PAPER candidates,
+    not merely the subset that has executed. Match the original archive using
+    the existing bounded identical-image/text lookup; then compare the native
+    anchors and decision candle to the already verified durable plan.
+    """
+    from terminal.application.robot_admission import box_plan_admission_handle
+    from signal_archive import load_original_signal, find_unique_legacy_frozen_source_id
+    from signal_geometry_snapshot import validate_box_plan_original
+
+    try:
+        source = plan["source_candidate_id"]
+        handle = box_plan_admission_handle(source)
+        matches = [
+            row["candidate_id"] for row in evidence["candidates"]
+            if row.get("trading_account_id") == "paper"
+            and isinstance(row.get("candidate_id"), str)
+            and row["candidate_id"].startswith("box-plan-" + handle.removeprefix("bp-"))
+        ]
+        if matches != [source]:
+            return None
+        card = load_original_signal([handle])
+        if (card is None or card.get("candidate_id") != handle
+                or card.get("symbol") != plan["symbol"]
+                or card.get("timeframe") != plan["timeframe"]
+                or card.get("pattern") != "Ikigai Box"
+                or type(card.get("sent_at_ms")) is not int
+                or not plan["decision_time_ms"] <= card["sent_at_ms"] <= opened_at_ms):
+            return None
+        source_id = find_unique_legacy_frozen_source_id(card)
+        if source_id is None:
+            return None
+        original = _verified_archive_geometry(
+            candidate_id=source_id, symbol=plan["symbol"], timeframe=plan["timeframe"],
+            pattern="Ikigai Box", opened_at_ms=card["sent_at_ms"],
+            signal_time_ms=plan["decision_time_ms"],
+            linkage_basis="EXACT_BOX_PLAN_HANDLE_ORIGINAL_ARCHIVE",
+        )
+        if original is None or not validate_box_plan_original(
+            plan, original, opened_at_ms=opened_at_ms,
+        ):
+            return None
+        return original
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
 
 
 def project_exact_candidate_archive_geometry(snapshot, projection, d2_context):

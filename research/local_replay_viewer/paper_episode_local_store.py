@@ -132,14 +132,23 @@ def _box_update(previous: bytes, incoming: bytes) -> bool:
                 return False
         if anchors["b_price"] != fib["f1"]:
             return False
-        # A later global revision may deliver the SAME plan again. Never
-        # replace an existing plan, even with a newer revision.
+        from signal_geometry_snapshot import validate_box_plan_original
+        original = plan.get("original_geometry")
+        if "original_geometry" in plan and not validate_box_plan_original(
+            plan, original, opened_at_ms=opened,
+        ):
+            return False
+        # A later global revision may add the verified original archive, but
+        # never replace an existing plan, original snapshot, or economic fact.
         if old_plan is not None:
             if not isinstance(old_plan, dict) or old_plan.get("source_revision") != old_revision:
                 return False
-            old_plan = {k: v for k, v in old_plan.items() if k != "source_revision"}
-            return _canonical(old_plan) == _canonical({
-                k: v for k, v in plan.items() if k != "source_revision"
+            old_original = old_plan.get("original_geometry")
+            if "original_geometry" in old_plan and _canonical(old_original) != _canonical(original):
+                return False
+            excluded = {"source_revision", "original_geometry"}
+            return _canonical({k: v for k, v in old_plan.items() if k not in excluded}) == _canonical({
+                k: v for k, v in plan.items() if k not in excluded
             })
         return True
     except (KeyError, TypeError, ValueError, InvalidOperation, AttributeError):
@@ -163,12 +172,19 @@ def _publish_exclusive(directory: Path, target: Path, exact: bytes) -> bool:
 
 
 def _with_box_plan(directory: Path, episode_id: str, base: bytes | None) -> bytes | None:
-    supplement = _read_exact(directory / (episode_id + ".box-plan.json"), episode_id)
-    if supplement is None:
-        return base
-    if base is None or not _box_update(base, supplement):
-        raise LocalEpisodeConflict("episode_box_plan_conflict")
-    return supplement
+    for suffix in (".box-plan.json", ".box-original.json"):
+        supplement = _read_exact(directory / (episode_id + suffix), episode_id)
+        if supplement is None:
+            continue
+        if base is None or not _box_update(base, supplement):
+            raise LocalEpisodeConflict("episode_box_plan_conflict")
+        if suffix == ".box-original.json" and (
+            "box_plan_geometry" not in json.loads(base)
+            or "original_geometry" not in json.loads(supplement)["box_plan_geometry"]
+        ):
+            raise LocalEpisodeConflict("episode_box_original_conflict")
+        base = supplement
+    return base
 
 
 def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False) -> str:
@@ -183,8 +199,12 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
             return episode_id
         if not trusted_box_enrichment or effective is None or not _box_update(effective, exact):
             raise LocalEpisodeConflict("episode_identity_conflict")
-        if "box_plan_geometry" in json.loads(effective):
-            return episode_id  # exact same plan at a later global revision
+        old_plan = json.loads(effective).get("box_plan_geometry")
+        if old_plan is not None:
+            new_plan = json.loads(exact)["box_plan_geometry"]
+            if "original_geometry" in old_plan or "original_geometry" not in new_plan:
+                return episode_id  # same immutable evidence at a later revision
+            supplement = directory / (episode_id + ".box-original.json")
         if not _publish_exclusive(directory, supplement, exact):
             return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment)
         return episode_id

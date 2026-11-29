@@ -394,3 +394,68 @@ def test_exact_candidate_archive_preserves_d2_absence_and_rejects_conflicts(monk
         meta[key] = prior
     snapshot.wedge_evidence["trades"].append(trade)
     assert project(snapshot, projection, d2) is None
+
+def test_box_original_archive_requires_exact_unique_handle_and_frozen_anchors(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from terminal.diary import episode_context
+    from terminal.application.robot_admission import box_plan_admission_handle
+    import signal_archive
+
+    source = "box-plan-" + "a" * 64
+    robot = "box-robot-" + "a" * 64
+    handle = box_plan_admission_handle(source)
+    source_id = "source-original:" + "b" * 24
+    monkeypatch.setattr(signal_archive, "_read_roots", lambda directory=None: (tmp_path,))
+    bars = [{"open_time_ms": stamp, "open": 100, "high": 112, "low": 98, "close": 101}
+            for stamp in (300000, 600000, 900000)]
+    frozen = {"schema_version": 1, "signal_id": source_id, "symbol": "BTCUSDT",
+              "timeframe": "5", "bars": bars,
+              "boundaries": [{"boundary_id": "box_fibonacci", "kind": "fibonacci",
+                              "anchors": [{"bar_open_time_ms": 300000, "price": 112},
+                                          {"bar_open_time_ms": 600000, "price": 100}]}]}
+    def archive(candidate, sent, geometry=None):
+        assert signal_archive.record_original_signal(
+            candidate, symbol="BTCUSDT", timeframe="5", pattern="Ikigai Box",
+            text="exact card", image_bytes=b"original image", sent_at_ms=sent,
+            geometry_snapshot=geometry, directory=tmp_path,
+        )
+    archive(source_id, 1200000, frozen)
+    archive(handle, 1200001)
+    identity = {"symbol": "BTCUSDT", "direction": "LONG", "timeframe": "5",
+                "a_time_ms": 300000, "b_time_ms": 600000}
+    plan = {"identity": identity, "decision_time_ms": 900000,
+            "source_snapshot_sha256": "c" * 64,
+            "anchors": {"a_price": "112", "b_price": "100"},
+            "fibonacci": {"f1": "100", "f1618": "92.584", "f2618": "80.584"},
+            "limit_prices": ["94", "93.2", "92.4", "91.6"]}
+    evidence = {"candidates": [{"candidate_id": source, "trading_account_id": "paper"}],
+                "box_handoffs": [{"source_candidate_id": source, "robot_candidate_id": robot,
+                                  "frozen_plan": plan}]}
+    snapshot = SimpleNamespace(source_revision=9, wedge_evidence=evidence)
+    projection = {"symbol": "BTCUSDT", "side": "LONG", "opened_at_ms": 1500000,
+                  "trade_episode_id": "te_" + "d" * 24}
+    monkeypatch.setattr(episode_context, "_exact_candidate_proof",
+                        lambda *args: {"candidate_id": robot, "pattern": "IKIGAI_BOX",
+                                       "source_timeframe": "5m"})
+    def project():
+        return episode_context.project_exact_box_plan_geometry(snapshot, projection, {})
+    result = project()
+    assert result["original_geometry"]["snapshot"] == frozen
+    assert result["original_geometry"]["signal_id"] == source_id
+    assert result["source_candidate_id"] == source
+    assert result["robot_candidate_id"] == robot
+    assert result["source"] == "VERIFIED_DURABLE_BOX_PLAN_NOT_ORIGINAL_ARCHIVE"
+
+    plan["anchors"]["a_price"] = "111"
+    assert "original_geometry" not in project()
+    plan["anchors"]["a_price"] = "112"
+    plan["decision_time_ms"] = 899999
+    assert "original_geometry" not in project()
+    plan["decision_time_ms"] = 900000
+    evidence["candidates"].append({"candidate_id": "box-plan-" + "a" * 40 + "e" * 24,
+                                   "trading_account_id": "paper"})
+    assert "original_geometry" not in project()
+    evidence["candidates"].pop()
+    other = "source-original:" + "e" * 24
+    archive(other, 1200000, {**frozen, "signal_id": other})
+    assert "original_geometry" not in project()  # same bytes/text, two originals
