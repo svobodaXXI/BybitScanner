@@ -8,7 +8,8 @@ import {
   visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy,
   type ReplayDocument, type ReplayEvent, type PublicScannerObservation,
 } from "./replayModel";
-import { visibleExecutionMarkers, TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR } from "./executionMarkers";
+import { visibleExecutionMarkers } from "./executionMarkers";
+import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
   matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci,
   type PaperEpisodeFacts, type PaperOverlay,
@@ -492,22 +493,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
             || x < -7 || x > width + 7 || y < -7 || y > paneHeight + 7) {
           continue; // Never move an off-screen fill to a fictitious price.
         }
-        context.beginPath();
-        if (fill.side === "Buy") {
-          context.moveTo(x, y - 7);
-          context.lineTo(x - 7, y + 6);
-          context.lineTo(x + 7, y + 6);
-        } else {
-          context.moveTo(x, y + 7);
-          context.lineTo(x - 7, y - 6);
-          context.lineTo(x + 7, y - 6);
-        }
-        context.closePath();
-        context.fillStyle = fill.side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-        context.fill();
-        context.lineWidth = 0.8;
-        context.strokeStyle = "#000000";
-        context.stroke();
+        paintFilledTradeTriangle(context, x, y, fill.side);
         rendered += 1;
       }
       // PAPER execution facts are a separate, read-only overlay. These are
@@ -523,25 +509,8 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         const y = candleSeries.priceToCoordinate(fill.price);
         if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y) ||
             x < 0 || x > priceWidth || y < 0 || y > paneHeight) continue;
-        context.beginPath();
-        // Same true-price Buy ^ / Sell v geometry and colors as Telegram
-        // Robot position cards. Imported PAPER fills remain separate from
-        // SIMULATION accounting and are never promoted to virtual executions.
-        if (fill.order_side === "Buy") {
-          context.moveTo(x, y - 7);
-          context.lineTo(x - 7, y + 6);
-          context.lineTo(x + 7, y + 6);
-        } else {
-          context.moveTo(x, y + 7);
-          context.lineTo(x - 7, y - 6);
-          context.lineTo(x + 7, y - 6);
-        }
-        context.closePath();
-        context.fillStyle = fill.order_side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-        context.fill();
-        context.lineWidth = 0.8;
-        context.strokeStyle = "#000000";
-        context.stroke();
+        // PAPER remains a distinct evidence stream; only the primitive is shared.
+        paintFilledTradeTriangle(context, x, y, fill.order_side);
         paintedPaper++;
       }
       // Scanner research observations remain in the chronological journal only.

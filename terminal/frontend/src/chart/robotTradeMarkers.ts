@@ -17,11 +17,35 @@ export type VisibleRobotMarker = {
 
 export { TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR };
 
-/** Shared exact-price triangle geometry for Telegram/Terminal trade fills. */
+/** Canonical browser triangle vertices, at the actual execution price.
+ * SVG and Canvas differ only in how they consume these coordinates.
+ */
+export function tradeTriangleVertices(x: number, y: number, side: "Buy" | "Sell"): readonly [
+  readonly [number, number], readonly [number, number], readonly [number, number],
+] {
+  const sign = side === "Buy" ? 1 : -1;
+  return [[x, y - 8 * sign], [x - 7, y + 6 * sign], [x + 7, y + 6 * sign]];
+}
+
 export function tradeTrianglePoints(x: number, y: number, side: "Buy" | "Sell"): string {
-  return side === "Buy"
-    ? `${x},${y - 8} ${x - 7},${y + 6} ${x + 7},${y + 6}`
-    : `${x},${y + 8} ${x - 7},${y - 6} ${x + 7},${y - 6}`;
+  return tradeTriangleVertices(x, y, side).map(([px, py]) => `${px},${py}`).join(" ");
+}
+
+/** Canvas adapter for the existing filled-marker standard, not a second geometry. */
+export function paintFilledTradeTriangle(
+  context: CanvasRenderingContext2D, x: number, y: number, side: "Buy" | "Sell",
+): void {
+  const [tip, left, right] = tradeTriangleVertices(x, y, side);
+  context.beginPath();
+  context.moveTo(...tip);
+  context.lineTo(...left);
+  context.lineTo(...right);
+  context.closePath();
+  context.fillStyle = side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
+  context.fill();
+  context.lineWidth = 0.8;
+  context.strokeStyle = "#000000";
+  context.stroke();
 }
 
 /** Same candle-time association as Telegram's _candle_position; no nearest
