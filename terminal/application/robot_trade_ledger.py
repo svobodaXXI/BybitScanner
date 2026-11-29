@@ -14,6 +14,7 @@ from decimal import Decimal
 
 import robot_protection
 from terminal.domain.models import CommandId, OrderId, OrderSide, PositionSide
+from terminal.application.normalization import normalize_limit_price
 
 
 class _RobotLedgerRow(Protocol):
@@ -187,7 +188,27 @@ def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=
     return facts
 
 
-def prove_wedge_partial_remainder(store, trade, position, protection):
+def wedge_expected_protection_prices(trade, *, tick_size: Decimal | None = None):
+    """Compare exact executable prices, not the frozen strategy's raw geometry.
+
+    A reader without instrument metadata retains the original exact-match
+    requirement. The PAPER owner supplies the same tick and closing side as
+    its canonical protection mutation (and ordinary Robot reconciliation).
+    """
+    if trade.direction not in ("LONG", "SHORT"):
+        raise RuntimeError("Wedge protection direction invalid")
+    if tick_size is None:
+        return trade.stop_price, trade.take_price
+    side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
+    return (
+        normalize_limit_price(trade.stop_price, tick_size, side),
+        normalize_limit_price(trade.take_price, tick_size, side),
+    )
+
+
+def prove_wedge_partial_remainder(
+    store, trade, position, protection, *, tick_size: Decimal | None = None,
+):
     """Read-only restart proof: original entry, one filled partial, armed remainder."""
     from terminal.application.robot_admission import active_robot_owner_candidate_ids
 
@@ -196,12 +217,13 @@ def prove_wedge_partial_remainder(store, trade, position, protection):
     facts = attest_wedge_partial(
         store, trade, remaining_quantity=position.quantity.value, position=position,
     )
+    expected_stop, expected_take = wedge_expected_protection_prices(trade, tick_size=tick_size)
     if (protection.status != "confirmed_active"
             or protection.pending_command_id is not None
             or protection.stop_loss is None
             or not protection.stop_loss.is_finite()
             or protection.stop_loss <= 0
-            or protection.take_profit != trade.take_price
+            or protection.take_profit != expected_take
             or store.load_active_paper_limits(trade.trading_account_id, trade.symbol)
             or store.load_unresolved_paper_protection_obligations(trade.trading_account_id)
             or any(cmd.trading_account_id == trade.trading_account_id
@@ -217,7 +239,7 @@ def prove_wedge_partial_remainder(store, trade, position, protection):
     partial_intent = execution["wedge_be_partial_intent"]
     stop_intent = execution.get("wedge_be_stop_intent")
     if stop_intent is None:
-        if protection.stop_loss != trade.stop_price:
+        if protection.stop_loss != expected_stop:
             raise RuntimeError("Wedge partial STOP changed without durable intent")
     else:
         if (not isinstance(stop_intent, Mapping)
@@ -229,9 +251,9 @@ def prove_wedge_partial_remainder(store, trade, position, protection):
         if not target.is_finite() or target != protection.stop_loss:
             raise RuntimeError("Wedge partial STOP outcome not confirmed")
     if not (
-        trade.stop_price <= protection.stop_loss < trade.take_price
+        expected_stop <= protection.stop_loss < expected_take
         if trade.direction == "LONG"
-        else trade.take_price < protection.stop_loss <= trade.stop_price
+        else expected_take < protection.stop_loss <= expected_stop
     ):
         raise RuntimeError("Wedge partial STOP loosens or crosses protection")
     return facts
