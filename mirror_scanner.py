@@ -163,8 +163,9 @@ def collect_levels(symbol: str, timeframe: str, candles, *, wedge_result=None,
     """Every level this snapshot can know at its latest closed candle (no look-ahead).
 
     ``candles`` is the Scanner frame including its newest, possibly open candle.
-    Wedge/Triangle geometry indexes that frame; every other detector reads the
-    closed prefix. Detector failures drop only that source.
+    Wedge/Triangle geometry uses the original Scanner decision candle when
+    supplied; other detectors keep their own closed prefix. Detector failures
+    drop only that source.
     """
 
     closed = candles.iloc[:-1].reset_index(drop=True)
@@ -174,10 +175,22 @@ def collect_levels(symbol: str, timeframe: str, candles, *, wedge_result=None,
 
     if isinstance(wedge_result, Mapping) and wedge_result.get("pattern") in WEDGE_ENGINE_PATTERNS:
         pattern = str(wedge_result["pattern"])
+        # Scanner freezes its cutoff BEFORE the OHLC request. Its exact
+        # decision may differ from the independent MIRROR closed prefix.
+        # Older callers without a source timestamp use the closed-prefix
+        # contract; never guess when an explicit source timestamp is invalid.
+        decision_index = len(closed_times) - 1
+        if "scanner_source_candle_time_ms" in wedge_result:
+            source_time = wedge_result["scanner_source_candle_time_ms"]
+            decision_index = (
+                times.index(source_time)
+                if type(source_time) is int and times.count(source_time) == 1
+                else -1
+            )
         engine_levels = _with_parent(
             levels_from_geometry(symbol=symbol, timeframe=timeframe, pattern=pattern,
                                  geometry=wedge_result.get("geometry") or {},
-                                 candle_times_ms=times, decision_index=len(candles) - 2),
+                                 candle_times_ms=times, decision_index=decision_index),
             {"parent_pattern": pattern,
              "parent_formation_id": wedge_result.get("scanner_formation_id")})
         if pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression"):
