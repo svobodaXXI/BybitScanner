@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, editorEpisodeTradeMarkers,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -415,6 +415,35 @@ describe("Exact Robot candidate archive independent of D2", () => {
 });
 
 
+describe("Native archived boundaries on the shared drawing overlay", () => {
+  it("preserves source prices, finite segment endpoints and UTC projection across display windows", () => {
+    const boundaries = [
+      { boundary_id: "segment", kind: "segment", anchors: originalArchive.snapshot.boundaries[0].anchors },
+      { boundary_id: "ray", kind: "ray", anchors: originalArchive.snapshot.boundaries[0].anchors },
+      { boundary_id: "horizontal", kind: "horizontal", anchors: [{ bar_open_time_ms: t, price: 99 }] },
+      { boundary_id: "horizontal-ray", kind: "horizontal-ray", anchors: [{ bar_open_time_ms: t+300000, price: 100 }] },
+    ];
+    const d2 = { ...linkedD2, geometry_status: "ORIGINAL_ARCHIVE_HASH_VERIFIED",
+      original_geometry: { ...originalArchive, snapshot: { ...originalArchive.snapshot, boundaries } } };
+    const facts = parsePaperEpisodeFacts({ ...source, setup_context: d2 });
+    const history = market();
+    const overlay = matchPaperFactsToMarket(facts, history);
+    const bars = history.events.map(e => e.candle!);
+    const at = t + 4 * 300000;
+    const native = visiblePaperBoundaryDrawings(facts, overlay, at, bars);
+    expect(native.map(d => d.type)).toEqual(["trend", "ray", "horizontal", "horizontal-ray"]);
+    expect(native.every(d => d.locked && d.referenceStroke === "dashed")).toBe(true);
+    expect(native[0].anchors.map(a => a.price)).toEqual([99, 100]);
+    expect(native[1].anchors.map(a => a.price)).toEqual([99, 102]);
+    expect(native[3].anchors[0]).toEqual({ logical: (t+300000)/300000, price: 100 });
+    const clipped = visiblePaperBoundaryDrawings(facts, overlay, at, bars.slice(2));
+    expect(clipped.map(d => d.type)).toEqual(["ray", "horizontal", "horizontal-ray"]);
+    expect(clipped[0].anchors.map(a => a.price)).toEqual([101, 102]);
+    expect(facts.setup_context?.status === "EXACT_D2_LINK" &&
+      facts.setup_context.original_geometry?.boundaries).toEqual(boundaries);
+  });
+});
+
 describe("Recorded wedge revisions", () => {
   it("reveals only causal observations and rejects a conflicting chain without hiding fills", () => {
     const old = { boundary_id: "upper", kind: "ray", anchors: [
@@ -436,6 +465,23 @@ describe("Recorded wedge revisions", () => {
     expect(visibleGeometryRevisions(facts,at)[0].current_boundary).toEqual(current);
     expect(visibleGeometryRevisions(facts,at)[0].previous_boundary).toEqual(old);
     expect(visibleGeometryRevisions(facts,at-1)).toEqual([]); // rewind
+    const history = market();
+    const overlay = matchPaperFactsToMarket(facts, history);
+    const candles = history.events.map(e => e.candle!);
+    const before = visiblePaperBoundaryDrawings(facts, overlay, at - 1, candles);
+    expect(before).toEqual([expect.objectContaining({
+      id: "paper-original:upper", type: "ray", locked: true, referenceStroke: "dashed",
+      anchors: [{ logical: t / 300000, price: 102 }, { logical: (t + 600000) / 300000, price: 100 }],
+    })]);
+    const revised = visiblePaperBoundaryDrawings(facts, overlay, at, candles);
+    expect(revised).toEqual([
+      expect.objectContaining({ id: "paper-original:upper", referenceStroke: "solid",
+        anchors: [{ logical: t / 300000, price: 102 }, { logical: (t + 600000) / 300000, price: 101 }] }),
+      expect.objectContaining({ id: "paper-original:upper:previous", referenceStroke: "dashed", anchors: before[0].anchors }),
+    ]);
+    expect(visiblePaperBoundaryDrawings(facts, overlay, at - 1, candles)).toEqual(before);
+    expect(visiblePaperBoundaryDrawings(facts, overlay, originalArchive.sent_at_ms - 1, candles)).toEqual([]);
+    expect(visiblePaperBoundaryDrawings(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), at, candles)).toEqual([]);
     const broken = parsePaperEpisodeFacts({...source,setup_context:d2,
       geometry_revisions:{...payload,events:[{...event,previous_boundary:current}]}});
     expect(broken.geometry_revisions).toBeUndefined();

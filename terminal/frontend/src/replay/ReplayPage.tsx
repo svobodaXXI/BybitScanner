@@ -11,7 +11,7 @@ import {
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { rayEndPoint } from "../chart/drawingGeometry";
@@ -114,6 +114,11 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   const paperFibonacci = useMemo(() => visiblePaperFibonacci(
     paperFacts, paperOverlay, shown.lastTimeMs,
   ), [paperFacts, paperOverlay, shown.lastTimeMs]);
+  const paperBoundaries = useMemo(() => visiblePaperBoundaryDrawings(
+    paperFacts, paperOverlay, shown.lastTimeMs, displayCandles,
+  ), [paperFacts, paperOverlay, shown.lastTimeMs, displayCandles]);
+  const paperReferenceDrawings = useMemo(() => [...paperBoundaries, ...paperFibonacci],
+    [paperBoundaries, paperFibonacci]);
   // Build a frozen visual-only record once per archive. Each already
   // revealed provisional line persists as drawn; rewinding masks its future.
   const earlyTimeline = useMemo(() => earlyGeometryTimeline(document), [document]);
@@ -326,67 +331,6 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         paintedGeometry += 1;
       }
       context.setLineDash([]);
-      // Source-original detector geometry is read-only archive evidence and
-      // DISTINCT from the dynamically computed yellow H1 / blue M5 lines.
-      // The exact anchors are never refitted to candles; no pre-signal leak.
-      const original = paperOverlay.status === "MATCHED"
-        ? (paperFacts?.candidate_geometry?.geometry ??
-          (paperFacts?.setup_context?.status === "EXACT_D2_LINK" &&
-            paperFacts.setup_context.geometry_status === "ORIGINAL_ARCHIVE_HASH_VERIFIED"
-            ? paperFacts.setup_context.original_geometry : undefined))
-        : undefined;
-      let paintedOriginal = 0;
-      if (original && shown.lastTimeMs !== null && shown.lastTimeMs >= original.sent_at_ms
-          && displayCandles.length >= 2) {
-        const oldest = displayCandles[0].start_ms;
-        const newest = displayCandles[displayCandles.length - 1].start_ms;
-        const revisions = visibleGeometryRevisions(paperFacts, shown.lastTimeMs);
-        const latest = revisions[revisions.length - 1];
-        const overlays = original.boundaries.map(boundary => ({
-          boundary: latest && boundary.boundary_id === latest.current_boundary.boundary_id
-            ? latest.current_boundary : boundary,
-          dashed: !latest || boundary.boundary_id !== latest.current_boundary.boundary_id,
-        }));
-        if (latest) overlays.push({ boundary: latest.previous_boundary, dashed: true });
-        for (const { boundary, dashed } of overlays) {
-          // Native Fibonacci belongs to DrawingOverlay, never the ray painter.
-          if (boundary.kind === "fibonacci") continue;
-          const first = boundary.anchors[0];
-          const last = boundary.anchors[boundary.anchors.length - 1];
-          const startAt = boundary.kind === "horizontal"
-            ? oldest : Math.max(oldest, first.bar_open_time_ms);
-          const endAt = boundary.kind === "segment"
-            ? Math.min(newest, last.bar_open_time_ms) : newest;
-          // Map only to actual already-revealed chart bars; original time
-          // prices still come from the immutable anchor formula.
-          const leftBar = displayCandles.find(bar => bar.start_ms >= startAt);
-          const rightBar = displayCandles.slice().reverse().find(bar => bar.start_ms <= endAt);
-          if (!leftBar || !rightBar || leftBar.start_ms >= rightBar.start_ms) continue;
-          const priceAt = (at: number) => boundary.anchors.length === 1 ? first.price :
-            first.price + (last.price - first.price) *
-              (at - first.bar_open_time_ms) / (last.bar_open_time_ms - first.bar_open_time_ms);
-          const x1 = api.timeScale().timeToCoordinate((leftBar.start_ms / 1000) as UTCTimestamp);
-          const x2 = api.timeScale().timeToCoordinate((rightBar.start_ms / 1000) as UTCTimestamp);
-          const y1 = candleSeries.priceToCoordinate(priceAt(leftBar.start_ms));
-          const y2 = candleSeries.priceToCoordinate(priceAt(rightBar.start_ms));
-          if (x1 === null || x2 === null || y1 === null || y2 === null ||
-              !Number.isFinite(x1) || !Number.isFinite(x2) ||
-              !Number.isFinite(y1) || !Number.isFinite(y2)) continue;
-          const to = boundary.kind === "ray" || boundary.kind === "horizontal-ray"
-            ? rayEndPoint({ x: x1, y: y1 }, { x: x2, y: y2 },
-                { width: priceWidth, height: paneHeight })
-            : { x: x2, y: y2 };
-          context.beginPath();
-          context.strokeStyle = "#d08cf0";
-          context.lineWidth = 1.25;
-          context.setLineDash(dashed ? [3, 4] : []);
-          context.moveTo(x1, y1);
-          context.lineTo(to.x, to.y);
-          context.stroke();
-          paintedOriginal++;
-        }
-        context.setLineDash([]);
-      }
       // Separately labelled original saved PLAN geometry, never the Telegram
       // archive or reconstructed pattern boundaries. No pre-decision leak.
       const boxPlan = visibleBoxPlan(paperFacts, paperOverlay, shown.lastTimeMs);
@@ -520,7 +464,6 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
       canvas.dataset.visibleScannerObservations = "0";
       canvas.dataset.visibleFills = String(rendered);
       canvas.dataset.visiblePaperFills = String(paintedPaper);
-      canvas.dataset.visibleOriginalGeometry = String(paintedOriginal);
       canvas.dataset.visibleBoxPlanGeometry = String(paintedBoxPlan);
       canvas.dataset.visibleGeometry = String(knownLines.length);
       canvas.dataset.visibleEarlyGeometry = String(showTrendGeometry ? earlyGeometry.length : 0);
@@ -561,11 +504,11 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         <div className="replay-chart" ref={container}
           aria-label="Свечной график и нижняя панель ADX DMI" />
         <canvas ref={executionCanvas} className="replay-execution-overlay"
-          aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-visible-original-geometry="0" data-visible-observations="0" data-visible-blue-risk="0" />
+          aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-visible-original-geometry={paperBoundaries.length} data-visible-observations="0" data-visible-blue-risk="0" />
         {pricePaneHeight > 0 && displayCandles.length > 0 &&
           <div className={`replay-drawing-layer tool-${drawingTool}`} style={{ height: pricePaneHeight }}
             data-drawing-count={drawings.length} data-paper-fibonacci-count={paperFibonacci.length}>
-            <DrawingOverlay drawings={drawings} referenceDrawings={paperFibonacci}
+            <DrawingOverlay drawings={drawings} referenceDrawings={paperReferenceDrawings}
               priceFormatter={price => price.toFixed(pricePrecision)} selectedId={selectedId} tool={drawingTool}
               magnet={false} candles={[]} coordinates={drawingCoordinates}
               onCommit={onDrawingsChange} onSelect={onSelectDrawing}
