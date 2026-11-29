@@ -1202,6 +1202,9 @@ def test_terminal_route_projects_mirror_levels_read_only(root, fixed_levels):
     (row,) = payload["levels"]
     assert row["candidate"] is True and row["breakout"]["direction"] == "UP"
     assert row["level_geometry_text"] == "горизонталь 101" and row["parent_patterns"] == []
+    assert row["mirror_origin_label"] == "Зеркальные уровни"
+    assert row["mirror_role_label"] == "Смена роли не подтверждена"
+    assert all(item["mirror_origin_label"] == "Зеркальные уровни" for item in everything["levels"])
     assert row["first_retest_text"].startswith("ещё не было")
     assert len(everything["levels"]) == 2
     assert ms.state_path("TESTUSDT", "1", root).read_bytes() == before
