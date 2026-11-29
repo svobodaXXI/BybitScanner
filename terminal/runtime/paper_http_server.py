@@ -284,7 +284,7 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
     An immutable trade ID must still be the single current Robot association
     for the selected PAPER position. Never attribute by ticker proximity alone.
     """
-    from robot_position_view import load_position_view
+    from robot_position_view import load_position_view, mirror_position_labels
 
     account = TradingAccountId("paper")
     active_trade = runtime.store.get_open_robot_trade_for_symbol(account, Symbol(symbol))
@@ -297,6 +297,9 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
             or view.trade.trade_id != trade_id or view.quantity is None
             or view.quantity <= 0):
         return {"ok": False, "error": "unproven_robot_position"}
+    candidate_id = getattr(view.trade, "candidate_id", None)
+    origin_proven = isinstance(candidate_id, str) and bool(candidate_id)
+    mirror_labels = mirror_position_labels(view) if origin_proven else None
     return {
         "ok": True, "account_id": "paper",
         "source": "robot_position_view.TradeMarker",
@@ -313,9 +316,10 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
             "mirror_campaign": getattr(view, "mirror_campaign", False),
             "mirror_level_source": getattr(view, "mirror_level_source", None),
             "mirror_pattern": getattr(view, "mirror_pattern", None),
+            "mirror_origin_label": mirror_labels[0] if mirror_labels else None,
+            "mirror_role_label": (mirror_labels[1] or None) if mirror_labels else None,
             "reentry_attempt_index": getattr(view, "reentry_attempt_index", None),
-        } if isinstance(getattr(view.trade, "candidate_id", None), str)
-          and view.trade.candidate_id else None),
+        } if origin_proven else None),
         "markers": [
             {
                 "time_ms": marker.time_ms, "price": str(marker.price),
