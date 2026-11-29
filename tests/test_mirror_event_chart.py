@@ -682,3 +682,68 @@ def test_engine_source_geometry_is_not_stretched_across_missing_candles(timefram
     duplicate = times.copy()
     duplicate[6] = duplicate[5]
     assert convert(duplicate) == ()
+
+
+@pytest.mark.parametrize("timeframe", ["1", "5"])
+def test_mirror_engine_confirmation_uses_exact_scanner_decision(timeframe, monkeypatch):
+    import pandas as pd
+    import mirror_scanner as ms
+    from mirror_levels.levels import SOURCE_SWING_ZONE, horizontal_level
+    from mirror_levels.tracker import STATUS_WAITING, STATUS_UNTESTED, track
+
+    step = int(timeframe) * 60_000
+    times = [i * step for i in range(15)]
+    candles = pd.DataFrame({"time": times, "open": 9.0,
+                            "high": 9.1, "low": 8.9, "close": 9.0})
+    geometry = {
+        "upper_line": {"slope": -0.02, "intercept": 10.0,
+                       "anchor_index": 3, "second_index": 7},
+        "lower_line": {"slope": -0.01, "intercept": 8.0,
+                       "anchor_index": 5, "second_index": 9},
+        "end_index": 10,
+    }
+    swing = horizontal_level(symbol="TESTUSDT", timeframe=timeframe,
+                             source=SOURCE_SWING_ZONE, pattern=None, side="lower",
+                             price=7.0, anchor_time_ms=step, confirmed_at_ms=5 * step)
+    monkeypatch.setattr(ms, "swing_levels", lambda *args, **kwargs: (swing,))
+    monkeypatch.setattr("geometry.l_shape.detect_l_shape", lambda *args: None)
+    result = {"pattern": "Falling Wedge", "geometry": geometry}
+
+    def collect(decision, frame=candles):
+        levels = ms.collect_levels(
+            "TESTUSDT", timeframe, frame,
+            wedge_result={**result, "scanner_source_candle_time_ms": decision})
+        assert swing in levels
+        return [level for level in levels if level.pattern == "Falling Wedge"]
+
+    # Cutoff before fetch, ordinary case, and latest fetched bar already
+    # closed at the Scanner cutoff. The original timestamp is authoritative.
+    for index in (12, 13, 14):
+        (level,) = collect(times[index])
+        assert level.confirmed_at_ms == times[index] + step
+        assert level.provenance["decision_index"] == index
+        assert level.provenance["chart_only_counterpart"]["confirmed_at_ms"] == times[index] + step
+        assert level.anchors == ((times[3], pytest.approx(9.94)),
+                                 (times[7], pytest.approx(9.86)))
+        # The existing tracker must never treat a pre-confirmation cross
+        # as a breakout; the same crossing after confirmation is eligible.
+        def crossing(i):
+            start = i * step
+            return {"open_time_ms": start, "close_time_ms": start + step,
+                    "open": 9.0, "high": 10.5, "low": 8.9, "close": 10.4}
+        before = track(level, [crossing(index)])
+        assert before["status"] == STATUS_WAITING
+        assert track(level, [crossing(index + 1)], record=before)["status"] == STATUS_UNTESTED
+
+    for invalid in (None, times[-1] + step, times[12] + 1, str(times[12])):
+        assert collect(invalid) == []
+    duplicate = candles.copy()
+    duplicate.loc[14, "time"] = times[13]
+    assert collect(times[13], duplicate) == []
+
+    # Legacy direct engine callers still use their explicit closed-prefix
+    # contract when no Scanner timestamp is supplied at all.
+    (legacy,) = [level for level in ms.collect_levels(
+        "TESTUSDT", timeframe, candles, wedge_result=result)
+        if level.pattern == "Falling Wedge"]
+    assert legacy.confirmed_at_ms == times[-2] + step
