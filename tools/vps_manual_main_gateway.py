@@ -6,6 +6,7 @@ Nginx site. Never invents an unauthenticated route or overwrites an unknown site
 """
 from __future__ import annotations
 
+import ast
 import os
 from pathlib import Path
 import re
@@ -336,6 +337,45 @@ def _read_gateway_health(*, open_url: Callable) -> None:
         raise MainGatewayBlocked("main_gateway_health_unavailable") from exc
 
 
+def _verify_effective_login(*, root: Path, open_url: Callable) -> None:
+    """Verify the served bootstrap, not just the installed release marker.
+
+    A long-lived auth sidecar can retain old LOGIN_HTML across Gitless
+    updates. Do not execute the source or restart a service from this probe.
+    """
+    try:
+        source = root / "deploy/terminal_ingress/auth_server.py"
+        parsed = ast.parse(source.read_text(encoding="utf-8"))
+        values = [
+            ast.literal_eval(node.value)
+            for node in parsed.body
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "LOGIN_HTML"
+                for target in node.targets
+            )
+        ]
+        _require(len(values) == 1 and isinstance(values[0], str),
+                 "terminal_auth_login_source_unproven")
+        expected = values[0].encode("utf-8")
+        _require(0 < len(expected) <= 65536, "terminal_auth_login_source_unproven")
+    except (OSError, SyntaxError, ValueError, TypeError) as exc:
+        if isinstance(exc, MainGatewayBlocked):
+            raise
+        raise MainGatewayBlocked("terminal_auth_login_source_unproven") from exc
+    try:
+        with open_url(
+            "http://127.0.0.1:8081/login?mode=AUTOPILOT&symbol=BTCUSDT&timeframe=5m",
+            timeout=5,
+        ) as res:
+            _require(res.status == 200, "terminal_auth_login_response_unproven")
+            actual = res.read(65537)
+            _require(actual == expected, "terminal_auth_login_stale_or_mismatched")
+    except (OSError, URLError, ValueError) as exc:
+        if isinstance(exc, MainGatewayBlocked):
+            raise
+        raise MainGatewayBlocked("terminal_auth_login_probe_unavailable") from exc
+
+
 def _verify_anonymous_denial(*, open_url: Callable) -> None:
     try:
         with open_url("http://127.0.0.1:8081/api/manual-main/health", timeout=5):
@@ -446,4 +486,5 @@ def prepare_gateway(
                     raise MainGatewayBlocked("main_gateway_nginx_rollback_unknown")
             raise MainGatewayBlocked("main_gateway_" + phase + "_unproven") from exc
     _verify_anonymous_denial(open_url=open_url)
-    return "READY: MAIN read-only service healthy and owner-authenticated Nginx route proven; PAPER unchanged"
+    _verify_effective_login(root=root, open_url=open_url)
+    return "READY: MAIN read-only service healthy, effective login and owner-authenticated Nginx route proven; PAPER unchanged"
