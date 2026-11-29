@@ -102,6 +102,31 @@ class PassiveBookCapturePromotionTests(unittest.TestCase):
             ],
         )
 
+    def test_active_research_reconnect_book_ack_is_isolated_from_trades(self):
+        socket = _WebSocket()
+        hub = _hub(socket)
+        passive = hub.subscribe_flow_only("BTCUSDT")
+        source = passive.impulse_observation
+        self.assertTrue(hub.promote_flow_research_book(passive))
+        self.assertEqual([m["args"] for m in socket.messages], [
+            ["publicTrade.BTCUSDT"], ["orderbook.200.BTCUSDT"]])
+        hub._send_flow_only(socket, passive)
+        trade, book = socket.messages[-2:]
+        self.assertEqual(trade["args"], ["publicTrade.BTCUSDT"])
+        self.assertEqual(book["args"], ["orderbook.200.BTCUSDT"])
+        hub._dispatch({"op": "subscribe", "req_id": trade["req_id"], "success": True})
+        generation = source.snapshot()["generation"]
+        hub._dispatch({"op": "subscribe", "req_id": book["req_id"], "success": False})
+        self.assertTrue(passive.trade_bootstrap_complete)
+        self.assertEqual(passive.trades_subscription_state, "SUBSCRIBED")
+        self.assertEqual(source.snapshot()["generation"], generation)
+        self.assertFalse(passive.capture_book)
+        self.assertTrue(hub.promote_flow_research_book(passive))
+        self.assertIs(passive.impulse_observation, source)
+        hub.release_flow_only("BTCUSDT")
+        self.assertFalse(hub.promote_flow_research_book(passive))
+        self.assertEqual(hub._flow_only, {})
+
     def test_disconnected_upgrade_is_used_by_next_full_reconnect_subscribe(self):
         hub = _hub()
         passive = hub.subscribe_flow_only("BTCUSDT")
@@ -215,7 +240,7 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 self.assertEqual(hub._flow_only, {})
                 self.assertEqual(hub._contexts, {})
 
-    def test_box_does_not_use_enabled_trading_flow_or_displace_wedge(self):
+    def test_active_flow_box_research_never_selects_a_symbol_or_displaces_wedge(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             hub = _hub(_WebSocket())
@@ -223,7 +248,30 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 hub, None, path / "paper.db", capture_only=False,
                 box_capture_path=path / "box.json",
             )
-            self.assertIsNone(observer._box_capture_path)
+            box = self._record()
+            wedge = self._record(pattern="Falling Wedge", phase="WAITING_BREAKOUT")
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((box, 2),)) as hosts:
+                observer._sync_flow_probe(())
+                hosts.assert_not_called()
+                self.assertEqual(hub._flow_only, {})
+                # Compare existing ordering with the research-enabled path.
+                observer._sync_flow_probe((box, wedge))
+                baseline = PatternFlowObserver(_hub(_WebSocket()), None, path / "paper.db")
+                baseline._sync_flow_probe((box, wedge))
+                self.assertEqual(observer._flow_probe_symbol, baseline._flow_probe_symbol)
+                observer._sync_flow_probe((box,))
+                passive = hub._flow_only["BTCUSDT"]
+                self.assertTrue(passive.research_book_only)
+                source = passive.impulse_observation
+                self.assertEqual(hub._ws.messages[-1]["args"], ["orderbook.200.BTCUSDT"])
+                hosts.side_effect = OSError("research unavailable")
+                observer._sync_flow_probe((box,))
+                self.assertIs(hub._flow_only["BTCUSDT"], passive)
+                self.assertIs(passive.impulse_observation, source)
+                observer._sync_flow_probe((wedge,))
+                self.assertEqual(set(hub._flow_only), {"ETHUSDT"})
+                self.assertFalse(hub._flow_only["ETHUSDT"].capture_book)
             observer = PatternFlowObserver(
                 hub, None, path / "paper.db", capture_only=True,
                 box_capture_path=path / "box.json", wedge_capture_path=path / "wedge.json",

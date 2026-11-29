@@ -5657,8 +5657,7 @@ def main() -> None:
         robot_pattern_flow_enabled = pattern_flow_enabled()
         wedge_capture_enabled = os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1"
         box_passive_capture_enabled = (
-            not robot_pattern_flow_enabled
-            and os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1"
+            os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1"
         )
         if robot_pattern_flow_enabled or wedge_capture_enabled or box_passive_capture_enabled:
             pattern_flow_observer = PatternFlowObserver(

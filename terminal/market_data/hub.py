@@ -197,6 +197,8 @@ class _FlowOnlyContext:
     trade_bootstrap_complete: bool = False
     impulse_observation: PublicTradeObservation = field(init=False)
     capture_book: bool = False
+    # Active trading leases must keep book ACKs independent on reconnect.
+    research_book_only: bool = False
     book_frames: deque[tuple[int, dict]] = field(default_factory=lambda: deque(maxlen=1024))
     # Private diagnostics only; never consulted by execution readiness.
     receipt_socket: object | None = field(default=None, repr=False)
@@ -449,6 +451,26 @@ class MarketDataHub:
                     self._send_flow_only(ws, passive)
         return passive
 
+    def promote_flow_research_book(self, context: object) -> bool:
+        """Add only L200 to an existing passive lease, never acquire a symbol."""
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.symbol in self._contexts or self._stop.is_set()):
+                return False
+            if context.capture_book:
+                return context.research_book_only
+            if self._ws is None:
+                return False
+            try:
+                self._send_passive_request(self._ws, context, (context.book_topic,))
+            except Exception:
+                return False
+            context.book_frames.clear()
+            context.research_book_only = True
+            context.capture_book = True
+            return True
+
     def begin_protected_research_capture(
         self, symbol: str, *, owner_token: object | None = None,
     ) -> _ProtectedResearchCapture | None:
@@ -692,7 +714,17 @@ class MarketDataHub:
         context.trades_subscription_state = "SUBSCRIBING"
         context.trade_bootstrap_complete = False
         context.reset_receipts()
-        self._send_passive_request(ws, context, tuple(context.topics()))
+        if context.capture_book and context.research_book_only:
+            # A rejected/failed research subscription must never degrade the
+            # independently subscribed publicTrade or trigger a reconnect.
+            self._send_passive_request(ws, context, (f"publicTrade.{context.symbol}",))
+            try:
+                self._send_passive_request(ws, context, (context.book_topic,))
+            except Exception:
+                context.capture_book = False
+                context.book_frames.clear()
+        else:
+            self._send_passive_request(ws, context, tuple(context.topics()))
 
     def _send_book_only(self, ws, context: SymbolContext) -> None:
         context.subscription_state = "SUBSCRIBING"

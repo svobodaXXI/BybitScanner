@@ -176,7 +176,7 @@ def read_active_pattern_candidates(database_path: Path) -> tuple:
         connection.close()
 
 
-def read_box_capture_hosts(database_path: Path, now_ms: int) -> tuple:
+def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: str | None = None) -> tuple:
     """Exact eligible Box hosts and READY epoch from one query-only snapshot."""
     path = Path(database_path)
     connection = sqlite3.connect(
@@ -192,10 +192,12 @@ def read_box_capture_hosts(database_path: Path, now_ms: int) -> tuple:
             if (state is None or state.mode != "ROBOT_RUNNING"
                     or state.recovery_status != "READY"):
                 return ()
+            records = (store.load_robot_candidates_by_status(_PAPER, ("APPROVED",))
+                       if candidate_id is None else (store.get_robot_candidate(candidate_id),))
             return tuple(
                 (record, state.version)
-                for record in store.load_robot_candidates_by_status(_PAPER, ("APPROVED",))
-                if record.candidate_id.startswith("box-robot-")
+                for record in records
+                if record is not None and record.candidate_id.startswith("box-robot-")
                 and inspect_private_box_receipts(
                     store.get_robot_candidate, lambda _: None,
                     candidate_id=record.candidate_id, observed_at_ms=now_ms,
@@ -328,8 +330,8 @@ class PatternFlowObserver:
         self._started = False
         self._flow_probe_symbol: str | None = None
         self._wedge_capture_path = wedge_capture_path
-        # Never consume the trading flow slot, even if both opt-ins are set.
-        self._box_capture_path = box_capture_path if capture_only else None
+        # In trading mode research may observe only the already chosen Box.
+        self._box_capture_path = box_capture_path
         # Private opt-in recorder only: no certified flow or Robot advice.
         self._capture_only = capture_only
         # Same owner-approved dual opt-in as the canonical PAPER entry.
@@ -415,7 +417,8 @@ class PatternFlowObserver:
         # Existing Wedge/trading flow always wins. A Box may use only the
         # idle capture-only slot, and the original protected Box witness
         # remains independent. No full context or protected lease is created.
-        if chosen is None and self._box_capture_path is not None and not self._box_capture_path.exists():
+        if (self._capture_only and chosen is None
+                and self._box_capture_path is not None and not self._box_capture_path.exists()):
             try:
                 hosts = read_box_capture_hosts(self._db_path, self._clock())
             except Exception:
@@ -467,6 +470,32 @@ class PatternFlowObserver:
                 self._flow_probe_symbol = symbol
                 if capture:
                     self._save_wedge_capture(chosen, context)
+                if not self._capture_only:
+                    self._observe_selected_box(chosen, context)
+
+    def _observe_selected_box(self, chosen, context) -> None:
+        """Research may promote only the selected, already-owned passive lease."""
+        if (self._box_capture_path is None
+                or chosen.status != "APPROVED"
+                or chosen.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                or (chosen.robot_state or {}).get("phase") != "BOX_ENTRY_READY"):
+            return
+        try:
+            if self._box_capture_path.exists():
+                return
+            for host, epoch in read_box_capture_hosts(
+                    self._db_path, self._clock(), candidate_id=chosen.candidate_id):
+                if (host.candidate_id == chosen.candidate_id
+                        and host.symbol == chosen.symbol
+                        and host.state_revision == chosen.state_revision
+                        and host.updated_at_ms == chosen.updated_at_ms
+                        and host.snapshot_sha256 == chosen.snapshot_sha256):
+                    if self._hub.promote_flow_research_book(context):
+                        self._save_box_capture(host, epoch, context)
+                    return
+        except Exception:
+            # An optional research failure must not interrupt trading flow.
+            return
 
     @staticmethod
     def _passive_receipt(symbol: str, snapshot: dict | None, *,
@@ -637,7 +666,8 @@ class PatternFlowObserver:
                     and item.state_revision == record.state_revision
                     and item.updated_at_ms == record.updated_at_ms
                     and item.snapshot_sha256 == record.snapshot_sha256
-                    for item, epoch in read_box_capture_hosts(self._db_path, self._clock())
+                    for item, epoch in read_box_capture_hosts(
+                        self._db_path, self._clock(), candidate_id=record.candidate_id)
                 )
 
             payload = json.dumps({
