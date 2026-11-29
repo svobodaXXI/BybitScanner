@@ -21,6 +21,7 @@ vi.mock("lightweight-charts", () => ({
       getScrollPosition: () => 0,
       scrollToPosition: vi.fn(),
       coordinateToLogical: () => 0,
+      logicalToCoordinate: (value: number) => value * 10,
     }),
     priceScale: () => ({
       width: () => 64,

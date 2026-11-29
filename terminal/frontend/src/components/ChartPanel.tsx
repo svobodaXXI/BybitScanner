@@ -72,6 +72,9 @@ import {
 import { TradingControlButton } from "../interactions/useTradingControlActivation";
 import { normalizeLimitDraftPrice } from "../orders/limitDraft";
 
+// Stable empty input: the viewport effect depends on referenceDrawings and
+// updates renderTick. A fresh default array on every render would loop.
+const EMPTY_REFERENCE_DRAWINGS: readonly DrawingObject[] = [];
 const PRICE_SCALE_WIDTH_FALLBACK = 64,
   TIME_SCALE_HEIGHT = 30,
   BASE_TIME = 1_700_000_000;
@@ -152,7 +155,7 @@ export function ChartPanel({
   editorTradeMarkers = [],
   mainHistoryStatus,
   editorMode = false,
-  referenceDrawings = [],
+  referenceDrawings = EMPTY_REFERENCE_DRAWINGS,
   editableSeedDrawings = [],
   signalIdentity = null,
   originalPattern = null,
