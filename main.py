@@ -80,6 +80,27 @@ def build_scan_finished_message(
     )
 
 
+def _wedge_auxiliary_reversal_evidence(symbol, timeframe, analysis_result, *, now_ms):
+    """Use only the actual closed Wedge decision frame for optional context."""
+    if timeframe not in ("1", "5"):
+        return None
+    try:
+        frame = analysis_result.get("wedge_decision_candles")
+        result = analysis_result.get("result") or {}
+        source_time = result.get("scanner_source_candle_time_ms")
+        if frame is None or len(frame) < 8 or type(source_time) is not int:
+            return None
+        records = frame.to_dict("records")
+        if records[-1]["time"] != source_time:
+            return None
+        return build_auxiliary_reversal_evidence(
+            symbol, timeframe, records, now_ms=now_ms,
+        )
+    except (TypeError, ValueError, AttributeError, KeyError, ArithmeticError):
+        # Optional context cannot block Scanner signal delivery.
+        return None
+
+
 def observe_mirror_symbol(symbol, mirror_inputs):
     """MIRROR observation of one symbol: 1m first, then 5m with those 1m candles.
 
@@ -290,19 +311,10 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                 # No independent Robot candidate, STOP-reentry or order.
                 # Scan only the already fetched CLOSED source prefix. An old
                 # confirmation is stale and never becomes a new host argument.
-                reversal_evidence = None
                 reversal_now_ms = int(time.time() * 1000)
-                if analysis_result.get("data") is not None and timeframe in ("1", "5"):
-                    try:
-                        frame = analysis_result["data"]
-                        if len(frame) >= 9:
-                            reversal_evidence = build_auxiliary_reversal_evidence(
-                                symbol, timeframe, frame.iloc[:-1].to_dict("records"),
-                                now_ms=reversal_now_ms,
-                            )
-                    except (TypeError, ValueError, AttributeError, KeyError):
-                        # Optional context cannot block Scanner signal delivery.
-                        reversal_evidence = None
+                reversal_evidence = _wedge_auxiliary_reversal_evidence(
+                    symbol, timeframe, analysis_result, now_ms=reversal_now_ms,
+                )
 
                 # Broadening («Рупор») is observation only: chart + evidence,
                 # no Robot/admission/orders. It runs next to Wedge and never
