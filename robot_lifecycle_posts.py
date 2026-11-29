@@ -14,6 +14,7 @@ from pathlib import Path
 
 from robot_position_view import (
     CAPTION_LIMIT, PAPER_ACCOUNT_ID, PositionView, exit_reason_label, format_position_card,
+    mirror_position_labels,
 )
 from robot_telegram_feed import VIEW_POSITIONS
 from telegram_labels import ROBOT_EMOJI
@@ -179,17 +180,13 @@ def format_lifecycle_caption(event: LifecycleEvent, view: PositionView) -> str:
     else:
         phase = f"Сделка закрыта · {exit_reason_label(event.exit_reason)}"
 
-    if view.mirror_campaign:
-        # Trade events originate in durable Robot trades, not candidate admission.
-        from mirror_scanner import mirror_subtype
-        subtype = mirror_subtype(
-            view.mirror_level_source, view.mirror_pattern, "first_retest",
-            retest_confirmed=view.mirror_retest_confirmed,
-        )
+    mirror_labels = mirror_position_labels(view)
+    if mirror_labels:
         if event.kind == EVENT_OPENED:
             timeframe = view.mirror_timeframe or str(view.chart_candle_minutes)
-            return f"🪞 MIRROR · {view.symbol} · {timeframe}m\n{subtype}\n{phase}"[:CAPTION_LIMIT]
-        # A closed MIRROR trade has the same exact host pattern / net economics
-        # layout as other closed trades; preserve subtype as ancillary context.
-        return f"🪞 {phase}\n\n{format_position_card(view)}\n{subtype}"[:CAPTION_LIMIT]
+            origin, role = mirror_labels
+            return "\n".join(part for part in (
+                f"🪞 {view.symbol} · {timeframe}m", origin, role, phase,
+            ) if part)[:CAPTION_LIMIT]
+        return f"🪞 {phase}\n\n{format_position_card(view)}"[:CAPTION_LIMIT]
     return f"{ROBOT_EMOJI} {phase}\n\n{format_position_card(view)}"[:CAPTION_LIMIT]
