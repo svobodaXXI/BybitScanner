@@ -150,6 +150,7 @@ export function ChartPanel({
   readOnly = false,
   robotTradeMarkers = [],
   mainTradeMarkers = [],
+  editorTradeMarkers = [],
   mainHistoryStatus,
   editorMode = false,
   referenceDrawings = [],
@@ -212,6 +213,8 @@ export function ChartPanel({
   robotTradeMarkers?: readonly RobotTradeMarker[];
   /** Account-scoped MAIN factual executions; display does not grant trading rights. */
   mainTradeMarkers?: readonly RobotTradeMarker[];
+  /** Exact historical PAPER executions, supplied only for the loaded Editor signal. */
+  editorTradeMarkers?: readonly RobotTradeMarker[];
   mainHistoryStatus?: "loading" | "ready" | "stale" | "unavailable";
   editorMode?: boolean;
   /** Read-only source geometry; only supplied from a verified signal snapshot. */
@@ -712,9 +715,9 @@ export function ChartPanel({
     };
   }, [renderTick]);
   const visibleRobotMarkers = useMemo(
-    () => editorMode ? [] : visibleRobotTradeMarkers(
-      readOnly ? robotTradeMarkers : mainTradeMarkers, candles, timeframe),
-    [editorMode, readOnly, robotTradeMarkers, mainTradeMarkers, candles, timeframe],
+    () => visibleRobotTradeMarkers(
+      editorMode ? editorTradeMarkers : readOnly ? robotTradeMarkers : mainTradeMarkers, candles, timeframe),
+    [editorMode, readOnly, editorTradeMarkers, robotTradeMarkers, mainTradeMarkers, candles, timeframe],
   );
   const robotMarkerShapes = visibleRobotMarkers.flatMap((marker, index) => {
     const x = coordinates.logicalToX(marker.logical);
@@ -1353,8 +1356,15 @@ export function ChartPanel({
               : mainHistoryStatus === "stale" ? "MAIN: сохранённые исполнения, обновление недоступно" : "MAIN: исполнения недоступны"}
           </output>
         )}
+        {editorMode && editorTradeMarkers.length > 0 && (
+          <output aria-live="polite" style={{ position: "absolute", left: 4, bottom: 32,
+            zIndex: 5, fontSize: 10, color: "#8996a3", background: "var(--chart-bg)", pointerEvents: "none" }}>
+            Исполнения PAPER на загруженных свечах: {visibleRobotMarkers.length}/{editorTradeMarkers.length}.
+            {visibleRobotMarkers.length < editorTradeMarkers.length ? " Добавьте следующие свечи." : ""}
+          </output>
+        )}
         {robotMarkerShapes.length > 0 ? (
-          <svg className="robot-execution-marker-layer" aria-label={readOnly ? "Маркеры исполнений робота" : "Маркеры исполнений MAIN"}
+          <svg className="robot-execution-marker-layer" aria-label={editorMode ? "Исторические исполнения PAPER" : readOnly ? "Маркеры исполнений робота" : "Маркеры исполнений MAIN"}
             aria-hidden="true" viewBox={`0 0 ${hostRef.current?.clientWidth ?? 1} ${hostRef.current?.clientHeight ?? 1}`}
             preserveAspectRatio="none">
             {robotMarkerShapes}

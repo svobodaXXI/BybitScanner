@@ -33,6 +33,7 @@ import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReview
 import type { Candle } from "../contracts/marketData";
 import type { PaperOpenPosition } from "../contracts/trading";
 import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
+import { editorEpisodeTradeMarkers } from "../replay/paperEpisodeFacts";
 import { useMainExecutionHistory } from "../accountWorkspace/manualMainReadProjection";
 import { parseRobotPositionOrigin, type RobotPositionOrigin } from "../autopilot/robotPositionOrigin";
 import { useRobotSignalGeometry } from "../autopilot/useRobotSignalGeometry";
@@ -287,6 +288,33 @@ export function App() {
     void load();
     return () => controller.abort();
   }, [launchLink]);
+  const [editorEpisodeReceipt, setEditorEpisodeReceipt] = useState<{
+    launch: SignalWorkspaceLink; snapshotRevision: string; markers: RobotTradeMarker[] | null;
+  } | null>(null);
+  const editorEpisodeSnapshot = frozenSignal?.snapshotRevision;
+  useEffect(() => {
+    const link = launchLink;
+    setEditorEpisodeReceipt(null);
+    if (link?.mode !== "EDITOR" || !link.signalId || !link.episode || !editorEpisodeSnapshot) return;
+    const controller = new AbortController();
+    const { episodeId, revision } = link.episode;
+    void (async () => {
+      let markers: RobotTradeMarker[] | null = null;
+      try {
+        const response = await fetch(marketApiRoutes.diaryEpisodeFacts("paper", "ROBOT", episodeId, revision),
+          { cache: "no-store", credentials: "same-origin", signal: controller.signal });
+        if (response.ok) markers = editorEpisodeTradeMarkers(await response.json(), {
+          episodeId, revision, symbol: link.symbol, signalId: link.signalId!,
+          snapshotRevision: editorEpisodeSnapshot,
+        });
+      } catch { /* No inferred executions or fallback to the selected account. */ }
+      if (!controller.signal.aborted)
+        setEditorEpisodeReceipt({ launch: link, snapshotRevision: editorEpisodeSnapshot, markers });
+    })();
+    return () => controller.abort();
+  }, [launchLink, editorEpisodeSnapshot]);
+  const editorEpisode = editorEpisodeReceipt?.launch === launchLink &&
+    editorEpisodeReceipt.snapshotRevision === editorEpisodeSnapshot ? editorEpisodeReceipt : null;
   const [accountOpen, setAccountOpen] = useState(false);
   const [marketSidePanelOpen, setMarketSidePanelOpen] = useState(true);
   const [domCompression, setDomCompression] = useState(3);
@@ -1670,6 +1698,14 @@ export function App() {
                 : "Линии исходного сигнала вне текущих свечей или таймфрейм не совпадает."}
         </output>
       ) : null}
+      {mode === "EDITOR" && launchLink?.episode && (
+        <output role="status" aria-live="polite">
+          {editorEpisode?.markers ? "Подтверждены фактические исполнения PAPER: " + editorEpisode.markers.length
+            : editorEpisode || frozenGeometryStatus === "unavailable"
+              ? "Исполнения не подтверждены. Откройте сделку заново из Статистики."
+              : "Проверяю связь исполнений с исходным сигналом…"}
+        </output>
+      )}
       {mode === "EDITOR" && showCurrentEditorChart && frozenSignal && (
         <div className="editor-current-chart-overlay" role="dialog"
           aria-modal="true" aria-label="Актуальный график">
@@ -1951,6 +1987,7 @@ export function App() {
           onTakeDelete={() => deleteProtection("TAKE")}
           averageEntryPrice={mainChartAccountId !== null ? mainChartPosition?.averageEntry ?? null
             : mode === "TERMINAL" && protectionPositionSide !== "Flat" || mode === "AUTOPILOT" && robotPosition ? protectionAverageEntry : null}
+          editorTradeMarkers={mode === "EDITOR" && frozenSignal ? editorEpisode?.markers ?? [] : []}
           mainTradeMarkers={mainChartAccountId !== null ? mainExecutionHistory.markers : []}
           mainHistoryStatus={mainChartAccountId !== null ? mainExecutionHistory.status : undefined}
           readOnly={mode === "AUTOPILOT"}
