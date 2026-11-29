@@ -117,7 +117,17 @@ def observe(fetch=_get) -> dict:
     }
     uncertain = (count is None or any(result[k] == "UNKNOWN" for k in
                  ("backend_build_sha", "robot", "recovery", "scanner", "autopilot")))
-    incident = (result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
+    # Startup admission is independent of the displayed runtime mode. A
+    # running PAPER_AUTO configuration must not hide a negative readiness
+    # flag. This is only startup readiness, not per-candidate admission.
+    expected_admission = (result["robot"] == "ROBOT_RUNNING"
+                          and result["recovery"] == "READY"
+                          and result["autopilot"] == "PAPER_AUTO")
+    admission_ready = health.get("robot_admission_ready")
+    if expected_admission and type(admission_ready) is not bool:
+        uncertain = True
+    incident = ((expected_admission and admission_ready is False)
+                or result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
                 or (count is not None and count > 0 and protection != "REPORTED_COVERED")
                 or result["telegram"] == "UNAVAILABLE")
     # A known incident remains actionable even if another source is unknown.
