@@ -119,6 +119,42 @@ def test_known_incident_not_masked_by_independent_unknown(incident, unknown_endp
         assert result["coverage"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("flag,expected", [
+    (True, "OBSERVED"),
+    (False, "ATTENTION"),
+    (None, "UNKNOWN"),
+    ("false", "UNKNOWN"),
+    (0, "UNKNOWN"),
+])
+def test_running_paper_auto_observes_startup_admission_flag(flag, expected):
+    source = status_payload(positions=0, robot="READY")
+    source[BACKEND + "/api/scanner/status"]["mode"] = "SCANNER_RUNNING"
+    source[BACKEND + "/api/robot/autopilot"]["mode"] = "PAPER_AUTO"
+    if flag is not None:
+        source[BACKEND + "/api/health"]["robot_admission_ready"] = flag
+    result = observe(lambda url: source[url])
+    assert result["assessment"] == expected
+    assert result["recovery"] == "READY"
+    assert result["autopilot"] == "PAPER_AUTO"
+    assert result["position_count"] == 0
+    from tools.github_status_reporter import _safe_snapshot
+    assert _safe_snapshot(result) == result
+    assert "robot_admission_ready" not in result
+
+
+def test_admission_flag_does_not_override_other_incident_or_idle_modes():
+    source = status_payload(positions=0, robot="READY")
+    source[BACKEND + "/api/health"]["robot_admission_ready"] = False
+    assert observe(lambda url: source[url])["assessment"] == "OBSERVED"
+    source[BACKEND + "/api/robot/autopilot"]["mode"] = "PAPER_AUTO"
+    source[BACKEND + "/api/robot/state"]["mode"] = "ROBOT_STOPPED"
+    assert observe(lambda url: source[url])["assessment"] == "OBSERVED"
+    source[BACKEND + "/api/robot/state"]["mode"] = "ROBOT_RUNNING"
+    source[BACKEND + "/api/health"].pop("robot_admission_ready")
+    source.pop(TELEGRAM + "/health")
+    assert observe(lambda url: source[url])["assessment"] == "ATTENTION"
+
+
 def test_malformed_positions_never_imply_flat_or_lose_backend_identity():
     source = status_payload(robot="READY")
     source[BACKEND + "/api/open-positions"] = {"positions": [{}]}
