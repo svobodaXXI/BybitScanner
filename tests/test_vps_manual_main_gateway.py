@@ -57,6 +57,7 @@ def _site(tmp_path: Path, *, content: str | None = None, claim_source: bool = Fa
             gateway.BRIDGE_CLAIM_BLOCK, "", 1,
         )
     )
+    (source.parent / "auth_server.py").write_bytes(Path("deploy/terminal_ingress/auth_server.py").read_bytes())
     unit_source = root / "deploy/systemd" / gateway.UNIT
     unit_source.parent.mkdir(parents=True)
     unit_source.write_text(Path("deploy/systemd", gateway.UNIT).read_text())
@@ -412,6 +413,12 @@ def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
         return SimpleNamespace(returncode=0, stdout="")
 
     def open_url(url, **_kwargs):
+        if url.startswith("http://127.0.0.1:8081/login?"):
+            from deploy.terminal_ingress.auth_server import LOGIN_HTML
+            class Login(_GatewayHealth):
+                def read(self, *_args):
+                    return LOGIN_HTML.encode()
+            return Login()
         if url == "http://127.0.0.1:8771/api/manual-main/health":
             return _GatewayHealth()
         if url == "http://127.0.0.1:8081/api/manual-main/health":
@@ -506,3 +513,41 @@ def test_main_gateway_warmup_rechecks_health_without_restarting(tmp_path, monkey
     assert health_checks == [2]
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
     assert calls.count(("systemctl", "reload", "nginx")) == 1
+
+
+def test_stale_auth_login_cannot_complete_gateway_release(tmp_path):
+    from deploy.terminal_ingress.auth_server import LOGIN_HTML
+    params, _site_path, _original, calls = _gateway_deploy_fixture(tmp_path)
+    real_open = params["open_url"]
+    stale = LOGIN_HTML.replace(
+        '["EDITOR","TERMINAL","AUTOPILOT"]', '["EDITOR","TERMINAL"]',
+    )
+    assert stale != LOGIN_HTML
+
+    class StaleLogin(_GatewayHealth):
+        def read(self, *_args):
+            return stale.encode()
+
+    def open_url(url, **kwargs):
+        if url.startswith("http://127.0.0.1:8081/login?"):
+            return StaleLogin()
+        return real_open(url, **kwargs)
+
+    params["open_url"] = open_url
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_login_stale_or_mismatched"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+    assert not any("paper-backend" in " ".join(call) for call in calls)
+
+
+def test_unavailable_login_is_not_ready(tmp_path):
+    from urllib.error import URLError
+    params, _site_path, _original, _calls = _gateway_deploy_fixture(tmp_path)
+    real_open = params["open_url"]
+    def open_url(url, **kwargs):
+        if url.startswith("http://127.0.0.1:8081/login?"):
+            raise URLError("unavailable")
+        return real_open(url, **kwargs)
+    params["open_url"] = open_url
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_login_probe_unavailable"):
+        gateway.prepare_gateway("a" * 40, **params)
