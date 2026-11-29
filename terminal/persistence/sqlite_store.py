@@ -4882,6 +4882,48 @@ class SQLiteStore:
         rows.sort(key=lambda row: (row["evaluated_at_ms"], row["decision_id"]))
         return tuple(_robot_auto_decision_from_row(row) for row in rows)
 
+    def summarize_recent_robot_auto_decisions(
+        self, trading_account_id: TradingAccountId, *, since_ms: int,
+        until_ms: int, limit: int = 1000,
+    ) -> dict[str, object]:
+        """Bounded observation, never an admission input or a full audit count.
+
+        Use the account/time index and read only small audit headers, not
+        facts_json or complete decision records. The half-open interval is
+        [since_ms, until_ms). When truncated, counts describe only the latest
+        sampled rows; callers must not interpret them as interval totals.
+        """
+        self._assert_owner()
+        if (trading_account_id.value != "paper"
+                or type(since_ms) is not int or type(until_ms) is not int
+                or not 0 <= since_ms < until_ms <= 2**63 - 1
+                or until_ms - since_ms > 86_400_000
+                or type(limit) is not int or not 1 <= limit <= 2000):
+            raise ValueError("invalid bounded PAPER admission observation")
+        rows = self._connection.execute(
+            """SELECT evaluated_at_ms, mode, outcome, reason_code
+               FROM robot_auto_decisions
+               WHERE trading_account_id=? AND evaluated_at_ms>=? AND evaluated_at_ms<?
+               ORDER BY evaluated_at_ms DESC, decision_id DESC LIMIT ?""",
+            (trading_account_id.value, since_ms, until_ms, limit + 1),
+        ).fetchall()
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        counts: dict[tuple[str, str, str], int] = {}
+        for row in rows:
+            key = (row["mode"], row["outcome"], row["reason_code"])
+            counts[key] = counts.get(key, 0) + 1
+        return {
+            "since_ms": since_ms, "until_ms": until_ms,
+            "sample_count": len(rows), "truncated": truncated,
+            "oldest_sample_ms": rows[-1]["evaluated_at_ms"] if rows else None,
+            "latest_sample_ms": rows[0]["evaluated_at_ms"] if rows else None,
+            "counts": [
+                {"mode": mode, "outcome": outcome, "reason_code": reason, "count": count}
+                for (mode, outcome, reason), count in sorted(counts.items())
+            ],
+        }
+
     def count_robot_auto_decisions(self, trading_account_id: TradingAccountId) -> int:
         self._assert_owner()
         return int(self._connection.execute(
