@@ -453,7 +453,7 @@ it("shows only verified saved Box plan after its decision, without converting pl
   })]);
   const sourceId = "source-original:" + "e".repeat(24);
   const archived = {
-    ...originalArchive, signal_id: sourceId, sent_at_ms: t + 650000,
+    ...originalArchive, signal_id: sourceId, sent_at_ms: t + 601000,
     linkage_basis: "EXACT_BOX_PLAN_HANDLE_ORIGINAL_ARCHIVE",
     snapshot: {
       ...originalArchive.snapshot, signal_id: sourceId, timeframe: "5",
@@ -473,6 +473,10 @@ it("shows only verified saved Box plan after its decision, without converting pl
     box_plan_geometry: {...box, original_geometry: {...archived, sent_at_ms: box.decision_time_ms - 1}} });
   expect(wrong.box_plan_geometry?.original_geometry).toBeUndefined();
   expect(wrong.execution_allocations).toEqual(facts.execution_allocations);
+  const future = parsePaperEpisodeFacts({ ...source, setup_context: d2,
+    box_plan_geometry: {...box, original_geometry: {...archived, sent_at_ms: source.opened_at_ms + 1}} });
+  expect(future.box_plan_geometry?.original_geometry).toBeUndefined();
+  expect(future.execution_allocations).toEqual(facts.execution_allocations);
   const contradictory = parsePaperEpisodeFacts({ ...source, setup_context: d2,
     box_plan_geometry: {...box, fibonacci: {...box.fibonacci, f1618: "92"}} });
   expect(visiblePaperFibonacci(contradictory, overlay, box.decision_time_ms)).toEqual([]);
