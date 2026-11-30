@@ -382,31 +382,29 @@ is separately queued and not yet implemented.
 
 ## Permanent Scanner 5m → 1m per-symbol workflow — OWNER RULE (2026-09-23)
 
-For **each eligible symbol**, the Scanner must process its **5-minute candles
-first, then immediately its 1-minute candles**, before moving to the next
-symbol. Run **every integrated Scanner pattern** on both intervals and deliver
-each genuinely constructed formation in the ordinary Telegram signal feed
-with its actual chart, clearly labeled `5м` or `1м`. A pattern must not be
-silently excluded on 1m because its old path assumed 5m. Keep each
-(symbol, timeframe, pattern, formation identity) independent in candidate
-selection, closed-candle source-time anchors, signal memory, deduplication,
-notifications and charts: a 1m result must not overwrite/suppress a 5m
-result or vice versa. If one interval fails, record it and continue to the
-other and the next symbol without fabricating a signal.
+**Owner update 2026-11-30 — M5 primary discovery only.** The historical
+heading is retained for existing links. The earlier instruction to discover
+and publish new formations on both M5 and M1 is superseded.
 
-This is a **permanent desired Scanner behavior**, not a claim that the
-current runtime already does it. Its implementation belongs **after the
-ongoing Ikigai Box card simplification (including approximately 40% narrower
-candlesticks) and before the queued geometry repairs**. Do not interrupt
-that card task or start the full Scanner pass merely to document the rule.
-After implementation, owner acceptance requires one full real eligible-symbol
-Scanner pass showing the ordered 5m→1m coverage and Telegram charts for all
-integrated patterns. Keep existing Robot/PAPER/LIVE risk and protective state unchanged. Owner update
-2026-09-26: supported executable Wedge signals on both 1m and 5m must retain
-the owner Robot action; explicit 1m Scanner analysis is no longer
-observational-only merely because its timeframe was passed explicitly.
-Admission remains fail-closed at the normal Robot boundary, and this does not
-authorize unsupported patterns or LIVE trading.
+For each eligible symbol, the normal Scanner searches every enabled integrated
+pattern on M5 only. Do not run an independent M1 pattern-discovery pass,
+publish new M1 Scanner signals or produce new M1 Scanner candidates. Keep
+minute candles available for auxiliary analysis (including M5 MIRROR retest
+disambiguation), Robot position management, protection, historical replay,
+manual inspection and existing candidate/history identities. Do not delete,
+rewrite or reclassify historical M1 records or change execution, risk,
+admission, STOP/TAKE or PAPER/LIVE authority.
+
+A symbol is complete only after its M5 discovery and applicable MIRROR
+processing finish. Progress counts one primary timeframe per symbol;
+historical dual-timeframe snapshots remain readable as historical evidence.
+Missing auxiliary candles must never fabricate a retest or block unrelated
+M5 discovery. Continue to the next symbol after a recoverable error.
+
+Owner acceptance requires a real Scanner pass with M5-only new signal
+discovery, correct progress and preserved auxiliary/Robot behavior. CI does
+not substitute for owner acceptance. Merge and protected runtime release
+remain separate under the existing authority gates.
 
 ## Current mandatory task sequence — OWNER UPDATE (2026-09-23)
 
