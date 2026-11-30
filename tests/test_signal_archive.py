@@ -1,7 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +49,112 @@ class SignalArchiveTests(unittest.TestCase):
         original = signal_archive.load_original_signal(["cand-1"], directory=self.dir)
         self.assertEqual(original["text"], "first")
         self.assertEqual(Path(original["image_path"]).read_bytes(), PNG_A)
+
+    def test_exact_source_reuses_inode_but_preserves_independent_geometry_and_metadata(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        source = build_wedge_geometry_snapshot(
+            "source", "BTCUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        self.assertIsNotNone(source)
+        duplicate = {**source, "signal_id": "candidate"}
+        self.assertTrue(self._record(
+            "source", symbol="BTCUSDT", text="original", geometry_snapshot=source,
+        ))
+        self.assertTrue(self._record(
+            "candidate", symbol="BTCUSDT", text="candidate", geometry_snapshot=duplicate,
+            reuse_image_from="source", source_formation_ids=["source"],
+        ))
+        first = signal_archive.load_original_signal(["source"], directory=self.dir)
+        second = signal_archive.load_original_signal(["candidate"], directory=self.dir)
+        first_path, second_path = Path(first["image_path"]), Path(second["image_path"])
+        self.assertNotEqual(first_path, second_path)
+        self.assertTrue(first_path.samefile(second_path))
+        self.assertEqual(second["source_formation_ids"], ["source"])
+        self.assertEqual((first["text"], second["text"]), ("original", "candidate"))
+        self.assertEqual(signal_archive.load_frozen_signal_geometry("source", directory=self.dir), source)
+        self.assertEqual(signal_archive.load_frozen_signal_geometry("candidate", directory=self.dir), duplicate)
+        self.assertTrue(self._record("candidate", image=PNG_B, text="retry"))
+        self.assertEqual(first_path.read_bytes(), PNG_A)
+        self.assertEqual(second_path.read_bytes(), PNG_A)
+        # Losing one directory entry does not remove the other.
+        second_path.unlink()
+        self.assertEqual(first_path.read_bytes(), PNG_A)
+        self.assertIsNone(signal_archive.load_original_signal(["candidate"], directory=self.dir))
+
+    def test_wrong_bytes_missing_or_corrupt_source_fall_back_to_independent_copy(self):
+        self.assertTrue(self._record("source", image=PNG_A))
+        first = signal_archive.load_original_signal(["source"], directory=self.dir)
+        source_path = Path(first["image_path"])
+        for identity, reuse in (("mismatch", "source"), ("missing", "unknown")):
+            with self.subTest(identity=identity):
+                self.assertTrue(self._record(identity, image=PNG_B, reuse_image_from=reuse))
+                original = signal_archive.load_original_signal([identity], directory=self.dir)
+                path = Path(original["image_path"])
+                self.assertEqual(path.read_bytes(), PNG_B)
+                self.assertFalse(path.samefile(source_path))
+        source_path.write_bytes(PNG_B)
+        self.assertTrue(self._record("corrupt", image=PNG_A, reuse_image_from="source"))
+        new = signal_archive.load_original_signal(["corrupt"], directory=self.dir)
+        self.assertEqual(Path(new["image_path"]).read_bytes(), PNG_A)
+        self.assertFalse(Path(new["image_path"]).samefile(source_path))
+        self.assertIsNone(signal_archive.load_original_signal(["source"], directory=self.dir))
+
+    def test_link_failure_falls_back_without_modifying_source(self):
+        self.assertTrue(self._record("source"))
+        original = signal_archive.load_original_signal(["source"], directory=self.dir)
+        with patch.object(signal_archive.os, "link", side_effect=OSError("unsupported")):
+            self.assertTrue(self._record("candidate", reuse_image_from="source"))
+        duplicate = signal_archive.load_original_signal(["candidate"], directory=self.dir)
+        self.assertEqual(Path(duplicate["image_path"]).read_bytes(), PNG_A)
+        self.assertFalse(Path(duplicate["image_path"]).samefile(original["image_path"]))
+        self.assertEqual(Path(original["image_path"]).read_bytes(), PNG_A)
+
+    def test_shared_corruption_fails_closed_for_each_logical_id(self):
+        self.assertTrue(self._record("source"))
+        self.assertTrue(self._record("candidate", reuse_image_from="source"))
+        first = signal_archive.load_original_signal(["source"], directory=self.dir)
+        Path(first["image_path"]).write_bytes(PNG_B)
+        for identity in ("source", "candidate"):
+            self.assertIsNone(signal_archive.load_original_signal([identity], directory=self.dir))
+
+    def test_regular_copy_backup_restores_each_id_without_preserving_hardlinks(self):
+        source = self.dir / "active"
+        backup = self.dir / "restored"
+        self.assertTrue(self._record("source", directory=source))
+        self.assertTrue(self._record("candidate", directory=source, reuse_image_from="source"))
+        shutil.copytree(source, backup)
+        for identity in ("source", "candidate"):
+            original = signal_archive.load_original_signal([identity], directory=backup)
+            self.assertIsNotNone(original)
+            self.assertEqual(Path(original["image_path"]).read_bytes(), PNG_A)
+
+    def test_reuse_never_links_across_archive_roots(self):
+        other = self.dir / "legacy"
+        self.assertTrue(self._record("source", directory=other))
+        self.assertTrue(self._record("candidate", reuse_image_from="source"))
+        first = signal_archive.load_original_signal(["source"], directory=other)
+        second = signal_archive.load_original_signal(["candidate"], directory=self.dir)
+        self.assertFalse(Path(first["image_path"]).samefile(second["image_path"]))
+
+    def test_concurrent_same_key_keeps_one_consistent_original(self):
+        barrier = Barrier(2)
+
+        def write(image, text):
+            barrier.wait(timeout=5)
+            return self._record("same", image=image, text=text)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(write, PNG_A, "first")
+            two = pool.submit(write, PNG_B, "second")
+            self.assertTrue(one.result(timeout=5))
+            self.assertTrue(two.result(timeout=5))
+        original = signal_archive.load_original_signal(["same"], directory=self.dir)
+        self.assertIsNotNone(original)
+        self.assertEqual(Path(original["image_path"]).read_bytes(),
+                         {"first": PNG_A, "second": PNG_B}[original["text"]])
+        self.assertEqual(list(self.dir.glob(".archive-tmp-*")), [])
 
     def test_several_signals_of_one_ticker_are_distinguished_by_exact_candidate_id(self):
         self._record("cand-old", image=PNG_A, text="old signal")
