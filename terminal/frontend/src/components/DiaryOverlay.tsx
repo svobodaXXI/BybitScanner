@@ -539,7 +539,7 @@ function verifiedRobotSignal(
       ? { mirrorOriginLabel: signal.mirror_origin_label,
           ...(typeof signal.mirror_role_label === "string" && signal.mirror_role_label.length <= 256
             ? { mirrorRoleLabel: signal.mirror_role_label } : {}),
-          ...(["Горизонтальная граница", "Наклонная граница"].includes(String(signal.mirror_boundary_type_label))
+          ...((signal.mirror_boundary_type_label === "Горизонтальная граница" || signal.mirror_boundary_type_label === "Наклонная граница")
             ? { mirrorBoundaryTypeLabel: signal.mirror_boundary_type_label as string } : {}) }
       : {}),
   };
