@@ -276,5 +276,34 @@ class OrcaStrictContactCase(unittest.TestCase):
         self.assertIsNone(g["pair_metrics"].get("strict_wick_exception_index"))
         self.assertEqual(evaluate_strict_wedge_wicks(g["upper_line"], frame, "upper", 186, 198), [])
 
+    def test_recovery_contact_is_causal_and_strict_side_only(self):
+        from geometry.wedge_boundaries import build_strict_wedge_support_lines, strict_support_pair_allowed
+        def recovered(cutoff):
+            frame = self.frame.iloc[:cutoff + 1].copy()
+            highs, lows = find_pivots(frame.copy())
+            upper, lower = build_strict_wedge_support_lines(
+                highs, lows, filter_candidates(build_candidate_lines(highs)),
+                filter_candidates(build_candidate_lines(lows)), self.frame, cutoff)
+            return [c for c in upper if c.get("strict_wedge_same_swing_contact") == 182
+                    and c["anchor_index"] == 116]
+        self.assertEqual(recovered(184), [])
+        matches = recovered(198)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["second_index"], 182)
+        self.assertFalse(strict_support_pair_allowed(matches[0], {"line": {"slope": 1}}))
+        self.assertFalse(strict_support_pair_allowed(matches[0], {"triangle_only": True,
+                                                                  "line": {"slope": -1}}))
+
+    def test_same_swing_contact_mirrors_and_rejects_other_swings(self):
+        from geometry.wedge_boundaries import _same_swing_outer_contacts
+        points = [{"index": 10, "price": 100.0}, {"index": 14, "price": 100.1},
+                  {"index": 18, "price": 99.9}, {"index": 22, "price": 100.0}]
+        local = [points[0]]
+        self.assertEqual(list(_same_swing_outer_contacts(points, local, [], "upper")), [points[1]])
+        self.assertEqual(list(_same_swing_outer_contacts(points, local, [{"index": 12}], "upper")), [])
+        mirrored = [{**p, "price": 200.0 - p["price"]} for p in points]
+        self.assertEqual(list(_same_swing_outer_contacts(mirrored, mirrored[:1], [], "lower")),
+                         [mirrored[1]])
+
 if __name__ == "__main__":
     unittest.main()
