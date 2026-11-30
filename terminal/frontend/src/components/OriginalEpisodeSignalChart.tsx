@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  CandlestickSeries, ColorType, CrosshairMode, LineSeries, createChart,
+  CandlestickSeries, ColorType, CrosshairMode, createChart,
   type IChartApi, type ISeriesApi, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
-import { fibonacciPrices } from "../chart/drawingModel";
+import { DrawingOverlay } from "../chart/DrawingOverlay";
+import type { DrawingObject } from "../chart/drawingModel";
+import { projectArchivedBoundary, type ArchivedBoundary } from "../chart/archivedBoundaryDrawings";
 import { tradeTrianglePoints, tradeMarkerPaint } from "../chart/robotTradeMarkers";
 import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
 import type { ChartTimeframe } from "../marketData/timeframes";
@@ -15,7 +17,7 @@ import type { ChartTimeframe } from "../marketData/timeframes";
  */
 type Bar = { open_time_ms: number; open: number; high: number; low: number; close: number };
 type Anchor = { bar_open_time_ms: number; price: number };
-type Boundary = { boundary_id: string; kind: "ray" | "segment" | "horizontal" | "horizontal-ray" | "fibonacci"; anchors: Anchor[] };
+type Boundary = ArchivedBoundary & { anchors: Anchor[] };
 type FrozenSignal = { signal_id: string; symbol: string; timeframe: string; bars: Bar[]; boundaries: Boundary[] };
 type OriginalEvidence = { snapshot: FrozenSignal; revision: string; intervalMs: number };
 
@@ -187,65 +189,24 @@ function timeframeLabel(frame: string): string {
 
 const utc = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp;
 
-/** Draw immutable source geometry only over genuine, loaded candle timestamps.
- * Distant anchors must never add whitespace to the chart's time scale.
- * A higher timeframe may have fewer than two supporting candles: omit that
- * projected segment rather than invent candles or distort the source rays.
+/** Shared locked primitives on genuine loaded native candle times.
+ * Alternate timeframes remain market context; the caller controls this gate.
  */
-export function visibleOriginalBoundarySegments(
+export function visibleOriginalBoundaryDrawings(
   boundaries: readonly Boundary[], bars: readonly Bar[],
-): Array<{ boundaryId: string; points: Array<{ time: UTCTimestamp; value: number }> }> {
-  if (bars.length < 2) return [];
-  const first = bars[0].open_time_ms;
-  const last = bars[bars.length - 1].open_time_ms;
-  const projected: Array<{ boundaryId: string; points: Array<{ time: UTCTimestamp; value: number }> }> = [];
-  for (const boundary of boundaries) {
-    const a = boundary.anchors[0];
-    const b = boundary.anchors[1];
-    if (!a) continue;
-    if (boundary.kind === "fibonacci") {
-      if (!b) continue;
-      // Exact original A/B prices and the terminal's native Fib coefficients.
-      // Project as horizontal source levels, never as a diagonal price trend.
-      const supported = bars.filter(bar => bar.open_time_ms >= b.bar_open_time_ms);
-      if (supported.length < 2) continue;
-      for (const level of fibonacciPrices(a.price, b.price)) {
-        if (!Number.isFinite(level.price) || level.price <= 0) continue;
-        projected.push({
-          boundaryId: `${boundary.boundary_id}:${level.level}`,
-          points: [
-            { time: utc(supported[0].open_time_ms), value: level.price },
-            { time: utc(supported[supported.length - 1].open_time_ms), value: level.price },
-          ],
-        });
-      }
-      continue;
-    }
-    const start = boundary.kind === "horizontal" ? first : a.bar_open_time_ms;
-    const end = boundary.kind === "segment" ? b?.bar_open_time_ms : last;
-    if (end == null || end <= start) continue;
-    const supported = bars.filter(bar => bar.open_time_ms >= start && bar.open_time_ms <= end);
-    if (supported.length < 2) continue;
-    const priceAt = (time: number) => b
-      ? a.price + (b.price - a.price) * (time - a.bar_open_time_ms)
-        / (b.bar_open_time_ms - a.bar_open_time_ms)
-      : a.price;
-    const begin = supported[0].open_time_ms;
-    const finish = supported[supported.length - 1].open_time_ms;
-    const values = [priceAt(begin), priceAt(finish)];
-    if (values.every(value => Number.isFinite(value) && value > 0)) {
-      projected.push({
-        boundaryId: boundary.boundary_id,
-        points: [
-          { time: utc(begin), value: values[0] },
-          { time: utc(finish), value: values[1] },
-        ],
-      });
-    }
-  }
-  return projected;
+): DrawingObject[] {
+  const times = bars.map(bar => bar.open_time_ms);
+  return boundaries.flatMap(boundary => {
+    const drawing = projectArchivedBoundary(boundary, times, time => time,
+      "diary-original:" + boundary.boundary_id);
+    // Retain the previous Statistics positive-price guard.
+    return drawing && drawing.anchors.every(anchor => anchor.price > 0) ? [drawing] : [];
+  });
 }
 
+const noDrawingAction = () => {};
+
+/** Read-only overlay never receives editable objects or commits. */
 /** Same lightweight-charts engine / Moscow axis as Terminal, but without orders or drawing tools. */
 function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true, chartLabel, marketScope }: {
   original: OriginalEvidence | null; bars: readonly Bar[]; frame: string;
@@ -255,11 +216,12 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<IChartApi | null>(null);
   const series = useRef<ISeriesApi<"Candlestick", Time> | null>(null);
-  const overlays = useRef<Array<ISeriesApi<"Line", Time>>>([]);
   const previousFrame = useRef<string | null>(null);
   const focusedExecutions = useRef(false);
   const [markerCount, setMarkerCount] = useState(0);
-  const [visibleLines, setVisibleLines] = useState(0);
+  const referenceDrawings = useMemo(() => showGeometry && original
+    ? visibleOriginalBoundaryDrawings(original.snapshot.boundaries, bars) : [],
+    [original, bars, showGeometry]);
   const [fullscreen, setFullscreen] = useState(false);
   const closeButton = useRef<HTMLButtonElement>(null);
   const fillMarkers = useRef<Array<{
@@ -331,7 +293,6 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       resize?.disconnect();
       chart.unsubscribeCrosshairMove(onViewportChange);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onViewportChange);
-      overlays.current = [];
       series.current = null;
       api.current = null;
       previousFrame.current = null;
@@ -350,27 +311,6 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       time: utc(bar.open_time_ms),
       open: bar.open, high: bar.high, low: bar.low, close: bar.close,
     })));
-    for (const overlay of overlays.current) chart.removeSeries(overlay);
-    overlays.current = [];
-    const addOverlay = (points: Array<{ time: UTCTimestamp; value: number }>, color: string) => {
-      if (!points.length) return;
-      const line = chart.addSeries(LineSeries, {
-        color, lineWidth: 2, lineVisible: true,
-        pointMarkersVisible: false, lastValueVisible: false,
-        priceLineVisible: false,
-        // Source projections and execution markers cannot set the candle scale.
-        autoscaleInfoProvider: () => null,
-      });
-      line.setData(points);
-      overlays.current.push(line);
-    };
-    // Only the native source interval has sufficient temporal resolution to
-    // represent the original pattern faithfully. Alternate frames are market
-    // context, not reconstructed detector geometry.
-    const lines = showGeometry && original
-      ? visibleOriginalBoundarySegments(original.snapshot.boundaries, bars) : [];
-    setVisibleLines(lines.length);
-    for (const line of lines) addOverlay(line.points, "#e1b653");
     const candleTimes = new Set(bars.map(bar => bar.open_time_ms));
     const period = frameMs(frame)!;
     const markers: typeof fillMarkers.current = [];
@@ -427,6 +367,21 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       <div className="diary-trade-chart-host">
         <div ref={host} className="diary-interactive-trade-chart" role="application"
           aria-label={chartLabel ?? "Интерактивный свечной график сделки"} />
+        {referenceDrawings.length > 0 && (
+          <div className="diary-archive-drawing-layer" aria-hidden="true">
+            <DrawingOverlay drawings={[]} referenceDrawings={referenceDrawings}
+              selectedId={null} tool="crosshair" magnet={false} candles={[]}
+              priceScaleWidth={api.current?.priceScale("right").width() ?? 64}
+              coordinates={{
+                logicalToX: time => api.current?.timeScale().timeToCoordinate(utc(time)) ?? null,
+                priceToY: price => series.current?.priceToCoordinate(price) ?? null,
+                xToLogical: () => null, yToPrice: () => null,
+              }}
+              priceFormatter={price => String(Number(price.toPrecision(10)))}
+              onCommit={noDrawingAction} onSelect={noDrawingAction}
+              onDrawingGesture={noDrawingAction} onDrawingComplete={noDrawingAction} />
+          </div>
+        )}
         <svg className="diary-chart-triangle-overlay" aria-label="Треугольные маркеры исполнений"
           role="img" aria-hidden="true">
           {triangles.map((mark, index) => <polygon key={index}
@@ -434,7 +389,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
             {...tradeMarkerPaint(mark.side, true)} />)}
         </svg>
       </div>
-      {showGeometry && visibleLines === 0 && <small role="status">
+      {showGeometry && referenceDrawings.length === 0 && <small role="status">
         Исходная геометрия недоступна на загруженных свечах; линии не дорисовываются.
       </small>}
       <div className="diary-trade-chart-controls">

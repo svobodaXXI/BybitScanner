@@ -830,7 +830,20 @@ button.diary-outcome-segment {
   min-width: 0;
 }
 
+.diary-archive-drawing-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.diary-archive-drawing-layer .drawing-overlay {
+  pointer-events: none;
+}
+
 .diary-original-signal-plot svg.diary-chart-triangle-overlay {
+  z-index: 3;
   position: absolute;
   inset: 0;
   display: block;

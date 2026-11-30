@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   OriginalEpisodeSignalChart, parseOriginalTradeSignal, parseOriginalTradeContinuation,
-  parseOriginalTradeTimeframe, visibleOriginalBoundarySegments, parseEpisodeMarketContext,
+  parseOriginalTradeTimeframe, visibleOriginalBoundaryDrawings, parseEpisodeMarketContext,
 } from "./OriginalEpisodeSignalChart";
 
 
@@ -20,6 +20,7 @@ vi.mock("lightweight-charts", () => ({
     return {
       addSeries: vi.fn(() => ({ setData: vi.fn(), priceToCoordinate: vi.fn(() => 50) })),
       removeSeries: vi.fn(), remove: vi.fn(), timeScale: () => scale,
+      priceScale: () => ({ width: () => 64 }),
       subscribeCrosshairMove: vi.fn(), unsubscribeCrosshairMove: vi.fn(),
     };
   }),
@@ -75,7 +76,8 @@ const secondPage = {
     ...bar, open_time_ms: bar.open_time_ms + 20 * interval,
   }))],
 };
-afterEach(() => { vi.unstubAllGlobals(); });
+beforeEach(() => { vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("original signal on a closed deal", () => {
   it("loads a real market candle chart without archived candidate geometry, rejecting mismatched episodes", async () => {
@@ -126,7 +128,7 @@ describe("original signal on a closed deal", () => {
     })).toBeNull(); // Would reveal a candle not yet closed at Robot entry.
   });
 
-  it("accepts exact Box Fibonacci source and renders horizontal levels, not a diagonal", () => {
+  it("passes exact Box Fibonacci anchors into the shared native drawing, not separate level series", () => {
     const box = {
       ...archived, original_pattern: "Ikigai Box",
       snapshot: {
@@ -143,17 +145,36 @@ describe("original signal on a closed deal", () => {
       ...identity, pattern: "Ikigai Box",
     });
     expect(source).not.toBeNull();
-    const lines = visibleOriginalBoundarySegments(source!.snapshot.boundaries, [
+    const drawings = visibleOriginalBoundaryDrawings(source!.snapshot.boundaries, [
       ...snapshot.bars,
       { open_time_ms: t + 2 * interval, open: 110, high: 111, low: 109, close: 110 },
     ]);
-    expect(lines).toHaveLength(11);
-    expect(lines.find(line => line.boundaryId === "box_fibonacci:1.618")?.points)
-      .toEqual([
-        { time: (t + interval) / 1000, value: 116.18 },
-        { time: (t + 2 * interval) / 1000, value: 116.18 },
-      ]);
-    expect(lines.every(line => line.points[0].value === line.points[1].value)).toBe(true);
+    expect(drawings).toEqual([expect.objectContaining({
+      id: "diary-original:box_fibonacci", type: "fibonacci", locked: true,
+      referenceStroke: "solid", referenceExtendRight: true,
+      anchors: [{ logical: t, price: 100 }, { logical: t + interval, price: 110 }],
+    })]);
+  });
+
+  it("paints archived Box bands and labels with DrawingOverlay without changing candle autoscale", async () => {
+    const ctx = {
+      setTransform: vi.fn(), clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(),
+      beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(),
+      stroke: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), setLineDash: vi.fn(),
+    };
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(ctx as never);
+    const box = { ...archived, original_pattern: "Ikigai Box", snapshot: {
+      ...snapshot, boundaries: [{ boundary_id: "box_fibonacci", kind: "fibonacci",
+        anchors: [{ bar_open_time_ms: t, price: 100 }, { bar_open_time_ms: t + interval, price: 110 }] }],
+    } };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/continuation?") ? extension : box), { status: 200 })));
+    const view = render(<OriginalEpisodeSignalChart {...props} pattern="Ikigai Box" />);
+    await waitFor(() => expect(view.container.querySelector(".diary-archive-drawing-layer canvas")).toBeInTheDocument());
+    await waitFor(() => expect(ctx.fillRect).toHaveBeenCalled());
+    expect(ctx.fillText.mock.calls.some(args => String(args[0]).startsWith("1.618  "))).toBe(true);
+    expect(ctx.stroke).toHaveBeenCalled();
+    expect(view.container.querySelector(".diary-archive-drawing-layer")).toHaveAttribute("aria-hidden", "true");
   });
 
   it("rejects public continuation gaps, wrong revisions, wrong source IDs and old windows", () => {
@@ -420,19 +441,19 @@ describe("original signal on a closed deal", () => {
     const future = Array.from({ length: 20 }, (_, index) => ({
       ...snapshot.bars[0], open_time_ms: t + (index + 5) * interval,
     }));
-    const lines = visibleOriginalBoundarySegments(snapshot.boundaries, future);
+    const lines = visibleOriginalBoundaryDrawings(snapshot.boundaries, future);
     expect(lines).toHaveLength(1);
-    expect(lines[0].boundaryId).toBe("lower-ray");
-    expect(lines[0].points.map(point => point.time)).toEqual([
-      (t + 5 * interval) / 1000, (t + 24 * interval) / 1000,
+    expect(lines[0].id).toBe("diary-original:lower-ray");
+    expect(lines[0].anchors.map(point => point.logical)).toEqual([
+      t + 5 * interval, t + 24 * interval,
     ]);
-    expect(lines[0].points[0].value).toBeCloseTo(100);
-    expect(lines[0].points[1].value).toBeCloseTo(103.8);
+    expect(lines[0].anchors[0].price).toBeCloseTo(100);
+    expect(lines[0].anchors[1].price).toBeCloseTo(103.8);
     // No original t/t+5m point may expand the 20-candle X axis.
     const oldSegment = [{
       ...snapshot.boundaries[0], kind: "segment" as const,
     }];
-    expect(visibleOriginalBoundarySegments(oldSegment, future)).toEqual([]);
+    expect(visibleOriginalBoundaryDrawings(oldSegment, future)).toEqual([]);
   });
 
   it("does not show lines in empty space when a higher timeframe has one supporting candle", () => {
@@ -440,8 +461,8 @@ describe("original signal on a closed deal", () => {
       { ...snapshot.bars[0], open_time_ms: t - 4 * interval },
       { ...snapshot.bars[0], open_time_ms: t + 4 * interval },
     ];
-    expect(visibleOriginalBoundarySegments(snapshot.boundaries, highBars)).toEqual([]);
-    expect(visibleOriginalBoundarySegments(snapshot.boundaries, snapshot.bars)[0].points)
+    expect(visibleOriginalBoundaryDrawings(snapshot.boundaries, highBars)).toEqual([]);
+    expect(visibleOriginalBoundaryDrawings(snapshot.boundaries, snapshot.bars)[0].anchors)
       .toHaveLength(2);
   });
 

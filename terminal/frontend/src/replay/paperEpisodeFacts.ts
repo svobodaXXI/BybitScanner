@@ -7,6 +7,7 @@ import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
 import { isReplayUsdtSymbol } from "./runSetup";
 import { DEFAULT_DRAWING_STYLE, fibonacciPrices, type DrawingObject } from "../chart/drawingModel";
 import { timeToDrawingLogical } from "./replayDrawingCoordinates";
+import { projectArchivedBoundary } from "../chart/archivedBoundaryDrawings";
 
 export type PaperAllocation = {
   execution_id: string;
@@ -518,7 +519,6 @@ export function visiblePaperBoundaryDrawings(
   if (!original || at < original.sent_at_ms) return [];
   const times = candles.filter(bar => bar.end_ms <= at).map(bar => bar.start_ms);
   if (times.length < 2) return [];
-  const oldest = times[0], newest = times[times.length - 1];
   const latest = visibleGeometryRevisions(facts, at).at(-1);
   const boundaries = original.boundaries.map(boundary => ({
     boundary: latest && boundary.boundary_id === latest.current_boundary.boundary_id
@@ -529,25 +529,11 @@ export function visiblePaperBoundaryDrawings(
   if (latest) boundaries.push({ boundary: latest.previous_boundary, current: false, previous: true });
   return boundaries.flatMap(({ boundary, current, previous }): DrawingObject[] => {
     if (boundary.kind === "fibonacci") return [];
-    const first = boundary.anchors[0], last = boundary.anchors.at(-1)!;
-    if (last.bar_open_time_ms > at) return [];
-    const start = boundary.kind === "horizontal" ? oldest : Math.max(oldest, first.bar_open_time_ms);
-    const end = boundary.kind === "segment" ? Math.min(newest, last.bar_open_time_ms) : newest;
-    const left = times.find(time => time >= start);
-    const right = times.slice().reverse().find(time => time <= end);
-    if (left === undefined || right === undefined || left >= right) return [];
-    const priceAt = (time: number) => boundary.anchors.length === 1 ? first.price :
-      first.price + (last.price - first.price) *
-        (time - first.bar_open_time_ms) / (last.bar_open_time_ms - first.bar_open_time_ms);
-    const anchors = (boundary.anchors.length === 1 ? [left] : [left, right])
-      .map(time => ({ logical: timeToDrawingLogical(time), price: priceAt(time) }));
-    if (anchors.some(a => !Number.isFinite(a.price))) return [];
-    return [{
-      id: "paper-original:" + boundary.boundary_id + (previous ? ":previous" : ""),
-      type: boundary.kind === "segment" ? "trend" : boundary.kind,
-      anchors, style: { color: "#d08cf0", lineWidth: 1.25 },
-      locked: true, hidden: false, referenceStroke: current ? "solid" : "dashed",
-    }];
+    if (boundary.anchors.at(-1)!.bar_open_time_ms > at) return [];
+    const drawing = projectArchivedBoundary(boundary, times, timeToDrawingLogical,
+      "paper-original:" + boundary.boundary_id + (previous ? ":previous" : ""),
+      current ? "solid" : "dashed");
+    return drawing ? [drawing] : [];
   });
 }
 
