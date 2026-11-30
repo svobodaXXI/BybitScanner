@@ -353,6 +353,99 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), original)
 
 
+    def test_active_box_archive_keeps_legacy_sample_and_stops_at_sixteen(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            output = path / "box.json"
+            box = self._record()
+            sample = {}
+            clock = [30000]
+            hub = SimpleNamespace(private_passive_wedge_snapshot=lambda _: sample)
+
+            def observer(capture_only=False):
+                return PatternFlowObserver(
+                    hub, None, path / "paper.db", capture_only=capture_only,
+                    box_capture_path=output, clock_ms=lambda: clock[0],
+                )
+
+            def prepare(i):
+                offset = i * 30000
+                box.candidate_id = f"box-robot-{i}"
+                box.approved_at_ms = box.updated_at_ms = 1000 + offset
+                clock[0] = 30000 + offset
+                topic = "orderbook.200.BTCUSDT"
+                sample.update(
+                    book_frames=tuple(
+                        (stamp + offset, {
+                            "topic": topic, "type": "snapshot" if j == 0 else "delta",
+                            "ts": stamp + offset, "cts": stamp + offset,
+                            "data": {"s": "BTCUSDT", "u": 100+j, "seq": 200+j,
+                                     "b": [[str(p), "1"] for p in range(99, 94, -1)]
+                                     if j == 0 else [],
+                                     "a": [["101", "1"]] if j == 0 else []},
+                        }) for j, stamp in enumerate(range(1100, 22101, 1000))
+                    ),
+                    tape={"generation": 3, "invalid_frames": 0, "prints": (
+                        ObservedPrint(str(i), 1500+offset, 200, "Sell",
+                                      Decimal("99"), Decimal("0.5"),
+                                      received_at_ms=1500+offset),
+                    )},
+                    subscription_acks={
+                        name: {"request_id": "id", "received_at_ms": 1050+offset,
+                               "generation": 3}
+                        for name in (topic, "publicTrade.BTCUSDT")
+                    },
+                )
+
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((box, 2),)):
+                prepare(0)
+                observer(capture_only=True)._save_box_capture(box, 2, object())
+                original = output.read_bytes()
+                active = observer()
+                for i in range(16):
+                    prepare(i)
+                    if i == 8:
+                        active = observer()  # reconstruct durable index
+                    active._save_box_capture(box, 2, object())
+                    box.state_revision += 1
+                    active._save_box_capture(box, 2, object())
+                    self.assertEqual(len(list(path.glob("box*.json"))), i+1)
+                self.assertEqual(output.read_bytes(), original)
+                files = sorted(path.glob("box*.json"))
+                before = {p.name: p.read_bytes() for p in files}
+                self.assertEqual(len(files), 16)
+                for p in files:
+                    data = json.loads(p.read_bytes())
+                    self.assertEqual(replay_passive_box(data).status, "OBSERVED_UNATTESTED")
+                self.assertEqual(len({json.loads(v)["candidate_id"] for v in before.values()}), 16)
+                self.assertLessEqual(sum(map(len, before.values())), 128 * 1024 * 1024)
+                prepare(16)
+                active._save_box_capture(box, 2, object())
+                observer()._save_box_capture(box, 2, object())
+                self.assertEqual({p.name: p.read_bytes() for p in path.glob("box*.json")}, before)
+
+    def test_active_box_archive_fails_closed_on_invalid_inventory(self):
+        from terminal.market_data.pattern_flow_observer import BOX_SAMPLE_MAX_BYTES
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            output = path / "box.json"
+            box = self._record()
+            for malformed in (True, False):
+                if malformed:
+                    output.write_bytes(b"not json")
+                else:
+                    with output.open("wb") as stream:
+                        stream.truncate(BOX_SAMPLE_MAX_BYTES + 1)
+                observer = PatternFlowObserver(
+                    _hub(_WebSocket()), None, path / "paper.db",
+                    box_capture_path=output,
+                )
+                observer._save_box_capture(box, 2, object())
+                self.assertIsNone(observer._box_capture_target(box))
+                self.assertEqual(list(path.glob("box*.json")), [output])
+
     def test_delayed_snapshot_yields_causal_replay_but_late_delta_is_rejected(self):
         from terminal.market_data.passive_box_replay import replay_passive_box
         with tempfile.TemporaryDirectory() as directory:
