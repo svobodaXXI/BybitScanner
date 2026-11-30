@@ -29,6 +29,7 @@ import mplfinance as mpf  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from geometry.chart_projection import project_index_boundary  # noqa: E402
 from geometry.ikigai_box_chart import (  # noqa: E402
     draw_fibonacci_grid, fibonacci_visual_levels, TERMINAL_LINE_COLOR,
 )
@@ -139,11 +140,13 @@ def _pattern_lines(view: PositionView, times: np.ndarray) -> list[np.ndarray]:
         if not isinstance(line, Mapping):
             continue
         try:
-            values = float(line["slope"]) * indices + float(line["intercept"])
+            slope, intercept = float(line["slope"]), float(line["intercept"])
         except (KeyError, TypeError, ValueError):
             continue
-        values = values.astype(float)
-        values[(indices < _line_start_index(geometry, line)) | (indices > apex_index)] = np.nan
+        values = project_index_boundary(
+            slope, intercept, indices,
+            start=_line_start_index(geometry, line), end=apex_index,
+        )
         if np.isfinite(values).any():
             lines.append(values)
     return lines
