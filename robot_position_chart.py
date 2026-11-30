@@ -33,6 +33,7 @@ from geometry.ikigai_box_chart import (  # noqa: E402
     draw_fibonacci_grid, fibonacci_visual_levels, TERMINAL_LINE_COLOR,
 )
 
+from mirror_event_chart import project_frozen_boundary_points  # noqa: E402
 from robot_position_view import (  # noqa: E402
     CHART_MAX_CANDLES, PositionView, format_price,
 )
@@ -154,17 +155,9 @@ def _mirror_boundary_line(view: PositionView, times: np.ndarray) -> np.ndarray |
     if not isinstance(boundary, Mapping):
         return None
     try:
-        anchor_time = int(boundary["anchor_time_ms"])
-        anchor_price = float(boundary["anchor_price"])
-        slope = float(boundary["slope_per_ms"])
-        confirmed = int(boundary["as_of_time_ms"])
-        if not all(math.isfinite(v) for v in (anchor_price, slope)):
-            return None
-        result = np.array([
-            anchor_price + slope * (int(t) - anchor_time)
-            if int(t) >= anchor_time and int(t) >= confirmed else np.nan
-            for t in times
-        ], dtype=float)
+        result = np.full(len(times), np.nan, dtype=float)
+        for index, price in project_frozen_boundary_points(boundary, times, confirmed_only=True):
+            result[index] = price
         return result if np.isfinite(result).any() else None
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
