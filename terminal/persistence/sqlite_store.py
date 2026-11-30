@@ -5534,6 +5534,98 @@ class SQLiteStore:
         if runtime is None or runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY":
             raise PersistenceError("Robot is not READY for a reentry reservation")
 
+    def prove_never_submitted_initial_reservations(
+        self, account: TradingAccountId, symbol: Symbol, *,
+        confirmed_at_ms: int, now_ms: int,
+    ) -> bool:
+        """Narrow pristine-symbol exception, not cancellation or STOP retry proof.
+
+        All earlier reservations must be immutable initial-only terminal
+        candidates, with no durable execution intent or trading history.
+        A cancelled order (even apparently zero-filled) is NOT eligible.
+        The existing admission transaction fences proof and new reservation.
+        """
+        self._require_reentry_admission_writer(account)
+        if (account.value != "paper" or type(confirmed_at_ms) is not int
+                or type(now_ms) is not int or not 0 < confirmed_at_ms <= now_ms):
+            return False
+        params = (account.value, symbol.value)
+        rows = self._connection.execute(
+            """SELECT c.first_candidate_id, c.created_at_ms, a.candidate_id,
+                      a.attempt_index, a.previous_stop_exec_id, a.reserved_at_ms
+               FROM robot_reentry_campaigns c
+               LEFT JOIN robot_reentry_attempts a
+                 ON a.trading_account_id=c.trading_account_id
+                AND a.campaign_id=c.campaign_id
+               WHERE c.trading_account_id=? AND c.symbol=?""", params,
+        ).fetchall()
+        if not rows:
+            return False
+        last_terminal = 0
+        for row in rows:
+            if (row["attempt_index"] != 1
+                    or row["candidate_id"] != row["first_candidate_id"]
+                    or row["previous_stop_exec_id"] is not None
+                    or row["reserved_at_ms"] != row["created_at_ms"]):
+                return False
+            candidate = self.get_robot_candidate(row["candidate_id"])
+            if (candidate is None or candidate.trading_account_id != account
+                    or candidate.symbol != symbol
+                    or candidate.status not in {"INVALIDATED", "EXPIRED"}
+                    or candidate.state_revision < 1
+                    or not candidate.approved_at_ms <= row["reserved_at_ms"]
+                       <= candidate.updated_at_ms < confirmed_at_ms
+                    or not isinstance(candidate.robot_state, dict)
+                    or candidate.robot_state.get("execution", {}) != {}):
+                return False
+            last_terminal = max(last_terminal, candidate.updated_at_ms)
+
+        positions = self._connection.execute(
+            """SELECT * FROM position_projections
+               WHERE trading_account_id=? AND symbol=?""", params,
+        ).fetchall()
+        if len(positions) > 1:
+            return False
+        if positions:
+            position = positions[0]
+            if (position["category"] != "linear" or position["position_idx"] != 0
+                    or position["side"] != PositionSide.FLAT.value
+                    or _load_decimal(position["quantity"]) != 0
+                    or str(position["sync_state"]).lower() != "synced"
+                    or not last_terminal <= position["updated_at_ms"] <= now_ms):
+                return False
+        else:
+            # PAPER creates projections lazily on execution/reconciliation.
+            # Missing projection is admissible ONLY for a pristine symbol:
+            # no prior PAPER mutation or reconciliation, plus the full durable
+            # journal and ownership vetoes below. Never synthesize a FLAT row.
+            if self.get_paper_state_revision(account, symbol) != 0:
+                return False
+            if self._connection.execute(
+                """SELECT 1 FROM reconciliation_checkpoints
+                   WHERE trading_account_id=? AND symbol=? LIMIT 1""", params,
+            ).fetchone():
+                return False
+
+        # Do not infer zero-fill from an absent trade row or the active-order
+        # projection. Historical commands/orders and executions also veto.
+        for table in (
+            "robot_trades", "paper_limit_orders", "trading_commands",
+            "executions", "protection_projections",
+            "paper_protection_obligations", "box_attempt_ownership",
+        ):
+            if self._connection.execute(
+                f"SELECT 1 FROM {table} WHERE trading_account_id=? AND symbol=? LIMIT 1",
+                params,
+            ).fetchone():
+                return False
+        if self._connection.execute(
+            """SELECT 1 FROM robot_candidates WHERE trading_account_id=? AND symbol=?
+               AND status IN ('APPROVED','OPEN') LIMIT 1""", params,
+        ).fetchone():
+            return False
+        return True
+
     def create_robot_reentry_campaign(
         self, *, account: TradingAccountId, campaign_id: str,
         first_candidate_id: str, frozen_thesis_sha256: str, direction: str,
