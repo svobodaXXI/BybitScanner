@@ -1518,6 +1518,7 @@ def send_mirror_notifications(symbol: str, timeframe: str, *, test_mode: bool = 
                             pattern=frozen.get("pattern") or "MIRROR", text=text,
                             image_bytes=image_bytes, source_formation_ids=source_ids,
                             source_campaign_first_id=first_id,
+                            reuse_image_from=first_id if item["kind"] == "breakout" else None,
                             geometry_snapshot=build_mirror_geometry_snapshot(source_id, frozen))
                         # PNG archival alone does not establish readable Editor
                         # geometry. Keep image-only source navigation intact.
