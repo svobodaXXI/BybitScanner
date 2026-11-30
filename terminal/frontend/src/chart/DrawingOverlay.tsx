@@ -11,6 +11,8 @@ import {
   type DrawingAnchor,
   type DrawingObject,
   type DrawingTool,
+  DEFAULT_DRAWING_STYLE,
+  FIBONACCI_BAND_COLORS,
   fibonacciBands,
   fibonacciLabel,
   fibonacciPrices,
@@ -24,13 +26,6 @@ export interface DrawingCoordinates {
   yToPrice(value: number): number | null;
 }
 const HIT_RADIUS = 12;
-const FIBONACCI_BAND_COLORS = [
-  "rgb(59 198 57 / 8%)",
-  "rgb(92 156 196 / 8%)",
-  "rgb(224 180 91 / 8%)",
-  "rgb(150 112 196 / 8%)",
-  "rgb(205 77 90 / 8%)",
-] as const;
 const fmtDuration = (seconds: number) =>
   seconds >= 3600
     ? `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`
@@ -457,7 +452,7 @@ export function DrawingOverlay({
       id: `drawing-${Date.now()}`,
       type,
       anchors: [anchor],
-      style: { color: "#e0b45b", lineWidth: 1.5 },
+      style: { ...DEFAULT_DRAWING_STYLE },
       locked: false,
       hidden: false,
     } as DrawingObject;

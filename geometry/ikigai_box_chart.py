@@ -4,6 +4,7 @@ This is the image renderer intended for Scanner/Telegram integration. It does
 not detect a new setup, place orders, or infer an unapproved four-LIMIT grid.
 """
 
+import json
 from pathlib import Path
 from math import isfinite
 
@@ -33,26 +34,19 @@ def fibonacci_chart_levels(formation):
     )
 
 
-# Mirror of the terminal Fibonacci drawing tool (the source of truth):
-#   terminal/frontend/src/chart/drawingModel.ts  -> FIBONACCI_LEVELS,
-#       fibonacciPrices (first + (second - first) * level), fibonacciBands
-#       (one band between every ADJACENT pair of levels, in level order);
-#   terminal/frontend/src/chart/DrawingOverlay.tsx -> band palette (cycled by
-#       band index), line colour and the "level  price" label form.
-# Here first = A (F0) and second = B (F1), so prices equal the frozen
-# ``formation.fibonacci_price(level)``; nothing is recalculated.
-TERMINAL_FIBONACCI_LEVELS = (
-    0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236,
+# One tracked visual definition consumed by browser DrawingOverlay and PNG.
+# Opacity differs deliberately for light/dark backgrounds; the level order,
+# band palette, and line style are identical. Formation anchors remain the
+# already validated source; no trading coefficients are changed.
+_FIBONACCI_STYLE = json.loads(
+    (Path(__file__).resolve().parents[1] / "terminal/frontend/src/chart/fibonacciStyle.json")
+    .read_text(encoding="utf-8")
 )
-TERMINAL_BAND_RGB = (
-    (59, 198, 57), (92, 156, 196), (224, 180, 91), (150, 112, 196),
-    (205, 77, 90),
-)
-# The terminal fills at 8% on a dark canvas; lifted for a white PNG.
-TERMINAL_BAND_ALPHA = 0.18
-TERMINAL_LINE_COLOR = "#e0b45b"
-TERMINAL_LINE_WIDTH = 1.5
-
+TERMINAL_FIBONACCI_LEVELS = tuple(_FIBONACCI_STYLE["levels"])
+TERMINAL_BAND_RGB = tuple(tuple(rgb) for rgb in _FIBONACCI_STYLE["bandRgb"])
+TERMINAL_BAND_ALPHA = _FIBONACCI_STYLE["bandOpacity"]["lightPng"]
+TERMINAL_LINE_COLOR = _FIBONACCI_STYLE["lineColor"]
+TERMINAL_LINE_WIDTH = _FIBONACCI_STYLE["lineWidth"]
 
 def terminal_fibonacci_levels(formation):
     """All terminal levels as (level, price) from the frozen first impulse."""

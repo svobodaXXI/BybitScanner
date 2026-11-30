@@ -6,6 +6,8 @@ import {
   originalEditableDrawings,
   deserializeDrawings,
   FIBONACCI_LEVELS,
+  FIBONACCI_BAND_COLORS,
+  DEFAULT_DRAWING_STYLE,
   fibonacciBands,
   fibonacciLabel,
   fibonacciPrices,
@@ -132,6 +134,14 @@ describe("drawing model", () => {
     expect(FIBONACCI_LEVELS).toEqual([
       0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236,
     ]);
+  });
+
+  it("retains the approved dark-canvas Fibonacci palette and line style", () => {
+    expect(FIBONACCI_BAND_COLORS).toEqual([
+      "rgb(59 198 57 / 8%)", "rgb(92 156 196 / 8%)",
+      "rgb(224 180 91 / 8%)", "rgb(150 112 196 / 8%)", "rgb(205 77 90 / 8%)",
+    ]);
+    expect(DEFAULT_DRAWING_STYLE).toEqual({ color: "#e0b45b", lineWidth: 1.5 });
   });
 
   it("calculates genuine extensions in both anchor directions", () => {

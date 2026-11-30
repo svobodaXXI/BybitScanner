@@ -11,6 +11,9 @@ from matplotlib.collections import LineCollection
 from geometry.ikigai_box import detect_ikigai_box, detect_ikigai_box_watches
 from geometry.ikigai_box_chart import (
     TERMINAL_BAND_RGB,
+    TERMINAL_BAND_ALPHA,
+    TERMINAL_LINE_COLOR,
+    TERMINAL_LINE_WIDTH,
     TERMINAL_FIBONACCI_LEVELS,
     fibonacci_band_ranges,
     fibonacci_chart_levels,
@@ -158,7 +161,7 @@ class IkigaiBoxChartTests(unittest.TestCase):
                 plt.close(observed["old_fig"])
 
     def test_fibonacci_bands_mirror_the_terminal_tool(self):
-        """Levels, prices, adjacent bands and palette follow drawingModel.ts."""
+        """Both environments consume the same tracked visual definition."""
         from matplotlib.colors import to_rgba
         from matplotlib.patches import Rectangle
 
@@ -166,6 +169,13 @@ class IkigaiBoxChartTests(unittest.TestCase):
             TERMINAL_FIBONACCI_LEVELS,
             (0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236),
         )
+        self.assertEqual(TERMINAL_BAND_RGB, (
+            (59, 198, 57), (92, 156, 196), (224, 180, 91),
+            (150, 112, 196), (205, 77, 90),
+        ))
+        self.assertEqual(TERMINAL_BAND_ALPHA, 0.18)
+        self.assertEqual(TERMINAL_LINE_COLOR, "#e0b45b")
+        self.assertEqual(TERMINAL_LINE_WIDTH, 1.5)
         for direction, side in ((1, "SHORT"), (-1, "LONG")):
             with self.subTest(side=side):
                 candles, setup = _sample(direction)
@@ -215,6 +225,13 @@ class IkigaiBoxChartTests(unittest.TestCase):
                         to_rgba(rect.get_facecolor())[:3],
                         (red / 255, green / 255, blue / 255),
                     )
+                    self.assertAlmostEqual(rect.get_facecolor()[3], TERMINAL_BAND_ALPHA)
+                lines = [c for c in observed["axes"][0].collections
+                         if isinstance(c, LineCollection)
+                         and len(c.get_colors()) > 0
+                         and tuple(c.get_colors()[0][:3]) == to_rgba(TERMINAL_LINE_COLOR)[:3]]
+                self.assertTrue(lines)
+                self.assertTrue(all(c.get_linewidths()[0] == TERMINAL_LINE_WIDTH for c in lines))
 
     def test_prefix_does_not_draw_future_candles(self):
         candles, setup = _sample(-1)
