@@ -187,6 +187,9 @@ class _BestEffortDiagnosticsWriter:
 
 
 _DIAGNOSTICS_WRITER = _BestEffortDiagnosticsWriter()
+# Research must never occupy continuity-fence diagnostic queue slots.
+# Reuse the bounded writer; its worker starts lazily on the first receipt.
+_MIRROR_LIQUIDITY_RESEARCH_WRITER = _BestEffortDiagnosticsWriter()
 
 
 def _live_working_volume_projection(
@@ -2330,7 +2333,8 @@ class PaperRuntime:
                     timestamp_ms=facts["executed_at_ms"],
                 ):
                     raise RuntimeError("liquidity observation write failed")
-            submit = getattr(self, "_diagnostic_submit", None) or _DIAGNOSTICS_WRITER.submit
+            submit = (getattr(self, "_mirror_liquidity_diagnostic_submit", None)
+                      or _MIRROR_LIQUIDITY_RESEARCH_WRITER.submit)
             submit(write)
         except Exception:
             # Missing receipts are UNKNOWN when joined to the execution denominator.

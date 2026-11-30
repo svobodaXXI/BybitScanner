@@ -330,7 +330,8 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
                 )
                 rt = NS(_account_id=o.trading_account_id, _paper_account_id=o.trading_account_id,
                         _mirror_liquidity_observation=enabled, _robot_incident_dir=Path(tmp),
-                        store=store, _limit_executor=self.executor(events), _diagnostic_submit=submit)
+                        store=store, _limit_executor=self.executor(events),
+                        _mirror_liquidity_diagnostic_submit=submit)
                 cls = paper_runtime.PaperRuntime
                 rt._robot_linked_entry_limits = lambda *a, **kw: cls._robot_linked_entry_limits(rt, *a, **kw)
                 rt._robot_entry_limit_ids_fenced_by_admission = lambda *a, **kw: cls._robot_entry_limit_ids_fenced_by_admission(rt, *a, **kw)
@@ -350,6 +351,56 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
                     facts = json.loads(files[0].read_text(encoding="utf-8"))["facts"]
                     self.assertEqual(facts["exec_id"], baseline.exec_id.value)
                     self.assertEqual(facts["classification"], "CROSS")
+
+
+    def test_saturated_research_writer_preserves_protection_diagnostic_capacity(self):
+        from threading import Event
+        from types import SimpleNamespace as NS
+        from terminal.runtime import paper_runtime as pr
+
+        # Use the actual default dispatch path and real bounded writers,
+        # but never touch runtime globals outside the patch or write files.
+        research = pr._BestEffortDiagnosticsWriter(limit=1)
+        protection = pr._BestEffortDiagnosticsWriter(limit=1)
+        entered, release, protected, written = Event(), Event(), Event(), Event()
+        receipts = []
+        self.addCleanup(release.set)
+
+        def block_research():
+            entered.set()
+            release.wait(10)
+
+        def record(**kwargs):
+            receipts.append(kwargs)
+            written.set()
+            return True
+
+        c, o, b = self.fixture()
+        r = self.executor([]).execute(order=o, book=b, match_event_id="event")
+        rt = NS(_robot_incident_dir=Path("/unused"))
+        with patch.object(pr, "_MIRROR_LIQUIDITY_RESEARCH_WRITER", research), \
+             patch.object(pr, "_DIAGNOSTICS_WRITER", protection), \
+             patch.object(pr, "record_robot_incident", record):
+            try:
+                self.assertTrue(research.submit(block_research))
+                self.assertTrue(entered.wait(2))
+                # First receipt occupies the sole research slot; the next
+                # drops. A protection diagnostic must still be admitted and
+                # executed while the research consumer is blocked.
+                pr.PaperRuntime._observe_mirror_first_fill(rt, c, o, b, r, "event")
+                self.assertEqual(research._queue.qsize(), 1)
+                pr.PaperRuntime._observe_mirror_first_fill(rt, c, o, b, r, "event")
+                self.assertEqual(research.dropped, 1)
+                self.assertEqual(receipts, [])
+                self.assertIsNone(protection._thread)
+                self.assertTrue(protection.submit(protected.set))
+                self.assertTrue(protected.wait(2))
+                self.assertEqual(protection.dropped, 0)
+            finally:
+                release.set()
+            self.assertTrue(written.wait(2))
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["facts"]["exec_id"], r.exec_id.value)
 
 
 if __name__ == "__main__":
