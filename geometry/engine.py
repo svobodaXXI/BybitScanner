@@ -597,8 +597,9 @@ def analyze_geometry(
                         pair_metrics.get("strict_wick_exception_index") is not None,
 
                     "same_swing_contact":
-                        upper_candidate.get("strict_wedge_same_swing_contact",
-                                            lower_candidate.get("strict_wedge_same_swing_contact")),
+                        next((c.get("strict_wedge_same_swing_contact")
+                              for c in (upper_candidate, lower_candidate)
+                              if is_strict_wedge_support(c)), None),
 
                     "body_breaches":
                         _body_zone_breach_count(
