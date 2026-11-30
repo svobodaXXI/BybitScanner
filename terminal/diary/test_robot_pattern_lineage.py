@@ -57,16 +57,27 @@ def test_labels_all_persisted_host_patterns_with_exact_entry_proof(pattern):
     assert [x.get("verified_signal") for x in enriched["closed_episodes"] if x["trade_episode_id"] != selected_id] == [None]
 
 
-@pytest.mark.parametrize(("mirror", "label", "role"), (
+@pytest.mark.parametrize(("mirror", "label", "role", "boundary_type"), (
     ({"decision": "ATTACHED", "mirror_level_source": "swing_zone",
-      "retest_confirmed": True}, "Зеркальные уровни", "Смена роли подтверждена"),
+      "retest_confirmed": True}, "Зеркальные уровни", "Смена роли подтверждена", "Горизонтальная граница"),
     ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
-      "mirror_pattern": "Rising Wedge"}, "Граница паттерна · Rising Wedge", None),
+      "mirror_pattern": "Rising Wedge", "boundary": {"slope_per_ms": 0.001}},
+     "Граница паттерна · Rising Wedge", None, "Наклонная граница"),
+    ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
+      "mirror_pattern": "L-shape", "boundary": {"slope_per_ms": 0}},
+     "Граница паттерна · L-shape", None, "Горизонтальная граница"),
+    ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
+      "mirror_pattern": "Rising Wedge"}, "Граница паттерна · Rising Wedge", None, "Тип не подтверждён"),
+    ({"decision": "ATTACHED", "mirror_level_source": "swing_zone",
+      "boundary": {"slope_per_ms": 1}}, "Зеркальные уровни", "Смена роли не подтверждена", "Тип не подтверждён"),
+    ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
+      "mirror_pattern": "Rising Wedge", "boundary": {"slope_per_ms": True}},
+     "Граница паттерна · Rising Wedge", None, "Тип не подтверждён"),
     ({"decision": "NOT_ATTACHED", "mirror_level_source": "swing_zone"},
-     "Источник не подтверждён", None),
-    (None, "Источник не подтверждён", None),
+     "Источник не подтверждён", None, "Тип не подтверждён"),
+    (None, "Источник не подтверждён", None, "Тип не подтверждён"),
 ))
-def test_mirror_origin_reuses_exact_candidate_without_changing_economics(mirror, label, role):
+def test_mirror_origin_reuses_exact_candidate_without_changing_economics(mirror, label, role, boundary_type):
     snapshot, report, eid = _case("MIRROR", box=False)
     candidate = dict(snapshot.wedge_evidence["candidates"][0])
     candidate["robot_state_json"] = json.dumps({
@@ -79,6 +90,7 @@ def test_mirror_origin_reuses_exact_candidate_without_changing_economics(mirror,
     assert proof["pattern"] == "MIRROR"
     assert proof["mirror_origin_label"] == label
     assert proof["mirror_role_label"] == role
+    assert proof["mirror_boundary_type_label"] == boundary_type
     assert result["tickers"] == report["tickers"]
     assert [{k: v for k, v in x.items() if k != "verified_signal"}
             for x in result["closed_episodes"]] == report["closed_episodes"]
