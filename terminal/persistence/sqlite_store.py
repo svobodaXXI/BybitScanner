@@ -5576,7 +5576,7 @@ class SQLiteStore:
                     or not candidate.approved_at_ms <= row["reserved_at_ms"]
                        <= candidate.updated_at_ms < confirmed_at_ms
                     or not isinstance(candidate.robot_state, dict)
-                    or candidate.robot_state.get("execution") != {}):
+                    or candidate.robot_state.get("execution", {}) != {}):
                 return False
             last_terminal = max(last_terminal, candidate.updated_at_ms)
 
@@ -5584,15 +5584,28 @@ class SQLiteStore:
             """SELECT * FROM position_projections
                WHERE trading_account_id=? AND symbol=?""", params,
         ).fetchall()
-        if len(positions) != 1:
+        if len(positions) > 1:
             return False
-        position = positions[0]
-        if (position["category"] != "linear" or position["position_idx"] != 0
-                or position["side"] != PositionSide.FLAT.value
-                or _load_decimal(position["quantity"]) != 0
-                or str(position["sync_state"]).lower() != "synced"
-                or not last_terminal <= position["updated_at_ms"] <= now_ms):
-            return False
+        if positions:
+            position = positions[0]
+            if (position["category"] != "linear" or position["position_idx"] != 0
+                    or position["side"] != PositionSide.FLAT.value
+                    or _load_decimal(position["quantity"]) != 0
+                    or str(position["sync_state"]).lower() != "synced"
+                    or not last_terminal <= position["updated_at_ms"] <= now_ms):
+                return False
+        else:
+            # PAPER creates projections lazily on execution/reconciliation.
+            # Missing projection is admissible ONLY for a pristine symbol:
+            # no prior PAPER mutation or reconciliation, plus the full durable
+            # journal and ownership vetoes below. Never synthesize a FLAT row.
+            if self.get_paper_state_revision(account, symbol) != 0:
+                return False
+            if self._connection.execute(
+                """SELECT 1 FROM reconciliation_checkpoints
+                   WHERE trading_account_id=? AND symbol=? LIMIT 1""", params,
+            ).fetchone():
+                return False
 
         # Do not infer zero-fill from an absent trade row or the active-order
         # projection. Historical commands/orders and executions also veto.

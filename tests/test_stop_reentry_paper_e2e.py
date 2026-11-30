@@ -681,7 +681,8 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
 
 
 @pytest.mark.parametrize("case", (
-    "pristine", "stale_confirmation", "missing_flat", "execution_intent",
+    "pristine", "stale_confirmation", "missing_flat", "missing_flat_revision",
+    "missing_flat_no_execution_key", "execution_intent", "null_execution",
     "cancelled_limit", "active_limit", "other_approved",
 ))
 def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
@@ -721,11 +722,14 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
                 reserved_at_ms=200_000,
             )
         current = store.get_robot_candidate("first")
+        terminal_state = {"phase": "INVALIDATED"}
+        if case != "missing_flat_no_execution_key":
+            terminal_state["execution"] = (
+                {"limit_order_id": "unresolved-intent"} if case == "execution_intent"
+                else None if case == "null_execution" else {}
+            )
         store.save_robot_candidate_state(
-            "first", status="INVALIDATED",
-            robot_state={"phase": "INVALIDATED", "execution": (
-                {"limit_order_id": "unresolved-intent"} if case == "execution_intent" else {}
-            )},
+            "first", status="INVALIDATED", robot_state=terminal_state,
             expected_revision=current.state_revision, updated_at_ms=300_000,
         )
         if case in {"cancelled_limit", "active_limit"}:
@@ -747,7 +751,10 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
                 status="APPROVED", signal_snapshot=lshape(breakout_ms=240_000),
                 approved_at_ms=300_000, updated_at_ms=300_000,
             )
-        if case != "missing_flat":
+        if case == "missing_flat_revision":
+            with store.robot_admission_transaction():
+                store._advance_paper_state_revision(account, symbol)
+        if not case.startswith("missing_flat"):
             # Fixture only, matching the existing isolated STOP-reentry tests.
             store._connection.execute(
                 """INSERT INTO position_projections (
@@ -763,7 +770,7 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
         assert not store.load_robot_reentry_campaign_trades(account, "first")
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
         snapshot = lshape(breakout_ms=240_000 if case == "stale_confirmation" else 360_000)
-        if case != "pristine":
+        if case not in {"pristine", "missing_flat", "missing_flat_no_execution_key"}:
             with pytest.raises(
                 PersistenceError, match="new pattern was not confirmed after previous close",
             ), store.robot_admission_transaction():
@@ -797,3 +804,98 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
             assert store.get_robot_reentry_attempt_index(account, "second") == 1
             assert store.get_robot_candidate("first").status == "INVALIDATED"
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
+
+
+class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
+    def test_fresh_entry_after_unsubmitted_terminal_candidate_through_paper_auto(self):
+        from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
+
+        with mock.patch.dict(os.environ, {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+            tl = self.timeline
+            self.scan(tl.breakout_open + 2 * FIVE)
+            arrivals = self.scan(tl.t)["standalone_handoffs"]
+            self.assertEqual(len(arrivals), 1)
+            first_id = arrivals[0]
+            book = _MutableBookProvider()
+            book.set(SYMBOL, bid=Decimal("105.3"), ask=Decimal("105.4"))
+            runtime, _ = self.runtime(_RobotCandle(), book)
+            try:
+                self.assertEqual(start_robot(database_path=self.db).recovery_status, "READY")
+                with SQLiteStore.open(self.db) as store:
+                    now = int(time.time() * 1000)
+                    ap = store.get_robot_autopilot_state(ACCOUNT)
+                    store.update_robot_autopilot_state(
+                        ACCOUNT, mode="PAPER_AUTO", expected_version=ap.version,
+                        updated_at_ms=now,
+                    )
+                    def admit(cid, at):
+                        return admit_arrived_auto_candidate(
+                            store, ACCOUNT, source=SOURCE_SCANNER, candidate_ref=cid,
+                            protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+                            candidate_store_dir=self.candidates, clock_ms=lambda: at,
+                            daily_loss_gate_enabled=False,
+                        )
+                    first = admit(first_id, now)
+                    self.assertEqual(first.result.outcome, OUTCOME_ALLOW, first.result)
+                    original = store.get_robot_candidate(first_id)
+                    key = PositionKey(ACCOUNT, Category.LINEAR, Symbol(SYMBOL), 0)
+                    self.assertIsNone(store.get_position_projection(key))
+                    self.assertEqual(store.get_paper_state_revision(ACCOUNT, Symbol(SYMBOL)), 0)
+                    # Fixture terminates the admitted candidate before the
+                    # monitor runs. No order, command, projection or fill is fabricated.
+                    terminal_ms = now + 1
+                    terminal = store.save_robot_candidate_state(
+                        first_id, status="INVALIDATED",
+                        robot_state=dict(original.robot_state, phase="INVALIDATED"),
+                        expected_revision=original.state_revision,
+                        updated_at_ms=terminal_ms,
+                    )
+                    self.assertEqual(terminal.status, "INVALIDATED")
+                    source_open = (terminal_ms // 60_000 + 1) * 60_000
+                    verified_now = source_open + 60_000 + 1000
+                    snapshot = {
+                        "symbol": SYMBOL, "pattern": "Falling Wedge",
+                        "geometry": {
+                            "upper_line": {"slope": -0.1, "intercept": 115},
+                            "lower_line": {"slope": -0.05, "intercept": 109},
+                            "current_index": 100,
+                            "apex": {"index": 120, "price": 103, "valid_intersection": True},
+                            "touches": {
+                                "lower_touch_points": [
+                                    {"price": 103.5, "counted": True},
+                                    {"price": 103.7, "counted": True},
+                                ],
+                                "upper_touch_points": [
+                                    {"price": 105.5, "counted": True},
+                                    {"price": 105.8, "counted": True},
+                                ],
+                            },
+                            "pair_metrics": {"reference_price": 105, "start_width": 6},
+                        },
+                        "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                            geometry_index=100, source_candle_time_ms=source_open, timeframe="1",
+                        ),
+                    }
+                    second_id = "fresh-primary-after-terminal"
+                    robot_candidate_store.create_signal_snapshot(
+                        snapshot, timeframe="1", store_dir=self.candidates,
+                        candidate_id=second_id, created_at="2026-11-02T00:00:00+00:00",
+                    )
+                    with mock.patch("time.time", lambda: verified_now / 1000):
+                        second = admit(second_id, verified_now)
+                    self.assertEqual(second.result.outcome, OUTCOME_ALLOW, second.result)
+                    self.assertEqual(second.candidate.candidate_id, second_id)
+                    self.assertEqual(store.get_robot_candidate(first_id), terminal)
+                    attempts = store._connection.execute(
+                        """SELECT candidate_id, campaign_id, attempt_index, previous_stop_exec_id
+                           FROM robot_reentry_attempts ORDER BY reserved_at_ms"""
+                    ).fetchall()
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual([(r["candidate_id"], r["attempt_index"], r["previous_stop_exec_id"])
+                                      for r in attempts], [(first_id, 1, None), (second_id, 1, None)])
+                    self.assertNotEqual(attempts[0]["campaign_id"], attempts[1]["campaign_id"])
+                    self.assertIsNone(store.get_position_projection(key))
+                    self.assertFalse(store.load_executions_for_symbol(ACCOUNT, Symbol(SYMBOL)))
+            finally:
+                runtime.close()
+
