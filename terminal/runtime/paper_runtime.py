@@ -77,7 +77,7 @@ from terminal.application.live_account_reconciliation import (
     LiveAccountReconciliationError,
 )
 from terminal.application.robot_admission import active_robot_owner_candidate_ids
-from terminal.application.mirror_liquidity_observer import first_fill_receipt
+from terminal.application.mirror_liquidity_observer import first_fill_receipt, prefill_classification
 from terminal.application.robot_manual_close_proof import (
     manual_close_intent_links, prove_robot_manual_close,
 )
@@ -2281,7 +2281,8 @@ class PaperRuntime:
         """
         applied = 0
         fenced_entry_ids: frozenset[str] | None = None
-        observed_entries = {} if getattr(self, "_mirror_liquidity_observation", False) else None
+        # Reuse the canonical entry-link traversal even when research is OFF.
+        observed_entries = {} if self._account_id == self._paper_account_id else None
         active_orders = self.store.load_active_paper_limits(self._account_id, symbol)
         # An old manual or Box LIMIT can outlive a Robot close quarantine.
         # No LIMIT is intrinsically reduce-only: even an owned Box EXIT could
@@ -2304,16 +2305,77 @@ class PaperRuntime:
                 )
             if order.order_id.value in fenced_entry_ids:
                 continue
+            linked = observed_entries.get(order.order_id.value) if observed_entries is not None else None
+            if (order.filled_quantity == 0 and linked is not None
+                    and (linked == "AMBIGUOUS_MIRROR" or
+                         linked.signal_snapshot.get("pattern") == "MIRROR")):
+                position = self.store.get_position_projection(
+                    PositionKey(self._account_id, Category.LINEAR, symbol, 0)
+                )
+                if position is None or (position.side is PositionSide.FLAT and position.quantity.value == 0):
+                    classification = "UNKNOWN"
+                    if linked != "AMBIGUOUS_MIRROR":
+                        try:
+                            classification = prefill_classification(
+                                linked, order, book,
+                                instrument=self._instrument_provider(symbol.value),
+                                now_ms=int(time.time() * 1000),
+                            )
+                        except Exception:
+                            # Unavailable instrument evidence is not permission to fill.
+                            pass
+                    if classification in {"CROSS", "UNKNOWN"}:
+                        self._observe_mirror_prefill_wait(linked, order, book, classification)
+                        continue
             result = self._limit_executor.execute(
                 order=order, book=book, match_event_id=match_event_id,
             )
             if result is not None and result.apply_result is ExecutionApplyResult.APPLIED:
                 applied += 1
-                if observed_entries is not None:
+                if (observed_entries is not None and linked != "AMBIGUOUS_MIRROR"
+                        and getattr(self, "_mirror_liquidity_observation", False)):
                     self._observe_mirror_first_fill(
                         observed_entries.get(order.order_id.value), order, book, result, match_event_id,
                     )
         return applied
+
+    def _observe_mirror_prefill_wait(self, candidate, order, book, classification) -> None:
+        """Best effort, bounded per-order/reason evidence, not a prevented fill count."""
+        try:
+            # No synchronous IO, no dependence on observer opt-in or writer availability.
+            # Only a book with an apparently marketable entry-side quote is sampled.
+            levels = book.asks if order.side is OrderSide.BUY else book.bids
+            if not levels:
+                return
+            quote = levels[0].price.value
+            if not (quote <= order.price if order.side is OrderSide.BUY else quote >= order.price):
+                return
+            key = (order.order_id.value, classification)
+            seen = getattr(self, "_mirror_prefill_wait_seen", None)
+            if seen is None:
+                seen = self._mirror_prefill_wait_seen = {}
+            if key in seen:
+                return
+            seen[key] = None
+            if len(seen) > 256:
+                seen.pop(next(iter(seen)))
+            candidate_id = None if candidate == "AMBIGUOUS_MIRROR" else candidate.candidate_id
+            symbol, received_at_ms = order.symbol.value, book.received_at_ms
+            directory = self._robot_incident_dir / "liquidity_shield"
+            facts = {"order_id": order.order_id.value, "classification": classification,
+                     "marketable_quote_observed": True, "fill_counterfactual_proven": False}
+            def write():
+                record_robot_incident(
+                    incident_type="MIRROR_LIQUIDITY_PREFILL_WAIT", stage="first_entry_wait",
+                    reason_code=classification, symbol=symbol, pattern="MIRROR",
+                    candidate_id=candidate_id, facts=facts, incident_dir=directory,
+                    timestamp_ms=received_at_ms,
+                )
+            submit = (getattr(self, "_mirror_liquidity_diagnostic_submit", None)
+                      or _MIRROR_LIQUIDITY_RESEARCH_WRITER.submit)
+            submit(write)
+        except Exception:
+            pass
 
     def _observe_mirror_first_fill(self, candidate, order, book, result, match_event_id) -> None:
         """Best effort only; never await diagnostics or change a trading result."""
@@ -2349,6 +2411,21 @@ class PaperRuntime:
         re-evaluated the candidate's resting ENTRY (``entry_admission_version``).
         """
         linked: dict[str, object] = {}
+
+        def note_owner(key, candidate):
+            if observed_entries is None:
+                return
+            if key not in observed_entries:
+                observed_entries[key] = candidate
+                return
+            previous = observed_entries[key]
+            if (previous == "AMBIGUOUS_MIRROR"
+                    or candidate.signal_snapshot.get("pattern") == "MIRROR"
+                    or (previous is not None and previous.signal_snapshot.get("pattern") == "MIRROR")):
+                observed_entries[key] = "AMBIGUOUS_MIRROR"
+            else:
+                observed_entries[key] = None
+
         for candidate in self.store.load_active_robot_candidates_for_symbol(
             self._paper_account_id, symbol,
         ):
@@ -2365,10 +2442,7 @@ class PaperRuntime:
                 order_id = execution.get("limit_order_id")
                 if isinstance(order_id, str) and order_id.strip():
                     linked[order_id.strip()] = stamp
-                    if observed_entries is not None:
-                        key = order_id.strip()
-                        # Do not attest ownership if multiple candidates claim this order.
-                        observed_entries[key] = None if key in observed_entries else candidate
+                    note_owner(order_id.strip(), candidate)
                 continue
             if (
                 phase != "BOX_ENTRY_READY"
@@ -2387,6 +2461,7 @@ class PaperRuntime:
                 for owner in ownership:
                     if owner.role == "ENTRY":
                         linked[owner.order_id.value] = stamp
+                        note_owner(owner.order_id.value, candidate)
                 continue
             # Pre-OFR-5 Box candidates linked their entry LIMIT ids directly
             # (same fallback as robot_protection_coverage_roles()).
@@ -2395,6 +2470,7 @@ class PaperRuntime:
                 for item in raw_order_ids:
                     if isinstance(item, str):
                         linked[item] = stamp
+                        note_owner(item, candidate)
         return linked
 
     def _robot_entry_limit_ids_fenced_by_admission(

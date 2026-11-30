@@ -179,14 +179,8 @@ class _MutableBookProvider:
         if book is None or book[0] != symbol.value:
             return None
         _, bid, ask = book
-        return NormalizedOrderBook(
-            symbol=symbol,
-            bids=(PriceLevel(Price(bid), Quantity(Decimal("1000"))),),
-            asks=(PriceLevel(Price(ask), Quantity(Decimal("1000"))),),
-            health=BookHealth.READY,
-            received_at_ms=int(time.time() * 1000),
-            available_depth=1,
-        )
+        # Synthetic executable source evidence, identical to ordered event fixture.
+        return _event_book(symbol.value, bid=bid, ask=ask)
 
     def get_current_book_update(self, symbol: Symbol):
         return None
