@@ -243,5 +243,38 @@ class SingleWickAcceptanceContract(unittest.TestCase):
         self.assertIs(_select([clean, anomaly]), clean)
 
 
+
+
+class OrcaStrictContactCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        f = json.loads((FIXTURE.parent / "ORCAUSDT_5m_strict_contact_20261106.json").read_text())
+        rows = f["candles"]
+        digest = hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+        if digest != f["ohlc_sha256"] or len(rows) != 199:
+            raise AssertionError("frozen ORCA OHLC changed")
+        cls.frame = pd.DataFrame(rows, columns=f["columns"]) / f["price_scale"]
+        cls.frame["time"] = [f["first_open_time_ms"] + i * 300_000 for i in range(len(rows))]
+        cls.frame["volume"] = 0
+
+    def test_native_falling_wedge_recovers_clean_same_swing_contact(self):
+        from wedge import analyze_wedge
+        from geometry.triangle_boundaries import local_alternation_pivots
+        frame = self.frame.copy()
+        highs, lows = find_pivots(frame.copy())
+        local, _ = local_alternation_pivots(frame, 198)
+        raw, _ = find_pivots(frame.copy(), min_change=0)
+        self.assertNotIn(182, [p["index"] for p in highs])
+        self.assertNotIn(182, [p["index"] for p in local])
+        self.assertIn(182, [p["index"] for p in raw])
+        result = analyze_wedge(highs, lows, current_index=198, candles=frame)
+        self.assertEqual(result["pattern"], "Falling Wedge")
+        g = result["geometry"]
+        self.assertEqual([g["upper_line"]["anchor_index"], g["upper_line"]["second_index"]], [116, 182])
+        self.assertEqual([g["lower_line"]["anchor_index"], g["lower_line"]["second_index"]], [125, 166])
+        self.assertEqual((g["start_index"], g["end_index"]), (116, 186))
+        self.assertIsNone(g["pair_metrics"].get("strict_wick_exception_index"))
+        self.assertEqual(evaluate_strict_wedge_wicks(g["upper_line"], frame, "upper", 186, 198), [])
+
 if __name__ == "__main__":
     unittest.main()
