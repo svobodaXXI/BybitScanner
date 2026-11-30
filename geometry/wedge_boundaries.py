@@ -6,18 +6,43 @@ generator. Global structural pivots and first-anchor selection stay intact.
 These alternatives are not usable for triangles or the non-strict side.
 """
 from .candidate import DEFAULT_MIN_LINE_SPAN, build_candidate_lines
-from .triangle_boundaries import anchor_order_possible, local_alternation_pivots
+from pivots import find_pivots
+from .triangle_boundaries import (
+    anchor_order_possible, _alternation_filter, PIVOT_LEFT, PIVOT_RIGHT,
+)
 from .envelope_metrics import evaluate_strict_wedge_wicks
+
+
+def _same_swing_outer_contacts(raw, local, opposite_raw, side):
+    """Later confirmed outer wick, not a new structural swing or START."""
+    kept = {p["index"] for p in local}
+    last = None
+    for point in raw:
+        index = point["index"]
+        if index in kept:
+            last = point
+            continue
+        if last is None or any(last["index"] < p["index"] < index for p in opposite_raw):
+            continue
+        if (point["price"] > last["price"] if side == "upper"
+                else point["price"] < last["price"]):
+            yield point
 
 
 def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current_index):
     if candles is None or current_index is None:
         return [], []
-    local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    # Same confirmed raw and local pivots as local_alternation_pivots.
+    # Compute once; neither structural nor triangle pivot lists are changed.
+    frame = candles.iloc[:current_index + 1].reset_index(drop=True).copy()
+    raw_highs, raw_lows = find_pivots(frame, left=PIVOT_LEFT, right=PIVOT_RIGHT,
+                                     min_change=0)
+    local_highs = _alternation_filter(raw_highs, raw_lows)
+    local_lows = _alternation_filter(raw_lows, raw_highs)
     result = []
-    for side, pivots, local, existing in (
-        ("upper", highs, local_highs, upper),
-        ("lower", lows, local_lows, lower),
+    for side, pivots, local, existing, raw, opposite_raw in (
+        ("upper", highs, local_highs, upper, raw_highs, raw_lows),
+        ("lower", lows, local_lows, lower, raw_lows, raw_highs),
     ):
         structural = {p["index"] for p in pivots}
         seen = {(c["anchor_index"], c["second_index"]) for c in existing
@@ -39,8 +64,56 @@ def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current
             c["strict_wedge_support"] = side
             seen.add(key)
             extra.append(c)
+        # Recover only a missing secondary contact. Each candidate receives
+        # one omitted point; other pivots and all normal support gates stay.
+        for point in _same_swing_outer_contacts(raw, local, opposite_raw, side):
+            points = sorted([*local, point], key=lambda p: p["index"])
+            for c in build_candidate_lines(points):
+                key = (c["anchor_index"], c["second_index"])
+                if (key in seen or key[0] not in structural
+                        or key[1] != point["index"]):
+                    continue
+                slope = c["line"]["slope"]
+                if not (slope < 0 if side == "upper" else slope > 0):
+                    continue
+                c["strict_wedge_support"] = side
+                c["strict_wedge_same_swing_contact"] = point["index"]
+                seen.add(key)
+                extra.append(c)
         result.append(extra)
     return result[0], result[1]
+
+
+def restrict_recovered_strict_contacts(candidates):
+    """Admit recovery only for an existing fresh, same-episode wick exception.
+
+    No new episode or stale fallback can be created by the omitted contact.
+    The clean alternative still competes under the ordinary selection key.
+    """
+    def key(candidate, contact):
+        g = candidate["geometry"]
+        family = (g.pair_metrics.get("anchor_sequence") or {}).get("family")
+        if family not in ("falling", "rising"):
+            return None
+        strict, opposite = ((g.upper_line, g.lower_line) if family == "falling"
+                            else (g.lower_line, g.upper_line))
+        return (family, g.start_index, g.end_index, strict["anchor_index"],
+                opposite["anchor_index"], opposite["second_index"],
+                candidate["mode_priority"], contact)
+
+    originals = set()
+    for candidate in candidates:
+        if (candidate.get("same_swing_contact") is None and candidate["fresh"]
+                and candidate["strict_wick_exception"]):
+            contact = candidate["geometry"].pair_metrics["strict_wick_exception_index"]
+            k = key(candidate, contact)
+            if k is not None:
+                originals.add(k)
+
+    return [c for c in candidates if c.get("same_swing_contact") is None or (
+        c["fresh"] and not c["strict_wick_exception"]
+        and key(c, c["same_swing_contact"]) in originals
+    )]
 
 
 def is_strict_wedge_support(candidate):
