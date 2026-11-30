@@ -1354,7 +1354,7 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
             ) : null}
           </dl>
         </section>
-        <section className="diary-detail-section" aria-label="Связь сделки с паттерном">
+        <section className="diary-detail-section diary-pattern-detail" aria-label="Связь сделки с паттерном">
           <h3>Сетап и паттерн</h3>
           {selectedPattern ? (
             <dl>
