@@ -257,6 +257,38 @@ def prove_robot_campaign_episodes(
 
 
 
+def _campaign_entry_ownership(evidence: Mapping[str, Sequence[Mapping[str, object]]]):
+    """Resolve plan-owned ENTRY rows only using the verified immutable handoff.
+
+    Both candidate histories must be unambiguous in the same source snapshot.
+    A raw plan identifier alone is never treated as proof of the Robot clone.
+    """
+    attempts = [a.get("candidate_id") for a in evidence["attempts"]
+                if a.get("trading_account_id") == "paper"]
+    trades = [t.get("candidate_id") for t in evidence["trades"]
+              if t.get("trading_account_id") == "paper"]
+    links = evidence.get("box_handoffs", ())
+    aliases = {}
+    for link in links:
+        source = link.get("source_candidate_id")
+        robot = link.get("robot_candidate_id")
+        if (not isinstance(source, str) or not source.startswith("box-plan-")
+                or robot != "box-robot-" + source.removeprefix("box-plan-")
+                or sum(other.get("source_candidate_id") == source for other in links) != 1
+                or sum(other.get("robot_candidate_id") == robot for other in links) != 1
+                or source in attempts or source in trades
+                or attempts.count(robot) != 1 or trades.count(robot) != 1):
+            continue
+        aliases[source] = robot
+    return tuple(
+        {**row, "candidate_id": aliases[row["candidate_id"]]}
+        if (row.get("trading_account_id") == "paper" and row.get("role") == "ENTRY"
+            and row.get("candidate_id") in aliases)
+        else row
+        for row in evidence["entry_ownership"]
+    )
+
+
 def project_selected_paper_campaign(
     snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
     trade_episode_id: str, source_revision: int,
@@ -273,8 +305,9 @@ def project_selected_paper_campaign(
         _deny("campaign_source_revision_changed")
     evidence = snapshot.campaign_evidence
     required = {"campaigns", "attempts", "trades", "entry_ownership", "obligations"}
-    if evidence is None or set(evidence) != required:
+    if evidence is None or not required <= set(evidence) <= required | {"box_handoffs"}:
         _deny("campaign_source_evidence_unavailable")
+    entry_ownership = _campaign_entry_ownership(evidence)
     selected = _one(
         [episode for episode in snapshot.episodes
          if episode.trade_episode_id.value == trade_episode_id],
@@ -297,7 +330,7 @@ def project_selected_paper_campaign(
     if not opening_order_ids:
         _deny("campaign_selected_entry_missing")
     candidates = {
-        row["candidate_id"] for row in evidence["entry_ownership"]
+        row["candidate_id"] for row in entry_ownership
         if row.get("trading_account_id") == "paper"
         and row.get("role") == "ENTRY"
         and row.get("order_id") in opening_order_ids
@@ -330,7 +363,7 @@ def project_selected_paper_campaign(
         source_revision=source_revision, campaign=campaign, attempts=attempts,
         trades=trades,
         entry_ownership=[
-            row for row in evidence["entry_ownership"]
+            row for row in entry_ownership
             if row.get("candidate_id") in candidate_ids
             and row.get("trading_account_id") == "paper"
         ],
