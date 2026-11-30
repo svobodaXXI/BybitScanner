@@ -2,11 +2,11 @@
 
 Version:
 
-4.59
+4.60
 
 Date:
 
-2026-11-28
+2026-11-30
 
 Document Type:
 
@@ -821,6 +821,10 @@ Applies to ChatGPT, Codex, Claude Code, and delegated agents. Execute the smalle
 Internal slices and milestones are not owner handoffs: continue through dependent steps
 under `11-result-first.md` until the outcome is proven or a genuine blocking dependency,
 mandatory gate or owner-only decision is reached. Do not expand the authorized scope.
+A compact prompt, focused check, small patch or bounded scope is not a short-session
+requirement. Work continuously through all productive authorized steps; do not end a
+turn merely because an intermediate slice, test or PR is complete. There is no
+arbitrary per-turn duration limit and no requirement for another owner continuation.
 
 Apply §3.2 to every read, experiment, test or retry. Recheck only if relevant
 code, inputs, environment, prior result, mandatory verification boundary or
@@ -833,18 +837,19 @@ Do not loop through alternative thresholds, repeated reproductions, or new
 research directions without new evidence. After two unsuccessful attempts at
 the same hypothesis, stop that loop, record the narrowest known blocker and
 the next specific missing evidence; escalate only when a distinct risk or
-mandatory safety diagnosis justifies it. If roughly 10 minutes pass without a
-verified intermediate result, stop expanding the investigation and report the
-proven state and bounded next step. Continue an available authorized path without
-requiring another owner prompt; pause only at the actual blocking boundary.
+mandatory safety diagnosis justifies it. Elapsed time alone is not a stopping
+condition. When progress stalls, reassess the evidence and stop the unproductive
+loop, not the authorized task; take a distinct evidence-backed path if available.
+Continue without requiring another owner prompt; pause only when the outcome is
+proven or an actual blocking boundary leaves no authorized useful next action.
 A previously authorized long-running scan/build/CI job with a clear purpose
 may continue without repeated polling, redundant tests, or interrupting
 unrelated processes. Do not claim completion for an unfinished step.
 
 ### 3.2.1a PROMPT BUDGET / NO TEST LOOPS — OWNER RULE 2026-09-23
 
-Every ChatGPT-to-Codex/Claude Code prompt MUST be a short, outcome-oriented,
-bounded end-to-end assignment: state the desired outcome, actual delta, relevant
+Every ChatGPT-to-Codex/Claude Code prompt MUST be a concise, outcome-oriented,
+bounded end-to-end assignment (prompt brevity, not work duration): state the desired outcome, actual delta, relevant
 existing evidence, minimum necessary verification and genuine stopping boundary. Do not include redundant task recaps, broad research,
 multiple optional investigations, full-suite requests, repeated tests of
 unchanged behavior, or instructions to keep iterating until a vaguely defined
@@ -1581,6 +1586,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.60` resolves the owner-reported short-iteration failure: concise prompts and focused checks are not execution-time limits; remove the ambiguous ten-minute stop wording and the legacy guide's stop-after-one-check wording. Continue to the complete authorized outcome or genuine blocker, preserve anti-loop safeguards, required verification and all merge/runtime/trading/acceptance gates.
 
 `4.59` reconciles clickable replies with explicit owner approval (historical PR #1142): a functional button may submit the exact new owner message for one bounded operation, never bypass a gate or grant additional authority. Text fallback and all safety restrictions remain binding.
 
