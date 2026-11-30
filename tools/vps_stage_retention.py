@@ -53,6 +53,23 @@ def completed(journal, sha, uid):
     return target, prior["build_sha"]
 
 
+def protected_recovery_predecessors(journal, uid):
+    """Keep the old release referenced by any incomplete transaction."""
+    protected = set()
+    for entry in journal.iterdir():
+        if SHA.fullmatch(entry.name) is None:
+            continue
+        protected_dir(entry, uid)
+        receipt = entry / "editor-ready"
+        if receipt.exists() or receipt.is_symlink():
+            require(_trusted_file(receipt, uid) == entry.name.encode("ascii"),
+                    "invalid_completion_receipt")
+            continue
+        prior = _manifest(_trusted_file(entry / "old.json", uid))
+        protected.add(prior["build_sha"])
+    return protected
+
+
 def git(stage, *args):
     return subprocess.check_output(
         ["git", "--no-optional-locks", "-C", str(stage), *args],
@@ -82,6 +99,9 @@ def check_npm_lock(frontend, tree, uid):
                 and ".." not in path.parts and "\\" not in name
                 and isinstance(metadata, dict) and name in expected
                 and isinstance(expected[name], dict), "npm_package_unproven")
+        package = frontend / name
+        protected_dir(package, uid)
+        require(package.resolve(strict=True).is_relative_to(tree), "npm_package_escapes_tree")
         original = expected[name]
         require(not metadata.get("link") and not original.get("link")
                 and isinstance(metadata.get("integrity"), str)
@@ -186,6 +206,8 @@ def run(installed_sha, targets, *, apply_plan=None, parent=PARENT,
         current = verify_release(root)
         require(current == installed_sha, "installed_release_changed")
         _, previous = completed(journal, current, uid)
+        protected = protected_recovery_predecessors(journal, uid)
+        require(not protected.intersection(targets), "recovery_predecessor_protected")
         checked = [candidate(parent, journal, sha, current, previous, uid)
                    for sha in sorted(targets)]
         plan = {"installed_sha": current, "previous_sha": previous,
