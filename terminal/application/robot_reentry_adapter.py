@@ -291,6 +291,13 @@ def automatic_reentry_proposal(
            ORDER BY created_at_ms DESC""",
         (account.value, symbol.value, evidence.direction),
     ).fetchall()
+    # A reservation alone is not an executed trade. Only a strictly pristine
+    # symbol with terminal, never-submitted initial reservations can start a
+    # fresh thesis without consuming a STOP retry. Preserve every old row.
+    if matches and store.prove_never_submitted_initial_reservations(
+        account, symbol, confirmed_at_ms=evidence.confirmed_at_ms, now_ms=now_ms,
+    ):
+        matches = []
     # Only the latest campaign is eligible. Older campaigns can exist after
     # independently completed TAKE closures; they are historical Diary rows.
     if matches:
