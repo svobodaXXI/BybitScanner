@@ -476,6 +476,35 @@ class RenderPositionChartTests(unittest.TestCase):
             finally:
                 plt.close(fig)
 
+    def test_shared_mirror_projection_preserves_source_and_confirmation_cutoffs(self):
+        from mirror_event_chart import project_frozen_boundary_points
+
+        times = np.array([0, 300_000, 600_000, 900_000, 1_200_000])
+        for slope, expected in ((1e-6, [10, 10.3, 10.6, 10.9]),
+                                (-1e-6, [10, 9.7, 9.4, 9.1]),
+                                (0, [10, 10, 10, 10])):
+            with self.subTest(slope=slope):
+                boundary = {"anchor_time_ms": 300_000, "anchor_price": 10,
+                            "slope_per_ms": slope, "as_of_time_ms": 900_000}
+                source = project_frozen_boundary_points(boundary, times)
+                self.assertEqual([i for i, _ in source], [1, 2, 3, 4])
+                np.testing.assert_allclose([p for _, p in source], expected)
+                for closed in (False, True):
+                    view = _view(mirror_boundary=boundary, pattern="MIRROR",
+                                 is_open=not closed,
+                                 trade=_trade(exit_time_ms=1_200_000 if closed else None))
+                    np.testing.assert_allclose(chart._mirror_boundary_line(view, times),
+                        [np.nan, np.nan, np.nan, *expected[2:]], equal_nan=True)
+                # An origin outside the candle window is not relocated.
+                self.assertEqual(project_frozen_boundary_points(boundary, times[3:]),
+                                 [(i, p) for i, (_, p) in enumerate(source[2:])])
+                missing = {k: v for k, v in boundary.items() if k != "as_of_time_ms"}
+                self.assertIsNone(chart._mirror_boundary_line(
+                    _view(mirror_boundary=missing), times))
+                self.assertEqual(project_frozen_boundary_points(missing, times), source)
+        with self.assertRaises(ValueError):
+            project_frozen_boundary_points({**boundary, "slope_per_ms": float("nan")}, times)
+
     def test_hollow_marker_has_outline_only(self):
         import matplotlib.pyplot as plt
 
