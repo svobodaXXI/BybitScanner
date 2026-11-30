@@ -365,9 +365,9 @@ class MainAdmissionGateTests(unittest.TestCase):
     def test_approved_signal_reaches_normal_persistence_and_notification(self):
         _, _, prepare_mock, update_mock, send_mock, _ = self.run_main(True)
 
-        self.assertEqual(prepare_mock.call_count, 2)
-        self.assertEqual(update_mock.call_count, 2)
-        self.assertEqual(send_mock.call_count, 2)
+        self.assertEqual(prepare_mock.call_count, 1)
+        self.assertEqual(update_mock.call_count, 1)
+        self.assertEqual(send_mock.call_count, 1)
         self.assertNotIn("test_mode", send_mock.call_args.kwargs)
 
     def test_rejected_signal_skips_normal_persistence_and_telegram(self):
@@ -385,12 +385,12 @@ class MainAdmissionGateTests(unittest.TestCase):
 
         prepare_mock.assert_not_called()
         update_mock.assert_not_called()
-        self.assertEqual(send_mock.call_count, 2)
+        self.assertEqual(send_mock.call_count, 1)
         self.assertTrue(all(call.kwargs["test_mode"] for call in send_mock.call_args_list))
         payload = send_mock.call_args.args[0]
         self.assertFalse(payload["signal"]["approved"])
 
-    def test_scanner_orders_both_intervals_per_symbol_and_continues_after_error(self):
+    def test_scanner_runs_m5_per_symbol_and_continues_after_error(self):
         observed = []
 
         def analyze(symbol, *, timeframe):
@@ -405,8 +405,8 @@ class MainAdmissionGateTests(unittest.TestCase):
             main.run_scan_pass()
 
         self.assertEqual(observed, [
-            ("FIRST", "5"), ("FIRST", "1"),
-            ("SECOND", "5"), ("SECOND", "1"),
+            ("FIRST", "5"),
+            ("SECOND", "5"),
         ])
 
     def test_scan_summary_counts_only_admission_approved_results(self):
@@ -455,7 +455,7 @@ class MainAdmissionGateTests(unittest.TestCase):
         ), redirect_stdout(output):
             main.main()
 
-        summary = "Найдено паттернов: 2"
+        summary = "Найдено паттернов: 1"
         self.assertEqual(output.getvalue().count(summary), 1)
 
 
