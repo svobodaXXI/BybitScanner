@@ -463,6 +463,42 @@ class BoxPassiveReplayTests(unittest.TestCase):
         self.assertFalse(observation.source_complete)
         self.assertFalse(observation.trading_authorized)
 
+    def test_equal_exchange_time_receipt_order_preserves_pressure_not_credit(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        # LAUSDT failure shape: the print and delta share exchange time;
+        # the print actually reaches the host before the book update.
+        for received in (2011, 2040, 2050):
+            with self.subTest(received=received):
+                payload = self.sample()
+                payload["book_frames"][1][0] = 2040
+                payload["prints"][0].update(
+                    timestamp_ms=2000, received_at_ms=received,
+                )
+                result = replay_passive_box(payload)
+                self.assertEqual(result.status, "OBSERVED_UNATTESTED")
+                observation = result.observation
+                first, second = observation.windows
+                self.assertEqual(first.opposing_notional, Decimal("49.5"))
+                self.assertEqual(first.compatible_print_notional, Decimal("0"))
+                self.assertEqual(first.compatible_recovery_notional, Decimal("0"))
+                self.assertEqual(second.compatible_recovery_notional, Decimal("49.5"))
+                self.assertFalse(observation.repeated_recovery_observed)
+                self.assertFalse(observation.source_complete)
+                self.assertFalse(observation.trading_authorized)
+
+    def test_distinct_exchange_times_still_reject_receipt_inversion(self):
+        from terminal.market_data.passive_box_replay import replay_passive_box
+        for stamp, received in ((1999, 2050), (2001, 2011)):
+            with self.subTest(stamp=stamp, received=received):
+                payload = self.sample()
+                payload["book_frames"][1][0] = 2040
+                payload["prints"][0].update(
+                    timestamp_ms=stamp, received_at_ms=received,
+                )
+                result = replay_passive_box(payload)
+                self.assertEqual(result.status, "CAUSAL_REPLAY_UNPROVEN")
+                self.assertIsNone(result.observation)
+
     def test_late_snapshot_is_not_backdated(self):
         from terminal.market_data.passive_box_replay import replay_passive_box
         payload = self.sample()
