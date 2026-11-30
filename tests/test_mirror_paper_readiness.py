@@ -304,6 +304,8 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from types import SimpleNamespace as NS
         import json
+        from terminal.domain.models import Price
+        from tests.test_robot_paper_acceptance import _instrument
 
         from terminal.runtime import paper_runtime
 
@@ -311,6 +313,9 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
         for enabled, failure in ((False, None), (True, None), (True, "full"), (True, "raise")):
             with self.subTest(enabled=enabled, failure=failure), TemporaryDirectory() as tmp:
                 c, o, b = self.fixture()
+                # This test measures diagnostic isolation on an eligible ROOM
+                # match; separate tests assert CROSS and UNKNOWN never execute.
+                b = replace(b, bids=(replace(b.bids[0], price=Price(Decimal("99.1"))),))
                 events, writes = [], []
 
                 def submit(write):
@@ -326,18 +331,25 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
                     robot_symbol_quarantine_candidate_ids=lambda *args: (),
                     load_active_robot_entry_orders=lambda *args: {o.order_id.value: (c.candidate_id, 3)},
                     load_active_robot_candidates_for_symbol=lambda *args: (c,),
+                    get_position_projection=lambda *args: None,
                     get_robot_runtime_state=lambda *args: NS(mode="ROBOT_RUNNING", recovery_status="READY", version=3),
                 )
                 rt = NS(_account_id=o.trading_account_id, _paper_account_id=o.trading_account_id,
                         _mirror_liquidity_observation=enabled, _robot_incident_dir=Path(tmp),
                         store=store, _limit_executor=self.executor(events),
+                        _instrument_provider=lambda symbol: _instrument(symbol),
                         _mirror_liquidity_diagnostic_submit=submit)
                 cls = paper_runtime.PaperRuntime
                 rt._robot_linked_entry_limits = lambda *a, **kw: cls._robot_linked_entry_limits(rt, *a, **kw)
                 rt._robot_entry_limit_ids_fenced_by_admission = lambda *a, **kw: cls._robot_entry_limit_ids_fenced_by_admission(rt, *a, **kw)
                 rt._observe_mirror_first_fill = lambda *a: cls._observe_mirror_first_fill(rt, *a)
 
-                self.assertEqual(cls._match_limits_only(rt, o.symbol, b, "event"), 1)
+                # Mock only the frozen terms parser for this deliberately minimal
+                # receipt fixture. The full MIRROR lifecycle uses actual terms.
+                with patch("terminal.runtime.paper_runtime.time.time", return_value=1.2), \
+                     patch("terminal.application.mirror_liquidity_observer.robot_l_shape.frozen_terms",
+                           return_value=NS(direction="LONG", stop=Decimal("99.1"))):
+                    self.assertEqual(cls._match_limits_only(rt, o.symbol, b, "event"), 1)
                 self.assertEqual(len(events), 1)
                 if baseline is None:
                     baseline = events[0]
@@ -350,7 +362,7 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
                     self.assertEqual(len(files), 1)
                     facts = json.loads(files[0].read_text(encoding="utf-8"))["facts"]
                     self.assertEqual(facts["exec_id"], baseline.exec_id.value)
-                    self.assertEqual(facts["classification"], "CROSS")
+                    self.assertEqual(facts["classification"], "ROOM")
 
 
     def test_saturated_research_writer_preserves_protection_diagnostic_capacity(self):
