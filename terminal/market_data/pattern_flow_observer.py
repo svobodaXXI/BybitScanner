@@ -494,6 +494,9 @@ class PatternFlowObserver:
         if not isinstance(candidate_id, str) or not candidate_id:
             return None
         if self._box_archive_index is None:
+            # Fail closed for this observer lifetime on corrupt inventory;
+            # do not repeatedly parse large files on the flow loop.
+            self._box_archive_index = set(), []
             seen: set[str] = set()
             free: list[Path] = []
             slots = [first] + [
@@ -506,7 +509,8 @@ class PatternFlowObserver:
                         return None
                     free.append(slot)
                     continue
-                if slot.is_symlink() or not slot.is_file():
+                if (slot.is_symlink() or not slot.is_file()
+                        or slot.stat().st_size > BOX_SAMPLE_MAX_BYTES):
                     return None
                 with slot.open("rb") as source:
                     raw = source.read(BOX_SAMPLE_MAX_BYTES + 1)
