@@ -102,41 +102,40 @@ def _wedge_auxiliary_reversal_evidence(symbol, timeframe, analysis_result, *, no
 
 
 def observe_mirror_symbol(symbol, mirror_inputs):
-    """MIRROR observation of one symbol: 1m first, then 5m with those 1m candles.
-
-    Returns (new candidates, Telegram cards sent, errors). Observation only: a
-    failure here never affects any other Scanner delivery.
-    """
+    """Discover MIRROR on M5; M1 candles are auxiliary retest evidence only."""
+    from analyzer.candles import load_candles
     from mirror_scanner import closed_rows, observe_mirror_levels, send_mirror_notifications
 
-    found = sent = failed = 0
+    inputs = mirror_inputs.get("5")
+    if inputs is None:
+        return 0, 0, 0
     fine = None
-    if "1" in mirror_inputs:
-        try:
-            fine = closed_rows(mirror_inputs["1"]["candles"].iloc[:-1], "1")
-        except Exception:
-            fine = None
-    for timeframe in ("1", "5"):
-        inputs = mirror_inputs.get(timeframe)
-        if inputs is None:
-            continue
-        try:
-            summary = observe_mirror_levels(
-                symbol, inputs["candles"], timeframe=timeframe,
-                wedge_result=inputs["wedge_result"],
-                horn_observation=inputs["horn_observation"],
-                l_shape_observation=inputs["l_shape_observation"],
-                fine_candles=fine if timeframe == "5" else None,
+    try:
+        candles = load_candles(symbol, "1", config.CANDLE_LIMIT)
+        if candles is not None:
+            fine = closed_rows(candles.iloc[:-1], "1")
+    except Exception:
+        fine = None
+
+    found = 0
+    try:
+        summary = observe_mirror_levels(
+            symbol, inputs["candles"], timeframe="5",
+            wedge_result=inputs["wedge_result"],
+            horn_observation=inputs["horn_observation"],
+            l_shape_observation=inputs["l_shape_observation"],
+            fine_candles=fine,
+        )
+        if summary:
+            found = summary["new_candidates"]
+            sent = send_mirror_notifications(
+                symbol, "5", test_mode=config.TELEGRAM_TEST_MODE,
             )
-            if summary:
-                found += summary["new_candidates"]
-                sent += send_mirror_notifications(
-                    symbol, timeframe, test_mode=config.TELEGRAM_TEST_MODE,
-                )
-        except Exception as mirror_error:
-            failed += 1
-            print(f"{symbol:<15} {timeframe}m MIRROR ERROR: {mirror_error}", flush=True)
-    return found, sent, failed
+            return found, sent, 0
+    except Exception as mirror_error:
+        print(f"{symbol:<15} 5m MIRROR ERROR: {mirror_error}", flush=True)
+        return found, 0, 1
+    return 0, 0, 0
 
 
 def run_scan_pass(
@@ -195,9 +194,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
     mirror_enabled = mirror_observation_enabled()
     mirror_candidate_count = 0
 
-    # #449: a symbol is complete only after BOTH timeframes and the shared
-    # MIRROR processing finish. Previously 5m and 1m each reported
-    # symbols_done=position, which could claim 100% while MIRROR was running.
+    # #449: a symbol is complete only after M5 discovery and MIRROR finish.
+    # Auxiliary M1 candles do not count as an independent discovery pass.
     completed_symbols = 0
     completed_timeframes = 0
     scan_pass_id = f"{os.getpid()}:{time.time_ns()}"
@@ -210,7 +208,7 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             "symbols_done": completed_symbols,
             "symbols_total": len(symbols),
             "timeframes_done": completed_timeframes,
-            "timeframes_total": len(symbols) * 2,
+            "timeframes_total": len(symbols),
             "symbol": symbol,
             "timeframe": timeframe,
             "horn_found": horn_found_count,
@@ -268,10 +266,10 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
         )
 
     for position, symbol in enumerate(symbols, 1):
-        # MIRROR reads the same snapshots after both timeframes, so a 5m retest
-        # contact can be settled by this pass's 1m candles (no extra request).
+        # Owner 30.11.2026: M5 alone discovers new patterns. M1 remains
+        # auxiliary data for MIRROR and downstream trade management.
         mirror_inputs = {}
-        for timeframe in ("5", "1"):
+        for timeframe in ("5",):
             if control_checkpoint is not None and not control_checkpoint():
                 report_progress(position, symbol, timeframe, status="INTERRUPTED",
                                 log=False, notify=False)
@@ -550,19 +548,21 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
 
             finally:
                 completed_timeframes += 1
-                if timeframe == "5":
-                    report_progress(position, symbol, timeframe)
 
         if mirror_inputs:
+            if control_checkpoint is not None and not control_checkpoint():
+                report_progress(position, symbol, "5", status="INTERRUPTED",
+                                log=False, notify=False)
+                print("[SCANNER] current pass stopped by owner")
+                return
             found, sent, failed = observe_mirror_symbol(symbol, mirror_inputs)
             mirror_candidate_count += found
             sent_to_telegram_count += sent
             error_count += failed
 
-        # The 1m progress event is DELAYED until MIRROR completes, but not
-        # duplicated: exactly two progress IPC callbacks per symbol as before.
+        # Report completed discovery only after the auxiliary MIRROR step.
         completed_symbols = position
-        report_progress(position, symbol, "1",
+        report_progress(position, symbol, "5",
                         status="COMPLETE" if position == len(symbols) else "RUNNING")
 
     if not symbols:
