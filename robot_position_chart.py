@@ -281,6 +281,7 @@ def _frozen_box_visual_grid(view: PositionView, box_levels, times):
         if (not all(type(t) is int for t in (a_time, b_time, decision))
                 or view.entry_time_ms is None
                 or not 0 <= a_time < b_time <= decision <= view.entry_time_ms
+                or (view.exit_time_ms is not None and view.exit_time_ms < view.entry_time_ms)
                 or b_time > int(times[-1])):
             return None
         first, second = (Decimal(str(anchors["a_price"])),

@@ -126,6 +126,8 @@ class FrozenBoxChartTests(unittest.TestCase):
                         a_time_ms=CANDLES_START_MS, b_time_ms=CANDLES_START_MS+FIVE_MIN_MS)
                     snapshot["decision_time_ms"] = CANDLES_START_MS+2*FIVE_MIN_MS
                     trade = _trade(pattern="IKIGAI_BOX", direction=direction,
+                        entry_time_ms=CANDLES_START_MS+4*FIVE_MIN_MS,
+                        average_entry=Decimal("95" if direction == "LONG" else "105"),
                         exit_time_ms=CANDLES_START_MS+16*FIVE_MIN_MS if closed else None,
                         exit_price=Decimal("100") if closed else None)
                     view = _view(pattern="IKIGAI_BOX", direction=direction,
@@ -148,6 +150,14 @@ class FrozenBoxChartTests(unittest.TestCase):
                                 self.assertEqual(band.get_facecolor(),
                                     (*[v/255 for v in rgb], TERMINAL_BAND_ALPHA))
                             self.assertIn("сохранённый план", ax.get_title())
+                    if closed:
+                        from dataclasses import replace
+                        invalid_trade = _trade(pattern="IKIGAI_BOX", direction=direction,
+                            entry_time_ms=trade.entry_time_ms,
+                            exit_time_ms=trade.entry_time_ms-1, exit_price=Decimal("100"))
+                        invalid = replace(view, trade=invalid_trade)
+                        self.assertIsNone(chart._frozen_box_visual_grid(
+                            invalid, chart._frozen_box_levels(invalid), candles["time"].to_numpy()))
 
     def test_missing_or_inconsistent_anchors_never_invent_native_grid(self):
         snapshot = box_snapshot()
