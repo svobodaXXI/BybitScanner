@@ -510,8 +510,10 @@ class RenderPositionChartTests(unittest.TestCase):
                     actual = chart._pattern_lines(_view(signal_snapshot=snapshot),
                                                   candles["time"].to_numpy())
                     with tempfile.TemporaryDirectory() as directory:
-                        with patch.object(chart_clean, "CHARTS_DIR", directory), \\
-                                patch.object(chart_clean.mpf, "plot", wraps=chart_clean.mpf.plot) as plot:
+                        with (
+                            patch.object(chart_clean, "CHARTS_DIR", directory),
+                            patch.object(chart_clean.mpf, "plot", wraps=chart_clean.mpf.plot) as plot,
+                        ):
                             chart_clean.draw_chart(candles, [], [], "SAGAUSDT", result)
                         self.assertEqual(len(list(Path(directory).glob("*.png"))), 1)
                         signal = plot.call_args.kwargs["addplot"]
