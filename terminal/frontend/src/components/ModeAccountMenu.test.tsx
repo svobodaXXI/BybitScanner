@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountMenu } from "./AccountMenu";
+import { ModePanel } from "./ModePanelLegacy";
+import { EMPTY_LIMIT_DRAFT_STATE } from "../orders/limitDraft";
 
 const paper = { id: "paper", display_name: "Paper / Virtual", provider: "PAPER", environment: "PAPER", status: "READY" };
 const main = { id: "bybit-test", display_name: "My MAIN", provider: "BYBIT", environment: "MAINNET", status: "READY" };
@@ -139,5 +141,41 @@ describe("mode-specific account selector", () => {
     expect(screen.getByText("Paper / Virtual")).toBeInTheDocument();
     expect(await screen.findByText("My MAIN")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Select MAIN|Refresh MAIN|All MAIN positions|Add New Account/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("Terminal positions during account projection recovery", () => {
+  it("opens a neutral surface, recovers scoped MAIN rows and never substitutes PAPER", () => {
+    const onWorkspaceSymbolSelect = vi.fn();
+    const props = {
+      mode: "TERMINAL" as const, onModeChange: vi.fn(), symbol: "BTCUSDT",
+      paperState: null, activeLimitOrders: [], refreshPaperState: async () => {},
+      sizingReferencePrice: "110", authoritativeTickSize: "0.5",
+      limitDraftState: EMPTY_LIMIT_DRAFT_STATE, dispatchLimitDraft: vi.fn(),
+      onLimitDraftConfirm: vi.fn(), onPositionSideChange: vi.fn(),
+      modeAccountId: main.id, onWorkspaceSymbolSelect, mutationsAllowed: false,
+    };
+    const { rerender } = render(<ModePanel {...props} accountWorkspaceProjection={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "Открытые позиции" }));
+    expect(screen.getByRole("dialog", { name: "Открытые позиции" })).toBeInTheDocument();
+    expect(screen.getByText("Позиции временно недоступны")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Сводка активного счёта")).not.toBeInTheDocument();
+    expect(onWorkspaceSymbolSelect).not.toHaveBeenCalled();
+
+    const mainProjection = {
+      ...projection, account_id: main.id, provider: "BYBIT" as const,
+      environment: "MAINNET" as const, read_only: true,
+      positions: [{ account_id: main.id, symbol: "ETHUSDT", side: "Long",
+        size: "1", average_entry: "100", mark_price: "110", unrealized_pnl: "10" }],
+    };
+    rerender(<ModePanel {...props} accountWorkspaceProjection={mainProjection} />);
+    expect(screen.getByRole("button", { name: /Открыть ETHUSDT/ })).toBeInTheDocument();
+    rerender(<ModePanel {...props} accountWorkspaceProjection={null} />);
+    expect(screen.getByText("Позиции временно недоступны")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Открыть ETHUSDT/ })).not.toBeInTheDocument();
+    rerender(<ModePanel {...props} accountWorkspaceProjection={mainProjection} />);
+    fireEvent.click(screen.getByRole("button", { name: /Открыть ETHUSDT/ }));
+    expect(onWorkspaceSymbolSelect).toHaveBeenCalledWith("ETHUSDT");
+    expect(screen.queryByRole("dialog", { name: "Открытые позиции" })).not.toBeInTheDocument();
   });
 });
