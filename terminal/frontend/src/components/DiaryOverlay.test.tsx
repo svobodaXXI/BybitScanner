@@ -2160,6 +2160,9 @@ describe("Verified Wedge lineage in Statistics", () => {
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: "Подробности сделки" }));
     const section = await screen.findByRole("region", { name: "Связь сделки с паттерном" });
+    expect(section).toHaveClass("diary-pattern-detail");
+    expect(section.querySelector("dt")?.textContent).toBe("Паттерн");
+    expect(section.querySelector("dd")?.textContent).toBe("Зеркальный уровень");
     expect(section).toHaveTextContent("Зеркальный уровень");
     expect(section).toHaveTextContent("Тип паттерна");
     expect(section).toHaveTextContent(expected);
