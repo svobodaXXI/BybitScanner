@@ -1436,7 +1436,8 @@ export function ModePanel({
               applyPaperState={applyPaperState}
             />
           ) : null}
-          {openPositionsVisible && mode !== "AUTOPILOT" && accountWorkspaceProjection && accountWorkspaceProjection.provider !== "PAPER" ? (
+          {openPositionsVisible && mode !== "AUTOPILOT" && (accountWorkspaceProjection
+            ? accountWorkspaceProjection.provider !== "PAPER" : mode === "TERMINAL") ? (
             <LiveAccountInventory
               activeAccountName={activeAccountLabel && activeAccountLabel.id === accountWorkspaceProjection?.account_id
                 ? activeAccountLabel.name : ""}
