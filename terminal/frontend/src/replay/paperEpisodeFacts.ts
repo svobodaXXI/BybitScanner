@@ -8,6 +8,7 @@ import { isReplayUsdtSymbol } from "./runSetup";
 import { DEFAULT_DRAWING_STYLE, fibonacciPrices, type DrawingObject } from "../chart/drawingModel";
 import { timeToDrawingLogical } from "./replayDrawingCoordinates";
 import { projectArchivedBoundary } from "../chart/archivedBoundaryDrawings";
+import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
 
 export type PaperAllocation = {
   execution_id: string;
@@ -200,15 +201,12 @@ function parseOriginalGeometry(
     previous = stamp;
     barTimes.add(stamp);
   }
-  const allowed: Record<string, number> = {
-    ray: 2, segment: 2, horizontal: 1, "horizontal-ray": 1, fibonacci: 2,
-  };
   const ids = new Set<string>();
   const boundaries: OriginalBoundary[] = [];
   for (const rawLine of snapshot.boundaries) {
     const line = object(rawLine);
     const boundaryId = id(line.boundary_id, "boundary_id");
-    const need = allowed[line.kind as string];
+    const need = nativeBoundaryAnchorCount(line.kind);
     if (boundaryId.length > 128 || ids.has(boundaryId) || !need ||
         !Array.isArray(line.anchors) || line.anchors.length !== need)
       throw new Error("Неизвестная граница архивного оригинала");

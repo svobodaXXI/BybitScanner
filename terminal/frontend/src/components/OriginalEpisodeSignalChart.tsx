@@ -8,6 +8,7 @@ import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editor
 import { DrawingOverlay } from "../chart/DrawingOverlay";
 import type { DrawingObject } from "../chart/drawingModel";
 import { projectArchivedBoundary, type ArchivedBoundary } from "../chart/archivedBoundaryDrawings";
+import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
 import { tradeTrianglePoints, tradeMarkerPaint } from "../chart/robotTradeMarkers";
 import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
 import type { ChartTimeframe } from "../marketData/timeframes";
@@ -93,16 +94,14 @@ export function parseOriginalTradeSignal(
   const sourceTimes = new Set(bars.map(bar => bar.open_time_ms));
   const seenIds = new Set<string>();
   const boundaries: Boundary[] = [];
-  const countByKind: Record<string, number> = {
-    ray: 2, segment: 2, horizontal: 1, "horizontal-ray": 1, fibonacci: 2,
-  };
   for (const raw of source.boundaries) {
     if (!raw || typeof raw !== "object") return null;
     const row = raw as Record<string, unknown>;
     const id = row.boundary_id, kind = row.kind;
+    const count = nativeBoundaryAnchorCount(kind);
     if (typeof id !== "string" || !id || id.length > 128 || seenIds.has(id)
-        || typeof kind !== "string" || !Object.hasOwn(countByKind, kind)
-        || !Array.isArray(row.anchors) || row.anchors.length !== countByKind[kind]) return null;
+        || count === undefined
+        || !Array.isArray(row.anchors) || row.anchors.length !== count) return null;
     const anchors: Anchor[] = [];
     for (const item of row.anchors) {
       if (!item || typeof item !== "object") return null;
