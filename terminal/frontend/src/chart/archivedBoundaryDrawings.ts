@@ -1,4 +1,5 @@
 import { DEFAULT_DRAWING_STYLE, type DrawingObject } from "./drawingModel";
+import { frozenLinePriceAt } from "./drawingGeometry";
 
 type ArchivedAnchor = { bar_open_time_ms: number; price: number };
 export type ArchivedBoundary = {
@@ -35,8 +36,7 @@ export function projectArchivedBoundary(
   const right = times.slice().reverse().find(time => time <= end);
   if (left === undefined || right === undefined || left >= right) return null;
   const priceAt = (time: number) => boundary.anchors.length === 1 ? first.price :
-    first.price + (last.price - first.price) *
-      (time - first.bar_open_time_ms) / (last.bar_open_time_ms - first.bar_open_time_ms);
+    frozenLinePriceAt(first.bar_open_time_ms, first.price, last.bar_open_time_ms, last.price, time);
   const anchors = (boundary.anchors.length === 1 ? [left] : [left, right])
     .map(time => ({ logical: logicalAtTime(time), price: priceAt(time) }));
   if (anchors.some(a => !Number.isFinite(a.price))) return null;

@@ -34,6 +34,25 @@ export function rayEndPoint(
   const factor = candidates.length ? Math.min(...candidates) : 1;
   return { x: origin.x + dx * factor, y: origin.y + dy * factor };
 }
+/** Price on two frozen time/price anchors; no fitting or candle lookup. */
+export function frozenLinePriceAt(
+  fromMs: number, fromPrice: number, toMs: number, toPrice: number, timeMs: number,
+): number {
+  return fromPrice + (toPrice - fromPrice) * (timeMs - fromMs) / (toMs - fromMs);
+}
+
+/** Append the shared segment/ray primitive to the caller's current Canvas path.
+ * The caller owns clipping, styles, causal visibility and stroke batching.
+ */
+export function appendBoundaryPath(
+  context: Pick<CanvasRenderingContext2D, "moveTo" | "lineTo">,
+  origin: Point, direction: Point, rayBounds?: { width: number; height: number },
+): void {
+  const end = rayBounds ? rayEndPoint(origin, direction, rayBounds) : direction;
+  context.moveTo(origin.x, origin.y);
+  context.lineTo(end.x, end.y);
+}
+
 export function nearestOhlcAnchor(
   anchor: DrawingAnchor,
   candles: readonly {
