@@ -152,5 +152,197 @@ class StaticFrontendPublishTests(unittest.TestCase):
         self.assertEqual((self.webroot / "index.html").read_bytes(), self.old)
 
 
+
+class HistoricalDependencyRetentionTests(unittest.TestCase):
+    """Real isolated Git worktree, sealed bundle and lifecycle lock."""
+
+    def setUp(self):
+        import subprocess
+        from tools import vps_stage_retention as retention
+        self.retention = retention
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.parent = Path(self.temp.name).resolve()
+        self.source = self.parent / "transport"
+        self.source.mkdir()
+        self.journal = self.parent / "transactions"
+        self.journal.mkdir(mode=0o700)
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(self.source), *args],
+                stderr=subprocess.DEVNULL, timeout=15,
+            ).decode().strip()
+
+        git("init", "-q")
+        git("config", "user.name", "retention-test")
+        git("config", "user.email", "test@example.invalid")
+        for path in ("terminal/runtime/paper_http_server.py",
+                     "tools/vps_release_identity.py"):
+            file = self.source / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("# tracked release source\n")
+        frontend = self.source / "terminal/frontend"
+        frontend.mkdir()
+        self.lock = {"lockfileVersion": 3, "packages": {
+            "node_modules/example": {"version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/example/-/example-1.0.0.tgz",
+                "integrity": "sha512-test-fixture"},
+        }}
+        (frontend / "package-lock.json").write_text(json.dumps(self.lock))
+        (self.source / ".gitignore").write_text(
+            "terminal/frontend/node_modules/\nterminal/frontend/dist/\n"
+        )
+        git("add", ".")
+        git("commit", "-qm", "seed")
+        seed = git("rev-parse", "HEAD")
+        seed_manifest = retention.create_manifest(self.source, seed)
+
+        def commit(name):
+            git("commit", "--allow-empty", "-qm", name)
+            sha = git("rev-parse", "HEAD")
+            return sha, retention.create_manifest(self.source, sha)
+
+        self.sha, self.target_manifest = commit("completed historical")
+        self.previous, previous_manifest = commit("previous")
+        self.current, current_manifest = commit("current")
+        self.stage = self.parent / (retention.PREFIX + self.sha)
+        git("worktree", "add", "--detach", str(self.stage), self.sha)
+
+        for sha, old, target in (
+            (self.sha, seed_manifest, self.target_manifest),
+            (self.previous, self.target_manifest, previous_manifest),
+            (self.current, previous_manifest, current_manifest),
+        ):
+            tx = self.journal / sha
+            tx.mkdir(mode=0o700)
+            (tx / "editor-ready").write_bytes(sha.encode("ascii"))
+            (tx / "old.json").write_text(json.dumps(old))
+            (tx / "target.json").write_text(json.dumps(target))
+
+        self.frontend = self.stage / "terminal/frontend"
+        self.tree = self.frontend / "node_modules"
+        (self.tree / "example").mkdir(parents=True)
+        (self.tree / "example/index.js").write_text("dependency")
+        (self.tree / ".bin").mkdir()
+        (self.tree / ".bin/example").symlink_to("../example/index.js")
+        (self.tree / ".package-lock.json").write_text(json.dumps(self.lock))
+        self.bundle = self.frontend / "dist"
+        (self.bundle / "assets").mkdir(parents=True)
+        html = b'<script src="/assets/index.js"></script>'
+        js = b"sealed bundle"
+        (self.bundle / "index.html").write_bytes(html)
+        (self.bundle / "assets/index.js").write_bytes(js)
+        (self.bundle / "frontend-release.json").write_text(json.dumps({
+            "source_sha": self.sha,
+            "files": {"index.html": digest(html), "assets/index.js": digest(js)},
+        }))
+        self.old_receipt = (self.journal / self.sha / "old.json").read_bytes()
+        self.original_bundle = ui.inspect_bundle(self.bundle, self.sha)
+
+    def invoke(self, *, targets=None, installed=None, apply_plan=None):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        output = StringIO()
+        with patch.object(self.retention, "verify_release", return_value=self.current):
+            with redirect_stdout(output):
+                self.retention.run(
+                    installed or self.current, targets or [self.sha],
+                    apply_plan=apply_plan, parent=self.parent,
+                    journal=self.journal, root=self.parent / "installed",
+                    uid=os.geteuid(),
+                )
+        return output.getvalue()
+
+    def plan(self):
+        output = self.invoke()
+        self.assertIn("PLAN_ONLY", output)
+        self.assertTrue(self.tree.is_dir())
+        return next(line.split("=", 1)[1] for line in output.splitlines()
+                    if line.startswith("PLAN_SHA256="))
+
+    def test_exact_plan_removes_only_dependency_tree(self):
+        plan = self.plan()
+        self.assertIn("RETENTION_FINISHED", self.invoke(apply_plan=plan))
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(ui.inspect_bundle(self.bundle, self.sha), self.original_bundle)
+        self.assertEqual(self.retention.create_manifest(self.stage, self.sha),
+                         self.target_manifest)
+        self.assertEqual((self.journal / self.sha / "old.json").read_bytes(),
+                         self.old_receipt)
+        self.assertTrue((self.source / ".git").is_dir())
+        with self.assertRaises(OSError):
+            self.invoke(apply_plan=plan)
+
+    def test_changed_plan_refuses_before_removal(self):
+        plan = self.plan()
+        (self.tree / "example/index.js").write_text("modified after plan")
+        with self.assertRaisesRegex(ValueError, "approved_plan_changed"):
+            self.invoke(apply_plan=plan)
+        self.assertTrue(self.tree.is_dir())
+
+    def test_current_previous_and_stale_installed_are_protected(self):
+        for target in (self.current, self.previous):
+            with self.assertRaisesRegex(ValueError, "current_or_previous"):
+                self.invoke(targets=[target])
+        with self.assertRaisesRegex(ValueError, "installed_release_changed"):
+            self.invoke(installed=self.previous)
+        self.assertTrue(self.tree.is_dir())
+
+    def test_missing_completion_or_incomplete_predecessor_refuses(self):
+        incomplete = self.journal / ("f" * 40)
+        incomplete.mkdir(mode=0o700)
+        (incomplete / "old.json").write_text(json.dumps(self.target_manifest))
+        with self.assertRaisesRegex(ValueError, "recovery_predecessor"):
+            self.invoke()
+        (incomplete / "old.json").unlink()
+        incomplete.rmdir()
+        (self.journal / self.sha / "editor-ready").unlink()
+        with self.assertRaises(Exception):
+            self.invoke()
+        self.assertTrue(self.tree.is_dir())
+
+    def test_corrupt_bundle_or_untracked_checkout_preserves_dependencies(self):
+        (self.stage / "owner-notes.txt").write_text("owner work")
+        with self.assertRaisesRegex(ValueError, "local_checkout_content"):
+            self.invoke()
+        (self.stage / "owner-notes.txt").unlink()
+        (self.bundle / "assets/index.js").write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "bundle_content_mismatch"):
+            self.invoke()
+        self.assertTrue(self.tree.is_dir())
+
+    def test_symlink_or_unrecorded_package_refuses(self):
+        outside = self.parent / "outside"
+        outside.write_text("owner")
+        link = self.tree / "example/escape"
+        link.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "dependency_link_escapes"):
+            self.invoke()
+        self.assertEqual(outside.read_text(), "owner")
+        link.unlink()
+        (self.tree / "unrecorded").mkdir()
+        with self.assertRaisesRegex(ValueError, "unexpected_dependency_entry"):
+            self.invoke()
+        self.assertTrue(self.tree.is_dir())
+
+    def test_parallel_owner_action_and_invalid_batch_refuse(self):
+        plan = self.plan()
+        with self.retention._owner_action_lifecycle_guard(
+            trusted_uid=os.geteuid(), journal_root=self.journal,
+        ):
+            with self.assertRaises(BlockingIOError):
+                self.invoke(apply_plan=plan)
+        with self.assertRaisesRegex(ValueError, "invalid_target_batch"):
+            self.invoke(targets=[self.sha, self.sha])
+        self.assertTrue(self.tree.is_dir())
+
+    def test_invalid_second_target_does_not_remove_first(self):
+        plan = self.plan()
+        with self.assertRaises(Exception):
+            self.invoke(targets=[self.sha, "f" * 40], apply_plan=plan)
+        self.assertTrue(self.tree.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()
