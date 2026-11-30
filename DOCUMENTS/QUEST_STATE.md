@@ -14,7 +14,15 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 ---
 
-## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Защита от перенасыщения»
+## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Мобильный трейдер»
+
+Прямое распоряжение владельца: сначала полноценная ручная торговля с телефона в существующем Терминале — BUY/SELL Market, LIMIT create/amend/cancel, меню всех открытых позиций и переходы, закрытие/STOP/TAKE и корректный выбранный счёт. [#930](https://github.com/svobodaXXI/BybitScanner/issues/930#issuecomment-7287940122), [планёрка #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7287940911). #965 merged — защищённый независимый MAIN adapter; #1413 merged — диагностическое сообщение BUY/SELL, не исправление исполнения. Следующий шаг: read-only фактические health/selected account/capabilities/inventory существующего MAIN gateway, затем минимальный доказанный UI/transport delta. Runtime receipt ещё не получена. PAPER Robot и остальные направления сохраняют ownership; ручное MAIN включение и первый реальный ордер требуют отдельной явной authority и защищённой приёмки. Не снимать LIVE guards. XP без доказанного результата нет.
+
+**Отложены:** #1465 — совместное хранение нового PNG технически доказано [MUBARAKUSDT](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7287452371); #1488 — точный MIRROR original lookup, [WUSDT root evidence](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7287859266), выпуск/приёмка отдельно; #1441 — единый источник MIRROR и порядок заголовка [уточнение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1441#issuecomment-7287827103). Не возобновлять раньше ручного Терминала без команды владельца.
+
+---
+
+## ⏸ Отложенный квест TELEGRAM_UI — 30.11.2026: «Защита от перенасыщения»
 
 [#1465](https://github.com/svobodaXXI/BybitScanner/issues/1465) — read-only baseline; [доказанный контур архива](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7279094361), [запрос MONOLITH/SCANNER_ROBOT](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7279095111). PNG source-original/origin/candidate могут содержать одинаковые байты; existing exact-ID/image SHA gate нужен Telegram «К сигналу», MIRROR parent/first-card и frozen geometry API. #796 (последнее решение владельца) запрещает постоянные PNG сделок/отбракованных кандидатов, допускает временный ограниченный кэш; это не разрешение удалять архивы оригинальных сигналов. Сначала фактические объёмы/рост и доказательство идентичности, затем минимальный proposal; без отключения публикации через send_signal (внутри Robot handoff), изменения admission, удаления, SQL или VPS mutations. #1464 M5-only discovery merged, runtime не предполагается. XP без приёмки нет.
 
@@ -24,7 +32,7 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 ## ✅ Принятый этап Редактора — 30.11.2026: «Чистый холст»
 
-[Приёмка владельца #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455#issuecomment-7279874465): «Да, всё работает» после проверки нового сигнала без старой геометрии, перемещения и масштабирования графика. #1462 merged, включён в наблюдаемый Backend SHA 8a103140ddb4f8fcde66d32b92321efca1b81a2d ([#1212](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7279267231)); отдельная frontend receipt не подтверждена. +25 XP за принятый этап. Повторный захват будущего якоря BMTUSDT и восстановление предыдущего черновика — отдельно не проверены; #1455 не закрывать целиком. Активный квест #1465 сохраняется.
+[Приёмка владельца #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455#issuecomment-7279874465): «Да, всё работает» после проверки нового сигнала без старой геометрии, перемещения и масштабирования графика. #1462 merged, включён в наблюдаемый Backend SHA 8a103140ddb4f8fcde66d32b92321efca1b81a2d ([#1212](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7279267231)); отдельная frontend receipt не подтверждена. +25 XP за принятый этап. Повторный захват будущего якоря BMTUSDT и восстановление предыдущего черновика — отдельно не проверены; #1455 не закрывать целиком. Архивный квест #1465 отложен по новой команде владельца; активный #930.
 
 ---
 
