@@ -12,7 +12,7 @@ from robot_state_machine import RobotStateMachineError
 from scanner_geometry_cursor import ScannerGeometryCursorError
 
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from robot_restart_recovery import (
     EXPIRED_AT_APEX,
@@ -26,7 +26,6 @@ from robot_restart_recovery import (
 )
 from scanner_geometry_cursor import default_scanner_geometry_cursor_provider
 from terminal.domain.models import Category, PositionKey, PositionSide, TradingAccountId
-from terminal.exchange.events import InstrumentSnapshot
 from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
 from terminal.persistence.sqlite_store import (
     ConcurrentUpdate,
@@ -34,6 +33,9 @@ from terminal.persistence.sqlite_store import (
     RobotRuntimeStateRecord,
     SQLiteStore,
 )
+
+if TYPE_CHECKING:
+    from terminal.exchange.events import InstrumentSnapshot
 
 RECONCILING = "RECONCILING"
 READY = "READY"
