@@ -4,9 +4,85 @@ No decision authority. Only detached, bounded scalars leave the owner path.
 """
 from decimal import Decimal
 import hashlib
+from collections.abc import Mapping
+
+import robot_l_shape
+from terminal.application.normalization import normalize_limit_price
+from terminal.domain.models import OrderSide
 
 from terminal.market_data.models import BookHealth
 from terminal.persistence.sqlite_store import ExecutionApplyResult
+
+
+def classify_planned_stop(book, *, symbol, direction, stop, decided, now_ms):
+    """Same immutable book, closing side, existing two-second evidence limit."""
+    bid = book.bids[0].price.value if book.bids else None
+    ask = book.asks[0].price.value if book.asks else None
+    source = (book.source_generation, book.source_sequence, book.source_update_id)
+    if not (
+        book.symbol == symbol and book.health is BookHealth.READY
+        and type(decided) is int and type(now_ms) is int
+        and type(book.received_at_ms) is int
+        and decided <= book.received_at_ms <= now_ms
+        and now_ms - book.received_at_ms <= 2000
+        and all(type(value) is int and value >= 0 for value in source)
+        and bid is not None and ask is not None and 0 < bid < ask
+    ):
+        return "UNKNOWN"
+    crossed = bid <= stop if direction == "LONG" else ask >= stop
+    return "CROSS" if crossed else "ROOM"
+
+
+def prefill_classification(candidate, order, book, *, instrument, now_ms):
+    """Only native standalone MIRROR first entry; no order/protection mutation.
+
+    Recompute the frozen formation stop with the existing buffer and closing
+    side normalization. This is NOT a guarantee of the eventual postfill STOP.
+    None means not in scope; invalid evidence on a scoped entry is UNKNOWN.
+    """
+    if (candidate is None or candidate.status != "APPROVED"
+            or candidate.signal_snapshot.get("pattern") != "MIRROR"
+            or order.filled_quantity != 0
+            or order.trading_account_id.value != "paper"):
+        return None
+    try:
+        execution = (candidate.robot_state or {}).get("execution") or {}
+        plan = execution.get("mirror")
+        if not isinstance(plan, Mapping):
+            return "UNKNOWN"
+        if plan.get("mode") != "STANDALONE":
+            return "UNKNOWN" if plan.get("mode") is None else None
+        if (candidate.trading_account_id != order.trading_account_id
+                or candidate.symbol != order.symbol
+                or execution.get("limit_order_id") != order.order_id.value
+                or plan.get("decision") != "ATTACHED"
+                or instrument.symbol != order.symbol.value):
+            return "UNKNOWN"
+        terms = robot_l_shape.frozen_terms(candidate.signal_snapshot)
+        direction = terms.direction
+        if (plan.get("campaign_direction") != direction
+                or order.side is not (OrderSide.BUY if direction == "LONG" else OrderSide.SELL)):
+            return "UNKNOWN"
+        raw = robot_l_shape.preferred_stop(
+            candidate.signal_snapshot, terms, tick_size=instrument.tick_size,
+        )
+        entry = Decimal(str(plan.get("entry_price")))
+        if (Decimal(str(plan.get("stop_price"))) != raw or entry != order.price
+                or not entry.is_finite() or entry <= 0):
+            return "UNKNOWN"
+        stop = normalize_limit_price(
+            raw, instrument.tick_size,
+            OrderSide.SELL if direction == "LONG" else OrderSide.BUY,
+        )
+        if (not instrument.min_price <= stop <= instrument.max_price
+                or not (stop < entry if direction == "LONG" else entry < stop)):
+            return "UNKNOWN"
+        return classify_planned_stop(
+            book, symbol=order.symbol, direction=direction, stop=stop,
+            decided=plan.get("decided_at_ms"), now_ms=now_ms,
+        )
+    except (ValueError, TypeError, ArithmeticError, AttributeError, KeyError):
+        return "UNKNOWN"
 
 
 def first_fill_receipt(candidate, order, book, result, match_event_id):
@@ -45,19 +121,11 @@ def first_fill_receipt(candidate, order, book, result, match_event_id):
     bid = book.bids[0].price.value if book.bids else None
     ask = book.asks[0].price.value if book.asks else None
     age = event.executed_at_ms - book.received_at_ms
-    source = (book.source_generation, book.source_sequence, book.source_update_id)
-    valid = (
-        book.health is BookHealth.READY
-        and type(decided) is int and decided <= book.received_at_ms
-        and 0 <= age <= 2000
-        and all(type(value) is int and value >= 0 for value in source)
-        and bid is not None and ask is not None and 0 < bid < ask
-        and entry == order.price
+    classification = (
+        classify_planned_stop(book, symbol=order.symbol, direction=direction,
+                              stop=stop, decided=decided, now_ms=event.executed_at_ms)
+        if entry == order.price else "UNKNOWN"
     )
-    classification = "UNKNOWN"
-    if valid:
-        crossed = bid <= stop if direction == "LONG" else ask >= stop
-        classification = "CROSS" if crossed else "ROOM"
     return {
         "classification": classification,
         "account": "paper",
