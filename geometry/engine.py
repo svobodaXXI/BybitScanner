@@ -48,6 +48,7 @@ from .touches import _atr_series
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
+    restrict_recovered_strict_contacts,
 )
 
 from .ranking import (
@@ -595,6 +596,10 @@ def analyze_geometry(
                     "strict_wick_exception":
                         pair_metrics.get("strict_wick_exception_index") is not None,
 
+                    "same_swing_contact":
+                        upper_candidate.get("strict_wedge_same_swing_contact",
+                                            lower_candidate.get("strict_wedge_same_swing_contact")),
+
                     "body_breaches":
                         _body_zone_breach_count(
                             geometry
@@ -624,6 +629,7 @@ def analyze_geometry(
     # then the existing geometry_score. Scores are not recalculated.
     #
 
+    ranked_candidates = restrict_recovered_strict_contacts(ranked_candidates)
     eligible_candidates = [
         candidate
         for candidate in ranked_candidates
