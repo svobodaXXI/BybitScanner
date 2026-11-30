@@ -201,7 +201,9 @@ def attach_verified_robot_pattern_signals(
             continue
         # The same exact candidate already proved its entry orders and episode.
         # Reuse the Telegram origin projection; never consult a newer signal.
-        from telegram_labels import attached_mirror_metadata, mirror_origin_label, mirror_role_label
+        from telegram_labels import (
+            attached_mirror_metadata, mirror_boundary_type_label, mirror_origin_label, mirror_role_label,
+        )
 
         try:
             state = json.loads(candidate.get("robot_state_json") or "null")
@@ -214,6 +216,7 @@ def attach_verified_robot_pattern_signals(
             level_pattern = mirror.get("mirror_pattern") if mirror is not None else None
             origin = {
                 "mirror_origin_label": mirror_origin_label(source, level_pattern),
+                "mirror_boundary_type_label": mirror_boundary_type_label(mirror),
                 "mirror_role_label": mirror_role_label(
                     source, retest_confirmed=mirror is not None and mirror.get("retest_confirmed") is True,
                 ) or None,
