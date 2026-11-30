@@ -20,6 +20,7 @@ import robot_candidate_store
 import tests.test_telegram_delivery  # existing offline Scanner configuration stubs
 import l_shape_scanner
 import pandas as pd
+import pytest
 from tests.test_l_shape_detector import _long_shape
 from terminal.application.robot_autopilot import OUTCOME_ALLOW
 from terminal.application.robot_autopilot_shadow import (
@@ -679,16 +680,14 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
                 runtime.close()
 
 
-def test_initial_reservation_terminal_without_trade_reproduces_reentry_wait(tmp_path):
-    """#592 diagnostic: a never-submitted primary reservation still blocks.
-
-    This is a reproducer, not the final desired behavior. The temporary DB
-    models a terminal candidate and synchronized FLAT, without any order,
-    execution, command, trade or protection history. No live runtime runs.
-    """
-    import pytest
+@pytest.mark.parametrize("case", (
+    "pristine", "stale_confirmation", "missing_flat", "execution_intent",
+    "cancelled_limit", "active_limit", "other_approved",
+))
+def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
+    """Only never-submitted terminal initial reservations release a fresh entry."""
     from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
-    from terminal.domain.models import TradingAccountId
+    from terminal.domain.models import TradingAccountId, OrderId, OrderSide
     from terminal.persistence.sqlite_store import PersistenceError
     from tests.test_stop_reentry_adapter import lshape
 
@@ -724,30 +723,77 @@ def test_initial_reservation_terminal_without_trade_reproduces_reentry_wait(tmp_
         current = store.get_robot_candidate("first")
         store.save_robot_candidate_state(
             "first", status="INVALIDATED",
-            robot_state={"phase": "INVALIDATED", "execution": {}},
+            robot_state={"phase": "INVALIDATED", "execution": (
+                {"limit_order_id": "unresolved-intent"} if case == "execution_intent" else {}
+            )},
             expected_revision=current.state_revision, updated_at_ms=300_000,
         )
-        # Fixture only, matching the existing isolated STOP-reentry tests.
-        store._connection.execute(
-            """INSERT INTO position_projections (
-               trading_account_id,category,symbol,position_idx,side,quantity,
-               average_entry,realized_pnl,accumulated_fee,engaged_notional,
-               sync_state,version,updated_at_ms)
-               VALUES ('paper','linear','LABUSDT',0,'Flat','0',NULL,
-                       '0','0','0','synced',1,300000)"""
-        )
+        if case in {"cancelled_limit", "active_limit"}:
+            store.create_paper_limit(
+                client_action_id="old-create", request_fingerprint="create",
+                order_id=OrderId("old-limit"), order_link_id="old-link",
+                trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
+                price=Decimal("100"), quantity=Decimal("1"), created_at_ms=250_000,
+            )
+            if case == "cancelled_limit":
+                store.cancel_paper_limit(
+                    client_action_id="old-cancel", request_fingerprint="cancel",
+                    order_id=OrderId("old-limit"), trading_account_id=account,
+                    updated_at_ms=290_000,
+                )
+        if case == "other_approved":
+            store.create_robot_candidate(
+                candidate_id="other", trading_account_id=account, symbol=symbol,
+                status="APPROVED", signal_snapshot=lshape(breakout_ms=240_000),
+                approved_at_ms=300_000, updated_at_ms=300_000,
+            )
+        if case != "missing_flat":
+            # Fixture only, matching the existing isolated STOP-reentry tests.
+            store._connection.execute(
+                """INSERT INTO position_projections (
+                   trading_account_id,category,symbol,position_idx,side,quantity,
+                   average_entry,realized_pnl,accumulated_fee,engaged_notional,
+                   sync_state,version,updated_at_ms)
+                   VALUES ('paper','linear','LABUSDT',0,'Flat','0',NULL,
+                           '0','0','0','synced',1,300000)"""
+            )
         assert store.get_robot_candidate("first").status == "INVALIDATED"
-        assert not store.load_active_paper_limits(account, symbol)
         assert not store.load_executions_for_symbol(account, symbol)
         assert not store.load_commands_for_symbol_since(account, symbol, 0)
         assert not store.load_robot_reentry_campaign_trades(account, "first")
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
-        with pytest.raises(
-            PersistenceError, match="new pattern was not confirmed after previous close",
-        ), store.robot_admission_transaction():
-            automatic_reentry_proposal(
-                store, account, candidate_id="second", symbol=symbol,
-                snapshot=lshape(breakout_ms=360_000), now_ms=420_000,
-            )
-        assert store.get_robot_candidate("second") is None
+        snapshot = lshape(breakout_ms=240_000 if case == "stale_confirmation" else 360_000)
+        if case != "pristine":
+            with pytest.raises(
+                PersistenceError, match="new pattern was not confirmed after previous close",
+            ), store.robot_admission_transaction():
+                automatic_reentry_proposal(
+                    store, account, candidate_id="second", symbol=symbol,
+                    snapshot=snapshot, now_ms=420_000,
+                )
+            assert store.get_robot_candidate("second") is None
+        else:
+            with store.robot_admission_transaction():
+                proposal = automatic_reentry_proposal(
+                    store, account, candidate_id="second", symbol=symbol,
+                    snapshot=snapshot, now_ms=420_000,
+                )
+                assert proposal is not None
+                assert proposal.previous_stop_exec_id is None
+                assert proposal.original_risk_budget_usdt is not None
+                store.create_robot_candidate(
+                    candidate_id="second", trading_account_id=account, symbol=symbol,
+                    status="APPROVED", signal_snapshot=snapshot,
+                    approved_at_ms=420_000, updated_at_ms=420_000,
+                )
+                assert store.create_robot_reentry_campaign(
+                    account=account, campaign_id=proposal.campaign_id,
+                    first_candidate_id="second", direction=proposal.direction,
+                    frozen_thesis_sha256=proposal.frozen_thesis_sha256,
+                    original_risk_budget_usdt=proposal.original_risk_budget_usdt,
+                    reserved_risk_usdt=proposal.reserved_risk_usdt,
+                    reserved_at_ms=420_000,
+                )
+            assert store.get_robot_reentry_attempt_index(account, "second") == 1
+            assert store.get_robot_candidate("first").status == "INVALIDATED"
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
