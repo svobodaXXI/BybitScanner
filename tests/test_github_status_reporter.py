@@ -480,3 +480,113 @@ def test_wedge_watch_failure_does_not_break_existing_status(tmp_path):
                        post=lambda _,body: outputs.append(body), wedge_watch=fail,
                        now_ms=1_800_000_000_000) == 0
     assert len(outputs) == 1 and outputs[0].startswith("BYBITSCANNER_PUBLIC_STATUS_V1")
+
+
+def _be_outputs(tmp_path, proof, *, now=1_800_000_000_000, post=None):
+    from tools.github_status_reporter import BE_EVIDENCE_PATH, wedge_breakeven_watch
+    source = status_payload(robot="READY")
+    outputs = []
+    calls = []
+    def fetch(url):
+        calls.append(url)
+        if url == BACKEND + BE_EVIDENCE_PATH:
+            if isinstance(proof, Exception):
+                raise proof
+            return proof
+        return source[url]
+    rc = report_once(token_file=_token_file(tmp_path), state_dir=tmp_path / "outbox",
+                     fetch=fetch, post=post or (lambda _, body: outputs.append(body)),
+                     now_ms=now, be_watch=wedge_breakeven_watch)
+    return rc, outputs, calls
+
+
+def _be_proof(result):
+    return {"ok": True, "build_sha": "a" * 40, "result": result}
+
+
+@pytest.mark.parametrize("bad_proof", [
+    TimeoutError("PRIVATE_FAILURE"),
+    {"ok": True, "build_sha": "b" * 40, "result": "CONFIRMED"},
+    {"ok": True, "build_sha": "a" * 40, "result": "SECRETUSDT"},
+    {"ok": True, "build_sha": "a" * 40, "result": "CONFIRMED", "symbol": "SECRETUSDT"},
+    {"ok": False, "build_sha": "a" * 40, "result": "CONFIRMED"},
+    {"ok": 1, "build_sha": "a" * 40, "result": "CONFIRMED"},
+    {"ok": True, "build_sha": "a" * 40, "result": []},
+])
+def test_be_proof_malformed_or_unavailable_is_unknown(tmp_path, bad_proof):
+    rc, bodies, _ = _be_outputs(tmp_path, bad_proof)
+    assert rc == 0
+    assert len(bodies) == 2
+    assert bodies[0].startswith("BYBITSCANNER_PUBLIC_STATUS_V1\n")
+    assert bodies[1].startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1\n")
+    assert '"result": "UNKNOWN"' in bodies[1]
+    assert "SECRETUSDT" not in bodies[1]
+    assert "PRIVATE_FAILURE" not in bodies[1]
+    assert '"result"' not in bodies[0]
+
+
+def test_be_transitions_and_sticky_historical_confirmation(tmp_path):
+    from tools.github_status_reporter import BE_EVIDENCE_PATH
+    start = 1_800_000_000_000
+    for i, result in enumerate(("NONE", "NONE", "UNKNOWN", "CONFIRMED")):
+        rc, bodies, _ = _be_outputs(tmp_path, _be_proof(result), now=start + i * 1000)
+        assert rc == 0
+        proof_bodies = [b for b in bodies if b.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1")]
+        if i == 1:
+            assert not proof_bodies
+        else:
+            assert len(proof_bodies) == 1
+            assert '"result": "' + result + '"' in proof_bodies[0]
+    rc, bodies, calls = _be_outputs(tmp_path, TimeoutError("backend unavailable"),
+                                     now=start + 5000)
+    assert rc == 0
+    assert not bodies
+    assert BACKEND + BE_EVIDENCE_PATH not in calls
+    state = json.loads((tmp_path / "outbox/wedge-breakeven-watch.json").read_text())
+    assert state == {"last_result": "CONFIRMED", "pending": None}
+
+
+def test_be_uncertain_post_replays_identical_historical_receipt(tmp_path):
+    seen = []
+    def fail(_, body):
+        if body.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1"):
+            seen.append(body)
+            raise TimeoutError("unknown delivery")
+    rc, _, _ = _be_outputs(tmp_path, _be_proof("CONFIRMED"), post=fail)
+    assert rc == 0  # auxiliary failure cannot break base status
+    rc, bodies, calls = _be_outputs(tmp_path, _be_proof("UNKNOWN"),
+                                     now=1_800_000_001_000)
+    assert rc == 0
+    assert bodies == seen
+    from tools.github_status_reporter import BE_EVIDENCE_PATH
+    assert BACKEND + BE_EVIDENCE_PATH not in calls
+
+
+def test_be_private_state_symlink_is_rejected_without_breaking_status(tmp_path):
+    outside = tmp_path / "unrelated.json"
+    outside.write_text("owner data")
+    state = tmp_path / "outbox"
+    state.mkdir(mode=0o700)
+    (state / "wedge-breakeven-watch.json").symlink_to(outside)
+    rc, bodies, _ = _be_outputs(tmp_path, _be_proof("CONFIRMED"))
+    assert rc == 0
+    assert len(bodies) == 1
+    assert bodies[0].startswith("BYBITSCANNER_PUBLIC_STATUS_V1")
+    assert outside.read_text() == "owner data"
+
+
+def test_be_not_read_without_paper_safety_gate(tmp_path):
+    from tools.github_status_reporter import BE_EVIDENCE_PATH, wedge_breakeven_watch
+    source = status_payload()
+    source[BACKEND + "/api/health"]["paper_live_safe"] = False
+    calls = []
+    bodies = []
+    def fetch(url):
+        calls.append(url)
+        return source[url]
+    assert report_once(token_file=_token_file(tmp_path), state_dir=tmp_path / "outbox",
+                       fetch=fetch, post=lambda _, body: bodies.append(body),
+                       now_ms=1_800_000_000_000, be_watch=wedge_breakeven_watch) == 0
+    assert calls == [BACKEND + "/api/health"]
+    assert len(bodies) == 1
+    assert BE_EVIDENCE_PATH not in calls
