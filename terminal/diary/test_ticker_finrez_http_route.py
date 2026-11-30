@@ -356,8 +356,9 @@ def test_campaign_lineage_route_requires_exact_scope_and_refuses_unproven_histor
     calls = []
     episode = "te_" + "a" * 24
 
-    def read_source(path, *, include_campaign_evidence=False):
+    def read_source(path, *, include_campaign_evidence=False, include_wedge_evidence=False):
         assert path == source and include_campaign_evidence is True
+        assert include_wedge_evidence is True
         calls.append("read")
         return object()
 

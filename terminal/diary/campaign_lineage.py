@@ -3,9 +3,8 @@
 This projector is deliberately NOT a public replay endpoint. Its inputs must come
 from one read-only PAPER SQLite snapshot together with the reconstructed Diary
 episodes. In particular, an order controller, a symbol or matching timestamps
-alone are never evidence of a campaign member. Currently only entry orders with
-durable Box ownership can prove entry identity; other strategies remain unproven
-until they expose their own exact durable entry linkage.
+alone are never evidence of a campaign member. Durable Box entry ownership
+and the existing exact non-Box Diary proof for MIRROR/L-shape are supported.
 """
 from __future__ import annotations
 
@@ -93,6 +92,7 @@ def prove_robot_campaign_episodes(
     previous_stop_exec: str | None = None
     previous_exit_at: int | None = None
     previous_winner: str | None = None
+    used_native_entry = False
 
     for index, attempt in enumerate(ordered, 1):
         candidate = attempt["candidate_id"]
@@ -131,6 +131,12 @@ def prove_robot_campaign_episodes(
         }
         if not owned_orders:
             _deny("campaign_exact_entry_ownership_missing")
+        # Ownership conflicts must not disappear when selecting one campaign.
+        owners = {}
+        for row in entry_ownership:
+            if (row.get("trading_account_id") == account_id and row.get("role") == "ENTRY"
+                    and row.get("order_id") in owned_orders):
+                owners.setdefault(row["order_id"], set()).add(row.get("candidate_id"))
         winner = _one([
             row for row in obligations
             if row.get("trade_id") == trade["trade_id"]
@@ -167,7 +173,8 @@ def prove_robot_campaign_episodes(
                 continue
             if any(a.role not in {AllocationRole.OPEN, AllocationRole.INCREASE}
                    or execution_by_id.get(a.execution_key.exec_id.value) is None
-                   or execution_by_id[a.execution_key.exec_id.value].order_id.value not in owned_orders
+                   or owners.get(execution_by_id[a.execution_key.exec_id.value].order_id.value)
+                      != {candidate}
                    for a in open_allocations):
                 continue
             if episode.closed_at_ms != exit_execution.exchange_timestamp_ms:
@@ -187,6 +194,17 @@ def prove_robot_campaign_episodes(
                 continue
             eligible.append(episode)
         episode = _one(eligible, "campaign_episode_link_missing_or_ambiguous")
+        actual_open_orders = {
+            execution_by_id[a.execution_key.exec_id.value].order_id.value
+            for a in episode.allocations
+            if a.role in {AllocationRole.OPEN, AllocationRole.INCREASE}
+        }
+        used_native_entry = used_native_entry or any(
+            row.get("candidate_id") == candidate
+            and row.get("order_id") in actual_open_orders
+            and row.get("proof") == "EXACT_DIARY_NATIVE_ENTRY"
+            for row in entry_ownership
+        )
         episode_id = episode.trade_episode_id.value
         if episode_id in seen_episodes:
             _deny("campaign_episode_reused")
@@ -245,7 +263,10 @@ def prove_robot_campaign_episodes(
         "symbol": campaign["symbol"],
         "direction": campaign["direction"],
         "trade_episodes": mapped,
-        "evidence_scope": "EXACT_ROBOT_CANDIDATE_BOX_ENTRY_AND_RESOLVED_PROTECTION_EXIT",
+        "evidence_scope": (
+            "EXACT_ROBOT_CANDIDATE_ENTRY_AND_RESOLVED_PROTECTION_EXIT"
+            if used_native_entry else "EXACT_ROBOT_CANDIDATE_BOX_ENTRY_AND_RESOLVED_PROTECTION_EXIT"
+        ),
         "decisions_coverage": "NOT_PROVIDED",
         "market_candles_coverage": "NOT_PROVIDED",
     }
@@ -289,14 +310,46 @@ def _campaign_entry_ownership(evidence: Mapping[str, Sequence[Mapping[str, objec
     )
 
 
+def _native_campaign_entries(snapshot: PaperSourceSnapshot, episodes):
+    """Reuse the existing exact Diary proof on only the relevant closed episodes."""
+    from terminal.diary.robot_pattern_lineage import attach_verified_robot_pattern_signals
+
+    rows = [
+        dict(trade_episode_id=e.trade_episode_id.value, cohort="ROBOT",
+             symbol=e.position_key.symbol.value, side=e.side.value.upper(),
+             opened_at_ms=e.opened_at_ms, closed_at_ms=e.closed_at_ms,
+             execution_count=len(e.allocations),
+             pnl_usdt=str(e.realized_price_pnl - e.execution_fees))
+        for e in episodes
+    ]
+    report = attach_verified_robot_pattern_signals(snapshot, {
+        "account_id": "paper", "owner": "ROBOT",
+        "source_revision": snapshot.source_revision, "closed_episodes": rows,
+    })
+    proof_by_episode = {
+        row["trade_episode_id"]: row["verified_signal"]["candidate_id"]
+        for row in report["closed_episodes"]
+        if row.get("verified_signal", {}).get("status") == "PROVEN"
+        and row["verified_signal"].get("pattern") in {"MIRROR", "L-shape"}
+    }
+    fills = {item.dedup_key: item for item in snapshot.executions}
+    return tuple(
+        dict(trading_account_id="paper", candidate_id=proof_by_episode[e.trade_episode_id.value],
+             order_id=fills[a.execution_key].order_id.value, role="ENTRY",
+             proof="EXACT_DIARY_NATIVE_ENTRY")
+        for e in episodes if e.trade_episode_id.value in proof_by_episode
+        for a in e.allocations if a.role in {AllocationRole.OPEN, AllocationRole.INCREASE}
+    )
+
+
 def project_selected_paper_campaign(
     snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
     trade_episode_id: str, source_revision: int,
 ) -> dict[str, object]:
     """Resolve a selected Diary episode to a fully proven, closed Robot campaign.
 
-    Box entry ownership is the only currently supported exact entry join.
-    Missing campaign or other native strategy provenance stays unavailable,
+    Durable Box ownership and exact existing Diary MIRROR/L-shape entry proofs
+    are supported. Missing campaign or other strategy provenance stays unavailable,
     rather than grouping all same-ticker episodes into one replay.
     """
     if account_id != "paper" or owner != "ROBOT":
@@ -315,6 +368,7 @@ def project_selected_paper_campaign(
     )
     if selected.closed_at_ms is None:
         _deny("campaign_selected_episode_not_closed")
+    entry_ownership += _native_campaign_entries(snapshot, [selected])
     # This exact entry order is the only identity key used to discover the
     # campaign. Symbol/timing proximity never creates membership.
     execution_by_id = {
@@ -358,18 +412,24 @@ def project_selected_paper_campaign(
         and row.get("trading_account_id") == "paper"
     ]
     trade_ids = {row.get("trade_id") for row in trades}
+    obligations = [
+        row for row in evidence["obligations"]
+        if row.get("trade_id") in trade_ids and row.get("trading_account_id") == "paper"
+    ]
+    # Identify other attempts by resolved exit execution, never symbol/time proximity.
+    exit_ids = {row.get("exec_id") for row in obligations
+                if row.get("status") == "RESOLVED" and row.get("winning_leg") in {"STOP", "TAKE"}}
+    related = [
+        e for e in snapshot.episodes
+        if e.trade_episode_id.value != trade_episode_id and e.closed_at_ms is not None
+        and e.position_key.trading_account_id.value == "paper"
+        and e.allocations and e.allocations[-1].execution_key.exec_id.value in exit_ids
+    ]
+    entry_ownership += _native_campaign_entries(snapshot, related)
     return prove_robot_campaign_episodes(
         snapshot, account_id=account_id, trade_episode_id=trade_episode_id,
         source_revision=source_revision, campaign=campaign, attempts=attempts,
         trades=trades,
-        entry_ownership=[
-            row for row in entry_ownership
-            if row.get("candidate_id") in candidate_ids
-            and row.get("trading_account_id") == "paper"
-        ],
-        obligations=[
-            row for row in evidence["obligations"]
-            if row.get("trade_id") in trade_ids
-            and row.get("trading_account_id") == "paper"
-        ],
+        entry_ownership=entry_ownership,
+        obligations=obligations,
     )

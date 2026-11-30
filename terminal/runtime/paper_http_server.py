@@ -3577,6 +3577,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             try:
                 snapshot = load_paper_source_snapshot(
                     self.server.diary_source_db_path, include_campaign_evidence=True,
+                    include_wedge_evidence=True,
                 )
                 projection = project_selected_paper_campaign(
                     snapshot, account_id="paper", owner="ROBOT",
