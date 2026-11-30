@@ -2133,6 +2133,43 @@ describe("Verified Wedge lineage in Statistics", () => {
     expect(screen.queryByText("Версия стратегии")).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["Зеркальные уровни", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Граница паттерна · Rising Wedge", "Наклонная граница", "Наклонная граница"],
+    ["Граница паттерна · L-shape", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Граница паттерна · Rising Wedge", undefined, "Тип не подтверждён"],
+  ])("shows concise MIRROR deal details for %s (%s)", async (origin, boundaryType, expected) => {
+    const example = {
+      ...deal,
+      verified_signal: {
+        ...verified, pattern: "MIRROR",
+        evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+        mirror_origin_label: origin,
+        mirror_role_label: "Смена роли не подтверждена",
+        mirror_boundary_type_label: boundaryType,
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/diary/episode-facts")
+          || url.startsWith("/api/workspace/signal-geometry")) {
+        return new Response("", { status: 404 });
+      }
+      return new Response(JSON.stringify(mockReport([example])), { status: 200 });
+    }));
+    render(<DiaryOverlay accountKey="paper:mirror-detail" initialSection="DEALS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Подробности сделки" }));
+    const section = await screen.findByRole("region", { name: "Связь сделки с паттерном" });
+    expect(section).toHaveTextContent("Зеркальный уровень");
+    expect(section).toHaveTextContent("Тип паттерна");
+    expect(section).toHaveTextContent(expected);
+    expect(section).toHaveTextContent("5M");
+    expect(section).toHaveTextContent("candidate-42");
+    expect(section).toHaveTextContent("Источник: точная цепочка Robot candidate");
+    expect(section).not.toHaveTextContent("Роль уровня");
+    expect(section).not.toHaveTextContent("Смена роли не подтверждена");
+  });
+
   it("accepts exact non-Wedge Robot entry proof without inventing original geometry", async () => {
     const example = {
       ...deal,
