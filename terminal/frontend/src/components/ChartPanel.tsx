@@ -870,7 +870,7 @@ export function ChartPanel({
         xRange: xr,
         priceRange: pr,
       };
-    else if (tool === "select") {
+    else if (tool === "select" || (editorMode && tool === "crosshair")) {
       if (chart.timeScale().coordinateToLogical(p.x) !== null) {
         gesture.current = {
           type: "plot-pan",
@@ -1034,10 +1034,28 @@ export function ChartPanel({
       series = seriesRef.current,
       p = relative(event);
     if (!chart || !series || !p) return;
+    const factor = Math.exp(-event.deltaY * 0.0015);
+    const host = hostRef.current;
+    const priceAxis = editorMode && host && chartAxisTarget(
+      p, host.clientWidth, host.clientHeight,
+      chart.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK,
+      TIME_SCALE_HEIGHT,
+    ) === "PRICE";
+    if (priceAxis) {
+      const pr = chart.priceScale("right").getVisibleRange();
+      const price = series.coordinateToPrice(p.y);
+      if (pr && price !== null) {
+        chart.priceScale("right").setAutoScale(false);
+        chart.priceScale("right").setVisibleRange(
+          scaleRangeAroundAnchor(pr.from, pr.to, price, factor),
+        );
+        event.preventDefault();
+      }
+      return;
+    }
     const xr = chart.timeScale().getVisibleLogicalRange(),
       logical = chart.timeScale().coordinateToLogical(p.x);
     if (!xr || logical === null) return;
-    const factor = Math.exp(-event.deltaY * 0.0015);
     chart
       .timeScale()
       .setVisibleLogicalRange(
@@ -1375,7 +1393,7 @@ export function ChartPanel({
         ) : null}
         <DrawingOverlay
           drawings={drawings}
-          referenceDrawings={referenceDrawings}
+          referenceDrawings={editorMode && newSignalMode ? [] : referenceDrawings}
           selectedId={selectedId}
           tool={tool}
           magnet={magnet}
