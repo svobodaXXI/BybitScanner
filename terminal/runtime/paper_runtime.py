@@ -26,6 +26,7 @@ from terminal.application.command_identity import (
 )
 from terminal.application.robot_trade_ledger import (
     attest_wedge_partial, prove_robot_open_trade_ledger, prove_wedge_partial_remainder,
+    wedge_expected_protection_prices,
 )
 from terminal.api.models import (
     ClientActionId, CloseAllCommandRequest, CloseAllCommandResponse, CommandResult, CommandResultStatus,
@@ -1097,6 +1098,7 @@ class PaperRuntime:
                 robot_latest_geometry_index_provider or self._robot_latest_geometry_index
             ),
             clock_ms=lambda: int(time.time() * 1000),
+            instrument_provider=self._instrument_provider,
         )
         self._robot_recovery.recover()
         # RobotBreakoutMonitor runs on its own background thread
@@ -4753,6 +4755,9 @@ class PaperRuntime:
         position = self.store.get_position_projection(key)
         protection = self.store.get_protection_projection(key)
         side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
+        expected_stop, expected_take = wedge_expected_protection_prices(
+            trade, tick_size=self._instrument_provider(candidate.symbol.value).tick_size,
+        )
         if (
             position is None or position.side is not side
             or position.quantity.value != trade.entry_quantity
@@ -4760,8 +4765,8 @@ class PaperRuntime:
             or position.sync_state not in ("synced", "synchronized")
             or protection is None or protection.status != "confirmed_active"
             or protection.pending_command_id is not None
-            or protection.stop_loss != trade.stop_price
-            or protection.take_profit != trade.take_price
+            or protection.stop_loss != expected_stop
+            or protection.take_profit != expected_take
         ):
             raise RuntimeError("BE owned position and STOP/TAKE not proven")
         entries = robot_entry_order_ids(
@@ -5031,6 +5036,9 @@ class PaperRuntime:
         projection = self.store.get_protection_projection(key)
         position = self.store.get_position_projection(key)
         expected_side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
+        expected_stop, expected_take = wedge_expected_protection_prices(
+            trade, tick_size=self._instrument_provider(candidate.symbol.value).tick_size,
+        )
         if (
             position is None or position.side is not expected_side
             or position.sync_state not in ("synced", "synchronized")
@@ -5039,16 +5047,16 @@ class PaperRuntime:
             )
             or projection is None or projection.status != "confirmed_active"
             or projection.pending_command_id is not None or projection.stop_loss is None
-            or projection.take_profit != trade.take_price
+            or projection.take_profit != expected_take
             or self.store.load_active_paper_limits(self._paper_account_id, candidate.symbol)
             or any(
                 cmd.trading_account_id == self._paper_account_id and cmd.symbol == candidate.symbol
                 for cmd in self.store.load_unfinished_commands()
             )
             or (
-                trade.direction == "LONG" and projection.stop_loss < trade.stop_price
+                trade.direction == "LONG" and projection.stop_loss < expected_stop
             ) or (
-                trade.direction == "SHORT" and projection.stop_loss > trade.stop_price
+                trade.direction == "SHORT" and projection.stop_loss > expected_stop
             )
             or self.store.load_unresolved_paper_protection_obligations(self._paper_account_id)
             or active_robot_owner_candidate_ids(
@@ -5134,8 +5142,8 @@ class PaperRuntime:
             raise RuntimeError("BE post-fill book has no executable quote")
         price = levels[0].price.value
         if (
-            (trade.direction == "LONG" and not (projection.stop_loss < price < trade.take_price))
-            or (trade.direction == "SHORT" and not (trade.take_price < price < projection.stop_loss))
+            (trade.direction == "LONG" and not (projection.stop_loss < price < expected_take))
+            or (trade.direction == "SHORT" and not (expected_take < price < projection.stop_loss))
         ):
             raise RuntimeError("BE quote no longer within armed protections")
         proposed_stop = robot_protection.fee_aware_break_even_stop(
@@ -6595,6 +6603,7 @@ class PaperRuntime:
                         prove_wedge_partial_remainder(
                             self.store, trade, position,
                             self.store.get_protection_projection(position_key),
+                            tick_size=self._instrument_provider(trade.symbol.value).tick_size,
                         )
                     except Exception:
                         unresolved_trade_ids.add(trade.trade_id)
