@@ -1654,6 +1654,8 @@ def project_state(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 def project_mirror_levels(root=None, *, limit: int = 200, include_waiting: bool = False) -> dict[str, Any]:
     """Terminal read model over every state file; never writes, never blocks the PAPER owner."""
 
+    from telegram_labels import mirror_origin_label, mirror_role_label
+
     directory = evidence_root(root) / STATE_DIR
     rows, unreadable, counts = [], [], {}
     for path in sorted(directory.glob("*.json")) if directory.exists() else ():
@@ -1666,7 +1668,16 @@ def project_mirror_levels(root=None, *, limit: int = 200, include_waiting: bool 
         for row in projected:
             counts[row["status"]] = counts.get(row["status"], 0) + 1
             if include_waiting or row["status"] != STATUS_WAITING:
-                rows.append(row)
+                # Presentation of this exact registry level, never merged aliases.
+                level = row["level"]
+                source = level.get("source")
+                rows.append({
+                    **row,
+                    "mirror_origin_label": mirror_origin_label(source, level.get("pattern")),
+                    "mirror_role_label": mirror_role_label(
+                        source, retest_confirmed=row["status"] == STATUS_RETESTED,
+                    ) or None,
+                })
     rows.sort(key=lambda r: (bool(r["candidate"]), int(r["last_event_ms"] or 0)), reverse=True)
     return {"levels": rows[:limit], "counts": counts, "total": len(rows), "unreadable": unreadable,
             # Legacy field scopes ONLY this read-only level observation,

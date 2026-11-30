@@ -122,7 +122,7 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
                 main.run_scan_pass()
                 main.run_scan_pass()
 
-        self.assertEqual(scan.call_count, 4)
+        self.assertEqual([call.kwargs["timeframe"] for call in scan.call_args_list], ["5", "5"])
         self.assertEqual(photo.call_count, 1)
         text.assert_called_once()
         self.assertEqual(send_order, ["text", "photo"])

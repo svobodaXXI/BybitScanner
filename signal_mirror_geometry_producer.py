@@ -21,6 +21,7 @@ def build_mirror_geometry_snapshot(signal_id, frozen):
         bar_times = {bar["open_time_ms"] for bar in bars}
         result = []
         selected_count = 0
+        selected = None
         seen = set()
         for level in frozen["levels"]:
             name = level["level_id"]
@@ -30,6 +31,7 @@ def build_mirror_geometry_snapshot(signal_id, frozen):
             is_selected = level.get("selected") is True
             if is_selected:
                 selected_count += 1
+                selected = level
             # The source level might predate the bounded frozen candle chart.
             # Do not shift its true anchor to a different candle.
             anchors = level["anchors"]
@@ -73,6 +75,12 @@ def build_mirror_geometry_snapshot(signal_id, frozen):
             item["boundary_id"] == frozen["level_id"] for item in result
         ):
             return None
+        # The selected event facts are already frozen; do not infer source
+        # from boundary kind, parent aliases or the archived caption.
+        if (selected is None or selected.get("level_id") != frozen["level_id"]
+                or selected.get("source") != frozen.get("source")
+                or selected.get("pattern") != frozen.get("pattern")):
+            return None
         snapshot = {
             "schema_version": 1,
             "signal_id": str(signal_id),
@@ -80,6 +88,15 @@ def build_mirror_geometry_snapshot(signal_id, frozen):
             "timeframe": timeframe,
             "bars": bars,
             "boundaries": result,
+            "mirror_origin": {
+                "level_id": selected["level_id"],
+                "source": selected.get("source"),
+                "pattern": selected.get("pattern"),
+                "retest_confirmed": (
+                    frozen.get("event_kind") == "first_retest"
+                    and frozen.get("retest_confirmed") is True
+                ),
+            },
         }
         validate_snapshot(
             snapshot, candidate_id=str(signal_id),

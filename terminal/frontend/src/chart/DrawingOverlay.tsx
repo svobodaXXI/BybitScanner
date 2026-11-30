@@ -11,6 +11,8 @@ import {
   type DrawingAnchor,
   type DrawingObject,
   type DrawingTool,
+  DEFAULT_DRAWING_STYLE,
+  FIBONACCI_BAND_COLORS,
   fibonacciBands,
   fibonacciLabel,
   fibonacciPrices,
@@ -24,13 +26,6 @@ export interface DrawingCoordinates {
   yToPrice(value: number): number | null;
 }
 const HIT_RADIUS = 12;
-const FIBONACCI_BAND_COLORS = [
-  "rgb(59 198 57 / 8%)",
-  "rgb(92 156 196 / 8%)",
-  "rgb(224 180 91 / 8%)",
-  "rgb(150 112 196 / 8%)",
-  "rgb(205 77 90 / 8%)",
-] as const;
 const fmtDuration = (seconds: number) =>
   seconds >= 3600
     ? `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`
@@ -91,7 +86,7 @@ export function DrawingOverlay({
     [coordinates],
   );
   const anchorOf = useCallback(
-    (event: React.PointerEvent): DrawingAnchor | null => {
+    (event: React.PointerEvent, recoverExistingAnchor = false): DrawingAnchor | null => {
       const rect = event.currentTarget.getBoundingClientRect();
       if (event.clientX - rect.left >= rect.width - priceScaleWidth ||
           event.clientY - rect.top >= rect.height - 30) return null;
@@ -102,8 +97,11 @@ export function DrawingOverlay({
       // owner review, snap only the time to a real frozen candle; keep price
       // freely editable unless the existing OHLC magnet catches a nearby bar.
       // Never clamp a drag beyond the frozen window to its first/last bar.
-      if (candleAligned && (logical < 0 || logical > candles.length - 1))
-        return null;
+      if (candleAligned && (logical < 0 || logical > candles.length - 1)) {
+        // A previously displaced ray anchor is still an interactive drawing.
+        // Recover it without relaxing the placement rule for new anchors.
+        return recoverExistingAnchor ? { logical: Math.round(logical), price } : null;
+      }
       // Search from the *actual pointer pixel*. Rounding before the magnet
       // discards horizontal distance and can select the wrong bar on zoomed
       // mobile charts. Only persisted Editor anchors must use integer candles.
@@ -284,10 +282,13 @@ export function DrawingOverlay({
     for (let i = drawings.length - 1; i >= 0; i--) {
       const d = drawings[i];
       if (d.hidden) continue;
-      const pts = d.anchors.map(pointOf).filter((p): p is Point => p !== null);
-      for (let a = 0; a < pts.length; a++)
-        if (pointDistance(point, pts[a]) <= HIT_RADIUS)
+      const anchorPoints = d.anchors.map(pointOf);
+      for (let a = 0; a < anchorPoints.length; a++) {
+        const candidate = anchorPoints[a];
+        if (candidate && pointDistance(point, candidate) <= HIT_RADIUS)
           return { id: d.id, anchor: a };
+      }
+      const pts = anchorPoints.filter((p): p is Point => p !== null);
       if (d.type === "fibonacci" && pts.length === 2) {
         const levels = fibonacciPrices(
           d.anchors[0].price,
@@ -349,9 +350,17 @@ export function DrawingOverlay({
       : [...drawings, drawing];
   const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (event.pointerType === "touch" && event.isPrimary === false) return;
-    const anchor = anchorOf(event);
-    if (!anchor) return;
     const rect = event.currentTarget.getBoundingClientRect();
+    let anchor = anchorOf(event);
+    if (!anchor && candleAligned && tool === "select" && !draftRef.current) {
+      const found = hit({ x: event.clientX - rect.left, y: event.clientY - rect.top }, rect);
+      const existing = found && drawings.find((drawing) => drawing.id === found.id);
+      if (found && found.anchor !== null && existing && existing.type === "ray" && !existing.locked &&
+          existing.anchors[found.anchor].logical > candles.length - 1) {
+        anchor = anchorOf(event, true);
+      }
+    }
+    if (!anchor) return;
     if (
       draftRef.current?.type === "fibonacci" &&
       draftRef.current.anchors.length === 1
@@ -457,7 +466,7 @@ export function DrawingOverlay({
       id: `drawing-${Date.now()}`,
       type,
       anchors: [anchor],
-      style: { color: "#e0b45b", lineWidth: 1.5 },
+      style: { ...DEFAULT_DRAWING_STYLE },
       locked: false,
       hidden: false,
     } as DrawingObject;
@@ -496,7 +505,11 @@ export function DrawingOverlay({
     }
   };
   const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    const anchor = anchorOf(event);
+    const activeDrag = dragRef.current;
+    const recoverExistingAnchor = !!activeDrag && activeDrag.original.type === "ray" &&
+      activeDrag.anchor !== null &&
+      activeDrag.original.anchors[activeDrag.anchor].logical > candles.length - 1;
+    const anchor = anchorOf(event, recoverExistingAnchor);
     if (!anchor) return;
     if (
       draftRef.current?.type === "fibonacci" &&

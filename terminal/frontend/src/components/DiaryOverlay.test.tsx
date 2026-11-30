@@ -201,6 +201,8 @@ const mirrorResponse = {
       breakout: { direction: "DOWN", campaign_direction: "LONG", open_time_ms: 1792843800000, open: 0.12299, close: 0.12228 },
       breakout_evidence: { kind: "FULL_BODY", body_atr: 2.21 },
       level_label: "Broadening lower",
+      mirror_origin_label: "Граница паттерна · Broadening",
+      mirror_role_label: null,
       level_geometry_text: "наклонная A1 2026-10-24 05:20 UTC 0.12433 → A2 2026-10-24 09:00 UTC 0.1237",
       first_retest_text: "ещё не было (уровень свежий)",
       imbalance_text: "нет (на допуск не влияет)",
@@ -298,10 +300,26 @@ describe("DiaryOverlay", () => {
 
     expect(await screen.findByText("KNCUSDT")).toBeTruthy();
     expect(screen.getByText("КАНДИДАТ")).toBeTruthy();
+    expect(screen.getByText("Граница паттерна · Broadening")).toBeTruthy();
     expect(screen.getByText(/Уровень Broadening lower: наклонная A1/)).toBeTruthy();
     expect(screen.getByText("Ретест: ещё не было (уровень свежий)")).toBeTruthy();
     expect(screen.getByText(/PAPER NOT_AUTHORIZED/)).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith("/api/scanner/mirror-levels");
+  });
+
+  it("renders exact horizontal origin and leaves old payloads unconfirmed, without inferring from aliases", async () => {
+    const base = mirrorResponse.levels[0];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => ({
+      ok: true, json: async () => ({ ...mirrorResponse, levels: [
+        { ...base, mirror_origin_label: "Зеркальные уровни", mirror_role_label: "Смена роли не подтверждена" },
+        { ...base, level_id: "legacy", mirror_origin_label: undefined, mirror_role_label: undefined },
+      ] }),
+    })));
+    render(<DiaryOverlay accountKey="paper:mirror-origins" initialSection="MIRROR" onClose={() => {}} />);
+    expect(await screen.findByText("Зеркальные уровни")).toBeTruthy();
+    expect(screen.getByText("Смена роли не подтверждена")).toBeTruthy();
+    expect(screen.getByText("Источник не подтверждён")).toBeTruthy();
+    expect(screen.queryByText("Граница паттерна · Broadening")).not.toBeInTheDocument();
   });
 
   it("refetches after active account authority changes", async () => {
@@ -2113,6 +2131,46 @@ describe("Verified Wedge lineage in Statistics", () => {
     expect(screen.getByText("5M")).toBeInTheDocument();
     expect(screen.getByText(/Источник: точная цепочка Robot candidate/)).toBeInTheDocument();
     expect(screen.queryByText("Версия стратегии")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["Зеркальные уровни", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Граница паттерна · Rising Wedge", "Наклонная граница", "Наклонная граница"],
+    ["Граница паттерна · L-shape", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Граница паттерна · Rising Wedge", undefined, "Тип не подтверждён"],
+  ] as const)("shows concise MIRROR deal details for %s (%s)", async (origin, boundaryType, expected) => {
+    const example = {
+      ...deal,
+      verified_signal: {
+        ...verified, pattern: "MIRROR",
+        evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+        mirror_origin_label: origin,
+        mirror_role_label: "Смена роли не подтверждена",
+        mirror_boundary_type_label: boundaryType,
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/diary/episode-facts")
+          || url.startsWith("/api/workspace/signal-geometry")) {
+        return new Response("", { status: 404 });
+      }
+      return new Response(JSON.stringify(mockReport([example])), { status: 200 });
+    }));
+    render(<DiaryOverlay accountKey="paper:mirror-detail" initialSection="DEALS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Подробности сделки" }));
+    const section = await screen.findByRole("region", { name: "Связь сделки с паттерном" });
+    expect(section).toHaveClass("diary-pattern-detail");
+    expect(section.querySelector("dt")?.textContent).toBe("Паттерн");
+    expect(section.querySelector("dd")?.textContent).toBe("Зеркальный уровень");
+    expect(section).toHaveTextContent("Зеркальный уровень");
+    expect(section).toHaveTextContent("Тип паттерна");
+    expect(section).toHaveTextContent(expected);
+    expect(section).toHaveTextContent("5M");
+    expect(section).toHaveTextContent("candidate-42");
+    expect(section).toHaveTextContent("Источник: точная цепочка Robot candidate");
+    expect(section).not.toHaveTextContent("Роль уровня");
+    expect(section).not.toHaveTextContent("Смена роли не подтверждена");
   });
 
   it("accepts exact non-Wedge Robot entry proof without inventing original geometry", async () => {

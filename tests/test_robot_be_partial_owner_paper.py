@@ -278,6 +278,9 @@ def _assert_paired_native_exit_economics(case, direction):
 
 
 class RobotBePartialOwnerPaperTests(unittest.TestCase):
+    fixture_stop = Decimal("64000")
+    fixture_take = Decimal("65300")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -295,8 +298,8 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.runtime._limit_executor.clock_ms = lambda: self.minute + 30000
         _open_robot_position_with_confirmed_protection(
             self.runtime, symbol=self.symbol.value,
-            entry_price=Decimal("64250.5"), stop_price=Decimal("64000"),
-            take_price=Decimal("65300"), trade_id=self.trade_id,
+            entry_price=Decimal("64250.5"), stop_price=self.fixture_stop,
+            take_price=self.fixture_take, trade_id=self.trade_id,
             candidate_id=self.candidate_id,
         )
         candidate = self.runtime.store.get_robot_candidate(self.candidate_id)
@@ -986,6 +989,9 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
 class RobotBeShortOwnerPaperTests(unittest.TestCase):
     """SHORT mirror of the real PAPER owner path, not only math helpers."""
 
+    fixture_stop = Decimal("64500")
+    fixture_take = Decimal("63400")
+
     def setUp(self):
         from terminal.api.models import (
             ClientActionId, CommandResultStatus, LimitCommandRequest,
@@ -1019,10 +1025,10 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
         self.assertEqual(submitted.status, CommandResultStatus.COMPLETED)
         self.assertEqual(self.runtime.robot_match_symbol(self.symbol.value), 1)
         executor.create_stop(PaperStopMutationRequest(
-            ClientActionId(self.trade_id + "-stop"), self.symbol.value, Decimal("64500"),
+            ClientActionId(self.trade_id + "-stop"), self.symbol.value, self.fixture_stop,
         ))
         executor.create_take(PaperStopMutationRequest(
-            ClientActionId(self.trade_id + "-take"), self.symbol.value, Decimal("63400"),
+            ClientActionId(self.trade_id + "-take"), self.symbol.value, self.fixture_take,
         ))
         self.runtime.store.create_robot_candidate(
             candidate_id=self.candidate_id, trading_account_id=self.account,
@@ -1038,8 +1044,8 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
             candidate_id=self.candidate_id, symbol=self.symbol, direction="SHORT",
             pattern="Rising Wedge", source_timeframe="1", signal_time_ms=900,
             entry_time_ms=1500, entry_path="LIMIT", actual_wv=Decimal("0.8"),
-            average_entry=price, stop_price=Decimal("64500"),
-            take_price=Decimal("63400"), entry_quantity=self.initial_quantity,
+            average_entry=price, stop_price=self.fixture_stop,
+            take_price=self.fixture_take, entry_quantity=self.initial_quantity,
             entry_position_version=projection.version, created_at_ms=1500,
         )
         candidate = self.runtime.store.get_robot_candidate(self.candidate_id)
@@ -1233,6 +1239,115 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
         self.assertEqual(again.status, CommandResultStatus.COMPLETED)
         self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, stop)
         self.assertEqual(len(reopened.store.load_executions()), count_before)
+
+class _OffTickProtectionRegression:
+    """Real PAPER protection creation normalizes raw strategy terms at tick 0.5."""
+
+    def test_off_tick_partial_restart_stop_and_second_restart(self):
+        from unittest.mock import patch
+
+        trade = self.runtime.store.get_robot_trade(self.trade_id)
+        self.assertEqual(trade.stop_price, self.fixture_stop)
+        self.assertEqual(trade.take_price, self.fixture_take)
+        original = self.runtime.store.get_protection_projection(self.key)
+        self.assertEqual(original.stop_loss, self.expected_stop)
+        self.assertEqual(original.take_profit, self.expected_take)
+        self.assertNotEqual(original.stop_loss, trade.stop_price)
+        self.assertNotEqual(original.take_profit, trade.take_price)
+        before = len(self.runtime.store.load_executions())
+        self.assertEqual(self.partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(len(self.runtime.store.load_executions()), before + 1)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), original)
+        self.runtime.close()
+
+        reopened = _runtime(self.db)
+        self.addCleanup(reopened.close)
+        recovered = reopened._robot_recovery.recover()
+        self.assertTrue(recovered.admission_ready, recovered.runtime_state.reason)
+        reopened._wedge_be_auto_paper_enabled = True
+        with patch.object(reopened._robot_api, "full_close",
+                          side_effect=AssertionError("partial must never be repeated")):
+            outcome = reopened._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=None,
+                book=self.fresh_book(),
+            )
+            self.assertEqual(outcome.status, CommandResultStatus.COMPLETED)
+            protected = reopened.store.get_protection_projection(self.key)
+            self.assertEqual(protected.take_profit, self.expected_take)
+            if trade.direction == "LONG":
+                self.assertGreater(protected.stop_loss, self.expected_stop)
+            else:
+                self.assertLess(protected.stop_loss, self.expected_stop)
+            self.assertEqual(len(reopened.store.load_executions()), before + 1)
+        reopened.close()
+        final = _runtime(self.db)
+        self.addCleanup(final.close)
+        recovered = final._robot_recovery.recover()
+        self.assertTrue(recovered.admission_ready, recovered.runtime_state.reason)
+        self.assertEqual(final.store.get_protection_projection(self.key), protected)
+        self.assertEqual(len(final.store.load_executions()), before + 1)
+        frozen = final.store.get_robot_trade(self.trade_id)
+        self.assertEqual((frozen.stop_price, frozen.take_price),
+                         (self.fixture_stop, self.fixture_take))
+
+    def test_genuinely_different_take_blocks_before_partial(self):
+        from terminal.api.models import ClientActionId, PaperStopMutationRequest
+
+        before = len(self.runtime.store.load_executions())
+        changed = self.runtime._robot_amend_take(PaperStopMutationRequest(
+            ClientActionId(self.trade_id + "-different-take"),
+            self.symbol.value, self.expected_take + Decimal("0.5"),
+        ))
+        self.assertEqual(changed.status, CommandResultStatus.COMPLETED)
+        with self.assertRaisesRegex(RuntimeError, "BE owned position and STOP/TAKE not proven"):
+            self.partial()
+        self.assertEqual(len(self.runtime.store.load_executions()), before)
+        execution = self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"]
+        self.assertNotIn("wedge_be_partial_intent", execution)
+
+    def test_genuinely_different_take_blocks_remainder_recovery(self):
+        from terminal.api.models import ClientActionId, PaperStopMutationRequest
+
+        self.assertEqual(self.partial().status, CommandResultStatus.COMPLETED)
+        before = len(self.runtime.store.load_executions())
+        changed = self.runtime._robot_amend_take(PaperStopMutationRequest(
+            ClientActionId(self.trade_id + "-different-take-after-partial"),
+            self.symbol.value, self.expected_take + Decimal("0.5"),
+        ))
+        self.assertEqual(changed.status, CommandResultStatus.COMPLETED)
+        with self.assertRaisesRegex(RuntimeError, "BE remainder or live protection unproven"):
+            self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id, book=self.fresh_book(), worst_case_slippage_ticks=2,
+            )
+        recovery = self.runtime._robot_recovery.recover()
+        self.assertFalse(recovery.admission_ready)
+        self.assertEqual(len(self.runtime.store.load_executions()), before)
+        execution = self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"]
+        self.assertNotIn("wedge_be_stop_intent", execution)
+
+
+class RobotBeOffTickLongTests(_OffTickProtectionRegression, unittest.TestCase):
+    fixture_stop = Decimal("64000.1")
+    fixture_take = Decimal("65300.1")
+    expected_stop = Decimal("64000.5")
+    expected_take = Decimal("65300.5")
+    setUp = RobotBePartialOwnerPaperTests.setUp
+    partial = RobotBePartialOwnerPaperTests.run_partial
+
+    def fresh_book(self):
+        return _crossing_book(self.symbol.value, bid="64800", ask="64800.5")
+
+
+class RobotBeOffTickShortTests(_OffTickProtectionRegression, unittest.TestCase):
+    fixture_stop = Decimal("64500.1")
+    fixture_take = Decimal("63400.1")
+    expected_stop = Decimal("64500")
+    expected_take = Decimal("63400")
+    setUp = RobotBeShortOwnerPaperTests.setUp
+    partial = RobotBeShortOwnerPaperTests._partial
+    _book = RobotBeShortOwnerPaperTests._book
+    fresh_book = RobotBeShortOwnerPaperTests._book
+
 
 if __name__ == "__main__":
     unittest.main()

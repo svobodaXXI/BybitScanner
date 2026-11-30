@@ -1,4 +1,5 @@
 import type { Candle } from "../contracts/marketData";
+import style from "./tradeMarkerStyle.json";
 import { TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR } from "../replay/executionMarkers";
 
 export type RobotTradeMarker = {
@@ -24,11 +25,25 @@ export function tradeTriangleVertices(x: number, y: number, side: "Buy" | "Sell"
   readonly [number, number], readonly [number, number], readonly [number, number],
 ] {
   const sign = side === "Buy" ? 1 : -1;
-  return [[x, y - 8 * sign], [x - 7, y + 6 * sign], [x + 7, y + 6 * sign]];
+  const vertex = (index: number): readonly [number, number] => {
+    const [dx, dy] = style.buyVertices[index];
+    return [x + dx, y + dy * sign];
+  };
+  return [vertex(0), vertex(1), vertex(2)];
 }
 
 export function tradeTrianglePoints(x: number, y: number, side: "Buy" | "Sell"): string {
   return tradeTriangleVertices(x, y, side).map(([px, py]) => `${px},${py}`).join(" ");
+}
+
+/** Shared paint properties for filled executions and resting orders. */
+export function tradeMarkerPaint(side: "Buy" | "Sell", filled: boolean) {
+  const color = side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
+  return {
+    fill: filled ? color : "none",
+    stroke: filled ? style.filledStroke : color,
+    strokeWidth: filled ? style.filledStrokeWidth : style.hollowStrokeWidth,
+  };
 }
 
 /** Canvas adapter for the existing filled-marker standard, not a second geometry. */
@@ -41,10 +56,11 @@ export function paintFilledTradeTriangle(
   context.lineTo(...left);
   context.lineTo(...right);
   context.closePath();
-  context.fillStyle = side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
+  const paint = tradeMarkerPaint(side, true);
+  context.fillStyle = paint.fill;
   context.fill();
-  context.lineWidth = 0.8;
-  context.strokeStyle = "#000000";
+  context.lineWidth = paint.strokeWidth;
+  context.strokeStyle = paint.stroke;
   context.stroke();
 }
 

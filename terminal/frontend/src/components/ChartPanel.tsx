@@ -53,8 +53,7 @@ import { candleCloseStatus } from "../chart/candleCloseStatus";
 import { createFrameBatcher } from "../chart/frameBatcher";
 import type { Candle } from "../contracts/marketData";
 import {
-  TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR,
-  visibleRobotTradeMarkers, tradeTrianglePoints, type RobotTradeMarker,
+  visibleRobotTradeMarkers, tradeTrianglePoints, tradeMarkerPaint, type RobotTradeMarker,
 } from "../chart/robotTradeMarkers";
 import { EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
 import { initialSourceGeometryRange } from "../geometryFeedback/signalChartBridge";
@@ -73,6 +72,9 @@ import {
 import { TradingControlButton } from "../interactions/useTradingControlActivation";
 import { normalizeLimitDraftPrice } from "../orders/limitDraft";
 
+// Stable empty input: the viewport effect depends on referenceDrawings and
+// updates renderTick. A fresh default array on every render would loop.
+const EMPTY_REFERENCE_DRAWINGS: readonly DrawingObject[] = [];
 const PRICE_SCALE_WIDTH_FALLBACK = 64,
   TIME_SCALE_HEIGHT = 30,
   BASE_TIME = 1_700_000_000;
@@ -153,10 +155,12 @@ export function ChartPanel({
   editorTradeMarkers = [],
   mainHistoryStatus,
   editorMode = false,
-  referenceDrawings = [],
+  referenceDrawings = EMPTY_REFERENCE_DRAWINGS,
   editableSeedDrawings = [],
   signalIdentity = null,
   originalPattern = null,
+  originalMirrorOriginLabel = null,
+  originalMirrorRoleLabel = null,
   snapshotRevision = null,
   barsSha256 = null,
   savedReviewId = null,
@@ -222,6 +226,8 @@ export function ChartPanel({
   editableSeedDrawings?: readonly DrawingObject[];
   signalIdentity?: string | null;
   originalPattern?: string | null;
+  originalMirrorOriginLabel?: string | null;
+  originalMirrorRoleLabel?: string | null;
   snapshotRevision?: string | null;
   barsSha256?: string | null;
   savedReviewId?: string | null;
@@ -724,13 +730,10 @@ export function ChartPanel({
     const y = coordinates.priceToY(marker.price);
     if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y))
       return [];
-    const color = marker.side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
     const points = tradeTrianglePoints(x, y, marker.side);
     return [<polygon
       key={`${marker.logical}:${marker.price}:${marker.side}:${index}`}
-      points={points} fill={marker.filled ? color : "none"}
-      stroke={marker.filled ? "#000000" : color}
-      strokeWidth={marker.filled ? 0.8 : 1.8}
+      points={points} {...tradeMarkerPaint(marker.side, marker.filled)}
     />];
   });
   const relative = (event: { clientX: number; clientY: number }) => {
@@ -867,7 +870,7 @@ export function ChartPanel({
         xRange: xr,
         priceRange: pr,
       };
-    else if (tool === "select") {
+    else if (tool === "select" || (editorMode && tool === "crosshair")) {
       if (chart.timeScale().coordinateToLogical(p.x) !== null) {
         gesture.current = {
           type: "plot-pan",
@@ -1031,10 +1034,28 @@ export function ChartPanel({
       series = seriesRef.current,
       p = relative(event);
     if (!chart || !series || !p) return;
+    const factor = Math.exp(-event.deltaY * 0.0015);
+    const host = hostRef.current;
+    const priceAxis = editorMode && host && chartAxisTarget(
+      p, host.clientWidth, host.clientHeight,
+      chart.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK,
+      TIME_SCALE_HEIGHT,
+    ) === "PRICE";
+    if (priceAxis) {
+      const pr = chart.priceScale("right").getVisibleRange();
+      const price = series.coordinateToPrice(p.y);
+      if (pr && price !== null) {
+        chart.priceScale("right").setAutoScale(false);
+        chart.priceScale("right").setVisibleRange(
+          scaleRangeAroundAnchor(pr.from, pr.to, price, factor),
+        );
+        event.preventDefault();
+      }
+      return;
+    }
     const xr = chart.timeScale().getVisibleLogicalRange(),
       logical = chart.timeScale().coordinateToLogical(p.x);
     if (!xr || logical === null) return;
-    const factor = Math.exp(-event.deltaY * 0.0015);
     chart
       .timeScale()
       .setVisibleLogicalRange(
@@ -1193,7 +1214,7 @@ export function ChartPanel({
               onChange={(event) => { setCorrectPattern(event.target.value); markReviewEdited(); }}>
               {!originalPattern && <option value="" disabled>Выберите паттерн</option>}
               {originalPattern && !isEditorReviewPattern(originalPattern) && (
-                <option value={originalPattern}>{originalPattern} · исходный</option>
+                <option value={originalPattern}>{originalMirrorOriginLabel ?? originalPattern} · исходный</option>
               )}
               {EDITOR_REVIEW_PATTERNS.map(({ value, label }) =>
                 <option key={value} value={value}>{label}</option>
@@ -1231,7 +1252,7 @@ export function ChartPanel({
             )}
               </>
             )}
-            <small aria-label="Название исходного сигнала">{ownerChartMode ? "Мой сигнал · закрытые свечи, источник не проверен" : `Исходный сигнал: ${originalPattern ?? "тип неизвестен"}`}</small>
+            <small aria-label="Название исходного сигнала">{ownerChartMode ? "Мой сигнал · закрытые свечи, источник не проверен" : `Исходный сигнал: ${originalMirrorOriginLabel ?? originalPattern ?? "тип неизвестен"}${originalMirrorOriginLabel && originalMirrorRoleLabel ? " · " + originalMirrorRoleLabel : ""}`}</small>
             </div>
             {!ownerChartMode && (
               <div className="editor-bottom-actions">
@@ -1372,7 +1393,7 @@ export function ChartPanel({
         ) : null}
         <DrawingOverlay
           drawings={drawings}
-          referenceDrawings={referenceDrawings}
+          referenceDrawings={editorMode && newSignalMode ? [] : referenceDrawings}
           selectedId={selectedId}
           tool={tool}
           magnet={magnet}

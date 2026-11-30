@@ -11,12 +11,13 @@ import {
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { rayEndPoint } from "../chart/drawingGeometry";
 import { verifiedEpisodeHistoryWindow } from "./paperEpisodeWindow";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
+import { drawingTools, DrawingToolIcon } from "../chart/drawingToolCatalog";
 import type { DrawingObject, DrawingTool } from "../chart/drawingModel";
 import { chartLogicalAtTime, drawingLogicalToTime, timeAtChartLogical, timeToDrawingLogical } from "./replayDrawingCoordinates";
 import { RunSetupPanel } from "./RunSetupPanel";
@@ -35,40 +36,6 @@ function evidenceTimestampUtc(timeMs: number): string {
 }
 import "./replay.css";
 
-// The replay tools share the terminal's compact icon-first interaction, with
-// real vector pictograms rather than font-dependent textual approximations.
-const REPLAY_DRAWING_TOOLS: Array<{ tool: DrawingTool; label: string }> = [
-  { tool: "crosshair", label: "Курсор / сдвиг" },
-  { tool: "select", label: "Редактировать" },
-  { tool: "trend", label: "Трендовая" },
-  { tool: "horizontal", label: "Горизонталь" },
-  { tool: "ray", label: "Луч" },
-  { tool: "horizontal-ray", label: "Горизонтальный луч" },
-  { tool: "vertical", label: "Вертикаль" },
-  { tool: "fibonacci", label: "Fibonacci" },
-  { tool: "ruler", label: "Линейка" },
-  { tool: "rectangle", label: "Прямоугольник" },
-];
-const REPLAY_TOOL_PATHS: Record<DrawingTool | "delete" | "undo", string> = {
-  crosshair: "M12 2v20M2 12h20M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6",
-  select: "M4 3l5 17 3.4-6.6L19 10z",
-  trend: "M4 20L20 4M4 17v3h3M17 4h3v3",
-  horizontal: "M3 12h18M3 9v6M21 9v6",
-  ray: "M3 20L20 3M14 3h6v6",
-  "horizontal-ray": "M3 12h18M15 6l6 6-6 6",
-  vertical: "M12 3v18M9 3h6M9 21h6",
-  fibonacci: "M4 3v18M3 18h18M5 14h16M7 10h14M10 6h11",
-  ruler: "M4 19L19 4l2 2L6 21zM10 14l-2-2M13 11l-2-2M16 8l-2-2",
-  rectangle: "M4 5h16v14H4zM4 9v2M20 13v2",
-  delete: "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 10v7M14 10v7",
-  undo: "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-2",
-};
-function ReplayToolIcon({ tool }: { tool: DrawingTool | "delete" | "undo" }) {
-  return <svg className="replay-tool-icon" viewBox="0 0 24 24"
-    data-tool-icon={tool} aria-hidden="true" focusable="false">
-    <path d={REPLAY_TOOL_PATHS[tool]} />
-  </svg>;
-}
 const PLAYER_PATHS = {
   play: "M7 4L20 12L7 20Z",
   pause: "M6 4h4v16H6zM14 4h4v16h-4z",
@@ -114,6 +81,11 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   const paperFibonacci = useMemo(() => visiblePaperFibonacci(
     paperFacts, paperOverlay, shown.lastTimeMs,
   ), [paperFacts, paperOverlay, shown.lastTimeMs]);
+  const paperBoundaries = useMemo(() => visiblePaperBoundaryDrawings(
+    paperFacts, paperOverlay, shown.lastTimeMs, displayCandles,
+  ), [paperFacts, paperOverlay, shown.lastTimeMs, displayCandles]);
+  const paperReferenceDrawings = useMemo(() => [...paperBoundaries, ...paperFibonacci],
+    [paperBoundaries, paperFibonacci]);
   // Build a frozen visual-only record once per archive. Each already
   // revealed provisional line persists as drawn; rewinding masks its future.
   const earlyTimeline = useMemo(() => earlyGeometryTimeline(document), [document]);
@@ -326,67 +298,6 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         paintedGeometry += 1;
       }
       context.setLineDash([]);
-      // Source-original detector geometry is read-only archive evidence and
-      // DISTINCT from the dynamically computed yellow H1 / blue M5 lines.
-      // The exact anchors are never refitted to candles; no pre-signal leak.
-      const original = paperOverlay.status === "MATCHED"
-        ? (paperFacts?.candidate_geometry?.geometry ??
-          (paperFacts?.setup_context?.status === "EXACT_D2_LINK" &&
-            paperFacts.setup_context.geometry_status === "ORIGINAL_ARCHIVE_HASH_VERIFIED"
-            ? paperFacts.setup_context.original_geometry : undefined))
-        : undefined;
-      let paintedOriginal = 0;
-      if (original && shown.lastTimeMs !== null && shown.lastTimeMs >= original.sent_at_ms
-          && displayCandles.length >= 2) {
-        const oldest = displayCandles[0].start_ms;
-        const newest = displayCandles[displayCandles.length - 1].start_ms;
-        const revisions = visibleGeometryRevisions(paperFacts, shown.lastTimeMs);
-        const latest = revisions[revisions.length - 1];
-        const overlays = original.boundaries.map(boundary => ({
-          boundary: latest && boundary.boundary_id === latest.current_boundary.boundary_id
-            ? latest.current_boundary : boundary,
-          dashed: !latest || boundary.boundary_id !== latest.current_boundary.boundary_id,
-        }));
-        if (latest) overlays.push({ boundary: latest.previous_boundary, dashed: true });
-        for (const { boundary, dashed } of overlays) {
-          // Native Fibonacci belongs to DrawingOverlay, never the ray painter.
-          if (boundary.kind === "fibonacci") continue;
-          const first = boundary.anchors[0];
-          const last = boundary.anchors[boundary.anchors.length - 1];
-          const startAt = boundary.kind === "horizontal"
-            ? oldest : Math.max(oldest, first.bar_open_time_ms);
-          const endAt = boundary.kind === "segment"
-            ? Math.min(newest, last.bar_open_time_ms) : newest;
-          // Map only to actual already-revealed chart bars; original time
-          // prices still come from the immutable anchor formula.
-          const leftBar = displayCandles.find(bar => bar.start_ms >= startAt);
-          const rightBar = displayCandles.slice().reverse().find(bar => bar.start_ms <= endAt);
-          if (!leftBar || !rightBar || leftBar.start_ms >= rightBar.start_ms) continue;
-          const priceAt = (at: number) => boundary.anchors.length === 1 ? first.price :
-            first.price + (last.price - first.price) *
-              (at - first.bar_open_time_ms) / (last.bar_open_time_ms - first.bar_open_time_ms);
-          const x1 = api.timeScale().timeToCoordinate((leftBar.start_ms / 1000) as UTCTimestamp);
-          const x2 = api.timeScale().timeToCoordinate((rightBar.start_ms / 1000) as UTCTimestamp);
-          const y1 = candleSeries.priceToCoordinate(priceAt(leftBar.start_ms));
-          const y2 = candleSeries.priceToCoordinate(priceAt(rightBar.start_ms));
-          if (x1 === null || x2 === null || y1 === null || y2 === null ||
-              !Number.isFinite(x1) || !Number.isFinite(x2) ||
-              !Number.isFinite(y1) || !Number.isFinite(y2)) continue;
-          const to = boundary.kind === "ray" || boundary.kind === "horizontal-ray"
-            ? rayEndPoint({ x: x1, y: y1 }, { x: x2, y: y2 },
-                { width: priceWidth, height: paneHeight })
-            : { x: x2, y: y2 };
-          context.beginPath();
-          context.strokeStyle = "#d08cf0";
-          context.lineWidth = 1.25;
-          context.setLineDash(dashed ? [3, 4] : []);
-          context.moveTo(x1, y1);
-          context.lineTo(to.x, to.y);
-          context.stroke();
-          paintedOriginal++;
-        }
-        context.setLineDash([]);
-      }
       // Separately labelled original saved PLAN geometry, never the Telegram
       // archive or reconstructed pattern boundaries. No pre-decision leak.
       const boxPlan = visibleBoxPlan(paperFacts, paperOverlay, shown.lastTimeMs);
@@ -520,7 +431,6 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
       canvas.dataset.visibleScannerObservations = "0";
       canvas.dataset.visibleFills = String(rendered);
       canvas.dataset.visiblePaperFills = String(paintedPaper);
-      canvas.dataset.visibleOriginalGeometry = String(paintedOriginal);
       canvas.dataset.visibleBoxPlanGeometry = String(paintedBoxPlan);
       canvas.dataset.visibleGeometry = String(knownLines.length);
       canvas.dataset.visibleEarlyGeometry = String(showTrendGeometry ? earlyGeometry.length : 0);
@@ -561,11 +471,11 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         <div className="replay-chart" ref={container}
           aria-label="Свечной график и нижняя панель ADX DMI" />
         <canvas ref={executionCanvas} className="replay-execution-overlay"
-          aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-visible-original-geometry="0" data-visible-observations="0" data-visible-blue-risk="0" />
+          aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-projected-original-geometry={paperBoundaries.length} data-visible-observations="0" data-visible-blue-risk="0" />
         {pricePaneHeight > 0 && displayCandles.length > 0 &&
           <div className={`replay-drawing-layer tool-${drawingTool}`} style={{ height: pricePaneHeight }}
             data-drawing-count={drawings.length} data-paper-fibonacci-count={paperFibonacci.length}>
-            <DrawingOverlay drawings={drawings} referenceDrawings={paperFibonacci}
+            <DrawingOverlay drawings={drawings} referenceDrawings={paperReferenceDrawings}
               priceFormatter={price => price.toFixed(pricePrecision)} selectedId={selectedId} tool={drawingTool}
               magnet={false} candles={[]} coordinates={drawingCoordinates}
               onCommit={onDrawingsChange} onSelect={onSelectDrawing}
@@ -1614,11 +1524,11 @@ export function ReplayPage() {
             </div>
           </div>
           <div className="replay-drawing-tools" role="group" aria-label="Инструменты рисования">
-            {REPLAY_DRAWING_TOOLS.map(({ tool, label }) => (
+            {drawingTools("replay").map(({ tool, label, icon }) => (
               <button type="button" key={tool} title={label} aria-label={label}
                 aria-pressed={drawingTool === tool}
                 onClick={() => { setDrawingTool(tool); setSelectedDrawing(null); }}>
-                <ReplayToolIcon tool={tool} />
+                <DrawingToolIcon tool={icon} className="replay-tool-icon" />
               </button>
             ))}
             <button type="button" disabled={drawings.length === 0}
@@ -1627,13 +1537,13 @@ export function ReplayPage() {
                 setDrawings(current => current.slice(0, -1));
                 setSelectedDrawing(null);
               }} title="Отменить последнюю фигуру" aria-label="Отменить последнюю фигуру">
-              <ReplayToolIcon tool="undo" />
+              <DrawingToolIcon tool="undo" className="replay-tool-icon" />
             </button>
             <button type="button" disabled={!selectedDrawing}
               onClick={() => {
                 setDrawings(current => current.filter(d => d.id !== selectedDrawing));
                 setSelectedDrawing(null);
-              }} title="Удалить выбранное" aria-label="Удалить выбранное"><ReplayToolIcon tool="delete" /></button>
+              }} title="Удалить выбранное" aria-label="Удалить выбранное"><DrawingToolIcon tool="delete" className="replay-tool-icon" /></button>
             <span className="replay-drawing-count" aria-live="polite">Ручных линий: {drawings.length}</span>
           </div>
           {simulationGraphPending

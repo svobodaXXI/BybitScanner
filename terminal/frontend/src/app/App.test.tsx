@@ -286,12 +286,18 @@ it("reactivated Telegram Mini App applies the fresh signal without DOM focus or 
   expect(setMarketTimeframe).toHaveBeenCalledWith("5m");
   expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
 
+  // A subsequent Terminal button includes the signal identity, not an Autopilot request.
+  window.history.replaceState({}, "", "/?mode=TERMINAL&symbol=PIEVERSEUSDT&timeframe=5m&signal_id=source-original%3Aabc");
+  act(() => listeners.get("activated")?.());
+  await waitFor(() => expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("TERMINAL"));
+  expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+
   unmount();
   expect(offEvent).toHaveBeenCalledWith("activated", expect.any(Function));
 });
 
-it("opens a Telegram signal in read-only Autopilot with immutable lines and live candles", async () => {
-  window.history.replaceState({}, "", "/?mode=TERMINAL&symbol=BTCUSDT&timeframe=5m&signal_id=source-original%3Aabc");
+it.each(["TERMINAL", "AUTOPILOT"] as const)("opens a Telegram signal in explicit %s mode with immutable lines and live candles", async (mode) => {
+  window.history.replaceState({}, "", `/?mode=${mode}&symbol=BTCUSDT&timeframe=5m&signal_id=source-original%3Aabc`);
   marketFixture.candles = [
     { time: "2026-10-19T00:00:00.000Z", open: 10, high: 12, low: 8, close: 11 },
     { time: "2026-10-19T00:05:00.000Z", open: 11, high: 14, low: 9, close: 13 },
@@ -317,7 +323,7 @@ it("opens a Telegram signal in read-only Autopilot with immutable lines and live
   });
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
-  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("AUTOPILOT");
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent(mode);
   await waitFor(() => expect(screen.getByTestId("source-line-count")).toHaveTextContent("1"));
   expect(screen.getByText(/Исходная геометрия сигнала: Falling Wedge/)).toBeInTheDocument();
   expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);

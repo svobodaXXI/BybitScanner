@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR, visibleRobotTradeMarkers, tradeTrianglePoints,
-  tradeTriangleVertices, paintFilledTradeTriangle,
+  tradeTriangleVertices, paintFilledTradeTriangle, tradeMarkerPaint,
 } from "./robotTradeMarkers";
 
 const candles = [0, 300000, 600000].map((delta) => ({
@@ -36,6 +36,13 @@ describe("Telegram Robot execution marker parity", () => {
       expect(ctx.fill).toHaveBeenCalledTimes(1);
       expect(ctx.stroke).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("uses the shared filled and hollow style in each chart renderer", () => {
+    expect(tradeMarkerPaint("Buy", true)).toEqual({ fill: "#00a152", stroke: "#000000", strokeWidth: 0.8 });
+    expect(tradeMarkerPaint("Sell", true)).toEqual({ fill: "#d50000", stroke: "#000000", strokeWidth: 0.8 });
+    expect(tradeMarkerPaint("Buy", false)).toEqual({ fill: "none", stroke: "#00a152", strokeWidth: 1.8 });
+    expect(tradeMarkerPaint("Sell", false)).toEqual({ fill: "none", stroke: "#d50000", strokeWidth: 1.8 });
   });
 
   it("uses exact execution prices and candle times, with Buy up / Sell down and unfilled LIMIT", () => {

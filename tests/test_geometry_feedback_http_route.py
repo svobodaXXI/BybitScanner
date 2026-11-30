@@ -144,3 +144,35 @@ def test_editor_continuation_uses_last_revealed_candle(monkeypatch, source):
         server.shutdown()
         worker.join(timeout=3)
         server.server_close()
+
+
+
+@pytest.mark.parametrize(("origin", "label", "role"), (
+    ({"level_id": "upper", "source": "swing_zone", "pattern": None,
+      "retest_confirmed": False}, "Зеркальные уровни", "Смена роли не подтверждена"),
+    ({"level_id": "upper", "source": "pattern_boundary", "pattern": "Rising Wedge",
+      "retest_confirmed": False}, "Граница паттерна · Rising Wedge", None),
+    (None, "Источник не подтверждён", None),
+))
+def test_editor_mirror_origin_is_separate_from_review_pattern(monkeypatch, tmp_path, source, origin, label, role):
+    source["signal_id"] = "mirror-origin:abc"
+    if origin is not None:
+        source["mirror_origin"] = origin
+    monkeypatch.setenv("BYBITSCANNER_GEOMETRY_FEEDBACK_DIR", str(tmp_path))
+    monkeypatch.setattr(signal_archive, "load_frozen_signal_geometry", lambda _: source)
+    monkeypatch.setattr(signal_archive, "load_original_signal", lambda _: {"pattern": "Rising Wedge"})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_address[1]}/api/workspace/signal-geometry?signal_id=mirror-origin:abc", timeout=3) as reply:
+            result = json.load(reply)
+        assert result["original_pattern"] == "Rising Wedge"
+        assert result["mirror_origin_label"] == label
+        assert result["mirror_role_label"] == role
+        assert result["snapshot"] == source
+        assert result["snapshot_revision"] == source_revision(source)
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)

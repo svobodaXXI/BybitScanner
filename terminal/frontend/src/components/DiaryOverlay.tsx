@@ -120,6 +120,8 @@ type MirrorLevelRow = {
   breakout: { direction: string; campaign_direction: string; open_time_ms: number; open: number; close: number } | null;
   breakout_evidence: { kind: string; body_atr: number | null } | null;
   level_label: string;
+  mirror_origin_label?: string | null;
+  mirror_role_label?: string | null;
   level_geometry_text: string;
   first_retest_text: string;
   imbalance_text: string;
@@ -193,7 +195,7 @@ type VerifiedEpisodePattern = (
   | (VerifiedEpisodeSetup & { source: "D2" })
   | { source: "WEDGE"; pattern: string; timeframe: string; candidateId: string }
   | { source: "ROBOT_ENTRY"; pattern: string; timeframe: string; candidateId: string }
-) & { mirrorOriginLabel?: string; mirrorRoleLabel?: string };
+) & { mirrorOriginLabel?: string; mirrorRoleLabel?: string; mirrorBoundaryTypeLabel?: string };
 
 type FinrezTicker = { symbol: string; pnl_usdt: string; trade_count: number };
 type FinrezResponse = {
@@ -536,7 +538,9 @@ function verifiedRobotSignal(
       && signal.mirror_origin_label.trim() && signal.mirror_origin_label.length <= 256
       ? { mirrorOriginLabel: signal.mirror_origin_label,
           ...(typeof signal.mirror_role_label === "string" && signal.mirror_role_label.length <= 256
-            ? { mirrorRoleLabel: signal.mirror_role_label } : {}) }
+            ? { mirrorRoleLabel: signal.mirror_role_label } : {}),
+          ...((signal.mirror_boundary_type_label === "Горизонтальная граница" || signal.mirror_boundary_type_label === "Наклонная граница")
+            ? { mirrorBoundaryTypeLabel: signal.mirror_boundary_type_label as string } : {}) }
       : {}),
   };
 }
@@ -545,7 +549,8 @@ function withD2Pattern(setup: VerifiedEpisodeSetup, deal: ClosedEpisodeLocator, 
   const robot = verifiedRobotSignal(deal, report);
   return { ...setup, source: "D2",
     ...(robot?.pattern === setup.pattern && robot.mirrorOriginLabel
-      ? { mirrorOriginLabel: robot.mirrorOriginLabel, mirrorRoleLabel: robot.mirrorRoleLabel } : {}) };
+      ? { mirrorOriginLabel: robot.mirrorOriginLabel, mirrorRoleLabel: robot.mirrorRoleLabel,
+          mirrorBoundaryTypeLabel: robot.mirrorBoundaryTypeLabel } : {}) };
 }
 
 /** Split only MIRROR host strategy; preserve other host strategy groups and exact PnL. */
@@ -941,7 +946,9 @@ function MirrorList({ levels }: { levels: MirrorLevelRow[] }) {
             <span className={row.candidate ? "attention" : ""}>{row.candidate ? "КАНДИДАТ" : row.status}</span>
           </div>
           <div className="diary-setup-metrics">
+            <strong>{row.mirror_origin_label || "Источник не подтверждён"}</strong>
             <span>Уровень {row.level_label}: {row.level_geometry_text}</span>
+            {row.mirror_role_label ? <span>{row.mirror_role_label}</span> : null}
           </div>
           <div className="diary-setup-metrics">
             <span>Свеча пробоя {row.breakout ? `${formatDate(row.breakout.open_time_ms)} O ${row.breakout.open} C ${row.breakout.close}` : "—"}</span>
@@ -956,8 +963,8 @@ function MirrorList({ levels }: { levels: MirrorLevelRow[] }) {
             <span>FVG: {row.imbalance_text}</span>
           </div>
           <div className="diary-setup-metrics">
-            <span>Источники {row.sources_text}</span>
-            <span>Паттерн {row.parent_patterns.length ? row.parent_patterns.map((parent) => parent.pattern).join(", ") : "нет (swing)"}</span>
+            <span>Связанные источники: {row.sources_text || "—"}</span>
+            {row.parent_patterns.length ? <span>Связанные паттерны: {row.parent_patterns.map((parent) => parent.pattern).join(", ")}</span> : null}
           </div>
           {row.robot ? <small className="diary-attention-detail">Робот: {row.robot.mode}, PAPER {row.robot.paper_admission} ({row.robot.paper_blockers.join(", ")})</small> : null}
         </article>
@@ -1347,15 +1354,19 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
             ) : null}
           </dl>
         </section>
-        <section className="diary-detail-section" aria-label="Связь сделки с паттерном">
+        <section className="diary-detail-section diary-pattern-detail" aria-label="Связь сделки с паттерном">
           <h3>Сетап и паттерн</h3>
           {selectedPattern ? (
             <dl>
-              <div><dt>Паттерн</dt><dd>{detailPatternLabel(episodePatternLabel(selectedPattern))}</dd></div>
+              <div><dt>Паттерн</dt><dd>{selectedPattern.pattern === "MIRROR"
+                ? "Зеркальный уровень" : detailPatternLabel(episodePatternLabel(selectedPattern))}</dd></div>
+              {selectedPattern.pattern === "MIRROR" ? (
+                <div><dt>Тип паттерна</dt><dd>{selectedPattern.mirrorBoundaryTypeLabel || "Тип не подтверждён"}</dd></div>
+              ) : null}
               {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorOriginLabel ? (
                 <div><dt>Источник MIRROR</dt><dd>{selectedPattern.mirrorOriginLabel}</dd></div>
               ) : null}
-              {selectedPattern.mirrorRoleLabel ? (
+              {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorRoleLabel ? (
                 <div><dt>Роль уровня</dt><dd>{selectedPattern.mirrorRoleLabel}</dd></div>
               ) : null}
               <div><dt>Таймфрейм</dt><dd>{detailTimeframeLabel(selectedPattern.timeframe)}</dd></div>

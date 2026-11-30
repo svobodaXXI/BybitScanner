@@ -12,7 +12,7 @@ from robot_state_machine import RobotStateMachineError
 from scanner_geometry_cursor import ScannerGeometryCursorError
 
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from robot_restart_recovery import (
     EXPIRED_AT_APEX,
@@ -33,6 +33,9 @@ from terminal.persistence.sqlite_store import (
     RobotRuntimeStateRecord,
     SQLiteStore,
 )
+
+if TYPE_CHECKING:
+    from terminal.exchange.events import InstrumentSnapshot
 
 RECONCILING = "RECONCILING"
 READY = "READY"
@@ -67,6 +70,7 @@ class RobotRecoveryCoordinator:
         *,
         latest_geometry_index_provider: Callable[[str, Mapping[str, object]], int] | None = None,
         clock_ms: Callable[[], int],
+        instrument_provider: Callable[[str], InstrumentSnapshot] | None = None,
     ) -> None:
         self._store = store
         self._account_id = trading_account_id
@@ -74,6 +78,7 @@ class RobotRecoveryCoordinator:
             latest_geometry_index_provider or default_scanner_geometry_cursor_provider()
         )
         self._clock_ms = clock_ms
+        self._instrument_provider = instrument_provider
 
     def recover(self) -> RobotRecoveryResult:
         now_ms = self._now_ms()
@@ -423,6 +428,8 @@ class RobotRecoveryCoordinator:
                 prove_wedge_partial_remainder(
                     self._store, trade, position,
                     self._store.get_protection_projection(position_key),
+                    tick_size=(self._instrument_provider(trade.symbol.value).tick_size
+                               if self._instrument_provider is not None else None),
                 )
                 continue
 

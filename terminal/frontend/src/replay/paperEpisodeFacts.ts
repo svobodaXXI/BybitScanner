@@ -7,6 +7,7 @@ import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
 import { isReplayUsdtSymbol } from "./runSetup";
 import { DEFAULT_DRAWING_STYLE, fibonacciPrices, type DrawingObject } from "../chart/drawingModel";
 import { timeToDrawingLogical } from "./replayDrawingCoordinates";
+import { projectArchivedBoundary } from "../chart/archivedBoundaryDrawings";
 
 export type PaperAllocation = {
   execution_id: string;
@@ -500,6 +501,40 @@ export function visiblePaperFibonacci(
     {bar_open_time_ms: plan.a_time_ms, price: first},
     {bar_open_time_ms: plan.b_time_ms, price: second},
   ])];
+}
+
+/** Project native original lines into the shared read-only DrawingOverlay.
+ * Only revealed bars supply display coordinates. UTC equations retain the
+ * immutable source anchors even when the selected timeframe/window differs.
+ * A previous wedge revision remains dashed; current strict boundary is solid.
+ * Fibonacci and planned entry levels retain their existing separate adapters.
+ */
+export function visiblePaperBoundaryDrawings(
+  facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null,
+  candles: readonly ReplayCandle[],
+): DrawingObject[] {
+  if (!facts || overlay.status !== "MATCHED" || at === null) return [];
+  const original = facts.candidate_geometry?.geometry ??
+    (facts.setup_context?.status === "EXACT_D2_LINK" ? facts.setup_context.original_geometry : undefined);
+  if (!original || at < original.sent_at_ms) return [];
+  const times = candles.filter(bar => bar.end_ms <= at).map(bar => bar.start_ms);
+  if (times.length < 2) return [];
+  const latest = visibleGeometryRevisions(facts, at).at(-1);
+  const boundaries = original.boundaries.map(boundary => ({
+    boundary: latest && boundary.boundary_id === latest.current_boundary.boundary_id
+      ? latest.current_boundary : boundary,
+    current: !!latest && boundary.boundary_id === latest.current_boundary.boundary_id,
+    previous: false,
+  }));
+  if (latest) boundaries.push({ boundary: latest.previous_boundary, current: false, previous: true });
+  return boundaries.flatMap(({ boundary, current, previous }): DrawingObject[] => {
+    if (boundary.kind === "fibonacci") return [];
+    if (boundary.anchors.at(-1)!.bar_open_time_ms > at) return [];
+    const drawing = projectArchivedBoundary(boundary, times, timeToDrawingLogical,
+      "paper-original:" + boundary.boundary_id + (previous ? ":previous" : ""),
+      current ? "solid" : "dashed");
+    return drawing ? [drawing] : [];
+  });
 }
 
 /** Own immutable facts only; no remote requests, persistence or exchange access. */

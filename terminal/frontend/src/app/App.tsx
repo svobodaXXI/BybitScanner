@@ -132,10 +132,9 @@ export function App() {
       document.removeEventListener("visibilitychange", refreshLaunchSearch);
     };
   }, []);
-  // A signal-specific Telegram "Терминал" link opens Robot observation;
-  // a plain Terminal link without a source identity stays manual.
+  // Explicit Telegram mode determines the destination; signal identity only supplies context.
   const [mode, setMode] = useState<WorkspaceMode>(
-    launchLink?.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink?.mode ?? "TERMINAL",
+    launchLink?.mode ?? "TERMINAL",
   );
   const [robotPositions, setRobotPositions] = useState<PaperOpenPosition[] | null>(null);
   const [robotMarkers, setRobotMarkers] = useState<{
@@ -151,6 +150,8 @@ export function App() {
     editableDrawings: DrawingObject[];
     signalId: string;
     originalPattern: string | null;
+    mirrorOriginLabel: string | null;
+    mirrorRoleLabel: string | null;
     snapshotRevision: string;
     barsSha256: string;
     savedReviewId: string | null;
@@ -272,6 +273,10 @@ export function App() {
             ...projected, editableDrawings, signalId: link.signalId!,
             originalPattern: typeof payload.original_pattern === "string" && payload.original_pattern.trim()
               ? payload.original_pattern.trim() : null,
+            mirrorOriginLabel: typeof payload.mirror_origin_label === "string" && payload.mirror_origin_label.trim()
+              ? payload.mirror_origin_label : null,
+            mirrorRoleLabel: typeof payload.mirror_role_label === "string" && payload.mirror_role_label.trim()
+              ? payload.mirror_role_label : null,
             snapshotRevision: payload.snapshot_revision, barsSha256: payload.bars_sha256,
             savedReviewId: typeof savedReview?.review_id === "string" ? savedReview.review_id : null,
             savedReviewLabel,
@@ -335,7 +340,7 @@ export function App() {
     const bootAt = performance.now();
     return {
       symbol: launchLink.symbol, interval: BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe],
-      mode: launchLink.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink.mode,
+      mode: launchLink.mode,
       bootAt,
       responseAt: navigation && navigation.responseStart > 0 && navigation.responseStart <= bootAt
         ? navigation.responseStart : null,
@@ -732,7 +737,7 @@ export function App() {
       && launchLink.symbol === coldTiming.current?.symbol
       && BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] === coldTiming.current?.interval;
     lastAppliedLaunchSearch.current = launchSearch;
-    setMode(launchLink.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink.mode);
+    setMode(launchLink.mode);
     setTimeframe(launchLink.timeframe);
     setMarketTimeframe(launchLink.timeframe);
     void switchWorkspaceSymbol(launchLink.symbol, false, initialLaunch);
@@ -1834,6 +1839,8 @@ export function App() {
           editableSeedDrawings={mode === "EDITOR" ? frozenSignal?.editableDrawings ?? [] : []}
           signalIdentity={mode === "EDITOR" ? frozenSignal?.signalId ?? null : null}
           originalPattern={mode === "EDITOR" ? frozenSignal?.originalPattern ?? null : null}
+          originalMirrorOriginLabel={mode === "EDITOR" ? frozenSignal?.mirrorOriginLabel ?? null : null}
+          originalMirrorRoleLabel={mode === "EDITOR" ? frozenSignal?.mirrorRoleLabel ?? null : null}
           snapshotRevision={mode === "EDITOR" ? frozenSignal?.snapshotRevision ?? null : null}
           barsSha256={mode === "EDITOR" ? frozenSignal?.barsSha256 ?? null : null}
           savedReviewId={mode === "EDITOR" ? frozenSignal?.savedReviewId ?? null : null}

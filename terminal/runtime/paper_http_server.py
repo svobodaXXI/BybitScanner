@@ -3828,6 +3828,18 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 "bars_sha256": bars_digest(snapshot),
                 "latest_review": review,
             }
+            # Source labels are read-only; never substitute them for the
+            # original pattern used in review identity or Wedge lineage.
+            if "mirror_origin" in snapshot or ids[0].startswith(("mirror-origin:", "mirror-first:")):
+                from telegram_labels import mirror_origin_label, mirror_role_label
+
+                origin = snapshot.get("mirror_origin") or {}
+                response["mirror_origin_label"] = mirror_origin_label(
+                    origin.get("source"), origin.get("pattern"),
+                )
+                response["mirror_role_label"] = mirror_role_label(
+                    origin.get("source"), retest_confirmed=origin.get("retest_confirmed") is True,
+                ) or None
             side = {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}.get(meta.get("pattern"))
             path = getattr(self.server, "diary_source_db_path", None)
             if (path is not None and side is not None

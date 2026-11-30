@@ -1,6 +1,14 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { ChartPanel } from "./ChartPanel";
+import { DrawingOverlay } from "../chart/DrawingOverlay";
+import type { DrawingObject } from "../chart/drawingModel";
+
+const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn() }));
+vi.mock("../chart/DrawingOverlay", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../chart/DrawingOverlay")>();
+  return { ...actual, DrawingOverlay: vi.fn(actual.DrawingOverlay) };
+});
 
 vi.mock("lightweight-charts", () => ({
   CandlestickSeries: {},
@@ -17,16 +25,17 @@ vi.mock("lightweight-charts", () => ({
       subscribeVisibleLogicalRangeChange: vi.fn(),
       unsubscribeVisibleLogicalRangeChange: vi.fn(),
       getVisibleLogicalRange: () => ({ from: 0, to: 1 }),
-      setVisibleLogicalRange: vi.fn(),
+      setVisibleLogicalRange: viewport.setTime,
       getScrollPosition: () => 0,
       scrollToPosition: vi.fn(),
       coordinateToLogical: () => 0,
+      logicalToCoordinate: (value: number) => value * 10,
     }),
     priceScale: () => ({
       width: () => 64,
       getVisibleRange: () => ({ from: 90, to: 110 }),
       setAutoScale: vi.fn(),
-      setVisibleRange: vi.fn(),
+      setVisibleRange: viewport.setPrice,
     }),
     remove: vi.fn(),
     clearCrosshairPosition: vi.fn(),
@@ -214,4 +223,112 @@ it("records rejection separately without publishing edited geometry or an altern
   render(<ChartPanel {...props} savedReviewLabel="FALSE_POSITIVE" />);
   expect(screen.getByText("Сигнал забракован")).toBeInTheDocument();
   expect(onSaveGeometryReview).toHaveBeenCalledTimes(2);
+});
+
+
+
+it("shows proven MIRROR origin without changing the original review pattern", () => {
+  render(<ChartPanel candles={[]} tickSize={null} editorMode
+    signalIdentity="mirror-origin:abc" originalPattern="MIRROR"
+    originalMirrorOriginLabel="Зеркальные уровни"
+    originalMirrorRoleLabel="Смена роли не подтверждена"
+    snapshotRevision={"a".repeat(64)} barsSha256={"b".repeat(64)} />);
+  const select = screen.getByRole("combobox", { name: "Правильный паттерн" });
+  expect(select).toHaveValue("MIRROR");
+  expect(screen.getByLabelText("Название исходного сигнала")).toHaveTextContent("Зеркальные уровни · Смена роли не подтверждена");
+});
+
+
+function mousePointer(target: Element, type: string, x: number, y: number) {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y });
+  Object.defineProperties(event, {
+    pointerId: { value: 1 }, pointerType: { value: "mouse" }, isPrimary: { value: true },
+  });
+  fireEvent(target, event);
+}
+
+it("isolates original ray and Fibonacci drawings from new-signal mode and restores correction history", () => {
+  const source: DrawingObject[] = [
+    { id: "source-ray", type: "ray", anchors: [{ logical: 0, price: 100 }, { logical: 1, price: 110 }],
+      style: { color: "#8195aa", lineWidth: 1.5 }, locked: true, hidden: false },
+    { id: "source-fibo", type: "fibonacci", anchors: [{ logical: 0, price: 90 }, { logical: 1, price: 115 }],
+      style: { color: "#8195aa", lineWidth: 1.5 }, locked: true, hidden: false },
+  ];
+  const corrected = source.map(drawing => ({ ...drawing, id: "editable:" + drawing.id, locked: false }));
+  render(<ChartPanel candles={[]} tickSize={null} editorMode signalIdentity="clean-canvas-test"
+    originalPattern="Ikigai Box" referenceDrawings={source} editableSeedDrawings={corrected} />);
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0];
+  expect(overlay()?.referenceDrawings).toEqual(source);
+  expect(overlay()?.drawings).toEqual(corrected);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  expect(overlay()?.referenceDrawings).toEqual([]);
+  expect(overlay()?.drawings).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Вернуться к исправлению" }));
+  expect(overlay()?.referenceDrawings).toEqual(source);
+  expect(overlay()?.drawings).toEqual(corrected);
+});
+
+it("pans new-signal crosshair mode and routes the mouse wheel to the correct axis", async () => {
+  const view = render(<ChartPanel candles={[]} tickSize={null} editorMode
+    signalIdentity="clean-canvas-navigation" originalPattern="Rising Wedge" />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  const stage = screen.getByRole("application", { name: "Interactive market chart" });
+  const host = view.container.querySelector(".chart-engine") as HTMLElement;
+  Object.defineProperties(host, { clientWidth: { value: 400 }, clientHeight: { value: 300 } });
+  vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
+  Object.defineProperty(stage, "setPointerCapture", { value: vi.fn() });
+
+  viewport.setTime.mockClear();
+  viewport.setPrice.mockClear();
+  fireEvent.wheel(stage, { clientX: 100, clientY: 100, deltaY: 100 });
+  expect(viewport.setTime).toHaveBeenCalled();
+  expect(viewport.setPrice).not.toHaveBeenCalled();
+  viewport.setTime.mockClear();
+  fireEvent.wheel(stage, { clientX: 370, clientY: 100, deltaY: 100 });
+  expect(viewport.setPrice).toHaveBeenCalled();
+  expect(viewport.setTime).not.toHaveBeenCalled();
+  viewport.setPrice.mockClear();
+  mousePointer(stage, "pointerdown", 100, 100);
+  mousePointer(stage, "pointermove", 130, 120);
+  mousePointer(stage, "pointerup", 130, 120);
+  await waitFor(() => {
+    expect(viewport.setTime).toHaveBeenCalled();
+    expect(viewport.setPrice).toHaveBeenCalled();
+  });
+});
+
+it("recaptures a displaced future ray anchor without allowing new out-of-window anchors", () => {
+  const ray: DrawingObject = {
+    id: "ray", type: "ray", anchors: [{ logical: 0, price: 100 }, { logical: 4, price: 110 }],
+    style: { color: "#e0b45b", lineWidth: 1.5 }, locked: false, hidden: false,
+  };
+  const candles = [0, 1, 2].map(i => ({
+    time: new Date(1800000000000 + i * 300000).toISOString(), open: 100, high: 110, low: 90, close: 100,
+  }));
+  const onCommit = vi.fn();
+  const props = {
+    drawings: [ray], selectedId: ray.id, tool: "select" as const, magnet: false, candles,
+    candleAligned: true,
+    coordinates: { logicalToX: (n: number) => 20 + n * 40, xToLogical: (n: number) => (n - 20) / 40,
+      priceToY: (n: number) => 200 - n, yToPrice: (n: number) => 200 - n },
+    onCommit, onSelect: vi.fn(), onDrawingGesture: vi.fn(), onDrawingComplete: vi.fn(),
+  };
+  const view = render(<DrawingOverlay {...props} />);
+  const canvas = screen.getByLabelText("Drawing layer");
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
+  Object.defineProperty(canvas, "setPointerCapture", { value: vi.fn() });
+  mousePointer(canvas, "pointerdown", 180, 90);
+  mousePointer(canvas, "pointermove", 220, 85);
+  mousePointer(canvas, "pointerup", 220, 85);
+  expect(onCommit).toHaveBeenLastCalledWith([{ ...ray, anchors: [ray.anchors[0], { logical: 5, price: 115 }] }]);
+  const moved = onCommit.mock.lastCall?.[0] as DrawingObject[];
+  view.rerender(<DrawingOverlay {...props} drawings={moved} />);
+  mousePointer(canvas, "pointerdown", 220, 85);
+  mousePointer(canvas, "pointermove", 100, 95);
+  mousePointer(canvas, "pointerup", 100, 95);
+  expect(onCommit).toHaveBeenLastCalledWith([{ ...ray, anchors: [ray.anchors[0], { logical: 2, price: 105 }] }]);
+  onCommit.mockClear();
+  view.rerender(<DrawingOverlay {...props} tool="ray" drawings={[]} selectedId={null} />);
+  mousePointer(canvas, "pointerdown", 220, 85);
+  expect(onCommit).not.toHaveBeenCalled();
 });
