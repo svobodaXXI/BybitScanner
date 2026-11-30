@@ -2138,7 +2138,7 @@ describe("Verified Wedge lineage in Statistics", () => {
     ["Граница паттерна · Rising Wedge", "Наклонная граница", "Наклонная граница"],
     ["Граница паттерна · L-shape", "Горизонтальная граница", "Горизонтальная граница"],
     ["Граница паттерна · Rising Wedge", undefined, "Тип не подтверждён"],
-  ])("shows concise MIRROR deal details for %s (%s)", async (origin, boundaryType, expected) => {
+  ] as const)("shows concise MIRROR deal details for %s (%s)", async (origin, boundaryType, expected) => {
     const example = {
       ...deal,
       verified_signal: {
