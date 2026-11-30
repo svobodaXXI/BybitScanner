@@ -749,3 +749,32 @@ def test_mirror_engine_confirmation_uses_exact_scanner_decision(timeframe, monke
         "TESTUSDT", timeframe, candles, wedge_result=result)
         if level.pattern == "Falling Wedge"]
     assert legacy.confirmed_at_ms == times[-2] + step
+
+
+def test_mirror_all_three_panels_project_same_frozen_ray(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+    from mirror_event_chart import render_mirror_chart
+
+    snapshot = _old_mirror_source_chart()
+    history = [{"open_time_ms": i * 300_000, "open": 1.0, "high": 1.2,
+                "low": 0.9, "close": 1.1} for i in range(300)]
+    snapshot.update(geometry_candles=history, candles=history[-120:],
+                    event_open_time_ms=history[-1]["open_time_ms"])
+    snapshot["levels"][0]["boundary"]["slope_per_ms"] = 1e-9
+    original_save = Figure.savefig
+    captured = []
+
+    def inspect_save(fig, *args, **kwargs):
+        for axis in fig.axes:
+            rays = [line for line in axis.lines if line.get_color() == "#fbbf24"]
+            assert len(rays) == 1
+            captured.append((list(rays[0].get_xdata()), list(rays[0].get_ydata())))
+        return original_save(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", inspect_save)
+    render_mirror_chart(snapshot, tmp_path / "shared-ray.png")
+    assert len(captured) == 3
+    for (xs, ys), start, count in zip(captured, (0, 0, 180), (300, 120, 120)):
+        assert xs == list(range(count))
+        assert ys == pytest.approx([1.0 + i * 0.0003 for i in range(start, start + count)])

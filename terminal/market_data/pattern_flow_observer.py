@@ -38,6 +38,8 @@ LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://api.bybit.com"
 _PAPER = TradingAccountId("paper")
 MAX_CANDIDATES_PER_PASS = 1
+BOX_ARCHIVE_SLOTS = 16
+BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
 IMPULSE_EARLY_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_IMPULSE_EARLY_PAPER_AUTO"
 
@@ -332,6 +334,8 @@ class PatternFlowObserver:
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
         self._box_capture_path = box_capture_path
+        # Single observer writer, lazily recovered from immutable slots.
+        self._box_archive_index: tuple[set[str], list[Path]] | None = None
         # Private opt-in recorder only: no certified flow or Robot advice.
         self._capture_only = capture_only
         # Same owner-approved dual opt-in as the canonical PAPER entry.
@@ -458,7 +462,13 @@ class PatternFlowObserver:
                     if getattr(context, "capture_book", False):
                         self._save_box_capture(chosen, box_epoch, context)
                 return
-            context = subscribe(symbol, capture_book=True) if capture else subscribe(symbol)
+            # In active mode subscribe to the trading tape exactly as if
+            # research were disabled. Add L200 only through the existing
+            # isolated research promotion (separate ACK on reconnect).
+            context = (
+                subscribe(symbol, capture_book=True)
+                if capture and self._capture_only else subscribe(symbol)
+            )
             if (capture and self._capture_only and context is not None
                     and not getattr(context, "capture_book", False)):
                 # Existing protected SymbolContext is immutable as a Robot
@@ -469,9 +479,67 @@ class PatternFlowObserver:
             if context is not None:
                 self._flow_probe_symbol = symbol
                 if capture:
-                    self._save_wedge_capture(chosen, context)
+                    if self._capture_only:
+                        self._save_wedge_capture(chosen, context)
+                    else:
+                        try:
+                            if self._hub.promote_flow_research_book(context):
+                                self._save_wedge_capture(chosen, context)
+                        except Exception:
+                            # Optional L2 failure must not block trading flow.
+                            pass
                 if not self._capture_only:
                     self._observe_selected_box(chosen, context)
+
+    def _box_capture_target(self, record) -> Path | None:
+        """Bounded private archive; preserve the legacy first sample unchanged.
+
+        Active-flow samples are keyed by candidate, not state revision.
+        Recover the index once per observer lifetime from the fixed slots.
+        Malformed, oversized or duplicate existing evidence fails closed.
+        Capture-only mode retains its original one-shot contract.
+        """
+        first = self._box_capture_path
+        if first is None:
+            return None
+        if self._capture_only:
+            return None if first.exists() else first
+        candidate_id = record.candidate_id
+        if not isinstance(candidate_id, str) or not candidate_id:
+            return None
+        if self._box_archive_index is None:
+            # Fail closed for this observer lifetime on corrupt inventory;
+            # do not repeatedly parse large files on the flow loop.
+            self._box_archive_index = set(), []
+            seen: set[str] = set()
+            free: list[Path] = []
+            slots = [first] + [
+                first.with_name(f"{first.stem}.{i:02d}{first.suffix}")
+                for i in range(1, BOX_ARCHIVE_SLOTS)
+            ]
+            for slot in slots:
+                if not slot.exists():
+                    if slot.is_symlink():
+                        return None
+                    free.append(slot)
+                    continue
+                if (slot.is_symlink() or not slot.is_file()
+                        or slot.stat().st_size > BOX_SAMPLE_MAX_BYTES):
+                    return None
+                with slot.open("rb") as source:
+                    raw = source.read(BOX_SAMPLE_MAX_BYTES + 1)
+                if len(raw) > BOX_SAMPLE_MAX_BYTES:
+                    return None
+                existing = json.loads(raw)
+                identity = existing.get("candidate_id")
+                if (existing.get("schema") != "PAPER_BOX_PASSIVE_L200_V1"
+                        or not isinstance(identity, str) or not identity
+                        or identity in seen):
+                    return None
+                seen.add(identity)
+            self._box_archive_index = seen, free
+        seen, free = self._box_archive_index
+        return free[0] if free and candidate_id not in seen else None
 
     def _observe_selected_box(self, chosen, context) -> None:
         """Research may promote only the selected, already-owned passive lease."""
@@ -481,7 +549,7 @@ class PatternFlowObserver:
                 or (chosen.robot_state or {}).get("phase") != "BOX_ENTRY_READY"):
             return
         try:
-            if self._box_capture_path.exists():
+            if self._box_capture_target(chosen) is None:
                 return
             for host, epoch in read_box_capture_hosts(
                     self._db_path, self._clock(), candidate_id=chosen.candidate_id):
@@ -584,17 +652,19 @@ class PatternFlowObserver:
         return baseline_depth >= 5
 
     def _save_box_capture(self, record, ready_epoch: int, context) -> None:
-        """One immutable L200 research sample, distinct from protected L1000.
+        """Immutable L200 research sample, distinct from protected L1000.
 
         Keep the first snapshot and the fixed 20-second interval starting
         after its actual receipt. A fragment or unavailable pre-window
-        baseline must never occupy the one-sample output.
+        baseline must never occupy a sample slot.
         No inferred fill, complete source or entry authority.
         """
-        path = self._box_capture_path
-        if path is None or path.exists() or self._stop.is_set():
+        if self._stop.is_set():
             return
         try:
+            path = self._box_capture_target(record)
+            if path is None:
+                return
             snapshot = self._hub.private_passive_wedge_snapshot(context)
             if snapshot is None:
                 return
@@ -686,7 +756,7 @@ class PatternFlowObserver:
                 "passive_receipt": receipt,
                 "source_complete": False, "trading_authorized": False,
             }, default=str, separators=(",", ":")).encode("utf-8")
-            if len(payload) > 8 * 1024 * 1024 or not still_authorized():
+            if len(payload) > BOX_SAMPLE_MAX_BYTES or not still_authorized():
                 return
             temporary = None
             try:
@@ -697,7 +767,14 @@ class PatternFlowObserver:
                     try:
                         os.link(temporary, path)
                     except FileExistsError:
-                        pass
+                        # Never overwrite; reload durable index if a slot
+                        # appeared unexpectedly before atomic publication.
+                        self._box_archive_index = None
+                    else:
+                        if self._box_archive_index is not None:
+                            seen, free = self._box_archive_index
+                            seen.add(record.candidate_id)
+                            free.remove(path)
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)

@@ -8,6 +8,23 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 
+def project_frozen_boundary_points(boundary: Mapping, times, *, confirmed_only=False):
+    """Shared display projection of the stored MIRROR ray.
+
+    Event charts show the historical source from its actual anchor. Robot
+    trade charts retain their existing stricter confirmation-time cutoff.
+    Neither view creates candles or refits the boundary.
+    """
+    anchor_t = int(boundary["anchor_time_ms"])
+    anchor_p = float(boundary["anchor_price"])
+    slope = float(boundary["slope_per_ms"])
+    if not all(math.isfinite(v) for v in (anchor_p, slope)):
+        raise ValueError("invalid MIRROR line")
+    start = max(anchor_t, int(boundary["as_of_time_ms"])) if confirmed_only else anchor_t
+    return [(i, anchor_p + slope * (int(t) - anchor_t))
+            for i, t in enumerate(times) if int(t) >= start]
+
+
 def _visible_event_candles(snapshot: Mapping) -> Sequence[Mapping]:
     """Show every retained frozen candle when an older origin needs context.
 
@@ -132,13 +149,8 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
         for level in levels:
             boundary = level["boundary"]
             anchor_t = int(boundary["anchor_time_ms"])
-            anchor_p = float(boundary["anchor_price"])
-            slope = float(boundary["slope_per_ms"])
-            if not all(math.isfinite(v) for v in (anchor_p, slope)):
-                raise ValueError("invalid MIRROR line")
             # A confirmed level starts at its actual anchor, never to the left.
-            visible = [(i, anchor_p + slope * (t - anchor_t))
-                       for i, t in enumerate(times) if t >= anchor_t]
+            visible = project_frozen_boundary_points(boundary, times)
             selected = level.get("selected", False)
             if selected and not visible:
                 source_missing = True
@@ -239,13 +251,9 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                     facecolor=color, edgecolor=color, linewidth=0.5))
             for level in levels:
                 boundary = level["boundary"]
-                anchor_t = int(boundary["anchor_time_ms"])
-                anchor_p = float(boundary["anchor_price"])
-                slope = float(boundary["slope_per_ms"])
                 selected = level.get("selected") is True
                 color = "#fbbf24" if selected else "#60a5fa"
-                visible = [(i, anchor_p + slope * (t - anchor_t))
-                           for i, t in enumerate(source_times) if t >= anchor_t]
+                visible = project_frozen_boundary_points(boundary, source_times)
                 if visible:
                     origin_ax.plot([x for x, _ in visible], [y for _, y in visible],
                                    color=color, linewidth=1.9 if selected else 1.4,
@@ -280,11 +288,7 @@ def render_mirror_chart(snapshot: Mapping, output_path: str | Path) -> None:
                     facecolor=color, edgecolor=color, linewidth=0.5))
             for level in levels:
                 boundary = level["boundary"]
-                anchor_t = int(boundary["anchor_time_ms"])
-                anchor_p = float(boundary["anchor_price"])
-                slope = float(boundary["slope_per_ms"])
-                visible = [(i, anchor_p + slope * (t - anchor_t))
-                           for i, t in enumerate(focus_times) if t >= anchor_t]
+                visible = project_frozen_boundary_points(boundary, focus_times)
                 if visible:
                     detail_ax.plot([x for x, _ in visible], [y for _, y in visible],
                                    color="#fbbf24" if level.get("selected") else "#60a5fa",

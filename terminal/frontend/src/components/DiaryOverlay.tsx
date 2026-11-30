@@ -195,7 +195,7 @@ type VerifiedEpisodePattern = (
   | (VerifiedEpisodeSetup & { source: "D2" })
   | { source: "WEDGE"; pattern: string; timeframe: string; candidateId: string }
   | { source: "ROBOT_ENTRY"; pattern: string; timeframe: string; candidateId: string }
-) & { mirrorOriginLabel?: string; mirrorRoleLabel?: string };
+) & { mirrorOriginLabel?: string; mirrorRoleLabel?: string; mirrorBoundaryTypeLabel?: string };
 
 type FinrezTicker = { symbol: string; pnl_usdt: string; trade_count: number };
 type FinrezResponse = {
@@ -538,7 +538,9 @@ function verifiedRobotSignal(
       && signal.mirror_origin_label.trim() && signal.mirror_origin_label.length <= 256
       ? { mirrorOriginLabel: signal.mirror_origin_label,
           ...(typeof signal.mirror_role_label === "string" && signal.mirror_role_label.length <= 256
-            ? { mirrorRoleLabel: signal.mirror_role_label } : {}) }
+            ? { mirrorRoleLabel: signal.mirror_role_label } : {}),
+          ...((signal.mirror_boundary_type_label === "Горизонтальная граница" || signal.mirror_boundary_type_label === "Наклонная граница")
+            ? { mirrorBoundaryTypeLabel: signal.mirror_boundary_type_label as string } : {}) }
       : {}),
   };
 }
@@ -547,7 +549,8 @@ function withD2Pattern(setup: VerifiedEpisodeSetup, deal: ClosedEpisodeLocator, 
   const robot = verifiedRobotSignal(deal, report);
   return { ...setup, source: "D2",
     ...(robot?.pattern === setup.pattern && robot.mirrorOriginLabel
-      ? { mirrorOriginLabel: robot.mirrorOriginLabel, mirrorRoleLabel: robot.mirrorRoleLabel } : {}) };
+      ? { mirrorOriginLabel: robot.mirrorOriginLabel, mirrorRoleLabel: robot.mirrorRoleLabel,
+          mirrorBoundaryTypeLabel: robot.mirrorBoundaryTypeLabel } : {}) };
 }
 
 /** Split only MIRROR host strategy; preserve other host strategy groups and exact PnL. */
@@ -1355,11 +1358,15 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
           <h3>Сетап и паттерн</h3>
           {selectedPattern ? (
             <dl>
-              <div><dt>Паттерн</dt><dd>{detailPatternLabel(episodePatternLabel(selectedPattern))}</dd></div>
+              <div><dt>Паттерн</dt><dd>{selectedPattern.pattern === "MIRROR"
+                ? "Зеркальный уровень" : detailPatternLabel(episodePatternLabel(selectedPattern))}</dd></div>
+              {selectedPattern.pattern === "MIRROR" ? (
+                <div><dt>Тип паттерна</dt><dd>{selectedPattern.mirrorBoundaryTypeLabel || "Тип не подтверждён"}</dd></div>
+              ) : null}
               {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorOriginLabel ? (
                 <div><dt>Источник MIRROR</dt><dd>{selectedPattern.mirrorOriginLabel}</dd></div>
               ) : null}
-              {selectedPattern.mirrorRoleLabel ? (
+              {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorRoleLabel ? (
                 <div><dt>Роль уровня</dt><dd>{selectedPattern.mirrorRoleLabel}</dd></div>
               ) : null}
               <div><dt>Таймфрейм</dt><dd>{detailTimeframeLabel(selectedPattern.timeframe)}</dd></div>

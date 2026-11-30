@@ -4,7 +4,7 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 **Указатели восстановления SCANNER_ROBOT из #1386 (без копирования устаревших статусов):** рейд «Охота за импульсом», [#1253 «Устойчивое поглощение»](https://github.com/svobodaXXI/BybitScanner/issues/1253) → [#1254 «Разворот клина»](https://github.com/svobodaXXI/BybitScanner/issues/1254). После завершения текущих задач — [#1385 «Единая боевая логика»](https://github.com/svobodaXXI/BybitScanner/issues/1385). Фактический этап, блокеры и приёмка — только из свежего owning record и #1077; не возобновлять работу по историческим статусам ниже. Порядок и ответственность направлений не изменены. PAPER only; LIVE запрещён.
 
-**Счёт:** 335 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-ROBOT-AUTOPILOT-20261129 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 310 XP.
+**Счёт:** 360 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-EDITOR-CLEAN-CANVAS-20261130 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 335 XP.
 
 ---
 
@@ -14,9 +14,17 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 ---
 
-## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Чистый холст»
+## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Защита от перенасыщения»
 
-[Задача #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455): независимая новая разметка без исходных линий/Fibonacci, pan/zoom через существующий график, восстановление захвата видимого будущего якоря луча при сохранении правил frozen-candle review. Технические ворота: focused CI, build, merge/release по отдельным действующим полномочиям, затем owner UI acceptance. #1456 «Перепутанные порталы» и #1454 «Имя первоисточника» merged; разрешения на штатные PAPER-выпуски переданы в #1077 ([#1456](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7272635061), [#1454](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7275439392)); фактический выпуск и приёмку проверять по свежим квитанциям, не считать их доказанными этим checkpoint. Торговля/архивы не изменяются; XP без приёмки нет.
+[#1465](https://github.com/svobodaXXI/BybitScanner/issues/1465) — read-only baseline; [доказанный контур архива](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7279094361), [запрос MONOLITH/SCANNER_ROBOT](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7279095111). PNG source-original/origin/candidate могут содержать одинаковые байты; existing exact-ID/image SHA gate нужен Telegram «К сигналу», MIRROR parent/first-card и frozen geometry API. #796 (последнее решение владельца) запрещает постоянные PNG сделок/отбракованных кандидатов, допускает временный ограниченный кэш; это не разрешение удалять архивы оригинальных сигналов. Сначала фактические объёмы/рост и доказательство идентичности, затем минимальный proposal; без отключения публикации через send_signal (внутри Robot handoff), изменения admission, удаления, SQL или VPS mutations. #1464 M5-only discovery merged, runtime не предполагается. XP без приёмки нет.
+
+**Ожидают подтверждения выпуска и owner UI acceptance:** #1456 «Перепутанные порталы» и #1454 «Имя первоисточника» merged, release handoffs [#1456](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7272635061), [#1454](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7275439392); #1441 «Говорящий график» / #1470 merged, [release handoff](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7278745778). GLMUSDT missing level/fills — ANALYSIS [точный кейс](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7275718865); не создавать второй renderer. Проверять свежие квитанции, не считать выпуск или приёмку доказанными этим checkpoint.
+
+---
+
+## ✅ Принятый этап Редактора — 30.11.2026: «Чистый холст»
+
+[Приёмка владельца #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455#issuecomment-7279874465): «Да, всё работает» после проверки нового сигнала без старой геометрии, перемещения и масштабирования графика. #1462 merged, включён в наблюдаемый Backend SHA 8a103140ddb4f8fcde66d32b92321efca1b81a2d ([#1212](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7279267231)); отдельная frontend receipt не подтверждена. +25 XP за принятый этап. Повторный захват будущего якоря BMTUSDT и восстановление предыдущего черновика — отдельно не проверены; #1455 не закрывать целиком. Активный квест #1465 сохраняется.
 
 ---
 

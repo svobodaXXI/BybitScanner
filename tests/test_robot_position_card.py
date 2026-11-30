@@ -476,6 +476,89 @@ class RenderPositionChartTests(unittest.TestCase):
             finally:
                 plt.close(fig)
 
+    def test_shared_index_boundaries_match_signal_and_robot_coordinate_spaces(self):
+        import chart_clean
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+
+        for minutes in (1, 5):
+            for pattern, slopes in (("Falling Wedge", (-0.00001, -0.000002)),
+                                    ("Rising Wedge", (0.00001, 0.00002)),
+                                    ("Triangle Compression", (-0.00001, 0.00001))):
+                with self.subTest(minutes=minutes, pattern=pattern):
+                    candles = _candles(300)
+                    candles["time"] = CANDLES_START_MS + np.arange(300) * minutes * 60_000
+                    geometry = {
+                        "current_index": 239, "apex": {"index": 250},
+                        "upper_line": {"slope": slopes[0], "intercept": 0.030,
+                                       "anchor_index": 180},
+                        "lower_line": {"slope": slopes[1], "intercept": 0.024,
+                                       "anchor_index": 200},
+                    }
+                    result = {"timeframe": str(minutes), "scanner_source_timeframe": str(minutes),
+                              "pattern": pattern, "geometry": geometry}
+                    offset, _ = chart_clean._chart_window(candles, result)
+                    snapshot = {
+                        "robot_geometry": project_frozen_geometry_to_robot_1m(
+                            geometry, source_timeframe=str(minutes)),
+                        "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                            geometry_index=239,
+                            source_candle_time_ms=int(candles.iloc[239]["time"]),
+                            timeframe="1"),
+                    }
+                    actual = chart._pattern_lines(_view(signal_snapshot=snapshot),
+                                                  candles["time"].to_numpy())
+                    with tempfile.TemporaryDirectory() as directory:
+                        with (
+                            patch.object(chart_clean, "CHARTS_DIR", directory),
+                            patch.object(chart_clean.mpf, "plot", wraps=chart_clean.mpf.plot) as plot,
+                        ):
+                            chart_clean.draw_chart(candles, [], [], "SAGAUSDT", result)
+                        self.assertEqual(len(list(Path(directory).glob("*.png"))), 1)
+                        signal = plot.call_args.kwargs["addplot"]
+                    self.assertEqual(len(actual), 2)
+                    source_indices = np.arange(offset, 300)
+                    for key, line, robot in zip(("upper_line", "lower_line"), signal, actual):
+                        frozen = geometry[key]
+                        prices = frozen["slope"] * source_indices + frozen["intercept"]
+                        expected = np.where(source_indices >= frozen["anchor_index"], prices, np.nan)
+                        np.testing.assert_allclose(line["data"], expected, equal_nan=True)
+                        # Signal keeps its original post-apex continuation;
+                        # Robot keeps its original apex cutoff.
+                        np.testing.assert_allclose(robot[offset:],
+                            np.where(source_indices <= 250, expected, np.nan), equal_nan=True)
+                        self.assertTrue(np.isnan(robot[251:]).all())
+
+    def test_shared_mirror_projection_preserves_source_and_confirmation_cutoffs(self):
+        from mirror_event_chart import project_frozen_boundary_points
+
+        times = np.array([0, 300_000, 600_000, 900_000, 1_200_000])
+        for slope, expected in ((1e-6, [10, 10.3, 10.6, 10.9]),
+                                (-1e-6, [10, 9.7, 9.4, 9.1]),
+                                (0, [10, 10, 10, 10])):
+            with self.subTest(slope=slope):
+                boundary = {"anchor_time_ms": 300_000, "anchor_price": 10,
+                            "slope_per_ms": slope, "as_of_time_ms": 900_000}
+                source = project_frozen_boundary_points(boundary, times)
+                self.assertEqual([i for i, _ in source], [1, 2, 3, 4])
+                np.testing.assert_allclose([p for _, p in source], expected)
+                for closed in (False, True):
+                    view = _view(mirror_boundary=boundary, pattern="MIRROR",
+                                 is_open=not closed,
+                                 trade=_trade(exit_time_ms=1_200_000 if closed else None))
+                    np.testing.assert_allclose(chart._mirror_boundary_line(view, times),
+                        [np.nan, np.nan, np.nan, *expected[2:]], equal_nan=True)
+                # An origin outside the candle window is not relocated.
+                self.assertEqual(project_frozen_boundary_points(boundary, times[3:]),
+                                 [(i, p) for i, (_, p) in enumerate(source[2:])])
+                missing = {k: v for k, v in boundary.items() if k != "as_of_time_ms"}
+                self.assertIsNone(chart._mirror_boundary_line(
+                    _view(mirror_boundary=missing), times))
+                self.assertEqual(project_frozen_boundary_points(missing, times), source)
+        with self.assertRaises(ValueError):
+            project_frozen_boundary_points({**boundary, "slope_per_ms": float("nan")}, times)
+
     def test_hollow_marker_has_outline_only(self):
         import matplotlib.pyplot as plt
 

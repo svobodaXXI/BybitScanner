@@ -307,35 +307,35 @@ class ScanLoopTest(unittest.TestCase):
                 )
                 observe.assert_not_called()
                 deliver.assert_not_called()
-                self.assertEqual(send_wedge.call_count, 4)
+                self.assertEqual(send_wedge.call_count, 2)
                 self.assertEqual(progress["horn_found"], 0)
                 self.assertEqual(progress["horn_sent"], 0)
 
     def test_progress_is_reported_during_the_pass(self):
         output, observe, deliver, _, finished, progress = self.run_pass()
         lines = [l for l in output.splitlines() if l.startswith("[SCAN PROGRESS]")]
-        self.assertEqual(len(lines), 4)  # 2 symbols x (5m, 1m), one line each as it happens
+        self.assertEqual(len(lines), 2)  # 2 symbols x one M5 discovery each
         self.assertTrue(lines[0].startswith("[SCAN PROGRESS] 1/2 AUSDT 5m horn_found=1 horn_sent=1"))
-        self.assertTrue(lines[-1].startswith("[SCAN PROGRESS] 2/2 BUSDT 1m horn_found=4 horn_sent=4"))
-        self.assertEqual((progress["symbols_done"], progress["symbols_total"], progress["horn_found"]), (2, 2, 4))
-        self.assertEqual(observe.call_count, 4)
-        self.assertEqual(deliver.call_count, 4)
-        self.assertIn("Рупор (наблюдение): найдено 4, отправлено 4", finished.call_args_list[-1].args[0])
+        self.assertTrue(lines[-1].startswith("[SCAN PROGRESS] 2/2 BUSDT 5m horn_found=2 horn_sent=2"))
+        self.assertEqual((progress["symbols_done"], progress["symbols_total"], progress["horn_found"]), (2, 2, 2))
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual(deliver.call_count, 2)
+        self.assertIn("Рупор (наблюдение): найдено 2, отправлено 2", finished.call_args_list[-1].args[0])
 
     def test_horn_and_wedge_are_both_delivered_without_suppression(self):
         wedge = {"pattern": "Falling Wedge", "final_score": 90, "signal": {"approved": True}}
         _, observe, deliver, send_wedge, _, _ = self.run_pass(wedge=wedge)
-        self.assertEqual(deliver.call_count, 4)
-        self.assertEqual(send_wedge.call_count, 4)
+        self.assertEqual(deliver.call_count, 2)
+        self.assertEqual(send_wedge.call_count, 2)
         self.assertIs(observe.call_args.kwargs["wedge_result"], wedge)
 
     def test_horn_failure_is_counted_and_does_not_block_wedge(self):
         wedge = {"pattern": "Falling Wedge", "final_score": 90, "signal": {"approved": True}}
         output, _, deliver, send_wedge, _, progress = self.run_pass(wedge=wedge, horn_failure=RuntimeError("render failed"))
         deliver.assert_not_called()
-        self.assertEqual(send_wedge.call_count, 4)
+        self.assertEqual(send_wedge.call_count, 2)
         self.assertIn("HORN ERROR: render failed", output)
-        self.assertEqual(progress["errors"], 4)
+        self.assertEqual(progress["errors"], 2)
 
 
 if __name__ == "__main__":
