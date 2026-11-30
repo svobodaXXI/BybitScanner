@@ -476,6 +476,60 @@ class RenderPositionChartTests(unittest.TestCase):
             finally:
                 plt.close(fig)
 
+    def test_shared_index_boundaries_match_signal_and_robot_coordinate_spaces(self):
+        import chart_clean
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+
+        for minutes in (1, 5):
+            for pattern, slopes in (("Falling Wedge", (-0.00001, -0.000002)),
+                                    ("Rising Wedge", (0.00001, 0.00002)),
+                                    ("Triangle Compression", (-0.00001, 0.00001))):
+                with self.subTest(minutes=minutes, pattern=pattern):
+                    candles = _candles(300)
+                    candles["time"] = CANDLES_START_MS + np.arange(300) * minutes * 60_000
+                    geometry = {
+                        "current_index": 239, "apex": {"index": 250},
+                        "upper_line": {"slope": slopes[0], "intercept": 0.030,
+                                       "anchor_index": 180},
+                        "lower_line": {"slope": slopes[1], "intercept": 0.024,
+                                       "anchor_index": 200},
+                    }
+                    result = {"timeframe": str(minutes), "scanner_source_timeframe": str(minutes),
+                              "pattern": pattern, "geometry": geometry}
+                    offset, _ = chart_clean._chart_window(candles, result)
+                    snapshot = {
+                        "robot_geometry": project_frozen_geometry_to_robot_1m(
+                            geometry, source_timeframe=str(minutes)),
+                        "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                            geometry_index=239,
+                            source_candle_time_ms=int(candles.iloc[239]["time"]),
+                            timeframe="1"),
+                    }
+                    actual = chart._pattern_lines(_view(signal_snapshot=snapshot),
+                                                  candles["time"].to_numpy())
+                    with tempfile.TemporaryDirectory() as directory:
+                        with (
+                            patch.object(chart_clean, "CHARTS_DIR", directory),
+                            patch.object(chart_clean.mpf, "plot", wraps=chart_clean.mpf.plot) as plot,
+                        ):
+                            chart_clean.draw_chart(candles, [], [], "SAGAUSDT", result)
+                        self.assertEqual(len(list(Path(directory).glob("*.png"))), 1)
+                        signal = plot.call_args.kwargs["addplot"]
+                    self.assertEqual(len(actual), 2)
+                    source_indices = np.arange(offset, 300)
+                    for key, line, robot in zip(("upper_line", "lower_line"), signal, actual):
+                        frozen = geometry[key]
+                        prices = frozen["slope"] * source_indices + frozen["intercept"]
+                        expected = np.where(source_indices >= frozen["anchor_index"], prices, np.nan)
+                        np.testing.assert_allclose(line["data"], expected, equal_nan=True)
+                        # Signal keeps its original post-apex continuation;
+                        # Robot keeps its original apex cutoff.
+                        np.testing.assert_allclose(robot[offset:],
+                            np.where(source_indices <= 250, expected, np.nan), equal_nan=True)
+                        self.assertTrue(np.isnan(robot[251:]).all())
+
     def test_shared_mirror_projection_preserves_source_and_confirmation_cutoffs(self):
         from mirror_event_chart import project_frozen_boundary_points
 
