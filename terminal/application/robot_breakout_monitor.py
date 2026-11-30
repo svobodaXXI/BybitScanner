@@ -612,6 +612,10 @@ class RobotBreakoutMonitor:
                 fade_receipt = self._get_pattern_flow_evidence(record)
             except Exception:
                 fade_receipt = None
+        if "wedge_catapult_intent" in execution:
+            # Recovery does not need a new candle or flow receipt.
+            result = step(record.candidate_id, record.symbol.value, None)
+            return getattr(result, "status", None) is CommandResultStatus.COMPLETED
         if "wedge_be_partial_intent" not in execution:
             # Keep the legacy +2R candle available even with a candidate
             # fade source, so an unqualified fade never masks the old exit.
