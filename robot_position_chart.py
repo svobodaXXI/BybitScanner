@@ -29,6 +29,10 @@ import mplfinance as mpf  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from geometry.ikigai_box_chart import (  # noqa: E402
+    draw_fibonacci_grid, fibonacci_visual_levels, TERMINAL_LINE_COLOR,
+)
+
 from robot_position_view import (  # noqa: E402
     CHART_MAX_CANDLES, PositionView, format_price,
 )
@@ -200,6 +204,10 @@ def _draw_marker(ax, x: int, price: float, side: str, *, filled: bool) -> None:
 
 def _draw_level(ax, price: float, label: str, color: str, style: str) -> None:
     ax.axhline(price, color=color, linestyle=style, linewidth=1.2, zorder=4)
+    _draw_level_label(ax, price, label, color)
+
+
+def _draw_level_label(ax, price: float, label: str, color: str) -> None:
     transform = mtransforms.blended_transform_factory(ax.transAxes, ax.transData)
     ax.text(
         0.015, price, f"{label} {format_price(price)}",
@@ -254,6 +262,43 @@ def _frozen_box_levels(view: PositionView) -> tuple[tuple[Decimal, str], ...]:
         (levels[0], "F1.0"), (levels[1], "F1.618"), (levels[2], "F2.618"),
         *((price, f"P{i}") for i, price in enumerate(entries, start=1)),
     )
+
+
+def _frozen_box_visual_grid(view: PositionView, box_levels, times):
+    """Exact saved plan anchors, not a claim of original Telegram archive.
+    Legacy plan-only levels may still be shown, never inferred into A/B.
+    """
+    try:
+        snapshot = view.signal_snapshot
+        identity = snapshot["identity"]
+        anchors = snapshot["anchors"]
+        if (identity["symbol"] != view.symbol
+                or identity["direction"] != view.direction
+                or identity["timeframe"] not in {"1", "5"}):
+            return None
+        a_time, b_time, decision = (identity["a_time_ms"], identity["b_time_ms"],
+                                    snapshot["decision_time_ms"])
+        if (not all(type(t) is int for t in (a_time, b_time, decision))
+                or view.entry_time_ms is None
+                or not 0 <= a_time < b_time <= decision <= view.entry_time_ms
+                or b_time > int(times[-1])):
+            return None
+        first, second = (Decimal(str(anchors["a_price"])),
+                         Decimal(str(anchors["b_price"])))
+        if (not all(p.is_finite() and p > 0 for p in (first, second))
+                or second != box_levels[0][0]
+                or (second - first) * (1 if view.direction == "SHORT" else -1) <= 0):
+            return None
+        levels = fibonacci_visual_levels(float(first), float(second))
+        by_level = dict(levels)
+        if (not all(math.isfinite(price) for _, price in levels)
+                or not all(math.isclose(by_level[coefficient], float(price), rel_tol=1e-8)
+                           for coefficient, (price, _) in zip((1, 1.618, 2.618), box_levels[:3]))):
+            return None
+        start = int(np.searchsorted(times, a_time, side="left"))
+        return levels, start
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError, IndexError):
+        return None
 
 
 def _price_viewport(df: pd.DataFrame, view: PositionView) -> tuple[float, float]:
@@ -344,15 +389,43 @@ def render_position_chart(
                 edge = "above" if price > limits[1] else "below"
                 _draw_offscreen_level(ax, price, label, color, limits, offscreen[edge])
                 offscreen[edge] += 1
-        if view.pattern == "IKIGAI_BOX" and view.trade is not None and view.exit_time_ms is None:
-            # Shade only the immutable, validated originating Fibonacci Box grid.
-            box_levels = _frozen_box_levels(view)
-            ordered = sorted({float(price) for price, _ in box_levels})
-            zone_colors = ("#e4f4e8", "#fff1d9", "#e4eef9", "#f1e7f9")
-            for index, (bottom, top) in enumerate(zip(ordered, ordered[1:])):
-                ax.axhspan(bottom, top, color=zone_colors[index % len(zone_colors)],
-                           alpha=0.46, zorder=0)
-            for level, label in box_levels:
+        if view.pattern == "IKIGAI_BOX" and view.trade is not None:
+            try:
+                box_levels = _frozen_box_levels(view)
+            except PositionChartError:
+                # Preserve the existing fail-closed open-card contract.
+                if view.exit_time_ms is None:
+                    raise
+                box_levels = ()
+            grid = _frozen_box_visual_grid(view, box_levels, times) if box_levels else None
+            if grid is not None:
+                native_levels, start = grid
+                ax.set_ylim(*limits)
+                key_levels = [(coefficient, float(price))
+                              for coefficient, (price, _) in zip((1, 1.618, 2.618), box_levels[:3])]
+                draw_fibonacci_grid(ax, native_levels, start, len(df) - 1,
+                                    key_levels=key_levels)
+                # Preserve the three stored key-level labels, without a
+                # second horizontal painter. Remote labels do not expand Y.
+                for level, label in box_levels[:3]:
+                    price = float(level)
+                    if limits[0] <= price <= limits[1]:
+                        _draw_level_label(ax, price, label, TERMINAL_LINE_COLOR)
+                    else:
+                        edge = "above" if price > limits[1] else "below"
+                        _draw_offscreen_level(ax, price, label, TERMINAL_LINE_COLOR,
+                                              limits, offscreen[edge])
+                        offscreen[edge] += 1
+                ax.set_title("Fibonacci: сохранённый план Box", fontsize=10)
+            elif box_levels:
+                # No A/B proof: preserve recorded plan levels, not a fabricated
+                # native grid or zones between executable entry prices.
+                for level, label in box_levels[:3]:
+                    show_level(float(level), label, TERMINAL_LINE_COLOR, ":")
+                ax.set_title("План Box: исходные A/B недоступны", fontsize=10)
+            else:
+                ax.set_title("Геометрия Box недоступна", fontsize=10)
+            for level, label in box_levels[3:]:
                 show_level(float(level), label, LINE_COLOR, ":")
         for price, label, color, style in levels:
             if price is not None:
