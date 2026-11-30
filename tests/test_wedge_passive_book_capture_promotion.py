@@ -283,6 +283,66 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 hosts.assert_not_called()
                 self.assertEqual(set(hub._flow_only), {"ETHUSDT"})
 
+    def test_active_wedge_research_ack_isolated_on_initial_subscribe_and_reconnect(self):
+        for pattern in ("Falling Wedge", "Rising Wedge"):
+            with self.subTest(pattern=pattern), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                socket = _WebSocket()
+                hub = _hub(socket)
+                wedge = self._record(pattern=pattern, phase="WAITING_BREAKOUT")
+                observer = PatternFlowObserver(
+                    hub, None, path / "paper.db",
+                    wedge_capture_path=path / "wedge.json",
+                )
+                with patch.object(observer, "_save_wedge_capture") as save:
+                    observer._sync_flow_probe((wedge,))
+                    passive = hub._flow_only["ETHUSDT"]
+                    source = passive.impulse_observation
+                    self.assertTrue(passive.research_book_only)
+                    self.assertEqual([m["args"] for m in socket.messages], [
+                        ["publicTrade.ETHUSDT"], ["orderbook.200.ETHUSDT"],
+                    ])
+                    save.assert_called_once_with(wedge, passive)
+                    for reconnect in (False, True):
+                        if reconnect:
+                            hub._send_flow_only(socket, passive)
+                        trade, book = socket.messages[-2:]
+                        hub._dispatch({"op": "subscribe", "req_id": trade["req_id"],
+                                       "success": True})
+                        generation = source.snapshot()["generation"]
+                        hub._dispatch({"op": "subscribe", "req_id": book["req_id"],
+                                       "success": False})
+                        self.assertTrue(passive.trade_bootstrap_complete)
+                        self.assertEqual(passive.trades_subscription_state, "SUBSCRIBED")
+                        self.assertEqual(source.snapshot()["generation"], generation)
+                        self.assertFalse(passive.capture_book)
+                        observer._sync_flow_probe((wedge,))
+                        self.assertIs(hub._flow_only["ETHUSDT"], passive)
+                        self.assertIs(passive.impulse_observation, source)
+                        self.assertTrue(passive.capture_book)
+                    self.assertEqual(hub._contexts, {})
+                    self.assertEqual(len(hub._flow_only), 1)
+                    self.assertFalse((path / "wedge.json").exists())
+
+    def test_active_wedge_research_never_promotes_protected_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            socket = _WebSocket()
+            hub = _hub(socket)
+            protected = object()
+            hub._contexts["ETHUSDT"] = protected
+            wedge = self._record(pattern="Falling Wedge", phase="WAITING_BREAKOUT")
+            observer = PatternFlowObserver(
+                hub, None, path / "paper.db",
+                wedge_capture_path=path / "wedge.json",
+            )
+            with patch.object(observer, "_save_wedge_capture") as save:
+                observer._sync_flow_probe((wedge,))
+                save.assert_not_called()
+            self.assertIs(hub._contexts["ETHUSDT"], protected)
+            self.assertEqual(socket.messages, [])
+            self.assertEqual(hub._flow_only, {})
+
     def test_box_saves_only_first_full_window_and_never_overwrites(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

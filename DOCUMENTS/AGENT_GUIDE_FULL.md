@@ -249,13 +249,16 @@ inspection does not require synchronization by itself.
 ## Delegated prompt budget — NO REDUNDANT TEST/ITERATION LOOPS (OWNER RULE 2026-09-23)
 
 For EVERY subsequent Codex/Claude Code prompt, apply
-`DOCUMENTS/ASSISTANT_PROTOCOL.md` §3.2.1a: one short bounded task, reuse
-existing evidence, run only the minimum necessary focused check once for the
-changed behavior, then STOP and report. Do not request repeated tests,
-automatic test/fix loops, broad exploratory rechecks, full campaigns or
-polling/waiting to burn agent quotas. Retry a failed check only after a
-specific fix; retain genuinely mandatory safety/contract/final gates without
-adding duplicate verification. Never delegate a real Scanner pass to an agent.
+`DOCUMENTS/ASSISTANT_RULES/60-context.md` §§3.2.1–3.2.1a and
+`11-result-first.md` step 5: one complete authorized outcome, concise prompt,
+reuse existing evidence and run the minimum necessary checks for each changed
+behavior. Continue through dependent implementation, verification and authorized
+delivery without asking for another owner turn at internal milestones. Stop at
+the achieved outcome or a real blocking dependency/mandatory owner gate, not
+an arbitrary time or slice limit. Avoid redundant tests, unproductive fix loops,
+broad exploratory rechecks and polling/waiting to burn agent quotas. Retry a
+failed check only after a specific fix; retain genuinely mandatory safety,
+contract and final gates. Never delegate a real Scanner pass to an agent.
 
 ## Owner desktop launch surface — PERMANENT UX CONTRACT (OWNER RULE 2026-09-27)
 
