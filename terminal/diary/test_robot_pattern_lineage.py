@@ -295,3 +295,72 @@ def test_box_plan_geometry_requires_exact_episode_and_verified_handoff(tmp_path)
     assert project_exact_box_plan_geometry(snapshot, dict(facts, source_revision=99), absent) is None
     assert project_exact_box_plan_geometry(replace(snapshot, wedge_evidence=dict(
         snapshot.wedge_evidence, box_handoffs=())), facts, absent) is None
+
+def test_campaign_reuses_proven_box_plan_handoff(tmp_path):
+    """Use a real immutable saved plan/clone, plus exact campaign fixture fills."""
+    from contextlib import closing
+    import sqlite3
+    from tests.test_box_plan_persistence import snapshot as frozen_plan
+    from terminal.persistence.sqlite_store import SQLiteStore
+    from terminal.domain.models import Symbol
+    from terminal.diary.scoped_statistics_reporter import _verified_box_handoffs
+    from terminal.diary.campaign_lineage import (
+        CampaignLineageUnproven, project_selected_paper_campaign,
+    )
+
+    plan = frozen_plan()
+    plan["identity"].update(a_time_ms=100, b_time_ms=200)
+    plan["decision_time_ms"] = 300
+    path = tmp_path / "campaign-box.sqlite3"
+    store = SQLiteStore.open(path)
+    try:
+        source, _ = store.save_box_plan_only(snapshot=plan, created_at_ms=301)
+        robot, _ = store.handoff_box_plan_to_robot(
+            source.candidate_id, symbol=Symbol("BTCUSDT"),
+            expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=302,
+        )
+    finally:
+        store.close()
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        links = _verified_box_handoffs(conn.execute("SELECT * FROM robot_candidates"))
+    assert len(links) == 1
+    f = fixture()
+    evidence = dict(
+        campaigns=(f["campaign"],),
+        attempts=(f["attempts"][0], dict(f["attempts"][1], candidate_id=robot.candidate_id)),
+        trades=(f["trades"][0], dict(f["trades"][1], candidate_id=robot.candidate_id,
+                                      pattern="IKIGAI_BOX")),
+        entry_ownership=(f["entry_ownership"][0],
+                         dict(f["entry_ownership"][1], candidate_id=source.candidate_id)),
+        obligations=tuple(f["obligations"]),
+        box_handoffs=links,
+    )
+    def selected(data):
+        return project_selected_paper_campaign(
+            replace(f["snapshot"], campaign_evidence=data),
+            account_id="paper", owner="ROBOT", trade_episode_id=f["trade_episode_id"],
+            source_revision=f["source_revision"],
+        )
+    result = selected(evidence)
+    assert result["trade_episodes"][1]["candidate_id"] == robot.candidate_id
+    assert result["trade_episodes"][1]["execution_allocations"][0]["order_id"] == "entry-2"
+    assert result["trade_episodes"][1]["exit_reason"] == "TAKE"
+    for invalid in (
+        dict(evidence, box_handoffs=()),
+        dict(evidence, box_handoffs=links + links),
+        dict(evidence, attempts=evidence["attempts"] + (
+            dict(f["attempts"][1], candidate_id=source.candidate_id),)),
+        dict(evidence, trades=evidence["trades"] + (
+            dict(f["trades"][1], candidate_id=source.candidate_id),)),
+    ):
+        with pytest.raises(CampaignLineageUnproven):
+            selected(invalid)
+    # A STOP is still not proof that the campaign has ended.
+    with pytest.raises(CampaignLineageUnproven, match="campaign_terminal_state_unproven"):
+        selected(dict(
+            evidence,
+            trades=(evidence["trades"][0], dict(evidence["trades"][1], exit_reason="STOP")),
+            obligations=(evidence["obligations"][0],
+                         dict(evidence["obligations"][1], winning_leg="STOP")),
+        ))

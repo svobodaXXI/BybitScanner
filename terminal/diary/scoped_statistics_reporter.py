@@ -73,6 +73,24 @@ def _verified_box_handoffs(rows):
     return tuple(result)
 
 
+def _load_verified_box_handoffs(conn: sqlite3.Connection):
+    """Same immutable Box handoff proof for all read-only Diary projections."""
+    rows = conn.execute(
+        """WITH source_ids AS (
+               SELECT DISTINCT candidate_id FROM box_order_ownership
+               WHERE trading_account_id=? AND role='ENTRY'
+                 AND candidate_id GLOB 'box-plan-*'
+           )
+           SELECT * FROM robot_candidates
+           WHERE trading_account_id=? AND candidate_id IN (
+               SELECT candidate_id FROM source_ids
+               UNION SELECT 'box-robot-' || substr(candidate_id, 10)
+                     FROM source_ids
+           )""", ("paper", "paper"),
+    ).fetchall()
+    return _verified_box_handoffs(rows)
+
+
 def load_paper_source_snapshot(
     db_path: str | Path, *, include_campaign_evidence: bool = False,
     include_wedge_evidence: bool = False,
@@ -136,20 +154,7 @@ def load_paper_source_snapshot(
                     ).fetchall())
                     # Only read the immutable plans that own ENTRY orders and
                     # their canonical Robot handoffs, in the SAME source snapshot.
-                    handoff_rows = conn.execute(
-                        """WITH source_ids AS (
-                               SELECT DISTINCT candidate_id FROM box_order_ownership
-                               WHERE trading_account_id=? AND role='ENTRY'
-                                 AND candidate_id GLOB 'box-plan-*'
-                           )
-                           SELECT * FROM robot_candidates
-                           WHERE trading_account_id=? AND candidate_id IN (
-                               SELECT candidate_id FROM source_ids
-                               UNION SELECT 'box-robot-' || substr(candidate_id, 10)
-                                     FROM source_ids
-                           )""", ("paper", "paper"),
-                    ).fetchall()
-                    wedge_evidence["box_handoffs"] = _verified_box_handoffs(handoff_rows)
+                    wedge_evidence["box_handoffs"] = _load_verified_box_handoffs(conn)
                 except sqlite3.Error:
                     pass
             except sqlite3.Error:
@@ -183,6 +188,15 @@ def load_paper_source_snapshot(
                 name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
                 for name, sql in queries.items()
             }
+            try:
+                if wedge_evidence is not None and "box_handoffs" in wedge_evidence:
+                    campaign_evidence["box_handoffs"] = wedge_evidence["box_handoffs"]
+                else:
+                    campaign_evidence["box_handoffs"] = _load_verified_box_handoffs(conn)
+            except sqlite3.Error:
+                # Missing optional handoff evidence cannot prove a clone.
+                # Preserve direct durable Box ownership for legacy sources.
+                pass
         conn.rollback()
     except sqlite3.Error as exc:
         raise StatisticsScopeError("paper_source_unavailable") from exc
