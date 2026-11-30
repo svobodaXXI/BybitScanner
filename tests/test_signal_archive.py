@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from threading import Barrier
 import unittest
@@ -109,6 +110,33 @@ class SignalArchiveTests(unittest.TestCase):
         self.assertEqual(Path(duplicate["image_path"]).read_bytes(), PNG_A)
         self.assertFalse(Path(duplicate["image_path"]).samefile(original["image_path"]))
         self.assertEqual(Path(original["image_path"]).read_bytes(), PNG_A)
+
+    def test_shared_corruption_fails_closed_for_each_logical_id(self):
+        self.assertTrue(self._record("source"))
+        self.assertTrue(self._record("candidate", reuse_image_from="source"))
+        first = signal_archive.load_original_signal(["source"], directory=self.dir)
+        Path(first["image_path"]).write_bytes(PNG_B)
+        for identity in ("source", "candidate"):
+            self.assertIsNone(signal_archive.load_original_signal([identity], directory=self.dir))
+
+    def test_regular_copy_backup_restores_each_id_without_preserving_hardlinks(self):
+        source = self.dir / "active"
+        backup = self.dir / "restored"
+        self.assertTrue(self._record("source", directory=source))
+        self.assertTrue(self._record("candidate", directory=source, reuse_image_from="source"))
+        shutil.copytree(source, backup)
+        for identity in ("source", "candidate"):
+            original = signal_archive.load_original_signal([identity], directory=backup)
+            self.assertIsNotNone(original)
+            self.assertEqual(Path(original["image_path"]).read_bytes(), PNG_A)
+
+    def test_reuse_never_links_across_archive_roots(self):
+        other = self.dir / "legacy"
+        self.assertTrue(self._record("source", directory=other))
+        self.assertTrue(self._record("candidate", reuse_image_from="source"))
+        first = signal_archive.load_original_signal(["source"], directory=other)
+        second = signal_archive.load_original_signal(["candidate"], directory=self.dir)
+        self.assertFalse(Path(first["image_path"]).samefile(second["image_path"]))
 
     def test_concurrent_same_key_keeps_one_consistent_original(self):
         barrier = Barrier(2)
