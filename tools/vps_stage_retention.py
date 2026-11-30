@@ -115,7 +115,7 @@ def check_npm_lock(frontend, tree, uid):
     for path in tree.iterdir():
         if path.name in (".bin", ".package-lock.json"):
             continue
-        members = list(path.iterdir()) if path.name.startswith("@") and path.is_dir() else [path]
+        members = list(path.iterdir()) if path.name.startswith("@") and path.is_dir() and not path.is_symlink() else [path]
         require(bool(members) and all(
             "node_modules/" + member.relative_to(tree).as_posix() in actual
             for member in members), "unexpected_dependency_entry")
@@ -169,6 +169,7 @@ def candidate(parent, journal, sha, current, previous, uid):
     target, _ = completed(journal, sha, uid)
     stage = parent / (PREFIX + sha)
     protected_dir(stage, uid)
+    no_mounts(stage)
     # A linked worktree only; the Git source repository itself is excluded.
     _trusted_file(stage / ".git", uid)
     require(create_manifest(stage, sha) == target, "stage_manifest_mismatch")
