@@ -509,6 +509,173 @@ def observe_wedge_impulse_fade_partial(
 
 
 @dataclass(frozen=True, slots=True)
+class WedgeCatapultObservation:
+    """An exact candidate-bound decision, not authority to submit a close."""
+
+    candidate_id: str
+    state_revision: int
+    closed_at_ms: int
+    book_received_at_ms: int
+    source_sha256: str
+    full_quantity: Decimal
+    executable_vwap: Decimal
+    projected_net_usdt: Decimal
+
+
+def observe_wedge_catapult(
+    record, receipt, candle, book, *,
+    first_entry_fill_ms: int,
+    average_entry: Decimal,
+    original_quantity: Decimal,
+    remaining_quantity: Decimal,
+    total_entry_fees: Decimal,
+    exit_fee_rate: Decimal,
+    active_stop: Decimal,
+    active_take: Decimal,
+    observed_at_ms: int,
+    max_book_age_ms: int,
+) -> WedgeCatapultObservation | None:
+    """Prove the narrow adverse full-exit criterion for an unsplit Wedge.
+
+    Caller must independently attest ownership, actual entry fills, protection,
+    current position/version and absence of competing intents. No IO or orders.
+    The same immutable book is required for subsequent owner dispatch.
+    """
+    from robot_entry_flow_evidence import CandidateBoundFlowEvidence, FlowTransition
+    from robot_state_machine import boundary_price
+    from scanner_geometry_cursor import project_latest_geometry_index, ScannerGeometryCursorError
+    from terminal.domain.models import Quantity
+    from terminal.market_data.models import BookHealth
+    from terminal.paper.matching import (
+        PaperBookUnavailable, PaperInsufficientLiquidity, match_market_order,
+    )
+
+    try:
+        snapshot, state = record.signal_snapshot, record.robot_state
+        pattern = snapshot.get("pattern")
+        direction = state.get("direction")
+        if (record.status != "OPEN" or record.trading_account_id.value != "paper"
+                or pattern not in ("Falling Wedge", "Rising Wedge")
+                or direction != ("LONG" if pattern == "Falling Wedge" else "SHORT")
+                or not record.candidate_id or type(record.state_revision) is not int
+                or record.state_revision < 0):
+            return None
+        if (not isinstance(receipt, CandidateBoundFlowEvidence)
+                or receipt.candidate_id != record.candidate_id
+                or receipt.state_revision != record.state_revision
+                or receipt.symbol != record.symbol.value or receipt.direction != direction
+                or receipt.source_kind != "BYBIT_TRIPLE_CLOSED_M1_CERTIFIED"
+                or receipt.source_complete is not True
+                or receipt.receipt_cutoff_proven is not True
+                or receipt.transport_generation_proven is not True
+                or not isinstance(receipt.transition, FlowTransition)
+                or type(receipt.closed_at_ms) is not int or receipt.closed_at_ms % 60_000
+                or type(receipt.decision_ms) is not int
+                or receipt.transition.known_at_ms != receipt.decision_ms
+                or type(first_entry_fill_ms) is not int or first_entry_fill_ms < 0
+                or receipt.closed_at_ms - 120_000 <= first_entry_fill_ms
+                or type(observed_at_ms) is not int
+                or not receipt.closed_at_ms <= receipt.decision_ms <= observed_at_ms
+                or observed_at_ms - receipt.closed_at_ms > 120_000):
+            return None
+        digest = receipt.print_facts_sha256
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest.lower())):
+            return None
+        if not (receipt.transition.sell_wave_accelerating is True if direction == "LONG"
+                else receipt.transition.buy_wave_accelerating is True):
+            return None
+        # The closed candle must be exactly the last certified M1 interval.
+        opened = candle.get("time_ms")
+        if type(opened) is not int or opened != receipt.closed_at_ms - 60_000:
+            return None
+        high, low = Decimal(str(candle["high"])), Decimal(str(candle["low"]))
+        if not (high.is_finite() and low.is_finite() and high >= low > 0):
+            return None
+
+        # Do not silently use native M5 slopes in the Robot M1 coordinate.
+        source_tf = str(snapshot.get("scanner_source_timeframe", "1"))
+        geometry = snapshot.get("robot_geometry")
+        if geometry is None:
+            if source_tf != "1":
+                return None
+            geometry = snapshot.get("geometry")
+        elif (geometry.get("robot_coordinate_timeframe") != "1"
+                or str(geometry.get("scanner_source_timeframe")) != source_tf):
+            return None
+        apex = geometry["apex"]
+        apex_index = Decimal(str(apex["index"]))
+        if apex.get("valid_intersection") is not True or not apex_index.is_finite():
+            return None
+        side = "upper" if direction == "LONG" else "lower"
+        index = project_latest_geometry_index(snapshot, latest_closed_candle_time_ms=opened)
+        if geometry["current_index"] != snapshot["scanner_geometry_cursor"]["geometry_index"]:
+            return None
+        def price_at(i):
+            return Decimal(str(boundary_price(snapshot, side=side, geometry_index=i)))
+        start, end = price_at(index), price_at(index + 1)
+        if not (start.is_finite() and end.is_finite() and min(start, end) > 0
+                and index + 1 < apex_index):
+            return None
+        if not (high < min(start, end) if direction == "LONG" else low > max(start, end)):
+            return None
+
+        amounts = (average_entry, original_quantity, remaining_quantity,
+                   total_entry_fees, exit_fee_rate, active_stop, active_take)
+        if (any(not isinstance(x, Decimal) or not x.is_finite() for x in amounts)
+                or average_entry <= 0 or original_quantity <= 0
+                or remaining_quantity != original_quantity or total_entry_fees < 0
+                or not 0 <= exit_fee_rate < 1
+                or not (0 < active_stop < average_entry < active_take if direction == "LONG"
+                        else 0 < active_take < average_entry < active_stop)):
+            return None
+        if (book.symbol != record.symbol or book.health is not BookHealth.READY
+                or type(max_book_age_ms) is not int or max_book_age_ms < 0
+                or type(book.received_at_ms) is not int
+                or not receipt.decision_ms <= book.received_at_ms <= observed_at_ms
+                or observed_at_ms - book.received_at_ms > max_book_age_ms
+                or not book.bids or not book.asks):
+            return None
+        bid, ask = book.bids[0].price.value, book.asks[0].price.value
+        if not 0 < bid < ask:
+            return None
+        quote = bid if direction == "LONG" else ask
+        # Evaluate the same frozen line at the actual book receipt time.
+        book_open = book.received_at_ms // 60_000 * 60_000
+        book_index = project_latest_geometry_index(snapshot, latest_closed_candle_time_ms=book_open)
+        elapsed = Decimal(book.received_at_ms - book_open) / Decimal(60_000)
+        if Decimal(book_index) + elapsed >= apex_index:
+            return None
+        a, b = price_at(book_index), price_at(book_index + 1)
+        boundary = a + (b - a) * elapsed
+        if not boundary.is_finite() or boundary <= 0:
+            return None
+        if not (active_stop < quote < min(boundary, active_take) if direction == "LONG"
+                else max(boundary, active_take) < quote < active_stop):
+            return None
+        match = match_market_order(
+            book, side=OrderSide.SELL if direction == "LONG" else OrderSide.BUY,
+            quantity=Quantity(original_quantity),
+        )
+        vwap = match.vwap.value
+        if not (active_stop < vwap < active_take if direction == "LONG"
+                else active_take < vwap < active_stop):
+            return None
+        sign = Decimal(1) if direction == "LONG" else Decimal(-1)
+        net = (sign * (vwap - average_entry) * original_quantity - total_entry_fees
+               - vwap * original_quantity * exit_fee_rate)
+        if net > 0:
+            return None
+        return WedgeCatapultObservation(
+            record.candidate_id, record.state_revision, receipt.closed_at_ms,
+            book.received_at_ms, digest, original_quantity, vwap, net,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
+            ScannerGeometryCursorError, PaperBookUnavailable, PaperInsufficientLiquidity):
+        return None
+
+
+@dataclass(frozen=True, slots=True)
 class AttestedPartialEconomics:
     """Fill arithmetic only; an owner must independently attest order ownership."""
 
