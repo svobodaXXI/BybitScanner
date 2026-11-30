@@ -132,10 +132,9 @@ export function App() {
       document.removeEventListener("visibilitychange", refreshLaunchSearch);
     };
   }, []);
-  // A signal-specific Telegram "Терминал" link opens Robot observation;
-  // a plain Terminal link without a source identity stays manual.
+  // Explicit Telegram mode determines the destination; signal identity only supplies context.
   const [mode, setMode] = useState<WorkspaceMode>(
-    launchLink?.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink?.mode ?? "TERMINAL",
+    launchLink?.mode ?? "TERMINAL",
   );
   const [robotPositions, setRobotPositions] = useState<PaperOpenPosition[] | null>(null);
   const [robotMarkers, setRobotMarkers] = useState<{
@@ -335,7 +334,7 @@ export function App() {
     const bootAt = performance.now();
     return {
       symbol: launchLink.symbol, interval: BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe],
-      mode: launchLink.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink.mode,
+      mode: launchLink.mode,
       bootAt,
       responseAt: navigation && navigation.responseStart > 0 && navigation.responseStart <= bootAt
         ? navigation.responseStart : null,
@@ -732,7 +731,7 @@ export function App() {
       && launchLink.symbol === coldTiming.current?.symbol
       && BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] === coldTiming.current?.interval;
     lastAppliedLaunchSearch.current = launchSearch;
-    setMode(launchLink.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink.mode);
+    setMode(launchLink.mode);
     setTimeframe(launchLink.timeframe);
     setMarketTimeframe(launchLink.timeframe);
     void switchWorkspaceSymbol(launchLink.symbol, false, initialLaunch);
