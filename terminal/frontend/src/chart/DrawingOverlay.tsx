@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { Candle } from "../contracts/marketData";
 import {
+  appendBoundaryPath,
   nearestOhlcAnchor,
   type Point,
   pointDistance,
@@ -159,18 +160,13 @@ export function DrawingOverlay({
       ctx.beginPath();
       const [a, b = a] = points;
       if (drawing.type === "horizontal") {
-        ctx.moveTo(0, a.y);
-        ctx.lineTo(rect.width, a.y);
+        appendBoundaryPath(ctx, { x: 0, y: a.y }, { x: rect.width, y: a.y });
       } else if (drawing.type === "horizontal-ray") {
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(rect.width, a.y);
+        appendBoundaryPath(ctx, a, { x: rect.width, y: a.y });
       } else if (drawing.type === "vertical") {
-        ctx.moveTo(a.x, 0);
-        ctx.lineTo(a.x, rect.height);
+        appendBoundaryPath(ctx, { x: a.x, y: 0 }, { x: a.x, y: rect.height });
       } else if (drawing.type === "ray") {
-        const end = rayEndPoint(a, b, rect);
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(end.x, end.y);
+        appendBoundaryPath(ctx, a, b, rect);
       } else if (drawing.type === "rectangle") {
         ctx.rect(a.x, a.y, b.x - a.x, b.y - a.y);
       } else if (drawing.type === "fibonacci" && drawing.anchors.length === 1) {
@@ -207,8 +203,7 @@ export function DrawingOverlay({
           );
         }
       } else {
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
+        appendBoundaryPath(ctx, a, b);
       }
       ctx.stroke();
       if (drawing.type === "ruler" && drawing.anchors[1]) {

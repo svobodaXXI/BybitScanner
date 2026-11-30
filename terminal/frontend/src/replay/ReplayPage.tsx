@@ -14,7 +14,7 @@ import {
   matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
-import { rayEndPoint } from "../chart/drawingGeometry";
+import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
 import { verifiedEpisodeHistoryWindow } from "./paperEpisodeWindow";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
 import { drawingTools, DrawingToolIcon } from "../chart/drawingToolCatalog";
@@ -243,7 +243,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
 
       // Reuse the terminal's existing two-anchor ray projection. Source
       // anchors/time of knowledge come from the frozen causal geometry feed;
-      // DrawingOverlay's rayEndPoint extends the line to the price pane edge.
+      // The shared boundary primitive extends rays to the price pane edge.
       // Never refit the line to the replayed price candles.
       const knownLines = showTrendGeometry ? visibleGeometry(document, shown.lastTimeMs) : [];
       const historicalLines = showTrendGeometry ? visibleGeometryHistory(document, shown.lastTimeMs) : [];
@@ -270,8 +270,8 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
           ? displayCandles.slice().reverse().find(bar => bar.start_ms < retiredAt)
           : displayCandles.at(-1);
         if (!startingBar || !endingBar || startingBar.start_ms >= endingBar.start_ms) continue;
-        const priceAt = (at_ms: number) => line.from_price +
-          (line.to_price - line.from_price) * (at_ms - line.from_ms) / (line.to_ms - line.from_ms);
+        const priceAt = (at_ms: number) => frozenLinePriceAt(
+          line.from_ms, line.from_price, line.to_ms, line.to_price, at_ms);
         const x1 = api.timeScale().timeToCoordinate((startingBar.start_ms / 1000) as UTCTimestamp);
         const x2 = api.timeScale().timeToCoordinate((endingBar.start_ms / 1000) as UTCTimestamp);
         const y1 = candleSeries.priceToCoordinate(priceAt(startingBar.start_ms));
@@ -282,18 +282,15 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         const tailPx = retiredAt === undefined ? 0 : Math.max(0, Math.min(8, priceWidth - x2));
         const end = retiredAt !== undefined
           ? { x: x2 + tailPx, y: y2 + (x2 > x1 ? (y2 - y1) * tailPx / (x2 - x1) : 0) }
-          : rayEndPoint(
-              { x: x1, y: y1 }, { x: x2, y: y2 },
-              { width: priceWidth, height: paneHeight },
-            );
+          : { x: x2, y: y2 };
         context.beginPath();
         // Main H1 and reference M5 stay solid and fully opaque in the archive.
         // Dashed yellow exclusively identifies a TARGET_1H line.
         context.strokeStyle = line.kind === "REFERENCE_5M" ? "#57aaff" : "#f6dc59";
         context.lineWidth = 1;
         context.setLineDash(line.kind === "TARGET_1H" ? [6, 4] : []);
-        context.moveTo(x1, y1);
-        context.lineTo(end.x, end.y);
+        appendBoundaryPath(context, { x: x1, y: y1 }, end,
+          retiredAt === undefined ? { width: priceWidth, height: paneHeight } : undefined);
         context.stroke();
         paintedGeometry += 1;
       }
@@ -351,8 +348,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         context.lineWidth = 1;
         context.strokeStyle = historical ? "rgba(177, 123, 239, 0.65)" : "#b17bef";
         context.setLineDash(historical ? [3, 4] : []);
-        context.moveTo(x1, y);
-        context.lineTo(x2, y);
+        appendBoundaryPath(context, { x: x1, y }, { x: x2, y });
         context.stroke();
         paintedPriors += 1;
       }
