@@ -305,5 +305,35 @@ class OrcaStrictContactCase(unittest.TestCase):
         self.assertEqual(list(_same_swing_outer_contacts(mirrored, mirrored[:1], [], "lower")),
                          [mirrored[1]])
 
+
+    def test_recovery_cannot_introduce_new_episode_or_another_exception(self):
+        from types import SimpleNamespace
+        from geometry.wedge_boundaries import restrict_recovered_strict_contacts
+
+        def candidate(contact=None, exception=None, end=186, fresh=True,
+                      opposite=(125, 166), mode=1):
+            geometry = SimpleNamespace(
+                pair_metrics={"anchor_sequence": {"family": "falling"},
+                              "strict_wick_exception_index": exception},
+                upper_line={"anchor_index": 116, "second_index": contact or 160},
+                lower_line={"anchor_index": opposite[0], "second_index": opposite[1]},
+                start_index=116, end_index=end)
+            return dict(geometry=geometry, same_swing_contact=contact,
+                        strict_wick_exception=exception is not None,
+                        mode_priority=mode, fresh=fresh)
+
+        old = candidate(exception=182)
+        clean = candidate(contact=182)
+        self.assertEqual(restrict_recovered_strict_contacts([old, clean]), [old, clean])
+        self.assertEqual(restrict_recovered_strict_contacts([clean]), [])
+        for alternative in (candidate(contact=181), candidate(contact=182, end=187),
+                            candidate(contact=182, fresh=False),
+                            candidate(contact=182, opposite=(125, 170)),
+                            candidate(contact=182, mode=0),
+                            candidate(contact=182, exception=179)):
+            with self.subTest(alternative=alternative):
+                self.assertEqual(restrict_recovered_strict_contacts([old, alternative]), [old])
+
+
 if __name__ == "__main__":
     unittest.main()
