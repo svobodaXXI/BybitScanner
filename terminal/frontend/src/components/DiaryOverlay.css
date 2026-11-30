@@ -343,6 +343,16 @@
   color: #c3cdd6;
 }
 
+/* In setup details the field label, not its value, carries emphasis. */
+.diary-detail-section.diary-pattern-detail dt {
+  font-weight: 700;
+  color: #c3cdd6;
+}
+
+.diary-detail-section.diary-pattern-detail dd {
+  font-weight: 400;
+}
+
 .diary-executions {
   display: grid;
   gap: 0.35rem;
