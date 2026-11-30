@@ -462,7 +462,13 @@ class PatternFlowObserver:
                     if getattr(context, "capture_book", False):
                         self._save_box_capture(chosen, box_epoch, context)
                 return
-            context = subscribe(symbol, capture_book=True) if capture else subscribe(symbol)
+            # In active mode subscribe to the trading tape exactly as if
+            # research were disabled. Add L200 only through the existing
+            # isolated research promotion (separate ACK on reconnect).
+            context = (
+                subscribe(symbol, capture_book=True)
+                if capture and self._capture_only else subscribe(symbol)
+            )
             if (capture and self._capture_only and context is not None
                     and not getattr(context, "capture_book", False)):
                 # Existing protected SymbolContext is immutable as a Robot
@@ -473,7 +479,15 @@ class PatternFlowObserver:
             if context is not None:
                 self._flow_probe_symbol = symbol
                 if capture:
-                    self._save_wedge_capture(chosen, context)
+                    if self._capture_only:
+                        self._save_wedge_capture(chosen, context)
+                    else:
+                        try:
+                            if self._hub.promote_flow_research_book(context):
+                                self._save_wedge_capture(chosen, context)
+                        except Exception:
+                            # Optional L2 failure must not block trading flow.
+                            pass
                 if not self._capture_only:
                     self._observe_selected_box(chosen, context)
 
