@@ -11,10 +11,13 @@ affect signal delivery.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Iterable, Mapping
 
@@ -75,11 +78,72 @@ def _message_id(response) -> int | None:
     return value if isinstance(value, int) else None
 
 
+@contextmanager
+def _archive_write_lock(root: Path, key: str):
+    """Serialize same-key commits across writers without a lock file per signal."""
+    # Keep a fixed number of lock files; never unlink an active lock inode.
+    with (root / f".archive-write-{key[0]}.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if (exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                        or time.monotonic() >= deadline):
+                    raise
+                time.sleep(0.01)
+        # Closing the independently opened descriptor releases the OS lock,
+        # including after a failed commit or process exit.
+        yield
+
+
+def _stage_image(root: Path, temporary: Path, image: bytes, digest: str,
+                 reuse_image_from: str | None) -> None:
+    """Share only a committed, exact-byte source in this archive root."""
+    if isinstance(reuse_image_from, str) and reuse_image_from.strip():
+        source_id = reuse_image_from.strip()
+        source_key = _key(source_id)
+        source_image = root / f"{source_key}.png"
+        source_meta = root / f"{source_key}.json"
+        try:
+            if (source_image.is_symlink() or source_meta.is_symlink()
+                    or not source_image.is_file() or not source_meta.is_file()
+                    or source_image.stat().st_size != len(image)):
+                raise ValueError("unusable shared image source")
+            original = load_original_signal([source_id], directory=root)
+            if original is not None and original.get("image_sha256") == digest:
+                os.link(source_image, temporary, follow_symlinks=False)
+                # Verify the linked inode itself, not just metadata or a path
+                # checked before link(). Never write to a shared inode.
+                if (not temporary.is_symlink() and temporary.is_file()
+                        and temporary.read_bytes() == image):
+                    return
+        except (OSError, ValueError, TypeError, AttributeError, NotImplementedError):
+            pass
+        # The temporary path belongs to this invocation only. Unlink the
+        # staged link before falling back; never truncate a shared image.
+        temporary.unlink(missing_ok=True)
+    temporary.write_bytes(image)
+
+
 def record_original_signal(
     candidate_id, *, symbol, timeframe, pattern, text, image_bytes,
     photo_response=None, text_response=None, sent_at_ms=None, directory=None,
     source_formation_ids=None, source_campaign_first_id=None,
-    geometry_snapshot=None,
+    geometry_snapshot=None, reuse_image_from: str | None = None,
 ) -> bool:
     """Persist the original signal for ``candidate_id``. Never raises; True if stored."""
     try:
@@ -94,51 +158,55 @@ def record_original_signal(
         root.mkdir(parents=True, exist_ok=True)
         key = _key(candidate_id)
         meta_path, image_path = root / f"{key}.json", root / f"{key}.png"
-        if meta_path.exists():
-            return True  # immutable: the first record is the original
-        image = bytes(image_bytes)
-        tmp_image = root / f"{key}.png.tmp"
-        tmp_image.write_bytes(image)
-        os.replace(tmp_image, image_path)
-        geometry_meta = {}
-        if geometry_snapshot is not None:
-            try:
-                raw, geometry_sha = validate_snapshot(
-                    geometry_snapshot, candidate_id=candidate_id,
-                    symbol=str(symbol), timeframe=str(timeframe),
-                )
-                geometry_file = root / f"{key}.geometry.json"
-                tmp_geometry = root / f"{key}.geometry.json.tmp"
-                tmp_geometry.write_bytes(raw)
-                os.replace(tmp_geometry, geometry_file)
-                geometry_meta = {
-                    "geometry_file": geometry_file.name,
-                    "geometry_sha256": geometry_sha,
+        with _archive_write_lock(root, key):
+            if meta_path.exists():
+                return True  # immutable: the first record is the original
+            with tempfile.TemporaryDirectory(prefix=".archive-tmp-", dir=root) as work:
+                staging = Path(work)
+                image = bytes(image_bytes)
+                digest = hashlib.sha256(image).hexdigest()
+                tmp_image = staging / "image.png"
+                _stage_image(root, tmp_image, image, digest, reuse_image_from)
+                os.replace(tmp_image, image_path)
+                geometry_meta = {}
+                if geometry_snapshot is not None:
+                    try:
+                        raw, geometry_sha = validate_snapshot(
+                            geometry_snapshot, candidate_id=candidate_id,
+                            symbol=str(symbol), timeframe=str(timeframe),
+                        )
+                        geometry_file = root / f"{key}.geometry.json"
+                        tmp_geometry = staging / "geometry.json"
+                        tmp_geometry.write_bytes(raw)
+                        os.replace(tmp_geometry, geometry_file)
+                        geometry_meta = {
+                            "geometry_file": geometry_file.name,
+                            "geometry_sha256": geometry_sha,
+                        }
+                    except (OSError, ValueError, TypeError):
+                        # Invalid visual snapshot must not block Telegram delivery.
+                        pass
+                meta = {
+                    "version": ARCHIVE_VERSION,
+                    "candidate_id": candidate_id,
+                    "symbol": str(symbol),
+                    "timeframe": str(timeframe),
+                    "pattern": str(pattern),
+                    "text": str(text or ""),
+                    "source_formation_ids": sorted({str(v) for v in (source_formation_ids or ()) if v}),
+                    "source_campaign_first_id": str(source_campaign_first_id) if source_campaign_first_id else None,
+                    "sent_at_ms": int(time.time() * 1000) if sent_at_ms is None else int(sent_at_ms),
+                    "image_sha256": digest,
+                    "image_file": image_path.name,
+                    "photo_file_id": _largest_photo_file_id(photo_response),
+                    "photo_message_id": _message_id(photo_response),
+                    "text_message_id": _message_id(text_response),
                 }
-            except (OSError, ValueError, TypeError):
-                # Invalid visual snapshot must not block Telegram delivery.
-                pass
-        meta = {
-            "version": ARCHIVE_VERSION,
-            "candidate_id": candidate_id,
-            "symbol": str(symbol),
-            "timeframe": str(timeframe),
-            "pattern": str(pattern),
-            "text": str(text or ""),
-            "source_formation_ids": sorted({str(v) for v in (source_formation_ids or ()) if v}),
-            "source_campaign_first_id": str(source_campaign_first_id) if source_campaign_first_id else None,
-            "sent_at_ms": int(time.time() * 1000) if sent_at_ms is None else int(sent_at_ms),
-            "image_sha256": hashlib.sha256(image).hexdigest(),
-            "image_file": image_path.name,
-            "photo_file_id": _largest_photo_file_id(photo_response),
-            "photo_message_id": _message_id(photo_response),
-            "text_message_id": _message_id(text_response),
-        }
-        meta.update(geometry_meta)
-        tmp_meta = root / f"{key}.json.tmp"
-        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-        os.replace(tmp_meta, meta_path)  # the json is the commit marker
-        return True
+                meta.update(geometry_meta)
+                tmp_meta = staging / "meta.json"
+                tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+                os.replace(tmp_meta, meta_path)  # the json is the commit marker
+                return True
     except Exception as exc:  # delivery of the live signal must never depend on this
         print("[SIGNAL ARCHIVE ERROR]", type(exc).__name__, exc)
         return False
