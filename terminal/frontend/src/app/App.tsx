@@ -150,6 +150,8 @@ export function App() {
     editableDrawings: DrawingObject[];
     signalId: string;
     originalPattern: string | null;
+    mirrorOriginLabel: string | null;
+    mirrorRoleLabel: string | null;
     snapshotRevision: string;
     barsSha256: string;
     savedReviewId: string | null;
@@ -271,6 +273,10 @@ export function App() {
             ...projected, editableDrawings, signalId: link.signalId!,
             originalPattern: typeof payload.original_pattern === "string" && payload.original_pattern.trim()
               ? payload.original_pattern.trim() : null,
+            mirrorOriginLabel: typeof payload.mirror_origin_label === "string" && payload.mirror_origin_label.trim()
+              ? payload.mirror_origin_label : null,
+            mirrorRoleLabel: typeof payload.mirror_role_label === "string" && payload.mirror_role_label.trim()
+              ? payload.mirror_role_label : null,
             snapshotRevision: payload.snapshot_revision, barsSha256: payload.bars_sha256,
             savedReviewId: typeof savedReview?.review_id === "string" ? savedReview.review_id : null,
             savedReviewLabel,
@@ -1833,6 +1839,8 @@ export function App() {
           editableSeedDrawings={mode === "EDITOR" ? frozenSignal?.editableDrawings ?? [] : []}
           signalIdentity={mode === "EDITOR" ? frozenSignal?.signalId ?? null : null}
           originalPattern={mode === "EDITOR" ? frozenSignal?.originalPattern ?? null : null}
+          originalMirrorOriginLabel={mode === "EDITOR" ? frozenSignal?.mirrorOriginLabel ?? null : null}
+          originalMirrorRoleLabel={mode === "EDITOR" ? frozenSignal?.mirrorRoleLabel ?? null : null}
           snapshotRevision={mode === "EDITOR" ? frozenSignal?.snapshotRevision ?? null : null}
           barsSha256={mode === "EDITOR" ? frozenSignal?.barsSha256 ?? null : null}
           savedReviewId={mode === "EDITOR" ? frozenSignal?.savedReviewId ?? null : null}

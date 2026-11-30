@@ -21,6 +21,7 @@ vi.mock("lightweight-charts", () => ({
       getScrollPosition: () => 0,
       scrollToPosition: vi.fn(),
       coordinateToLogical: () => 0,
+      logicalToCoordinate: (value: number) => value * 10,
     }),
     priceScale: () => ({
       width: () => 64,
@@ -214,4 +215,17 @@ it("records rejection separately without publishing edited geometry or an altern
   render(<ChartPanel {...props} savedReviewLabel="FALSE_POSITIVE" />);
   expect(screen.getByText("Сигнал забракован")).toBeInTheDocument();
   expect(onSaveGeometryReview).toHaveBeenCalledTimes(2);
+});
+
+
+
+it("shows proven MIRROR origin without changing the original review pattern", () => {
+  render(<ChartPanel candles={[]} tickSize={null} editorMode
+    signalIdentity="mirror-origin:abc" originalPattern="MIRROR"
+    originalMirrorOriginLabel="Зеркальные уровни"
+    originalMirrorRoleLabel="Смена роли не подтверждена"
+    snapshotRevision={"a".repeat(64)} barsSha256={"b".repeat(64)} />);
+  const select = screen.getByRole("combobox", { name: "Правильный паттерн" });
+  expect(select).toHaveValue("MIRROR");
+  expect(screen.getByLabelText("Название исходного сигнала")).toHaveTextContent("Зеркальные уровни · Смена роли не подтверждена");
 });

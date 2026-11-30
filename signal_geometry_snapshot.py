@@ -74,6 +74,17 @@ def validate_snapshot(payload, *, candidate_id, symbol, timeframe):
             previous_anchor = at
             if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
                 raise ValueError("Invalid detector anchor price")
+    if "mirror_origin" in payload:
+        origin = payload["mirror_origin"]
+        if (not isinstance(origin, dict)
+                or set(origin) != {"level_id", "source", "pattern", "retest_confirmed"}
+                or not isinstance(origin["level_id"], str)
+                or origin["level_id"] not in names
+                or any(value is not None and (
+                    not isinstance(value, str) or not 1 <= len(value) <= 128
+                ) for value in (origin["source"], origin["pattern"]))
+                or type(origin["retest_confirmed"]) is not bool):
+            raise ValueError("Invalid frozen MIRROR origin")
     encoded = canonical_bytes(payload)
     if len(encoded) > MAX_BYTES:
         raise ValueError("Oversized snapshot")
