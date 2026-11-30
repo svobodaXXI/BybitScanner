@@ -14,6 +14,12 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 ---
 
+## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Чистый холст»
+
+[Задача #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455): независимая новая разметка без исходных линий/Fibonacci, pan/zoom через существующий график, восстановление захвата видимого будущего якоря луча при сохранении правил frozen-candle review. Технические ворота: focused CI, build, merge/release по отдельным действующим полномочиям, затем owner UI acceptance. #1456 «Перепутанные порталы» и #1454 «Имя первоисточника» merged; разрешения на штатные PAPER-выпуски переданы в #1077 ([#1456](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7272635061), [#1454](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7275439392)); фактический выпуск и приёмку проверять по свежим квитанциям, не считать их доказанными этим checkpoint. Торговля/архивы не изменяются; XP без приёмки нет.
+
+---
+
 ## ✅ Принятый этап интерфейса Telegram — 29.11.2026: «Верный портал»
 
 Владелец [подтвердил](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254767108), что «Робот» под сигналом теперь открывает Автопилот. Доказанная причина #1311: устаревшая запущенная страница auth-sidecar исключала AUTOPILOT и редиректила на bare /, несмотря на актуальный файл. Изолированный разрешённый restart, PID changed, exact live/source match, anonymous 401, AUTH_POSTCHECK_OK, SSH 0 ([квитанция](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254644614)). Награда +25 XP за принятый ограниченный этап, не за PR/CI. [Fast path](RUNTIME_KNOWN_FAILURE_FAST_PATH.md#telegram-ui--robot-opens-manual-terminal-2026-11-29). Следующее: закрепить read-only postcondition эффективной страницы авторизации в существующем релизном пути; автоматический restart и его полномочия отдельно. #1433 черновики PAUSED; геометрия, скорость и прочие ветки приёмки не закрыты этой квитанцией.
