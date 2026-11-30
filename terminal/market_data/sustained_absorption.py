@@ -185,7 +185,15 @@ def observe_sustained_absorption(
         book_times = {b.event_ms for b in books}
         events = [(b.event_ms, 0, j) for j,b in enumerate(books) if j]
         events.extend((p.print.event_ms, 1, j) for j,p in enumerate(prints))
-        events.sort()
+        # Receipt order breaks ties ONLY within one exchange millisecond.
+        # It does not prove matching-engine order: tied prints still get no
+        # matching credit below. Distinct event-time inversions remain invalid.
+        events.sort(key=lambda row: (
+            row[0],
+            books[row[2]].available_at_ms if row[1] == 0
+            else prints[row[2]].available_at_ms,
+            row[1], row[2],
+        ))
         prior = 0
         last_available = books[0].available_at_ms
         current_slice = -1
