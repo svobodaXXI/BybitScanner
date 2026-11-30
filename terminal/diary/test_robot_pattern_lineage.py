@@ -364,3 +364,62 @@ def test_campaign_reuses_proven_box_plan_handoff(tmp_path):
             obligations=(evidence["obligations"][0],
                          dict(evidence["obligations"][1], winning_leg="STOP")),
         ))
+
+
+@pytest.mark.parametrize("pattern", ("MIRROR", "L-shape"))
+def test_native_campaign_reuses_exact_diary_entry_proof(pattern):
+    from terminal.diary.campaign_lineage import (
+        CampaignLineageUnproven, project_selected_paper_campaign,
+    )
+
+    f = fixture()
+    trades = tuple(dict(row, pattern=pattern) for row in f["trades"])
+    campaign = dict(
+        campaigns=(f["campaign"],), attempts=tuple(f["attempts"]), trades=trades,
+        entry_ownership=(), obligations=tuple(f["obligations"]),
+    )
+    native = dict(
+        candidates=tuple(
+            dict(trading_account_id="paper", candidate_id=f"candidate-{i}",
+                 symbol="BTCUSDT", robot_state_json=json.dumps(
+                     {"execution": {"limit_order_id": f"entry-{i}"}}))
+            for i in (1, 2)
+        ),
+        trades=trades,
+        robot_entries=tuple(dict(trading_account_id="paper", order_id=f"entry-{i}",
+                                 origin="ROBOT") for i in (1, 2)),
+        box_entries=(), obligations=tuple(f["obligations"]),
+    )
+
+    def selected(data=native, campaign_data=campaign, episode=f["trade_episode_id"]):
+        return project_selected_paper_campaign(
+            replace(f["snapshot"], campaign_evidence=campaign_data, wedge_evidence=data),
+            account_id="paper", owner="ROBOT", trade_episode_id=episode,
+            source_revision=f["source_revision"],
+        )
+
+    for episode in f["snapshot"].episodes:
+        result = selected(episode=episode.trade_episode_id.value)
+        assert [x["candidate_id"] for x in result["trade_episodes"]] == [
+            "candidate-1", "candidate-2",
+        ]
+        assert [x["exit_reason"] for x in result["trade_episodes"]] == ["STOP", "TAKE"]
+        assert result["evidence_scope"] == "EXACT_ROBOT_CANDIDATE_ENTRY_AND_RESOLVED_PROTECTION_EXIT"
+        assert result["decisions_coverage"] == "NOT_PROVIDED"
+
+    for invalid in (
+        None,
+        dict(native, robot_entries=native["robot_entries"][:1]),
+        dict(native, candidates=native["candidates"] + (
+            dict(native["candidates"][0], candidate_id="other"),)),
+        dict(native, trades=(dict(trades[0], entry_time_ms=999), trades[1])),
+    ):
+        with pytest.raises(CampaignLineageUnproven):
+            selected(invalid)
+
+    # A contradictory ownership claim outside the selected campaign cannot be hidden.
+    with pytest.raises(CampaignLineageUnproven):
+        selected(campaign_data=dict(campaign, entry_ownership=(
+            dict(trading_account_id="paper", candidate_id="foreign",
+                 order_id="entry-1", role="ENTRY"),
+        )))
