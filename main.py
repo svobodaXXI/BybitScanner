@@ -550,6 +550,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                 completed_timeframes += 1
 
         if mirror_inputs:
+            # Keep the in-pass heartbeat without claiming symbol completion.
+            report_progress(position, symbol, "5")
             if control_checkpoint is not None and not control_checkpoint():
                 report_progress(position, symbol, "5", status="INTERRUPTED",
                                 log=False, notify=False)
