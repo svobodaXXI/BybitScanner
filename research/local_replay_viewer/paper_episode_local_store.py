@@ -187,7 +187,23 @@ def _with_box_plan(directory: Path, episode_id: str, base: bytes | None) -> byte
     return base
 
 
-def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False) -> str:
+def _same_episode_at_newer_revision(previous: bytes, incoming: bytes) -> bool:
+    """The authenticated bridge may reopen identical evidence after unrelated trades.
+    Retain the original bytes and compare every field except the global revision.
+    """
+    try:
+        old, new = json.loads(previous), json.loads(incoming)
+        old_revision = old.pop("source_revision")
+        revision = new.pop("source_revision")
+        return (type(old_revision) is int and type(revision) is int
+                and 0 < old_revision < revision
+                and _canonical(old) == _canonical(new))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False,
+                  trusted_revision_reopen: bool = False) -> str:
     episode_id, exact = _record(raw)
     target = _root(directory) / (episode_id + ".json")
     supplement = directory / (episode_id + ".box-plan.json")
@@ -197,6 +213,9 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
         if any(exact == old or json.loads(exact) == json.loads(old)
                for old in (previous, effective) if old is not None):
             return episode_id
+        if (trusted_revision_reopen and effective is not None
+                and _same_episode_at_newer_revision(effective, exact)):
+            return episode_id  # no overwrite or replacement of historical evidence
         if not trusted_box_enrichment or effective is None or not _box_update(effective, exact):
             raise LocalEpisodeConflict("episode_identity_conflict")
         old_plan = json.loads(effective).get("box_plan_geometry")
@@ -206,10 +225,12 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
                 return episode_id  # same immutable evidence at a later revision
             supplement = directory / (episode_id + ".box-original.json")
         if not _publish_exclusive(directory, supplement, exact):
-            return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment)
+            return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
+                                 trusted_revision_reopen=trusted_revision_reopen)
         return episode_id
     if not _publish_exclusive(directory, target, exact):
-        return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment)
+        return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
+                             trusted_revision_reopen=trusted_revision_reopen)
     return episode_id
 
 
