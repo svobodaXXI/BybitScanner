@@ -420,6 +420,42 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         paintFilledTradeTriangle(context, x, y, fill.order_side);
         paintedPaper++;
       }
+      // A resolved exit proves only the winning trigger at closure, never
+      // the historical interval during which the protective leg was active.
+      const protection = visiblePaperCampaignContext(
+        paperFacts, paperOverlay, shown.candles, shown.lastTimeMs,
+      );
+      if (protection.exitTriggerPrice && protection.exitReason) {
+        const marker = revealedPaperMarkers(paperOverlay, shown.candles).find(
+          fill => fill.execution_id === paperFacts?.campaign_context?.exit_execution_id,
+        );
+        if (marker) {
+          const stamp = timeframe === "1h"
+            ? Math.floor(marker.candle_start_ms / 3_600_000) * 3_600_000
+            : marker.candle_start_ms;
+          const x = api.timeScale().timeToCoordinate((stamp / 1000) as UTCTimestamp);
+          const y = candleSeries.priceToCoordinate(Number(protection.exitTriggerPrice));
+          if (displayCandles.some(bar => bar.start_ms === stamp)
+              && x !== null && y !== null && Number.isFinite(x) && Number.isFinite(y)
+              && x >= 0 && x <= priceWidth && y >= 0 && y <= paneHeight) {
+            context.save();
+            context.strokeStyle = context.fillStyle =
+              protection.exitReason === "STOP" ? "#ef5350" : "#26a69a";
+            context.lineWidth = 1.5;
+            context.setLineDash([3, 3]);
+            context.beginPath();
+            context.moveTo(Math.max(0, x - 12), y);
+            context.lineTo(Math.min(priceWidth, x + 12), y);
+            context.stroke();
+            context.setLineDash([]);
+            context.font = "11px sans-serif";
+            context.textAlign = x > priceWidth - 80 ? "right" : "left";
+            context.fillText(protection.exitReason + " (уровень)",
+              x > priceWidth - 80 ? x - 14 : x + 14, Math.max(11, y - 4));
+            context.restore();
+          }
+        }
+      }
       // Scanner research observations remain in the chronological journal only.
       // MARKET_ONLY contains no factual executions: never paint diamonds,
       // squares, or any other signal marker as if they were trade fills.
@@ -658,7 +694,10 @@ export function ReplayPage() {
             ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
           (item.allocation_role === "CLOSE"
             ? " · " + (paperCampaignVisible.exitReason
-              ? paperCampaignVisible.exitReason + " (подтверждено исполнением защиты)"
+              ? paperCampaignVisible.exitReason + " (подтверждено исполнением защиты)" +
+                (paperCampaignVisible.exitTriggerPrice
+                  ? " · уровень " + paperCampaignVisible.exitTriggerPrice
+                  : " · уровень неизвестен")
               : "причина STOP/TAKE не подтверждена") : ""),
         details: "Цена " + item.execution_price + " · количество " + item.allocated_quantity +
           " · комиссия " + item.allocated_fee + " USDT",
