@@ -283,6 +283,33 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 hosts.assert_not_called()
                 self.assertEqual(set(hub._flow_only), {"ETHUSDT"})
 
+    def test_only_rolling_box_lease_retains_native_suffix_on_overflow(self):
+        for rolling in (False, True):
+            with self.subTest(rolling=rolling):
+                socket = _WebSocket()
+                hub = _hub(socket)
+                context = hub.subscribe_flow_only("BTCUSDT")
+                self.assertTrue(hub.promote_flow_research_book(context, rolling=rolling))
+                topic = "orderbook.200.BTCUSDT"
+                hub._dispatch({"topic": topic, "type": "snapshot"})
+                epoch = context.book_epoch
+                for index in range(1025):
+                    hub._dispatch({"topic": topic, "type": "delta", "index": index})
+                if rolling:
+                    self.assertEqual(len(context.book_frames), 1024)
+                    self.assertEqual(context.book_frames[0][1]["type"], "delta")
+                    self.assertEqual(context.book_frames[-1][1]["index"], 1024)
+                    self.assertEqual(context.book_epoch, epoch)
+                else:
+                    self.assertEqual(len(context.book_frames), 0)
+                    self.assertGreater(context.book_epoch, epoch)
+                hub._dispatch({"topic": topic, "type": "snapshot"})
+                self.assertEqual(len(context.book_frames), 1)
+                self.assertGreater(context.book_epoch, epoch)
+                self.assertEqual(len(socket.messages), 2)
+                self.assertEqual(hub._contexts, {})
+                hub.release_flow_only("BTCUSDT")
+
     def test_selected_box_source_warms_even_if_archive_has_no_slot(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
