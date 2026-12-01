@@ -3,7 +3,7 @@
 The caller owns ACK/lease/connection validation and serializes access under
 its existing ingress lock. No subscriptions, I/O, orders or completeness proof.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 import re
 from uuid import uuid4
@@ -224,3 +224,82 @@ class LiquidationSubscription:
             "events": (), "source_complete": False,
             "trading_authorized": False,
         }
+
+
+def liquidation_archive_window(
+    snapshot: dict | None, lease: LiquidationLease, *,
+    host_snapshot_sha256: str, host_known_at_ms: int, ready_epoch: int,
+    start_ms: int, end_ms: int, captured_at_ms: int,
+) -> dict:
+    """Optional nested research evidence for an existing candidate archive.
+
+    The archive writer owns the exact durable host and its final recheck.
+    The same numeric bounds can accompany a vendor-time L2/print window,
+    but liquidation membership uses receipt time, never exchange time.
+    No file writer, subscription, fill, or completeness authority here.
+    """
+    if (not isinstance(lease, LiquidationLease)
+            or not isinstance(host_snapshot_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", host_snapshot_sha256) is None
+            or type(ready_epoch) is not int or ready_epoch < 0
+            or not all(_timestamp(t) for t in
+                       (host_known_at_ms, start_ms, end_ms, captured_at_ms))
+            or not host_known_at_ms <= start_ms < end_ms <= captured_at_ms):
+        raise ValueError("invalid liquidation archive identity or clock")
+
+    result = {
+        "schema": "PAPER_LIQUIDATION_WINDOW_V1",
+        "lease": asdict(lease), "snapshot_sha256": host_snapshot_sha256,
+        "host_known_at_ms": host_known_at_ms, "ready_epoch": ready_epoch,
+        "window_clock": "RECEIVE_TIME_MS", "start_ms": start_ms,
+        "end_ms": end_ms, "captured_at_ms": captured_at_ms,
+        "acknowledged_at_ms": None, "status": "UNKNOWN",
+        "reason": "NO_BOUND_SNAPSHOT", "events": [],
+        "source_complete": False, "trading_authorized": False,
+    }
+    if snapshot is None:
+        return result
+    result["reason"] = "INVALID_SNAPSHOT"
+    if (not isinstance(snapshot, dict) or snapshot.get("lease") != lease
+            or snapshot.get("start_ms") != start_ms
+            or snapshot.get("decision_ms") != end_ms
+            or snapshot.get("source_complete") is not False
+            or snapshot.get("trading_authorized") is not False):
+        return result
+
+    ack, events = snapshot.get("acknowledged_at_ms"), snapshot.get("events")
+    status = snapshot.get("status")
+    if (ack is not None and (not _timestamp(ack) or ack > captured_at_ms)
+            or not isinstance(events, tuple)):
+        return result
+    result["acknowledged_at_ms"] = ack
+    if status == "UNKNOWN" and not events:
+        # Keep coverage failures distinct from verified zero activity.
+        reason = snapshot.get("reason")
+        if isinstance(reason, str) and reason:
+            result["reason"] = reason
+        return result
+
+    if (status != "OBSERVED_EVENTS" or not events
+            or len(events) > 8192 or not _timestamp(ack)
+            or not host_known_at_ms <= ack <= start_ms
+            or snapshot.get("reason") is not None):
+        return result
+    previous = start_ms
+    for event in events:
+        if (not isinstance(event, ObservedLiquidation)
+                or not all(_timestamp(t) for t in (
+                    event.timestamp_ms, event.frame_timestamp_ms,
+                    event.received_at_ms))
+                or not event.timestamp_ms <= event.frame_timestamp_ms <= event.received_at_ms
+                or not previous <= event.received_at_ms < end_ms
+                or event.position_side not in ("Buy", "Sell")
+                or event.forced_flow_side != (
+                    "Sell" if event.position_side == "Buy" else "Buy")
+                or not _positive_decimal_string(event.size)
+                or not _positive_decimal_string(event.bankruptcy_price)):
+            return result
+        previous = event.received_at_ms
+    result.update(status="OBSERVED_EVENTS", reason=None,
+                  events=[asdict(event) for event in events])
+    return result
