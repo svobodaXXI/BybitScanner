@@ -432,3 +432,61 @@ def commit_box_impulse_entry(
             robot_state={**record.robot_state, "execution": execution},
             expected_revision=record.state_revision, updated_at_ms=now,
         )
+
+
+def box_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    """Durable, non-renewable first-entry fence; never applies to EXIT orders.
+
+    A new READY epoch cannot revive the old wave even if the generic admission
+    stamp is refreshed. The event and the actual processing clock must both
+    belong to the immutable short quote lifetime.
+    """
+    try:
+        execution = record.robot_state["execution"]
+        intent = execution["box_impulse_intent"]
+        decision, expires = intent["decision_ms"], intent["expires_at_ms"]
+        return (
+            execution["entry_mode"] == BOX_IMPULSE_LIMIT_MODE
+            and record.status in {"APPROVED", "OPEN"}
+            and record.trading_account_id.value == "paper"
+            and record.signal_snapshot["pattern"] == "IKIGAI_BOX"
+            and record.robot_state["phase"] == "BOX_ENTRY_READY"
+            and intent["candidate_id"] == record.candidate_id
+            and intent["snapshot_sha256"] == record.snapshot_sha256
+            and intent["source_candidate_id"] == record.signal_snapshot["source_box_candidate_id"]
+            and execution["limit_order_ids"] == [order.order_id.value]
+            and intent["order_id"] == order.order_id.value
+            and order.trading_account_id == record.trading_account_id
+            and order.symbol == record.symbol
+            and order.side.value == intent["side"]
+            and order.price == _decimal(intent["price"], "entry price")
+            and order.quantity == _decimal(intent["quantity"], "entry quantity")
+            and all(type(v) is int for v in (ready_version, event_ms, now_ms, decision, expires,
+                                             intent["entry_admission_version"]))
+            and ready_version == intent["entry_admission_version"]
+            and decision == order.created_at_ms
+            and 0 <= decision <= event_ms <= now_ms <= expires
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def box_impulse_event_price_valid(record, book):
+    """Keep actual executable price inside the frozen envelope, even on a gap."""
+    from terminal.market_data.models import BookHealth, NormalizedOrderBook
+    try:
+        plan = record.signal_snapshot["plan"]
+        direction = plan["direction"]
+        p1, p4 = (_decimal(plan["limit_prices"][index], "target boundary")
+                  for index in (0, 3))
+        if (not isinstance(book, NormalizedOrderBook) or book.health is not BookHealth.READY
+                or book.symbol != record.symbol or not book.bids or not book.asks
+                or book.bids[0].price.value >= book.asks[0].price.value):
+            return False
+        if direction == "LONG":
+            return p4 < book.asks[0].price.value <= p1
+        if direction == "SHORT":
+            return p1 <= book.bids[0].price.value < p4
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        pass
+    return False
