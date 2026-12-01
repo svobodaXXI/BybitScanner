@@ -207,6 +207,61 @@ it("loads preceding history in new-signal view, rebases undo and submits true UT
   });
 });
 
+it("reopens expanded draft only against identical server-confirmed preceding history", async () => {
+  const period = 300_000;
+  const start = Date.UTC(2026, 11, 1, 2);
+  const bar = (i: number) => ({
+    time: new Date(start + i * period).toISOString(),
+    open: 100, high: 115, low: 98, close: 105,
+  });
+  const candles = Array.from({ length: 30 }, (_, i) => bar(i));
+  const prefix = Array.from({ length: 20 }, (_, i) => bar(i - 20));
+  const verified = { fromMs: start - 20 * period, barsSha256: "c".repeat(64), candles: prefix };
+  const load = vi.fn().mockResolvedValue(verified);
+  const props = {
+    candles, tickSize: null, editorMode: true, symbol: "TESTUSDT", timeframe: "5m",
+    signalIdentity: "expanded-reopen-1455", snapshotRevision: "a".repeat(64), barsSha256: "b".repeat(64),
+    originalPattern: "MIRROR", onLoadPrecedingHistory: load,
+  };
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0]!;
+  const key = JSON.stringify(["bybitscanner:expanded-owner-draft:v1", props.symbol,
+    props.timeframe, props.signalIdentity, props.snapshotRevision, props.barsSha256, null, null]);
+  globalThis.localStorage.removeItem(key);
+  const view = render(<ChartPanel {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  fireEvent.click(screen.getByRole("button", { name: "Показать предыдущие свечи" }));
+  await screen.findByText("Предшествующие свечи добавлены: 20");
+  const ray: DrawingObject = {
+    id: "early-ray", type: "ray", locked: false, hidden: false,
+    style: { color: "#8195aa", lineWidth: 1.5 },
+    anchors: [{ logical: 2, price: 114 }, { logical: 8, price: 113 }],
+  };
+  act(() => overlay().onCommit([ray]));
+  fireEvent.change(screen.getByRole("combobox", { name: "Направление движения графика" }), { target: { value: "DOWN" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Подтип клина" }), { target: { value: "CORRECTION" } });
+  const saved = globalThis.localStorage.getItem(key);
+  expect(saved).not.toBeNull();
+  view.unmount();
+
+  load.mockResolvedValueOnce({ ...verified, barsSha256: "d".repeat(64) });
+  render(<ChartPanel {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  await screen.findByText(/Не удалось восстановить черновик/);
+  expect(load).toHaveBeenLastCalledWith(undefined, verified.fromMs);
+  expect(globalThis.localStorage.getItem(key)).toBe(saved);
+  expect(overlay().candles).toEqual(candles);
+  expect(screen.queryByRole("button", { name: "Вернуться к исправлению" })).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  await screen.findByText("Расширенный черновик восстановлен");
+  expect(overlay().candles).toEqual([...prefix, ...candles]);
+  expect(overlay().drawings).toEqual([ray]);
+  expect(screen.getByRole("combobox", { name: "Направление движения графика" })).toHaveValue("DOWN");
+  expect(screen.getByRole("combobox", { name: "Подтип клина" })).toHaveValue("CORRECTION");
+  expect(overlay().candles[2].time).toBe(prefix[2].time);
+  globalThis.localStorage.removeItem(key);
+});
+
 it("restores Telegram source lines locally with Undo but never invokes review save", () => {
   const onSaveGeometryReview = vi.fn();
   const source = {
