@@ -1757,6 +1757,60 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
 
 
 
+
+class RobotBeSufficientStopOwnerPaperTests(unittest.TestCase):
+    """Actual partial with already sufficient original protection, no amend."""
+
+    fixture_stop = Decimal("64180")
+    fixture_take = Decimal("65300")
+    setUp = RobotBePartialOwnerPaperTests.setUp
+    run_partial = RobotBePartialOwnerPaperTests.run_partial
+
+    def test_sufficient_stop_records_no_change_once(self):
+        from unittest.mock import patch
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+
+        book = _crossing_book(self.symbol.value, bid="65200", ask="65200.5")
+        self.assertEqual(self.run_partial(
+            book=book, candle_high=Decimal("65200"), candle_low=Decimal("64500"),
+        ).status, CommandResultStatus.COMPLETED)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        position = self.runtime.store.get_position_projection(self.key)
+        self.assertEqual(protection.stop_loss, self.fixture_stop)
+        fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(fills), 2)
+        with patch.object(self.runtime, "_robot_amend_stop",
+                          side_effect=AssertionError("sufficient STOP must not amend")) as amend:
+            for _ in range(2):
+                result = self.runtime._robot_wedge_be_reconcile_partial(
+                    self.candidate_id,
+                    book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                    worst_case_slippage_ticks=2,
+                )
+                self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+                self.assertEqual(result.reason_code, "be_existing_stop_tighter")
+                candidate = self.runtime.store.get_robot_candidate(self.candidate_id)
+                execution = candidate.robot_state["execution"]
+                self.assertNotIn("wedge_be_stop_intent", execution)
+                receipt = execution["wedge_be_stop_sufficient"]
+                self.assertEqual(receipt["partial_command_id"],
+                                 execution["wedge_be_partial_intent"]["command_id"])
+                self.assertEqual(Decimal(receipt["stop_price"]), protection.stop_loss)
+                self.assertEqual(receipt["position_version"], position.version)
+                self.assertEqual(receipt["protection_version"], protection.version)
+                self.assertGreaterEqual(receipt["observed_at_ms"], fills[1].exchange_timestamp_ms)
+                if _ == 0:
+                    first_revision, first_receipt = candidate.state_revision, receipt
+                else:
+                    self.assertEqual(candidate.state_revision, first_revision)
+                    self.assertEqual(receipt, first_receipt)
+            self.assertEqual(amend.call_count, 0)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protection)
+        self.assertEqual(self.runtime.store.get_position_projection(self.key), position)
+        self.assertEqual(self.runtime.store.load_executions_for_symbol(self.account, self.symbol), fills)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+
+
 class RobotBeShortOwnerPaperTests(unittest.TestCase):
     """SHORT mirror of the real PAPER owner path, not only math helpers."""
 

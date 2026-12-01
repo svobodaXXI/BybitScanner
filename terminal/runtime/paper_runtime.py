@@ -5610,6 +5610,47 @@ class PaperRuntime:
             worst_case_slippage_ticks=worst_case_slippage_ticks,
         )
         if proposed_stop == projection.stop_loss:
+            # NO_CHANGE is not an amendment. Preserve the exact owner-observed
+            # sufficient protection once, without an artificial STOP action.
+            # Failure to record optional evidence never changes armed protection.
+            if "wedge_be_stop_sufficient" not in execution:
+                try:
+                    instrument = self._instrument_provider(candidate.symbol.value)
+                    settled = prove_wedge_partial_remainder(
+                        self.store, trade, position, projection, tick_size=instrument.tick_size,
+                    )
+                    observed_at_ms = int(time.time() * 1000)
+                    if (
+                        settled == facts
+                        and position.version == trade.entry_position_version + 1
+                        and facts.latest_partial_fill_ms <= book.received_at_ms <= observed_at_ms
+                        and type(projection.evidence_at_ms) is int
+                        and 0 < projection.evidence_at_ms <= observed_at_ms
+                        and type(projection.version) is int and projection.version >= 1
+                    ):
+                        execution["wedge_be_stop_sufficient"] = {
+                            "version": 1,
+                            "partial_command_id": intent["command_id"],
+                            "stop_price": str(projection.stop_loss),
+                            "take_price": str(projection.take_profit),
+                            "position_version": position.version,
+                            "protection_version": projection.version,
+                            "protection_evidence_at_ms": projection.evidence_at_ms,
+                            "observed_at_ms": observed_at_ms,
+                            "quote_price": str(price),
+                            "tick_size": str(instrument.tick_size),
+                            "exit_fee_rate": str(self._market_executor.fee_rate),
+                            "slippage_ticks": worst_case_slippage_ticks,
+                        }
+                        state = dict(candidate.robot_state)
+                        state["execution"] = execution
+                        self.store.save_robot_candidate_state(
+                            candidate.candidate_id, status="OPEN", robot_state=state,
+                            expected_revision=candidate.state_revision,
+                            updated_at_ms=max(candidate.updated_at_ms, observed_at_ms),
+                        )
+                except Exception:
+                    LOGGER.exception("Wedge BE sufficient STOP evidence unavailable")
             return CommandResult(
                 str(intent["client_action_id"]), CommandResultStatus.COMPLETED,
                 "be_existing_stop_tighter", "Original STOP already protects at least as much",
