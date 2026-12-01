@@ -30,6 +30,7 @@ class PaperSourceSnapshot:
     executions: tuple[Execution, ...] = ()
     campaign_evidence: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
     wedge_evidence: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
+    robot_exit_actions: Mapping[ExecutionDedupKey, str] | None = None
 
 
 def _verified_box_handoffs(rows):
@@ -147,7 +148,10 @@ def load_paper_source_snapshot(
                ORDER BY exchange_timestamp_ms, trading_account_id, category, exec_id""",
         ).fetchall()
         executions = tuple(_execution_from_row(row) for row in rows)
-        origins = load_order_origins_from_connection(conn, account_id="paper")
+        exit_actions: dict[ExecutionDedupKey, str] = {}
+        origins = load_order_origins_from_connection(
+            conn, account_id="paper", verified_exit_actions=exit_actions,
+        )
         wedge_evidence = None
         if include_wedge_evidence:
             # Same SQLite read-only WAL snapshot as executions/origins/episodes.
@@ -261,6 +265,7 @@ def load_paper_source_snapshot(
         executions=executions,
         campaign_evidence=campaign_evidence,
         wedge_evidence=wedge_evidence,
+        robot_exit_actions=exit_actions or None,
     )
 
 
