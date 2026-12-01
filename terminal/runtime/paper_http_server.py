@@ -3767,6 +3767,53 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if parsed.path == "/api/workspace/signal-geometry/preceding":
+            # Owner-authenticated public historical OHLC; the source archive
+            # stays immutable. Bind the request and response to its revision.
+            import re
+            from signal_archive import load_frozen_signal_geometry
+            from geometry_feedback_store import source_revision
+            from retrospective_signal_bars import (
+                RetrospectiveBarsError, extension_digest, fetch_closed_prefix,
+            )
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (not {"signal_id", "source_revision"}.issubset(params)
+                    or set(params) - {"signal_id", "source_revision", "before_ms"}
+                    or any(len(v) != 1 for v in params.values())
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", params["signal_id"][0])
+                    or not re.fullmatch(r"[a-f0-9]{64}", params["source_revision"][0])
+                    or ("before_ms" in params and
+                        not re.fullmatch(r"[0-9]{1,16}", params["before_ms"][0]))):
+                self._json_response(400, {"ok": False, "error": "invalid_preceding_request"})
+                return
+            signal_id = params["signal_id"][0]
+            snapshot = load_frozen_signal_geometry(signal_id)
+            if snapshot is None:
+                self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
+                return
+            revision = source_revision(snapshot)
+            if revision != params["source_revision"][0]:
+                self._json_response(409, {"ok": False, "error": "source_snapshot_revision_conflict"})
+                return
+            try:
+                from_ms, bars = fetch_closed_prefix(
+                    snapshot, before_ms=int(params["before_ms"][0]) if "before_ms" in params else None,
+                )
+            except RetrospectiveBarsError as exc:
+                error = str(exc)
+                status = 503 if error in {
+                    "retrospective_history_unavailable", "retrospective_history_incomplete",
+                    "retrospective_history_invalid",
+                } else 409
+                self._json_response(status, {"ok": False, "error": error})
+                return
+            self._json_response(200, {
+                "ok": True, "signal_id": signal_id, "source_revision": revision,
+                "symbol": snapshot["symbol"], "timeframe": str(snapshot["timeframe"]),
+                "from_ms": from_ms, "bars_sha256": extension_digest(bars), "bars": bars,
+            })
+            return
+
         if parsed.path == "/api/workspace/signal-geometry/continuation":
             # Explicit owner-initiated historical extension; archival source
             # stays immutable, only fully closed Bybit candles are returned.
