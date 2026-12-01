@@ -101,7 +101,7 @@ def setup(tmp_path: Path):
     accounts = FakeAccounts()
     api = FakeBybit()
     trader = ManualMainTrader(
-        accounts, ledger, enabled=True, max_notional=Decimal("100"),
+        accounts, ledger, enabled=True,
         http_factory=lambda **kwargs: api,
     )
     try:
@@ -129,7 +129,6 @@ def test_exchange_timeout_is_fenced_without_retry_across_restart(tmp_path):
     api = FakeBybit(fail=True)
     first = ManualMainTradeLedger(path)
     trader = ManualMainTrader(accounts, first, enabled=True,
-                              max_notional=Decimal("100"),
                               http_factory=lambda **kwargs: api)
     result = trader.submit("market", MARKET)
     assert result["status"] == "unknown"
@@ -138,7 +137,7 @@ def test_exchange_timeout_is_fenced_without_retry_across_restart(tmp_path):
     second = ManualMainTradeLedger(path)
     try:
         restarted = ManualMainTrader(
-            accounts, second, enabled=True, max_notional=Decimal("100"),
+            accounts, second, enabled=True,
             http_factory=lambda **kwargs: api)
         assert restarted.submit("market", MARKET)["status"] == "unknown"
         with pytest.raises(ManualMainTradeBlocked, match="main_reconciliation_required"):
@@ -158,13 +157,14 @@ def test_missing_owner_confirmation_or_permission_never_trades(setup):
     assert api.calls == []
 
 
-def test_session_and_notional_gates_precede_any_exchange_call(setup):
+def test_session_gate_precedes_exchange_and_manual_volume_has_no_ceiling(setup):
     trader, _, api, _ = setup
     with pytest.raises(ManualMainTradeBlocked, match="stale_main_account_authority"):
         trader.submit("market", {**MARKET, "session_generation": 2})
-    with pytest.raises(ManualMainTradeBlocked, match="manual_main_notional_ceiling"):
-        trader.submit("market", {**MARKET, "volume": {"unit": "usdt", "amount": "1000"}})
     assert api.calls == []
+    result = trader.submit("market", {**MARKET, "volume": {"unit": "usdt", "amount": "1000"}})
+    assert result["status"] == "accepted_pending"
+    assert Decimal(api.calls[0][1]["qty"]) == Decimal("10")
 
 
 def test_full_close_uses_exchange_verified_reduce_only_order(setup):
@@ -182,7 +182,6 @@ def test_full_close_uses_exchange_verified_reduce_only_order(setup):
 def test_disabled_gateway_never_issues_commands(setup):
     _, accounts, api, ledger = setup
     trader = ManualMainTrader(accounts, ledger, enabled=False,
-                              max_notional=Decimal("100"),
                               http_factory=lambda **kwargs: api)
     with pytest.raises(ManualMainTradeBlocked, match="manual_main_live_disabled"):
         trader.submit("market", MARKET)
@@ -237,18 +236,22 @@ def test_protected_main_policy_persists_across_loads_and_preserves_disable(tmp_p
     path = tmp_path / "manual-main-policy.json"
     monkeypatch.setenv("BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED", "1")
     monkeypatch.setenv("BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT", "100")
-    assert load_manual_main_policy(path, uid=os.geteuid()) == (False, Decimal("0"))
+    assert load_manual_main_policy(path, uid=os.geteuid()) is False
     for enabled in (True, False):
-        path.write_text(json.dumps({"version": 1, "enabled": enabled, "max_order_usdt": "100.25"}))
+        path.write_text(json.dumps({"version": 2, "enabled": enabled}))
         path.chmod(0o644)
         for _ in range(2):
-            assert load_manual_main_policy(path, uid=os.geteuid()) == (enabled, Decimal("100.25"))
+            assert load_manual_main_policy(path, uid=os.geteuid()) is enabled
+    path.write_text('{"version":1,"enabled":false,"max_order_usdt":"0"}')
+    assert load_manual_main_policy(path, uid=os.geteuid()) is False
     path.unlink()
-    assert load_manual_main_policy(path, uid=os.geteuid()) == (False, Decimal("0"))
+    assert load_manual_main_policy(path, uid=os.geteuid()) is False
 
 
 @pytest.mark.parametrize("payload", [
-    '{"version":1,"enabled":true,"max_order_usdt":"0"}',
+    '{"version":1,"enabled":true,"max_order_usdt":"100"}',
+    '{"version":2,"enabled":"true"}',
+    '{"version":2,"enabled":true,"enabled":false}',
     '{"version":1,"enabled":true,"max_order_usdt":"NaN"}',
     '{"version":1,"enabled":true,"max_order_usdt":"Infinity"}',
     '{"version":1,"enabled":true,"max_order_usdt":100}',
@@ -315,13 +318,13 @@ def test_main_worker_restarts_from_the_same_protected_policy_without_orders(tmp_
 
     monkeypatch.setattr(server, "serve", serve)
     server.main()
-    assert observed[-1] == (False, manual_main_policy_revision((False, Decimal("0"))))
+    assert observed[-1] == (False, manual_main_policy_revision(False))
     assert not (tmp_path / "main.actions.sqlite3").exists()
     for enabled in (True, True, False):
-        path.write_text(json.dumps({"version": 1, "enabled": enabled, "max_order_usdt": "100"}))
+        path.write_text(json.dumps({"version": 2, "enabled": enabled}))
         path.chmod(0o644)
         server.main()
-        assert observed[-1] == (enabled, manual_main_policy_revision((enabled, Decimal("100"))))
+        assert observed[-1] == (enabled, manual_main_policy_revision(enabled))
     assert (tmp_path / "main.actions.sqlite3").exists()
     path.write_text("invalid policy")
     server.main()
