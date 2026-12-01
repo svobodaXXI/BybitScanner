@@ -391,7 +391,8 @@ def poll_once(config: dict[str, str], *, opener=None, launch=launch_local_viewer
             # a predecessor's conflicting evidence. Only this authenticated
             # exact-request path may append the new Box plan to old facts.
             recover_release_episode(HERE, episode)
-            stored = store_episode(release_archive_root(HERE), raw, trusted_box_enrichment=True)
+            stored = store_episode(release_archive_root(HERE), raw, trusted_box_enrichment=True,
+                                   trusted_revision_reopen=True)
             if stored != episode:
                 raise AgentConfigError("local_episode_identity_mismatch")
         launch(episode)

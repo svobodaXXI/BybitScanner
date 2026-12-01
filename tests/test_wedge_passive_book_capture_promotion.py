@@ -719,5 +719,206 @@ class BoxPassiveReplayTests(unittest.TestCase):
         self.assertEqual(replay_passive_box(payload).status, "WINDOW_INCOMPLETE")
 
 
+class PassiveLiquidationHubTests(unittest.TestCase):
+    def setUp(self):
+        from terminal.market_data.liquidation_observation import LiquidationLease
+
+        self.socket = _WebSocket()
+        self.hub = _hub(self.socket)
+        self.flow = self.hub.subscribe_flow_only("BTCUSDT", capture_book=True)
+        self.lease = LiquidationLease(
+            "BTCUSDT", "candidate-1", 2,
+            self.flow.impulse_observation.snapshot()["generation"])
+        self.trade_request = self.socket.messages[0]
+        self.frame = {"topic": "allLiquidation.BTCUSDT", "type": "snapshot",
+                      "ts": 1100, "data": [
+                          {"T": 1050, "s": "BTCUSDT", "S": "Buy",
+                           "v": "0.01", "p": "10000.25"}]}
+
+    def ack(self, request, success=True, clock=1.0):
+        with patch("terminal.market_data.hub.time.time", return_value=clock):
+            self.hub._dispatch({"op": "subscribe", "req_id": request["req_id"],
+                                "success": success})
+
+    def begin(self):
+        self.ack(self.trade_request)
+        with patch("terminal.market_data.hub.time.time", return_value=1.01):
+            return self.hub.begin_passive_liquidation_capture(self.flow, self.lease)
+
+    def sample(self):
+        with patch("terminal.market_data.hub.time.time", return_value=1.4):
+            return self.hub.private_liquidation_snapshot(
+                self.flow, self.lease, start_ms=1050, decision_ms=1300)
+
+    def deliver(self, clock):
+        with patch("terminal.market_data.hub.time.time", return_value=clock):
+            self.hub._dispatch(self.frame)
+
+    def test_explicit_opt_in_and_ack_fenced_ingress(self):
+        self.assertEqual(len(self.socket.messages), 1)
+        self.assertFalse(self.hub.begin_passive_liquidation_capture(self.flow, self.lease))
+        self.assertIsNone(self.sample())
+        self.assertTrue(self.begin())
+        request = self.socket.messages[-1]
+        self.assertEqual(request["args"], ["allLiquidation.BTCUSDT"])
+        self.assertNotEqual(request["req_id"], self.trade_request["req_id"])
+        self.assertFalse(self.hub.begin_passive_liquidation_capture(self.flow, self.lease))
+        self.assertEqual(len(self.socket.messages), 2)
+        self.deliver(1.02)
+        self.assertEqual(self.sample()["reason"], "ACK_PENDING")
+        self.ack(request, clock=1.05)
+        self.deliver(1.2)
+        self.deliver(1.3)
+        result = self.sample()
+        self.assertEqual(len(result["events"]), 1)
+        self.assertEqual(result["events"][0].forced_flow_side, "Sell")
+        self.assertFalse(result["source_complete"])
+        self.assertFalse(result["trading_authorized"])
+        self.assertTrue(self.flow.trade_bootstrap_complete)
+        self.assertTrue(self.flow.capture_book)
+
+    def test_archive_preserves_causal_receipt_clock_and_unknown_coverage(self):
+        from terminal.market_data.liquidation_observation import liquidation_archive_window
+
+        self.assertTrue(self.begin())
+        self.ack(self.socket.messages[-1], clock=1.05)
+        self.deliver(1.2)
+        self.deliver(1.3)
+        snapshot = self.sample()
+        args = dict(host_snapshot_sha256="a" * 64, host_known_at_ms=1000,
+                    ready_epoch=2, start_ms=1050, end_ms=1300, captured_at_ms=1400)
+        result = liquidation_archive_window(snapshot, self.lease, **args)
+        self.assertEqual(result["status"], "OBSERVED_EVENTS")
+        self.assertEqual(result["window_clock"], "RECEIVE_TIME_MS")
+        self.assertEqual(result["lease"]["candidate_id"], "candidate-1")
+        self.assertEqual(result["snapshot_sha256"], "a" * 64)
+        self.assertEqual(result["ready_epoch"], 2)
+        self.assertEqual(result["events"][0]["received_at_ms"], 1200)
+        self.assertEqual(len(result["events"]), 1)
+        self.assertFalse(result["source_complete"])
+        self.assertFalse(result["trading_authorized"])
+        json.dumps(result)
+
+        for invalid in (None, {**snapshot, "decision_ms": 1301},
+                        {**snapshot, "lease": None},
+                        {**snapshot, "source_complete": True},
+                        {**snapshot, "events": snapshot["events"] * 8193}):
+            with self.subTest(invalid=invalid is None):
+                evidence = liquidation_archive_window(invalid, self.lease, **args)
+                self.assertEqual(evidence["status"], "UNKNOWN")
+                self.assertEqual(evidence["events"], [])
+        empty = liquidation_archive_window(
+            {**snapshot, "status": "UNKNOWN", "events": (),
+             "reason": "NO_OBSERVED_EVENTS"}, self.lease, **args)
+        self.assertEqual(empty["reason"], "NO_OBSERVED_EVENTS")
+        self.assertEqual(empty["status"], "UNKNOWN")
+        with self.assertRaises(ValueError):
+            liquidation_archive_window(snapshot, self.lease,
+                                        **{**args, "captured_at_ms": 1299})
+
+    def test_optional_ack_rejection_does_not_change_trade_book_readiness(self):
+        self.assertTrue(self.begin())
+        self.flow.book_frames.append((1000, {"type": "snapshot"}))
+        acks = dict(self.flow.subscription_acks)
+        self.ack(self.socket.messages[-1], success=False, clock=1.05)
+        self.assertEqual(self.flow.subscription_acks, acks)
+        self.assertTrue(self.flow.trade_bootstrap_complete)
+        self.assertTrue(self.flow.capture_book)
+        self.assertEqual(len(self.flow.book_frames), 1)
+        self.deliver(1.2)
+        self.assertEqual(self.sample()["status"], "UNKNOWN")
+        self.assertFalse(self.hub.begin_passive_liquidation_capture(self.flow, self.lease))
+
+    def test_release_and_reconnect_invalidate_old_tape(self):
+        from terminal.market_data.liquidation_observation import LiquidationLease
+
+        self.assertTrue(self.begin())
+        old_request = self.socket.messages[-1]
+        self.ack(old_request, clock=1.05)
+        self.deliver(1.2)
+        self.assertEqual(len(self.sample()["events"]), 1)
+        self.flow.reset_receipts()
+        self.flow.impulse_observation.mark_gap()
+        self.assertIsNone(self.sample())
+        new_socket = _WebSocket()
+        self.hub._ws = new_socket
+        self.hub._send_flow_only(new_socket, self.flow)
+        self.assertEqual(len(new_socket.messages), 1)
+        self.assertNotIn("allLiquidation.BTCUSDT", new_socket.messages[0]["args"])
+        self.socket = new_socket
+        self.lease = LiquidationLease(
+            "BTCUSDT", "candidate-1", 2,
+            self.flow.impulse_observation.snapshot()["generation"])
+        self.trade_request = new_socket.messages[0]
+        self.assertTrue(self.begin())
+        new_request = new_socket.messages[-1]
+        self.assertNotEqual(old_request["req_id"], new_request["req_id"])
+        self.ack(old_request, clock=1.05)
+        self.assertEqual(self.sample()["reason"], "ACK_PENDING")
+        self.ack(new_request, clock=1.05)
+        self.assertEqual(self.sample()["reason"], "NO_OBSERVED_EVENTS")
+        self.assertTrue(self.hub.release_flow_only("BTCUSDT"))
+        self.assertEqual(new_socket.messages[-2]["args"],
+                         ["publicTrade.BTCUSDT", "orderbook.200.BTCUSDT"])
+        self.assertEqual(new_socket.messages[-1]["args"], ["allLiquidation.BTCUSDT"])
+        self.assertIsNone(self.sample())
+
+    def test_same_symbol_candidate_replacement_requires_unsubscribe_ack(self):
+        from dataclasses import replace
+
+        self.assertTrue(self.begin())
+        old_request = self.socket.messages[-1]
+        self.ack(old_request, clock=1.05)
+        self.deliver(1.2)
+        next_lease = replace(self.lease, candidate_id="candidate-2", revision=3)
+        self.assertFalse(self.hub.end_passive_liquidation_capture(self.flow, next_lease))
+        self.assertTrue(self.hub.end_passive_liquidation_capture(self.flow, self.lease))
+        release = self.socket.messages[-1]
+        self.assertEqual(release["op"], "unsubscribe")
+        self.assertEqual(release["args"], ["allLiquidation.BTCUSDT"])
+        self.assertEqual(self.sample()["reason"], "CANDIDATE_ENDED")
+        self.assertEqual(self.sample()["events"], ())
+        self.assertTrue(self.hub.end_passive_liquidation_capture(self.flow, self.lease))
+        self.assertEqual(self.socket.messages[-1], release)
+        self.assertFalse(self.hub.begin_passive_liquidation_capture(self.flow, next_lease))
+        for req_id, success in (("liq-release:old", True), (release["req_id"], False)):
+            self.hub._dispatch({"op": "unsubscribe", "req_id": req_id,
+                                "success": success})
+            self.assertFalse(self.hub.begin_passive_liquidation_capture(
+                self.flow, next_lease))
+        self.hub._dispatch({"op": "unsubscribe", "req_id": release["req_id"],
+                            "success": True})
+        self.assertIsNone(self.sample())
+        with patch("terminal.market_data.hub.time.time", return_value=1.25):
+            self.assertTrue(self.hub.begin_passive_liquidation_capture(
+                self.flow, next_lease))
+        request = self.socket.messages[-1]
+        self.assertNotEqual(request["req_id"], old_request["req_id"])
+        self.lease = next_lease
+        self.ack(old_request, clock=1.26)
+        self.assertEqual(self.sample()["reason"], "ACK_PENDING")
+        self.ack(request, clock=1.26)
+        with patch("terminal.market_data.hub.time.time", return_value=1.4):
+            result = self.hub.private_liquidation_snapshot(
+                self.flow, next_lease, start_ms=1260, decision_ms=1400)
+        self.assertEqual(result["reason"], "NO_OBSERVED_EVENTS")
+        self.assertTrue(self.flow.trade_bootstrap_complete)
+        self.assertTrue(self.flow.capture_book)
+
+    def test_send_failure_is_not_trade_or_book_failure(self):
+        self.ack(self.trade_request)
+        self.socket.fail = True
+        with patch("terminal.market_data.hub.time.time", return_value=1.01):
+            self.assertFalse(self.hub.begin_passive_liquidation_capture(self.flow, self.lease))
+        self.assertTrue(self.flow.trade_bootstrap_complete)
+        self.assertTrue(self.flow.capture_book)
+        self.assertEqual(self.sample()["status"], "UNKNOWN")
+        self.socket.fail = False
+        self.assertTrue(self.hub.release_flow_only("BTCUSDT"))
+        self.assertEqual(self.socket.messages[-2]["args"],
+                         ["publicTrade.BTCUSDT", "orderbook.200.BTCUSDT"])
+        self.assertEqual(self.socket.messages[-1]["args"], ["allLiquidation.BTCUSDT"])
+
+
 if __name__ == "__main__":
     unittest.main()
