@@ -810,7 +810,7 @@ class ObserverTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         record, detached, receipt, recent, previous, current, close = (
-            L200WindowTests().joined_fixture()
+            L200WindowTests().joined_fixture(rolling=True)
         )
         ctx = _Context(detached["tape"])
         snapshots = [detached]
@@ -833,6 +833,12 @@ class ObserverTests(unittest.TestCase):
                 self.assertFalse(joined.trading_authorized)
                 self.assertIsNone(observer.get(record))
                 self.assertEqual(len(rest.requests), 3)
+                self.assertEqual(joined.absorption.observation.windows[-1].end_ms, close)
+                snapshots[0] = {**detached, "book_frames": detached["book_frames"][10:]}
+                self.assertIsNotNone(observer.get_box_l200(record))
+                snapshots[0] = {**detached, "book_epoch": detached["book_epoch"] + 1}
+                self.assertIsNone(observer.get_box_l200(record))
+                snapshots[0] = detached
                 original = record.state_revision
                 record.state_revision += 1
                 self.assertIsNone(observer.get_box_l200(record))
