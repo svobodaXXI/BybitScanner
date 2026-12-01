@@ -259,7 +259,7 @@ class RobotBreakoutMonitor:
             [str, Mapping[str, object]], tuple[Mapping[str, object], ...]
         ] | None = None,
         get_wedge_observation_candles: Callable[
-            [str, Mapping[str, object]], tuple[Mapping[str, object], ...]
+            [str, Mapping[str, object], int | None], tuple[Mapping[str, object], ...]
         ] | None = None,
         get_market_book: Callable[[str], NormalizedOrderBook | None] | None = None,
         market_preflight: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
@@ -321,9 +321,10 @@ class RobotBreakoutMonitor:
         # Owner-thread one-shot monitors must not perform observation REST.
         if (get_wedge_observation_candles is None
                 and get_admission_catchup_candles is load_scanner_catchup_closed_candles):
-            get_wedge_observation_candles = lambda symbol, snapshot: (
+            get_wedge_observation_candles = lambda symbol, snapshot, after: (
                 load_scanner_catchup_closed_candles(
                     symbol, snapshot, wedge_monitoring_only=True,
+                    after_geometry_index=after,
                 )
             )
         self._get_wedge_observation_candles = get_wedge_observation_candles
@@ -597,17 +598,21 @@ class RobotBreakoutMonitor:
                     or trade.exit_reason != "STOP" or trade.exit_time_ms is None
                     or trade.exit_time_ms != marker.get("stop_exit_time_ms")):
                 return False
+        previous = marker.get("last_proven_index")
         try:
-            candles = fetch(record.symbol.value, record.signal_snapshot)
+            # Validate the persisted checkpoint before requesting evidence.
+            wedge_monitoring_window(
+                record.signal_snapshot, after_geometry_index=previous,
+            )
+            candles = fetch(record.symbol.value, record.signal_snapshot, previous)
             cursor, reason = robot_state_machine.replay_wedge_monitoring(
-                record.signal_snapshot, candles,
+                record.signal_snapshot, candles, after_geometry_index=previous,
             )
         except Exception:
             # Observation unavailability must not enter the execution-error
             # or quarantine path of a trading candidate.
             return False
-        previous = marker.get("last_proven_index")
-        if previous is not None and (type(previous) is not int or cursor <= previous):
+        if previous is not None and cursor <= previous:
             return False
         # A stop/restart during evidence collection invalidates this pass.
         latest_runtime = store.get_robot_runtime_state(self._account_id)
