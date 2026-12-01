@@ -860,6 +860,9 @@ class ObserverTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         record, original, _, recent, window, now = L200WindowTests().recent_fixture()
+        from terminal.domain.models import Symbol, TradingAccountId
+        record.symbol = Symbol(record.symbol.value)
+        record.trading_account_id = TradingAccountId("paper")
         # Real frozen M5→M1 handoff: the source M5 closes at 1,800,000,
         # and the entire short-window observation occurs inside the first
         # subsequent still-open M1 (index 105). Bounds there are 99/101.
