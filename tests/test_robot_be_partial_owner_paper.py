@@ -493,6 +493,24 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             "historical closure cannot depend on the current position",
         )):
             self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
+            # Exercise the actual campaign cost reader against the same
+            # committed trade and owned executions, with fixture membership
+            # only. No mocked close proof or financial facts, no reservation.
+            with store.robot_admission_transaction():
+                spent, exit_ms, stop_exec, has_catapult = (
+                    store._prove_closed_reentry_campaign_spend(
+                        self.account,
+                        {"symbol": self.symbol.value, "direction": trade.direction},
+                        ({"candidate_id": self.candidate_id},),
+                    )
+                )
+                self.assertEqual(spent, max(
+                    Decimal("0"), sum(f.fee for f in (entry, exit_fill))
+                    - (exit_fill.price.value - trade.average_entry) * self.initial,
+                ))
+                self.assertEqual(exit_ms, trade.exit_time_ms)
+                self.assertIsNone(stop_exec)
+                self.assertTrue(has_catapult)
         # Today's projection is not a historical input. The live finalizer
         # must still refuse an already closed trade even if currently FLAT.
         self.assertIsNone(prove_robot_catapult_close(
