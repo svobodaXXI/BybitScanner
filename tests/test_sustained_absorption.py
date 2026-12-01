@@ -681,6 +681,81 @@ class L200WindowTests(unittest.TestCase):
         )))
         self.assertFalse(box_impulse_event_price_valid(committed, None))
 
+    def test_source_callback_routes_only_enabled_box_to_serialized_owner(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.domain.models import Category
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        receipt = args["get_receipt"](record)
+        book = args["get_book"](record.symbol.value)
+        clock = args["clock_ms"]()
+        epoch = args["expected_ready_version"]
+        effects = []
+        pin = [False]
+        observer = SimpleNamespace(
+            get_box_recent=lambda _: receipt,
+            pin_box_recent_for_entry=lambda _: pin.__setitem__(0, True) or True,
+            get_pinned_box_recent=lambda _: receipt if pin[0] else None,
+            release_box_entry_pin=lambda: pin.__setitem__(0, False),
+        )
+        instrument = SimpleNamespace(**vars(args["instrument"]),
+                                     symbol=record.symbol.value,
+                                     category=Category.LINEAR, status="Trading")
+        owner = SimpleNamespace(
+            store=store, _box_impulse_paper_enabled=True,
+            _box_impulse_observer=observer, _box_impulse_coverage_ready=lambda _: True,
+            _shadow_protection_health=lambda: True, _instrument_provider=lambda _: instrument,
+            _streamed_book=lambda _: book,
+        )
+        owner._robot_commit_box_impulse_entry = lambda *a: (
+            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a))
+        off_owner = SimpleNamespace(
+            store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
+            _box_impulse_paper_enabled=True, _robot_command_dispatcher=lambda _: None,
+            _box_impulse_observer=observer, _box_impulse_coverage_ready=lambda _: True,
+            _prepare_autopilot_daily_marks=lambda: ({}, 5000),
+            _arm_robot_entry_coverage=lambda _: effects.append("arm") or True,
+            _release_robot_entry_coverage=lambda _: effects.append("release"),
+            _streamed_book=lambda _: book,
+            _dispatch_robot_command=lambda call: call(owner),
+        )
+        step = lambda candidate, epoch: PaperRuntime._dispatch_box_impulse_entry(
+            off_owner, candidate, epoch)
+        monitor = SimpleNamespace(
+            _box_impulse_paper_enabled=False, _account_id=record.trading_account_id,
+            _started=True, _stop=threading.Event(), _tick_lock=threading.Lock(),
+            _action_executor=SimpleNamespace(box_impulse_entry=step),
+        )
+        notify = lambda: RobotBreakoutMonitor.on_box_impulse_observation(monitor, record, epoch)
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts), patch(
+                "terminal.runtime.paper_runtime.time.time", return_value=(clock + 0.1) / 1000):
+            self.assertFalse(notify())
+            self.assertEqual(effects, [])
+            monitor._box_impulse_paper_enabled = True
+            with monitor._tick_lock:
+                self.assertFalse(notify())
+            self.assertEqual(effects, [])
+            owner._box_impulse_paper_enabled = False
+            self.assertFalse(notify())
+            self.assertEqual(effects, ["arm", "owner", "release"])
+            self.assertFalse(pin[0])
+            self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())
+            effects.clear()
+            owner._box_impulse_paper_enabled = True
+            self.assertTrue(notify())
+            self.assertEqual(effects, ["arm", "owner"])
+            self.assertTrue(pin[0])
+            self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 1)
+            committed = store.get_robot_candidate(record.candidate_id)
+            self.assertEqual(committed.robot_state["execution"]["entry_mode"],
+                             "BOX_IMPULSE_LIMIT_V1")
+            self.assertFalse(RobotBreakoutMonitor.on_box_impulse_observation(
+                monitor, committed, epoch))
+
 
 if __name__ == "__main__":
     unittest.main()
