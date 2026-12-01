@@ -353,9 +353,11 @@ def _prior_wick_rejection(level: MirrorLevel, rows, breakout_open_ms: int) -> st
              else max(anchor_ms + step, int(level.confirmed_at_ms)))
     # Formation contacts through END belong to the frozen geometry. A later
     # wick cannot be excused by the delay before the final pivot is confirmed.
-    # Legacy engine Wedges without exact END cannot prove this interval clean;
-    # do not infer it from a later rescan or revise previously judged campaigns.
-    if level.pattern in ("Rising Wedge", "Falling Wedge") and "decision_index" in level.provenance:
+    # Legacy engine compression patterns without exact END cannot prove
+    # this interval clean. Do not infer it from a later rescan or revise
+    # previously judged campaigns.
+    if (level.pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression")
+            and "decision_index" in level.provenance):
         end_ms = level.provenance.get("formation_end_open_ms")
         if (type(end_ms) is not int or end_ms < anchor_ms
                 or end_ms + step > level.confirmed_at_ms
