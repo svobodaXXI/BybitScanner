@@ -15,6 +15,7 @@ from .scoped_statistics_archive import StatisticsScopeError
 def load_order_origins_from_connection(
     connection: sqlite3.Connection, *, account_id: str,
     verified_exit_actions: dict[ExecutionDedupKey, str] | None = None,
+    verified_be_stops: dict[ExecutionDedupKey, dict] | None = None,
 ) -> dict[ExecutionDedupKey, Origin]:
     """Use the CALLER'S read transaction, so fills and origins share one snapshot."""
     if not isinstance(account_id, str) or not account_id.strip() or account_id != account_id.strip():
@@ -215,6 +216,15 @@ def load_order_origins_from_connection(
                         if trade["exit_reason"] == "CATAPULT_FULL" and index == len(keys) - 1:
                             action = "CATAPULT_REMAINDER" if len(keys) == 2 else "CATAPULT_FULL"
                         claims[key] = action
+                        if action == "WEDGE_PARTIAL" and verified_be_stops is not None:
+                            from terminal.application.robot_breakeven_evidence import (
+                                load_confirmed_historical_wedge_breakeven_stop,
+                            )
+                            stop = load_confirmed_historical_wedge_breakeven_stop(
+                                connection, reader, trade["trade_id"],
+                            )
+                            if stop is not None and stop["partial_execution_id"] == key.exec_id.value:
+                                verified_be_stops[key] = stop
                 for key in claims:
                     results[key] = Origin.ROBOT
                 if verified_exit_actions is not None:

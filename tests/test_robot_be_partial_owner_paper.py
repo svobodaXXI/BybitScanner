@@ -1342,6 +1342,14 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.account, self.symbol,
         )
         self.assertEqual(len(fills), before + 2)
+        from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+        snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        proof = snapshot.robot_be_stops[fills[1].dedup_key]
+        self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
+        self.assertEqual(Decimal(proof["stop_price"]), protection.stop_loss)
+        self.assertEqual(Decimal(proof["previous_stop"]), self.fixture_stop)
+        self.assertLessEqual(fills[1].exchange_timestamp_ms, proof["occurred_at_ms"])
+        self.assertLessEqual(proof["occurred_at_ms"], trade.exit_time_ms)
         self.assertEqual(
             sum((f.quantity.value for f in fills[1:]), Decimal("0")),
             self.initial,

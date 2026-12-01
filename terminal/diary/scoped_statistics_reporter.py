@@ -31,6 +31,7 @@ class PaperSourceSnapshot:
     campaign_evidence: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
     wedge_evidence: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
     robot_exit_actions: Mapping[ExecutionDedupKey, str] | None = None
+    robot_be_stops: Mapping[ExecutionDedupKey, Mapping[str, object]] | None = None
 
 
 def _verified_box_handoffs(rows):
@@ -149,8 +150,10 @@ def load_paper_source_snapshot(
         ).fetchall()
         executions = tuple(_execution_from_row(row) for row in rows)
         exit_actions: dict[ExecutionDedupKey, str] = {}
+        be_stops: dict[ExecutionDedupKey, dict] = {}
         origins = load_order_origins_from_connection(
             conn, account_id="paper", verified_exit_actions=exit_actions,
+            verified_be_stops=be_stops if include_wedge_evidence else None,
         )
         wedge_evidence = None
         if include_wedge_evidence:
@@ -266,6 +269,7 @@ def load_paper_source_snapshot(
         campaign_evidence=campaign_evidence,
         wedge_evidence=wedge_evidence,
         robot_exit_actions=exit_actions or None,
+        robot_be_stops=be_stops or None,
     )
 
 
