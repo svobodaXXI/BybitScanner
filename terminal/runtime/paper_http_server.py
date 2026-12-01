@@ -5706,6 +5706,7 @@ def main() -> None:
                 # advisory source evidence into live PAPER decisions.
                 runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
                     pattern_flow_observer.get,
+                    box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
                 ))
         # One canonical Robot-start request also binds optional PRIVATE Box
         # inspection; no extra owner RPC, capture, subscription or public API.
