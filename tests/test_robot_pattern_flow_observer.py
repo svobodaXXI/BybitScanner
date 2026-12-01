@@ -806,6 +806,48 @@ class ObserverTests(unittest.TestCase):
         self.assertTrue(match_existing_pattern_flow(scope, receipt, now_ms=clock()))
         observer.close()
 
+    def test_selected_box_joins_l200_even_without_legacy_direction_certificate(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, receipt, recent, previous, current, close = (
+            L200WindowTests().joined_fixture()
+        )
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, previous, current)
+        clock = [close + 5_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: (ctx,),
+                            private_passive_wedge_snapshot=lambda context: snapshots[0]),
+            rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,),
+        )
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=(record, 2, ctx)), \
+                 patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)):
+                # No existing directional entry certificate: join remains advisory.
+                self.assertEqual(observer.once(), 0)
+                joined = observer.get_box_l200(record)
+                self.assertIsNotNone(joined)
+                self.assertFalse(joined.trading_authorized)
+                self.assertIsNone(observer.get(record))
+                self.assertEqual(len(rest.requests), 3)
+                original = record.state_revision
+                record.state_revision += 1
+                self.assertIsNone(observer.get_box_l200(record))
+                record.state_revision = original
+                snapshots[0] = {**detached, "tape": {
+                    **detached["tape"], "prints": detached["tape"]["prints"][:-1],
+                }}
+                self.assertIsNone(observer.get_box_l200(record))
+                snapshots[0] = {**detached, "tape": {
+                    **detached["tape"], "generation": detached["tape"]["generation"] + 1,
+                }}
+                self.assertIsNone(observer.get_box_l200(record))
+        finally:
+            observer.close()
+
     def test_proven_wedge_breakout_certifies_early_before_original_retest(self):
         """Real source parity runs on a frozen host in WAITING_RETEST.
 
