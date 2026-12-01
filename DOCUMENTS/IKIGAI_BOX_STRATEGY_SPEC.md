@@ -454,6 +454,59 @@ known at signal time; label entry/STOP/TP as planned rather than filled or
 guaranteed. This is a *different* Fibonacci convention and trading lifecycle from
 the separate L-shape impulse-retracement preview.
 
+## Owner-approved impulse entry amendment (2026-12-01; development, PAPER only)
+
+Authority: [#1253 owner clarification](https://github.com/svobodaXXI/BybitScanner/issues/1253#issuecomment-7306170873), [exact first-entry proposal](https://github.com/svobodaXXI/BybitScanner/issues/1253#issuecomment-7314059499), [owner development approval](https://github.com/svobodaXXI/BybitScanner/issues/1253#issuecomment-7314175532).
+The new first-attempt mode is `BOX_IMPULSE_LIMIT_V1`. Its implementation is
+approved, not its merge, release or runtime activation. Until a separately
+approved transition, the currently authorized v0.1 executor below remains
+unchanged. Never reinterpret already-owned v0.1 orders or fills as this mode.
+
+- Preserve the original immutable BOX_PLAN_ONLY and exact linked APPROVED
+  BOX_ENTRY_READY candidate. Reuse its rounded P1/P4 targeting envelope:
+  LONG P4 < executable ask <= P1; SHORT P1 <= executable bid < P4.
+  The four original reference levels are not orders in the new mode.
+- Require fresh, exact-host L200/publicTrade overlap (#1508/#1516/#1522),
+  persistent print-linked absorption without adverse quote break or lost
+  displayed depth, and directional taker acceleration. Use the existing
+  short-window/receipt age limits, no candle-closure prerequisite. Optional
+  DMI/ADX, liquidation and reversal-candle evidence may inform the analysis
+  without becoming additional hard vetoes. A corroborated overlap is not
+  a claim of complete exchange delivery.
+- Create at most one price-bounded LIMIT at the independently proven fresh
+  executable ask/bid, only after confirmation; no advance grid, MARKET
+  fallback, chasing or automatic replenishment. Size at most one original
+  frozen slice (1/4 working volume), normalized to current instrument
+  quantity step/limits and constrained by current canonical risk/Admission.
+  No invented budget, leverage, slippage or fee parameters.
+- Preserve the original frozen TAKE and the existing actual-entry Box STOP
+  selection beyond P4, with net fee-aware reward/risk >= 2. Require current
+  allowed-loss reservation and protective coverage before order creation;
+  never widen the STOP. Unknown data, admission, risk or ownership blocks
+  the new order. The conservative pre-entry loss uses the greater of frozen
+  entry and STOP fee rates on both sides; no guarantee of fill or realized loss.
+- Persist the exact durable intent and one real owned ENTRY identity;
+  no synthetic missing slots. Use the existing PAPER owner, journal,
+  actual fill proof, STOP/TAKE, cancellation and restart/reconciliation.
+  When the evidence is stale or invalid, cancel only the unfilled remainder
+  through that owner; filled exposure must retain protection, including a
+  partial fill followed by cancellation. Never fall through to the legacy
+  grid on a blocked new-mode decision. MIRROR-linked Box lifecycle is not
+  silently migrated in this first standalone slice.
+- The initial implementation adapter must not submit an order or claim
+  Admission from a calculated quote. Owner-thread attestation/reservation,
+  durable intent/recovery, actual partial-fill TAKE sizing and isolated
+  PAPER lifecycle tests are required before the new execution mode is enabled.
+  No second engine, new WebSocket or separate position ledger.
+- This approval covers first attempt only. Additional 2–3 reentries are
+  a future strategy objective, not permission to change the current attempt
+  limit, geometry, cumulative campaign risk or automatic reentry policy.
+  LIVE remains prohibited.
+
+The historic grid contract below remains authoritative for existing v0.1
+ownership and recovery, not a second order-placement option for an activated
+vNext first-attempt candidate.
+
 ## Owner strategy amendment — advance 75% entry, slice TP and re-arm (2026-09-23; PAPER DESIGN ONLY)
 
 **Reference:** HAEDALUSDT 5m owner-supplied Telegram Box chart. The screenshot
