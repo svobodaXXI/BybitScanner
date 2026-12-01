@@ -217,5 +217,215 @@ class PonsUniversalAnchorPositiveControlTest(unittest.TestCase):
         self.assertTrue(anchor_sequence["valid"])
 
 
+class CountertrendStartOwnerTest(unittest.TestCase):
+    def _soxx_frame(self):
+        # SOXXUSDT M5, source-original:a26b8e14c03f76058e8d6e69.
+        # Original 199-bar OHLC from EDITOR_ANCHORS_20261201_150545.zip.
+        # Opens equal preceding closes in this exact window (checked against
+        # the source); preserve the complete OHLC digest independently.
+        import hashlib
+        encoded = """13942,13908 13988,13908 14015,13975 13999,13963 13969,13953 13967,13928 13983,13931 13985,13956 13956,13935 13953,13919
+13930,13908 13947,13924 13939,13939 13941,13918 13928,13870 13910,13870 13910,13891 13915,13895 13916,13895 13895,13875
+13884,13872 13904,13881 13904,13887 13896,13887 13893,13875 13903,13882 13903,13867 13909,13877 13889,13839 13848,13840
+13862,13839 13862,13843 13865,13833 13862,13833 13879,13860 13896,13864 13901,13865 13944,13856 13912,13796 13811,13739
+13784,13754 13788,13770 13792,13775 13802,13785 13795,13781 13781,13770 13781,13764 13779,13756 13772,13763 13763,13763
+13763,13763 13821,13763 13821,13806 13824,13809 13829,13810 13828,13795 13798,13790 13805,13794 13808,13794 13806,13778
+13778,13773 13788,13774 13788,13788 13881,13785 13931,13869 13928,13911 13924,13911 13924,13924 13924,13896 13904,13870
+13896,13868 13896,13875 13918,13885 13923,13911 13927,13917 13937,13898 13935,13910 13910,13885 13885,13846 13857,13831
+13831,13798 13843,13795 13839,13810 13831,13825 13831,13816 13872,13816 13871,13854 13894,13828 13918,13894 13923,13885
+13887,13850 13874,13850 13861,13829 13830,13780 13864,13793 13871,13834 13899,13866 13884,13837 13881,13853 13943,13848
+13950,13928 13952,13930 13980,13930 14015,13966 14024,13991 14024,13980 14050,13998 14043,14027 14075,14039 14113,14070
+14129,14093 14168,14119 14178,14151 14154,14118 14118,14091 14101,14076 14125,14077 14079,14003 14026,14002 14040,14010
+14056,14004 14038,13990 14036,14016 14039,14006 14023,13998 14019,13989 13996,13965 13973,13949 13996,13960 14026,13996
+14026,14012 14021,14015 14025,14021 14025,13985 14004,13986 13995,13973 13989,13959 13966,13936 13982,13962 13966,13947
+13967,13947 13965,13934 13950,13928 13943,13928 13963,13931 13963,13932 13946,13903 13914,13873 13896,13873 13892,13855
+13866,13841 13991,13827 13841,13802 13845,13798 13841,13780 13809,13739 13822,13775 13842,13804 13876,13840 13882,13848
+13871,13847 13869,13841 13852,13823 13828,13804 13837,13810 13844,13826 13869,13844 13873,13856 13891,13870 13891,13874
+13943,13872 13942,13900 13915,13874 13896,13875 13927,13896 13926,13902 13907,13886 13923,13884 13917,13894 13920,13911
+13914,13884 13902,13880 13902,13880 13953,13879 13959,13903 13951,13934 13977,13943 13966,13942 14004,13936 14015,13982
+14008,13990 13997,13968 13977,13973 13974,13941 13983,13930 14043,13958 14080,14022 14059,14035 14073,14007"""
+        rows = [list(map(int, row.split(","))) for row in encoded.split()]
+        self.assertEqual(len(rows), 199)
+        self.assertEqual(hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest(),
+                         "d35a677261a77ee9c94e66fa0ff08b49ed44ff5dd8e7ff89510c403e45942cf5")
+        closes = [int(x) for x in """13908,13988,13988,13963,13967,13931,13983,13956,13935,13925,13924,13939,13939,13928,13870,13910,13895,13909,13895,13875,13881,13904,13887,13893,13882,13903,13881,13889,13842,13841,13844,13856,13833,13862,13868,13896,13868,13907,13811,13768,13784,13775,13792,13795,13781,13770,13779,13763,13763,13763,13763,13821,13813,13814,13828,13795,13794,13805,13806,13778,13774,13788,13788,13879,13922,13911,13924,13924,13904,13870,13885,13890,13914,13920,13927,13935,13910,13885,13846,13831,13798,13839,13830,13831,13816,13871,13865,13894,13905,13886,13855,13861,13830,13793,13859,13866,13884,13862,13860,13936,13938,13930,13971,14009,13995,13998,14039,14039,14070,14107,14119,14165,14154,14118,14095,14101,14079,14026,14013,14040,14014,14036,14032,14016,14008,13996,13965,13960,13996,14026,14019,14021,14025,13986,13991,13989,13962,13963,13966,13947,13958,13950,13928,13943,13963,13932,13909,13873,13877,13855,13856,13827,13807,13841,13780,13809,13822,13840,13876,13869,13851,13841,13824,13810,13837,13844,13859,13873,13891,13874,13936,13900,13875,13896,13902,13907,13886,13917,13911,13912,13890,13902,13880,13913,13934,13943,13954,13946,13995,14007,13990,13977,13974,13941,13980,14043,14045,14049,14042""".split(",")]
+        opens = [13942] + closes[:-1]
+        ohlc = [[o, h, l, c] for o, (h, l), c in zip(opens, rows, closes)]
+        self.assertEqual(len(ohlc), 199)
+        self.assertEqual(hashlib.sha256(json.dumps(ohlc, separators=(",", ":")).encode()).hexdigest(),
+                         "36162b5f117b9ec0f41f17d2ed82aac2b0ccd01cb6b5aca2f836d3e0058fc41d")
+        frame = pd.DataFrame(ohlc, columns=["open", "high", "low", "close"]) / 100
+        frame["time"] = [1796060700000 + i * 300000 for i in range(len(frame))]
+        # Editor OHLC has no volume; Geometry selection does not use it.
+        frame["volume"] = 0.
+        return frame
+
+    def test_soxx_original_and_corrected_start(self):
+        from geometry.pair_metrics import calculate_pair_metrics
+        from geometry.trendline import fit_anchor_trendline
+        original = self._soxx_frame()
+        for mirror in (False, True):
+            with self.subTest(mirror=mirror):
+                frame = original.copy()
+                if mirror:
+                    frame["high"], frame["low"] = 300-original["low"], 300-original["high"]
+                    frame["open"], frame["close"] = 300-original["open"], 300-original["close"]
+                highs, lows = find_pivots(frame.copy())
+                def candidate(side, first, second):
+                    points = [dict(index=i, price=float(frame.iloc[i][side])) for i in (first,second)]
+                    line = fit_anchor_trendline(points)
+                    line["structure_span"] = second-first
+                    return dict(line=line, points=points)
+                def sequence(first, candles=frame, hs=highs, ls=lows):
+                    if mirror:
+                        upper, lower = candidate("high",155,194), candidate("low",first,189)
+                    else:
+                        upper, lower = candidate("high",first,189), candidate("low",155,194)
+                    return calculate_pair_metrics(upper,lower,198,
+                        highs=hs,lows=ls,candles=candles)["anchor_sequence"]
+                old = sequence(151)
+                self.assertTrue(old["first_anchor_terminal"], old)
+                self.assertTrue(old["swing_contraction_valid"], old)
+                self.assertEqual(old["countertrend_start_witness"],155)
+                self.assertFalse(old["valid"], old)
+                corrected = sequence(159)
+                self.assertIsNone(corrected["countertrend_start_witness"])
+                self.assertTrue(corrected["valid"], corrected)
+                # With no candles the new proof is unavailable.
+                self.assertIsNone(sequence(151, candles=None)["countertrend_start_witness"])
+                # No confirmed contraction following the alternative B/C:
+                # the new witness must not reject an unproved start.
+                if mirror:
+                    hs = [p for p in highs if p["index"] <= 155]
+                    incomplete = sequence(151, hs=hs)
+                else:
+                    ls = [p for p in lows if p["index"] <= 155]
+                    incomplete = sequence(151, ls=ls)
+                self.assertIsNone(incomplete["countertrend_start_witness"])
+
+    def test_apex_cap_change_preserves_frozen_controls(self):
+        # Compare the actual revised pipeline with the same pipeline
+        # without the narrowly proven distant-apex replacement.
+        import geometry.engine as engine
+        from unittest.mock import patch
+        from wedge.detector import detect_structure
+        def identity(geometry, frame):
+            if geometry is None:
+                return None
+            return dict(
+                anchors=[geometry.upper_line["anchor_index"],
+                         geometry.upper_line["second_index"],
+                         geometry.lower_line["anchor_index"],
+                         geometry.lower_line["second_index"]],
+                end=geometry.end_index,
+                sequence=geometry.pair_metrics.get("anchor_sequence"),
+                apex=geometry.validation["checks"]["apex_quality"],
+                detected=detect_structure(geometry, candles=frame).get("detected"))
+        frames = {"SOXX": self._soxx_frame()}
+        cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
+        for name in ("PONS", "POL", "AEVO", "INJ", "XRP", "HIMS", "QQQ", "CHIP"):
+            frames[name] = pd.DataFrame(cases[name]["candles"],
+                columns=["time","open","high","low","close","volume"])
+        for name, frame in frames.items():
+            hs, ls = find_pivots(frame.copy())
+            with patch.object(engine, "_recover_countertrend_apex", return_value=[]):
+                baseline = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
+            variant = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
+            print("APEX_CAP_SENSITIVITY", json.dumps(dict(
+                symbol=name, baseline=identity(baseline,frame),
+                variant=identity(variant,frame)), default=str, sort_keys=True))
+            if name == "SOXX":
+                self.assertIsNone(baseline)
+                self.assertIsNotNone(variant)
+                self.assertEqual(identity(variant,frame)["anchors"], [159,189,155,194])
+                self.assertTrue(identity(variant,frame)["detected"])
+                proof = variant.pair_metrics["countertrend_apex_recovery"]
+                self.assertEqual((proof["rejected_start"], proof["replacement_start"]), (151,155))
+                self.assertEqual(proof["original_apex_quality"]["reason"], "Apex extension too large")
+                self.assertFalse(proof["original_apex_quality"]["valid"])
+            else:
+                self.assertEqual(identity(baseline,frame), identity(variant,frame), name)
+                if name != "PONS":
+                    self.assertIsNone(variant, name)
+                else:
+                    self.assertEqual(identity(variant,frame)["anchors"], [143,167,145,186])
+
+    def test_apex_policy_preserves_independent_shape_gates(self):
+        from geometry.validation import validate_geometry
+        from geometry.apex import calculate_apex
+        from geometry.compression import calculate_compression
+        def validate(us, ls, width):
+            upper = {"slope":us, "intercept":100+width}
+            lower = {"slope":ls, "intercept":100.}
+            return validate_geometry(upper, lower, calculate_apex(upper,lower),
+                calculate_compression(upper,lower,0,100),
+                {"upper_touches":2,"lower_touches":2}, 0, 100)
+        # 10% compression with nearly parallel slopes still fails.
+        parallel = validate(1.,1.01,10.)
+        self.assertFalse(parallel["checks"]["apex_quality"]["valid"])
+        self.assertEqual(parallel["checks"]["apex_quality"]["reason"],
+                         "Trendlines almost parallel")
+        self.assertFalse(parallel["valid"])
+        # A converging wedge with <5% compression is still rejected.
+        shallow = validate(1.,1.1,300.)
+        self.assertFalse(shallow["checks"]["compression"]["valid"])
+        self.assertFalse(shallow["valid"])
+        # The default distance cap remains binding for ordinary wedges.
+        distant = validate(1.,1.1,50.)
+        self.assertFalse(distant["valid"])
+        self.assertEqual(distant["checks"]["apex_quality"]["reason"],
+                         "Apex extension too large")
+        # The existing distance cap for triangles is untouched.
+        triangle = validate(-.1,.1,100.)
+        self.assertFalse(triangle["checks"]["apex_quality"]["valid"])
+        self.assertEqual(triangle["checks"]["apex_quality"]["reason"],
+                         "Apex extension too large")
+        self.assertFalse(triangle["valid"])
+
+    def test_native_soxx_selects_corrected_initial_anchors(self):
+        # A/B acceptance alone does not establish native candidate generation
+        # or selection. Exercise the real pipeline on the full owner window.
+        import geometry.engine as engine
+        from unittest.mock import patch
+        frame = self._soxx_frame()
+        highs, lows = find_pivots(frame.copy())
+        expected = [159, 189, 155, 194]
+        previous = [151, 189, 155, 194]
+        traces = []
+        native = engine.evaluate_candidate_pair
+        def observe(u, l, *args, **kwargs):
+            g = native(u, l, *args, **kwargs)
+            keys = [u["line"]["anchor_index"],u["line"]["second_index"],
+                    l["line"]["anchor_index"],l["line"]["second_index"]]
+            if keys in (expected, previous):
+                traces.append((keys, None if g is None else dict(
+                    sequence=g.pair_metrics.get("anchor_sequence"),
+                    validation=g.validation,
+                    boundary=engine._is_boundary_structurally_valid(g),
+                    fresh=engine._is_candidate_fresh(g, _freshness_predicate))))
+            return g
+        # Observe the real evidence, then prove no recovery is possible
+        # without the rejected predecessor or with altered episode evidence.
+        from copy import deepcopy
+        recover = engine._recover_countertrend_apex
+        def prove(deferred, comparisons):
+            self.assertTrue(deferred)
+            self.assertEqual(recover(deepcopy(deferred), []), [])
+            mismatched = deepcopy(comparisons)
+            for record in mismatched:
+                record["geometry"].pair_metrics["anchor_sequence"]["third_pivot_index"] = -1
+            self.assertEqual(recover(deepcopy(deferred), mismatched), [])
+            return recover(deferred, comparisons)
+        with patch.object(engine, "evaluate_candidate_pair", side_effect=observe), \
+                patch.object(engine, "_recover_countertrend_apex", side_effect=prove):
+            winner = engine.analyze_geometry(highs,lows,198,frame,_freshness_predicate)
+        actual = None if winner is None else [
+            winner.upper_line["anchor_index"],winner.upper_line["second_index"],
+            winner.lower_line["anchor_index"],winner.lower_line["second_index"]]
+        print("SOXX_NATIVE", dict(expected=expected, observed=actual, traces=traces))
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

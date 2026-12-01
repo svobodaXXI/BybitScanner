@@ -49,7 +49,7 @@ def _read_owner_fields(request: str, *, run=subprocess.run) -> dict:
     try:
         result = run(
             ["systemctl", "show", "--no-pager",
-             "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description",
+             "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description,InvocationID",
              unit_name(request)],
             capture_output=True, text=True, timeout=12, check=False,
         )
@@ -79,6 +79,35 @@ def _owner_state(fields: dict) -> str:
         # An inactive/dead or otherwise unexpected unit is not an executing
         # request. Never label an unknown lifecycle state RUNNING.
         return "UNPROVEN"
+
+
+# Only an exact, public-safe canonical refusal is exported. Do not copy journal text.
+_NATURAL_DRAIN_BLOCKER_LINE = (
+    "BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: Robot PAUSED with OPEN trade: "
+    "natural drain incomplete; backend retained for STOP/TAKE protection; no retry, no deployment"
+)
+
+
+def _diagnostic_drain_blocker(request: str, fields: dict, *, run) -> str | None:
+    invocation = fields.get("InvocationID", "")
+    if REQUEST.fullmatch(invocation) is None or invocation == "0" * 32:
+        return None
+    # Match the trusted journal metadata for this exact systemd invocation,
+    # not a previous attempt for the same target or arbitrary free-form text.
+    try:
+        result = run(
+            ["journalctl", "--no-pager", "--quiet", "--output=cat", "--lines=2",
+             "--grep=^" + _NATURAL_DRAIN_BLOCKER_LINE + "$",
+             "_SYSTEMD_UNIT=" + unit_name(request),
+             "_SYSTEMD_INVOCATION_ID=" + invocation],
+            capture_output=True, text=True, timeout=12, check=False,
+        )
+        if (result.returncode == 0
+                and result.stdout.splitlines() == [_NATURAL_DRAIN_BLOCKER_LINE]):
+            return "NATURAL_DRAIN_INCOMPLETE"
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return None
 
 
 def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subprocess.run) -> dict:
@@ -138,7 +167,13 @@ def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subpr
                     pass
             else:
                 postcheck = "NOT_APPLICABLE"
-        return dict(unknown, state=state, result=result, exit_code=code, postcheck=postcheck)
+        outcome = dict(unknown, state=state, result=result, exit_code=code, postcheck=postcheck)
+        if (state == "FAILED" and result == "exit-code" and code == 2
+                and action in ("update", "update-and-start")):
+            blocker = _diagnostic_drain_blocker(request, fields, run=run)
+            if blocker is not None:
+                outcome["blocker_code"] = blocker
+        return outcome
     except Exception:
         return unknown
 

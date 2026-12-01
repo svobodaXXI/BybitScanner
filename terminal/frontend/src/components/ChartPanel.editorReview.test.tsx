@@ -387,12 +387,12 @@ it("records rejection separately without publishing edited geometry or an altern
 it("shows proven MIRROR origin without changing the original review pattern", () => {
   render(<ChartPanel candles={[]} tickSize={null} editorMode
     signalIdentity="mirror-origin:abc" originalPattern="MIRROR"
-    originalMirrorOriginLabel="Зеркальные уровни"
+    originalMirrorOriginLabel="Горизонтальный зеркальный уровень"
     originalMirrorRoleLabel="Смена роли не подтверждена"
     snapshotRevision={"a".repeat(64)} barsSha256={"b".repeat(64)} />);
   const select = screen.getByRole("combobox", { name: "Правильный паттерн" });
   expect(select).toHaveValue("MIRROR");
-  expect(screen.getByLabelText("Название исходного сигнала")).toHaveTextContent("Зеркальные уровни · Смена роли не подтверждена");
+  expect(screen.getByLabelText("Название исходного сигнала")).toHaveTextContent("Горизонтальный зеркальный уровень · Смена роли не подтверждена");
 });
 
 

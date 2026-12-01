@@ -28,7 +28,7 @@ def test_caption_origin_is_independent_of_retest_and_slope():
     row = {"symbol": "OGUSDT", "timeframe": "5",
            "level": {"source": "swing_zone"}}
     assert mirror_caption(row, "breakout") == (
-        "🪞 OGUSDT · 5m\nЗеркальные уровни\nСмена роли не подтверждена"
+        "🪞 OGUSDT · 5m\nГоризонтальный зеркальный уровень\nСмена роли не подтверждена"
     )
     row["level"] = {"source": "pattern_boundary", "pattern": "Rising Wedge",
                     "boundary": {"slope_per_ms": 0}}

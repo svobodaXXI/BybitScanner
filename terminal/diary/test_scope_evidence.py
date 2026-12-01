@@ -264,3 +264,35 @@ def test_box_exit_conflicting_manual_command_blocks_attribution(tmp_path):
     con.close()
     with pytest.raises(StatisticsScopeError, match="conflicting_robot_execution_ownership"):
         load_order_origins_read_only(db, account_id="paper")
+
+
+@pytest.mark.parametrize("conflict", ["duplicate", "foreign", "unknown", "already_robot"])
+def test_wedge_exit_claim_conflict_fails_closed(tmp_path, monkeypatch, conflict):
+    from terminal.application import robot_manual_close_proof
+    from terminal.domain.models import Category, ExecutionDedupKey, ExecutionId, TradingAccountId
+
+    db = tmp_path / "source.sqlite3"
+    con = make_source(db)
+    con.executescript("""
+        CREATE TABLE robot_candidates (candidate_id TEXT);
+        CREATE TABLE robot_trades (trade_id TEXT, trading_account_id TEXT,
+            pattern TEXT, exit_time_ms INTEGER, exit_reason TEXT);
+        INSERT INTO robot_trades VALUES ('t1','paper','Falling Wedge',1000,'STOP');
+        INSERT INTO robot_trades VALUES ('t2','paper','Falling Wedge',2000,'TAKE');
+        INSERT INTO executions VALUES ('paper','linear','partial','order-p');
+        INSERT INTO executions VALUES ('paper','linear','robot','order-r');
+        INSERT INTO trading_commands VALUES ('cmd-p','paper','order-p','terminal_manual','manual');
+        INSERT INTO trading_commands VALUES ('cmd-r','paper','order-r','robot','robot');
+    """)
+    con.commit()
+    con.close()
+    key = ExecutionDedupKey(
+        TradingAccountId("bybit-main" if conflict == "foreign" else "paper"),
+        Category.LINEAR,
+        ExecutionId({"unknown": "missing", "already_robot": "robot"}.get(conflict, "partial")),
+    )
+    def prove(reader, trade_id):
+        return (key,) if trade_id == "t1" or conflict == "duplicate" else ()
+    monkeypatch.setattr(robot_manual_close_proof, "load_historical_robot_wedge_exit_execution_keys", prove)
+    with pytest.raises(StatisticsScopeError, match="robot_exit_execution_ownership"):
+        load_order_origins_read_only(db, account_id="paper")

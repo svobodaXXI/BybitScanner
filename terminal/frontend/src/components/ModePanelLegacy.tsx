@@ -171,7 +171,7 @@ export function ModePanel({
   const tradingInputFocus = useTradingNumericInputFocusPolicy();
   const [executionStatus, setExecutionStatus] = useState("");
   const marketBlocked = marketControlFeedback(mutationsAllowed, liveMarketAllowed, accountWorkspaceProjection);
-  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [closeConfirmKey, setCloseConfirmKey] = useState<string | null>(null);
   const [openPositionsVisible, setOpenPositionsVisible] = useState(
     () => new URLSearchParams(window.location.search).get("view") === "positions",
   );
@@ -213,6 +213,18 @@ export function ModePanel({
   const [positionSide, setPositionSide] = useState<PaperState["position_side"]>("Flat");
   const [positionSymbol, setPositionSymbol] = useState("");
   const [positionAverageEntry, setPositionAverageEntry] = useState<number | null>(null);
+  // A Full Close confirmation belongs to the displayed position and exact account session.
+  // Never reuse it for another symbol, mode, account or direction.
+  const closeAuthorityKey = mode === "TERMINAL" && (mutationsAllowed || liveFullCloseAllowed)
+    && positionSymbol === symbol && positionSide !== "Flat"
+    ? JSON.stringify([mode, accountWorkspaceProjection?.provider ?? "PAPER",
+        accountWorkspaceProjection?.account_id, accountWorkspaceProjection?.session_generation,
+        symbol, positionSide])
+    : null;
+  const currentCloseAuthority = useRef({ key: closeAuthorityKey, confirmation: closeConfirmKey });
+  currentCloseAuthority.current = { key: closeAuthorityKey, confirmation: closeConfirmKey };
+  const closeConfirmOpen = closeConfirmKey !== null && closeConfirmKey === closeAuthorityKey;
+  useEffect(() => { setCloseConfirmKey(null); }, [closeAuthorityKey]);
   const [holdTooltip, setHoldTooltip] = useState<string | null>(null);
   const holdTooltipTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const limitDrafts =
@@ -241,7 +253,7 @@ export function ModePanel({
   useEffect(() => {
     paperFullCloseSubmissionController.current.clear();
     liveFullCloseSubmissionController.current.clear();
-    setCloseConfirmOpen(false);
+    setCloseConfirmKey(null);
   }, [
     accountWorkspaceProjection?.account_id,
     accountWorkspaceProjection?.provider,
@@ -624,6 +636,12 @@ export function ModePanel({
   };
 
   const submitFullClose = async () => {
+    const current = currentCloseAuthority.current;
+    if (closeConfirmKey === null || closeConfirmKey !== current.key
+      || closeConfirmKey !== current.confirmation) {
+      setExecutionStatus("Full Close unavailable: confirmation scope changed");
+      return;
+    }
     if (liveFullCloseAllowed) {
       try {
         const result = await liveFullCloseSubmissionController.current.submit(
@@ -906,8 +924,11 @@ export function ModePanel({
                 {positionSide !== "Flat" ? (
                   <TradingControlButton
                     className={`paper-wv-close ${positionSide.toLowerCase()}`}
-                    disabled={!mutationsAllowed && !liveFullCloseAllowed}
-                    onTap={() => setCloseConfirmOpen(true)}
+                    disabled={closeAuthorityKey === null}
+                    onTap={() => {
+                      if (closeAuthorityKey !== null && currentCloseAuthority.current.key === closeAuthorityKey)
+                        setCloseConfirmKey(closeAuthorityKey);
+                    }}
                     type="button"
                     aria-label={"Закрыть позицию"}
                     title={"Закрыть позицию"}
@@ -1266,7 +1287,7 @@ export function ModePanel({
               className="paper-close-confirm-backdrop"
               role="presentation"
               onPointerDown={(event) =>
-                dismissPopupFromBackdrop(event, () => setCloseConfirmOpen(false))
+                dismissPopupFromBackdrop(event, () => setCloseConfirmKey(null))
               }
             >
               <section
@@ -1280,7 +1301,7 @@ export function ModePanel({
                 <strong>{"Закрыть позицию?"}</strong>
 
                 <span>
-                  {positionSide === "Long"
+                  {symbol} {"·"} {positionSide === "Long"
                     ? "LONG"
                     : positionSide === "Short"
                       ? "SHORT"
@@ -1298,7 +1319,7 @@ export function ModePanel({
                     }
                     onTap={async () => {
                       await submitFullClose();
-                      setCloseConfirmOpen(false);
+                      setCloseConfirmKey((current) => current === closeConfirmKey ? null : current);
                     }}
                   >
                     {"ЗАКРЫТЬ ПОЗИЦИЮ"}
@@ -1308,7 +1329,7 @@ export function ModePanel({
                     type="button"
                     className="paper-close-confirm-cancel"
                     disabled={pendingActions.has("FULL_CLOSE")}
-                    onTap={() => setCloseConfirmOpen(false)}
+                    onTap={() => setCloseConfirmKey(null)}
                   >
                     {"НЕ ЗАКРЫВАТЬ"}
                   </TradingControlButton>

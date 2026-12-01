@@ -85,6 +85,9 @@ class RobotAutoAdmissionFacts:
     # The concrete parent identity is revalidated by the canonical admission
     # boundary and by the Robot monitor before any Box order can exist.
     linked_mirror_parent_candidate_id: str | None = None
+    # Audit only: a classified refusal of the existing reentry proposal.
+    # Old decisions and other outcomes keep their original facts encoding.
+    reentry_blocker: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +271,9 @@ def record_auto_decision(
         )
     )
     decision_id = "auto-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    audit_facts = asdict(facts)
+    if facts.reentry_blocker is None:
+        audit_facts.pop("reentry_blocker")
     record = RobotAutoDecisionRecord(
         decision_id=decision_id,
         trading_account_id=trading_account_id,
@@ -283,6 +289,6 @@ def record_auto_decision(
         reason_code=result.reason_code,
         evaluated_at_ms=evaluated_at_ms,
         resulting_candidate_id=resulting_candidate_id,
-        facts_json=json.dumps(asdict(facts), sort_keys=True, separators=(",", ":")),
+        facts_json=json.dumps(audit_facts, sort_keys=True, separators=(",", ":")),
     )
     return store.append_robot_auto_decision(record)

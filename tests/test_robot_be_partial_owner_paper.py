@@ -182,6 +182,32 @@ def _assert_historical_autonomous_exit_keys(case, expected):
             case.assertEqual(load_historical_robot_wedge_exit_execution_keys(
                 reader, "missing-trade",
             ), ())
+        # The actual Diary reader must classify those same immutable fills
+        # as Robot-owned while leaving ordinary owner Market closes manual.
+        from terminal.diary.scope_evidence import load_order_origins_from_connection
+        from terminal.domain.models import Origin
+        actions = {}
+        origins = load_order_origins_from_connection(
+            connection, account_id="paper", verified_exit_actions=actions,
+        )
+        expected_actions = ["WEDGE_PARTIAL"] if expected else []
+        if expected and reader.get_robot_trade(case.trade_id).exit_reason == "CATAPULT_FULL":
+            expected_actions = (["WEDGE_PARTIAL", "CATAPULT_REMAINDER"] if len(expected) == 2
+                                else ["CATAPULT_FULL"])
+        case.assertEqual(actions, dict(zip(expected, expected_actions)))
+        for key in expected:
+            case.assertIs(origins[key], Origin.ROBOT)
+        manual_fills = connection.execute(
+            """SELECT e.exec_id FROM executions e JOIN trading_commands c
+               ON c.trading_account_id=e.trading_account_id AND c.exchange_order_id=e.order_id
+               WHERE e.trading_account_id='paper' AND c.origin='terminal_manual'
+                 AND c.controller='manual'"""
+        ).fetchall()
+        expected_ids = {key.exec_id.value for key in expected}
+        for row in manual_fills:
+            if row["exec_id"] not in expected_ids:
+                key = next(k for k in origins if k.exec_id.value == row["exec_id"])
+                case.assertIs(origins[key], Origin.TERMINAL_MANUAL)
         connection.rollback()
     finally:
         connection.close()
@@ -917,6 +943,36 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.assertEqual(repeated.status, CommandResultStatus.COMPLETED)
             self.assertEqual(len(self.runtime.store.load_executions()), before + 1)
 
+        from tests.test_robot_paper_acceptance import _event_book
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+        from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+
+        # The public receipt is deliberately ordinary +2R only; the journal
+        # must nevertheless preserve the actual applied fee-aware STOP.
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+        with patch("time.time", return_value=(clock_ms + 1000) / 1000):
+            crossing = _event_book(
+                self.symbol.value, bid=protected.stop_loss - Decimal("0.5"),
+                ask=protected.stop_loss,
+            )
+            result = self.runtime.evaluate_robot_protection_crossing(
+                self.symbol.value, crossing, event_id="fade-then-native-stop",
+                received_at_ms=crossing.received_at_ms,
+            )
+        self.assertEqual(result.status, "RESOLVED")
+        trade = self.runtime.store.get_robot_trade(self.trade_id)
+        self.assertEqual(trade.exit_reason, "STOP")
+        fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(fills), before + 2)
+        snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        proof = snapshot.robot_be_stops[fills[1].dedup_key]
+        self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
+        self.assertEqual(Decimal(proof["previous_stop"]), self.fixture_stop)
+        self.assertEqual(Decimal(proof["stop_price"]), protected.stop_loss)
+        self.assertLessEqual(fills[1].exchange_timestamp_ms, proof["occurred_at_ms"])
+        self.assertLessEqual(proof["occurred_at_ms"], trade.exit_time_ms)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+
     def test_fade_partial_then_manual_close_all(self):
         from unittest.mock import patch
 
@@ -1272,21 +1328,30 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         last STOP event. Repeat event/restart must not double-book economics.
         """
         from tests.test_robot_paper_acceptance import _event_book
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "NONE")
 
         before = len(self.runtime.store.load_executions())
         self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
         reconcile = self.runtime._robot_wedge_be_reconcile_partial(
             self.candidate_id,
             book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
             worst_case_slippage_ticks=2,
         )
         self.assertEqual(reconcile.status, CommandResultStatus.COMPLETED)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "CONFIRMED")
         protection = self.runtime.store.get_protection_projection(self.key)
         self.assertGreater(protection.stop_loss, Decimal("64000"))
         stop_bid = protection.stop_loss - Decimal("0.5")
         crossing = _event_book(
             self.symbol.value, bid=stop_bid, ask=protection.stop_loss,
         )
+        # Force the actual fill to occur after the triggering quote rather
+        # than depending on both operations landing in the same millisecond.
+        executed_at_ms = crossing.received_at_ms + 10
+        self.runtime._market_executor.clock_ms = lambda: executed_at_ms
         result = self.runtime.evaluate_robot_protection_crossing(
             self.symbol.value, crossing,
             event_id="partial-then-native-stop",
@@ -1296,14 +1361,25 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(result.status, "RESOLVED")
         trade = self.runtime.store.get_robot_trade(self.trade_id)
         self.assertEqual(trade.exit_reason, "STOP")
-        self.assertIsNotNone(trade.exit_time_ms)
+        self.assertEqual(trade.exit_time_ms, executed_at_ms)
+        self.assertEqual(trade.updated_at_ms, executed_at_ms)
+        self.assertEqual(result.updated_at_ms, executed_at_ms)
         position = self.runtime.store.get_position_projection(self.key)
         self.assertEqual(position.quantity.value, Decimal("0"))
         self.assertEqual(position.side.value, "Flat")
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "CONFIRMED")
         fills = self.runtime.store.load_executions_for_symbol(
             self.account, self.symbol,
         )
         self.assertEqual(len(fills), before + 2)
+        from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+        snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        proof = snapshot.robot_be_stops[fills[1].dedup_key]
+        self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
+        self.assertEqual(Decimal(proof["stop_price"]), protection.stop_loss)
+        self.assertEqual(Decimal(proof["previous_stop"]), self.fixture_stop)
+        self.assertLessEqual(fills[1].exchange_timestamp_ms, proof["occurred_at_ms"])
+        self.assertLessEqual(proof["occurred_at_ms"], trade.exit_time_ms)
         self.assertEqual(
             sum((f.quantity.value for f in fills[1:]), Decimal("0")),
             self.initial,
@@ -1332,6 +1408,37 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             )),
             before + 2,
         )
+
+    def test_be_evidence_write_failure_never_undoes_or_replays_stop(self):
+        from unittest.mock import patch
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        save = self.runtime.store.save_robot_candidate_state
+
+        def fail_only_outcome(*args, **kwargs):
+            execution = kwargs["robot_state"]["execution"]
+            if "applied" in execution.get("wedge_be_stop_intent", {}):
+                raise RuntimeError("isolated evidence persistence failure")
+            return save(*args, **kwargs)
+
+        with patch.object(self.runtime.store, "save_robot_candidate_state", side_effect=fail_only_outcome):
+            result = self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id, book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                worst_case_slippage_ticks=2,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        protected = self.runtime.store.get_protection_projection(self.key)
+        self.assertGreater(protected.stop_loss, self.fixture_stop)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+        with patch.object(self.runtime, "_robot_amend_stop", side_effect=AssertionError("never replay STOP")):
+            result = self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id, book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                worst_case_slippage_ticks=2,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protected)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
 
     def test_partial_unproven_stops_at_existing_protection_obligation(self):
         """An unknown/foreign partial cannot authorize remainder STOP dispatch."""

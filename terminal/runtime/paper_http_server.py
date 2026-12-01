@@ -3190,6 +3190,21 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             self._json_response(200, {"ok": True, **diagnostics})
             return
 
+        if parsed.path == "/api/robot/wedge-breakeven-evidence":
+            # Fixed redacted proof on the existing local backend; run the
+            # bounded query-only read outside the serialized trading owner.
+            from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+            try:
+                build_sha = self.server.runtime.call(
+                    lambda runtime: runtime.live_limit_acceptance_diagnostics()["build_sha"]
+                )
+                result = read_wedge_breakeven_evidence(self.server.diary_source_db_path)
+            except Exception:
+                self._json_response(503, {"ok": False, "error": "breakeven_evidence_unavailable"})
+                return
+            self._json_response(200, {"ok": True, "build_sha": build_sha, "result": result})
+            return
+
         if parsed.path == "/api/robot/protection-health":
             try:
                 health = self.server.robot_protection_coverage.health()

@@ -5403,3 +5403,102 @@ def test_legacy_no_explicit_impulse_configuration_retains_existing_default(monke
     from tools import flat_paper_recovery_transition as proof
     monkeypatch.setattr(proof, "_service_pid", lambda: pytest.fail("no new opt-in"))
     assert m._impulse_preset_blocker({}, "a" * 40) is None
+
+
+@pytest.mark.parametrize("flag,requires_early", [
+    ("_BOX_IMPULSE", False),
+    ("_BOX_LIQUIDATION", False),
+    ("_WEDGE_REMAINDER", True),
+])
+def test_new_release_preset_requires_existing_sources(flag, requires_early):
+    from tools import paper_maintenance as m
+
+    key = getattr(m, flag)
+    flow, early = m._IMPULSE_PRESET_KEYS
+    assert "preset_invalid" in m._impulse_preset_configuration_blocker({key: "1"})
+    env = {key: "1", flow: "1"}
+    assert "preset_invalid" in m._impulse_preset_configuration_blocker(env)
+    env[early if requires_early else m._BOX_CAPTURE] = "1"
+    assert m._impulse_preset_configuration_blocker(env) is None
+    env[key] = "0"
+    assert m._impulse_preset_configuration_blocker(env) is None
+    env[key] = "yes"
+    assert "preset_invalid" in m._impulse_preset_configuration_blocker(env)
+
+
+@pytest.mark.parametrize("flag", ["_BOX_IMPULSE", "_BOX_LIQUIDATION", "_WEDGE_REMAINDER", "_BOX_CAPTURE"])
+@pytest.mark.parametrize("configured,loaded", [("1", "1"), ("1", "0"), ("0", "1")])
+def test_new_release_preset_matches_loaded_process(monkeypatch, flag, configured, loaded):
+    from tools import paper_maintenance as m
+    from tools import flat_paper_recovery_transition as proof
+
+    target = "a" * 40
+    key = getattr(m, flag)
+    env = dict.fromkeys(m._IMPULSE_PRESET_KEYS, "1")
+    env[m._BOX_CAPTURE] = "1"
+    env[key] = configured
+    process = dict(env, BYBITSCANNER_BUILD_SHA=target)
+    process[key] = loaded
+    monkeypatch.setattr(proof, "_service_pid", lambda: 101)
+    monkeypatch.setattr(proof, "_process_start_token", lambda _pid: "123")
+    monkeypatch.setattr(proof, "_has_exact_local_listener", lambda _pid: True)
+    monkeypatch.setattr(m, "_read_impulse_process_env", lambda _pid: process)
+    result = m._impulse_preset_blocker(env, target)
+    if configured == loaded:
+        assert result is None
+    else:
+        assert "preset_not_loaded" in result
+
+
+def test_new_release_preset_process_reader_allowlist(monkeypatch):
+    from tools import paper_maintenance as m
+    from pathlib import Path
+
+    flags = dict.fromkeys(m._RELEASE_PRESET_KEYS, "1")
+    raw = "\0".join(f"{key}={value}" for key, value in flags.items())
+    raw += "\0SECRET_TOKEN=DO_NOT_EXPORT\0"
+    monkeypatch.setattr(Path, "read_bytes", lambda _path: raw.encode("ascii"))
+    assert m._read_impulse_process_env(101) == flags
+
+
+def test_release_unit_defaults_preserve_explicit_owner_settings(tmp_path):
+    from pathlib import Path
+    from tools import paper_maintenance as m
+
+    source = Path(m.__file__).resolve().parents[1]
+    flow, early = m._IMPULSE_PRESET_KEYS
+    saved = {flow: "1", early: "1", m._BOX_CAPTURE: "1",
+             "UNRELATED_SETTING": "unchanged"}
+    expected = dict(saved, **{m._BOX_IMPULSE: "1", m._BOX_LIQUIDATION: "1",
+                              m._WEDGE_REMAINDER: "1"})
+    assert m._release_preset_environment(source, saved) == expected
+    assert m._impulse_preset_configuration_blocker(expected) is None
+    explicit = dict(saved, **{m._BOX_IMPULSE: "0", m._BOX_LIQUIDATION: "0"})
+    resolved = m._release_preset_environment(source, explicit)
+    assert resolved[m._BOX_IMPULSE] == resolved[m._BOX_LIQUIDATION] == "0"
+    assert resolved[m._WEDGE_REMAINDER] == "1"
+    assert saved == {flow: "1", early: "1", m._BOX_CAPTURE: "1",
+                     "UNRELATED_SETTING": "unchanged"}
+    # Legacy release / test tree must not inherit newer defaults.
+    assert m._release_preset_environment(tmp_path, saved) == saved
+
+
+def test_release_unit_defaults_do_not_manufacture_missing_sources():
+    from pathlib import Path
+    from tools import paper_maintenance as m
+
+    source = Path(m.__file__).resolve().parents[1]
+    effective = m._release_preset_environment(source, {})
+    assert effective == dict.fromkeys(
+        (m._BOX_IMPULSE, m._BOX_LIQUIDATION, m._WEDGE_REMAINDER), "1")
+    assert "preset_invalid" in m._impulse_preset_configuration_blocker(effective)
+
+
+def test_release_unit_defaults_reject_ambiguous_declaration(tmp_path):
+    from tools import paper_maintenance as m
+
+    unit = tmp_path / "deploy/systemd/bybitscanner-paper-backend.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"[Service]\nEnvironment={m._BOX_IMPULSE}=1\nEnvironment={m._BOX_IMPULSE}=0\n")
+    with pytest.raises(ValueError, match="declaration unproven"):
+        m._release_preset_environment(tmp_path, {})

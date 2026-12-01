@@ -229,3 +229,79 @@ class MirrorOriginalEnrichmentTests(unittest.TestCase):
             with self.assertRaises(LocalEpisodeConflict):
                 store_episode(directory, json.dumps(later).encode(), trusted_mirror_enrichment=True)
             self.assertEqual(recover_release_episode(here, episode), enriched)
+
+
+class RobotExitActionEnrichmentTests(unittest.TestCase):
+    def test_only_authenticated_identical_facts_gain_immutable_exit_labels(self):
+        old, _ = _box_documents()
+        old["execution_allocations"] = [
+            {"execution_id": "entry", "order_id": "entry-order",
+             "controller": "ROBOT", "allocation_role": "OPEN", "allocated_quantity": "2"},
+            {"execution_id": "partial", "order_id": "partial-order",
+             "controller": "ROBOT", "allocation_role": "REDUCE", "allocated_quantity": "1",
+             "occurred_at_ms": 1500},
+            {"execution_id": "exit", "order_id": "exit-order",
+             "controller": "ROBOT", "allocation_role": "CLOSE", "allocated_quantity": "1"},
+        ]
+        new = dict(old, source_revision=6, robot_exit_actions=[
+            {"execution_id": "partial", "order_id": "partial-order", "action": "WEDGE_PARTIAL"},
+            {"execution_id": "exit", "order_id": "exit-order", "action": "CATAPULT_REMAINDER"},
+        ])
+        eid = old["trade_episode_id"]
+        raw, enriched = json.dumps(old).encode(), json.dumps(new).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp)
+            archive = release_archive_root(here)
+            store_episode(archive, raw)
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(archive, enriched)
+            for change in ("pnl", "ownership", "foreign", "role", "duplicate"):
+                bad = deepcopy(new)
+                if change == "pnl":
+                    bad["pnl_usdt"] = "9"
+                elif change == "ownership":
+                    bad["execution_allocations"][1]["controller"] = "MANUAL"
+                elif change == "foreign":
+                    bad["robot_exit_actions"][0]["order_id"] = "other"
+                elif change == "role":
+                    bad["robot_exit_actions"][0]["action"] = "CATAPULT_FULL"
+                else:
+                    bad["robot_exit_actions"].append(bad["robot_exit_actions"][0])
+                with self.assertRaises(LocalEpisodeConflict):
+                    store_episode(archive, json.dumps(bad).encode(),
+                                  trusted_exit_action_enrichment=True)
+            self.assertEqual(store_episode(archive, enriched,
+                                           trusted_exit_action_enrichment=True), eid)
+            self.assertEqual((archive / (eid + ".json")).read_bytes(), raw)
+            self.assertEqual(recover_release_episode(here, eid), enriched)
+            changed = deepcopy(new)
+            changed["robot_exit_actions"][1]["action"] = "CATAPULT_FULL"
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(archive, json.dumps(changed).encode(),
+                              trusted_exit_action_enrichment=True)
+            self.assertEqual(recover_release_episode(here, eid), enriched)
+            stop = dict(new, source_revision=7, robot_breakeven_stop={
+                "action_id": "robot-be-stop-" + "a" * 32,
+                "partial_execution_id": "partial", "occurred_at_ms": 1600,
+                "previous_stop": "98", "stop_price": "100",
+            })
+            for patch in ({"occurred_at_ms": 1499}, {"occurred_at_ms": 2001},
+                          {"partial_execution_id": "exit"}, {"stop_price": "97"}):
+                bad = deepcopy(stop)
+                bad["robot_breakeven_stop"].update(patch)
+                with self.assertRaises(LocalEpisodeConflict):
+                    store_episode(archive, json.dumps(bad).encode(),
+                                  trusted_exit_action_enrichment=True)
+            stop_raw = json.dumps(stop).encode()
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(archive, stop_raw)
+            store_episode(archive, stop_raw, trusted_exit_action_enrichment=True)
+            self.assertEqual((archive / (eid + ".json")).read_bytes(), raw)
+            self.assertEqual((archive / (eid + ".exit-actions.json")).read_bytes(), enriched)
+            self.assertEqual(recover_release_episode(here, eid), stop_raw)
+            changed = deepcopy(stop)
+            changed["robot_breakeven_stop"]["stop_price"] = "101"
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(archive, json.dumps(changed).encode(),
+                              trusted_exit_action_enrichment=True)
+            self.assertEqual(recover_release_episode(here, eid), stop_raw)

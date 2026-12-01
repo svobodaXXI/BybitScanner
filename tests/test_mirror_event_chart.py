@@ -45,14 +45,14 @@ def test_mirror_subtype_uses_canonical_detector_source_not_horizontal_appearance
         "Граница паттерна · IKIGAI_BOX"
     )
     assert mirror_subtype(SOURCE_SWING_ZONE, None, "breakout") == (
-        "Зеркальные уровни\nСмена роли не подтверждена"
+        "Горизонтальный зеркальный уровень\nСмена роли не подтверждена"
     )
     assert mirror_subtype(SOURCE_SWING_ZONE, None, "first_retest") == (
-        "Зеркальные уровни\nСмена роли не подтверждена"
+        "Горизонтальный зеркальный уровень\nСмена роли не подтверждена"
     )
     assert mirror_subtype(
         SOURCE_SWING_ZONE, None, "first_retest", retest_confirmed=True
-    ) == "Зеркальные уровни\nСмена роли подтверждена"
+    ) == "Горизонтальный зеркальный уровень\nСмена роли подтверждена"
     assert mirror_subtype(None, None, "breakout") == "Источник не подтверждён"
 
 
@@ -66,7 +66,7 @@ def test_mirror_card_shows_source_not_merged_alias_or_visual_line():
     }
     card = mirror_caption(row, "breakout")
     assert "Граница паттерна · Triangle Compression" in card
-    assert "Зеркальные уровни" not in card
+    assert "Горизонтальный зеркальный уровень" not in card
 
 
 def test_frozen_mirror_card_uses_same_original_provenance_as_chart():
@@ -175,7 +175,7 @@ def test_initial_mirror_card_is_concise_and_provenance_driven():
         "status": "UNTESTED",
     }, "breakout") == (
         "🪞 TESTUSDT · 5m\n"
-        "Зеркальные уровни\nСмена роли не подтверждена"
+        "Горизонтальный зеркальный уровень\nСмена роли не подтверждена"
     )
 
 

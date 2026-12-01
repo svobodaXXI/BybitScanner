@@ -294,6 +294,14 @@ def evaluate_candidate_pair(
             "early_multicandle_boundary_excursion"
         )
 
+    # A rejected countertrend start may attest an existing same-episode
+    # hull replacement, but cannot become an admitted candidate. Record
+    # its pre-rejection mode under the same early-excursion rule.
+    if anchor_sequence.get("countertrend_start_witness") is not None:
+        pair_metrics["countertrend_comparison_mode"] = (
+            "CANONICAL" if early_outside_run < 3 else "EXPLORATORY"
+        )
+
     upper_envelope = (
         envelope_metrics.get("upper", {})
         if envelope_metrics

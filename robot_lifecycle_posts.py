@@ -186,7 +186,7 @@ def format_lifecycle_caption(event: LifecycleEvent, view: PositionView) -> str:
             timeframe = view.mirror_timeframe or str(view.chart_candle_minutes)
             origin, role = mirror_labels
             return "\n".join(part for part in (
-                f"🪞 {view.symbol} · {timeframe}m", origin, role, phase,
+                f"🪞 {phase}", f"{view.symbol} · {timeframe}m", origin, role,
             ) if part)[:CAPTION_LIMIT]
         return f"🪞 {phase}\n\n{format_position_card(view)}"[:CAPTION_LIMIT]
     return f"{ROBOT_EMOJI} {phase}\n\n{format_position_card(view)}"[:CAPTION_LIMIT]

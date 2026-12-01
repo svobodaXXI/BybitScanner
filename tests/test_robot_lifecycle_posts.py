@@ -271,7 +271,9 @@ class LifecycleCaptionTests(unittest.TestCase):
         )
         opened = LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1)
         self.assertEqual(format_lifecycle_caption(opened, view),
-            "🪞 SAGAUSDT · 5m\nЗеркальные уровни\nСмена роли не подтверждена\nПовторный перезаход №1")
+            "🪞 Повторный перезаход №1\nSAGAUSDT · 5m\nГоризонтальный зеркальный уровень\nСмена роли не подтверждена")
+        self.assertEqual(format_lifecycle_caption(opened, replace(view, reentry_attempt_index=None)),
+            "🪞 Сделка открыта\nSAGAUSDT · 5m\nГоризонтальный зеркальный уровень\nСмена роли не подтверждена")
         closed = LifecycleEvent(EVENT_CLOSED, "t1", "SAGAUSDT", 2, "STOP")
         closed_view = replace(
             view, is_open=False, fees_usdt=Decimal("0.0277"),
@@ -284,19 +286,19 @@ class LifecycleCaptionTests(unittest.TestCase):
         closed_caption = format_lifecycle_caption(closed, closed_view)
         self.assertIn("Сделка закрыта · по стопу", closed_caption)
         self.assertIn(
-            "SAGAUSDT · SHORT\nЗеркальные уровни\n"
+            "SAGAUSDT · SHORT\nГоризонтальный зеркальный уровень\n"
             "Итог: -0.5277 USDT (-20.78%) (комиссия: 0.0277 USDT)",
             closed_caption,
         )
         self.assertNotIn("Статус: закрыта", closed_caption)
         self.assertIn("Смена роли не подтверждена", closed_caption)
-        self.assertEqual(closed_caption.count("Зеркальные уровни"), 1)
+        self.assertEqual(closed_caption.count("Горизонтальный зеркальный уровень"), 1)
         self.assertIn("Смена роли подтверждена", format_lifecycle_caption(opened,
             replace(view, mirror_retest_confirmed=True)))
-        self.assertIn("Паттерн: Зеркальные уровни", format_position_card(view))
+        self.assertIn("Паттерн: Горизонтальный зеркальный уровень", format_position_card(view))
         unknown = replace(view, mirror_campaign=False)
         self.assertIn("Источник не подтверждён", format_lifecycle_caption(opened, unknown))
-        self.assertNotIn("Зеркальные уровни", format_position_card(unknown))
+        self.assertNotIn("Горизонтальный зеркальный уровень", format_position_card(unknown))
         pattern = replace(view, mirror_level_source="pattern_boundary",
                           mirror_pattern="Rising Wedge", mirror_retest_confirmed=False)
         self.assertIn("Граница паттерна · Rising Wedge", format_lifecycle_caption(opened, pattern))
@@ -428,13 +430,13 @@ class MirrorAttachmentClassificationTests(unittest.TestCase):
             self.assertFalse(not_attached.mirror_campaign)
             self.assertIsNone(not_attached.mirror_level_source)
             self.assertIsNone(not_attached.mirror_boundary)
-            self.assertNotIn("Зеркальные уровни", format_lifecycle_caption(
+            self.assertNotIn("Горизонтальный зеркальный уровень", format_lifecycle_caption(
                 LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1000), not_attached))
             metadata["decision"] = "ATTACHED"
             attached = load_position_view(store, "SAGAUSDT", trade_id="t1", now_ms=2000)
             self.assertTrue(attached.mirror_campaign)
             self.assertEqual(attached.mirror_level_source, "swing_zone")
-            self.assertIn("Зеркальные уровни", format_lifecycle_caption(
+            self.assertIn("Горизонтальный зеркальный уровень", format_lifecycle_caption(
                 LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1000), attached))
             metadata.pop("decision")
             absent = load_position_view(store, "SAGAUSDT", trade_id="t1", now_ms=2000)

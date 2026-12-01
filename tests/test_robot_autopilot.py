@@ -248,6 +248,61 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
                 ), got,
             )
 
+    def test_bounded_reentry_breakdown_shares_exact_sample_and_legacy_unknown(self):
+        from terminal.application.robot_autopilot import (
+            REASON_REENTRY_THESIS_UNPROVEN, RobotAutoAdmissionResult,
+        )
+        from unittest.mock import patch
+
+        store = self._shadow_store()
+        try:
+            store.update_robot_autopilot_state(
+                ACCOUNT, mode="PAPER_AUTO", expected_version=2, updated_at_ms=1200,
+            )
+            for idx, (at_ms, pattern, blocker) in enumerate((
+                (1999, "L-shape", "CAMPAIGN_ATTEMPTS_EXHAUSTED"),
+                (2000, "L-shape", "FROZEN_LINEAGE_UNPROVEN"),
+                (2100, "L-shape", "FROZEN_LINEAGE_UNPROVEN"),
+                (2200, "MIRROR", None),
+                (2250, "MIRROR", "unexpected error text"),
+                (2300, "MIRROR", "STOP_EXECUTION_UNPROVEN"),
+            )):
+                record_auto_decision(
+                    store, trading_account_id=ACCOUNT,
+                    candidate_ref=f"retry-{idx}", pattern=pattern,
+                    symbol=Symbol("TESTUSDT"), timeframe="5",
+                    source_identity=f"source-{idx}", snapshot_sha256=None,
+                    facts=eligible_facts(autopilot_mode="PAPER_AUTO", reentry_blocker=blocker),
+                    result=RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_REENTRY_THESIS_UNPROVEN),
+                    evaluated_at_ms=at_ms,
+                )
+            args = dict(since_ms=2000, until_ms=2300, limit=3)
+            baseline = store.summarize_recent_robot_auto_decisions(ACCOUNT, **args)
+            self.assertNotIn("reentry_breakdown", baseline)
+            with patch(
+                "terminal.persistence.sqlite_store._robot_auto_decision_from_row",
+                side_effect=AssertionError("unexpected full audit hydration"),
+            ):
+                detail = store.summarize_recent_robot_auto_decisions(
+                    ACCOUNT, **args, include_reentry_breakdown=True,
+                )
+            self.assertEqual(detail.pop("reentry_breakdown"), [
+                {"pattern": "L-shape", "blocker": "FROZEN_LINEAGE_UNPROVEN", "count": 1},
+                {"pattern": "MIRROR", "blocker": "UNKNOWN", "count": 2},
+            ])
+            self.assertEqual(detail, baseline)
+            self.assertIs(detail["truncated"], True)
+        finally:
+            store.close()
+        with SQLiteStore.open_reader(self.db) as reader:
+            full = reader.summarize_recent_robot_auto_decisions(
+                ACCOUNT, since_ms=2000, until_ms=2300,
+                include_reentry_breakdown=True,
+            )
+            self.assertIs(full["truncated"], False)
+            self.assertEqual(full["reentry_breakdown"][0]["count"], 2)
+            self.assertEqual(sum(r["count"] for r in full["reentry_breakdown"]), 4)
+
     def test_bounded_admission_summary_rejects_invalid_scope(self):
         with self._open() as store:
             for account, since, until, limit in (

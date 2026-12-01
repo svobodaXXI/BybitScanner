@@ -14,6 +14,8 @@ from .scoped_statistics_archive import StatisticsScopeError
 
 def load_order_origins_from_connection(
     connection: sqlite3.Connection, *, account_id: str,
+    verified_exit_actions: dict[ExecutionDedupKey, str] | None = None,
+    verified_be_stops: dict[ExecutionDedupKey, dict] | None = None,
 ) -> dict[ExecutionDedupKey, Origin]:
     """Use the CALLER'S read transaction, so fills and origins share one snapshot."""
     if not isinstance(account_id, str) or not account_id.strip() or account_id != account_id.strip():
@@ -175,6 +177,58 @@ def load_order_origins_from_connection(
                 if key in results and results[key] != Origin.ROBOT:
                     raise StatisticsScopeError("conflicting_robot_execution_ownership")
                 results[key] = Origin.ROBOT
+
+        # Autonomous Wedge Market reductions use the manual transport. Promote
+        # only immutable execution keys returned by the canonical historical
+        # owner proof, not an exit reason, ticker, quantity or command prefix.
+        if (account_id == "paper" and {"robot_trades", "robot_candidates"} <= tables
+                and Origin.TERMINAL_MANUAL in results.values()):
+            trade_columns = {row[1] for row in connection.execute("PRAGMA table_info(robot_trades)")}
+            if {"trade_id", "pattern", "exit_time_ms", "exit_reason"} <= trade_columns:
+                from terminal.application.robot_manual_close_proof import (
+                    load_historical_robot_wedge_exit_execution_keys,
+                )
+                from terminal.persistence.sqlite_store import SQLiteStore
+
+                database = next(row[2] for row in connection.execute("PRAGMA database_list")
+                                if row[1] == "main")
+                # Borrow the caller's connection; never open, migrate, commit
+                # or close the source database from this projection.
+                reader = SQLiteStore(connection, Path(database), 1000)
+                claims: dict[ExecutionDedupKey, str] = {}
+                for trade in connection.execute(
+                    """SELECT trade_id, exit_reason FROM robot_trades
+                       WHERE trading_account_id=? AND pattern IN ('Falling Wedge','Rising Wedge')
+                         AND exit_time_ms IS NOT NULL AND exit_reason IS NOT NULL""",
+                    (account_id,),
+                ).fetchall():
+                    keys = load_historical_robot_wedge_exit_execution_keys(reader, trade["trade_id"])
+                    for index, key in enumerate(keys):
+                        if key in claims:
+                            raise StatisticsScopeError("ambiguous_robot_exit_execution_ownership")
+                        if (len(observed.get(key, ())) != 1
+                                or results.get(key) is not Origin.TERMINAL_MANUAL
+                                or observed[key][0]["command_id"] is None):
+                            raise StatisticsScopeError("conflicting_robot_exit_execution_ownership")
+                        # Canonical proof returns the settled partial first,
+                        # then the fully proven catapult fill (if present).
+                        action = "WEDGE_PARTIAL"
+                        if trade["exit_reason"] == "CATAPULT_FULL" and index == len(keys) - 1:
+                            action = "CATAPULT_REMAINDER" if len(keys) == 2 else "CATAPULT_FULL"
+                        claims[key] = action
+                        if action == "WEDGE_PARTIAL" and verified_be_stops is not None:
+                            from terminal.application.robot_breakeven_evidence import (
+                                load_confirmed_historical_wedge_breakeven_stop,
+                            )
+                            stop = load_confirmed_historical_wedge_breakeven_stop(
+                                connection, reader, trade["trade_id"],
+                            )
+                            if stop is not None and stop["partial_execution_id"] == key.exec_id.value:
+                                verified_be_stops[key] = stop
+                for key in claims:
+                    results[key] = Origin.ROBOT
+                if verified_exit_actions is not None:
+                    verified_exit_actions.update(claims)
 
         return results
     except sqlite3.Error as exc:

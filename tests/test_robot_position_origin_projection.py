@@ -37,7 +37,7 @@ def test_selected_robot_position_exposes_exact_trade_origin_with_markers():
     view.mirror_pattern = None
     with patch("robot_position_view.load_position_view", return_value=view):
         horizontal = _robot_position_markers(runtime, "BTCUSDT", "robot-btc", 1000)
-    assert horizontal["origin"]["mirror_origin_label"] == "Зеркальные уровни"
+    assert horizontal["origin"]["mirror_origin_label"] == "Горизонтальный зеркальный уровень"
     assert horizontal["origin"]["mirror_role_label"] == "Смена роли не подтверждена"
     view.mirror_campaign = False
     view.pattern = "MIRROR"

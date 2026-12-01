@@ -125,18 +125,17 @@ class ManualMainTradeLedger:
 
 class ManualMainTrader:
     def __init__(self, accounts, ledger: ManualMainTradeLedger, *,
-                 enabled: bool = False, max_notional: Decimal = Decimal("0"),
+                 enabled: bool = False,
                  http_factory=None) -> None:
         self._accounts = accounts
         self._ledger = ledger
         self._enabled = enabled
-        self._ceiling = max_notional
         self._http_factory = http_factory
         self._lock = threading.RLock()
 
     @property
     def enabled(self) -> bool:
-        return self._enabled and self._ceiling.is_finite() and self._ceiling > 0
+        return self._enabled is True
 
     def can_trade(self, account_id: str) -> bool:
         if not self.enabled:
@@ -258,16 +257,6 @@ class ManualMainTrader:
         quantity = (Decimal(params["qty"]) / step).to_integral_value(
             rounding=ROUND_DOWN) * step
         _require(quantity >= minimum and quantity > 0, "main_quantity_below_minimum")
-        quote = api.get_tickers(category="linear", symbol=symbol)
-        _require(isinstance(quote, dict) and quote.get("retCode") == 0,
-                 "main_market_price_unavailable")
-        ticks = quote.get("result", {}).get("list", [])
-        _require(len(ticks) == 1 and ticks[0].get("symbol") == symbol,
-                 "main_market_price_ambiguous")
-        market = _positive(ticks[0].get("markPrice"), "main_market_price")
-        price = max(market, Decimal(params.get("price", "0")))
-        _require(quantity * price <= self._ceiling,
-                 "manual_main_notional_ceiling")
         return _number(quantity)
 
     @staticmethod
@@ -291,7 +280,6 @@ class ManualMainTrader:
             _require(isinstance(volume, dict) and volume.get("unit") == "usdt",
                      "main_requires_usdt_volume")
             notional = _positive(volume.get("amount"), "volume")
-            _require(notional <= self._ceiling, "manual_main_notional_ceiling")
             reference = _positive(data.get("sizing_reference_price"), "reference_price")
             # Exchange lot validation and final rejection remain authoritative.
             qty = notional / reference
@@ -301,8 +289,6 @@ class ManualMainTrader:
                     "orderLinkId": data["client_action_id"][:36]}
             if op == "limit":
                 price = _positive(data.get("limit_price"), "limit_price")
-                _require(qty * max(price, reference) <= self._ceiling,
-                         "manual_main_notional_ceiling")
                 args.update(price=_number(price), timeInForce="GTC")
             else:
                 args["slippageToleranceType"] = "Percent"
@@ -332,8 +318,7 @@ class ManualMainTrader:
             args = {**common, "orderId": order_id}
             if op == "limit/amend":
                 price = _positive(data.get("limit_price"), "limit_price")
-                remaining = _positive(str(owned[0].get("quantity")), "main_amend_quantity")
-                _require(price * remaining <= self._ceiling, "manual_main_notional_ceiling")
+                _positive(str(owned[0].get("quantity")), "main_amend_quantity")
                 args["price"] = _number(price)
                 # No implicit order-size increase.
                 _require(data.get("quantity") in (None, "", "0"), "main_amend_qty_unsupported")
