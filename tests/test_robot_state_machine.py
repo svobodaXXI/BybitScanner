@@ -295,7 +295,7 @@ class TriangleLifecycleTests(unittest.TestCase):
                 candidate = _candidate("Triangle Compression")
                 snapshot = candidate["signal_snapshot"]
                 original = deepcopy(snapshot)
-                state, _ = initialize_state(candidate)
+                state, _ = initialize_state(candidate, triangle_enabled=True)
                 self.assertIsNone(state["direction"])
                 state, event = process_closed_candle(snapshot, state,
                     _candle(101, high=101, low=93, close=96))
@@ -326,7 +326,7 @@ class TriangleLifecycleTests(unittest.TestCase):
     def test_triangle_rejects_gaps_bad_ohlc_and_inconsistent_geometry(self):
         candidate = _candidate("Triangle Compression")
         snapshot = candidate["signal_snapshot"]
-        state, _ = initialize_state(candidate)
+        state, _ = initialize_state(candidate, triangle_enabled=True)
         with self.assertRaisesRegex(RobotStateMachineError, "contiguous"):
             process_closed_candle(snapshot, state, _candle(102, high=101, low=93, close=99))
         with self.assertRaisesRegex(RobotStateMachineError, "OHLC"):
@@ -338,12 +338,56 @@ class TriangleLifecycleTests(unittest.TestCase):
         self.assertIsNone(expired["direction"])
         candidate["signal_snapshot"]["geometry"]["apex"]["index"] = 111
         with self.assertRaisesRegex(RobotStateMachineError, "apex differs"):
+            initialize_state(candidate, triangle_enabled=True)
+
+    def test_m5_handoff_skips_source_candle_constituents_and_rejects_tampering(self):
+        from robot_state_machine import initialize_triangle_from_m5
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+            project_latest_geometry_index,
+        )
+        candidate = _candidate("Triangle Compression")
+        candidate["timeframe"] = "5"
+        snapshot = candidate["signal_snapshot"]
+        source_ms = 1_800_000
+        snapshot["scanner_source_timeframe"] = "5"
+        snapshot["scanner_source_candle_time_ms"] = source_ms
+        snapshot["robot_handoff_ready"] = True
+        snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe="5",
+        )
+        snapshot["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
+            geometry_index=100, source_candle_time_ms=source_ms, timeframe="1",
+        )
+        original = deepcopy(snapshot)
+        state, _ = initialize_triangle_from_m5(candidate)
+        self.assertEqual(state["geometry_cursor"], 104)
+        self.assertIsNone(state["direction"])
+        state, event = process_closed_candle(snapshot, state,
+            _candle(104, high=105, low=95, close=104))
+        self.assertEqual(event, EVENT_IGNORED_STALE)
+        index = project_latest_geometry_index(
+            snapshot, latest_closed_candle_time_ms=source_ms + 300_000,
+        )
+        self.assertEqual(index, 105)
+        state, event = process_closed_candle(snapshot, state,
+            _candle(index, high=101, low=94, close=100))
+        self.assertEqual(event, EVENT_BREAKOUT)
+        self.assertEqual(state["direction"], "LONG")
+        self.assertEqual(snapshot, original)
+        snapshot["robot_geometry"]["upper_line"]["intercept"] += 1
+        with self.assertRaisesRegex(RobotStateMachineError, "differs from source"):
+            initialize_triangle_from_m5(candidate)
+
+    def test_legacy_triangle_initializer_remains_disabled(self):
+        candidate = _candidate("Triangle Compression")
+        with self.assertRaisesRegex(RobotStateMachineError, "unsupported Robot v0.1 pattern"):
             initialize_state(candidate)
 
     def test_triangle_direction_proof_cannot_be_flipped(self):
         candidate = _candidate("Triangle Compression")
         snapshot = candidate["signal_snapshot"]
-        state, _ = initialize_state(candidate)
+        state, _ = initialize_state(candidate, triangle_enabled=True)
         state, event = process_closed_candle(snapshot, state,
             _candle(101, high=101, low=95, close=100))
         self.assertEqual(event, EVENT_BREAKOUT)

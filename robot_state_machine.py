@@ -151,7 +151,7 @@ def boundary_price(
 
 
 def initialize_state(
-    candidate: Mapping[str, Any],
+    candidate: Mapping[str, Any], *, triangle_enabled: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Create lifecycle state for one approved immutable candidate."""
 
@@ -163,6 +163,11 @@ def initialize_state(
         raise RobotStateMachineError("Robot v0.1 breakout lifecycle requires 1m signal")
 
     snapshot = candidate.get("signal_snapshot")
+    if (isinstance(snapshot, Mapping) and snapshot.get("pattern") == TRIANGLE_PATTERN
+            and triangle_enabled is not True):
+        # Until the direction-bound Admission integration is complete,
+        # legacy runtime callers must continue rejecting Triangle candidates.
+        raise RobotStateMachineError("unsupported Robot v0.1 pattern: Triangle Compression")
     frozen = _snapshot_geometry(snapshot)
     current_index = frozen["current_index"]
 
@@ -182,6 +187,52 @@ def initialize_state(
         "retest_index": None,
         "last_event": last_event,
     }, last_event
+
+
+def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """Stage an M5 Triangle using the existing immutable affine M1 projection.
+
+    The native source candle was already closed at detection. Its four
+    remaining constituent M1 bars must not be replayed as a new breakout.
+    This pure adapter neither admits a candidate nor grants execution rights.
+    """
+    from scanner_geometry_cursor import (
+        ScannerGeometryCursorError, build_scanner_geometry_cursor_anchor,
+        project_frozen_geometry_to_robot_1m,
+    )
+
+    if not isinstance(candidate, Mapping) or candidate.get("status") != "APPROVED":
+        raise RobotStateMachineError("Triangle candidate is not approved")
+    snapshot = candidate.get("signal_snapshot")
+    if (not isinstance(snapshot, Mapping) or snapshot.get("pattern") != TRIANGLE_PATTERN
+            or str(snapshot.get("scanner_source_timeframe", "")) != "5"
+            or snapshot.get("robot_handoff_ready") is not True):
+        raise RobotStateMachineError("Triangle requires proven M5 Scanner handoff")
+    native = snapshot.get("geometry")
+    source_ms = snapshot.get("scanner_source_candle_time_ms")
+    try:
+        if type(source_ms) is not int or source_ms <= 0 or source_ms % 300_000:
+            raise RobotStateMachineError("Triangle source M5 time is invalid")
+        expected = project_frozen_geometry_to_robot_1m(native, source_timeframe="5")
+        anchor = build_scanner_geometry_cursor_anchor(
+            geometry_index=expected["current_index"],
+            source_candle_time_ms=source_ms, timeframe="1",
+        )
+    except (ScannerGeometryCursorError, KeyError, TypeError, ValueError) as exc:
+        raise RobotStateMachineError("Triangle M5 geometry handoff is invalid") from exc
+    if (snapshot.get("robot_geometry") != expected
+            or snapshot.get("scanner_geometry_cursor") != anchor):
+        raise RobotStateMachineError("Triangle M5 projection or cursor differs from source")
+    state, event = initialize_state(
+        {**candidate, "timeframe": "1"}, triangle_enabled=True,
+    )
+    last_source_m1 = expected["current_index"] + 4
+    state["geometry_cursor"] = last_source_m1
+    if last_source_m1 >= expected["apex"]["index"]:
+        state["phase"] = PHASE_EXPIRED_AT_APEX
+        state["last_event"] = EVENT_EXPIRED_AT_APEX
+        event = EVENT_EXPIRED_AT_APEX
+    return state, event
 
 
 def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
