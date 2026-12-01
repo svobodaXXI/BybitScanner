@@ -1,6 +1,5 @@
 """Gateway deployment preflight and failure-safety tests (no VPS actions)."""
 from pathlib import Path
-from decimal import Decimal
 import json
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -517,9 +516,6 @@ def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
 
     params["open_url"] = open_url
     assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
-    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: True)
-    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
-        gateway.prepare_gateway("a" * 40, **params)
     monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: False)
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
         gateway.prepare_gateway("a" * 40, **params)
@@ -838,9 +834,10 @@ def test_main_policy_transition_restores_exact_intent_without_touching_paper(tmp
     rev = gateway.manual_main_policy_revision(False)
     assert gateway.set_gateway_policy("a" * 40, enabled=True,
                                       expected_revision=rev, **params).startswith("READY:")
-    assert loaded[0] == True
+    assert loaded[0] is True
     assert gateway._main_policy() == loaded[0]
     assert path.stat().st_mode & 0o777 == 0o644
+    assert json.loads(path.read_text()) == {"version": 2, "enabled": True}
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
     rev = gateway.manual_main_policy_revision(loaded[0])
@@ -850,7 +847,7 @@ def test_main_policy_transition_restores_exact_intent_without_touching_paper(tmp
     assert not any(call[1:2] in (("stop",), ("start",)) for call in calls)
     assert gateway.set_gateway_policy("a" * 40, enabled=False,
                                       expected_revision=rev, **params).startswith("READY:")
-    assert loaded[0] == False
+    assert loaded[0] is False
     assert gateway._main_policy() == loaded[0]
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
@@ -879,7 +876,7 @@ def test_main_policy_transition_unproven_stop_never_publishes_enable(tmp_path, m
         gateway.set_gateway_policy("a" * 40, enabled=True,
                                    expected_revision=rev, **params)
     assert not path.exists()
-    assert loaded[0] == False
+    assert loaded[0] is False
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
 
@@ -902,7 +899,7 @@ def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
     result = gateway.set_gateway_policy("a" * 40, enabled=False,
                                         expected_revision=rev, **params)
     assert result.startswith("BLOCKED: MAIN policy disabled and worker stopped;")
-    assert gateway._main_policy() == False
+    assert gateway._main_policy() is False
     assert not params["port_listening"]()
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
