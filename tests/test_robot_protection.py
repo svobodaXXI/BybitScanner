@@ -1131,6 +1131,53 @@ class WedgeCatapultObservationTests(unittest.TestCase):
                 self.assertLess(choice.projected_net_usdt, 0)
                 self.assertEqual(choice.state_revision, host.state_revision)
 
+    def test_remainder_catapult_uses_actual_partial_profit_and_exact_depth(self):
+        from dataclasses import replace
+        from robot_protection import AttestedPartialEconomics, observe_wedge_remainder_catapult
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                partial = AttestedPartialEconomics(
+                    Decimal("100"), Decimal("4"), Decimal("1"), Decimal("3"),
+                    Decimal("4"), Decimal("0.24"), Decimal("0.06"), 180_000, 200_000,
+                )
+                values = values | {"remaining_quantity": Decimal("3")}
+                # Full original lot cannot fit, exact remaining lot can.
+                book = replace(book, bids=(replace(book.bids[0], quantity=Quantity(Decimal("3"))),),
+                               asks=(replace(book.asks[0], quantity=Quantity(Decimal("3"))),))
+                self.assertIsNone(evaluate(host, receipt, candle, book, **values))
+                choice = observe_wedge_remainder_catapult(
+                    host, receipt, candle, book, partial=partial, **values,
+                )
+                self.assertIsNotNone(choice)
+                self.assertEqual(choice.full_quantity, Decimal("3"))
+                sign = Decimal(1) if direction == "LONG" else Decimal(-1)
+                gross = sign * (choice.executable_vwap - Decimal("100")) * 3
+                fee = choice.executable_vwap * 3 * Decimal("0.0006")
+                self.assertEqual(choice.projected_net_usdt, gross + Decimal("4") - Decimal("0.30") - fee)
+                self.assertEqual(choice.projected_remaining_net_usdt, gross - fee - Decimal("0.18"))
+                self.assertGreater(choice.projected_net_usdt, 0)
+                self.assertGreater(choice.projected_net_usdt, choice.projected_stop_net_usdt)
+                for bad_partial in (
+                    replace(partial, latest_partial_fill_ms=240_000),
+                    replace(partial, remaining_quantity=Decimal("2")),
+                    replace(partial, realized_exit_fees=Decimal("-1")),
+                ):
+                    self.assertIsNone(observe_wedge_remainder_catapult(
+                        host, receipt, candle, book, partial=bad_partial, **values,
+                    ))
+                crossed = Decimal("99.7" if direction == "LONG" else "100.3")
+                self.assertIsNone(observe_wedge_remainder_catapult(
+                    host, receipt, candle, book, partial=partial,
+                    **(values | {"active_stop": crossed}),
+                ))
+                shallow = replace(book, bids=(replace(book.bids[0], quantity=Quantity(Decimal("2"))),),
+                                  asks=(replace(book.asks[0], quantity=Quantity(Decimal("2"))),))
+                self.assertIsNone(observe_wedge_remainder_catapult(
+                    host, receipt, candle, shallow, partial=partial, **values,
+                ))
+
     def test_owner_decision_must_precede_apex_even_with_pre_apex_book(self):
         for direction in ("LONG", "SHORT"):
             with self.subTest(direction=direction):
