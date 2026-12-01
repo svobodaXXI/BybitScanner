@@ -1,4 +1,4 @@
-"""Fail-closed MAIN read-only gateway adoption inside the authorized Gitless monolith.
+"""Fail-closed independent MAIN gateway adoption inside the authorized Gitless monolith.
 
 No PAPER/Robot/Scanner/DB actions. Requires the *already installed*, attested
 release, a reviewed loopback systemd unit and the existing owner-authenticated
@@ -18,7 +18,9 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-from terminal.application.manual_main_policy import ManualMainPolicyError, load_manual_main_policy
+from terminal.application.manual_main_policy import (
+    ManualMainPolicyError, load_manual_main_policy, manual_main_policy_revision,
+)
 from tools.vps_gitless_release_activate import _atomic_file
 from tools.vps_release_identity import verify_release
 from tools.vps_main_store_key import KEY_NAME, KEY_PATH, verify_main_store_key
@@ -345,7 +347,8 @@ def _service_state(*, run: Callable, installed: Path) -> str:
     return state["ActiveState"]
 
 
-def _read_gateway_health(*, open_url: Callable, expected_enabled: bool = False) -> None:
+def _read_gateway_health(*, open_url: Callable, expected_enabled: bool,
+                         expected_revision: str) -> None:
     try:
         with open_url("http://127.0.0.1:8771/api/manual-main/health", timeout=5) as res:
             status = res.status
@@ -359,7 +362,8 @@ def _read_gateway_health(*, open_url: Callable, expected_enabled: bool = False) 
     _require(len(raw) <= 4096 and status == 200 and isinstance(data, dict)
              and data.get("ok") is True
              and data.get("component") == "manual_main_read"
-             and data.get("trading_enabled") is expected_enabled,
+             and data.get("trading_enabled") is expected_enabled
+             and data.get("policy_revision") == expected_revision,
              "main_gateway_health_invalid")
 
 
@@ -491,7 +495,8 @@ def prepare_gateway(
     deadline = time.monotonic() + 20.0
     while True:
         try:
-            _read_gateway_health(open_url=open_url, expected_enabled=expected_policy[0])
+            _read_gateway_health(open_url=open_url, expected_enabled=expected_policy[0],
+                                 expected_revision=manual_main_policy_revision(expected_policy))
             break
         except MainGatewayBlocked as exc:
             if str(exc) != "main_gateway_health_unavailable" or time.monotonic() >= deadline:
@@ -520,5 +525,6 @@ def prepare_gateway(
             raise MainGatewayBlocked("main_gateway_" + phase + "_unproven") from exc
     _verify_anonymous_denial(open_url=open_url)
     _verify_effective_login(root=root, open_url=open_url)
-    _require(_main_policy() == expected_policy, "main_gateway_policy_changed")
+    _require(manual_main_policy_revision(_main_policy()) == manual_main_policy_revision(expected_policy),
+             "main_gateway_policy_changed")
     return "READY: MAIN service healthy, configured authority and authenticated ingress proven; PAPER unchanged"
