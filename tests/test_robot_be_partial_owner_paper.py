@@ -487,8 +487,12 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(reopened.store.get_protection_projection(self.key).take_profit, self.fixture_take)
         self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
         from terminal.api.models import ClientActionId, CloseAllCommandRequest
-        with patch.object(reopened._robot_api, "full_close",
-                          side_effect=AssertionError("competing Market close")) as send:
+        # Continue the simulated clock after the durable UNKNOWN fence.
+        # Returning to real wall time here can predate the synthetic close.
+        with patch("time.time", return_value=(clock_ms + 1000) / 1000), patch.object(
+            reopened._robot_api, "full_close",
+            side_effect=AssertionError("competing Market close"),
+        ) as send:
             response = reopened.robot_close_all(CloseAllCommandRequest(
                 ClientActionId("catapult-unresolved-close-all"),
             ))
