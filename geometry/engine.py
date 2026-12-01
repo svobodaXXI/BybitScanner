@@ -463,8 +463,8 @@ def analyze_geometry(
     # No global span/confirmation change and no combination of exceptions.
     short_upper, short_lower = ([], [])
     if candles is not None:
-        short_upper = build_short_extension_lines(highs, "high", current_index)
-        short_lower = build_short_extension_lines(lows, "low", current_index)
+        short_upper = build_short_extension_lines(highs, "high", current_index, candles)
+        short_lower = build_short_extension_lines(lows, "low", current_index, candles)
     upper_candidates = upper_candidates + short_upper + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
 
     lower_candidates = lower_candidates + short_lower + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
@@ -532,18 +532,19 @@ def analyze_geometry(
                                              pair_highs, pair_lows):
                     continue
 
-            short_up = upper_candidate.get("short_extension_contact")
-            short_low = lower_candidate.get("short_extension_contact")
+            short_up = isinstance(upper_candidate, dict) and upper_candidate.get("short_extension_contact")
+            short_low = isinstance(lower_candidate, dict) and lower_candidate.get("short_extension_contact")
             if short_up or short_low:
                 if short_up and short_low or uses_recovery:
                     continue
                 other = lower_candidate if short_up else upper_candidate
-                if (is_triangle_only(other) or is_strict_wedge_support(other)
+                if (not isinstance(other, dict) or is_triangle_only(other) or is_strict_wedge_support(other)
                         or other.get("wedge_hull_support")
                         or other.get("recovered_structural_start")):
                     continue
                 ul, ll = upper_candidate["line"], lower_candidate["line"]
-                if ((ul["anchor_index"] > ll["anchor_index"]) != bool(short_up)
+                if (ul.get("anchor_index") is None or ll.get("anchor_index") is None
+                        or (ul["anchor_index"] > ll["anchor_index"]) != bool(short_up)
                         or not first_wave_extension_valid(ul, ll, pair_highs, pair_lows)):
                     continue
 
