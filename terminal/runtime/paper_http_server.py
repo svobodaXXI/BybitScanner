@@ -59,6 +59,7 @@ from terminal.diary.models import DiaryEnvironment
 from terminal.diary.episode_context import (
     attach_verified_original_geometry, project_episode_d2_context_read_only,
     project_exact_candidate_archive_geometry,
+    project_exact_mirror_original_geometry,
     project_exact_box_plan_geometry,
 )
 from terminal.diary.presentation import project_trade_episode_list
@@ -3540,6 +3541,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if candidate_geometry is not None:
                     projection["candidate_geometry"] = candidate_geometry
                 else:
+                    mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+                    if mirror_geometry is not None:
+                        projection["mirror_original_geometry"] = mirror_geometry
                     box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
                     if box_geometry is not None:
                         projection["box_plan_geometry"] = box_geometry
@@ -4408,6 +4412,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         if candidate_geometry is not None:
             projection["candidate_geometry"] = candidate_geometry
         else:
+            mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+            if mirror_geometry is not None:
+                projection["mirror_original_geometry"] = mirror_geometry
             box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
             if box_geometry is not None:
                 projection["box_plan_geometry"] = box_geometry

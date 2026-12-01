@@ -155,6 +155,89 @@ def _box_update(previous: bytes, incoming: bytes) -> bool:
         return False
 
 
+def _mirror_update(previous: bytes, incoming: bytes) -> bool:
+    """Authenticated exact-episode enrichment; never replace existing evidence."""
+    from signal_geometry_snapshot import validate_snapshot
+
+    try:
+        old, new = json.loads(previous), json.loads(incoming)
+        old_revision, revision = old.pop("source_revision"), new.pop("source_revision")
+        if (type(old_revision) is not int or type(revision) is not int
+                or not 0 < old_revision <= revision
+                or new.get("owner") != "ROBOT" or new.get("cohort") != "ROBOT"
+                or any(k in new for k in ("candidate_geometry", "box_plan_geometry", "geometry_revisions"))
+                or new["setup_context"]["status"] not in {
+                    "D2_STORE_ABSENT", "NO_EXACT_EPISODE_LINK"}
+                or new["setup_context"]["geometry_status"] != "NOT_EXPORTED"):
+            return False
+        old_original = old.pop("mirror_original_geometry", None)
+        original = new.pop("mirror_original_geometry")
+        if _canonical(old) != _canonical(new):
+            return False
+        proof, lineage, geometry = (original[k] for k in
+                                    ("verified_signal", "mirror_lineage", "geometry"))
+        snapshot = geometry["snapshot"]
+        origin = snapshot["mirror_origin"]
+        level_id, level_tf, entry_tf = (lineage[k] for k in
+                                       ("level_id", "level_timeframe", "entry_timeframe"))
+        durations = {"1": 60_000, "5": 300_000, "15": 900_000,
+                     "60": 3_600_000, "240": 14_400_000}
+        signal, sent, opened = original["signal_time_ms"], geometry["sent_at_ms"], new["opened_at_ms"]
+        confirmation_open, confirmation_close = (lineage[k] for k in
+                                                  ("confirmation_open_ms", "confirmation_close_ms"))
+        archive_id = geometry["signal_id"]
+        if (proof["status"] != "PROVEN" or proof["pattern"] != "MIRROR"
+                or proof["provenance"] != "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY"
+                or proof["evidence_scope"] != "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE"
+                or proof["trade_episode_id"] != new["trade_episode_id"]
+                or type(proof["source_revision"]) is not int or proof["source_revision"] != revision
+                or not isinstance(proof["candidate_id"], str) or not proof["candidate_id"]
+                or proof["candidate_id"] == archive_id
+                or proof["source_timeframe"] not in {entry_tf, entry_tf + "m"}
+                or not re.fullmatch(r"[a-f0-9]{64}", lineage["candidate_snapshot_sha256"])
+                or not re.fullmatch(r"lvl-[a-f0-9]{24}", level_id)
+                or not re.fullmatch(r"mirror-origin:[a-f0-9]{24}", archive_id)
+                or geometry["schema"] != "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1"
+                or geometry["source"] != "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE"
+                or geometry["linkage_basis"] != "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE"
+                or geometry["integrity"] != "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF"
+                or any(type(v) is not int for v in (signal, sent, opened, confirmation_open, confirmation_close))
+                or not 0 < signal <= sent <= opened
+                or not signal <= confirmation_open < confirmation_close <= opened
+                or confirmation_close - confirmation_open != durations[entry_tf]
+                or origin["level_id"] != level_id or origin["retest_confirmed"] is not False
+                or origin["source"] not in {"swing_zone", "pattern_boundary"}
+                or (origin["source"] == "swing_zone" and origin["pattern"] is not None)
+                or (origin["source"] == "pattern_boundary" and not origin["pattern"])):
+            return False
+        _, digest = validate_snapshot(snapshot, candidate_id=archive_id,
+                                      symbol=new["symbol"], timeframe=level_tf)
+        boundary = next(b for b in snapshot["boundaries"] if b["boundary_id"] == level_id)
+        if (digest != geometry["sha256"]
+                or snapshot["bars"][-1]["open_time_ms"] + durations[level_tf] != signal
+                or boundary["kind"] not in {"ray", "horizontal-ray"}
+                or (origin["source"] == "swing_zone" and boundary["kind"] != "horizontal-ray")):
+            return False
+        if old_original is not None:
+            if old_original["verified_signal"]["source_revision"] != old_revision:
+                return False
+            old_original["verified_signal"].pop("source_revision")
+            proof.pop("source_revision")
+            return _canonical(old_original) == _canonical(original)
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, StopIteration, ArithmeticError):
+        return False
+
+
+def _with_mirror_original(directory: Path, episode_id: str, base: bytes | None) -> bytes | None:
+    supplement = _read_exact(directory / (episode_id + ".mirror-original.json"), episode_id)
+    if supplement is None:
+        return base
+    if base is None or not _mirror_update(base, supplement):
+        raise LocalEpisodeConflict("episode_mirror_original_conflict")
+    return supplement
+
+
 def _publish_exclusive(directory: Path, target: Path, exact: bytes) -> bool:
     fd, temp_name = tempfile.mkstemp(prefix=".episode-", suffix=".tmp", dir=directory)
     try:
@@ -203,12 +286,14 @@ def _same_episode_at_newer_revision(previous: bytes, incoming: bytes) -> bool:
 
 
 def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False,
-                  trusted_revision_reopen: bool = False) -> str:
+                  trusted_revision_reopen: bool = False,
+                  trusted_mirror_enrichment: bool = False) -> str:
     episode_id, exact = _record(raw)
     target = _root(directory) / (episode_id + ".json")
     supplement = directory / (episode_id + ".box-plan.json")
     previous = _read_exact(target, episode_id)
-    effective = _with_box_plan(directory, episode_id, previous)
+    effective = _with_mirror_original(directory, episode_id,
+                                      _with_box_plan(directory, episode_id, previous))
     if previous is not None:
         if any(exact == old or json.loads(exact) == json.loads(old)
                for old in (previous, effective) if old is not None):
@@ -216,6 +301,15 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
         if (trusted_revision_reopen and effective is not None
                 and _same_episode_at_newer_revision(effective, exact)):
             return episode_id  # no overwrite or replacement of historical evidence
+        if trusted_mirror_enrichment and effective is not None and _mirror_update(effective, exact):
+            if "mirror_original_geometry" in json.loads(effective):
+                return episode_id  # identical original at a newer source revision
+            target_mirror = directory / (episode_id + ".mirror-original.json")
+            if not _publish_exclusive(directory, target_mirror, exact):
+                return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
+                                     trusted_revision_reopen=trusted_revision_reopen,
+                                     trusted_mirror_enrichment=trusted_mirror_enrichment)
+            return episode_id
         if not trusted_box_enrichment or effective is None or not _box_update(effective, exact):
             raise LocalEpisodeConflict("episode_identity_conflict")
         old_plan = json.loads(effective).get("box_plan_geometry")
@@ -226,11 +320,13 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
             supplement = directory / (episode_id + ".box-original.json")
         if not _publish_exclusive(directory, supplement, exact):
             return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
-                                 trusted_revision_reopen=trusted_revision_reopen)
+                                 trusted_revision_reopen=trusted_revision_reopen,
+                                 trusted_mirror_enrichment=trusted_mirror_enrichment)
         return episode_id
     if not _publish_exclusive(directory, target, exact):
         return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
-                             trusted_revision_reopen=trusted_revision_reopen)
+                             trusted_revision_reopen=trusted_revision_reopen,
+                             trusted_mirror_enrichment=trusted_mirror_enrichment)
     return episode_id
 
 
@@ -268,7 +364,7 @@ def recover_release_episode(here: Path, episode_id: str) -> bytes | None:
     root = release_archive_root(here)
     result = load_episode(root, episode_id)
     if root == here.resolve() / "paper-episode-facts":
-        return _with_box_plan(root, episode_id, result)
+        return _with_mirror_original(root, episode_id, _with_box_plan(root, episode_id, result))
     releases = here.resolve().parent.parent
     for version in sorted(releases.iterdir()):
         if version.is_symlink() or not re.fullmatch(r"[0-9a-f]{40}", version.name):
@@ -284,4 +380,4 @@ def recover_release_episode(here: Path, episode_id: str) -> bytes | None:
                 result = raw
     if result is not None:
         store_episode(root, result)
-    return _with_box_plan(root, episode_id, result)
+    return _with_mirror_original(root, episode_id, _with_box_plan(root, episode_id, result))
