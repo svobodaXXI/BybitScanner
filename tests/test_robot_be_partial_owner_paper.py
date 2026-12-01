@@ -927,6 +927,75 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             split=True,
         )
 
+    def test_interrupted_chunked_manual_close_keeps_native_stop_executable(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from terminal.api.models import ClientActionId, CloseAllCommandRequest, CommandResult
+        from tests.test_robot_paper_acceptance import _event_book
+
+        runtime = self.runtime
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        after_partial = runtime.store.get_position_projection(self.key)
+        protection = runtime.store.get_protection_projection(self.key)
+        before = runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        instrument_provider = runtime._instrument_provider
+        instrument = instrument_provider(self.symbol.value)
+        max_qty = (after_partial.quantity.value // (2 * instrument.quantity_step)) * instrument.quantity_step
+        self.assertGreater(max_qty, Decimal(0))
+        def bounded_instrument(symbol):
+            return replace(instrument_provider(symbol), max_market_order_quantity=max_qty)
+
+        original_close = runtime._robot_full_close
+        unknown = CommandResult("unknown-residual-tail", CommandResultStatus.UNKNOWN, "unknown",
+                                "unconfirmed", None, True)
+        def interrupt_after_first(*args, **kwargs):
+            if send.call_count == 1:
+                return original_close(*args, **kwargs)
+            return unknown
+
+        request = CloseAllCommandRequest(ClientActionId("interrupt-chunked-residual"))
+        book = _crossing_book(self.symbol.value, bid="64800", ask="64800.5")
+        with patch.object(runtime, "_instrument_provider", side_effect=bounded_instrument), patch.object(
+            runtime, "_robot_full_close", side_effect=interrupt_after_first,
+        ) as send:
+            response = runtime.robot_close_all(request, evidence={self.symbol.value: book})
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(response.results[0].status, CommandResultStatus.UNKNOWN)
+        current = runtime.store.get_position_projection(self.key)
+        self.assertEqual(current.quantity.value, after_partial.quantity.value - max_qty)
+        self.assertEqual(runtime.store.get_protection_projection(self.key), protection)
+        known = runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(known), len(before) + 1)
+        with patch.object(runtime, "_robot_full_close",
+                          side_effect=AssertionError("unknown residual replay")) as send:
+            response = runtime.robot_close_all(request)
+            self.assertEqual(send.call_count, 0)
+        self.assertEqual(response.results[0].reason_code, "robot_close_work_inflight")
+
+        clock_ms = max(int(time.time() * 1000), max(f.exchange_timestamp_ms for f in known)) + 100
+        with patch("time.time", return_value=clock_ms / 1000):
+            crossing = _event_book(self.symbol.value, bid=protection.stop_loss - Decimal("0.5"),
+                                   ask=protection.stop_loss)
+            outcome = runtime.evaluate_robot_protection_crossing(
+                self.symbol.value, crossing, event_id="interrupted-residual-stop",
+                received_at_ms=crossing.received_at_ms,
+            )
+            self.assertIsNotNone(outcome)
+            self.assertEqual(outcome.status, "RESOLVED")
+        trade = runtime.store.get_robot_trade(self.trade_id)
+        all_fills = runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(all_fills), len(known) + 1)
+        self.assertEqual(trade.exit_reason, "STOP")
+        self.assertEqual(runtime.store.get_position_projection(self.key).quantity.value, Decimal(0))
+        exits = tuple(f for f in all_fills if f.side.value == "Sell")
+        self.assertEqual(sum((f.quantity.value for f in exits), Decimal(0)), trade.entry_quantity)
+        self.assertEqual(trade.realized_pnl_usdt, sum(
+            (f.quantity.value * (f.price.value - trade.average_entry) for f in exits), Decimal(0),
+        ))
+        self.assertEqual(trade.fees_costs_usdt, sum((f.fee for f in all_fills), Decimal(0)))
+        self.assertEqual(trade.realized_pnl_pct, (trade.realized_pnl_usdt - trade.fees_costs_usdt)
+                         / (trade.entry_quantity * trade.average_entry) * 100)
+
     def test_unknown_residual_close_chunk_never_redispatches(self):
         from unittest.mock import patch
         from terminal.api.models import ClientActionId, CloseAllCommandRequest, CommandResult
