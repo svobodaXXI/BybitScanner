@@ -327,6 +327,154 @@ class StructuralFirstWaveExtensionTest(unittest.TestCase):
                 candidate([(134,3.4669),(161,3.4344)]),
                 candidate([(121,3.1299),(192,3.1924)]))
 
+    def test_native_pieverse_selects_owner_anchors(self):
+        # Original full 199-bar decision prefix, not hand-supplied pivots.
+        # Source: EDITOR_ANCHORS_20261201_150545.zip / PIEVERSEUSDT M5
+        # source-original:4f19573b2c7be1ed8357b745; source bars SHA256
+        # 4bdce66686cfc8a6f409a54f6dcb32cafd7873f547428aceb2f9658ae610f154.
+        import hashlib
+        import json
+        from unittest.mock import patch
+        from pivots import find_pivots
+        import geometry.engine as engine
+        from wedge.analyzer import _freshness_predicate
+        prefix = [
+            [38080,38236,37985,38096],
+            [38096,38352,38044,38141],
+            [38141,38238,37910,37961],
+            [37961,37993,37005,37488],
+            [37488,37921,37210,37622],
+            [37622,37622,37041,37186],
+            [37186,37260,36846,37113],
+            [37113,37319,36982,37217],
+            [37217,37340,36862,37099],
+            [37099,37319,37061,37250],
+            [37250,37271,37141,37198],
+            [37198,37200,36715,36721],
+            [36721,36843,36653,36739],
+            [36739,36941,36637,36825],
+            [36825,36878,36610,36695],
+            [36695,36767,36415,36756],
+            [36756,36838,36550,36675],
+            [36675,36765,36458,36703],
+            [36703,37065,36693,36901],
+            [36901,37315,36659,37283],
+            [37283,37310,36881,37055],
+            [37055,37055,36757,36846],
+            [36846,37107,36822,36940],
+            [36940,37030,36809,36857],
+            [36857,36857,36592,36632],
+            [36632,36632,36409,36562],
+            [36562,36800,36562,36722],
+            [36722,36766,36601,36632],
+            [36632,36775,36484,36761],
+            [36761,36890,36576,36746],
+            [36746,36750,36615,36648],
+            [36648,36951,36626,36752],
+            [36752,36823,36670,36770],
+            [36770,36957,36760,36891],
+            [36891,36957,36796,36933],
+            [36933,36933,36737,36753],
+            [36753,36860,36554,36594],
+            [36594,36594,36424,36528],
+            [36528,36713,36528,36629],
+            [36629,36679,36462,36497],
+            [36497,36601,36363,36381],
+            [36381,36584,36352,36567],
+            [36567,37013,36561,36879],
+            [36879,36979,36771,36870],
+            [36870,36900,36802,36822],
+            [36822,36822,36714,36726],
+            [36726,36990,36631,36764],
+            [36764,36844,36639,36699],
+            [36699,36740,36405,36515],
+            [36515,36622,36498,36567],
+            [36567,36583,36055,36324],
+            [36324,36391,36199,36276],
+            [36276,36363,36176,36286],
+            [36286,36350,36153,36340],
+            [36340,36447,36253,36430],
+            [36430,36430,36200,36200],
+            [36200,36285,36174,36260],
+            [36260,36569,36244,36345],
+            [36345,36387,36089,36184],
+            [36184,36348,36123,36315],
+            [36315,36321,36189,36291],
+            [36291,36297,36132,36194],
+            [36194,36331,36108,36290],
+            [36290,36304,36162,36173],
+            [36173,36353,36086,36294],
+            [36294,36317,36069,36098],
+            [36098,36129,35859,35972],
+            [35972,35984,35656,35853],
+            [35853,36019,35613,35613],
+            [35613,35830,35613,35806],
+            [35806,35816,35597,35608],
+            [35608,35753,35528,35703],
+            [35703,35714,35596,35637],
+            [35637,35855,35588,35784],
+            [35784,35811,35723,35758],
+            [35758,35890,35710,35839],
+            [35839,35895,35513,35556],
+            [35556,35633,35355,35445],
+            [35445,35497,35306,35439],
+            [35439,35481,35231,35407],
+            [35407,35475,35356,35372],
+            [35372,35788,35372,35497],
+            [35497,35669,35447,35505],
+            [35505,35506,35091,35324],
+            [35324,35582,35235,35416],
+            [35416,35469,35172,35241],
+            [35241,35569,35241,35427],
+            [35427,35489,35270,35468],
+            [35468,35651,35205,35218],
+            [35218,35261,35011,35214],
+            [35214,35275,35080,35137],
+            [35137,35249,34945,35170],
+            [35170,35556,35097,35497],
+            [35497,35577,35258,35292],
+            [35292,35680,35292,35550],
+            [35550,35709,35256,35314],
+            [35314,35529,35292,35421],
+            [35421,35465,35134,35158],
+            [35158,35735,35158,35505],
+            [35505,35624,35395,35488],
+            [35488,35560,35263,35502],
+            [35502,35548,34810,35067],
+            [35067,35137,34919,35028],
+            [35028,35137,34204,34352],
+        ]
+        tail, _, _, _, _ = self._owner_case()
+        rows = prefix + (tail * 10000).round().astype(int).values.tolist()
+        self.assertEqual(len(rows), 199)
+        self.assertEqual(hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest(),
+                         "6c2f68b6bfb69dc3a2f9e3d260b6885eea811057795b4d322461c9f1bd90f9f2")
+        frame = pd.DataFrame(rows, columns=["open","high","low","close"]) / 10000
+        frame["time"] = [1796060400000 + i * 300000 for i in range(len(frame))]
+        frame["volume"] = 0.
+        highs, lows = find_pivots(frame.copy())
+        expected = [134,161,121,192]
+        native = engine.evaluate_candidate_pair
+        trace = []
+        def observe(u,l,*args,**kwargs):
+            result = native(u,l,*args,**kwargs)
+            keys = [u["line"]["anchor_index"],u["line"]["second_index"],
+                    l["line"]["anchor_index"],l["line"]["second_index"]]
+            if keys == expected:
+                trace.append(None if result is None else dict(
+                    sequence=result.pair_metrics.get("anchor_sequence"),
+                    validation=result.validation,
+                    end=result.end_index))
+            return result
+        with patch.object(engine, "evaluate_candidate_pair", side_effect=observe):
+            winner = engine.analyze_geometry(highs,lows,198,frame,_freshness_predicate)
+        actual = None if winner is None else [
+            winner.upper_line["anchor_index"],winner.upper_line["second_index"],
+            winner.lower_line["anchor_index"],winner.lower_line["second_index"]]
+        print("PIEVERSE_NATIVE", dict(highs=highs,lows=lows,expected=expected,
+                                     observed=actual,expected_pair_trace=trace))
+        self.assertEqual(actual, expected)
+
     def test_owner_pieverse_contour_proof_and_mirror(self):
         from geometry.triangle_boundaries import anchor_order_possible
         for mirror in (False, True):
