@@ -446,6 +446,75 @@ class TriangleLifecycleTests(unittest.TestCase):
         snapshot["robot_geometry"]["upper_line"]["intercept"] += 1
         self.assertIsNone(triangle_flow_bounds(record, approved + 1))
 
+    def test_pre_retest_impulse_protection_uses_latest_counted_opposite_touch(self):
+        from decimal import Decimal as D
+        from robot_protection import (
+            preview_triangle_impulse_protection, triangle_latest_opposite_extreme,
+            RobotProtectionError, post_fill_net_rr,
+        )
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+
+        snapshot = _snapshot("Triangle Compression")
+        geometry = snapshot["geometry"]
+        geometry["pair_metrics"] = {"reference_price": "96", "start_width": "10"}
+        geometry["touches"] = {
+            "lower_touch_points": [
+                {"index": 99, "price": "98.5", "counted": True},
+                {"index": 91, "price": "91", "counted": True},
+                {"index": 100, "price": "90", "counted": False},
+            ],
+            "upper_touch_points": [
+                {"index": 98, "price": "93.5", "counted": True},
+                {"index": 90, "price": "105", "counted": True},
+                {"index": 100, "price": "110", "counted": False},
+            ],
+        }
+        def freeze():
+            snapshot.update(scanner_source_timeframe="5",
+                scanner_source_candle_time_ms=1_800_000, robot_handoff_ready=True,
+                robot_geometry=project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+                scanner_geometry_cursor=build_scanner_geometry_cursor_anchor(
+                    geometry_index=100, source_candle_time_ms=1_800_000, timeframe="1"))
+        freeze()
+        original = deepcopy(snapshot)
+        for direction, entry, extreme, stop, take in (
+            ("LONG", D("99"), D("98.5"), D("98.49"), D("105")),
+            ("SHORT", D("93"), D("93.5"), D("93.51"), D("87")),
+        ):
+            with self.subTest(direction=direction):
+                self.assertEqual(triangle_latest_opposite_extreme(snapshot, direction), extreme)
+                args = dict(proposed_entry=entry, quantity=D("1"), tick_size=D("0.01"),
+                            estimated_entry_fee=entry*D("0.0006"))
+                preview = preview_triangle_impulse_protection(snapshot, direction, **args)
+                self.assertEqual((preview.stop_price, preview.take_price), (stop, take))
+                self.assertEqual(preview.net_rr, post_fill_net_rr(
+                    direction, average_entry=entry, quantity=D("1"),
+                    entry_fee=args["estimated_entry_fee"], stop_price=stop, take_price=take))
+        self.assertEqual(snapshot, original)
+        # Native cap remains in force when the latest confirmed low is far.
+        geometry["touches"]["lower_touch_points"][0]["price"] = "94"
+        freeze()
+        result = preview_triangle_impulse_protection(
+            snapshot, "LONG", proposed_entry=D("99"), quantity=D("1"),
+            tick_size=D("0.01"), estimated_entry_fee=D("0.06"))
+        self.assertEqual(result.stop_price, D("97.515"))
+        geometry["touches"]["lower_touch_points"][0]["index"] = 101
+        freeze()
+        with self.assertRaises(RobotProtectionError):
+            triangle_latest_opposite_extreme(snapshot, "LONG")
+        geometry["touches"]["lower_touch_points"][0]["index"] = 99
+        geometry["touches"]["lower_touch_points"].append(
+            {"index": 99, "price": "95", "counted": True})
+        freeze()
+        with self.assertRaises(RobotProtectionError):
+            triangle_latest_opposite_extreme(snapshot, "LONG")
+        geometry["touches"]["lower_touch_points"] = []
+        freeze()
+        with self.assertRaises(RobotProtectionError):
+            triangle_latest_opposite_extreme(snapshot, "LONG")
+
     def test_optional_protection_preview_reuses_native_prices_and_costs(self):
         from decimal import Decimal
         from unittest.mock import patch
