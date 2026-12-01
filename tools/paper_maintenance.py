@@ -1414,7 +1414,8 @@ def deploy_staged_editor_only(
                 # recovery and continuations retain their existing semantics.
                 if require_paper_preset:
                     try:
-                        preset = _impulse_preset_configuration_blocker(_environment(env_file))
+                        preset = _impulse_preset_configuration_blocker(
+                            _release_preset_environment(stage, _environment(env_file)))
                     except (OSError, ValueError):
                         preset = "BLOCKED: PAPER_impulse_preset_configuration_unproven"
                     if preset is not None:
@@ -1672,6 +1673,29 @@ _RELEASE_PRESET_KEYS = (*_IMPULSE_PRESET_KEYS, _BOX_CAPTURE, _BOX_IMPULSE,
                         _BOX_LIQUIDATION, _WEDGE_REMAINDER)
 
 
+def _release_preset_environment(root: Path, env) -> dict[str, str]:
+    """Resolve the approved defaults from the exact release's tracked unit.
+
+    Systemd EnvironmentFile assignments override Environment defaults. Never
+    modify the owner file or infer an opt-in for a legacy release.
+    """
+    effective = dict(env)
+    unit = root / "deploy/systemd/bybitscanner-paper-backend.service"
+    if not unit.exists() and not unit.is_symlink():
+        return effective
+    if unit.is_symlink() or not unit.is_file():
+        raise ValueError("PAPER release preset unit unproven")
+    lines = unit.read_text(encoding="utf-8").splitlines()
+    for key in (_BOX_IMPULSE, _BOX_LIQUIDATION, _WEDGE_REMAINDER):
+        prefix = "Environment=" + key + "="
+        assignments = [line.strip() for line in lines if line.strip().startswith(prefix)]
+        if assignments == [prefix + "1"]:
+            effective.setdefault(key, "1")
+        elif assignments:
+            raise ValueError("PAPER release preset declaration unproven")
+    return effective
+
+
 def _read_impulse_process_env(pid: int) -> dict[str, str]:
     # /proc contains secrets. Extract only this allowlist, never expose raw
     # environment bytes, runner stdout, or rejected values in a receipt.
@@ -1712,7 +1736,7 @@ def _impulse_preset_blocker(env, target: str) -> str | None:
 
     Systemd already loads paper.env on each legitimate Backend start. Never
     rewrite it, enable an absent opt-in or restart a running owner for config.
-    Older configurations with neither opt-in explicit retain prior semantics.
+    Legacy units without release defaults retain prior semantics.
     """
     if not any(key in env for key in _RELEASE_PRESET_KEYS):
         return None
@@ -1786,7 +1810,7 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
         if require_gitless_telegram and not _editor_telegram_ready(expected):
             return identity_block
         if target is not None:
-            preset = _impulse_preset_blocker(env, target)
+            preset = _impulse_preset_blocker(_release_preset_environment(root, env), target)
             if preset is not None:
                 return preset
     except (OSError, ValueError, TypeError, sqlite3.Error):
@@ -2155,7 +2179,8 @@ def start_installed_paper_from_editor(
         identity = _durable_editor_freeze(root, env_file)
         if not _editor_runtime_ready(target, identity):
             return "BLOCKED: editor_only_runtime_not_proven"
-        preset = _impulse_preset_blocker(_environment(env_file), target)
+        preset = _impulse_preset_blocker(
+            _release_preset_environment(root, _environment(env_file)), target)
         if preset is not None:
             return preset
         if not _paper_start_quiescent(root, env_file):
@@ -3855,7 +3880,8 @@ def main(argv=None) -> int:
                     # compare configured flags with the proven current process.
                     # A mismatch is not authorization for STOP or a restart.
                     try:
-                        preset = _impulse_preset_blocker(_environment(args.env_file), args.sha)
+                        preset = _impulse_preset_blocker(
+                            _release_preset_environment(REPO, _environment(args.env_file)), args.sha)
                     except (OSError, ValueError):
                         preset = "BLOCKED: PAPER_impulse_preset_configuration_unproven"
                     if preset is not None:

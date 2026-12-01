@@ -5459,3 +5459,46 @@ def test_new_release_preset_process_reader_allowlist(monkeypatch):
     raw += "\0SECRET_TOKEN=DO_NOT_EXPORT\0"
     monkeypatch.setattr(Path, "read_bytes", lambda _path: raw.encode("ascii"))
     assert m._read_impulse_process_env(101) == flags
+
+
+def test_release_unit_defaults_preserve_explicit_owner_settings(tmp_path):
+    from pathlib import Path
+    from tools import paper_maintenance as m
+
+    source = Path(m.__file__).resolve().parents[1]
+    flow, early = m._IMPULSE_PRESET_KEYS
+    saved = {flow: "1", early: "1", m._BOX_CAPTURE: "1",
+             "UNRELATED_SETTING": "unchanged"}
+    expected = dict(saved, **{m._BOX_IMPULSE: "1", m._BOX_LIQUIDATION: "1",
+                              m._WEDGE_REMAINDER: "1"})
+    assert m._release_preset_environment(source, saved) == expected
+    assert m._impulse_preset_configuration_blocker(expected) is None
+    explicit = dict(saved, **{m._BOX_IMPULSE: "0", m._BOX_LIQUIDATION: "0"})
+    resolved = m._release_preset_environment(source, explicit)
+    assert resolved[m._BOX_IMPULSE] == resolved[m._BOX_LIQUIDATION] == "0"
+    assert resolved[m._WEDGE_REMAINDER] == "1"
+    assert saved == {flow: "1", early: "1", m._BOX_CAPTURE: "1",
+                     "UNRELATED_SETTING": "unchanged"}
+    # Legacy release / test tree must not inherit newer defaults.
+    assert m._release_preset_environment(tmp_path, saved) == saved
+
+
+def test_release_unit_defaults_do_not_manufacture_missing_sources():
+    from pathlib import Path
+    from tools import paper_maintenance as m
+
+    source = Path(m.__file__).resolve().parents[1]
+    effective = m._release_preset_environment(source, {})
+    assert effective == dict.fromkeys(
+        (m._BOX_IMPULSE, m._BOX_LIQUIDATION, m._WEDGE_REMAINDER), "1")
+    assert "preset_invalid" in m._impulse_preset_configuration_blocker(effective)
+
+
+def test_release_unit_defaults_reject_ambiguous_declaration(tmp_path):
+    from tools import paper_maintenance as m
+
+    unit = tmp_path / "deploy/systemd/bybitscanner-paper-backend.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"[Service]\nEnvironment={m._BOX_IMPULSE}=1\nEnvironment={m._BOX_IMPULSE}=0\n")
+    with pytest.raises(ValueError, match="declaration unproven"):
+        m._release_preset_environment(tmp_path, {})
