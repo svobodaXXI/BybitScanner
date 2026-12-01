@@ -47,6 +47,8 @@ from scanner_geometry_cursor import (
     latest_scanner_closed_candle,
     load_scanner_catchup_closed_candles,
     project_latest_geometry_index,
+    wedge_monitoring_target,
+    wedge_monitoring_window,
 )
 from terminal.api.models import (
     ClientActionId, CommandResultStatus, MarketCommandRequest, PaperLimitCancelRequest,
@@ -256,6 +258,9 @@ class RobotBreakoutMonitor:
         get_admission_catchup_candles: Callable[
             [str, Mapping[str, object]], tuple[Mapping[str, object], ...]
         ] | None = None,
+        get_wedge_observation_candles: Callable[
+            [str, Mapping[str, object]], tuple[Mapping[str, object], ...]
+        ] | None = None,
         get_market_book: Callable[[str], NormalizedOrderBook | None] | None = None,
         market_preflight: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
         submit_market: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
@@ -312,6 +317,17 @@ class RobotBreakoutMonitor:
         ):
             get_admission_catchup_candles = load_scanner_catchup_closed_candles
         self._get_admission_catchup_candles = get_admission_catchup_candles
+        # The production background monitor already owns this candle loader.
+        # Owner-thread one-shot monitors must not perform observation REST.
+        if (get_wedge_observation_candles is None
+                and get_admission_catchup_candles is load_scanner_catchup_closed_candles):
+            get_wedge_observation_candles = lambda symbol, snapshot: (
+                load_scanner_catchup_closed_candles(
+                    symbol, snapshot, wedge_monitoring_only=True,
+                )
+            )
+        self._get_wedge_observation_candles = get_wedge_observation_candles
+        self._wedge_observation_after_id = ""
         self._action_executor = action_executor
         self._tick_size_provider = tick_size_provider
         self._clock_ms = clock_ms
@@ -517,6 +533,9 @@ class RobotBreakoutMonitor:
                     continue
                 try:
                     self.tick()
+                    # One bounded observation after trading work, never on a
+                    # synchronous tick / owner-thread order recovery.
+                    self._observe_one_expired_wedge()
                 except Exception as error:
                     print(
                         "[ROBOT BREAKOUT MONITOR LOOP ERROR] "
@@ -530,6 +549,71 @@ class RobotBreakoutMonitor:
                 except Exception:
                     pass
             self._close_local_store()
+
+    def _observe_one_expired_wedge(self) -> bool:
+        """Advance one explicitly marked expired candidate without reviving it.
+
+        The exact immutable snapshot and CAS revision remain the authority.
+        No order matching, reservation, admission, or flow subscription occurs
+        here. Missing history leaves the observation pending for a later pass.
+        """
+        fetch = self._get_wedge_observation_candles
+        if self._account_id.value != "paper" or fetch is None or self._stop.is_set():
+            return False
+        store = self._store()
+        runtime = store.get_robot_runtime_state(self._account_id)
+        if runtime is None or (runtime.mode, runtime.recovery_status) != ("ROBOT_RUNNING", "READY"):
+            return False
+        record = store.next_pending_wedge_monitoring_candidate(
+            self._account_id, after_candidate_id=self._wedge_observation_after_id,
+        )
+        if record is None and self._wedge_observation_after_id:
+            self._wedge_observation_after_id = ""
+            record = store.next_pending_wedge_monitoring_candidate(self._account_id)
+        if record is None:
+            return False
+        self._wedge_observation_after_id = record.candidate_id
+        state = dict(record.robot_state or {})
+        marker = state.get("wedge_monitoring")
+        if (record.status != "EXPIRED"
+                or state.get("phase") != robot_state_machine.PHASE_EXPIRED_AT_APEX
+                or not isinstance(marker, Mapping)
+                or marker.get("version") != 1
+                or marker.get("status") != "PENDING"
+                or marker.get("snapshot_sha256") != record.snapshot_sha256):
+            return False
+        try:
+            candles = fetch(record.symbol.value, record.signal_snapshot)
+            cursor, reason = robot_state_machine.replay_wedge_monitoring(
+                record.signal_snapshot, candles,
+            )
+        except Exception:
+            # Observation unavailability must not enter the execution-error
+            # or quarantine path of a trading candidate.
+            return False
+        previous = marker.get("last_proven_index")
+        if previous is not None and (type(previous) is not int or cursor <= previous):
+            return False
+        # A stop/restart during evidence collection invalidates this pass.
+        latest_runtime = store.get_robot_runtime_state(self._account_id)
+        if (self._stop.is_set() or latest_runtime is None
+                or latest_runtime.version != runtime.version
+                or (latest_runtime.mode, latest_runtime.recovery_status)
+                != ("ROBOT_RUNNING", "READY")):
+            return False
+        state["wedge_monitoring"] = {
+            **marker, "last_proven_index": cursor,
+            "status": "COMPLETE" if reason is not None else "PENDING",
+            "end_reason": reason,
+        }
+        try:
+            store.save_robot_candidate_state(
+                record.candidate_id, status="EXPIRED", robot_state=state,
+                expected_revision=record.state_revision, updated_at_ms=self._now_ms(),
+            )
+        except ConcurrentUpdate:
+            return False
+        return True
 
     @contextmanager
     def shutdown_idle_guard(self):
@@ -4879,11 +4963,27 @@ class RobotBreakoutMonitor:
             if new_state.get("phase") == robot_state_machine.PHASE_EXPIRED_AT_APEX
             else "APPROVED"
         )
+        persisted = dict(new_state)
+        if (status == "EXPIRED" and self._account_id.value == "paper"
+                and record.status == "APPROVED"
+                and "wedge_monitoring" not in persisted):
+            # Mark ONLY this new expiry. The trading phase and EXPIRED status
+            # remain unchanged; old terminal candidates are never resurrected.
+            try:
+                wedge_monitoring_window(record.signal_snapshot)
+                wedge_monitoring_target(record.signal_snapshot)
+            except ScannerGeometryCursorError:
+                pass  # incomplete legacy geometry retains existing expiry
+            else:
+                persisted["wedge_monitoring"] = {
+                    "version": 1, "status": "PENDING",
+                    "snapshot_sha256": record.snapshot_sha256,
+                }
         try:
             self._store().save_robot_candidate_state(
                 record.candidate_id,
                 status=status,
-                robot_state=dict(new_state),
+                robot_state=persisted,
                 expected_revision=record.state_revision,
                 updated_at_ms=self._now_ms(),
             )
