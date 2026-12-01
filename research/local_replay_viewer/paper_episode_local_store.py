@@ -292,12 +292,15 @@ def _exit_actions_update(previous: bytes, incoming: bytes) -> bool:
         old_revision, revision = old.pop("source_revision"), new.pop("source_revision")
         old_actions = old.pop("robot_exit_actions", None)
         actions = new.pop("robot_exit_actions")
+        old_stop = old.pop("robot_breakeven_stop", None)
+        stop = new.pop("robot_breakeven_stop", None)
         if (type(old_revision) is not int or type(revision) is not int
                 or not 0 < old_revision <= revision or old != new
                 or new.get("owner") != "ROBOT" or not isinstance(actions, list)
                 or not 0 < len(actions) <= len(new["execution_allocations"])):
             return False
-        if old_actions is not None and old_actions != actions:
+        if (old_actions is not None and old_actions != actions
+                or old_stop is not None and old_stop != stop):
             return False
         seen = set()
         for row in actions:
@@ -313,18 +316,43 @@ def _exit_actions_update(previous: bytes, incoming: bytes) -> bool:
                                 and allocation["allocation_role"] == "CLOSE"))):
                 return False
             seen.add(eid)
+        if stop is not None:
+            if (new.get("cohort") != "ROBOT" or new.get("side") not in ("LONG", "SHORT")
+                    or not isinstance(stop, dict)
+                    or set(stop) != {"action_id", "partial_execution_id", "occurred_at_ms",
+                                    "previous_stop", "stop_price"}
+                    or not re.fullmatch(r"robot-be-stop-[a-f0-9]{32}", stop["action_id"])):
+                return False
+            matches = [a for a in actions if a["execution_id"] == stop["partial_execution_id"]
+                       and a["action"] == "WEDGE_PARTIAL"]
+            if len(matches) != 1:
+                return False
+            allocation = next(a for a in new["execution_allocations"]
+                              if a["execution_id"] == stop["partial_execution_id"])
+            stamp = stop["occurred_at_ms"]
+            previous, target = Decimal(stop["previous_stop"]), Decimal(stop["stop_price"])
+            if (type(stamp) is not int or not allocation["occurred_at_ms"] <= stamp <= new["closed_at_ms"]
+                    or not previous.is_finite() or not target.is_finite() or min(previous, target) <= 0
+                    or not (target > previous if new["side"] == "LONG" else target < previous)):
+                return False
         return True
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError, StopIteration):
         return False
 
 
 def _with_exit_actions(directory: Path, episode_id: str, base: bytes | None) -> bytes | None:
-    supplement = _read_exact(directory / (episode_id + ".exit-actions.json"), episode_id)
-    if supplement is None:
-        return base
-    if base is None or not _exit_actions_update(base, supplement):
-        raise LocalEpisodeConflict("episode_exit_actions_conflict")
-    return supplement
+    for suffix in (".exit-actions.json", ".be-stop.json"):
+        supplement = _read_exact(directory / (episode_id + suffix), episode_id)
+        if supplement is None:
+            continue
+        if base is None or not _exit_actions_update(base, supplement):
+            raise LocalEpisodeConflict("episode_exit_actions_conflict")
+        if suffix == ".be-stop.json" and (
+                "robot_exit_actions" not in json.loads(base)
+                or "robot_breakeven_stop" not in json.loads(supplement)):
+            raise LocalEpisodeConflict("episode_be_stop_conflict")
+        base = supplement
+    return base
 
 
 def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False,
@@ -346,9 +374,14 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
                 and _same_episode_at_newer_revision(effective, exact)):
             return episode_id  # no overwrite or replacement of historical evidence
         if trusted_exit_action_enrichment and effective is not None and _exit_actions_update(effective, exact):
-            if "robot_exit_actions" in json.loads(effective):
-                return episode_id
-            if not _publish_exclusive(directory, directory / (episode_id + ".exit-actions.json"), exact):
+            old = json.loads(effective)
+            new = json.loads(exact)
+            suffix = ".exit-actions.json"
+            if "robot_exit_actions" in old:
+                if "robot_breakeven_stop" in old or "robot_breakeven_stop" not in new:
+                    return episode_id
+                suffix = ".be-stop.json"
+            if not _publish_exclusive(directory, directory / (episode_id + suffix), exact):
                 return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
                                      trusted_revision_reopen=trusted_revision_reopen,
                                      trusted_mirror_enrichment=trusted_mirror_enrichment,
