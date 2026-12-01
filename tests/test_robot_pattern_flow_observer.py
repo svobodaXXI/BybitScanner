@@ -894,7 +894,7 @@ class ObserverTests(unittest.TestCase):
         detached = {**original, "book_frames": frames}
         snapshots = [detached]
         ctx = _Context(detached["tape"])
-        calls, notifications = [], []
+        calls, notifications, pins = [], [], []
         rest = _REST(recent, None, None)
         hub = SimpleNamespace(
             list_contexts=lambda: (ctx,),
@@ -903,6 +903,9 @@ class ObserverTests(unittest.TestCase):
             promote_flow_research_book=lambda context, rolling=False:
                 calls.append(("promote", context, rolling)) or True,
             private_passive_wedge_snapshot=lambda context: snapshots[0],
+            retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                pins.append((context, expires_at_ms)) or True,
+            release_box_flow_handoff=lambda context: pins.clear(),
         )
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
                                        get_candidates=lambda: (record,))
@@ -923,6 +926,20 @@ class ObserverTests(unittest.TestCase):
                 self.assertFalse(results[0].trading_authorized)
                 self.assertEqual(notifications, [(record.candidate_id, 2)])
                 self.assertEqual(len(rest.requests), 1)
+                self.assertTrue(observer.pin_triangle_recent_for_entry(record))
+                self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
+                self.assertFalse(observer.pin_triangle_recent_for_entry(record))
+                self.assertEqual(pins, [(ctx, window[1]+5000)])
+                # A later native gap, even if original window remains present,
+                # must withdraw the same pinned impulse.
+                received, last = detached["book_frames"][-1]
+                gap = {**last, "type": "delta",
+                       "data": {**last["data"], "u": last["data"]["u"] + 2,
+                                "seq": last["data"]["seq"] + 2}}
+                snapshots[0] = {**detached, "book_frames":
+                    detached["book_frames"] + ((received, gap),)}
+                self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                snapshots[0] = detached
                 # Same real geometry + exact observed flow + independent
                 # executable READY book, no candle-derived direction.
                 from robot_entry_limit import (
@@ -975,6 +992,9 @@ class ObserverTests(unittest.TestCase):
                 snapshots[0] = {**detached, "tape": {**detached["tape"],
                     "prints": detached["tape"]["prints"] + (late,)}}
                 self.assertEqual(observer.get_triangle_recent(record), ())
+                self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                observer.release_triangle_entry_pin()
+                self.assertEqual(pins, [])
                 hosts.return_value = ()
                 self.assertEqual(observer.once(), 0)
                 self.assertEqual(observer.get_triangle_recent(record), ())
