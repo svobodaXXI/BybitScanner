@@ -15,7 +15,7 @@ def _prepared_sealed_key(monkeypatch):
     # Host key attestation is covered independently; fake Nginx fixtures
     # cannot access a real root-owned encrypted systemd credential.
     monkeypatch.setattr(gateway, "verify_main_store_key", lambda: "VERIFIED")
-    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("0")))
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: False)
 
 
 def test_preflight_refuses_unproven_main_store_key_before_nginx(tmp_path, monkeypatch):
@@ -442,7 +442,7 @@ class _GatewayHealth:
     def read(self, *_args):
         return json.dumps({
             "ok": True, "component": "manual_main_read", "trading_enabled": False,
-            "policy_revision": gateway.manual_main_policy_revision((False, Decimal("0"))),
+            "policy_revision": gateway.manual_main_policy_revision(False),
         }).encode("utf-8")
 
 
@@ -496,7 +496,7 @@ def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
 
 def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
     params, site, original, calls = _gateway_deploy_fixture(tmp_path)
-    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("100")))
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: True)
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
         gateway.prepare_gateway("a" * 40, **params)
     assert site.read_text() == original
@@ -507,7 +507,7 @@ def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
         def read(self, *_args):
             return json.dumps({
                 "ok": True, "component": "manual_main_read", "trading_enabled": True,
-                "policy_revision": gateway.manual_main_policy_revision((True, Decimal("100"))),
+                "policy_revision": gateway.manual_main_policy_revision(True),
             }).encode("utf-8")
 
     def open_url(url, **kwargs):
@@ -517,10 +517,10 @@ def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
 
     params["open_url"] = open_url
     assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
-    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("200")))
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: True)
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
         gateway.prepare_gateway("a" * 40, **params)
-    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("100")))
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: False)
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
         gateway.prepare_gateway("a" * 40, **params)
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
@@ -821,7 +821,7 @@ def _policy_transition_fixture(tmp_path, monkeypatch):
                 def read(self, *_args):
                     return json.dumps({
                         "ok": True, "component": "manual_main_read",
-                        "trading_enabled": loaded[0][0],
+                        "trading_enabled": loaded[0],
                         "policy_revision": policy.manual_main_policy_revision(loaded[0]),
                     }).encode()
 
@@ -835,22 +835,22 @@ def _policy_transition_fixture(tmp_path, monkeypatch):
 
 def test_main_policy_transition_restores_exact_intent_without_touching_paper(tmp_path, monkeypatch):
     params, path, calls, loaded, _ = _policy_transition_fixture(tmp_path, monkeypatch)
-    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
-    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125.50",
+    rev = gateway.manual_main_policy_revision(False)
+    assert gateway.set_gateway_policy("a" * 40, enabled=True,
                                       expected_revision=rev, **params).startswith("READY:")
-    assert loaded[0] == (True, Decimal("125.50"))
+    assert loaded[0] == True
     assert gateway._main_policy() == loaded[0]
     assert path.stat().st_mode & 0o777 == 0o644
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
     rev = gateway.manual_main_policy_revision(loaded[0])
     calls.clear()
-    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125.50",
+    assert gateway.set_gateway_policy("a" * 40, enabled=True,
                                       expected_revision=rev, **params).startswith("READY:")
     assert not any(call[1:2] in (("stop",), ("start",)) for call in calls)
-    assert gateway.set_gateway_policy("a" * 40, enabled=False, max_order_usdt=None,
+    assert gateway.set_gateway_policy("a" * 40, enabled=False,
                                       expected_revision=rev, **params).startswith("READY:")
-    assert loaded[0] == (False, Decimal("125.50"))
+    assert loaded[0] == False
     assert gateway._main_policy() == loaded[0]
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
@@ -858,14 +858,14 @@ def test_main_policy_transition_restores_exact_intent_without_touching_paper(tmp
                    or "enable" in call or "disable" in call for call in calls)
 
 
-def test_main_policy_transition_rejects_stale_revision_and_invalid_cap_before_stop(tmp_path, monkeypatch):
+def test_main_policy_transition_rejects_stale_revision_and_non_boolean_before_stop(tmp_path, monkeypatch):
     params, path, calls, _, _ = _policy_transition_fixture(tmp_path, monkeypatch)
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_policy_revision_conflict"):
-        gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+        gateway.set_gateway_policy("a" * 40, enabled=True,
                                    expected_revision="stale", **params)
-    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
-    with pytest.raises(gateway.ManualMainPolicyError):
-        gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="0",
+    rev = gateway.manual_main_policy_revision(False)
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_policy_explicit_intent_required"):
+        gateway.set_gateway_policy("a" * 40, enabled="true",
                                    expected_revision=rev, **params)
     assert not path.exists()
     assert not any(call[1:2] in (("stop",), ("start",)) for call in calls)
@@ -874,20 +874,20 @@ def test_main_policy_transition_rejects_stale_revision_and_invalid_cap_before_st
 def test_main_policy_transition_unproven_stop_never_publishes_enable(tmp_path, monkeypatch):
     params, path, calls, loaded, stop_ok = _policy_transition_fixture(tmp_path, monkeypatch)
     stop_ok[0] = False
-    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
+    rev = gateway.manual_main_policy_revision(False)
     with pytest.raises(gateway.MainGatewayBlocked, match="gateway_command_failed"):
-        gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+        gateway.set_gateway_policy("a" * 40, enabled=True,
                                    expected_revision=rev, **params)
     assert not path.exists()
-    assert loaded[0] == (False, Decimal("0"))
+    assert loaded[0] == False
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
 
 
 def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
     params, path, calls, loaded, _ = _policy_transition_fixture(tmp_path, monkeypatch)
-    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
-    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+    rev = gateway.manual_main_policy_revision(False)
+    assert gateway.set_gateway_policy("a" * 40, enabled=True,
                                       expected_revision=rev, **params).startswith("READY:")
     rev = gateway.manual_main_policy_revision(loaded[0])
     original_open = params["open_url"]
@@ -899,10 +899,10 @@ def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
 
     params["open_url"] = unavailable
     calls.clear()
-    result = gateway.set_gateway_policy("a" * 40, enabled=False, max_order_usdt=None,
+    result = gateway.set_gateway_policy("a" * 40, enabled=False,
                                         expected_revision=rev, **params)
     assert result.startswith("BLOCKED: MAIN policy disabled and worker stopped;")
-    assert gateway._main_policy() == (False, Decimal("125"))
+    assert gateway._main_policy() == False
     assert not params["port_listening"]()
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
