@@ -333,6 +333,22 @@ def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str,
     return state, event
 
 
+def triangle_snapshot_live_at(snapshot: Mapping[str, Any], event_ms: int) -> bool:
+    """Frozen M5 targeting lifetime, not a directional trade signal."""
+    from decimal import Decimal
+    if type(event_ms) is not int or event_ms <= 0:
+        raise RobotStateMachineError("Triangle targeting clock is invalid")
+    projected = _triangle_m5_projection(snapshot)
+    source_ms = snapshot["scanner_source_candle_time_ms"]
+    if event_ms < source_ms + 300_000:
+        raise RobotStateMachineError("Triangle source M5 is not closed")
+    coordinate = Decimal(projected["current_index"]) + Decimal(event_ms-source_ms)/Decimal(60_000)
+    if coordinate >= Decimal(str(projected["apex"]["index"])):
+        return False
+    triangle_targeting_context(snapshot, geometry_index=int(coordinate))
+    return True
+
+
 def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(state, Mapping):
         raise RobotStateMachineError("state must be a mapping")
