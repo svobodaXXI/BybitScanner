@@ -642,6 +642,45 @@ class L200WindowTests(unittest.TestCase):
             # committed baseline or half-written risk intent.
             self.assertIsNotNone(commit_box_impulse_entry(store, **args))
 
+    def test_committed_impulse_never_revives_after_expiry_or_ready_epoch_change(self):
+        from unittest.mock import patch
+        from terminal.application.ikigai_box_first_grid import (
+            commit_box_impulse_entry, box_impulse_entry_window_valid,
+            box_impulse_event_price_valid,
+        )
+        from terminal.domain.models import Price
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            committed = commit_box_impulse_entry(store, **args)
+        self.assertIsNotNone(committed)
+        intent = committed.robot_state["execution"]["box_impulse_intent"]
+        order = store.get_paper_limit(intent["order_id"], record.trading_account_id)
+        now, expiry = intent["decision_ms"], intent["expires_at_ms"]
+        epoch = intent["entry_admission_version"]
+        def valid(candidate=committed, entry=order, **kwargs):
+            return box_impulse_entry_window_valid(candidate, entry, **(
+                dict(ready_version=epoch, event_ms=now, now_ms=now) | kwargs))
+        self.assertTrue(valid())
+        self.assertTrue(valid(event_ms=expiry, now_ms=expiry))
+        self.assertFalse(valid(event_ms=now - 1))
+        self.assertFalse(valid(now_ms=expiry + 1))
+        self.assertFalse(valid(event_ms=expiry + 1, now_ms=expiry + 1))
+        self.assertFalse(valid(event_ms=None))
+        self.assertFalse(valid(entry=replace(order, quantity=D("3"))))
+        refreshed = replace(committed, robot_state={
+            **committed.robot_state,
+            "execution": {**committed.robot_state["execution"],
+                          "entry_admission_version": epoch + 1},
+        })
+        self.assertFalse(valid(candidate=refreshed, ready_version=epoch + 1))
+        book = args["get_book"](record.symbol.value)
+        self.assertTrue(box_impulse_event_price_valid(committed, book))
+        self.assertFalse(box_impulse_event_price_valid(committed, replace(
+            book, bids=(replace(book.bids[0], price=Price(D("91.59"))),),
+            asks=(replace(book.asks[0], price=Price(D("91.6"))),),
+        )))
+        self.assertFalse(box_impulse_event_price_valid(committed, None))
+
 
 if __name__ == "__main__":
     unittest.main()
