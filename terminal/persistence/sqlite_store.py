@@ -3418,7 +3418,11 @@ class SQLiteStore:
         self._assert_owner()
         if not self._box_account_allowed(trading_account_id):
             raise ValueError("Box owned limit requires PAPER or isolated SIMULATION account")
-        with self._transaction():
+        # Reuse the canonical Admission writer when the caller must commit
+        # intent, ownership and the actual order as one atomic operation.
+        context = (nullcontext() if self.in_robot_admission_transaction()
+                   else self._transaction())
+        with context:
             self._reserve_box_order_identity(
                 candidate_id, order_id=order_id, role=role, slot=slot,
             )
@@ -5048,7 +5052,11 @@ class SQLiteStore:
             journal_hash, legacy_flat_row_is_provably_clean,
         )
 
-        with self._transaction():
+        # Reuse the canonical Admission writer when the caller must commit
+        # intent, ownership and the actual order as one atomic operation.
+        context = (nullcontext() if self.in_robot_admission_transaction()
+                   else self._transaction())
+        with context:
             candidate = self._box_ownership_candidate(candidate_id)
             if self._connection.execute(
                 "SELECT 1 FROM box_attempt_ownership WHERE candidate_id=?", (candidate_id,),
