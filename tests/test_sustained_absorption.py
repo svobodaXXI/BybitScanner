@@ -4,7 +4,7 @@ import unittest
 
 from robot_entry_flow_evidence import TakerPrint
 from terminal.market_data.passive_box_replay import (
-    observe_l200_window, replay_passive_box,
+    join_box_l200_certified_prints, observe_l200_window, replay_passive_box,
 )
 from terminal.market_data.sustained_absorption import (
     AvailablePrint, ReconstructedBook, observe_sustained_absorption,
@@ -166,6 +166,80 @@ class L200WindowTests(unittest.TestCase):
         )
         args["receipt"]["subscription_acks"]["publicTrade.BTCUSDT"]["generation"] = 2
         self.assertEqual(observe_l200_window(**args).status, "INVALID_RECEIPT")
+
+
+    def joined_fixture(self):
+        from types import SimpleNamespace
+        from tests.test_robot_pattern_flow_source import PatternFlowSourceTests
+
+        tape, recent, previous, current = PatternFlowSourceTests.fading_source()
+        close = PatternFlowSourceTests.CLOSE
+        args = self.fixture()
+        shift = close - 60_000 - 900
+        frames = tuple((received + shift, {
+            **frame, "cts": frame["cts"] + shift, "ts": frame["ts"] + shift,
+        }) for received, frame in args["frames"])
+        receipt = args["receipt"]
+        receipt["trade_generation"] = tape["generation"]
+        receipt["trade_interval_bracketed"] = False
+        for ack in receipt["subscription_acks"].values():
+            ack["generation"] = tape["generation"]
+            ack["received_at_ms"] += shift
+        known = args["known"] + shift
+        source_id = "box-plan-1"
+        record = SimpleNamespace(
+            candidate_id="box-robot-1", symbol=SimpleNamespace(value="BTCUSDT"),
+            state_revision=4, status="APPROVED",
+            trading_account_id=SimpleNamespace(value="paper"),
+            approved_at_ms=known, updated_at_ms=known, snapshot_sha256="a" * 64,
+            signal_snapshot={
+                "pattern": "IKIGAI_BOX", "environment": "PAPER",
+                "execution_authorized": False, "source_box_candidate_id": source_id,
+                "identity": {"direction": "LONG", "symbol": "BTCUSDT"},
+                "plan": {"direction": "LONG"},
+            },
+            robot_state={"phase": "BOX_ENTRY_READY", "direction": "LONG",
+                         "source_box_candidate_id": source_id},
+        )
+        snapshot = {"tape": tape, "book_frames": frames,
+                    "subscription_acks": receipt["subscription_acks"]}
+        return record, snapshot, receipt, recent, previous, current, close
+
+    def test_exact_l200_interval_uses_certified_tape_without_entry_direction(self):
+        record, snapshot, receipt, recent, previous, current, close = self.joined_fixture()
+        result = join_box_l200_certified_prints(
+            record, snapshot, receipt, recent, previous, current,
+            closed_at_ms=close, decision_ms=close + 5_000,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.absorption.candidate_id, record.candidate_id)
+        self.assertEqual(result.absorption.state_revision, record.state_revision)
+        self.assertEqual(result.absorption.snapshot_sha256, record.snapshot_sha256)
+        self.assertEqual(result.absorption.generation, snapshot["tape"]["generation"])
+        self.assertFalse(result.print_transition.buy_wave_accelerating)
+        self.assertEqual(len(result.print_facts_sha256), 64)
+        self.assertFalse(result.source_complete)
+        self.assertFalse(result.trading_authorized)
+
+    def test_join_rejects_bad_parity_generation_or_outside_certified_interval(self):
+        record, snapshot, receipt, recent, previous, current, close = self.joined_fixture()
+
+        def join(snap=snapshot, proof=receipt):
+            return join_box_l200_certified_prints(
+                record, snap, proof, recent, previous, current,
+                closed_at_ms=close, decision_ms=close + 5_000,
+            )
+
+        self.assertIsNone(join({**snapshot, "tape": {
+            **snapshot["tape"], "prints": snapshot["tape"]["prints"][:-1],
+        }}))
+        self.assertIsNone(join(proof={**receipt, "trade_generation": 99}))
+        shifted = tuple((received + 60_000, {
+            **frame, "cts": frame["cts"] + 60_000, "ts": frame["ts"] + 60_000,
+        }) for received, frame in snapshot["book_frames"])
+        self.assertIsNone(join({**snapshot, "book_frames": shifted}))
+        record.updated_at_ms = snapshot["book_frames"][0][0] + 1
+        self.assertIsNone(join())
 
 
 if __name__ == "__main__":
