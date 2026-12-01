@@ -850,6 +850,70 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from robot_state_machine import STATE_VERSION
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, original, _, recent, window, now = L200WindowTests().recent_fixture()
+        record.signal_snapshot = {"pattern": "Triangle Compression", "symbol": record.symbol.value}
+        record.robot_state = {"pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                              "direction": None, "state_version": STATE_VERSION}
+        frames = deepcopy(original["book_frames"])
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        detached = {**original, "book_frames": frames}
+        snapshots = [detached]
+        ctx = _Context(detached["tape"])
+        calls, notifications = [], []
+        rest = _REST(recent, None, None)
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            subscribe_flow_only=lambda symbol: calls.append(("subscribe", symbol)) or ctx,
+            release_flow_only=lambda symbol: calls.append(("release", symbol)),
+            promote_flow_research_book=lambda context, rolling=False:
+                calls.append(("promote", context, rolling)) or True,
+            private_passive_wedge_snapshot=lambda context: snapshots[0],
+        )
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
+                                       get_candidates=lambda: (record,))
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_triangle_flow_hosts",
+                       return_value=((record, 2),)) as hosts:
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(calls, [])
+                self.assertEqual(rest.requests, [])
+                observer.bind_triangle_flow(lambda host, stamp: (Decimal("99"), Decimal("101")),
+                                            lambda host, epoch: notifications.append((host.candidate_id, epoch)))
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
+                self.assertTrue(observer.recent_once())
+                results = observer.get_triangle_recent(record)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].absorption.direction, "LONG")
+                self.assertFalse(results[0].trading_authorized)
+                self.assertEqual(notifications, [(record.candidate_id, 2)])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(len(rest.requests), 1)
+                snapshots[0] = {**detached, "book_epoch": 2}
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                snapshots[0] = detached
+                record.state_revision += 1
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                record.state_revision -= 1
+                late = replace(detached["tape"]["prints"][-1], trade_id="return",
+                               timestamp_ms=window[1] + 1, received_at_ms=window[1] + 1,
+                               price=Decimal("100"))
+                snapshots[0] = {**detached, "tape": {**detached["tape"],
+                    "prints": detached["tape"]["prints"] + (late,)}}
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                hosts.return_value = ()
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(observer.get_triangle_recent(record), ())
+        finally:
+            observer.close()
+
     def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
         from tests.test_sustained_absorption import L200WindowTests
 
