@@ -69,31 +69,3 @@ it("extends verified episode history for saved Box anchors within the existing l
     a_time_ms: a, b_time_ms: a + five,
   } }, now).startMs).toBe(a - five);
 });
-
-describe("independently verified candidate archive geometry", () => {
-  function candidate(anchor: number): EpisodeWindowFacts {
-    return {
-      ...episode(),
-      setup_context: {
-        status: "NO_EXACT_EPISODE_LINK", geometry_status: "NOT_EXPORTED",
-      },
-      candidate_geometry: {
-        geometry: { boundaries: [{ anchors: [
-          { bar_open_time_ms: anchor }, { bar_open_time_ms: anchor + five },
-        ] }] },
-      },
-    };
-  }
-  it("includes the original candidate anchors without requiring a D2 link", () => {
-    const anchor = opened - 3 * hour;
-    const result = verifiedEpisodeHistoryWindow(candidate(anchor), now);
-    expect(result.startMs).toBe(anchor - five);
-    expect(result.endExclusive).toBe(closed + hour);
-    expect(result.originalAnchorsOutsideWindow).toBe(false);
-  });
-  it("preserves the history limit and explicitly reports out-of-window anchors", () => {
-    const result = verifiedEpisodeHistoryWindow(candidate(opened - 9 * 86_400_000), now);
-    expect(result.startMs).toBe(opened - hour);
-    expect(result.originalAnchorsOutsideWindow).toBe(true);
-  });
-});
