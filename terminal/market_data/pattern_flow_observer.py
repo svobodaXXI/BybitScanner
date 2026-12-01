@@ -1109,6 +1109,43 @@ class PatternFlowObserver:
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
             return False
 
+    def triangle_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        """Check original wave AND executable event against frozen live bounds."""
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook
+        try:
+            if not self.triangle_impulse_source_current(record, ready_version=ready_version):
+                return False
+            with self._lock:
+                pin = self._triangle_entry_pin
+            if pin is None:
+                return False
+            original, _ = pin
+            intent = record.robot_state["execution"]["triangle_impulse_intent"]
+            if (not isinstance(book, NormalizedOrderBook)
+                    or book.symbol != record.symbol or book.health is not BookHealth.READY
+                    or not book.bids or not book.asks
+                    or type(now_ms) is not int or type(book.received_at_ms) is not int
+                    or not intent["decision_ms"] <= book.received_at_ms <= now_ms <= intent["expires_at_ms"]
+                    or now_ms - book.received_at_ms > 1000):
+                return False
+            for stamp in (book.source_event_at_ms, book.source_matching_engine_cts_ms):
+                if stamp is not None and (type(stamp) is not int
+                        or not intent["flow_end_ms"] <= stamp <= now_ms):
+                    return False
+            at_event = self._triangle_bounds(original, book.received_at_ms)
+            current = self._triangle_bounds(original, now_ms)
+            if at_event is None or current is None:
+                return False
+            bid, ask = book.bids[0].price.value, book.asks[0].price.value
+            stop, take = Decimal(intent["stop_price"]), Decimal(intent["take_price"])
+            if not 0 < bid < ask:
+                return False
+            if intent["direction"] == "LONG":
+                return max(at_event[1], current[1], stop) < bid < ask < take
+            return take < bid < ask < min(at_event[0], current[0], stop)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return False
+
     def release_triangle_entry_pin(self) -> None:
         """Release only this passive handoff, never the protected subscription."""
         with self._lock:
