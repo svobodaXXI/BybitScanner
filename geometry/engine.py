@@ -476,11 +476,16 @@ def analyze_geometry(
             if upper_episode != lower_episode:
                 continue
 
-            uses_recovery = _uses_recovered_start(
-                upper_candidate["line"], lower_candidate["line"], global_keys, local_keys
-            )
-            if (upper_candidate.get("recovered_structural_start")
-                    or lower_candidate.get("recovered_structural_start")) and not uses_recovery:
+            uses_recovery = False
+            if (local_keys[0] and local_keys[1]
+                    and isinstance(upper_candidate, dict)
+                    and isinstance(lower_candidate, dict)):
+                uses_recovery = _uses_recovered_start(
+                    upper_candidate.get("line"), lower_candidate.get("line"),
+                    global_keys, local_keys
+                )
+            if any(isinstance(c, dict) and c.get("recovered_structural_start")
+                   for c in (upper_candidate, lower_candidate)) and not uses_recovery:
                 continue
             pair_highs, pair_lows = (local_highs, local_lows) if uses_recovery else (highs, lows)
             if uses_recovery:
