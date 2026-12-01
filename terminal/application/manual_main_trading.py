@@ -1,14 +1,13 @@
 """Account-isolated, at-most-once manual Bybit MAIN command boundary.
 
 No Scanner/Robot/PAPER imports or data writes. Disabled unless separately armed
-by a protected service environment; a checked-in release never enables LIVE.
+by a protected host policy; a checked-in release never enables LIVE.
 UNKNOWN outcomes stay fenced across restarts and must not be replayed.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import threading
@@ -354,12 +353,3 @@ class ManualMainTrader:
             args["takeProfit"] = "0" if op.endswith("/delete") else _number(_positive(take, "take_profit"))
             args["tpTriggerBy"] = "MarkPrice"
         return args
-
-
-def enabled_from_environment() -> tuple[bool, Decimal]:
-    enabled = os.environ.get("BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED", "") == "1"
-    try:
-        cap = Decimal(os.environ.get("BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT", "0"))
-    except InvalidOperation:
-        cap = Decimal("0")
-    return enabled, cap

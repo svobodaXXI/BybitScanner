@@ -806,6 +806,247 @@ class ObserverTests(unittest.TestCase):
         self.assertTrue(match_existing_pattern_flow(scope, receipt, now_ms=clock()))
         observer.close()
 
+    def test_recent_box_observer_reuses_selected_lease_without_waiting_for_m1(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, cursor, recent, window, now = L200WindowTests().recent_fixture()
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, None, None)
+        clock = [now]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: (ctx,),
+                            private_passive_wedge_snapshot=lambda context: snapshots[0]),
+            rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"),
+        )
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)) as hosts:
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(rest.requests, [])
+                self.assertIsNotNone(observer._advance_box_cursor(
+                    (record, 2, ctx), detached, decision=now))
+                self.assertTrue(observer.recent_once())
+                result = observer.get_box_recent(record)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.end_ms, window[1])
+                self.assertFalse(result.trading_authorized)
+                self.assertEqual(len(rest.requests), 1)
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(len(rest.requests), 1)
+                snapshots[0] = {**detached, "book_epoch": detached["book_epoch"] + 1}
+                self.assertIsNone(observer.get_box_recent(record))
+                snapshots[0] = detached
+                record.state_revision += 1
+                self.assertIsNone(observer.get_box_recent(record))
+                record.state_revision -= 1
+                clock[0] = window[1] + 5001
+                self.assertIsNone(observer.get_box_recent(record))
+                clock[0] = now + 8000
+                hosts.return_value = ()
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(len(rest.requests), 1)
+        finally:
+            observer.close()
+
+    def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, cursor, recent, window, now = L200WindowTests().recent_fixture()
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, None, None)
+        clock = [now]
+        pins = []
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            private_passive_wedge_snapshot=lambda context: snapshots[0],
+            retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                pins.append((context, expires_at_ms)) or True,
+            release_box_flow_handoff=lambda context: pins.clear(),
+        )
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"),
+        )
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)):
+                self.assertIsNotNone(observer._advance_box_cursor(
+                    (record, 2, ctx), detached, decision=now))
+                self.assertTrue(observer.recent_once())
+                self.assertTrue(observer.pin_box_recent_for_entry(record))
+                result = observer.get_pinned_box_recent(record)
+                self.assertIsNotNone(result)
+                self.assertEqual(pins, [(ctx, result.end_ms + 5000)])
+                execution = {"entry_mode": "BOX_IMPULSE_LIMIT_V1",
+                             "box_impulse_intent": {
+                    "candidate_id": record.candidate_id,
+                    "candidate_revision": record.state_revision,
+                    "snapshot_sha256": record.snapshot_sha256,
+                    "entry_admission_version": 2, "generation": result.absorption.generation,
+                    "flow_end_ms": result.end_ms,
+                    "print_facts_sha256": result.print_facts_sha256,
+                    "decision_ms": now, "expires_at_ms": min(now + 1000, result.end_ms + 5000),
+                }}
+                committed = SimpleNamespace(**{
+                    **vars(record), "state_revision": record.state_revision + 1,
+                    "robot_state": {**record.robot_state, "execution": execution},
+                })
+                self.assertTrue(observer.box_impulse_source_current(committed))
+                received, last = detached["book_frames"][-1]
+                gap = {**last, "type": "delta",
+                       "data": {**last["data"], "u": last["data"]["u"] + 2,
+                                "seq": last["data"]["seq"] + 2}}
+                snapshots[0] = {**detached, "book_frames":
+                    detached["book_frames"] + ((received, gap),)}
+                self.assertFalse(observer.box_impulse_source_current(committed))
+                snapshots[0] = detached
+                execution["box_impulse_intent"]["print_facts_sha256"] = "0" * 64
+                self.assertFalse(observer.box_impulse_source_current(committed))
+                execution["box_impulse_intent"]["print_facts_sha256"] = result.print_facts_sha256
+                clock[0] = execution["box_impulse_intent"]["expires_at_ms"] + 1
+                self.assertFalse(observer.box_impulse_source_current(committed))
+                observer.release_box_entry_pin()
+                self.assertEqual(pins, [])
+        finally:
+            observer.close()
+
+    def test_liquidation_companion_is_opt_in_bound_and_immutable(self):
+        from terminal.market_data.liquidation_observation import LiquidationObservation
+        from terminal.market_data.pattern_flow_observer import BOX_LIQUIDATION_PAPER_OPT_IN
+        from tests.test_sustained_absorption import L200WindowTests
+
+        for mode in ("off", "events", "silence", "uncovered", "changed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                record, detached, _, recent, window, now = L200WindowTests().recent_fixture()
+                start, end = window
+                ctx = _Context(detached["tape"])
+                requests, snapshots, releases = [], [], []
+                rest = _REST(recent, None, None)
+                legacy = Path(directory) / "box.json"
+                legacy.write_text(json.dumps({
+                    "schema": "PAPER_BOX_PASSIVE_L200_V1",
+                    "candidate_id": record.candidate_id,
+                }), encoding="utf-8")
+                original = legacy.read_bytes()
+                companion = legacy.with_name("box.liquidation.json")
+
+                def snapshot(context, lease, *, start_ms, decision_ms):
+                    self.assertIs(context, ctx)
+                    self.assertEqual((start_ms, decision_ms), window)
+                    snapshots.append(lease)
+                    if mode == "uncovered" or (mode == "changed" and len(snapshots) > 1):
+                        return None
+                    tape = LiquidationObservation(lease, start)
+                    if mode in ("events", "changed"):
+                        self.assertTrue(tape.observe(lease, {
+                            "topic": f"allLiquidation.{lease.symbol}",
+                            "type": "snapshot", "ts": start + 500,
+                            "data": [{"T": start + 400, "s": lease.symbol,
+                                      "S": "Buy", "v": "1", "p": "100"}],
+                        }, received_at_ms=start + 600))
+                    return tape.snapshot(lease, start_ms=start, decision_ms=end,
+                                         connected_through_ms=now)
+
+                hub = SimpleNamespace(
+                    list_contexts=lambda: (ctx,),
+                    private_passive_wedge_snapshot=lambda context: detached,
+                    promote_flow_research_book=lambda context, rolling: True,
+                    begin_passive_liquidation_capture=lambda context, lease: requests.append(lease),
+                    end_passive_liquidation_capture=lambda context, lease: releases.append(lease),
+                    private_liquidation_snapshot=snapshot,
+                )
+                with patch.dict(os.environ, {
+                    BOX_LIQUIDATION_PAPER_OPT_IN: "0" if mode == "off" else "1",
+                }):
+                    observer = PatternFlowObserver(
+                        hub, rest, Path(directory) / "paper.db", clock_ms=lambda: now,
+                        get_candidates=lambda: (record,), box_capture_path=legacy)
+                try:
+                    with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                               return_value=((record, 2),)):
+                        selected = observer._observe_selected_box(record, ctx)
+                        self.assertIsNotNone(selected)
+                        self.assertEqual(len(requests), 0 if mode == "off" else 1)
+                        self.assertIsNotNone(observer._advance_box_cursor(
+                            selected, detached, decision=now))
+                        self.assertTrue(observer.recent_once())
+                        self.assertIsNotNone(observer.get_box_recent(record))
+                        self.assertEqual(len(rest.requests), 1)
+                        self.assertEqual(legacy.read_bytes(), original)
+                        self.assertEqual(companion.exists(), mode in ("events", "silence"))
+                        if companion.exists():
+                            saved = json.loads(companion.read_text(encoding="utf-8"))
+                            self.assertEqual(saved["schema"], "PAPER_BOX_LIQUIDATION_JOIN_V1")
+                            self.assertEqual(saved["candidate_id"], record.candidate_id)
+                            self.assertEqual(saved["ready_epoch"], 2)
+                            self.assertEqual((saved["start_ms"], saved["end_ms"]), window)
+                            self.assertEqual(saved["decision_ms"], now)
+                            self.assertFalse(saved["source_complete"])
+                            self.assertFalse(saved["trading_authorized"])
+                            self.assertTrue(saved["book_bbo"])
+                            self.assertTrue(saved["prints"])
+                            evidence = saved["liquidation_window"]
+                            self.assertEqual(evidence["status"],
+                                "OBSERVED_EVENTS" if mode == "events" else "UNKNOWN")
+                            self.assertEqual(len(evidence["events"]), int(mode == "events"))
+                            self.assertIsNone(observer._box_capture_target(
+                                record, liquidation_join=True))
+                        observer._stop_box_liquidations()
+                        self.assertEqual(releases, requests)
+                finally:
+                    observer.close()
+
+    def test_selected_box_joins_l200_even_without_legacy_direction_certificate(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, receipt, recent, previous, current, close = (
+            L200WindowTests().joined_fixture(rolling=True)
+        )
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, previous, current)
+        clock = [close + 5_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: (ctx,),
+                            private_passive_wedge_snapshot=lambda context: snapshots[0]),
+            rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,),
+        )
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=(record, 2, ctx)), \
+                 patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)):
+                # No existing directional entry certificate: join remains advisory.
+                self.assertEqual(observer.once(), 0)
+                joined = observer.get_box_l200(record)
+                self.assertIsNotNone(joined)
+                self.assertFalse(joined.trading_authorized)
+                self.assertIsNone(observer.get(record))
+                self.assertEqual(len(rest.requests), 3)
+                self.assertEqual(joined.absorption.observation.windows[-1].end_ms, close)
+                snapshots[0] = {**detached, "book_frames": detached["book_frames"][10:]}
+                self.assertIsNotNone(observer.get_box_l200(record))
+                snapshots[0] = {**detached, "book_epoch": detached["book_epoch"] + 1}
+                self.assertIsNone(observer.get_box_l200(record))
+                snapshots[0] = detached
+                original = record.state_revision
+                record.state_revision += 1
+                self.assertIsNone(observer.get_box_l200(record))
+                record.state_revision = original
+                snapshots[0] = {**detached, "tape": {
+                    **detached["tape"], "prints": detached["tape"]["prints"][:-1],
+                }}
+                self.assertIsNone(observer.get_box_l200(record))
+                snapshots[0] = {**detached, "tape": {
+                    **detached["tape"], "generation": detached["tape"]["generation"] + 1,
+                }}
+                self.assertIsNone(observer.get_box_l200(record))
+        finally:
+            observer.close()
+
     def test_proven_wedge_breakout_certifies_early_before_original_retest(self):
         """Real source parity runs on a frozen host in WAITING_RETEST.
 

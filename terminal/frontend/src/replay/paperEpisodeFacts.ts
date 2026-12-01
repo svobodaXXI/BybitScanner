@@ -70,6 +70,7 @@ export type PaperD2Context =
 export type PaperCandidateGeometry = {
   pattern: string;
   timeframe: string;
+  original_timeframe?: string;
   signal_time_ms: number;
   geometry: PaperOriginalGeometry;
 };
@@ -104,6 +105,7 @@ export type PaperCampaignContext = {
   signal_timeframe: string;
   exit_reason: "STOP" | "TAKE";
   exit_execution_id: string;
+  exit_trigger_price?: string;
   recorded_attempts: number;
   campaign_terminal_state: "PROVEN" | "UNPROVEN";
 };
@@ -335,7 +337,7 @@ function parseD2Context(
 
 function parseCandidateGeometry(
   source: unknown, facts: Record<string, unknown>, opened: number,
-  d2: PaperD2Context | undefined,
+  d2: PaperD2Context | undefined, mirrorOriginal = false,
 ): PaperCandidateGeometry {
   const record = object(source);
   const proof = object(record.verified_signal);
@@ -351,6 +353,48 @@ function parseCandidateGeometry(
   const pattern = d2Text(proof.pattern, "pattern");
   const timeframe = d2Text(proof.source_timeframe, "source_timeframe");
   const signalTime = time(record.signal_time_ms, "signal_time_ms");
+  if (mirrorOriginal) {
+    const lineage = object(record.mirror_lineage);
+    const archive = object(record.geometry);
+    const frozen = object(archive.snapshot);
+    const origin = object(frozen.mirror_origin);
+    const levelId = d2Text(lineage.level_id, "mirror level");
+    const levelTf = d2Text(lineage.level_timeframe, "mirror level timeframe");
+    const entryTf = d2Text(lineage.entry_timeframe, "mirror entry timeframe");
+    const durations: Record<string, number> = {"1": 60_000, "5": 300_000,
+      "15": 900_000, "60": 3_600_000, "240": 14_400_000};
+    const confirmationOpen = time(lineage.confirmation_open_ms, "mirror confirmation open");
+    const confirmationClose = time(lineage.confirmation_close_ms, "mirror confirmation close");
+    const archiveId = d2Text(archive.signal_id, "mirror archive id");
+    if (pattern !== "MIRROR" ||
+        proof.evidence_scope !== "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE" ||
+        !/^[a-f0-9]{64}$/.test(String(lineage.candidate_snapshot_sha256)) ||
+        !/^lvl-[a-f0-9]{24}$/.test(levelId) ||
+        !/^mirror-origin:[a-f0-9]{24}$/.test(archiveId) || archiveId === candidate ||
+        !Object.hasOwn(durations, levelTf) || !Object.hasOwn(durations, entryTf) ||
+        ![entryTf, entryTf + "m"].includes(timeframe) ||
+        signalTime <= 0 || signalTime > confirmationOpen ||
+        confirmationClose - confirmationOpen !== durations[entryTf] ||
+        confirmationClose > opened ||
+        origin.level_id !== levelId || origin.retest_confirmed !== false ||
+        !["swing_zone", "pattern_boundary"].includes(String(origin.source)) ||
+        (origin.source === "swing_zone" ? origin.pattern !== null :
+          typeof origin.pattern !== "string" || !origin.pattern))
+      throw new Error("Не доказана связь оригинального уровня MIRROR со сделкой");
+    const geometry = parseOriginalGeometry(record.geometry, {
+      setup_id: archiveId, symbol: facts.symbol as string, timeframe: levelTf,
+    }, opened, "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE");
+    const bars = frozen.bars as unknown[];
+    const boundary = geometry.boundaries.find(b => b.boundary_id === levelId);
+    if (signalTime > geometry.sent_at_ms ||
+        time(object(bars[bars.length - 1]).open_time_ms, "mirror breakout candle") +
+          durations[levelTf] !== signalTime ||
+        !boundary || !["ray", "horizontal-ray"].includes(boundary.kind) ||
+        (origin.source === "swing_zone" && boundary.kind !== "horizontal-ray"))
+      throw new Error("Неверная геометрия исходного уровня MIRROR");
+    return { pattern, timeframe, original_timeframe: levelTf,
+      signal_time_ms: signalTime, geometry };
+  }
   const geometry = parseOriginalGeometry(record.geometry, {
     setup_id: candidate, symbol: facts.symbol as string, timeframe,
   }, opened, "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE");
@@ -578,7 +622,13 @@ function parseCampaignContext(
       last.allocation_role !== "CLOSE" || last.controller !== "ROBOT" ||
       last.occurred_at_ms !== closed || row.exit_execution_id !== last.execution_id)
     throw new Error("Контекст кампании не соответствует исполнениям PAPER");
+  let trigger: string | undefined;
+  if (row.exit_trigger_price !== undefined) {
+    try { trigger = decimal(row.exit_trigger_price, "exit_trigger_price", true); }
+    catch { /* Optional trigger evidence must not hide a proven exit. */ }
+  }
   return {
+    ...(trigger !== undefined ? { exit_trigger_price: trigger } : {}),
     campaign_id: id(row.campaign_id, "campaign_id"),
     candidate_id: id(row.candidate_id, "candidate_id"),
     attempt_index: index, recorded_attempts: count,
@@ -675,8 +725,12 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
 
   const d2 = f.setup_context !== undefined
     ? parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened) : undefined;
-  const candidate = f.candidate_geometry !== undefined
+  let candidate = f.candidate_geometry !== undefined
     ? parseCandidateGeometry(f.candidate_geometry, f, opened, d2) : undefined;
+  if (!candidate && f.mirror_original_geometry !== undefined) {
+    try { candidate = parseCandidateGeometry(f.mirror_original_geometry, f, opened, d2, true); }
+    catch { /* Optional lineage cannot hide independently proven executions. */ }
+  }
   let boxPlan: PaperBoxPlanGeometry | undefined;
   if (f.box_plan_geometry !== undefined && !candidate) {
     try { boxPlan = parseBoxPlanGeometry(f.box_plan_geometry, f, opened, d2); }
@@ -788,6 +842,37 @@ export function revealedPaperMarkers(
   return overlay.markers.filter(item => seen.has(item.candle_start_ms));
 }
 
+/** Seek only within the revealed verified public history. An execution at
+ * the exact M5 boundary belongs to the new bar, not the preceding one.
+ * Other already-visible observations may be inspected at their first
+ * covering closed bar. Never move forward or interpolate missing candles.
+ */
+export function paperEvidenceCursor(
+  document: ReplayDocument, overlay: PaperOverlay, currentCursor: number,
+  timeMs: number, executionId?: string,
+): number | null {
+  if (document.demo || document.mode !== "MARKET_ONLY" ||
+      !document.market_data_source || overlay.status !== "MATCHED" ||
+      !Number.isSafeInteger(timeMs) || !Number.isSafeInteger(currentCursor))
+    return null;
+  const limit = Math.max(0, Math.min(currentCursor, document.events.length));
+  const marker = executionId === undefined ? undefined
+    : overlay.markers.find(item => item.execution_id === executionId && item.time_ms === timeMs);
+  if (executionId !== undefined && !marker) return null;
+  for (let i = 0; i < limit; i++) {
+    const event = document.events[i], bar = event.candle;
+    if (event.kind !== "CANDLE_CLOSED" || !bar) continue;
+    const matches = marker
+      ? bar.start_ms === marker.candle_start_ms && bar.start_ms <= timeMs && timeMs < bar.end_ms
+      : bar.start_ms <= timeMs && timeMs <= bar.end_ms;
+    if (!matches || event.time_ms < timeMs) continue;
+    let next = i + 1;
+    while (next < limit && document.events[next].time_ms === event.time_ms) next++;
+    return next;
+  }
+  return null;
+}
+
 /** Count only revealed, source-proven PAPER allocations; never virtual fills. */
 export function visiblePaperExecutionCounts(
   facts: PaperEpisodeFacts | null, overlay: PaperOverlay, candles: readonly ReplayCandle[],
@@ -813,7 +898,7 @@ export function visiblePaperCampaignContext(
   facts: PaperEpisodeFacts | null, overlay: PaperOverlay,
   candles: readonly ReplayCandle[], at: number | null,
 ): { signal?: Pick<PaperCampaignContext, "signal_time_ms" | "signal_pattern" | "signal_timeframe" | "candidate_id">;
-     attemptIndex?: number; exitReason?: "STOP" | "TAKE" } {
+     attemptIndex?: number; exitReason?: "STOP" | "TAKE"; exitTriggerPrice?: string } {
   const context = facts?.campaign_context;
   if (!facts || !context || overlay.status !== "MATCHED" || at === null) return {};
   const visible = new Set(revealedPaperMarkers(overlay, candles).map(marker => marker.execution_id));
@@ -824,7 +909,10 @@ export function visiblePaperCampaignContext(
   };
   if (at >= facts.opened_at_ms && visible.has(facts.execution_allocations[0].execution_id))
     result.attemptIndex = context.attempt_index;
-  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id))
+  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id)) {
     result.exitReason = context.exit_reason;
+    if (context.exit_trigger_price !== undefined)
+      result.exitTriggerPrice = context.exit_trigger_price;
+  }
   return result;
 }

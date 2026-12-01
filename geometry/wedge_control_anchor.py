@@ -445,12 +445,16 @@ class ControlAnchorObservation:
             self.valid = False
             return None
         index = len(self.rows)-1
-        projected = (Decimal(str(self.line["anchor_price"]))
-                     + Decimal(str(self.line["second_price"] - self.line["anchor_price"]))
-                     * Decimal(index-self.line["anchor_index"])
-                     / Decimal(self.line["second_index"]-self.line["anchor_index"]))
+        # Compare in anchor-price coordinates without binary-float
+        # subtraction or division rounding: an exact touch is not a break.
+        anchor = Decimal(str(self.line["anchor_price"]))
+        second = Decimal(str(self.line["second_price"]))
+        span = self.line["second_index"] - self.line["anchor_index"]
+        offset = index - self.line["anchor_index"]
+        price_delta = (price - anchor) * span
+        line_delta = (second - anchor) * offset
         already_broken = self.broken
-        if (price > projected if self.family == "falling" else price < projected):
+        if (price_delta > line_delta if self.family == "falling" else price_delta < line_delta):
             self.broken = True
         old = self.extreme
         new_extreme = price < old if self.family == "falling" else price > old

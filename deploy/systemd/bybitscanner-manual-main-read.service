@@ -1,10 +1,10 @@
 # MANUAL MAIN read-only service. The authorized Gitless EDITOR_ONLY monolith
 # may install/start this unit only after authenticated ingress attestation.
 # Recover unexpected process failure only; explicit stop cancels restart.
-# No boot enablement or trading, PAPER DB or Robot authority.
+# Boot installation requires separate owner authorization; no PAPER/Robot authority.
 # Unlike PaperRuntime this process has no Robot/PAPER DB/STOP/TAKE owner.
 [Unit]
-Description=BybitScanner manual MAIN read gateway (loopback, no trading)
+Description=BybitScanner independent manual MAIN gateway (loopback)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60
@@ -29,4 +29,6 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/bybitscanner-manual-main
 UMask=0077
-# The service has no Install section: cannot auto-enable itself.
+# No enable action is performed by installing this file.
+[Install]
+WantedBy=multi-user.target

@@ -86,7 +86,8 @@ def prove_robot_open_trade_ledger(
     )
 
 
-def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=None):
+def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=None,
+                         historical_closed: bool = False):
 
     """Exact one-trade reduction lineage for STOP/TAKE and final PnL.
 
@@ -105,7 +106,17 @@ def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=
             or not Decimal(0) < remaining_quantity < trade.entry_quantity):
         raise RuntimeError("Wedge partial remainder not proven")
     candidate = store.get_robot_candidate(trade.candidate_id)
-    if (candidate is None or candidate.status != "OPEN"
+    if historical_closed and (
+        position is not None or trade.trading_account_id.value != "paper"
+        or not trade.exit_reason or trade.exit_time_ms is None
+        or trade.exit_time_ms < trade.entry_time_ms
+        or trade.updated_at_ms < trade.exit_time_ms
+        or trade.entry_position_version is None or trade.entry_position_version < 1
+        or candidate is None or candidate.updated_at_ms < trade.updated_at_ms
+    ):
+        raise RuntimeError("Historical Wedge partial requires settled PAPER ledger")
+    expected_status = "CLOSED" if historical_closed else "OPEN"
+    if (candidate is None or candidate.status != expected_status
             or candidate.trading_account_id != trade.trading_account_id
             or candidate.symbol != trade.symbol
             or candidate.signal_snapshot.get("pattern") != trade.pattern
@@ -165,7 +176,10 @@ def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=
     if (facts.original_quantity != trade.entry_quantity
             or facts.average_entry != trade.average_entry
             or facts.closed_quantity != Decimal(intent["partial_quantity"])
-            or facts.latest_partial_fill_ms <= int(intent["trigger_candle_end_ms"])):
+            or facts.latest_partial_fill_ms <= int(intent["trigger_candle_end_ms"])
+            or (historical_closed and not (
+                trade.entry_time_ms < facts.latest_partial_fill_ms <= trade.exit_time_ms
+            ))):
         raise RuntimeError("Wedge partial fills contradict durable trade/intent")
     if position is not None:
         # Every applied PAPER fill advances the position projection exactly

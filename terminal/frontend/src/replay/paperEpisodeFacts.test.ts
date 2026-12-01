@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -82,6 +82,31 @@ const originalArchive = {
 };
 
 describe("PAPER episode facts are display-only, never SIMULATION fills", () => {
+  it("seeks only to the closed bar of an already revealed factual execution", () => {
+    const history = market();
+    const facts = parsePaperEpisodeFacts(source);
+    const overlay = matchPaperFactsToMarket(facts, history);
+    expect(paperEvidenceCursor(history, overlay, 10, source.opened_at_ms, "exec-1")).toBe(3);
+    expect(paperEvidenceCursor(history, overlay, 10, source.closed_at_ms, "exec-2")).toBe(8);
+    expect(paperEvidenceCursor(history, overlay, 7, source.closed_at_ms, "exec-2")).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, source.opened_at_ms, "unknown")).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, source.opened_at_ms + 1, "exec-1")).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, t - 1)).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, t + 300000)).toBe(1);
+    expect(paperEvidenceCursor(history, overlay, 1, t + 301000)).toBeNull();
+    expect(paperEvidenceCursor(history, {status: "WAIT_MARKET", reason: "missing", markers: []}, 10,
+      source.opened_at_ms, "exec-1")).toBeNull();
+    const boundary = t + 600000;
+    const exact = parsePaperEpisodeFacts({
+      ...source, opened_at_ms: boundary, execution_allocations: [
+        {...source.execution_allocations[0], occurred_at_ms: boundary},
+        source.execution_allocations[1],
+      ],
+    });
+    const exactOverlay = matchPaperFactsToMarket(exact, history);
+    expect(paperEvidenceCursor(history, exactOverlay, 10, boundary, "exec-1")).toBe(3);
+    expect(paperEvidenceCursor(history, exactOverlay, 2, boundary, "exec-1")).toBeNull();
+  });
   it("accepts the exact short ticker through facts, history, coordinates and marker matching", () => {
     for (const symbol of ["SUSDT", "WUSDT", "ARUSDT", "BTCUSDT", "1000000MOGUSDT", "A".repeat(26) + "USDT"]) {
       const facts = parsePaperEpisodeFacts({ ...source, symbol });
@@ -581,6 +606,26 @@ describe("Exact campaign metadata is causal and optional", () => {
     exit_reason: "STOP", exit_execution_id: "exec-2",
     campaign_terminal_state: "UNPROVEN", decisions_coverage: "NOT_PROVIDED",
   };
+  it("reveals the proven trigger only with the closing candle, not before", () => {
+    const facts = parsePaperEpisodeFacts({ ...source, campaign_context: {
+      ...context, exit_trigger_price: "99.25",
+    } });
+    const history = market();
+    const overlay = matchPaperFactsToMarket(facts, history);
+    const candles = history.events.map(e => e.candle!);
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 7), source.closed_at_ms).exitTriggerPrice)
+      .toBeUndefined();
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 8), t + 8 * 300000).exitTriggerPrice)
+      .toBe("99.25");
+    for (const price of ["0", "NaN", "-2", 99]) {
+      const bad = parsePaperEpisodeFacts({ ...source, campaign_context: {
+        ...context, exit_trigger_price: price,
+      } });
+      expect(bad.campaign_context?.exit_trigger_price).toBeUndefined();
+      expect(bad.campaign_context?.exit_reason).toBe("STOP");
+      expect(bad.execution_allocations).toEqual(source.execution_allocations);
+    }
+  });
   it("reveals signal, attempt and exact STOP only at their proven times", () => {
     const facts = parsePaperEpisodeFacts({ ...source, campaign_context: context });
     const history = market();
@@ -630,5 +675,60 @@ describe("Exact campaign metadata is causal and optional", () => {
       campaign_context: context,
     });
     expect(manual.campaign_context).toBeUndefined();
+  });
+});
+
+
+describe("Exact MIRROR breakout archive with a different entry timeframe", () => {
+  const d2 = { status: "D2_STORE_ABSENT", source: "TRADING_DIARY_D2",
+    geometry_status: "NOT_EXPORTED", decision_scope: "D2_OBSERVATIONS_NOT_ROBOT_RUNTIME_LOG" };
+  const levelId = "lvl-" + "a".repeat(24);
+  const archiveId = "mirror-origin:" + "b".repeat(24);
+  const payload = {
+    verified_signal: {
+      trade_episode_id: source.trade_episode_id, source_revision: source.source_revision,
+      candidate_id: "entry-42", pattern: "MIRROR", source_timeframe: "1m",
+      status: "PROVEN", provenance: "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+      evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+    },
+    signal_time_ms: t + 300_000,
+    mirror_lineage: {
+      level_id: levelId, level_timeframe: "5", entry_timeframe: "1",
+      confirmation_open_ms: t + 360_000, confirmation_close_ms: t + 420_000,
+      candidate_snapshot_sha256: "c".repeat(64),
+    },
+    geometry: {
+      ...originalArchive, signal_id: archiveId,
+      linkage_basis: "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE",
+      snapshot: {
+        ...originalArchive.snapshot, signal_id: archiveId, timeframe: "5",
+        bars: [
+          {open_time_ms: t - 300_000, open: 100, high: 102, low: 98, close: 101},
+          {open_time_ms: t, open: 100, high: 102, low: 98, close: 101},
+        ],
+        mirror_origin: {level_id: levelId, source: "swing_zone", pattern: null, retest_confirmed: false},
+        boundaries: [{boundary_id: levelId, kind: "horizontal-ray",
+          anchors: [{bar_open_time_ms: t - 300_000, price: 99}]}],
+      },
+    },
+  };
+  it("preserves both timeframes and the immutable source anchors", () => {
+    const facts = parsePaperEpisodeFacts({...source, setup_context: d2, mirror_original_geometry: payload});
+    expect(facts.candidate_geometry?.geometry.signal_id).toBe(archiveId);
+    expect(facts.candidate_geometry?.geometry.boundaries).toEqual(payload.geometry.snapshot.boundaries);
+    expect(facts.candidate_geometry?.timeframe).toBe("1m");
+    expect(facts.candidate_geometry?.original_timeframe).toBe("5");
+  });
+  it("does not hide fills when optional MIRROR lineage conflicts", () => {
+    for (const bad of [
+      {...payload, verified_signal: {...payload.verified_signal, source_revision: 99}},
+      {...payload, mirror_lineage: {...payload.mirror_lineage, level_id: "lvl-" + "d".repeat(24)}},
+      {...payload, mirror_lineage: {...payload.mirror_lineage, entry_timeframe: "5"}},
+      {...payload, signal_time_ms: t + 300_001},
+    ]) {
+      const facts = parsePaperEpisodeFacts({...source, setup_context: d2, mirror_original_geometry: bad});
+      expect(facts.candidate_geometry).toBeUndefined();
+      expect(facts.execution_allocations).toHaveLength(2);
+    }
   });
 });

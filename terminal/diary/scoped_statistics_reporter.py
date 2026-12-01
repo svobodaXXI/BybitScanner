@@ -91,6 +91,34 @@ def _load_verified_box_handoffs(conn: sqlite3.Connection):
     return _verified_box_handoffs(rows)
 
 
+def _load_verified_mirror_candidate_snapshots(conn: sqlite3.Connection):
+    """Read immutable MIRROR terms from the same PAPER snapshot as fills."""
+    rows = conn.execute(
+        """SELECT c.* FROM robot_candidates c
+           WHERE c.trading_account_id=? AND EXISTS (
+               SELECT 1 FROM robot_trades t
+               WHERE t.trading_account_id=c.trading_account_id
+                 AND t.candidate_id=c.candidate_id AND t.pattern='MIRROR'
+           )""", ("paper",),
+    ).fetchall()
+    result = []
+    for row in rows:
+        try:
+            record = _robot_candidate_from_row(row)
+        except (SchemaError, ValueError, TypeError, KeyError, ArithmeticError, IndexError):
+            continue
+        if (record.trading_account_id.value != "paper"
+                or record.signal_snapshot.get("pattern") != "MIRROR"):
+            continue
+        result.append({
+            "candidate_id": record.candidate_id,
+            "symbol": record.symbol.value,
+            "snapshot_sha256": record.snapshot_sha256,
+            "signal_snapshot": record.signal_snapshot,
+        })
+    return tuple(result)
+
+
 def load_paper_source_snapshot(
     db_path: str | Path, *, include_campaign_evidence: bool = False,
     include_wedge_evidence: bool = False,
@@ -145,6 +173,14 @@ def load_paper_source_snapshot(
                     name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
                     for name, sql in wedge_queries.items()
                 }
+                # An optional immutable MIRROR snapshot must not erase the
+                # independently proven episode or legacy archive lineage.
+                try:
+                    wedge_evidence["mirror_candidate_snapshots"] = (
+                        _load_verified_mirror_candidate_snapshots(conn)
+                    )
+                except sqlite3.Error:
+                    pass
                 # Optional durable entry ownership for Box MARKET/LIMIT paths.
                 # Missing legacy tables cannot erase the independent Wedge proof.
                 try:
@@ -182,7 +218,8 @@ def load_paper_source_snapshot(
                               FROM robot_trades WHERE trading_account_id=?""",
                 "entry_ownership": """SELECT trading_account_id,candidate_id,order_id,role
                                         FROM box_order_ownership WHERE trading_account_id=?""",
-                "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id
+                "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id,
+                                        symbol,trigger_price
                                    FROM paper_protection_obligations WHERE trading_account_id=?""",
             }
             try:

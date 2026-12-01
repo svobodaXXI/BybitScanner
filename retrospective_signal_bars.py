@@ -159,6 +159,90 @@ def fetch_closed_extension(
         raise RetrospectiveBarsError("retrospective_history_unavailable") from exc
 
 
+def validate_prefix(snapshot: dict, bars: list[dict], from_ms: int) -> list[dict]:
+    """Validate an already verified preceding window, without mutating source."""
+    try:
+        period = TF_MS[str(snapshot["timeframe"])]
+        first = snapshot["bars"][0]["open_time_ms"]
+        if (type(from_ms) is not int or from_ms < 0 or first % period != 0
+                or not isinstance(bars, list) or not 1 <= len(bars) <= MAX_EXTENSION_BARS
+                or len(bars) + len(snapshot["bars"]) > 2000
+                or from_ms + len(bars) * period != first):
+            raise RetrospectiveBarsError("invalid_preceding_window")
+        normalized = []
+        for offset, bar in enumerate(bars):
+            if (not isinstance(bar, dict) or set(bar) != {
+                    "open_time_ms", "open", "high", "low", "close",
+                } or type(bar["open_time_ms"]) is not int
+                    or bar["open_time_ms"] != from_ms + offset * period
+                    or any(type(bar[field]) not in (int, float)
+                           for field in ("open", "high", "low", "close"))):
+                raise RetrospectiveBarsError("invalid_preceding_ohlc")
+            normalized.append({"open_time_ms": bar["open_time_ms"],
+                               **{field: float(bar[field]) for field in ("open", "high", "low", "close")}})
+        validate_snapshot(
+            {**snapshot, "bars": [*normalized, *snapshot["bars"]]},
+            candidate_id=snapshot["signal_id"], symbol=snapshot["symbol"],
+            timeframe=snapshot["timeframe"],
+        )
+        return normalized
+    except RetrospectiveBarsError:
+        raise
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+        raise RetrospectiveBarsError("invalid_extended_snapshot") from exc
+
+
+def fetch_closed_prefix(
+    snapshot: dict, *, from_ms: int | None = None, before_ms: int | None = None,
+    session=None, now_ms: int | None = None,
+) -> tuple[int, list[dict]]:
+    """Read verified contiguous closed OHLC preceding an immutable source.
+
+    Return the complete prefix through the candle immediately before the
+    original first bar. A later request can extend the prefix or recheck an
+    exact saved start; no original candle is replaced or synthesized.
+    """
+    try:
+        interval = str(snapshot["timeframe"])
+        period = TF_MS[interval]
+        first = snapshot["bars"][0]["open_time_ms"]
+        validate_snapshot(
+            snapshot, candidate_id=snapshot["signal_id"],
+            symbol=snapshot["symbol"], timeframe=snapshot["timeframe"],
+        )
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        raise RetrospectiveBarsError("invalid_source_snapshot") from exc
+    current = int(time.time() * 1000) if now_ms is None else now_ms
+    if first % period != 0 or first > current or first < period:
+        raise RetrospectiveBarsError("invalid_retrospective_cutoff")
+    maximum = min(MAX_EXTENSION_BARS, 2000 - len(snapshot["bars"]), first // period)
+    if maximum <= 0:
+        raise RetrospectiveBarsError("retrospective_range_too_large")
+    if from_ms is not None and before_ms is not None:
+        raise RetrospectiveBarsError("invalid_retrospective_cutoff")
+    if from_ms is None:
+        previous = first if before_ms is None else before_ms
+        if (type(previous) is not int or previous > first
+                or previous < 0 or (first - previous) % period != 0):
+            raise RetrospectiveBarsError("invalid_retrospective_cutoff")
+        if previous <= first - maximum * period:
+            raise RetrospectiveBarsError("retrospective_range_too_large")
+        start = max(first - maximum * period, previous - 100 * period)
+    else:
+        start = from_ms
+    if (type(start) is not int or start < 0 or start >= first
+            or (first - start) % period != 0):
+        raise RetrospectiveBarsError("invalid_retrospective_cutoff")
+    count = (first - start) // period
+    if count > maximum:
+        raise RetrospectiveBarsError("retrospective_range_too_large")
+    _, bars = _fetch_verified_market_bars(
+        symbol=snapshot["symbol"], interval=interval, after_ms=start - period,
+        count=count, session=session, require_identity=True,
+    )
+    return start, validate_prefix(snapshot, bars, start)
+
+
 def fetch_closed_trade_timeframe(
     snapshot: dict, *, interval: str, after_ms: int,
     session=None, now_ms: int | None = None,

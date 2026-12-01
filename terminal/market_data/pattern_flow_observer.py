@@ -27,10 +27,18 @@ from robot_entry_flow_evidence import (
 )
 from terminal.domain.models import TradingAccountId
 from terminal.market_data.impulse_observation import ObservedPrint
+from terminal.market_data.liquidation_observation import (
+    LiquidationLease, liquidation_archive_window,
+)
 from terminal.market_data.pattern_flow_shadow_evidence import window_digest
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.private_box_host_evidence import inspect_private_box_receipts
 from terminal.market_data.impulse_producer import certified_snapshot
+from terminal.market_data.passive_box_replay import (
+    BoxL200PrintJoin, BoxRecentPrintJoin, L200BookCursor,
+    RECENT_BOX_MAX_AGE_MS, join_box_l200_certified_prints,
+    recent_box_window, join_box_recent_prints,
+)
 from terminal.persistence.sqlite_store import SQLiteStore
 
 
@@ -42,6 +50,7 @@ BOX_ARCHIVE_SLOTS = 16
 BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
 IMPULSE_EARLY_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_IMPULSE_EARLY_PAPER_AUTO"
+BOX_LIQUIDATION_PAPER_OPT_IN = "BYBITSCANNER_BOX_LIQUIDATION_CAPTURE_PAPER"
 
 
 def pattern_flow_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -336,15 +345,38 @@ class PatternFlowObserver:
         self._box_capture_path = box_capture_path
         # Single observer writer, lazily recovered from immutable slots.
         self._box_archive_index: tuple[set[str], list[Path]] | None = None
+        self._box_liquidation_archive_index: tuple[set[str], list[Path]] | None = None
+        self._box_liquidation_enabled = (
+            not capture_only and box_capture_path is not None
+            and os.environ.get(BOX_LIQUIDATION_PAPER_OPT_IN) == "1"
+        )
+        self._liquidation_host: tuple | None = None
         # Private opt-in recorder only: no certified flow or Robot advice.
         self._capture_only = capture_only
         # Same owner-approved dual opt-in as the canonical PAPER entry.
         # Capture-only and legacy source-only modes retain their old ordering.
         self._prioritize_early_wedge = not capture_only and impulse_early_paper_enabled()
         self._capture_host_key: tuple | None = None
+        # One optional Box observation; never part of the legacy entry receipt.
+        self._box_l200: tuple | None = None
+        self._box_cursor: tuple | None = None
+        self._box_recent: tuple | None = None
+        self._box_entry_pin: tuple | None = None
+        self._box_entry_callback = None
+        self._last_recent_request_ms: int | None = None
+
+    def bind_box_entry_callback(self, callback) -> None:
+        """Explicit pre-start binding to the existing PAPER Robot monitor."""
+        if self._started or self._capture_only or self._box_entry_callback is not None:
+            raise RuntimeError("Box entry callback cannot be bound")
+        if not callable(callback):
+            raise TypeError("Box entry callback must be callable")
+        self._box_entry_callback = callback
 
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
+        self._clear_box_cursor()
+        self._stop_box_liquidations()
         if self._capture_only:
             end = getattr(self._hub, "end_protected_research_capture", None)
             if end is not None:
@@ -353,7 +385,7 @@ class PatternFlowObserver:
         if release is not None:
             release(symbol)
 
-    def _sync_flow_probe(self, candidates: tuple) -> None:
+    def _sync_flow_probe(self, candidates: tuple) -> tuple | None:
         """Warm one APPROVED candidate, including before its first retest.
 
         Source warming alone grants no flow proof or order authority. When
@@ -489,9 +521,18 @@ class PatternFlowObserver:
                             # Optional L2 failure must not block trading flow.
                             pass
                 if not self._capture_only:
-                    self._observe_selected_box(chosen, context)
+                    selected = self._observe_selected_box(chosen, context)
+                    if selected is None:
+                        self._stop_box_liquidations()
+                    if selected is None and getattr(context, "rolling_book", False):
+                        # A same-symbol non-Box host cannot inherit this
+                        # optional rolling mode; do not subscribe a new topic.
+                        self._hub.promote_flow_research_book(context)
+                    return selected
+        self._stop_box_liquidations()
+        return None
 
-    def _box_capture_target(self, record) -> Path | None:
+    def _box_capture_target(self, record, *, liquidation_join: bool = False) -> Path | None:
         """Bounded private archive; preserve the legacy first sample unchanged.
 
         Active-flow samples are keyed by candidate, not state revision.
@@ -503,14 +544,20 @@ class PatternFlowObserver:
         if first is None:
             return None
         if self._capture_only:
-            return None if first.exists() else first
+            return None if liquidation_join or first.exists() else first
+        index_attr = "_box_archive_index"
+        schema = "PAPER_BOX_PASSIVE_L200_V1"
+        if liquidation_join:
+            first = first.with_name(f"{first.stem}.liquidation{first.suffix}")
+            index_attr = "_box_liquidation_archive_index"
+            schema = "PAPER_BOX_LIQUIDATION_JOIN_V1"
         candidate_id = record.candidate_id
         if not isinstance(candidate_id, str) or not candidate_id:
             return None
-        if self._box_archive_index is None:
+        if getattr(self, index_attr) is None:
             # Fail closed for this observer lifetime on corrupt inventory;
             # do not repeatedly parse large files on the flow loop.
-            self._box_archive_index = set(), []
+            setattr(self, index_attr, (set(), []))
             seen: set[str] = set()
             free: list[Path] = []
             slots = [first] + [
@@ -532,16 +579,43 @@ class PatternFlowObserver:
                     return None
                 existing = json.loads(raw)
                 identity = existing.get("candidate_id")
-                if (existing.get("schema") != "PAPER_BOX_PASSIVE_L200_V1"
+                if (existing.get("schema") != schema
                         or not isinstance(identity, str) or not identity
                         or identity in seen):
                     return None
                 seen.add(identity)
-            self._box_archive_index = seen, free
-        seen, free = self._box_archive_index
+            setattr(self, index_attr, (seen, free))
+        seen, free = getattr(self, index_attr)
         return free[0] if free and candidate_id not in seen else None
 
-    def _observe_selected_box(self, chosen, context) -> None:
+    def _stop_box_liquidations(self) -> None:
+        previous, self._liquidation_host = self._liquidation_host, None
+        if previous is not None:
+            try:
+                self._hub.end_passive_liquidation_capture(previous[0], previous[1])
+            except Exception:
+                pass  # Optional observation never blocks existing flow.
+
+    def _sync_box_liquidations(self, host, epoch, context) -> None:
+        if not self._box_liquidation_enabled:
+            return
+        try:
+            generation = context.impulse_observation.snapshot()["generation"]
+            lease = LiquidationLease(
+                host.symbol.value, host.candidate_id, host.state_revision, generation)
+            key = (host.candidate_id, host.state_revision, host.snapshot_sha256,
+                   host.updated_at_ms, epoch)
+            previous = self._liquidation_host
+            if (previous is not None and
+                    (previous[0] is not context or previous[1:] != (lease, key))):
+                self._stop_box_liquidations()
+            self._liquidation_host = context, lease, key
+            # The hub deduplicates requests and fences ACK/replacement.
+            self._hub.begin_passive_liquidation_capture(context, lease)
+        except Exception:
+            self._stop_box_liquidations()
+
+    def _observe_selected_box(self, chosen, context) -> tuple | None:
         """Research may promote only the selected, already-owned passive lease."""
         if (self._box_capture_path is None
                 or chosen.status != "APPROVED"
@@ -549,8 +623,8 @@ class PatternFlowObserver:
                 or (chosen.robot_state or {}).get("phase") != "BOX_ENTRY_READY"):
             return
         try:
-            if self._box_capture_target(chosen) is None:
-                return
+            # The existing Box research opt-in bounds source warming, not
+            # the number of files left in its immutable archive.
             for host, epoch in read_box_capture_hosts(
                     self._db_path, self._clock(), candidate_id=chosen.candidate_id):
                 if (host.candidate_id == chosen.candidate_id
@@ -558,12 +632,503 @@ class PatternFlowObserver:
                         and host.state_revision == chosen.state_revision
                         and host.updated_at_ms == chosen.updated_at_ms
                         and host.snapshot_sha256 == chosen.snapshot_sha256):
-                    if self._hub.promote_flow_research_book(context):
+                    if self._hub.promote_flow_research_book(context, rolling=True):
+                        self._sync_box_liquidations(host, epoch, context)
                         self._save_box_capture(host, epoch, context)
-                    return
+                        return host, epoch, context
+                    return None
         except Exception:
             # An optional research failure must not interrupt trading flow.
             return
+
+    def _clear_box_cursor(self) -> None:
+        self._box_cursor = None
+        with self._lock:
+            self._box_l200 = None
+            self._box_recent = None
+
+    def _advance_box_cursor(self, selected, detached, *, decision: int) -> L200BookCursor | None:
+        """Observer-thread checkpoint; raw ingress remains a bounded deque."""
+        if selected is None or detached is None:
+            self._clear_box_cursor()
+            return None
+        host, epoch, context = selected
+        try:
+            tape = detached["tape"]
+            frames = detached["book_frames"]
+            acks = detached["subscription_acks"]
+            generation, book_epoch = tape["generation"], detached["book_epoch"]
+            symbol = host.symbol.value
+            if (tape["symbol"] != symbol or tape["invalid_frames"] != 0
+                    or type(generation) is not int or type(book_epoch) is not int
+                    or not frames):
+                self._clear_box_cursor()
+                return None
+            for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
+                ack = acks[topic]
+                if (ack["generation"] != generation
+                        or type(ack["received_at_ms"]) is not int):
+                    self._clear_box_cursor()
+                    return None
+            key = (host.candidate_id, host.state_revision, host.snapshot_sha256,
+                   host.updated_at_ms, epoch, generation, book_epoch, acks)
+            cached = self._box_cursor
+            if cached is None or cached[0] != key or cached[1] is not context:
+                self._clear_box_cursor()
+                cursor = L200BookCursor(symbol, generation, host.updated_at_ms,
+                                       epoch=book_epoch)
+                self._box_cursor = key, context, cursor
+            else:
+                cursor = cached[2]
+            if (not cursor.advance(frames, decision=decision)
+                    or cursor.anchor is None
+                    or any(ack["received_at_ms"] > cursor.anchor[0] for ack in acks.values())):
+                self._clear_box_cursor()
+                return None
+            return cursor
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+            self._clear_box_cursor()
+            return None
+
+    def _observe_box_join(self, selected, record, before, recent, previous, current,
+                          *, closed: int, decision: int) -> None:
+        """Use the already selected lease and same REST responses; no extra polling."""
+        if selected is None:
+            return
+        host, epoch, context = selected
+        try:
+            if (host.candidate_id != record.candidate_id
+                    or host.state_revision != record.state_revision
+                    or host.snapshot_sha256 != record.snapshot_sha256
+                    or host.updated_at_ms != record.updated_at_ms):
+                return
+            detached = self._hub.private_passive_wedge_snapshot(context)
+            if detached is None:
+                return
+            tape = detached["tape"]
+            if (tape["generation"] != before["generation"]
+                    or tape["invalid_frames"] != 0
+                    or tuple(p for p in tape["prints"] if p.timestamp_ms < closed)
+                    != tuple(p for p in before["prints"] if p.timestamp_ms < closed)):
+                return
+            decision = self._clock()
+            cursor = self._advance_box_cursor(selected, detached, decision=decision)
+            if cursor is None:
+                return
+            joined = join_box_l200_certified_prints(
+                record, detached, None, recent, previous, current,
+                closed_at_ms=closed, decision_ms=decision, cursor=cursor,
+            )
+            if joined is None or self._stop.is_set():
+                return
+            # Exact durable host + READY epoch after the calculation.
+            if not any(
+                ready == epoch and item.candidate_id == host.candidate_id
+                and item.state_revision == host.state_revision
+                and item.updated_at_ms == host.updated_at_ms
+                and item.snapshot_sha256 == host.snapshot_sha256
+                for item, ready in read_box_capture_hosts(
+                    self._db_path, self._clock(), candidate_id=host.candidate_id)
+            ):
+                return
+            latest = self._hub.private_passive_wedge_snapshot(context)
+            if (latest is None or latest["tape"]["generation"] != tape["generation"]
+                    or latest["tape"]["invalid_frames"] != 0
+                    or latest["subscription_acks"] != detached["subscription_acks"]
+                    or latest["book_epoch"] != detached["book_epoch"]
+                    or not any(row is cursor.last for row in latest["book_frames"])
+                    or tuple(p for p in latest["tape"]["prints"] if p.timestamp_ms < closed)
+                    != tuple(p for p in tape["prints"] if p.timestamp_ms < closed)):
+                return
+            with self._lock:
+                self._box_l200 = (joined, context, cursor.last, detached["book_epoch"],
+                                  detached["subscription_acks"], host.updated_at_ms,
+                                  tuple(p for p in tape["prints"]
+                                        if joined.closed_at_ms - 120_000 <= p.timestamp_ms < closed))
+            LOGGER.info("ROBOT_BOX_L200_JOIN status=OBSERVED_UNATTESTED")
+        except Exception:
+            # Optional evidence never interrupts the original certified flow.
+            return
+
+    def get_box_l200(self, record) -> BoxL200PrintJoin | None:
+        """Bounded descriptive observation; not an entry authorization."""
+        with self._lock:
+            cached = self._box_l200
+        if cached is None or self._stop.is_set():
+            return None
+        joined, context, witness, book_epoch, acks, updated, certified_prints = cached
+        bound = joined.absorption
+        try:
+            scope = existing_pattern_entry_scope(record)
+            now = self._clock()
+            if (scope is None or scope.pattern != "IKIGAI_BOX"
+                    or record.trading_account_id.value != "paper"
+                    or scope.candidate_id != bound.candidate_id
+                    or scope.state_revision != bound.state_revision
+                    or scope.symbol != bound.symbol or scope.direction != bound.observation.direction
+                    or record.updated_at_ms != updated
+                    or record.snapshot_sha256 != bound.snapshot_sha256
+                    or not bound.available_at_ms <= now <= joined.closed_at_ms + 120_000):
+                return None
+            current = self._hub.private_passive_wedge_snapshot(context)
+            if (current is None or current["tape"]["generation"] != bound.generation
+                    or current["tape"]["invalid_frames"] != 0
+                    or current["subscription_acks"] != acks
+                    or current["book_epoch"] != book_epoch
+                    or not any(row is witness for row in current["book_frames"])
+                    or tuple(p for p in current["tape"]["prints"]
+                             if joined.closed_at_ms - 120_000 <= p.timestamp_ms < joined.closed_at_ms)
+                    != certified_prints):
+                return None
+            return joined
+        except Exception:
+            return None
+
+    @staticmethod
+    def _window_prints(snapshot, start: int, end: int) -> tuple:
+        return tuple((p, p.received_at_ms) for p in snapshot["tape"]["prints"]
+                     if start <= p.timestamp_ms < end)
+
+    def _current_box_host(self, key):
+        """Read the exact existing approved host; never choose another symbol."""
+        for host, epoch in read_box_capture_hosts(
+                self._db_path, self._clock(), candidate_id=key[0]):
+            if (host.candidate_id, host.state_revision, host.snapshot_sha256,
+                    host.updated_at_ms, epoch) == key[:5]:
+                return host, epoch
+        return None
+
+    @staticmethod
+    def _recent_source_matches(snapshot, *, generation, epoch, acks, witness,
+                               start, end, prints) -> bool:
+        return (snapshot is not None
+                and snapshot["tape"]["generation"] == generation
+                and snapshot["tape"]["invalid_frames"] == 0
+                and snapshot["book_epoch"] == epoch
+                and snapshot["subscription_acks"] == acks
+                and any(row is witness for row in snapshot["book_frames"])
+                and PatternFlowObserver._window_prints(snapshot, start, end) == prints)
+
+    def recent_once(self) -> bool:
+        """One short-window read on the already selected opt-in Box lease.
+
+        No new candidate selection, subscription, candle request or order.
+        The existing eight-second observer loop is the only caller. Reuse the
+        existing recent-trade request cadence fence; never queue catch-up reads.
+        """
+        if self._capture_only or self._box_capture_path is None or self._stop.is_set():
+            return False
+        cached = self._box_cursor
+        if cached is None:
+            return False
+        key, context, _ = cached
+        try:
+            now = self._clock()
+            if (self._last_recent_request_ms is not None
+                    and now - self._last_recent_request_ms < 8_000):
+                return False
+            host_and_epoch = self._current_box_host(key)
+            if host_and_epoch is None:
+                self._clear_box_cursor()
+                return False
+            host, ready_epoch = host_and_epoch
+            selected = host, ready_epoch, context
+            detached = self._hub.private_passive_wedge_snapshot(context)
+            cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
+            if cursor is None:
+                return False
+            window = recent_box_window(host, detached, cursor, decision_ms=self._clock())
+            if window is None:
+                return False
+            start, end = window
+            prints = self._window_prints(detached, start, end)
+            witness, epoch = cursor.last, detached["book_epoch"]
+            acks = detached["subscription_acks"]
+            recent = self._json("/v5/market/recent-trade", params={
+                "category": "linear", "symbol": host.symbol.value, "limit": 1000,
+            })
+            decision = self._clock()
+            result = join_box_recent_prints(
+                host, detached, cursor, recent, window=window, decision_ms=decision,
+            )
+            if result is None or self._stop.is_set():
+                return False
+            if self._current_box_host(key) is None:
+                self._clear_box_cursor()
+                return False
+            if not self._recent_source_matches(
+                self._hub.private_passive_wedge_snapshot(context),
+                generation=cursor.generation, epoch=epoch, acks=acks, witness=witness,
+                start=start, end=end, prints=prints,
+            ):
+                self._clear_box_cursor()
+                return False
+            if self._clock() > end + RECENT_BOX_MAX_AGE_MS:
+                return False
+            with self._lock:
+                if self._stop.is_set():
+                    return False
+                self._box_recent = (result, context, key[:5], epoch, acks, witness, prints)
+            LOGGER.info("ROBOT_BOX_RECENT_JOIN status=OBSERVED_UNATTESTED")
+            # Notify the existing canonical monitor before optional archive IO.
+            # This callback is absent in default/capture-only operation.
+            callback = self._box_entry_callback
+            if callback is not None:
+                try:
+                    callback(host, ready_epoch)
+                except Exception as error:
+                    LOGGER.warning("Box impulse owner step unavailable: %s", type(error).__name__)
+            if self._box_liquidation_enabled:
+                self._save_box_liquidation_join(
+                    host, ready_epoch, context, result, cursor, detached,
+                    decision=decision, key=key, epoch=epoch, acks=acks,
+                    witness=witness, prints=prints)
+            return True
+        except Exception as error:
+            LOGGER.debug("Box recent source unavailable: %s", type(error).__name__)
+            return False
+
+    def _save_box_liquidation_join(
+        self, host, ready_epoch, context, result, cursor, detached, *,
+        decision, key, epoch, acks, witness, prints,
+    ) -> None:
+        """One immutable companion per candidate, independent of event presence.
+
+        Reuse the already validated 20s recent Box join; no extra REST or
+        full-depth copies. Retain BBO, raw prints, raw liquidation events and
+        existing L200 metrics. This is not a full-depth or full-shock replay.
+        """
+        try:
+            active = self._liquidation_host
+            if (active is None or active[0] is not context
+                    or active[2] != key[:5] or active[1].generation != cursor.generation):
+                return
+            lease = active[1]
+            path = self._box_capture_target(host, liquidation_join=True)
+            if path is None:
+                return
+            start, end = result.start_ms, result.end_ms
+            snapshot = self._hub.private_liquidation_snapshot(
+                context, lease, start_ms=start, decision_ms=end)
+            now = self._clock()
+            evidence = liquidation_archive_window(
+                snapshot, lease, host_snapshot_sha256=host.snapshot_sha256,
+                host_known_at_ms=max(host.updated_at_ms, host.approved_at_ms),
+                ready_epoch=ready_epoch, start_ms=start, end_ms=end,
+                captured_at_ms=now)
+            # Do not consume a candidate's only companion slot before ACK
+            # covers the complete interval. Covered silence remains UNKNOWN.
+            if (evidence["status"] != "OBSERVED_EVENTS"
+                    and evidence["reason"] != "NO_OBSERVED_EVENTS"):
+                return
+            if not (type(evidence["acknowledged_at_ms"]) is int
+                    and host.updated_at_ms <= evidence["acknowledged_at_ms"] <= start):
+                return
+            _, states = cursor.window(start=start, end=end, decision=decision)
+            if not states:
+                return
+
+            def retained_prints(source):
+                return tuple(p for p in source["tape"]["prints"]
+                             if start <= p.timestamp_ms < end
+                             or start <= p.received_at_ms < end)
+
+            raw_prints = retained_prints(detached)
+            bbo = [{"update_id": row.update_id, "event_ms": row.event_ms,
+                    "received_at_ms": row.available_at_ms,
+                    "bid": row.bids[0][0], "ask": row.asks[0][0]}
+                   for row in states]
+            def still_authorized():
+                if self._stop.is_set() or self._liquidation_host is not active:
+                    return False
+                current = self._hub.private_passive_wedge_snapshot(context)
+                return (self._current_box_host(key) is not None
+                        and self._recent_source_matches(
+                            current, generation=cursor.generation, epoch=epoch,
+                            acks=acks, witness=witness, start=start, end=end, prints=prints)
+                        and retained_prints(current) == raw_prints
+                        and self._hub.private_liquidation_snapshot(
+                            context, lease, start_ms=start, decision_ms=end) == snapshot)
+
+            payload = json.dumps({
+                "schema": "PAPER_BOX_LIQUIDATION_JOIN_V1",
+                "candidate_id": host.candidate_id,
+                "state_revision": host.state_revision,
+                "snapshot_sha256": host.snapshot_sha256,
+                "candidate_updated_at_ms": host.updated_at_ms,
+                "ready_epoch": ready_epoch, "symbol": host.symbol.value,
+                "start_ms": start, "end_ms": end, "decision_ms": decision,
+                "captured_at_ms": now, "book_epoch": epoch, "subscription_acks": acks,
+                "book_and_print_join": asdict(result),
+                "book_bbo": bbo, "prints": [asdict(p) for p in raw_prints],
+                "liquidation_window": evidence, "source_complete": False,
+                "trading_authorized": False,
+            }, default=str, separators=(",", ":")).encode("utf-8")
+            self._publish_box_archive(
+                host, path, payload, still_authorized, liquidation_join=True)
+        except Exception as error:
+            LOGGER.debug("Box liquidation companion skipped: %s", type(error).__name__)
+
+    def get_box_recent(self, record) -> BoxRecentPrintJoin | None:
+        """Fresh same-host observation, never admission or a trading signal."""
+        with self._lock:
+            cached = self._box_recent
+        if cached is None or self._stop.is_set():
+            return None
+        result, context, host_key, epoch, acks, witness, prints = cached
+        bound = result.absorption
+        try:
+            scope = existing_pattern_entry_scope(record)
+            now = self._clock()
+            if (scope is None or scope.pattern != "IKIGAI_BOX"
+                    or record.trading_account_id.value != "paper"
+                    or scope.candidate_id != bound.candidate_id
+                    or scope.state_revision != bound.state_revision
+                    or scope.symbol != bound.symbol or scope.direction != bound.observation.direction
+                    or record.updated_at_ms != host_key[3]
+                    or record.snapshot_sha256 != bound.snapshot_sha256
+                    or not bound.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS):
+                return None
+            if not self._recent_source_matches(
+                self._hub.private_passive_wedge_snapshot(context),
+                generation=bound.generation, epoch=epoch, acks=acks, witness=witness,
+                start=result.start_ms, end=result.end_ms, prints=prints,
+            ):
+                return None
+            return result
+        except Exception:
+            return None
+
+    def _pinned_box_source_current(self, cached) -> bool:
+        """Check exact certificate and native tail after the original witness.
+
+        No REST, subscription, DB read or mutation on the matching owner.
+        A new snapshot, missing native delta, stale clock, lost lease or late
+        print invalidates the original impulse; never renew its deadline.
+        """
+        try:
+            result, context, _host_key, epoch, acks, witness, prints = cached
+            now = self._clock()
+            if self._stop.is_set() or not result.absorption.available_at_ms <= now <= (
+                    result.end_ms + RECENT_BOX_MAX_AGE_MS):
+                return False
+            current = self._hub.private_passive_wedge_snapshot(context)
+            if not self._recent_source_matches(
+                current, generation=result.absorption.generation, epoch=epoch,
+                acks=acks, witness=witness, start=result.start_ms,
+                end=result.end_ms, prints=prints,
+            ):
+                return False
+            frames = current["book_frames"]
+            first = next(i for i, row in enumerate(frames) if row is witness)
+            prior = None
+            for received, frame in frames[first:]:
+                ids = _vendor_id(frame)
+                if (ids is None or frame.get("topic") != f"orderbook.200.{result.absorption.symbol}"
+                        or frame["data"].get("s") != result.absorption.symbol
+                        or type(received) is not int):
+                    return False
+                u, seq, cts, stamp = ids
+                if not 0 <= cts <= stamp <= received <= now:
+                    return False
+                if prior is not None and (
+                    frame.get("type") != "delta" or u != prior[0] + 1
+                    or seq <= prior[1] or cts < prior[2] or stamp < prior[3]
+                    or received < prior[4]
+                ):
+                    return False
+                prior = u, seq, cts, stamp, received
+            return prior is not None and 0 <= now - prior[4] <= 2000
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, StopIteration):
+            return False
+
+    def pin_box_recent_for_entry(self, record) -> bool:
+        """Off-owner preparation: retain the exact observation through coverage arm.
+
+        This pin never grants order authority, never extends the original
+        certificate and never substitutes another candidate's source.
+        """
+        result = self.get_box_recent(record)
+        with self._lock:
+            cached = self._box_recent
+        if result is None or cached is None or cached[0] is not result:
+            return False
+        if not self._pinned_box_source_current(cached):
+            return False
+        context = cached[1]
+        if not self._hub.retain_box_flow_for_promotion(
+                context, expires_at_ms=result.end_ms + RECENT_BOX_MAX_AGE_MS):
+            return False
+        if not self._pinned_box_source_current(cached):
+            self._hub.release_box_flow_handoff(context)
+            return False
+        with self._lock:
+            self._box_entry_pin = cached
+        return True
+
+    def get_pinned_box_recent(self, record) -> BoxRecentPrintJoin | None:
+        """Read the exact pre-entry pin, including after planned promotion."""
+        with self._lock:
+            cached = self._box_entry_pin
+        if cached is None:
+            return None
+        result, _, host_key, *_ = cached
+        try:
+            if (record.candidate_id, record.state_revision, record.snapshot_sha256,
+                    record.updated_at_ms) != host_key[:4]:
+                return None
+            if (record.status != "APPROVED" or record.trading_account_id.value != "paper"
+                    or record.robot_state.get("phase") != "BOX_ENTRY_READY"
+                    or record.robot_state.get("execution") not in (None, {})):
+                return None
+            return result if self._pinned_box_source_current(cached) else None
+        except (AttributeError, TypeError, KeyError):
+            return None
+
+    def box_impulse_source_current(self, record) -> bool:
+        """Validate a committed intent against its ORIGINAL in-process pin.
+
+        The planned durable candidate revision changed once on commit. Do not
+        call the original APPROVED revision getter or certify a fresh wave
+        for an already-owned order. Restart loses the pin, hence blocks entry.
+        """
+        with self._lock:
+            cached = self._box_entry_pin
+        if cached is None:
+            return False
+        result, _, host_key, *_ = cached
+        try:
+            execution = record.robot_state["execution"]
+            intent = execution["box_impulse_intent"]
+            if (record.trading_account_id.value != "paper"
+                    or record.status not in {"APPROVED", "OPEN"}
+                    or record.signal_snapshot["pattern"] != "IKIGAI_BOX"
+                    or execution["entry_mode"] != "BOX_IMPULSE_LIMIT_V1"
+                    or record.candidate_id != host_key[0]
+                    or record.snapshot_sha256 != host_key[2]
+                    or record.symbol.value != result.absorption.symbol
+                    or intent["candidate_id"] != host_key[0]
+                    or intent["candidate_revision"] != host_key[1]
+                    or intent["snapshot_sha256"] != host_key[2]
+                    or intent["entry_admission_version"] != host_key[4]
+                    or intent["generation"] != result.absorption.generation
+                    or intent["flow_end_ms"] != result.end_ms
+                    or intent["print_facts_sha256"] != result.print_facts_sha256
+                    or not result.absorption.available_at_ms <= intent["decision_ms"]
+                    <= intent["expires_at_ms"] <= result.end_ms + RECENT_BOX_MAX_AGE_MS
+                    or self._clock() > intent["expires_at_ms"]):
+                return False
+            return self._pinned_box_source_current(cached)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    def release_box_entry_pin(self) -> None:
+        """Off-owner cleanup after a failed handoff; never release protection."""
+        with self._lock:
+            cached = self._box_entry_pin
+            self._box_entry_pin = None
+        if cached is not None:
+            self._hub.release_box_flow_handoff(cached[1])
 
     @staticmethod
     def _passive_receipt(symbol: str, snapshot: dict | None, *,
@@ -756,30 +1321,36 @@ class PatternFlowObserver:
                 "passive_receipt": receipt,
                 "source_complete": False, "trading_authorized": False,
             }, default=str, separators=(",", ":")).encode("utf-8")
-            if len(payload) > BOX_SAMPLE_MAX_BYTES or not still_authorized():
-                return
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-                    temporary = Path(output.name)
-                    output.write(payload)
-                if still_authorized():
-                    try:
-                        os.link(temporary, path)
-                    except FileExistsError:
-                        # Never overwrite; reload durable index if a slot
-                        # appeared unexpectedly before atomic publication.
-                        self._box_archive_index = None
-                    else:
-                        if self._box_archive_index is not None:
-                            seen, free = self._box_archive_index
-                            seen.add(record.candidate_id)
-                            free.remove(path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
+            self._publish_box_archive(record, path, payload, still_authorized)
         except Exception as error:
             LOGGER.warning("Box passive capture skipped: %s", type(error).__name__)
+
+    def _publish_box_archive(self, record, path, payload, still_authorized, *,
+                             liquidation_join: bool = False) -> None:
+        """Shared bounded, immutable, off-ingress archive publication."""
+        if len(payload) > BOX_SAMPLE_MAX_BYTES or not still_authorized():
+            return
+        index_attr = ("_box_liquidation_archive_index" if liquidation_join
+                      else "_box_archive_index")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                output.write(payload)
+            if still_authorized():
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    setattr(self, index_attr, None)
+                else:
+                    index = getattr(self, index_attr)
+                    if index is not None:
+                        seen, free = index
+                        seen.add(record.candidate_id)
+                        free.remove(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _save_wedge_capture(self, record, context) -> None:
         path = self._wedge_capture_path
@@ -1025,6 +1596,8 @@ class PatternFlowObserver:
         )
 
     def _json(self, endpoint: str, *, params: dict) -> dict:
+        if endpoint == "/v5/market/recent-trade":
+            self._last_recent_request_ms = self._clock()
         if getattr(self._rest, "verify", True) is False:
             raise ValueError("unverified REST TLS")
         response = self._rest.get(
@@ -1071,7 +1644,17 @@ class PatternFlowObserver:
             return 0
 
         candidates = tuple(self._get_candidates())
-        self._sync_flow_probe(candidates)
+        selected_box = self._sync_flow_probe(candidates)
+        # Keep the cursor warm even when the once-per-M1 REST attempt has
+        # already happened. No added REST requests or owner-thread work.
+        if selected_box is not None:
+            try:
+                detached = self._hub.private_passive_wedge_snapshot(selected_box[2])
+                self._advance_box_cursor(selected_box, detached, decision=self._clock())
+            except Exception:
+                self._clear_box_cursor()
+        else:
+            self._clear_box_cursor()
         list_contexts = getattr(
             self._hub, "list_flow_contexts", self._hub.list_contexts,
         )
@@ -1164,6 +1747,8 @@ class PatternFlowObserver:
                         or original != observed):
                     outcome("SOURCE_CHANGED_DURING_CERTIFICATION")
                     continue
+                self._observe_box_join(selected_box, record, before, recent, previous, current,
+                                       closed=closed, decision=decision)
                 # OPEN Wedge needs certified FADING facts, not a fresh
                 # standalone acceleration/entry signal.
                 open_wedge = _open_wedge_flow_scope(record)
@@ -1219,7 +1804,12 @@ class PatternFlowObserver:
     def _run(self) -> None:
         while not self._stop.wait(8):
             try:
+                previous_request = self._last_recent_request_ms
                 self.once()
+                # Preserve legacy closed-M1 priority and avoid a second
+                # recent-trade request in the same observer pass.
+                if previous_request == self._last_recent_request_ms:
+                    self.recent_once()
             except Exception as error:
                 LOGGER.warning(
                     "Pattern flow observer skipped: %s", type(error).__name__,

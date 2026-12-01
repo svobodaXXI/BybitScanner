@@ -59,6 +59,7 @@ from terminal.diary.models import DiaryEnvironment
 from terminal.diary.episode_context import (
     attach_verified_original_geometry, project_episode_d2_context_read_only,
     project_exact_candidate_archive_geometry,
+    project_exact_mirror_original_geometry,
     project_exact_box_plan_geometry,
 )
 from terminal.diary.presentation import project_trade_episode_list
@@ -2639,6 +2640,13 @@ class RobotProtectionCoverageManager:
         with self._lock:
             self._covered[symbol] = context
 
+    def box_impulse_coverage_ready(self, symbol: str) -> bool:
+        """Read-only proof of attached healthy protection, including pending arm."""
+        normalized = symbol.strip().upper()
+        with self._lock:
+            return (not self._stop.is_set() and normalized in self._covered
+                    and normalized in self._roles and not self._unhealthy)
+
     def arm_entry_coverage(self, symbol: str) -> bool:
         """Synchronously cover ``symbol`` before a resting entry LIMIT is created.
 
@@ -3540,6 +3548,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if candidate_geometry is not None:
                     projection["candidate_geometry"] = candidate_geometry
                 else:
+                    mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+                    if mirror_geometry is not None:
+                        projection["mirror_original_geometry"] = mirror_geometry
                     box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
                     if box_geometry is not None:
                         projection["box_plan_geometry"] = box_geometry
@@ -3764,6 +3775,55 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 "source_revision": source_revision(snapshot),
                 "interval": params["interval"][0], "as_of_ms": as_of_ms,
                 "bars_sha256": extension_digest(bars), "bars": bars,
+            })
+            return
+
+        if parsed.path == "/api/workspace/signal-geometry/preceding":
+            # Owner-authenticated public historical OHLC; the source archive
+            # stays immutable. Bind the request and response to its revision.
+            import re
+            from signal_archive import load_frozen_signal_geometry
+            from geometry_feedback_store import source_revision
+            from retrospective_signal_bars import (
+                RetrospectiveBarsError, extension_digest, fetch_closed_prefix,
+            )
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (not {"signal_id", "source_revision"}.issubset(params)
+                    or set(params) - {"signal_id", "source_revision", "before_ms", "from_ms"}
+                    or {"before_ms", "from_ms"}.issubset(params)
+                    or any(len(v) != 1 for v in params.values())
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", params["signal_id"][0])
+                    or not re.fullmatch(r"[a-f0-9]{64}", params["source_revision"][0])
+                    or any(not re.fullmatch(r"[0-9]{1,16}", params[name][0])
+                           for name in ("before_ms", "from_ms") if name in params)):
+                self._json_response(400, {"ok": False, "error": "invalid_preceding_request"})
+                return
+            signal_id = params["signal_id"][0]
+            snapshot = load_frozen_signal_geometry(signal_id)
+            if snapshot is None:
+                self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
+                return
+            revision = source_revision(snapshot)
+            if revision != params["source_revision"][0]:
+                self._json_response(409, {"ok": False, "error": "source_snapshot_revision_conflict"})
+                return
+            try:
+                from_ms, bars = fetch_closed_prefix(
+                    snapshot, **({"from_ms": int(params["from_ms"][0])} if "from_ms" in params
+                                 else {"before_ms": int(params["before_ms"][0]) if "before_ms" in params else None}),
+                )
+            except RetrospectiveBarsError as exc:
+                error = str(exc)
+                status = 503 if error in {
+                    "retrospective_history_unavailable", "retrospective_history_incomplete",
+                    "retrospective_history_invalid",
+                } else 409
+                self._json_response(status, {"ok": False, "error": error})
+                return
+            self._json_response(200, {
+                "ok": True, "signal_id": signal_id, "source_revision": revision,
+                "symbol": snapshot["symbol"], "timeframe": str(snapshot["timeframe"]),
+                "from_ms": from_ms, "bars_sha256": extension_digest(bars), "bars": bars,
             })
             return
 
@@ -4359,6 +4419,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         if candidate_geometry is not None:
             projection["candidate_geometry"] = candidate_geometry
         else:
+            mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+            if mirror_geometry is not None:
+                projection["mirror_original_geometry"] = mirror_geometry
             box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
             if box_geometry is not None:
                 projection["box_plan_geometry"] = box_geometry
@@ -4512,7 +4575,8 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     "schema_version", "signal_id", "snapshot_revision",
                     "bars_sha256", "pattern", "proposed_boundaries",
                     "idempotency_key",
-                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256"}))
+                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256",
+                              "context_from_ms", "context_prefix_sha256"}))
                 source = payload.get("signal_id")
                 import re
                 if (not isinstance(source, str) or
@@ -4522,6 +4586,24 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if snapshot is None:
                     self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
                     return
+                preceding = None
+                if "context_from_ms" in payload or "context_prefix_sha256" in payload:
+                    from geometry_feedback_store import bars_digest, source_revision
+                    from retrospective_signal_bars import RetrospectiveBarsError, fetch_closed_prefix
+                    if (payload["snapshot_revision"] != source_revision(snapshot)
+                            or payload["bars_sha256"] != bars_digest(snapshot)):
+                        raise OwnerSignalProposalConflict("source_snapshot_revision_conflict")
+                    if ("context_from_ms" not in payload or "context_prefix_sha256" not in payload
+                            or type(payload["context_from_ms"]) is not int
+                            or not isinstance(payload["context_prefix_sha256"], str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", payload["context_prefix_sha256"])):
+                        raise OwnerSignalProposalError("invalid_preceding_context")
+                    try:
+                        _, preceding = fetch_closed_prefix(
+                            snapshot, from_ms=payload["context_from_ms"],
+                        )
+                    except RetrospectiveBarsError as exc:
+                        raise OwnerSignalProposalError(str(exc)) from exc
                 extension = None
                 if "context_as_of_ms" in payload:
                     from retrospective_signal_bars import (
@@ -4534,7 +4616,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     except RetrospectiveBarsError as exc:
                         raise OwnerSignalProposalError(str(exc)) from exc
                 proposal = record_owner_signal_proposal(
-                    payload, snapshot, review_bars=extension,
+                    payload, snapshot, review_bars=extension, preceding_bars=preceding,
                 )
             except OwnerSignalProposalConflict as exc:
                 self._json_response(409, {"ok": False, "error": str(exc)})
@@ -5452,6 +5534,15 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         return
 
 
+def wedge_remainder_catapult_paper_enabled(environ=None) -> bool:
+    """Independent default-off PAPER opt-in; existing flow gates stay required."""
+    from terminal.market_data.pattern_flow_observer import impulse_early_paper_enabled
+
+    values = os.environ if environ is None else environ
+    return (values.get("BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO") == "1"
+            and impulse_early_paper_enabled(values))
+
+
 def create_configured_paper_runtime(
     database_path: Path, *, book_provider, instrument_snapshot, instrument_provider,
     credential_store_factory=create_credential_store,
@@ -5477,6 +5568,8 @@ def create_configured_paper_runtime(
     wedge_be_auto_paper_enabled: bool = False,
     impulse_early_paper_enabled: bool = False,
     impulse_fade_paper_enabled: bool = False,
+    wedge_remainder_catapult_paper_enabled: bool = False,
+    box_impulse_paper_enabled: bool = False,
 ) -> PaperRuntime:
     return PaperRuntime(
         database_path,
@@ -5512,6 +5605,8 @@ def create_configured_paper_runtime(
         wedge_be_auto_paper_enabled=wedge_be_auto_paper_enabled,
         impulse_early_paper_enabled=impulse_early_paper_enabled,
         impulse_fade_paper_enabled=impulse_fade_paper_enabled,
+        wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled,
+        box_impulse_paper_enabled=box_impulse_paper_enabled,
     )
 
 
@@ -5650,6 +5745,10 @@ def main() -> None:
             impulse_early_paper_enabled=impulse_early_paper_enabled(),
             # Dynamic fade belongs to the same explicitly opted-in Wedge release.
             impulse_fade_paper_enabled=impulse_early_paper_enabled(),
+            wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled(),
+            # Separate default-OFF PAPER activation. A missing source when
+            # explicitly enabled blocks new standalone Box entries.
+            box_impulse_paper_enabled=os.environ.get("BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER") == "1",
         ))
         initial_market.add_update_listener(
             WorkspaceMarketDataManager._WORKSPACE_LISTENER, runtime.enqueue_book_update,
@@ -5670,6 +5769,7 @@ def main() -> None:
         runtime.call(lambda owned: owned.bind_robot_entry_coverage(
             robot_protection_coverage.arm_entry_coverage,
             robot_protection_coverage.release_entry_coverage,
+            box_impulse_ready=robot_protection_coverage.box_impulse_coverage_ready,
         ))
         runtime.call(lambda owned: owned.bind_autopilot_protection_health(
             make_autopilot_protection_health(robot_protection_coverage, runtime),
@@ -5706,6 +5806,8 @@ def main() -> None:
                 # advisory source evidence into live PAPER decisions.
                 runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
                     pattern_flow_observer.get,
+                    box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
+                    box_impulse_observer=pattern_flow_observer,
                 ))
         # One canonical Robot-start request also binds optional PRIVATE Box
         # inspection; no extra owner RPC, capture, subscription or public API.

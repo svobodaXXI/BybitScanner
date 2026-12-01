@@ -32,6 +32,7 @@ from .candidate import (
     build_candidate_lines
 )
 from .trendline import calculate_price
+from .pair_metrics import first_wave_extension_valid
 
 
 # Same pivot definition and noise filter the Scanner passes to Geometry
@@ -50,8 +51,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
     before the expensive pair evaluation.
 
     Same rule as pair_metrics.calculate_pair_metrics: the later anchor must
-    be the first confirmed opposite-side pivot after the earlier anchor;
-    equal anchor indices never form a valid sequence. A pair failing it can
+    be the first confirmed opposite-side pivot after the earlier anchor, or a
+    confirmed first-wave extension. Equal anchor indices never form a valid sequence. A pair failing it can
     never be admitted, so skipping it changes no result.
     """
 
@@ -76,7 +77,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
         )
     ]
 
-    return bool(following) and min(following) == secondary
+    return (bool(following) and min(following) == secondary
+            or first_wave_extension_valid(upper_line, lower_line, highs, lows))
 
 
 def _line_key(candidate):
@@ -123,6 +125,35 @@ def _two_point_lines(points, side, current_index):
         for candidate in build_candidate_lines(points, min_confirmations=1)
         if _is_hull_edge(candidate, points, side, current_index)
     ]
+
+
+def build_short_extension_lines(points, side, current_index, candles):
+    """Confirmed outer contacts excluded solely by the normal line-span gate.
+
+    Only used for a proven first-wave extension, with an ordinary opposite
+    boundary spanning the existing minimum. This is not a new global
+    minimum line span or a relaxation of the complete pair's validation.
+    """
+    if candles is None or current_index is None or side not in ("high", "low"):
+        return []
+    # Extra recovery is source-dependent: only confirmed contacts whose
+    # actual closed candle prices agree with the supplied pivot evidence.
+    if current_index >= len(candles) or side not in candles.columns:
+        return []
+    points = [p for p in points or [] if isinstance(p, dict)
+              and type(p.get("index")) is int
+              and 0 <= p["index"] <= current_index - PIVOT_RIGHT
+              and p.get("price") is not None
+              and float(p["price"]) == float(candles.iloc[p["index"]][side])]
+    result = []
+    for candidate in build_candidate_lines(points, min_confirmations=1, min_line_span=1):
+        if candidate["second_index"] - candidate["anchor_index"] >= DEFAULT_MIN_LINE_SPAN:
+            continue
+        if not _is_hull_edge(candidate, points, side, current_index):
+            continue
+        candidate["short_extension_contact"] = True
+        result.append(candidate)
+    return result
 
 
 def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):

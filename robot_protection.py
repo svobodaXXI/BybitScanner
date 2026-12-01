@@ -520,6 +520,8 @@ class WedgeCatapultObservation:
     full_quantity: Decimal
     executable_vwap: Decimal
     projected_net_usdt: Decimal
+    projected_remaining_net_usdt: Decimal | None = None
+    projected_stop_net_usdt: Decimal | None = None
 
 
 def observe_wedge_catapult(
@@ -534,8 +536,12 @@ def observe_wedge_catapult(
     active_take: Decimal,
     observed_at_ms: int,
     max_book_age_ms: int,
+    _partial: AttestedPartialEconomics | None = None,
 ) -> WedgeCatapultObservation | None:
-    """Prove the narrow adverse full-exit criterion for an unsplit Wedge.
+    """Prove the narrow full-exit criterion; remainder uses the same causal gates.
+
+    The default unsplit policy is unchanged. The separate remainder wrapper
+    supplies actual owned partial economics, not arbitrary caller estimates.
 
     Caller must independently attest ownership, actual entry fills, protection,
     current position/version and absence of competing intents. No IO or orders.
@@ -576,7 +582,8 @@ def observe_wedge_catapult(
                 or receipt.closed_at_ms - 120_000 <= first_entry_fill_ms
                 or type(observed_at_ms) is not int
                 or not receipt.closed_at_ms <= receipt.decision_ms <= observed_at_ms
-                or observed_at_ms - receipt.closed_at_ms > 120_000):
+                # A newer completed minute invalidates the earlier certificate.
+                or receipt.closed_at_ms != observed_at_ms // 60_000 * 60_000):
             return None
         digest = receipt.print_facts_sha256
         if (not isinstance(digest, str) or len(digest) != 64
@@ -624,10 +631,30 @@ def observe_wedge_catapult(
                    total_entry_fees, exit_fee_rate, active_stop, active_take)
         if (any(not isinstance(x, Decimal) or not x.is_finite() for x in amounts)
                 or average_entry <= 0 or original_quantity <= 0
-                or remaining_quantity != original_quantity or total_entry_fees < 0
-                or not 0 <= exit_fee_rate < 1
-                or not (0 < active_stop < average_entry < active_take if direction == "LONG"
-                        else 0 < active_take < average_entry < active_stop)):
+                or total_entry_fees < 0 or not 0 <= exit_fee_rate < 1):
+            return None
+        if _partial is None:
+            if (remaining_quantity != original_quantity
+                    or not (0 < active_stop < average_entry < active_take if direction == "LONG"
+                            else 0 < active_take < average_entry < active_stop)):
+                return None
+        elif (not isinstance(_partial, AttestedPartialEconomics)
+                or any(not isinstance(x, Decimal) or not x.is_finite() for x in (
+                    _partial.average_entry, _partial.original_quantity,
+                    _partial.closed_quantity, _partial.remaining_quantity,
+                    _partial.realized_gross_pnl, _partial.total_entry_fees,
+                    _partial.realized_exit_fees))
+                or _partial.average_entry != average_entry
+                or _partial.original_quantity != original_quantity
+                or _partial.remaining_quantity != remaining_quantity
+                or not 0 < _partial.closed_quantity < original_quantity
+                or _partial.closed_quantity + remaining_quantity != original_quantity
+                or _partial.total_entry_fees != total_entry_fees
+                or _partial.realized_exit_fees < 0
+                or type(_partial.latest_partial_fill_ms) is not int
+                or not first_entry_fill_ms < _partial.latest_partial_fill_ms < receipt.closed_at_ms - 120_000
+                or not (0 < active_stop < active_take if direction == "LONG"
+                        else 0 < active_take < active_stop)):
             return None
         if (book.symbol != record.symbol or book.health is not BookHealth.READY
                 or type(max_book_age_ms) is not int or max_book_age_ms < 0
@@ -646,7 +673,11 @@ def observe_wedge_catapult(
         book_open = book.received_at_ms // 60_000 * 60_000
         book_index = project_latest_geometry_index(snapshot, latest_closed_candle_time_ms=book_open)
         elapsed = Decimal(book.received_at_ms - book_open) / Decimal(60_000)
-        if Decimal(book_index) + elapsed >= apex_index:
+        # Both the book and the owner decision must precede the frozen apex.
+        # The latest-minute guard above ensures they share this M1 index.
+        if (Decimal(book_index) + elapsed >= apex_index
+                or (apex_index - Decimal(book_index)) * Decimal(60_000)
+                   <= observed_at_ms - book_open):
             return None
         a, b = price_at(book_index), price_at(book_index + 1)
         boundary = a + (b - a) * elapsed
@@ -657,20 +688,38 @@ def observe_wedge_catapult(
             return None
         match = match_market_order(
             book, side=OrderSide.SELL if direction == "LONG" else OrderSide.BUY,
-            quantity=Quantity(original_quantity),
+            quantity=Quantity(remaining_quantity),
         )
         vwap = match.vwap.value
         if not (active_stop < vwap < active_take if direction == "LONG"
                 else active_take < vwap < active_stop):
             return None
         sign = Decimal(1) if direction == "LONG" else Decimal(-1)
-        net = (sign * (vwap - average_entry) * original_quantity - total_entry_fees
-               - vwap * original_quantity * exit_fee_rate)
-        if net > 0:
+        gross = sign * (vwap - average_entry) * remaining_quantity
+        exit_fee = vwap * remaining_quantity * exit_fee_rate
+        net = gross - total_entry_fees - exit_fee
+        if _partial is None:
+            if net > 0:
+                return None
+            return WedgeCatapultObservation(
+                record.candidate_id, record.state_revision, receipt.closed_at_ms,
+                book.received_at_ms, digest, original_quantity, vwap, net,
+            )
+        # Whole-lot net includes the earlier realized partial exactly once.
+        # The remaining-leg view allocates entry fees pro rata for display.
+        net += _partial.realized_gross_pnl - _partial.realized_exit_fees
+        remainder_net = gross - exit_fee - total_entry_fees * remaining_quantity / original_quantity
+        stop_net = (
+            _partial.realized_gross_pnl - _partial.realized_exit_fees - total_entry_fees
+            + sign * (active_stop - average_entry) * remaining_quantity
+            - active_stop * remaining_quantity * exit_fee_rate
+        )
+        if net <= stop_net:
             return None
         return WedgeCatapultObservation(
             record.candidate_id, record.state_revision, receipt.closed_at_ms,
-            book.received_at_ms, digest, original_quantity, vwap, net,
+            book.received_at_ms, digest, remaining_quantity, vwap, net,
+            remainder_net, stop_net,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
             ScannerGeometryCursorError, PaperBookUnavailable, PaperInsufficientLiquidity):
@@ -690,6 +739,18 @@ class AttestedPartialEconomics:
     realized_exit_fees: Decimal
     first_entry_ms: int
     latest_partial_fill_ms: int
+
+
+def observe_wedge_remainder_catapult(record, receipt, candle, book, *,
+                                      partial: AttestedPartialEconomics, **facts):
+    """Research/owner observation of a settled Wedge remainder, no mutation.
+
+    The owner must independently prove exact current quantity, partial fills,
+    durable confirmed STOP, ownership and absence of competing work.
+    """
+    if not isinstance(partial, AttestedPartialEconomics):
+        return None
+    return observe_wedge_catapult(record, receipt, candle, book, _partial=partial, **facts)
 
 
 def summarize_attested_robot_partial(

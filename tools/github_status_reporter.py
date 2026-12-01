@@ -126,7 +126,13 @@ def observe(fetch=_get) -> dict:
     admission_ready = health.get("robot_admission_ready")
     if expected_admission and type(admission_ready) is not bool:
         uncertain = True
+    # Flat positions do not exclude armed entries or unresolved protection work.
+    # Keep the existing position-coverage field separate from manager health.
+    manager_health = coverage.get("healthy")
+    if expected_admission and type(manager_health) is not bool:
+        uncertain = True
     incident = ((expected_admission and admission_ready is False)
+                or (expected_admission and manager_health is False)
                 or result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
                 or (count is not None and count > 0 and protection != "REPORTED_COVERED")
                 or result["telegram"] == "UNAVAILABLE")

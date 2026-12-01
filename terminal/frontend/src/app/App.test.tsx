@@ -15,14 +15,17 @@ afterEach(() => {
 
 vi.mock("../components/AccountMenu", () => ({ AccountMenu: () => null }));
 vi.mock("../components/DomPanel", () => ({
-  DomPanel: () => <div data-testid="dom-panel" />,
+  DomPanel: ({ fastLimitActive, onFastLimitPriceSelect }: { fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) =>
+    <div data-testid="dom-panel"><button type="button" disabled={!fastLimitActive}
+      onClick={() => onFastLimitPriceSelect?.("102")}>Choose DOM price</button></div>,
 }));
 vi.mock("../components/ModePanel", () => ({
-  ModePanel: ({ mode, onModeChange }: { mode: "TERMINAL" | "AUTOPILOT" | "EDITOR"; onModeChange: (mode: "TERMINAL" | "AUTOPILOT" | "EDITOR") => void }) => (
+  ModePanel: ({ mode, onModeChange, onFastLimitHoldChange, liveLimitAllowed }: { mode: "TERMINAL" | "AUTOPILOT" | "EDITOR"; onModeChange: (mode: "TERMINAL" | "AUTOPILOT" | "EDITOR") => void; onFastLimitHoldChange?: (intent: { side: "Buy"; volumeUsdt: string }) => void; liveLimitAllowed?: boolean }) => (
     <div><span data-testid="active-workspace-mode">{mode}</span>
       <button onClick={() => onModeChange("TERMINAL")} type="button">Open Terminal</button>
       <button onClick={() => onModeChange("AUTOPILOT")} type="button">Open Autopilot</button>
       <button onClick={() => onModeChange("EDITOR")} type="button">Open Editor</button>
+      <button disabled={!liveLimitAllowed} onClick={() => onFastLimitHoldChange?.({ side: "Buy", volumeUsdt: "10" })} type="button">Hold MAIN buy</button>
     </div>
   ),
 }));
@@ -40,11 +43,12 @@ vi.mock("../telegram/TelegramMiniAppBridge", () => ({
   TelegramMiniAppBridge: () => null,
 }));
 vi.mock("../components/ChartPanel", () => ({
-  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[] }) => (
+  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void }) => (
     <div data-testid="chart-region">
       {workspaceControls as ReactNode}
       <span data-testid="active-limit-count">{activeLimitOrders.length}</span>
       <span data-testid="source-line-count">{referenceDrawings.length}</span>
+      {pendingLimitDraft && <button type="button" onClick={() => onPendingLimitConfirm?.(pendingLimitDraft.draftId)}>{`Confirm ${pendingLimitDraft.origin} ${pendingLimitDraft.price}`}</button>}
     </div>
   ),
 }));
@@ -119,6 +123,43 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   await waitFor(() => {
     expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
   }, { timeout: 3000 });
+});
+
+it("renders only selected writable MAIN limit orders in the manual chart", async () => {
+  const accountId = "bybit-chart";
+  const order = (symbol: string, order_id: string, status = "open") => ({
+    account_id: accountId, symbol, order_id, status, side: "Buy",
+    order_type: "Limit", price: "99", quantity: "1",
+  });
+  const reply = (body: unknown, ok = true) => ({ ok, json: async () => body });
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/manual-main/terminal-preference")
+      return reply({ ok: true, account_id: accountId });
+    if (url === "/api/accounts/mode-preferences")
+      return reply({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
+    if (url === "/api/manual-main/accounts")
+      return reply({ ok: true, accounts: [{ id: accountId, provider: "BYBIT",
+        environment: "MAINNET", status: "READY" }] });
+    if (url === "/api/manual-main/accounts/" + accountId + "/refresh" && options?.method === "POST")
+      return reply({ ok: true });
+    if (url === "/api/manual-main/accounts/" + accountId + "/summary")
+      return reply({ ok: true, summary: {
+        account_id: accountId, environment: "MAINNET", status: "READY",
+        refresh_generation: 1, trading_enabled: true, wallet_balance_usdt: "100",
+        total_equity_usdt: "100", available_balance_usdt: "100", positions: [],
+        orders: [order("BTCUSDT", "active"), order("ETHUSDT", "other"),
+          order("BTCUSDT", "closed", "cancelled")],
+      } });
+    return reply({}, false);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+  expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
+  fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
 });
 
 it("collapses and restores one DOM plus Smart Tape side panel", () => {
@@ -366,4 +407,56 @@ it("retains exact immutable signal lines when leaving Editor for manual Terminal
   expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("AUTOPILOT");
   await waitFor(() => expect(screen.getByTestId("source-line-count")).toHaveTextContent("0"));
   expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+});
+
+
+it("MAIN DOM creates a confirmed Limit only and discards it on workspace change", async () => {
+  const accountId = "bybit-dom";
+  const reply = (body: unknown, ok = true) => ({ ok, json: async () => body });
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/manual-main/terminal-preference")
+      return reply({ ok: true, account_id: accountId });
+    if (url === "/api/accounts/mode-preferences")
+      return reply({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
+    if (url === "/api/manual-main/accounts")
+      return reply({ ok: true, accounts: [{ id: accountId, provider: "BYBIT",
+        environment: "MAINNET", status: "READY" }] });
+    if (url === "/api/manual-main/accounts/" + accountId + "/refresh" && options?.method === "POST")
+      return reply({ ok: true });
+    if (url === "/api/manual-main/accounts/" + accountId + "/summary")
+      return reply({ ok: true, summary: {
+        account_id: accountId, environment: "MAINNET", status: "READY",
+        refresh_generation: 1, trading_enabled: true, wallet_balance_usdt: "100",
+        total_equity_usdt: "100", available_balance_usdt: "100", positions: [], orders: [],
+      } });
+    if (url === "/api/manual-main/trade/limit")
+      return reply({ status: "rejected", reason_code: "test_only", command_id: null });
+    return reply({}, false);
+  });
+  const tradeCalls = () => fetchMock.mock.calls.filter(([url]) => url.includes("/trade/"));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  const hold = screen.getByRole("button", { name: "Hold MAIN buy" });
+  await waitFor(() => expect(hold).toBeEnabled());
+  fireEvent.click(hold);
+  fireEvent.click(screen.getByRole("button", { name: "Choose DOM price" }));
+  const confirm = screen.getByRole("button", { name: "Confirm dom-fast 102" });
+  expect(tradeCalls()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+  expect(screen.queryByRole("button", { name: "Confirm dom-fast 102" })).toBeNull();
+  fireEvent.click(confirm);
+  fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+  await waitFor(() => expect(hold).toBeEnabled());
+  expect(screen.queryByRole("button", { name: "Confirm dom-fast 102" })).toBeNull();
+  expect(tradeCalls()).toHaveLength(0);
+  fireEvent.click(hold);
+  fireEvent.click(screen.getByRole("button", { name: "Choose DOM price" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm dom-fast 102" }));
+  await waitFor(() => expect(tradeCalls()).toHaveLength(1));
+  const [[url, options]] = tradeCalls();
+  expect(url).toBe("/api/manual-main/trade/limit");
+  expect(JSON.parse(String(options?.body))).toMatchObject({
+    account_id: accountId, session_generation: 1, symbol: "BTCUSDT",
+    side: "Buy", confirmed: true, volume: { unit: "usdt", amount: "10" },
+  });
 });
