@@ -423,3 +423,52 @@ def test_native_campaign_reuses_exact_diary_entry_proof(pattern):
             dict(trading_account_id="paper", candidate_id="foreign",
                  order_id="entry-1", role="ENTRY"),
         )))
+
+
+def test_observed_stop_prefix_does_not_certify_campaign_terminal_state():
+    from terminal.diary.campaign_lineage import (
+        CampaignLineageUnproven, project_selected_paper_campaign,
+        project_selected_campaign_context,
+    )
+    from terminal.diary.ticker_finrez import project_paper_closed_episode_facts
+
+    f = fixture()
+    evidence = dict(
+        campaigns=(f["campaign"],),
+        attempts=(f["attempts"][0],),
+        trades=(f["trades"][0],),
+        entry_ownership=(f["entry_ownership"][0],),
+        obligations=(f["obligations"][0],),
+    )
+    snapshot = replace(f["snapshot"], campaign_evidence=evidence)
+    eid = snapshot.episodes[0].trade_episode_id.value
+    scope = dict(account_id="paper", owner="ROBOT", trade_episode_id=eid,
+                 source_revision=snapshot.source_revision)
+    # A second same-ticker episode exists but does not belong to this campaign.
+    with pytest.raises(CampaignLineageUnproven, match="campaign_terminal_state_unproven"):
+        project_selected_paper_campaign(snapshot, **scope)
+    prefix = project_selected_paper_campaign(snapshot, **scope, allow_observed_prefix=True)
+    assert prefix["schema"] == "BYBITSCANNER_PAPER_CAMPAIGN_OBSERVED_PREFIX_V1"
+    assert prefix["campaign_terminal_state"] == "UNPROVEN"
+    assert [row["trade_episode_id"] for row in prefix["trade_episodes"]] == [eid]
+    facts = project_paper_closed_episode_facts(snapshot, **scope, now_ms=2000)
+    context = project_selected_campaign_context(snapshot, facts)
+    assert context["trade_episode_id"] == eid
+    assert context["attempt_index"] == context["recorded_attempts"] == 1
+    assert context["exit_reason"] == "STOP"
+    assert context["exit_execution_id"] == facts["execution_allocations"][-1]["execution_id"]
+    assert context["campaign_terminal_state"] == "UNPROVEN"
+    assert context["decisions_coverage"] == "NOT_PROVIDED"
+    assert "trade_episodes" not in context  # No unrelated fills in selected export.
+    assert project_selected_campaign_context(snapshot, dict(facts, source_revision=99)) is None
+    assert project_selected_campaign_context(snapshot, dict(facts, owner="MANUAL")) is None
+    assert project_selected_campaign_context(snapshot, dict(facts, pnl_usdt="0")) is None
+    for invalid in (
+        None,
+        dict(evidence, obligations=()),
+        dict(evidence, attempts=tuple(f["attempts"])),  # Unproven reserved second attempt.
+        dict(evidence, trades=(dict(f["trades"][0], entry_time_ms=999),)),
+    ):
+        assert project_selected_campaign_context(
+            replace(snapshot, campaign_evidence=invalid), facts,
+        ) is None
