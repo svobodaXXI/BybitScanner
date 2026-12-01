@@ -551,7 +551,7 @@ class RobotBreakoutMonitor:
             self._close_local_store()
 
     def _observe_one_expired_wedge(self) -> bool:
-        """Advance one explicitly marked expired candidate without reviving it.
+        """Advance one explicitly marked terminal candidate without reviving it.
 
         The exact immutable snapshot and CAS revision remain the authority.
         No order matching, reservation, admission, or flow subscription occurs
@@ -575,13 +575,28 @@ class RobotBreakoutMonitor:
         self._wedge_observation_after_id = record.candidate_id
         state = dict(record.robot_state or {})
         marker = state.get("wedge_monitoring")
-        if (record.status != "EXPIRED"
-                or state.get("phase") != robot_state_machine.PHASE_EXPIRED_AT_APEX
+        if (record.status not in ("EXPIRED", "CLOSED")
                 or not isinstance(marker, Mapping)
                 or marker.get("version") != 1
                 or marker.get("status") != "PENDING"
                 or marker.get("snapshot_sha256") != record.snapshot_sha256):
             return False
+        if record.status == "EXPIRED":
+            if (state.get("phase") != robot_state_machine.PHASE_EXPIRED_AT_APEX
+                    or "stop_trade_id" in marker):
+                return False
+        else:
+            trade_id = marker.get("stop_trade_id")
+            if not isinstance(trade_id, str) or not trade_id:
+                return False
+            trade = store.get_robot_trade(trade_id)
+            if (trade is None or trade.candidate_id != record.candidate_id
+                    or trade.trading_account_id != self._account_id
+                    or trade.symbol != record.symbol
+                    or trade.pattern != record.signal_snapshot.get("pattern")
+                    or trade.exit_reason != "STOP" or trade.exit_time_ms is None
+                    or trade.exit_time_ms != marker.get("stop_exit_time_ms")):
+                return False
         try:
             candles = fetch(record.symbol.value, record.signal_snapshot)
             cursor, reason = robot_state_machine.replay_wedge_monitoring(
@@ -608,7 +623,7 @@ class RobotBreakoutMonitor:
         }
         try:
             store.save_robot_candidate_state(
-                record.candidate_id, status="EXPIRED", robot_state=state,
+                record.candidate_id, status=record.status, robot_state=state,
                 expected_revision=record.state_revision, updated_at_ms=self._now_ms(),
             )
         except ConcurrentUpdate:
