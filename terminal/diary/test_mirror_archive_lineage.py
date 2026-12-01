@@ -85,3 +85,52 @@ def test_rejects_mismatched_event_scope_and_missing_exact_archive(archived):
         {"opened_at_ms": 1_200_001},
     ):
         assert resolve_standalone_mirror_original(snapshot, **{**scope, **changes}) is None
+
+
+def test_project_requires_unique_verified_terms_for_exact_episode(archived, monkeypatch):
+    from types import SimpleNamespace
+    from terminal.diary import episode_context
+
+    frozen, scope, archive_id, _ = archived
+    proof = dict(candidate_id="entry-42", pattern="MIRROR", source_timeframe="1m",
+                 status="PROVEN", trade_episode_id="episode-42", source_revision=3)
+    monkeypatch.setattr(episode_context, "_exact_candidate_proof", lambda *args: proof)
+    record = dict(candidate_id="entry-42", symbol=scope["symbol"],
+                  snapshot_sha256="a" * 64, signal_snapshot=frozen)
+    snapshot = SimpleNamespace(wedge_evidence={"mirror_candidate_snapshots": (record,)})
+    projection = {key: scope[key] for key in ("symbol", "side", "opened_at_ms")}
+    project = episode_context.project_exact_mirror_original_geometry
+    result = project(snapshot, projection, {})
+    assert result["verified_signal"] == proof
+    assert result["geometry"]["signal_id"] == archive_id
+    assert result["signal_time_ms"] == frozen["mirror_entry"]["level_breakout_close_ms"]
+    assert result["mirror_lineage"]["level_timeframe"] == "5"
+    assert result["mirror_lineage"]["entry_timeframe"] == "1"
+    for rows in ((), (record, record), ({**record, "candidate_id": "unrelated"},),
+                 ({**record, "symbol": "ETHUSDT"},)):
+        snapshot.wedge_evidence["mirror_candidate_snapshots"] = rows
+        assert project(snapshot, projection, {}) is None
+    snapshot.wedge_evidence["mirror_candidate_snapshots"] = (record,)
+    proof["source_timeframe"] = "5m"
+    assert project(snapshot, projection, {}) is None
+
+
+def test_mirror_snapshot_reader_rejects_hash_mismatch(archived):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    from terminal.diary.scoped_statistics_reporter import _load_verified_mirror_candidate_snapshots
+
+    frozen, _, _, _ = archived
+    raw = json.dumps(frozen, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"), allow_nan=False)
+    valid = dict(candidate_id="entry-42", trading_account_id="paper", symbol="BTCUSDT",
+                 status="CLOSED", signal_snapshot_json=raw, robot_state_json=None,
+                 snapshot_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                 state_revision=0, approved_at_ms=None, updated_at_ms=1)
+    rows = (valid, {**valid, "candidate_id": "bad-hash", "snapshot_sha256": "0" * 64})
+    conn = SimpleNamespace(execute=lambda *args: SimpleNamespace(fetchall=lambda: rows))
+    result = _load_verified_mirror_candidate_snapshots(conn)
+    assert len(result) == 1
+    assert result[0]["candidate_id"] == "entry-42"
+    assert result[0]["signal_snapshot"] == frozen
