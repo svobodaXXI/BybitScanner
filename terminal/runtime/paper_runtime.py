@@ -1769,6 +1769,38 @@ class PaperRuntime:
             max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
         )
 
+    def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument):
+        """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
+
+        Instrument and marks must already be prepared off-owner. No REST,
+        subscription mutation, or direct exchange transport in Admission.
+        """
+        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+
+        observer = getattr(self, "_triangle_impulse_observer", None)
+        coverage = self._box_impulse_coverage_ready
+        if (self._account_id != self._paper_account_id or observer is None
+                or coverage is None or self._shadow_protection_health() is not True
+                or instrument.symbol != record.symbol.value
+                or instrument.category is not Category.LINEAR or instrument.status != "Trading"):
+            return None
+        context = PaperCommandContextProvider(
+            store=self.store, account_id=self._paper_account_id, instrument=instrument,
+        )
+        return commit_triangle_impulse_entry(
+            self.store, candidate_id=record.candidate_id,
+            expected_revision=record.state_revision, expected_ready_version=ready_epoch,
+            get_pinned_receipt=observer.get_pinned_triangle_recent,
+            get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
+            coverage_ready=lambda symbol: (coverage(symbol) is True
+                                           and self._shadow_protection_health() is True),
+            tick_size=instrument.tick_size, daily_marks=lambda: marks,
+            clock_ms=lambda: int(time.time() * 1000),
+            create_entry=lambda request: self._create_limit(
+                request, context, robot_entry=True, admission_transaction=True),
+            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+        )
+
     def _dispatch_robot_match_symbol(self, symbol: str) -> int:
         return self._dispatch_robot_command(lambda runtime: runtime.robot_match_symbol(symbol))
 
@@ -4112,6 +4144,9 @@ class PaperRuntime:
         realized_pnl_pct = (
             (realized_pnl_usdt - fees_costs_usdt) / actual_entry_notional_usdt * 100
         )
+        # The crossing receipt precedes execution on the owner thread.
+        # A settled ledger cannot be updated before its own immutable fill.
+        finalized_at_ms = max(now_ms, execution.exchange_timestamp_ms)
         self.store.close_robot_trade(
             trade.trade_id,
             exit_time_ms=execution.exchange_timestamp_ms,
@@ -4120,7 +4155,7 @@ class PaperRuntime:
             realized_pnl_usdt=realized_pnl_usdt,
             realized_pnl_pct=realized_pnl_pct,
             fees_costs_usdt=fees_costs_usdt,
-            updated_at_ms=now_ms,
+            updated_at_ms=finalized_at_ms,
         )
         if obligation.status == "DISPATCHING":
             obligation = self.store.transition_paper_protection_obligation(
@@ -4128,7 +4163,7 @@ class PaperRuntime:
                 expected_status="DISPATCHING",
                 next_status="RESOLVED",
                 expected_version=obligation.version,
-                updated_at_ms=now_ms,
+                updated_at_ms=finalized_at_ms,
             )
         return obligation
 
@@ -5622,7 +5657,7 @@ class PaperRuntime:
             "partial_command_id": intent["command_id"],
         }
         state["execution"] = execution
-        self.store.save_robot_candidate_state(
+        latched = self.store.save_robot_candidate_state(
             candidate.candidate_id, status="OPEN", robot_state=state,
             expected_revision=candidate.state_revision,
             updated_at_ms=max(candidate.updated_at_ms, int(time.time() * 1000)),
@@ -5632,6 +5667,37 @@ class PaperRuntime:
                 ClientActionId(action_id), candidate.symbol.value, proposed_stop,
             )
         )
+        # The existing action row also records no-op amendments. Preserve
+        # only the missing non-no-op owner outcome in the same candidate
+        # intent. Evidence failure must NEVER undo or replay an armed STOP.
+        # A crash between the action commit and this evidence CAS is UNKNOWN.
+        if (result.status is CommandResultStatus.COMPLETED
+                and result.reason_code == "amended"
+                and result.client_action_id == action_id):
+            try:
+                confirmed = self.store.get_protection_projection(key)
+                current = self.store.get_position_projection(key)
+                if (confirmed is not None and current is not None
+                        and confirmed.status == "confirmed_active"
+                        and confirmed.pending_command_id is None
+                        and confirmed.stop_loss == proposed_stop
+                        and confirmed.take_profit == projection.take_profit
+                        and confirmed.version == projection.version + 1
+                        and current == position):
+                    execution["wedge_be_stop_intent"]["applied"] = {
+                        "version": 1,
+                        "previous_stop": str(projection.stop_loss),
+                        "position_version": current.version,
+                        "protection_version": confirmed.version,
+                        "evidence_at_ms": confirmed.evidence_at_ms,
+                    }
+                    self.store.save_robot_candidate_state(
+                        candidate.candidate_id, status="OPEN", robot_state=state,
+                        expected_revision=latched.state_revision,
+                        updated_at_ms=max(latched.updated_at_ms, int(time.time() * 1000)),
+                    )
+            except Exception:
+                LOGGER.exception("Wedge BE outcome evidence unavailable")
         return CommandResult(
             action_id, result.status,
             "be_stop_amended" if result.status is CommandResultStatus.COMPLETED else "be_stop_unproven",
@@ -7231,7 +7297,7 @@ class PaperRuntime:
 
     def _create_limit(
         self, request: LimitCommandRequest, context_provider: PaperCommandContextProvider,
-        *, robot_entry: bool = False,
+        *, robot_entry: bool = False, admission_transaction: bool = False,
     ) -> PaperLimitMutationResult:
         symbol = request.symbol.strip().upper()
         if request.time_in_force is not TimeInForce.GTC:
@@ -7279,6 +7345,7 @@ class PaperRuntime:
             quantity=admitted.final_quantity,
             created_at_ms=int(time.time() * 1000),
             robot_entry=robot_entry,
+            **({"admission_transaction": True} if admission_transaction else {}),
         )
         return PaperLimitMutationResult(
             request.client_action_id.value, CommandResultStatus.COMPLETED,
