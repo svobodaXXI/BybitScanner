@@ -1240,8 +1240,13 @@ class RobotBreakoutMonitor:
         if record.signal_snapshot.get("pattern") == "Triangle Compression":
             if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
                 return self._advance_owned_triangle_impulse(record)
-            # No candle-derived entry fallback. Startup composition owns
-            # staging and observation of unowned Triangle candidates.
+            # Unbound legacy runtime still rejects unsupported, unstaged
+            # candidates. No candle-derived entry fallback for staged ones.
+            if record.robot_state is None:
+                self._invalidate_unsupported_pattern(
+                    record, robot_state_machine.RobotStateMachineError(
+                        "unsupported Robot v0.1 pattern: Triangle Compression"))
+                return True
             return False
         if (
             record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
