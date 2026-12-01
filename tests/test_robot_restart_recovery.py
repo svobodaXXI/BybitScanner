@@ -168,6 +168,36 @@ class RobotRestartRecoveryTests(unittest.TestCase):
             "IMPULSE_EARLY_LIMIT",
         )
 
+    def test_triangle_pending_entry_survives_apex_without_renewing_epoch(self):
+        from robot_restart_recovery import RobotRestartError
+        candidate = _candidate_with_state()
+        candidate["signal_snapshot"]["pattern"] = "Triangle Compression"
+        candidate["robot_state"].update(
+            phase="TRIANGLE_IMPULSE_ENTRY", pattern="Triangle Compression", direction="LONG",
+            execution={
+                "entry_mode": "TRIANGLE_IMPULSE_LIMIT_V1", "entry_admission_version": 7,
+                "limit_order_id": "paper-entry",
+                "triangle_impulse_intent": {
+                    "version": "TRIANGLE_IMPULSE_LIMIT_V1",
+                    "candidate_id": "candidate-1", "direction": "LONG",
+                    "order_id": "paper-entry", "client_action_id": "first-action",
+                    "entry_admission_version": 7,
+                },
+            },
+        )
+        def recover():
+            return reconcile_restart(
+                durable_mode=ROBOT_RUNNING, open_robot_positions=(),
+                approved_candidates=(candidate,), latest_geometry_index_by_candidate={})
+        status, decisions = recover()
+        self.assertEqual(status, ROBOT_RUNNING)
+        self.assertEqual(decisions[0].status, RESUME_WAITING)
+        self.assertEqual(decisions[0].state["phase"], "TRIANGLE_IMPULSE_ENTRY")
+        self.assertEqual(decisions[0].state["execution"], candidate["robot_state"]["execution"])
+        candidate["robot_state"]["execution"]["entry_admission_version"] = 8
+        with self.assertRaisesRegex(RobotRestartError, "ownership is unproven"):
+            recover()
+
     def test_same_symbol_candidates_use_independent_cursor_spaces(self):
         first = _candidate_with_state("candidate-1")
         second = _candidate_with_state("candidate-2")
