@@ -51,7 +51,8 @@ from .pair_metrics import _triangle_impulse_leg, first_wave_extension_valid
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
-    restrict_recovered_strict_contacts,
+    restrict_recovered_strict_contacts, control_anchor_pair_allowed,
+    prefer_mandatory_control_contacts,
 )
 
 from .ranking import (
@@ -616,6 +617,13 @@ def analyze_geometry(
 
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
+            control_contact = next((c.get("strict_wedge_control_contact")
+                                    for c in (upper_candidate, lower_candidate)
+                                    if isinstance(c, dict) and c.get("strict_wedge_control_contact") is not None), None)
+            if control_contact is not None and (uses_recovery or not control_anchor_pair_allowed(
+                    upper_candidate, lower_candidate, local_highs or pair_highs,
+                    local_lows or pair_lows, candles, current_index)):
+                continue
             if not wedge_hull_pair_allowed(upper_candidate, lower_candidate,
                                            pair_highs, pair_lows, candles, current_index):
                 continue
@@ -657,6 +665,8 @@ def analyze_geometry(
 
             if geometry is None:
                 continue
+            if control_contact is not None:
+                geometry.pair_metrics["strict_wedge_control_contact"] = control_contact
 
             # Carry the origin of the additional pair into cached/replayed
             # evaluations, so recovery cannot be reclassified as stale
@@ -811,6 +821,10 @@ def analyze_geometry(
                     geometry, freshness_predicate):
                 continue
 
+            if control_contact is not None and (comparison_only or distant_apex
+                    or not _is_candidate_fresh(geometry, freshness_predicate)):
+                continue
+
             (countertrend_comparisons if comparison_only else distant_apex_candidates
              if distant_apex else ranked_candidates).append(
                 {
@@ -859,6 +873,7 @@ def analyze_geometry(
 
     ranked_candidates.extend(_recover_countertrend_apex(distant_apex_candidates, countertrend_comparisons))
     ranked_candidates = restrict_recovered_strict_contacts(ranked_candidates)
+    ranked_candidates = prefer_mandatory_control_contacts(ranked_candidates)
     eligible_candidates = [
         candidate
         for candidate in ranked_candidates
