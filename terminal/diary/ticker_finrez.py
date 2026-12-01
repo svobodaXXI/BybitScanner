@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, localcontext
-from typing import Iterable
+from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from .models import AllocationRole, TradeEpisode
@@ -487,6 +487,7 @@ def project_paper_closed_episode_facts(
         raise StatisticsScopeError("execution_evidence_not_available")
     allocations: list[dict[str, object]] = []
     exit_actions: list[dict[str, object]] = []
+    be_stops: list[Mapping[str, object]] = []
     total_fees = Decimal("0")
     for item in episode.allocations:
         execution = evidence.get(item.execution_key)
@@ -518,6 +519,12 @@ def project_paper_closed_episode_facts(
                 "order_id": execution.order_id.value,
                 "action": action,
             })
+            if action == "WEDGE_PARTIAL" and cohort == "ROBOT":
+                stop = (snapshot.robot_be_stops or {}).get(item.execution_key)
+                if (stop is not None
+                        and stop["partial_execution_id"] == item.execution_key.exec_id.value
+                        and item.occurred_at_ms <= stop["occurred_at_ms"] <= episode.closed_at_ms):
+                    be_stops.append(dict(stop))
     if len(allocations) != len(episode.allocations) or total_fees != episode.execution_fees:
         raise StatisticsScopeError("episode_allocation_fees_mismatch")
     return {
@@ -540,6 +547,7 @@ def project_paper_closed_episode_facts(
         "replay_evidence": "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
         "execution_allocations": allocations,
         **({"robot_exit_actions": exit_actions} if exit_actions else {}),
+        **({"robot_breakeven_stop": be_stops[0]} if len(be_stops) == 1 else {}),
     }
 
 
