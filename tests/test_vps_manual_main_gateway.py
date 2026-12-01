@@ -15,6 +15,7 @@ def _prepared_sealed_key(monkeypatch):
     # Host key attestation is covered independently; fake Nginx fixtures
     # cannot access a real root-owned encrypted systemd credential.
     monkeypatch.setattr(gateway, "verify_main_store_key", lambda: "VERIFIED")
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("0")))
 
 
 def test_preflight_refuses_unproven_main_store_key_before_nginx(tmp_path, monkeypatch):
