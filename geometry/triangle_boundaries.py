@@ -127,15 +127,24 @@ def _two_point_lines(points, side, current_index):
     ]
 
 
-def build_short_extension_lines(points, side, current_index):
+def build_short_extension_lines(points, side, current_index, candles):
     """Confirmed outer contacts excluded solely by the normal line-span gate.
 
     Only used for a proven first-wave extension, with an ordinary opposite
     boundary spanning the existing minimum. This is not a new global
     minimum line span or a relaxation of the complete pair's validation.
     """
-    if current_index is None:
+    if candles is None or current_index is None or side not in ("high", "low"):
         return []
+    # Extra recovery is source-dependent: only confirmed contacts whose
+    # actual closed candle prices agree with the supplied pivot evidence.
+    if current_index >= len(candles) or side not in candles.columns:
+        return []
+    points = [p for p in points or [] if isinstance(p, dict)
+              and type(p.get("index")) is int
+              and 0 <= p["index"] <= current_index - PIVOT_RIGHT
+              and p.get("price") is not None
+              and float(p["price"]) == float(candles.iloc[p["index"]][side])]
     result = []
     for candidate in build_candidate_lines(points, min_confirmations=1, min_line_span=1):
         if candidate["second_index"] - candidate["anchor_index"] >= DEFAULT_MIN_LINE_SPAN:
