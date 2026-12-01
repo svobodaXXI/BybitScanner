@@ -283,6 +283,28 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 hosts.assert_not_called()
                 self.assertEqual(set(hub._flow_only), {"ETHUSDT"})
 
+    def test_selected_box_source_warms_even_if_archive_has_no_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            socket = _WebSocket()
+            hub = _hub(socket)
+            box = self._record()
+            observer = PatternFlowObserver(
+                hub, None, path / "paper.db", box_capture_path=path / "box.json",
+                clock_ms=lambda: 30000,
+            )
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((box, 2),)), \
+                 patch.object(observer, "_box_capture_target", return_value=None):
+                selected = observer._sync_flow_probe((box,))
+                self.assertIsNotNone(selected)
+                self.assertIs(selected[2], hub._flow_only["BTCUSDT"])
+                self.assertEqual(socket.messages[-1]["args"], ["orderbook.200.BTCUSDT"])
+                self.assertFalse((path / "box.json").exists())
+                self.assertEqual(hub._contexts, {})
+                observer._sync_flow_probe(())
+                self.assertEqual(hub._flow_only, {})
+
     def test_active_wedge_research_ack_isolated_on_initial_subscribe_and_reconnect(self):
         for pattern in ("Falling Wedge", "Rising Wedge"):
             with self.subTest(pattern=pattern), tempfile.TemporaryDirectory() as directory:
