@@ -777,6 +777,45 @@ class PassiveLiquidationHubTests(unittest.TestCase):
         self.assertTrue(self.flow.trade_bootstrap_complete)
         self.assertTrue(self.flow.capture_book)
 
+    def test_archive_preserves_causal_receipt_clock_and_unknown_coverage(self):
+        from terminal.market_data.liquidation_observation import liquidation_archive_window
+
+        self.assertTrue(self.begin())
+        self.ack(self.socket.messages[-1], clock=1.05)
+        self.deliver(1.2)
+        self.deliver(1.3)
+        snapshot = self.sample()
+        args = dict(host_snapshot_sha256="a" * 64, host_known_at_ms=1000,
+                    ready_epoch=2, start_ms=1050, end_ms=1300, captured_at_ms=1400)
+        result = liquidation_archive_window(snapshot, self.lease, **args)
+        self.assertEqual(result["status"], "OBSERVED_EVENTS")
+        self.assertEqual(result["window_clock"], "RECEIVE_TIME_MS")
+        self.assertEqual(result["lease"]["candidate_id"], "candidate-1")
+        self.assertEqual(result["snapshot_sha256"], "a" * 64)
+        self.assertEqual(result["ready_epoch"], 2)
+        self.assertEqual(result["events"][0]["received_at_ms"], 1200)
+        self.assertEqual(len(result["events"]), 1)
+        self.assertFalse(result["source_complete"])
+        self.assertFalse(result["trading_authorized"])
+        json.dumps(result)
+
+        for invalid in (None, {**snapshot, "decision_ms": 1301},
+                        {**snapshot, "lease": None},
+                        {**snapshot, "source_complete": True},
+                        {**snapshot, "events": snapshot["events"] * 8193}):
+            with self.subTest(invalid=invalid is None):
+                evidence = liquidation_archive_window(invalid, self.lease, **args)
+                self.assertEqual(evidence["status"], "UNKNOWN")
+                self.assertEqual(evidence["events"], [])
+        empty = liquidation_archive_window(
+            {**snapshot, "status": "UNKNOWN", "events": (),
+             "reason": "NO_OBSERVED_EVENTS"}, self.lease, **args)
+        self.assertEqual(empty["reason"], "NO_OBSERVED_EVENTS")
+        self.assertEqual(empty["status"], "UNKNOWN")
+        with self.assertRaises(ValueError):
+            liquidation_archive_window(snapshot, self.lease,
+                                        **{**args, "captured_at_ms": 1299})
+
     def test_optional_ack_rejection_does_not_change_trade_book_readiness(self):
         self.assertTrue(self.begin())
         self.flow.book_frames.append((1000, {"type": "snapshot"}))
