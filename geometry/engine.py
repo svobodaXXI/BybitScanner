@@ -286,12 +286,17 @@ def _pivot_keys(points):
 
 
 def _line_anchor_key(line):
-    return line["anchor_index"], float(line["anchor_price"])
+    try:
+        return line["anchor_index"], float(line["anchor_price"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _recovered_start_lines(local_points, global_keys):
     # Reuse the normal candidate construction and bounded filter. Only
     # previously omitted, confirmed alternating starts enter this pool.
+    if not (_pivot_keys(local_points) - global_keys):
+        return []
     return filter_candidates([
         candidate for candidate in build_candidate_lines(local_points)
         if _line_anchor_key(candidate["line"]) not in global_keys
@@ -299,6 +304,8 @@ def _recovered_start_lines(local_points, global_keys):
 
 
 def _uses_recovered_start(upper_line, lower_line, global_keys, local_keys):
+    if not local_keys[0] or not local_keys[1]:
+        return False
     u, l = _line_anchor_key(upper_line), _line_anchor_key(lower_line)
     return (
         (u not in global_keys[0] or l not in global_keys[1])
