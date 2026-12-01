@@ -26,7 +26,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Mapping, Sequence
 
-from terminal.domain.models import Category, Controller, Execution, OrderId, OrderSide, PositionSide
+from terminal.domain.models import Category, Controller, Execution, OrderId, OrderSide, Origin, PositionSide
 from terminal.domain.states import CommandState
 from terminal.application.command_identity import CommandIdentityFactory
 
@@ -282,7 +282,12 @@ def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
         side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
         if (command.command_id.value != intent["command_id"]
                 or command.current_state is not CommandState.FILLED
-                or command.controller is not Controller.ROBOT
+                # TradingApplication._create_record persists even Robot-owned
+                # PAPER Market commands as TERMINAL_MANUAL/MANUAL. Ownership
+                # comes from the independently rebuilt trade-specific intent
+                # and exact command/fill IDs, not this legacy transport label.
+                or command.controller is not Controller.MANUAL
+                or command.origin is not Origin.TERMINAL_MANUAL
                 or command.trading_account_id != trade.trading_account_id
                 or command.category is not Category.LINEAR or command.position_idx != 0
                 or command.symbol != trade.symbol or command.command_kind != "create_market"

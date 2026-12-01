@@ -1161,7 +1161,7 @@ class WedgeCatapultIdentityTests(unittest.TestCase):
         from terminal.application.robot_manual_close_proof import (
             build_catapult_intent, prove_robot_catapult_close, prove_robot_manual_close,
         )
-        from terminal.domain.models import CommandId, Controller, PositionKey, PositionSide
+        from terminal.domain.models import CommandId, Controller, Origin, PositionKey, PositionSide
         from terminal.domain.states import CommandState
 
         evaluate, candidate, receipt, candle, book, values = WedgeCatapultObservationTests().case()
@@ -1184,7 +1184,8 @@ class WedgeCatapultIdentityTests(unittest.TestCase):
         position = NS(position_key=PositionKey(account, Category.LINEAR, symbol, 0),
                       side=PositionSide.FLAT, quantity=NS(value=Decimal(0)), version=8,
                       sync_state="synced", updated_at_ms=360_200)
-        command = NS(command_id=CommandId(intent["command_id"]), controller=Controller.ROBOT,
+        command = NS(command_id=CommandId(intent["command_id"]), controller=Controller.MANUAL,
+                     origin=Origin.TERMINAL_MANUAL,
                      current_state=CommandState.FILLED, trading_account_id=account, category=Category.LINEAR,
                      position_idx=0, symbol=symbol, command_kind="create_market", side=OrderSide.SELL,
                      order_link_id=link, normalized_quantity=Quantity(Decimal("4")), exchange_order_id=order_id)
@@ -1198,7 +1199,7 @@ class WedgeCatapultIdentityTests(unittest.TestCase):
                                                   fills=(fill,), entry_fees=Decimal("0.24")))
         for obj, attr, bad in ((position, "version", 9),
                                (position, "side", PositionSide.LONG),
-                               (command, "controller", Controller.MANUAL),
+                               (command, "controller", Controller.ROBOT),
                                (command, "order_link_id", "foreign"),
                                (fill, "quantity", Quantity(Decimal("3")))):
             old = getattr(obj, attr)
