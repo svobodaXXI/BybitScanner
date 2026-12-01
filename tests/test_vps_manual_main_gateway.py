@@ -298,6 +298,30 @@ def test_preflight_existing_exact_route_is_idempotent(tmp_path):
     assert old == same
 
 
+def test_main_gateway_crash_recovery_does_not_grant_trading_or_boot_authority(tmp_path):
+    root, ng, _site_path, _old = _site(tmp_path)
+    unit_dir = ng / "units"
+    unit_dir.mkdir()
+    source = root / "deploy/systemd" / gateway.UNIT
+    target = unit_dir / gateway.UNIT
+    unit = source.read_bytes()
+    target.write_bytes(unit)
+    assert gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid()) == target
+    assert b"\nRestart=on-failure\n" in unit
+    assert b"\nRestartSec=3s\n" in unit
+    assert b"[Install]" not in unit
+    assert b"BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED" not in unit
+    assert b"BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT" not in unit
+    assert b"bybitscanner-paper-backend.service" not in unit
+
+    # A matched but obsolete unit must not attest as the new recovery contract.
+    old_unit = unit.replace(b"Restart=on-failure\nRestartSec=3s\n", b"Restart=no\n")
+    source.write_bytes(old_unit)
+    target.write_bytes(old_unit)
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_unit_contract_changed"):
+        gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid())
+
+
 def test_protected_gateway_unit_requires_exact_installed_bytes(tmp_path):
     root, ng, site, _ = _site(tmp_path)
     unit_dir = ng / "units"
