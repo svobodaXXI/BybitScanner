@@ -4929,10 +4929,12 @@ class SQLiteStore:
     def summarize_recent_robot_auto_decisions(
         self, trading_account_id: TradingAccountId, *, since_ms: int,
         until_ms: int, limit: int = 1000,
+        include_reentry_breakdown: bool = False,
     ) -> dict[str, object]:
         """Bounded observation, never an admission input or a full audit count.
 
-        Use the account/time index and read only small audit headers, not
+        Default: read only small audit headers. The optional breakdown extracts
+        one allowlisted reason from sampled PAPER_AUTO WAIT rows, never raw
         facts_json or complete decision records. The half-open interval is
         [since_ms, until_ms). When truncated, counts describe only the latest
         sampled rows; callers must not interpret them as interval totals.
@@ -4942,10 +4944,21 @@ class SQLiteStore:
                 or type(since_ms) is not int or type(until_ms) is not int
                 or not 0 <= since_ms < until_ms <= 2**63 - 1
                 or until_ms - since_ms > 86_400_000
-                or type(limit) is not int or not 1 <= limit <= 2000):
+                or type(limit) is not int or not 1 <= limit <= 2000
+                or type(include_reentry_breakdown) is not bool):
             raise ValueError("invalid bounded PAPER admission observation")
+        # Fixed projections only; never interpolate caller-controlled text.
+        columns = "evaluated_at_ms, mode, outcome, reason_code"
+        if include_reentry_breakdown:
+            columns += """, pattern,
+                CASE WHEN mode='PAPER_AUTO' AND outcome='WAIT'
+                    AND reason_code='REENTRY_THESIS_UNPROVEN'
+                    THEN CASE WHEN json_valid(facts_json)
+                        THEN CASE WHEN json_type(facts_json, '$.reentry_blocker')='text'
+                            THEN json_extract(facts_json, '$.reentry_blocker') END
+                    END END AS reentry_blocker"""
         rows = self._connection.execute(
-            """SELECT evaluated_at_ms, mode, outcome, reason_code
+            f"""SELECT {columns}
                FROM robot_auto_decisions
                WHERE trading_account_id=? AND evaluated_at_ms>=? AND evaluated_at_ms<?
                ORDER BY evaluated_at_ms DESC, decision_id DESC LIMIT ?""",
@@ -4957,7 +4970,7 @@ class SQLiteStore:
         for row in rows:
             key = (row["mode"], row["outcome"], row["reason_code"])
             counts[key] = counts.get(key, 0) + 1
-        return {
+        summary = {
             "since_ms": since_ms, "until_ms": until_ms,
             "sample_count": len(rows), "truncated": truncated,
             "oldest_sample_ms": rows[-1]["evaluated_at_ms"] if rows else None,
@@ -4967,6 +4980,31 @@ class SQLiteStore:
                 for (mode, outcome, reason), count in sorted(counts.items())
             ],
         }
+        if include_reentry_breakdown:
+            # Closed output vocabulary: legacy, malformed and unrecognized
+            # detail is UNKNOWN, never an inferred cause or raw error text.
+            known = {
+                "CAMPAIGN_ORIGIN_MISSING", "CONFIRMATION_NOT_POST_CLOSE",
+                "STOP_EXECUTION_UNPROVEN", "FROZEN_LINEAGE_UNPROVEN",
+                "CAMPAIGN_ATTEMPTS_EXHAUSTED", "PRIOR_EXIT_NOT_ELIGIBLE",
+                "PRIOR_TRADE_UNRESOLVED", "UNLINKED_TRADE_AFTER_CAMPAIGN",
+                "UNLINKED_PRIOR_TRADE", "SOURCE_UNVERIFIED",
+                "CANDIDATE_PROOF_UNAVAILABLE", "UNCLASSIFIED",
+            }
+            breakdown: dict[tuple[str, str], int] = {}
+            for row in rows:
+                if (row["mode"], row["outcome"], row["reason_code"]) != (
+                    "PAPER_AUTO", "WAIT", "REENTRY_THESIS_UNPROVEN",
+                ):
+                    continue
+                detail = row["reentry_blocker"]
+                key = (row["pattern"], detail if detail in known else "UNKNOWN")
+                breakdown[key] = breakdown.get(key, 0) + 1
+            summary["reentry_breakdown"] = [
+                {"pattern": pattern, "blocker": blocker, "count": count}
+                for (pattern, blocker), count in sorted(breakdown.items())
+            ]
+        return summary
 
     def count_robot_auto_decisions(self, trading_account_id: TradingAccountId) -> int:
         self._assert_owner()
