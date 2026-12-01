@@ -182,6 +182,24 @@ def _assert_historical_autonomous_exit_keys(case, expected):
             case.assertEqual(load_historical_robot_wedge_exit_execution_keys(
                 reader, "missing-trade",
             ), ())
+        # The actual Diary reader must classify those same immutable fills
+        # as Robot-owned while leaving ordinary owner Market closes manual.
+        from terminal.diary.scope_evidence import load_order_origins_from_connection
+        from terminal.domain.models import Origin
+        origins = load_order_origins_from_connection(connection, account_id="paper")
+        for key in expected:
+            case.assertIs(origins[key], Origin.ROBOT)
+        manual_fills = connection.execute(
+            """SELECT e.exec_id FROM executions e JOIN trading_commands c
+               ON c.trading_account_id=e.trading_account_id AND c.exchange_order_id=e.order_id
+               WHERE e.trading_account_id='paper' AND c.origin='terminal_manual'
+                 AND c.controller='manual'"""
+        ).fetchall()
+        expected_ids = {key.exec_id.value for key in expected}
+        for row in manual_fills:
+            if row["exec_id"] not in expected_ids:
+                key = next(k for k in origins if k.exec_id.value == row["exec_id"])
+                case.assertIs(origins[key], Origin.TERMINAL_MANUAL)
         connection.rollback()
     finally:
         connection.close()
