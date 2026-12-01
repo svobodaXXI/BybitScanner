@@ -5,6 +5,7 @@ import unittest
 from robot_entry_flow_evidence import TakerPrint
 from terminal.market_data.passive_box_replay import (
     L200BookCursor, join_box_l200_certified_prints, observe_l200_window, replay_passive_box,
+    recent_box_window, join_box_recent_prints,
 )
 from terminal.market_data.sustained_absorption import (
     AvailablePrint, ReconstructedBook, observe_sustained_absorption,
@@ -302,6 +303,87 @@ class L200WindowTests(unittest.TestCase):
             record, {**detached, "book_epoch": 2}, None, recent, previous, current,
             closed_at_ms=close, decision_ms=close + 5000, cursor=cursor,
         ))
+
+    def recent_fixture(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        record, _, _, _, _, _, _ = self.joined_fixture()
+        args = self.fixture()
+        # Entire 20s interval ends inside a still-open M1.
+        shift = 1_820_000
+        record.approved_at_ms = record.updated_at_ms = args["known"] + shift
+        frames = tuple((received + shift, {
+            **frame, "cts": frame["cts"] + shift, "ts": frame["ts"] + shift,
+        }) for received, frame in args["frames"])
+        start, end = args["start"] + shift, args["end"] + shift
+        now = args["decision"] + shift
+        prints = tuple(
+            ObservedPrint(tid, stamp + shift, i + 1, side,
+                          Decimal(price), Decimal(size), stamp + shift)
+            for i, (tid, stamp, side, price, size) in enumerate((
+                ("pre", 900, "Sell", "100", "1"),
+                ("sell1", 1500, "Sell", "100", "4"),
+                ("sell2", 11500, "Sell", "100", "4"),
+                ("buy1", 18500, "Buy", "102", "10"),
+                ("post", 21000, "Buy", "102", "1"),
+            ))
+        )
+        acks = {topic: {**ack, "received_at_ms": ack["received_at_ms"] + shift}
+                for topic, ack in args["receipt"]["subscription_acks"].items()}
+        tape = {"symbol": record.symbol.value, "generation": 1,
+                "invalid_frames": 0, "order_authority": False,
+                "continuity": "UNPROVEN", "buffer_capacity": 1000, "prints": prints}
+        snapshot = {"tape": tape, "book_frames": frames, "book_epoch": 1,
+                    "subscription_acks": acks}
+        recent = {"retCode": 0, "time": now - 100, "result": {
+            "category": "linear", "list": [
+                {"symbol": record.symbol.value, "execId": p.trade_id,
+                 "time": str(p.timestamp_ms), "seq": str(p.sequence),
+                 "side": p.side, "price": str(p.price), "size": str(p.quantity)}
+                for p in prints
+            ],
+        }}
+        cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+        self.assertTrue(cursor.advance(frames, decision=now))
+        return record, snapshot, cursor, recent, (start, end), now
+
+    def test_recent_join_without_closed_m1_is_exact_but_non_authoritative(self):
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        self.assertNotEqual(window[1] % 60_000, 0)
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now), window)
+        result = join_box_recent_prints(record, snapshot, cursor, recent,
+                                        window=window, decision_ms=now)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.matched_prints, 3)
+        self.assertEqual((result.start_ms, result.end_ms), window)
+        self.assertTrue(result.absorption.observation.repeated_recovery_observed)
+        self.assertTrue(result.print_transition.buy_wave_accelerating)
+        self.assertFalse(result.source_complete)
+        self.assertFalse(result.trading_authorized)
+
+    def test_recent_join_rejects_mismatch_missing_bracket_future_stale_and_epoch(self):
+        from copy import deepcopy
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+
+        def join(source=snapshot, response=recent, decision=now):
+            return join_box_recent_prints(record, source, cursor, response,
+                                          window=window, decision_ms=decision)
+
+        for index in (0, 1, -1):
+            changed = deepcopy(recent)
+            changed["result"]["list"].pop(index)
+            self.assertIsNone(join(response=changed))
+        changed = deepcopy(recent)
+        changed["result"]["list"][1]["size"] = "999"
+        self.assertIsNone(join(response=changed))
+        changed = deepcopy(recent)
+        changed["result"]["list"][-1]["time"] = str(now + 1)
+        self.assertIsNone(join(response=changed))
+        self.assertIsNone(join(decision=window[1] + 5001))
+        self.assertIsNone(join(source={**snapshot, "book_epoch": 2}))
+        self.assertIsNone(join(source={**snapshot, "tape": {
+            **snapshot["tape"], "prints": snapshot["tape"]["prints"][1:],
+        }}))
+
 
 
 if __name__ == "__main__":
