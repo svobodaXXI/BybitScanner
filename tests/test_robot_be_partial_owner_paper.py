@@ -460,6 +460,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         from unittest.mock import patch
         from terminal.application.robot_manual_close_proof import (
             prove_historical_robot_catapult_close, prove_robot_catapult_close,
+            load_historical_robot_catapult_close, robot_owned_entry_fees,
         )
         from terminal.domain.models import CommandId
 
@@ -485,6 +486,13 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertIsNotNone(proof)
         self.assertEqual(proof.realized_pnl_usdt, trade.realized_pnl_usdt)
         self.assertEqual(proof.fees_costs_usdt, trade.fees_costs_usdt)
+        self.assertEqual(robot_owned_entry_fees(store, trade), entry.fee)
+        self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
+        self.assertIsNone(load_historical_robot_catapult_close(store, "missing-trade"))
+        with patch.object(store, "get_position_projection", side_effect=AssertionError(
+            "historical closure cannot depend on the current position",
+        )):
+            self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
         # Today's projection is not a historical input. The live finalizer
         # must still refuse an already closed trade even if currently FLAT.
         self.assertIsNone(prove_robot_catapult_close(
