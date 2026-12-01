@@ -211,6 +211,21 @@ class HistoricalFormationFitTest(unittest.TestCase):
                     self.assertAlmostEqual(line_value(geometry.upper_line, index)-line_value(geometry.lower_line, index), width, places=12)
                 self.assertEqual(detect_structure(geometry, candles=self.frames[name])["detected"], want["detected"])
 
+    def test_recovered_starts_must_end_a_coarse_directional_leg(self):
+        from geometry.triangle_boundaries import local_alternation_pivots
+        for symbol, upper_index, lower_index in (
+                ("AEVO", 89, 72), ("POL", 74, 85)):
+            with self.subTest(symbol=symbol):
+                frame = self.frames[symbol]
+                highs, lows = local_alternation_pivots(frame, len(frame)-1)
+                upper = {"anchor_index": upper_index,
+                         "anchor_price": float(frame.iloc[upper_index].high)}
+                lower = {"anchor_index": lower_index,
+                         "anchor_price": float(frame.iloc[lower_index].low)}
+                self.assertFalse(engine._recovered_impulse_valid(
+                    upper, lower, highs, lows
+                ))
+
     def test_old_boundaries_have_the_recorded_candle_defects_not_just_changed_indices(self):
         expected_runs = {"AZTEC": 16, "HIMS": 10, "QQQ": 45, "CHIP": 8,
                          "AEVO": 19, "INJ": 7, "WLD": 15, "AAVE": 8, "POL": 9,
