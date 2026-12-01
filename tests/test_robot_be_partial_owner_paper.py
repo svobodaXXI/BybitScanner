@@ -193,7 +193,10 @@ def _assert_partial_then_close_all(case, direction, *, book, split=False):
     fills = runtime.store.load_executions_for_symbol(case.account, case.symbol)
     case.assertEqual(final.exit_reason, "MANUAL")
     case.assertEqual(runtime.store.get_position_projection(case.key).quantity.value, Decimal(0))
-    case.assertGreater(len(fills), 3) if split else case.assertEqual(len(fills), 3)
+    if split:
+        case.assertGreater(len(fills), 3)
+    else:
+        case.assertEqual(len(fills), 3)
     case.assertEqual(sum((f.quantity.value for f in fills[1:]), Decimal(0)), trade.entry_quantity)
     case.assertEqual(sum((f.quantity.value for f in fills[2:]), Decimal(0)), position.quantity.value)
     sign = Decimal(1) if direction == "LONG" else Decimal(-1)
@@ -682,6 +685,24 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.assertEqual(repeated.status, CommandResultStatus.COMPLETED)
             self.assertEqual(len(self.runtime.store.load_executions()), before + 1)
 
+    def test_fade_partial_then_manual_close_all(self):
+        from unittest.mock import patch
+
+        receipt = self._fade_receipt()
+        self.runtime._impulse_fade_paper_enabled = True
+        self.runtime._wedge_be_auto_paper_enabled = True
+        with patch("time.time", return_value=(receipt.closed_at_ms + 5000) / 1000):
+            book = _crossing_book(self.symbol.value, bid="64700", ask="64700.5")
+            result = self.runtime._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=None,
+                book=book, fade_receipt=receipt,
+            )
+            self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+            self.assertIn("wedge_be_fade_source", self.runtime.store.get_robot_candidate(
+                self.candidate_id,
+            ).robot_state["execution"])
+            _assert_partial_then_close_all(self, "LONG", book=book)
+
     def test_dynamic_fade_rejects_unprofitable_or_insufficient_depth_before_intent(self):
         from dataclasses import replace
         from unittest.mock import patch
@@ -891,6 +912,13 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         ).status, CommandResultStatus.COMPLETED)
         _assert_partial_then_close_all(
             self, "LONG", book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+        )
+
+    def test_long_partial_then_chunked_manual_close_all(self):
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        _assert_partial_then_close_all(
+            self, "LONG", book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+            split=True,
         )
 
     def test_unknown_partial_blocks_manual_close_all_before_dispatch(self):
