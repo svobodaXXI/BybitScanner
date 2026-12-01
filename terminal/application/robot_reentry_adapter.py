@@ -278,7 +278,66 @@ def automatic_reentry_proposal(
     if not store.in_robot_admission_transaction():
         raise PersistenceError("automatic reentry requires Robot admission transaction")
     evidence = proven_pattern_entry(snapshot, now_ms=now_ms)
-    if evidence is None or not candidate_id:
+    if evidence is None:
+        return None
+    return _campaign_proposal_from_proven_entry(
+        store, account, candidate_id=candidate_id, symbol=symbol,
+        snapshot=snapshot, evidence=evidence, now_ms=now_ms)
+
+
+def triangle_first_impulse_campaign_proposal(
+    store: SQLiteStore, account: TradingAccountId, *, record, receipt, intent,
+    ready_version: int, now_ms: int,
+) -> RobotReentryAdmissionRequest | None:
+    """A first directional campaign only after a fresh Triangle impulse.
+
+    The canonical owner supplies its original pinned receipt and protected
+    quote INSIDE the existing admission transaction. Never infer direction
+    from Scanner geometry or mint a new budget to bypass a STOP campaign.
+    STOP retries remain unavailable until their own lineage is implemented.
+    """
+    from robot_entry_limit import triangle_impulse_intent_matches_source
+
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("Triangle impulse requires Robot admission transaction")
+    if account.value != "paper":
+        return None
+    try:
+        if (record.trading_account_id != account or record.status != "APPROVED"
+                or record.signal_snapshot["pattern"] != "Triangle Compression"
+                or type(now_ms) is not int
+                or not intent["decision_ms"] <= now_ms <= intent["expires_at_ms"]
+                or not triangle_impulse_intent_matches_source(
+                    intent, record, receipt, ready_version=ready_version)):
+            return None
+        # Same conservative one-RO reservation as the approved non-Box policy.
+        evidence = ProvenPatternEntry(
+            pattern="Triangle Compression", direction=receipt.absorption.direction,
+            confirmed_at_ms=receipt.available_at_ms,
+            risk_reservation_usdt=Decimal(RO_USDT) * (
+                Decimal("0.015") + Decimal("2") * robot_l_shape.PAPER_ROBOT_FEE_RATE
+                + REENTRY_ADVERSE_SLIPPAGE_FRACTION),
+        )
+        proposal = _campaign_proposal_from_proven_entry(
+            store, account, candidate_id=record.candidate_id, symbol=record.symbol,
+            snapshot=record.signal_snapshot, evidence=evidence, now_ms=now_ms,
+        )
+        if proposal is None or proposal.previous_stop_exec_id is not None:
+            return None
+        return proposal
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _campaign_proposal_from_proven_entry(
+    store: SQLiteStore, account: TradingAccountId, *, candidate_id: str,
+    symbol: Symbol, snapshot: Mapping[str, Any], evidence: ProvenPatternEntry,
+    now_ms: int,
+) -> RobotReentryAdmissionRequest | None:
+    """One existing canonical lineage/budget selection for every trusted adapter."""
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("automatic reentry requires Robot admission transaction")
+    if not candidate_id:
         return None
     declared_symbol = (snapshot.get("identity") or {}).get("symbol") if (
         evidence.pattern == "IKIGAI_BOX" and isinstance(snapshot.get("identity"), Mapping)
