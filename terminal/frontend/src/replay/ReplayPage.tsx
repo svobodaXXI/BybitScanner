@@ -737,7 +737,17 @@ export function ReplayPage() {
       details: "Связь с исполненной попыткой · не исходная геометрия и не решение Admission",
       provenance: "candidate_id " + signal.candidate_id,
     }] : [];
-    return [...signalEvents, ...executions, ...observations, ...revisions].sort((a, b) =>
+    const stop = paperFacts.robot_breakeven_stop;
+    const stopEvents = stop && stop.occurred_at_ms <= shown.lastTimeMs &&
+      visibleExecutionIds.has(stop.partial_execution_id) ? [{
+        id: "stop:" + stop.action_id,
+        timeMs: stop.occurred_at_ms,
+        category: "PAPER · подтверждённое изменение защиты",
+        summary: "STOP перенесён в безубыток",
+        details: "Уровень " + stop.previous_stop + " → " + stop.stop_price,
+        provenance: "action_id " + stop.action_id + " · partial execution_id " + stop.partial_execution_id,
+      }] : [];
+    return [...signalEvents, ...executions, ...stopEvents, ...observations, ...revisions].sort((a, b) =>
       a.timeMs - b.timeMs || a.id.localeCompare(b.id));
   }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
