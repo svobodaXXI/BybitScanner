@@ -223,6 +223,48 @@ class WedgeControlAnchorTest(unittest.TestCase):
 
 
 
+    def test_exact_ray_touch_is_not_breakout_in_either_direction(self):
+        from queue import Queue
+        from terminal.market_data.impulse_observation import PublicTradeObservation
+        from geometry.wedge_control_anchor import ControlAnchorObservation
+        from geometry.trendline import fit_anchor_trendline
+
+        for family, anchors, touch, through in (
+            ("falling", [0.10, 0.09], "0.08", "0.08001"),
+            ("rising", [0.09, 0.10], "0.11", "0.10999"),
+        ):
+            with self.subTest(family=family):
+                frame = pd.DataFrame({
+                    "open_time_ms": [60000, 120000],
+                    "open": [0.075, 0.075] if family == "falling" else [0.125, 0.125],
+                    "high": anchors if family == "falling" else [0.15, 0.15],
+                    "low": [0.05, 0.05] if family == "falling" else anchors,
+                    "close": [0.075, 0.075] if family == "falling" else [0.125, 0.125],
+                })
+                points = [{"index": i, "price": p, "known_at_ms": 180000}
+                          for i, p in enumerate(anchors)]
+                seed = {"candidate_id": "touch", "family": family,
+                        "episode_start": 0, "first_strict_index": 0,
+                        "prefix_as_of_ms": 180000, "timeframe_ms": 60000,
+                        "candles": frame, "established_pivots": points,
+                        "original_strict_line": fit_anchor_trendline(points)}
+                source = PublicTradeObservation("TESTUSDT")
+                inbox = Queue(maxsize=4)
+                track = ControlAnchorObservation(
+                    seed, source, inbox, source.attach_print_inbox(inbox))
+                for i, price in enumerate((touch, through)):
+                    ms = 180001+i
+                    self.assertTrue(source.observe({
+                        "topic": "publicTrade.TESTUSDT", "data": [{
+                            "s": "TESTUSDT", "i": str(i+1), "T": ms,
+                            "S": "Buy", "p": price, "v": "1", "seq": ms,
+                        }],
+                    }, received_at_ms=ms+1))
+                    self.assertEqual(track.consume(), ())
+                    self.assertTrue(track.valid)
+                    self.assertEqual(track.broken, i == 1)
+
+
     def test_pair_gate_preserves_native_start_and_opposite_ray(self):
         import json
         from pathlib import Path
