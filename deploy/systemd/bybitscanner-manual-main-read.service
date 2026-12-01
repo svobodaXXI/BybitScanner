@@ -17,7 +17,9 @@ LoadCredentialEncrypted=bybitscanner-main-store-key:/etc/bybitscanner/main-store
 StateDirectory=bybitscanner-manual-main
 StateDirectoryMode=0700
 ExecStart=/opt/BybitScanner/venv/bin/python -m terminal.runtime.manual_main_read_server
-Restart=no
+# Recover an unexpected worker failure; explicit systemctl stop remains final.
+Restart=on-failure
+RestartSec=3s
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
