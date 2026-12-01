@@ -127,6 +127,74 @@ def _reserve_reentry_with_canonical_candidate(
         )
 
 
+def reserve_triangle_first_impulse(
+    store: SQLiteStore, *, candidate_id: str, expected_revision: int,
+    expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
+    tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000,
+):
+    """Reserve direction and freeze first protected quote in the owner transaction.
+
+    This is a participant in the existing Admission transaction, NOT an
+    independent admission or executor. The caller must commit its matching
+    durable intent and existing order ownership atomically, or roll back.
+    No candidate creation, risk override, order dispatch or activation here.
+    """
+    from robot_entry_limit import freeze_triangle_impulse_intent, RobotEntryLimitError
+    from terminal.application.robot_reentry_adapter import triangle_first_impulse_campaign_proposal
+
+    if not store.in_robot_admission_transaction():
+        raise RobotAdmissionRejected("Triangle entry requires existing Admission transaction")
+    runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
+    record = store.get_robot_candidate(candidate_id)
+    if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+            or runtime.recovery_status != "READY"
+            or type(expected_ready_version) is not int
+            or runtime.version != expected_ready_version
+            or record is None or record.trading_account_id != PAPER_ACCOUNT_ID
+            or record.status != "APPROVED" or record.state_revision != expected_revision
+            or record.signal_snapshot.get("pattern") != "Triangle Compression"
+            or not isinstance(record.robot_state, Mapping)
+            or record.robot_state.get("execution") not in (None, {})
+            or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
+            or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id) is not None):
+        return None
+    if any(other.candidate_id != candidate_id for other in
+           store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
+        return None
+    key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
+    position = store.get_position_projection(key)
+    if (position is not None and (position.side is not PositionSide.FLAT
+                                 or position.quantity.value != 0)):
+        return None
+    if (store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol)
+            or store.get_protection_projection(key) is not None
+            or any(item.symbol == record.symbol for item in
+                   store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID))):
+        return None
+    try:
+        if coverage_ready(record.symbol.value) is not True:
+            return None
+        receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
+        quote, intent = freeze_triangle_impulse_intent(
+            record, receipt, book, ready_version=runtime.version,
+            tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
+        proposal = triangle_first_impulse_campaign_proposal(
+            store, PAPER_ACCOUNT_ID, record=record, receipt=receipt, intent=intent,
+            ready_version=runtime.version, now_ms=clock_ms())
+        if (proposal is None or get_pinned_receipt(record) != receipt
+                or get_book(record.symbol.value) != book
+                or coverage_ready(record.symbol.value) is not True
+                or clock_ms() > intent["expires_at_ms"]):
+            return None
+    except (RobotEntryLimitError, PersistenceError):
+        return None
+    # Mutations begin only here. Errors MUST propagate to the caller's
+    # transaction so the reservation and order intent cannot diverge.
+    _reserve_reentry_with_canonical_candidate(
+        store, record, proposal, now=intent["decision_ms"])
+    return quote, intent, proposal
+
+
 def _admit_box_plan_candidate(
     handle: str, *, database_path: Path | str | None, clock_ms,
     transaction_store: SQLiteStore | None = None,
