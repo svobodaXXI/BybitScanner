@@ -863,6 +863,48 @@ class PassiveLiquidationHubTests(unittest.TestCase):
         self.assertEqual(new_socket.messages[-1]["args"], ["allLiquidation.BTCUSDT"])
         self.assertIsNone(self.sample())
 
+    def test_same_symbol_candidate_replacement_requires_unsubscribe_ack(self):
+        from dataclasses import replace
+
+        self.assertTrue(self.begin())
+        old_request = self.socket.messages[-1]
+        self.ack(old_request, clock=1.05)
+        self.deliver(1.2)
+        next_lease = replace(self.lease, candidate_id="candidate-2", revision=3)
+        self.assertFalse(self.hub.end_passive_liquidation_capture(self.flow, next_lease))
+        self.assertTrue(self.hub.end_passive_liquidation_capture(self.flow, self.lease))
+        release = self.socket.messages[-1]
+        self.assertEqual(release["op"], "unsubscribe")
+        self.assertEqual(release["args"], ["allLiquidation.BTCUSDT"])
+        self.assertEqual(self.sample()["reason"], "CANDIDATE_ENDED")
+        self.assertEqual(self.sample()["events"], ())
+        self.assertTrue(self.hub.end_passive_liquidation_capture(self.flow, self.lease))
+        self.assertEqual(self.socket.messages[-1], release)
+        self.assertFalse(self.hub.begin_passive_liquidation_capture(self.flow, next_lease))
+        for req_id, success in (("liq-release:old", True), (release["req_id"], False)):
+            self.hub._dispatch({"op": "unsubscribe", "req_id": req_id,
+                                "success": success})
+            self.assertFalse(self.hub.begin_passive_liquidation_capture(
+                self.flow, next_lease))
+        self.hub._dispatch({"op": "unsubscribe", "req_id": release["req_id"],
+                            "success": True})
+        self.assertIsNone(self.sample())
+        with patch("terminal.market_data.hub.time.time", return_value=1.25):
+            self.assertTrue(self.hub.begin_passive_liquidation_capture(
+                self.flow, next_lease))
+        request = self.socket.messages[-1]
+        self.assertNotEqual(request["req_id"], old_request["req_id"])
+        self.lease = next_lease
+        self.ack(old_request, clock=1.26)
+        self.assertEqual(self.sample()["reason"], "ACK_PENDING")
+        self.ack(request, clock=1.26)
+        with patch("terminal.market_data.hub.time.time", return_value=1.4):
+            result = self.hub.private_liquidation_snapshot(
+                self.flow, next_lease, start_ms=1260, decision_ms=1400)
+        self.assertEqual(result["reason"], "NO_OBSERVED_EVENTS")
+        self.assertTrue(self.flow.trade_bootstrap_complete)
+        self.assertTrue(self.flow.capture_book)
+
     def test_send_failure_is_not_trade_or_book_failure(self):
         self.ack(self.trade_request)
         self.socket.fail = True
