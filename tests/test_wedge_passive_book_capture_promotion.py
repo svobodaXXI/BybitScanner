@@ -726,7 +726,9 @@ class PassiveLiquidationHubTests(unittest.TestCase):
         self.socket = _WebSocket()
         self.hub = _hub(self.socket)
         self.flow = self.hub.subscribe_flow_only("BTCUSDT", capture_book=True)
-        self.lease = LiquidationLease("BTCUSDT", "candidate-1", 2, 0)
+        self.lease = LiquidationLease(
+            "BTCUSDT", "candidate-1", 2,
+            self.flow.impulse_observation.snapshot()["generation"])
         self.trade_request = self.socket.messages[0]
         self.frame = {"topic": "allLiquidation.BTCUSDT", "type": "snapshot",
                       "ts": 1100, "data": [
@@ -805,7 +807,9 @@ class PassiveLiquidationHubTests(unittest.TestCase):
         self.assertEqual(len(new_socket.messages), 1)
         self.assertNotIn("allLiquidation.BTCUSDT", new_socket.messages[0]["args"])
         self.socket = new_socket
-        self.lease = LiquidationLease("BTCUSDT", "candidate-1", 2, 1)
+        self.lease = LiquidationLease(
+            "BTCUSDT", "candidate-1", 2,
+            self.flow.impulse_observation.snapshot()["generation"])
         self.trade_request = new_socket.messages[0]
         self.assertTrue(self.begin())
         new_request = new_socket.messages[-1]
