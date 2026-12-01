@@ -1527,6 +1527,16 @@ class PaperRuntime:
         """
         import robot_state_machine
 
+        if isinstance(signal_snapshot, Mapping) and signal_snapshot.get("pattern") == "Triangle Compression":
+            # Geometry is a time-bounded aiming context only. Source M5 is
+            # proven by the canonical handoff; actual L200/prints remain mandatory.
+            try:
+                if signal_snapshot.get("symbol") != symbol:
+                    return None
+                return robot_state_machine.triangle_snapshot_live_at(
+                    signal_snapshot, int(time.time() * 1000))
+            except Exception:
+                return None
         evidence = self.robot_catchup_evidence
         if evidence is None or not isinstance(signal_snapshot, Mapping):
             return None
