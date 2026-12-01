@@ -1247,6 +1247,23 @@ class RobotBreakoutMonitor:
                     record, robot_state_machine.RobotStateMachineError(
                         "unsupported Robot v0.1 pattern: Triangle Compression"))
                 return True
+            # Do not bind direction from candles or churn source revisions.
+            # Release the inert slot only at the original apex or durable STOP.
+            if (record.robot_state.get("execution") in (None, {})
+                    and record.robot_state.get("phase") in (
+                        robot_state_machine.PHASE_WAITING_BREAKOUT,
+                        robot_state_machine.PHASE_WAITING_RETEST,
+                        robot_state_machine.PHASE_RETEST_DETECTED)):
+                runtime = self._store().get_robot_runtime_state(self._account_id)
+                if runtime is not None and runtime.mode == "ROBOT_STOPPED":
+                    self._invalidate_pre_entry_candidate(record, reason="ROBOT_STOPPED before Triangle impulse")
+                    return True
+                if not robot_state_machine.triangle_snapshot_live_at(record.signal_snapshot, self._now_ms()):
+                    self._persist_state(record, {
+                        **record.robot_state, "phase": robot_state_machine.PHASE_EXPIRED_AT_APEX,
+                        "last_event": robot_state_machine.EVENT_EXPIRED_AT_APEX,
+                    })
+                    return True
             return False
         if (
             record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
