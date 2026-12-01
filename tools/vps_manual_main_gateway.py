@@ -317,7 +317,9 @@ def _unit_attested(root: Path, *, unit_dir: Path, uid: int) -> Path:
                  and b"StateDirectoryMode=0700" in lines
                  and b"User=bybitscanner" in raw
                  and b"ExecStart=/opt/BybitScanner/venv/bin/python -m terminal.runtime.manual_main_read_server" in raw
-                 and b"[Install]" not in raw, "main_gateway_unit_contract_changed")
+                 and lines.count(b"[Install]") == 1
+                 and raw.split(b"[Install]\n", 1)[-1].strip() == b"WantedBy=multi-user.target",
+                 "main_gateway_unit_contract_changed")
     except OSError as exc:
         raise MainGatewayBlocked("main_gateway_unit_not_installed") from exc
     return installed
@@ -528,3 +530,83 @@ def prepare_gateway(
     _require(manual_main_policy_revision(_main_policy()) == manual_main_policy_revision(expected_policy),
              "main_gateway_policy_changed")
     return "READY: MAIN service healthy, configured authority and authenticated ingress proven; PAPER unchanged"
+
+
+def _boot_registration(*, run: Callable, installed: Path, uid: int) -> str:
+    """Prove persistent systemd registration, not a transient start."""
+    state = _command(["systemctl", "show", UNIT, "--property=UnitFileState",
+                      "--value", "--no-pager"], run=run).strip()
+    link = installed.parent / "multi-user.target.wants" / UNIT
+    if state == "disabled":
+        _require(not os.path.lexists(link), "main_gateway_boot_link_conflict")
+        return state
+    _require(state == "enabled", "main_gateway_boot_state_unproven")
+    try:
+        info = link.lstat()
+        parent = link.parent.lstat()
+        _require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == uid
+                 and not parent.st_mode & 0o022
+                 and stat.S_ISLNK(info.st_mode) and info.st_uid == uid
+                 and link.resolve(strict=True) == installed.resolve(strict=True),
+                 "main_gateway_boot_link_untrusted")
+    except OSError as exc:
+        raise MainGatewayBlocked("main_gateway_boot_link_unproven") from exc
+    return state
+
+
+def enable_gateway_boot(
+    target: str, *, root: Path, run: Callable = subprocess.run,
+    open_url: Callable = urlopen, nginx_dir: Path = NGINX_DIR,
+    unit_dir: Path = UNIT_DIR, uid: int = 0,
+    verify: Callable = verify_release,
+) -> str:
+    """Separate owner-authorized operation; never called by ordinary release.
+
+    Only register the already healthy independent MAIN service for boot.
+    Do not start/restart a worker, edit policy, or enable any PAPER unit.
+    """
+    _require(os.geteuid() == uid, "main_gateway_boot_root_required")
+    _require(len(target) == 40 and all(c in "0123456789abcdef" for c in target),
+             "main_gateway_target_invalid")
+    _require(verify(root) == target, "main_gateway_release_not_installed")
+    installed = _unit_attested(root, unit_dir=unit_dir, uid=uid)
+    site, before, updated = inspect_authenticated_site(
+        root=root, run=run, nginx_dir=nginx_dir, uid=uid,
+    )
+    _require(before == updated, "main_gateway_boot_ingress_not_installed")
+    _require(_service_state(run=run, installed=installed) == "active",
+             "main_gateway_boot_requires_active_service")
+    policy = _main_policy()
+    revision = manual_main_policy_revision(policy)
+    _read_gateway_health(open_url=open_url, expected_enabled=policy[0],
+                         expected_revision=revision)
+    _verify_anonymous_denial(open_url=open_url)
+    _verify_effective_login(root=root, open_url=open_url)
+    _require(site.read_bytes() == before and verify(root) == target
+             and manual_main_policy_revision(_main_policy()) == revision,
+             "main_gateway_boot_precondition_changed")
+    if _boot_registration(run=run, installed=installed, uid=uid) == "disabled":
+        _command(["systemctl", "enable", UNIT], run=run)
+    _require(_boot_registration(run=run, installed=installed, uid=uid) == "enabled",
+             "main_gateway_boot_enable_unproven")
+    return "READY: MAIN persistent boot registration proven; no service start or order"
+
+
+def main() -> int:
+    import argparse
+    from tools.vps_release_identity import ROOT
+
+    parser = argparse.ArgumentParser(description="Register independent MAIN for boot only after separate owner approval")
+    parser.add_argument("--enable-boot", action="store_true", required=True)
+    parser.add_argument("--expected-sha", required=True)
+    args = parser.parse_args()
+    try:
+        print(enable_gateway_boot(args.expected_sha, root=ROOT))
+        return 0
+    except (MainGatewayBlocked, OSError, ValueError) as exc:
+        print("BLOCKED: MAIN boot registration: " + type(exc).__name__ + ":" + str(exc)[:120])
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
