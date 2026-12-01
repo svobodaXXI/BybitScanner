@@ -548,6 +548,100 @@ class L200WindowTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan()
 
+    def atomic_impulse_fixture(self):
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from terminal.persistence.sqlite_store import SQLiteStore
+
+        record, source, receipt, book, now = self.impulse_entry_fixture()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = SQLiteStore.open(Path(directory.name) / "paper.sqlite3")
+        self.addCleanup(store.close)
+        account = record.trading_account_id
+        store.initialize_paper_account(account, D("5000"), updated_at_ms=1)
+        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+        runtime = store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY", reason=None,
+            expected_version=runtime.version, updated_at_ms=2,
+        )
+        saved, _ = store.save_box_plan_only(snapshot=source.signal_snapshot, created_at_ms=3001)
+        linked, _ = store.handoff_box_plan_to_robot(
+            saved.candidate_id, symbol=saved.symbol,
+            expected_snapshot_sha256=saved.snapshot_sha256,
+            approved_at_ms=record.approved_at_ms,
+        )
+        self.assertEqual(linked, record)
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        args = dict(candidate_id=record.candidate_id, expected_revision=record.state_revision,
+                    expected_ready_version=runtime.version, get_receipt=lambda _: receipt,
+                    get_book=lambda _: book, coverage_ready=lambda _: True,
+                    daily_marks=None, clock_ms=lambda: now, max_book_age_ms=1000,
+                    instrument=SimpleNamespace(
+                        tick_size=D("0.01"), quantity_step=D("0.1"),
+                        min_order_quantity=D("0.1"), max_order_quantity=D("10"),
+                        min_price=D("1"), max_price=D("1000"), min_notional_value=D("5")))
+        return store, record, source, facts, args
+
+    def test_atomic_impulse_entry_commits_one_identity_and_risk_together(self):
+        from unittest.mock import patch
+        from terminal.application.ikigai_box_first_grid import (
+            BOX_IMPULSE_LIMIT_MODE, commit_box_impulse_entry,
+        )
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts) as risk:
+            result = commit_box_impulse_entry(store, **args)
+            self.assertIsNotNone(result)
+            self.assertEqual(risk.call_count, 1)
+            execution = result.robot_state["execution"]
+            self.assertEqual(execution["entry_mode"], BOX_IMPULSE_LIMIT_MODE)
+            intent = execution["box_impulse_intent"]
+            owners = store.load_box_order_ownership(source.candidate_id)
+            self.assertEqual(len(owners), 1)
+            self.assertEqual((owners[0].role, owners[0].slot), ("ENTRY", 1))
+            self.assertEqual(owners[0].order_id.value, intent["order_id"])
+            order = store.get_paper_limit(intent["order_id"], record.trading_account_id)
+            self.assertEqual(order.quantity, D("2"))
+            self.assertEqual(order.price, D("92.4"))
+            self.assertEqual(D(intent["reserved_loss"]), D("5.6"))
+            self.assertEqual(store.prove_box_owned_position(source.candidate_id).entry_quantity, 0)
+            self.assertIsNone(commit_box_impulse_entry(store, **args))
+            self.assertEqual(len(store.load_active_paper_limits(
+                record.trading_account_id, record.symbol)), 1)
+
+    def test_atomic_impulse_entry_rejects_risk_and_rolls_back_order_on_failure(self):
+        from unittest.mock import patch
+        from terminal.application.ikigai_box_first_grid import commit_box_impulse_entry
+        from terminal.persistence.sqlite_store import PersistenceError
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            self.assertIsNone(commit_box_impulse_entry(
+                store, **(args | {"coverage_ready": lambda _: False})))
+            self.assertIsNone(commit_box_impulse_entry(
+                store, **(args | {"expected_ready_version": args["expected_ready_version"] + 1})))
+            facts.committed_worst_case_usdt = (D("49"),)
+            self.assertIsNone(commit_box_impulse_entry(store, **args))
+            facts.committed_worst_case_usdt = ()
+            self.assertIsNone(commit_box_impulse_entry(
+                store, **(args | {"get_receipt": lambda _: None})))
+            with patch.object(store, "save_robot_candidate_state",
+                              side_effect=PersistenceError("injected final state failure")):
+                with self.assertRaises(PersistenceError):
+                    commit_box_impulse_entry(store, **args)
+            self.assertEqual(store.get_robot_candidate(record.candidate_id), record)
+            self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())
+            self.assertEqual(store.load_active_paper_limits(
+                record.trading_account_id, record.symbol), ())
+            # A new transaction can commit normally: no orphan order, no
+            # committed baseline or half-written risk intent.
+            self.assertIsNotNone(commit_box_impulse_entry(store, **args))
+
 
 if __name__ == "__main__":
     unittest.main()
