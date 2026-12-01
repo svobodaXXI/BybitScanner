@@ -187,9 +187,9 @@ def test_editor_preceding_requires_exact_revision_before_market_read(monkeypatch
     monkeypatch.setattr(signal_archive, "load_frozen_signal_geometry",
                         lambda signal_id: source if signal_id == source["signal_id"] else None)
 
-    def fetch(snapshot, *, before_ms=None):
+    def fetch(snapshot, *, before_ms=None, from_ms=None):
         assert snapshot is source
-        seen.append(before_ms)
+        seen.append((before_ms, from_ms))
         return 0, prefix
 
     monkeypatch.setattr(retrospective_signal_bars, "fetch_closed_prefix", fetch)
@@ -205,6 +205,8 @@ def test_editor_preceding_requires_exact_revision_before_market_read(monkeypatch
             (base + source["signal_id"], 400),
             (url + "&before_ms=", 400),
             (url + "&before_ms=1&before_ms=2", 400),
+            (url + "&from_ms=0&before_ms=1000", 400),
+            (url + "&from_ms=invalid", 400),
             (base + "absent&source_revision=" + revision, 404),
             (base + source["signal_id"] + "&source_revision=" + "0" * 64, 409),
         ):
@@ -222,7 +224,9 @@ def test_editor_preceding_requires_exact_revision_before_market_read(monkeypatch
         }
         with urlopen(url + "&before_ms=1000", timeout=3) as reply:
             assert json.load(reply)["ok"] is True
-        assert seen == [None, 1000]
+        with urlopen(url + "&from_ms=0", timeout=3) as reply:
+            assert json.load(reply) == result
+        assert seen == [(None, None), (1000, None), (None, 0)]
         assert source_revision(source) == revision
     finally:
         server.shutdown()
