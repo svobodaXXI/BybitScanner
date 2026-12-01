@@ -360,6 +360,15 @@ class TriangleLifecycleTests(unittest.TestCase):
             geometry_index=100, source_candle_time_ms=source_ms, timeframe="1",
         )
         original = deepcopy(snapshot)
+        from robot_state_machine import triangle_targeting_context
+        context = triangle_targeting_context(snapshot, geometry_index=104)
+        self.assertEqual(context.closed_at_ms, source_ms + 300_000)
+        self.assertAlmostEqual(context.upper_boundary, 99.2)
+        self.assertAlmostEqual(context.lower_boundary, 94.6)
+        self.assertEqual(context.apex_index, 150)
+        for invalid_index in (103, 150, 151):
+            with self.assertRaisesRegex(RobotStateMachineError, "targeting cursor outside"):
+                triangle_targeting_context(snapshot, geometry_index=invalid_index)
         state, _ = initialize_triangle_from_m5(candidate)
         self.assertEqual(state["geometry_cursor"], 104)
         self.assertIsNone(state["direction"])
@@ -388,6 +397,8 @@ class TriangleLifecycleTests(unittest.TestCase):
         snapshot["robot_geometry"]["upper_line"]["intercept"] += 1
         with self.assertRaisesRegex(RobotStateMachineError, "differs from source"):
             initialize_triangle_from_m5(candidate)
+        with self.assertRaisesRegex(RobotStateMachineError, "differs from source"):
+            triangle_targeting_context(snapshot, geometry_index=104)
 
     def test_optional_protection_preview_reuses_native_prices_and_costs(self):
         from decimal import Decimal

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import deepcopy
+from dataclasses import dataclass
 import math
 from typing import Any, Mapping
 
@@ -189,21 +190,13 @@ def initialize_state(
     }, last_event
 
 
-def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
-    """Stage an M5 Triangle using the existing immutable affine M1 projection.
-
-    The native source candle was already closed at detection. Its four
-    remaining constituent M1 bars must not be replayed as a new breakout.
-    This pure adapter neither admits a candidate nor grants execution rights.
-    """
+def _triangle_m5_projection(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate the existing Scanner handoff without admission or order authority."""
     from scanner_geometry_cursor import (
         ScannerGeometryCursorError, build_scanner_geometry_cursor_anchor,
         project_frozen_geometry_to_robot_1m,
     )
 
-    if not isinstance(candidate, Mapping) or candidate.get("status") != "APPROVED":
-        raise RobotStateMachineError("Triangle candidate is not approved")
-    snapshot = candidate.get("signal_snapshot")
     if (not isinstance(snapshot, Mapping) or snapshot.get("pattern") != TRIANGLE_PATTERN
             or str(snapshot.get("scanner_source_timeframe", "")) != "5"
             or snapshot.get("robot_handoff_ready") is not True):
@@ -223,6 +216,55 @@ def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str,
     if (snapshot.get("robot_geometry") != expected
             or snapshot.get("scanner_geometry_cursor") != anchor):
         raise RobotStateMachineError("Triangle M5 projection or cursor differs from source")
+    return expected
+
+
+@dataclass(frozen=True, slots=True)
+class TriangleTargetingContext:
+    """Two-sided frozen geometry at an explicitly supplied closed M1 cursor.
+
+    Neither side is a signal to trade. No order, risk reservation, receipt
+    or authorization is created by this immutable context.
+    """
+
+    geometry_index: int
+    closed_at_ms: int
+    upper_boundary: float
+    lower_boundary: float
+    apex_index: float
+
+
+def triangle_targeting_context(
+    signal_snapshot: Mapping[str, Any], *, geometry_index: int,
+) -> TriangleTargetingContext:
+    """Expose both targeting boundaries before any M1 breakout or retest.
+
+    Caller owns the authoritative closed-M1 cursor and actual observation
+    time. This function does not infer a direction, read current market data,
+    require a candle crossing, or certify any L2/publicTrade window.
+    """
+    projected = _triangle_m5_projection(signal_snapshot)
+    frozen = _snapshot_geometry(signal_snapshot)
+    index = _geometry_index(geometry_index, "triangle.targeting_index")
+    source_index = projected["current_index"]
+    if not source_index + 4 <= index < frozen["apex_index"]:
+        raise RobotStateMachineError("Triangle targeting cursor outside closed source/pre-apex interval")
+    upper = boundary_price(signal_snapshot, side="upper", geometry_index=index)
+    lower = boundary_price(signal_snapshot, side="lower", geometry_index=index)
+    if not (math.isfinite(upper) and math.isfinite(lower) and upper > lower > 0):
+        raise RobotStateMachineError("Triangle targeting boundaries are invalid")
+    closed_at_ms = signal_snapshot["scanner_source_candle_time_ms"] + (
+        index - source_index + 1
+    ) * 60_000
+    return TriangleTargetingContext(index, closed_at_ms, upper, lower, frozen["apex_index"])
+
+
+def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """Stage the candle context; skip all M1 constituents of the closed M5 bar."""
+    if not isinstance(candidate, Mapping) or candidate.get("status") != "APPROVED":
+        raise RobotStateMachineError("Triangle candidate is not approved")
+    snapshot = candidate.get("signal_snapshot")
+    expected = _triangle_m5_projection(snapshot)
     state, event = initialize_state(
         {**candidate, "timeframe": "1"}, triangle_enabled=True,
     )
