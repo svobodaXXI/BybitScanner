@@ -271,7 +271,9 @@ class LifecycleCaptionTests(unittest.TestCase):
         )
         opened = LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1)
         self.assertEqual(format_lifecycle_caption(opened, view),
-            "🪞 SAGAUSDT · 5m\nЗеркальные уровни\nСмена роли не подтверждена\nПовторный перезаход №1")
+            "🪞 Повторный перезаход №1\nSAGAUSDT · 5m\nЗеркальные уровни\nСмена роли не подтверждена")
+        self.assertEqual(format_lifecycle_caption(opened, replace(view, reentry_attempt_index=None)),
+            "🪞 Сделка открыта\nSAGAUSDT · 5m\nЗеркальные уровни\nСмена роли не подтверждена")
         closed = LifecycleEvent(EVENT_CLOSED, "t1", "SAGAUSDT", 2, "STOP")
         closed_view = replace(
             view, is_open=False, fees_usdt=Decimal("0.0277"),
