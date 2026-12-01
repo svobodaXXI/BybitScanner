@@ -16,6 +16,7 @@ upper / lower geometry candidates.
 
 
 from .compression import calculate_compression
+from .envelope_metrics import evaluate_formation_body_fit, evaluate_strict_wedge_wicks
 
 
 def line_value(
@@ -311,6 +312,106 @@ def _triangle_impulse_leg(
     )
 
 
+def first_wave_extension_valid(upper_line, lower_line, highs, lows):
+    """Recognize a confirmed extension of A->B, not an arbitrary skipped pivot.
+
+    The chronological first anchor A is immutable. A later opposite anchor
+    B can replace the nearest opposite pivot only if it strictly extends
+    every earlier opposite contact, with an intervening confirmed counter
+    pivot that never returns to A. Both anchors must be real confirmed
+    pivots and the established coarse incoming leg must dominate A->B.
+    The full evaluator additionally verifies the closed-candle extremes
+    and the normal A/B/C contraction. No future pivots or new thresholds.
+    """
+    try:
+        upper = (upper_line["anchor_index"], float(upper_line["anchor_price"]))
+        lower = (lower_line["anchor_index"], float(lower_line["anchor_price"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if upper[0] == lower[0]:
+        return False
+    if upper[0] < lower[0]:
+        a, b, side, same, opposite, sign = upper, lower, "high", highs, lows, -1
+    else:
+        a, b, side, same, opposite, sign = lower, upper, "low", lows, highs, 1
+    same = same or []
+    opposite = opposite or []
+    def points(source):
+        return [(p["index"], float(p["price"])) for p in source
+                if isinstance(p, dict) and p.get("index") is not None
+                and p.get("price") is not None]
+    sp, op = points(same), points(opposite)
+    if a not in sp or b not in op or sign * (b[1] - a[1]) <= 0:
+        return False
+    earlier = [(i, p) for i, p in op if a[0] < i < b[0]]
+    if not earlier or any(sign * (b[1] - p) <= 0 for i, p in earlier):
+        return False
+    counter = [(i, p) for i, p in sp if a[0] < i < b[0]]
+    if not any(min(i for i, _ in earlier) < i for i, _ in counter):
+        return False
+    if any(sign * (p - a[1]) <= 0 for _, p in counter):
+        return False
+    _, valid = _triangle_impulse_leg(side, a[0], a[1], b[1], same, opposite)
+    return valid
+
+
+def _extension_has_outer_contour_evidence(upper_candidate, lower_candidate,
+                                          highs, lows, candles, current_index):
+    """Prove the earlier B cannot enclose this episode, not merely a worse fit.
+
+    Hold the opposite boundary fixed. A converging upper ray cannot be
+    steeper than the lower ray; a converging lower ray cannot be flatter
+    than the upper ray. For a triangle the moved side also has its own
+    required slope sign. The limiting slope is therefore the most outward
+    possible ray through the skipped pivot, NOT a published boundary.
+    A later structural contact within a multi-body breach run beyond that
+    limit proves every admissible ray through the skipped pivot fails.
+    Require the proposed two real rays to enclose all candles to their
+    actual supporting END. No candle evidence, no exception to A/B.
+    """
+    if candles is None:
+        return False
+    upper, lower = upper_candidate["line"], lower_candidate["line"]
+    try:
+        ui, li = upper["anchor_index"], lower["anchor_index"]
+        us, ls = upper["slope"], lower["slope"]
+        end = max(p["index"] for candidate in (upper_candidate, lower_candidate)
+                  for p in (candidate.get("points") or []))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not (us < ls and ((us < 0 and ls < 0) or (0 < us and 0 < ls)
+                         or (us < 0 < ls))):
+        return False
+    if end > current_index:
+        return False
+    if any(evaluate_strict_wedge_wicks(line, candles, side, end, current_index) != []
+           for side, line in (("upper", upper), ("lower", lower))):
+        return False
+    if li < ui:
+        side, a, b, points = "upper", li, ui, highs or []
+        limit = 0 if us < 0 < ls else ls
+    else:
+        side, a, b, points = "lower", ui, li, lows or []
+        limit = 0 if us < 0 < ls else us
+    # Must contain a subsequent confirmed structural contact, not just
+    # the new B or an isolated wick. Keep the existing ATR body measure.
+    later = {p["index"] for p in points if b < p["index"] <= end}
+    skipped = [p for p in points if a < p["index"] < b]
+    if not later or not skipped:
+        return False
+    for p in skipped:
+        i, price = p["index"], float(p["price"])
+        bound = dict(anchor_index=i, slope=limit, intercept=price-limit*i)
+        bound_upper, bound_lower = (bound, lower) if side == "upper" else (upper, bound)
+        fit = evaluate_formation_body_fit(bound_upper, bound_lower, candles, end)
+        if fit is None or not any(
+                last >= max(first, b+1)+1
+                and any(max(first, b+1) <= k <= last for k in later)
+                for first, last in fit[side]["breach_runs"]):
+            return False
+    return True
+
+
 def calculate_pair_metrics(
     upper_candidate,
     lower_candidate,
@@ -496,6 +597,8 @@ def calculate_pair_metrics(
     secondary_anchor = None
     expected_secondary_index = None
     sequence_valid = False
+    extended_first_wave = False
+    extension_outer_contour_valid = None
 
     if (
         upper_slope > 0
@@ -593,10 +696,27 @@ def calculate_pair_metrics(
                 else None
             )
 
-        # The second anchor must be the immediate next confirmed
-        # opposite-side pivot after the first anchor -- not merely any
-        # later opposite-side pivot skipped forward to from a
-        # different, later episode.
+        # Default: the next confirmed opposite-side pivot. A later B is
+        # allowed only with shared evidence of an extending first wave.
+        if (secondary_anchor != expected_secondary_index
+                and first_wave_extension_valid(upper_line, lower_line, highs, lows)):
+            extended_first_wave = True
+
+        # Do not let a later pivot mask an earlier, more extreme candle.
+        # Pivots establish the extension; closed candle prices attest it.
+        extension_terminal = not extended_first_wave or _is_leg_extreme(
+            "low" if primary_side == "high" else "high",
+            float(secondary_price), primary_anchor, secondary_anchor,
+            candles, opposite_points
+        )
+        if extended_first_wave:
+            extension_outer_contour_valid = _extension_has_outer_contour_evidence(
+                upper_candidate, lower_candidate, highs, lows, candles, current_index
+            )
+            # The proposed extension is not the expected structural B
+            # until its terminal extreme and enclosing contour are proven.
+            if extension_terminal and extension_outer_contour_valid:
+                expected_secondary_index = secondary_anchor
 
         # The first anchor must END the preceding impulse: the impulse leg
         # starts at the last confirmed opposite-side pivot before it and
@@ -745,7 +865,9 @@ def calculate_pair_metrics(
             and first_anchor_terminal
             and swing_contraction_valid
             and impulse_leg_valid
-            and first_wave_single
+            and (first_wave_single or extended_first_wave)
+            and extension_terminal
+            and (not extended_first_wave or extension_outer_contour_valid)
         )
 
     else:
@@ -795,6 +917,12 @@ def calculate_pair_metrics(
 
         "first_wave_single":
             first_wave_single,
+
+        "extended_first_wave":
+            extended_first_wave,
+
+        "extension_outer_contour_valid":
+            extension_outer_contour_valid,
 
         "valid":
             sequence_valid

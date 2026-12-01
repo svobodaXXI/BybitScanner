@@ -45,7 +45,7 @@ from .evaluation import (
 )
 
 from .touches import _atr_series
-from .pair_metrics import _triangle_impulse_leg
+from .pair_metrics import _triangle_impulse_leg, first_wave_extension_valid
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
@@ -60,6 +60,7 @@ from .triangle_boundaries import (
     anchor_order_possible,
     build_triangle_only_lines,
     build_closed_wick_triangle_pairs,
+    build_short_extension_lines,
     local_alternation_pivots,
     is_triangle_only
 )
@@ -458,9 +459,15 @@ def analyze_geometry(
     for candidate in recovered_upper + recovered_lower:
         candidate["recovered_structural_start"] = True
 
-    upper_candidates = upper_candidates + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
+    # Only B's shorter real outer contact may recover the excluded line.
+    # No global span/confirmation change and no combination of exceptions.
+    short_upper, short_lower = ([], [])
+    if candles is not None:
+        short_upper = build_short_extension_lines(highs, "high", current_index, candles)
+        short_lower = build_short_extension_lines(lows, "low", current_index, candles)
+    upper_candidates = upper_candidates + short_upper + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
 
-    lower_candidates = lower_candidates + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
+    lower_candidates = lower_candidates + short_lower + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
 
     if (
         not upper_candidates
@@ -525,6 +532,22 @@ def analyze_geometry(
                                              pair_highs, pair_lows):
                     continue
 
+            short_up = isinstance(upper_candidate, dict) and upper_candidate.get("short_extension_contact")
+            short_low = isinstance(lower_candidate, dict) and lower_candidate.get("short_extension_contact")
+            if short_up or short_low:
+                if short_up and short_low or uses_recovery:
+                    continue
+                other = lower_candidate if short_up else upper_candidate
+                if (not isinstance(other, dict) or is_triangle_only(other) or is_strict_wedge_support(other)
+                        or other.get("wedge_hull_support")
+                        or other.get("recovered_structural_start")):
+                    continue
+                ul, ll = upper_candidate["line"], lower_candidate["line"]
+                if (ul.get("anchor_index") is None or ll.get("anchor_index") is None
+                        or (ul["anchor_index"] > ll["anchor_index"]) != bool(short_up)
+                        or not first_wave_extension_valid(ul, ll, pair_highs, pair_lows)):
+                    continue
+
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
             if not wedge_hull_pair_allowed(upper_candidate, lower_candidate,
@@ -576,6 +599,15 @@ def analyze_geometry(
                 geometry.pair_metrics["recovered_structural_start"] = True
 
             #
+            # Short-contact recovery requires the ordinary evaluator's
+            # complete positive contour proof, not merely a feasible start.
+            if short_up or short_low:
+                seq = geometry.pair_metrics.get("anchor_sequence") or {}
+                if not (seq.get("valid") and seq.get("extended_first_wave")
+                        and seq.get("extension_outer_contour_valid")):
+                    continue
+                geometry.pair_metrics["short_extension_contact"] = True
+
             # 3b. Triangle-only lines never form any other family.
             #
 
@@ -681,7 +713,7 @@ def analyze_geometry(
             # A newly recovered two-contact edge is a fresh formation
             # alternative only. Do not introduce new stale diagnostics into
             # the legacy fallback pool (INJ frozen control).
-            if (pair_metrics.get("recovered_structural_start") or pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick")) and not _is_candidate_fresh(
+            if (pair_metrics.get("recovered_structural_start") or pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick") or (pair_metrics.get("anchor_sequence") or {}).get("extended_first_wave")) and not _is_candidate_fresh(
                     geometry, freshness_predicate):
                 continue
 
