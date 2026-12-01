@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 
 from terminal.diary.models import AllocationRole
 from terminal.diary.scoped_statistics_reporter import PaperSourceSnapshot
@@ -479,7 +480,30 @@ def project_selected_campaign_context(snapshot: PaperSourceSnapshot, projection:
                 "realized_price_pnl_usdt", "known_execution_fees_usdt",
             ))):
         return None
+    # Only the winning, resolved protection trigger is proven. Its price
+    # is not the closing fill price or evidence of earlier active levels.
+    trigger = {}
+    matching = [
+        row for row in snapshot.campaign_evidence["obligations"]
+        if row.get("trading_account_id") == "paper"
+        and row.get("trade_id") == selected["robot_trade_id"]
+        and row.get("symbol") == campaign["symbol"]
+        and row.get("status") == "RESOLVED"
+        and row.get("winning_leg") == selected["exit_reason"]
+        and row.get("exec_id") == selected["exit_execution_id"]
+        and row.get("order_id") == selected["execution_allocations"][-1]["order_id"]
+    ]
+    if len(matching) == 1:
+        price = matching[0].get("trigger_price")
+        if isinstance(price, str) and 0 < len(price) <= 100:
+            try:
+                value = Decimal(price)
+                if value.is_finite() and value > 0:
+                    trigger["exit_trigger_price"] = price
+            except InvalidOperation:
+                pass
     return {
+        **trigger,
         "schema": "BYBITSCANNER_PAPER_EPISODE_CAMPAIGN_CONTEXT_V1",
         "source": "EXACT_ROBOT_CAMPAIGN_ENTRY_AND_RESOLVED_PROTECTION_EXIT",
         "source_revision": campaign["source_revision"],

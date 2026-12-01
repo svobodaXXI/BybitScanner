@@ -576,7 +576,8 @@ def observe_wedge_catapult(
                 or receipt.closed_at_ms - 120_000 <= first_entry_fill_ms
                 or type(observed_at_ms) is not int
                 or not receipt.closed_at_ms <= receipt.decision_ms <= observed_at_ms
-                or observed_at_ms - receipt.closed_at_ms > 120_000):
+                # A newer completed minute invalidates the earlier certificate.
+                or receipt.closed_at_ms != observed_at_ms // 60_000 * 60_000):
             return None
         digest = receipt.print_facts_sha256
         if (not isinstance(digest, str) or len(digest) != 64
@@ -646,7 +647,11 @@ def observe_wedge_catapult(
         book_open = book.received_at_ms // 60_000 * 60_000
         book_index = project_latest_geometry_index(snapshot, latest_closed_candle_time_ms=book_open)
         elapsed = Decimal(book.received_at_ms - book_open) / Decimal(60_000)
-        if Decimal(book_index) + elapsed >= apex_index:
+        # Both the book and the owner decision must precede the frozen apex.
+        # The latest-minute guard above ensures they share this M1 index.
+        if (Decimal(book_index) + elapsed >= apex_index
+                or (apex_index - Decimal(book_index)) * Decimal(60_000)
+                   <= observed_at_ms - book_open):
             return None
         a, b = price_at(book_index), price_at(book_index + 1)
         boundary = a + (b - a) * elapsed

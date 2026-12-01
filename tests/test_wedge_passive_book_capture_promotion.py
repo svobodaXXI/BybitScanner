@@ -283,6 +283,55 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 hosts.assert_not_called()
                 self.assertEqual(set(hub._flow_only), {"ETHUSDT"})
 
+    def test_only_rolling_box_lease_retains_native_suffix_on_overflow(self):
+        for rolling in (False, True):
+            with self.subTest(rolling=rolling):
+                socket = _WebSocket()
+                hub = _hub(socket)
+                context = hub.subscribe_flow_only("BTCUSDT")
+                self.assertTrue(hub.promote_flow_research_book(context, rolling=rolling))
+                topic = "orderbook.200.BTCUSDT"
+                hub._dispatch({"topic": topic, "type": "snapshot"})
+                epoch = context.book_epoch
+                for index in range(1025):
+                    hub._dispatch({"topic": topic, "type": "delta", "index": index})
+                if rolling:
+                    self.assertEqual(len(context.book_frames), 1024)
+                    self.assertEqual(context.book_frames[0][1]["type"], "delta")
+                    self.assertEqual(context.book_frames[-1][1]["index"], 1024)
+                    self.assertEqual(context.book_epoch, epoch)
+                else:
+                    self.assertEqual(len(context.book_frames), 0)
+                    self.assertGreater(context.book_epoch, epoch)
+                hub._dispatch({"topic": topic, "type": "snapshot"})
+                self.assertEqual(len(context.book_frames), 1)
+                self.assertGreater(context.book_epoch, epoch)
+                self.assertEqual(len(socket.messages), 2)
+                self.assertEqual(hub._contexts, {})
+                hub.release_flow_only("BTCUSDT")
+
+    def test_selected_box_source_warms_even_if_archive_has_no_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            socket = _WebSocket()
+            hub = _hub(socket)
+            box = self._record()
+            observer = PatternFlowObserver(
+                hub, None, path / "paper.db", box_capture_path=path / "box.json",
+                clock_ms=lambda: 30000,
+            )
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((box, 2),)), \
+                 patch.object(observer, "_box_capture_target", return_value=None):
+                selected = observer._sync_flow_probe((box,))
+                self.assertIsNotNone(selected)
+                self.assertIs(selected[2], hub._flow_only["BTCUSDT"])
+                self.assertEqual(socket.messages[-1]["args"], ["orderbook.200.BTCUSDT"])
+                self.assertFalse((path / "box.json").exists())
+                self.assertEqual(hub._contexts, {})
+                observer._sync_flow_probe(())
+                self.assertEqual(hub._flow_only, {})
+
     def test_active_wedge_research_ack_isolated_on_initial_subscribe_and_reconnect(self):
         for pattern in ("Falling Wedge", "Rising Wedge"):
             with self.subTest(pattern=pattern), tempfile.TemporaryDirectory() as directory:

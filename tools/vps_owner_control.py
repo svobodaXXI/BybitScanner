@@ -271,11 +271,15 @@ def _print_unknown_request_intent(request: str) -> None:
             print("REQUEST_INTENT=ABSENT")
             return
         record = json.loads(raw)
-        if not isinstance(record, dict) or set(record) != {
-            "schema", "request_id", "action", "target_sha", "origin",
-            "expected_installed_sha",
-        }:
+        fields = {"schema", "request_id", "action", "target_sha", "origin",
+                  "expected_installed_sha"}
+        if not isinstance(record, dict) or set(record) not in (
+                fields, fields | {"staged_coordinator"}):
             raise ValueError("invalid_intent_shape")
+        if "staged_coordinator" in record and (
+                record["staged_coordinator"] is not True
+                or record["expected_installed_sha"] is None):
+            raise ValueError("invalid_staged_coordinator_intent")
         action, target, origin, old = (
             record["action"], record["target_sha"], record["origin"],
             record["expected_installed_sha"],
@@ -320,7 +324,8 @@ def _reserve_request_intent(request: str, payload: bytes) -> None:
 
 def submit(action: str, sha: str, request: str, origin: str,
            *, run=subprocess.run, uid: int | None = None,
-           expected_installed_sha: str | None = None) -> int:
+           expected_installed_sha: str | None = None,
+           staged_coordinator: bool = False) -> int:
     if action not in ACTIONS:
         raise ValueError("invalid_action")
     if sha == "installed" and action in ("start", "stop", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare"):
@@ -335,6 +340,9 @@ def submit(action: str, sha: str, request: str, origin: str,
             or SHA.fullmatch(expected_installed_sha) is None
             or expected_installed_sha == sha):
         raise ValueError("invalid_approved_predecessor")
+    if type(staged_coordinator) is not bool or (staged_coordinator and (
+            action not in ("update", "update-and-start") or expected_installed_sha is None)):
+        raise ValueError("staged_coordinator_requires_exact_update_predecessor")
     if ORIGIN.fullmatch(origin) is None:
         raise ValueError("invalid_origin")
     unit = unit_name(request)
@@ -351,6 +359,7 @@ def submit(action: str, sha: str, request: str, origin: str,
     payload = (json.dumps({
         "schema": 1, "request_id": request, "action": action, "target_sha": sha,
         "origin": origin, "expected_installed_sha": expected_installed_sha,
+        **({"staged_coordinator": True} if staged_coordinator else {}),
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     try:
         recorded = _read_request_intent(_owner_request_path(request))
@@ -394,7 +403,8 @@ def submit(action: str, sha: str, request: str, origin: str,
     # Staging is necessary only for a *new* update, never to read an
     # already-detached operation after its verified stage has been retired.
     stage = (_verified_take_closed_stage(sha)
-             if action in ("update-take-closed", "update-after-readonly-stop-refusal")
+             if staged_coordinator or action in (
+                 "update-take-closed", "update-after-readonly-stop-refusal")
              else None)
 
     cmd = [
@@ -577,6 +587,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("sha")
     s.add_argument("--request-id", default=None)
     s.add_argument("--origin", default="vps-console")
+    s.add_argument("--staged-coordinator-from", metavar="SHA",
+                   help="execute the same UPDATE from the verified exact target stage, "
+                        "with the installed predecessor pinned under the lifecycle lock")
     q = sub.add_parser("status")
     q.add_argument("request_id")
     proof = q.add_mutually_exclusive_group()
@@ -589,7 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "submit":
             return submit(args.action, args.sha, args.request_id or uuid.uuid4().hex,
-                          args.origin)
+                          args.origin, expected_installed_sha=args.staged_coordinator_from,
+                          staged_coordinator=args.staged_coordinator_from is not None)
         if args.command == "status":
             return status(args.request_id, verify_sha=args.verify_sha,
                           verify_start_sha=args.verify_start_sha)

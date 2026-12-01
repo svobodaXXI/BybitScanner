@@ -806,6 +806,98 @@ class ObserverTests(unittest.TestCase):
         self.assertTrue(match_existing_pattern_flow(scope, receipt, now_ms=clock()))
         observer.close()
 
+    def test_recent_box_observer_reuses_selected_lease_without_waiting_for_m1(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, cursor, recent, window, now = L200WindowTests().recent_fixture()
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, None, None)
+        clock = [now]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: (ctx,),
+                            private_passive_wedge_snapshot=lambda context: snapshots[0]),
+            rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"),
+        )
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)) as hosts:
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(rest.requests, [])
+                self.assertIsNotNone(observer._advance_box_cursor(
+                    (record, 2, ctx), detached, decision=now))
+                self.assertTrue(observer.recent_once())
+                result = observer.get_box_recent(record)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.end_ms, window[1])
+                self.assertFalse(result.trading_authorized)
+                self.assertEqual(len(rest.requests), 1)
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(len(rest.requests), 1)
+                snapshots[0] = {**detached, "book_epoch": detached["book_epoch"] + 1}
+                self.assertIsNone(observer.get_box_recent(record))
+                snapshots[0] = detached
+                record.state_revision += 1
+                self.assertIsNone(observer.get_box_recent(record))
+                record.state_revision -= 1
+                clock[0] = window[1] + 5001
+                self.assertIsNone(observer.get_box_recent(record))
+                clock[0] = now + 8000
+                hosts.return_value = ()
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(len(rest.requests), 1)
+        finally:
+            observer.close()
+
+    def test_selected_box_joins_l200_even_without_legacy_direction_certificate(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, receipt, recent, previous, current, close = (
+            L200WindowTests().joined_fixture(rolling=True)
+        )
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, previous, current)
+        clock = [close + 5_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: (ctx,),
+                            private_passive_wedge_snapshot=lambda context: snapshots[0]),
+            rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,),
+        )
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=(record, 2, ctx)), \
+                 patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)):
+                # No existing directional entry certificate: join remains advisory.
+                self.assertEqual(observer.once(), 0)
+                joined = observer.get_box_l200(record)
+                self.assertIsNotNone(joined)
+                self.assertFalse(joined.trading_authorized)
+                self.assertIsNone(observer.get(record))
+                self.assertEqual(len(rest.requests), 3)
+                self.assertEqual(joined.absorption.observation.windows[-1].end_ms, close)
+                snapshots[0] = {**detached, "book_frames": detached["book_frames"][10:]}
+                self.assertIsNotNone(observer.get_box_l200(record))
+                snapshots[0] = {**detached, "book_epoch": detached["book_epoch"] + 1}
+                self.assertIsNone(observer.get_box_l200(record))
+                snapshots[0] = detached
+                original = record.state_revision
+                record.state_revision += 1
+                self.assertIsNone(observer.get_box_l200(record))
+                record.state_revision = original
+                snapshots[0] = {**detached, "tape": {
+                    **detached["tape"], "prints": detached["tape"]["prints"][:-1],
+                }}
+                self.assertIsNone(observer.get_box_l200(record))
+                snapshots[0] = {**detached, "tape": {
+                    **detached["tape"], "generation": detached["tape"]["generation"] + 1,
+                }}
+                self.assertIsNone(observer.get_box_l200(record))
+        finally:
+            observer.close()
+
     def test_proven_wedge_breakout_certifies_early_before_original_retest(self):
         """Real source parity runs on a frozen host in WAITING_RETEST.
 

@@ -104,6 +104,7 @@ export type PaperCampaignContext = {
   signal_timeframe: string;
   exit_reason: "STOP" | "TAKE";
   exit_execution_id: string;
+  exit_trigger_price?: string;
   recorded_attempts: number;
   campaign_terminal_state: "PROVEN" | "UNPROVEN";
 };
@@ -578,7 +579,13 @@ function parseCampaignContext(
       last.allocation_role !== "CLOSE" || last.controller !== "ROBOT" ||
       last.occurred_at_ms !== closed || row.exit_execution_id !== last.execution_id)
     throw new Error("Контекст кампании не соответствует исполнениям PAPER");
+  let trigger: string | undefined;
+  if (row.exit_trigger_price !== undefined) {
+    try { trigger = decimal(row.exit_trigger_price, "exit_trigger_price", true); }
+    catch { /* Optional trigger evidence must not hide a proven exit. */ }
+  }
   return {
+    ...(trigger !== undefined ? { exit_trigger_price: trigger } : {}),
     campaign_id: id(row.campaign_id, "campaign_id"),
     candidate_id: id(row.candidate_id, "candidate_id"),
     attempt_index: index, recorded_attempts: count,
@@ -788,6 +795,37 @@ export function revealedPaperMarkers(
   return overlay.markers.filter(item => seen.has(item.candle_start_ms));
 }
 
+/** Seek only within the revealed verified public history. An execution at
+ * the exact M5 boundary belongs to the new bar, not the preceding one.
+ * Other already-visible observations may be inspected at their first
+ * covering closed bar. Never move forward or interpolate missing candles.
+ */
+export function paperEvidenceCursor(
+  document: ReplayDocument, overlay: PaperOverlay, currentCursor: number,
+  timeMs: number, executionId?: string,
+): number | null {
+  if (document.demo || document.mode !== "MARKET_ONLY" ||
+      !document.market_data_source || overlay.status !== "MATCHED" ||
+      !Number.isSafeInteger(timeMs) || !Number.isSafeInteger(currentCursor))
+    return null;
+  const limit = Math.max(0, Math.min(currentCursor, document.events.length));
+  const marker = executionId === undefined ? undefined
+    : overlay.markers.find(item => item.execution_id === executionId && item.time_ms === timeMs);
+  if (executionId !== undefined && !marker) return null;
+  for (let i = 0; i < limit; i++) {
+    const event = document.events[i], bar = event.candle;
+    if (event.kind !== "CANDLE_CLOSED" || !bar) continue;
+    const matches = marker
+      ? bar.start_ms === marker.candle_start_ms && bar.start_ms <= timeMs && timeMs < bar.end_ms
+      : bar.start_ms <= timeMs && timeMs <= bar.end_ms;
+    if (!matches || event.time_ms < timeMs) continue;
+    let next = i + 1;
+    while (next < limit && document.events[next].time_ms === event.time_ms) next++;
+    return next;
+  }
+  return null;
+}
+
 /** Count only revealed, source-proven PAPER allocations; never virtual fills. */
 export function visiblePaperExecutionCounts(
   facts: PaperEpisodeFacts | null, overlay: PaperOverlay, candles: readonly ReplayCandle[],
@@ -813,7 +851,7 @@ export function visiblePaperCampaignContext(
   facts: PaperEpisodeFacts | null, overlay: PaperOverlay,
   candles: readonly ReplayCandle[], at: number | null,
 ): { signal?: Pick<PaperCampaignContext, "signal_time_ms" | "signal_pattern" | "signal_timeframe" | "candidate_id">;
-     attemptIndex?: number; exitReason?: "STOP" | "TAKE" } {
+     attemptIndex?: number; exitReason?: "STOP" | "TAKE"; exitTriggerPrice?: string } {
   const context = facts?.campaign_context;
   if (!facts || !context || overlay.status !== "MATCHED" || at === null) return {};
   const visible = new Set(revealedPaperMarkers(overlay, candles).map(marker => marker.execution_id));
@@ -824,7 +862,10 @@ export function visiblePaperCampaignContext(
   };
   if (at >= facts.opened_at_ms && visible.has(facts.execution_allocations[0].execution_id))
     result.attemptIndex = context.attempt_index;
-  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id))
+  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id)) {
     result.exitReason = context.exit_reason;
+    if (context.exit_trigger_price !== undefined)
+      result.exitTriggerPrice = context.exit_trigger_price;
+  }
   return result;
 }

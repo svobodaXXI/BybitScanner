@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -82,6 +82,31 @@ const originalArchive = {
 };
 
 describe("PAPER episode facts are display-only, never SIMULATION fills", () => {
+  it("seeks only to the closed bar of an already revealed factual execution", () => {
+    const history = market();
+    const facts = parsePaperEpisodeFacts(source);
+    const overlay = matchPaperFactsToMarket(facts, history);
+    expect(paperEvidenceCursor(history, overlay, 10, source.opened_at_ms, "exec-1")).toBe(3);
+    expect(paperEvidenceCursor(history, overlay, 10, source.closed_at_ms, "exec-2")).toBe(8);
+    expect(paperEvidenceCursor(history, overlay, 7, source.closed_at_ms, "exec-2")).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, source.opened_at_ms, "unknown")).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, source.opened_at_ms + 1, "exec-1")).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, t - 1)).toBeNull();
+    expect(paperEvidenceCursor(history, overlay, 10, t + 300000)).toBe(1);
+    expect(paperEvidenceCursor(history, overlay, 1, t + 301000)).toBeNull();
+    expect(paperEvidenceCursor(history, {status: "WAIT_MARKET", reason: "missing", markers: []}, 10,
+      source.opened_at_ms, "exec-1")).toBeNull();
+    const boundary = t + 600000;
+    const exact = parsePaperEpisodeFacts({
+      ...source, opened_at_ms: boundary, execution_allocations: [
+        {...source.execution_allocations[0], occurred_at_ms: boundary},
+        source.execution_allocations[1],
+      ],
+    });
+    const exactOverlay = matchPaperFactsToMarket(exact, history);
+    expect(paperEvidenceCursor(history, exactOverlay, 10, boundary, "exec-1")).toBe(3);
+    expect(paperEvidenceCursor(history, exactOverlay, 2, boundary, "exec-1")).toBeNull();
+  });
   it("accepts the exact short ticker through facts, history, coordinates and marker matching", () => {
     for (const symbol of ["SUSDT", "WUSDT", "ARUSDT", "BTCUSDT", "1000000MOGUSDT", "A".repeat(26) + "USDT"]) {
       const facts = parsePaperEpisodeFacts({ ...source, symbol });
@@ -581,6 +606,26 @@ describe("Exact campaign metadata is causal and optional", () => {
     exit_reason: "STOP", exit_execution_id: "exec-2",
     campaign_terminal_state: "UNPROVEN", decisions_coverage: "NOT_PROVIDED",
   };
+  it("reveals the proven trigger only with the closing candle, not before", () => {
+    const facts = parsePaperEpisodeFacts({ ...source, campaign_context: {
+      ...context, exit_trigger_price: "99.25",
+    } });
+    const history = market();
+    const overlay = matchPaperFactsToMarket(facts, history);
+    const candles = history.events.map(e => e.candle!);
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 7), source.closed_at_ms).exitTriggerPrice)
+      .toBeUndefined();
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 8), t + 8 * 300000).exitTriggerPrice)
+      .toBe("99.25");
+    for (const price of ["0", "NaN", "-2", 99]) {
+      const bad = parsePaperEpisodeFacts({ ...source, campaign_context: {
+        ...context, exit_trigger_price: price,
+      } });
+      expect(bad.campaign_context?.exit_trigger_price).toBeUndefined();
+      expect(bad.campaign_context?.exit_reason).toBe("STOP");
+      expect(bad.execution_allocations).toEqual(source.execution_allocations);
+    }
+  });
   it("reveals signal, attempt and exact STOP only at their proven times", () => {
     const facts = parsePaperEpisodeFacts({ ...source, campaign_context: context });
     const history = market();

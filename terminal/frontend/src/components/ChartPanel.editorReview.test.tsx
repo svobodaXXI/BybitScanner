@@ -53,7 +53,7 @@ it("shows legacy DT/DB review as historical text, never a selectable pattern", (
   expect(screen.getByLabelText("Ранее сохранённое исправление")).toHaveTextContent("Double Top/Bottom");
 });
 
-it("keeps correction form left and all three quick actions bottom-right", async () => {
+it("keeps correction form left and all four quick actions bottom-right", async () => {
   const onShowCurrentEditorChart = vi.fn();
   const onExtendEditorHistory = vi.fn().mockResolvedValue(undefined);
   const view = render(<ChartPanel
@@ -86,9 +86,10 @@ it("keeps correction form left and all three quick actions bottom-right", async 
   expect(view.container.querySelector(".editor-review-layout > .editor-reject-signal")).toBe(reject);
   expect(within(left as HTMLElement).queryByRole("button", { name: "❌ Ошибочный сигнал" })).toBeNull();
   expect(within(bottom as HTMLElement).getAllByRole("button").map((button) => button.textContent)).toEqual([
-    "Показать следующие свечи", "Актуальный график", "Создать новый сигнал",
+    "Вся сохранённая история", "Показать следующие свечи", "Актуальный график", "Создать новый сигнал",
   ]);
   expect(within(left as HTMLElement).queryByRole("button", { name: "Показать следующие свечи" })).not.toBeInTheDocument();
+  expect(within(bottom as HTMLElement).getByRole("button", { name: "Вся сохранённая история" })).toBeDisabled();
   fireEvent.click(within(bottom as HTMLElement).getByRole("button", { name: "Показать следующие свечи" }));
   expect(onExtendEditorHistory).toHaveBeenCalledOnce();
   await waitFor(() => expect(within(bottom as HTMLElement).getByRole("button", { name: "Показать следующие свечи" })).toBeEnabled());
@@ -103,6 +104,42 @@ it("keeps correction form left and all three quick actions bottom-right", async 
   expect(screen.getByRole("combobox", { name: "Направление движения графика" })).toBeInTheDocument();
   expect(within(bottom as HTMLElement).queryByRole("button", { name: "Создать новый сигнал" })).toBeNull();
   expect(screen.queryByRole("button", { name: "❌ Ошибочный сигнал" })).toBeNull();
+});
+
+it("frames the retained MIRROR history on open, reset and independent new signal", () => {
+  const candles = Array.from({ length: 120 }, (_, i) => ({
+    time: new Date(Date.UTC(2026, 11, 1) + i * 300_000).toISOString(),
+    open: 100, high: 115, low: 98, close: 105,
+  }));
+  const source: DrawingObject = {
+    id: "mirror", type: "horizontal-ray",
+    anchors: [{ logical: 101, price: 110 }],
+    style: { color: "#8195aa", lineWidth: 1.5 }, locked: true, hidden: false,
+  };
+  const corrected = { ...source, id: "editable:mirror", locked: false };
+  viewport.setTime.mockClear();
+  render(<ChartPanel candles={candles} tickSize={null} editorMode
+    signalIdentity="full-history-mirror" originalPattern="MIRROR"
+    referenceDrawings={[source]} editableSeedDrawings={[corrected]} />);
+  const expectFullRange = () => {
+    const range = viewport.setTime.mock.lastCall?.[0];
+    expect(range?.from).toBeLessThanOrEqual(0);
+    expect(range?.to).toBeGreaterThanOrEqual(119);
+  };
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0];
+  expectFullRange();
+  viewport.setTime.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Вся сохранённая история" }));
+  expectFullRange();
+  viewport.setTime.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  expectFullRange();
+  expect(overlay()?.candles).toEqual(candles);
+  expect(overlay()?.referenceDrawings).toEqual([]);
+  expect(overlay()?.drawings).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Вернуться к исправлению" }));
+  expect(overlay()?.referenceDrawings).toEqual([source]);
+  expect(overlay()?.drawings).toEqual([corrected]);
 });
 
 it("restores Telegram source lines locally with Undo but never invokes review save", () => {

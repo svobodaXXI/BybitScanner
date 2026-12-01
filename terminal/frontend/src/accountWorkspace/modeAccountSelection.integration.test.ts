@@ -18,7 +18,7 @@ function response(body: unknown, ok = true) {
 }
 
 function mockServer(initial: string | null) {
-  const server = { selected: initial, connected: true, preferenceAvailable: true, writeAllowed: true, tradingEnabled: false };
+  const server = { selected: initial, connected: true, preferenceAvailable: true, writeAllowed: true, tradingEnabled: false, snapshotExpired: false, generation: 2 };
   const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
     if (url === PREF) {
       if (!server.preferenceAvailable) return response({ ok: false }, false);
@@ -32,10 +32,17 @@ function mockServer(initial: string | null) {
       return response({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
     if (url === "/api/manual-main/accounts")
       return response({ ok: true, accounts: [main] });
-    if (url === "/api/manual-main/accounts/bybit-a/refresh" && options?.method === "POST")
+    if (url === "/api/manual-main/accounts/bybit-a/refresh" && options?.method === "POST") {
+      if (server.connected && server.snapshotExpired) {
+        server.snapshotExpired = false;
+        server.generation += 1;
+      }
       return response({ ok: server.connected }, server.connected);
+    }
     if (url === "/api/manual-main/accounts/bybit-a/summary")
-      return response({ ok: true, summary: { ...snapshot, trading_enabled: server.tradingEnabled } });
+      return response({ ok: server.connected, summary: { ...snapshot,
+        refresh_generation: server.generation,
+        trading_enabled: server.tradingEnabled && !server.snapshotExpired } }, server.connected);
     throw new Error("unexpected API route " + url);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -145,9 +152,45 @@ describe("restored per-mode account selection", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(result.current.mainProjection?.read_only).toBe(false);
-    const reads = fetchMock.mock.calls.length;
+    const refreshes = () => fetchMock.mock.calls.filter(([url, opts]) =>
+      url.endsWith("/refresh") && opts?.method === "POST").length;
+    const initial = refreshes();
+    const previous = result.current.mainProjection;
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(fetchMock.mock.calls).toHaveLength(reads);
+    expect(refreshes()).toBe(initial);
+    expect(result.current.mainProjection).toBe(previous);
+  });
+
+  it("recovers expired writable MAIN authority without replaying trades or changing account", async () => {
+    vi.useFakeTimers();
+    const { server, fetchMock } = mockServer("bybit-a");
+    server.tradingEnabled = true;
+    const { result } = renderHook(() => useModeAccountSelection());
+    const advance = async (ms: number) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    };
+    const refreshes = () => fetchMock.mock.calls.filter(([url, opts]) =>
+      url.endsWith("/refresh") && opts?.method === "POST").length;
+    await advance(0);
+    await advance(0);
+    expect(result.current.mainProjection?.read_only).toBe(false);
+    expect(result.current.mainProjection?.session_generation).toBe(2);
+    const initial = refreshes();
+    server.snapshotExpired = true;
+    await advance(15_000);
+    await advance(0);
+    expect(refreshes()).toBe(initial + 1);
+    expect(result.current.mainProjection?.read_only).toBe(false);
+    expect(result.current.mainProjection?.session_generation).toBe(3);
+    server.connected = false;
+    await advance(15_000);
+    expect(result.current.mainProjection).toBeNull();
+    expect(result.current.preferences.TERMINAL).toBe("bybit-a");
+    server.connected = true;
+    await advance(1000);
+    expect(result.current.mainProjection?.read_only).toBe(false);
+    expect(result.current.preferences.AUTOPILOT).toBe("paper");
+    expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
   });
 
   it("never uses PAPER as fallback for an unavailable binding", async () => {

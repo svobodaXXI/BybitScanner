@@ -688,6 +688,43 @@ def test_compression_mirror_checks_post_end_confirmation_gap(
     assert record["rejection"] == ("prior_wick_breached_level" if premature_wick else None)
 
 
+@pytest.mark.parametrize("side", ["upper", "lower"])
+@pytest.mark.parametrize("contact", ["clean", "equal", "pierced", "missing"])
+def test_l_shape_mirror_checks_history_from_original_extreme(side, contact):
+    from types import SimpleNamespace
+    from mirror_levels.levels import levels_from_l_shape
+
+    formation = SimpleNamespace(
+        direction="LONG" if side == "upper" else "SHORT",
+        extreme_index=2, breakout_index=6, as_of_index=6,
+        breakout_level=100.0,
+    )
+    (level,) = levels_from_l_shape(
+        symbol="TESTUSDT", timeframe="1", formation=formation,
+        candle_times_ms=[i * M for i in range(7)],
+        known_at_breakout_open=True,
+    )
+    assert level.confirmed_at_ms == 6 * M
+    rows = [{"open_time_ms": i * M, "close_time_ms": (i + 1) * M,
+             "high": 99.0 if side == "upper" else 102.0,
+             "low": 98.0 if side == "upper" else 101.0}
+            for i in range(3, 6)]
+    if contact == "missing":
+        rows.pop(1)
+    elif contact != "clean":
+        rows[1]["high" if side == "upper" else "low"] = (
+            100.0 if contact == "equal" else
+            (101.0 if side == "upper" else 99.0)
+        )
+    expected = {
+        "clean": None,
+        "equal": "prior_wick_breached_level",
+        "pierced": "prior_wick_breached_level",
+        "missing": "prior_wick_history_unavailable",
+    }
+    assert ms._prior_wick_rejection(level, rows, 6 * M) == expected[contact]
+
+
 @pytest.mark.parametrize("pattern,selected_side", [
     ("Falling Wedge", "upper"), ("Rising Wedge", "lower"),
 ])

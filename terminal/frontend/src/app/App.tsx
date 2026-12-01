@@ -41,6 +41,7 @@ import { RobotExecutionJournal } from "../components/RobotExecutionJournal";
 import type { DrawingObject } from "../chart/drawingModel";
 import {
   createLimitDraft,
+  type LimitDraftAction,
   EMPTY_LIMIT_DRAFT_STATE,
   limitDraftReducer,
   normalizeLimitDraftPrice,
@@ -354,8 +355,8 @@ export function App() {
   const [selectedVolumes, setSelectedVolumes] = useState({ Buy: "", Sell: "" });
   const [limitSubmissionFeedback, setLimitSubmissionFeedback] = useState<string | null>(null);
   const selectedVolumeWorkspaceKey = useRef<string | null>(null);
-  const [fastLimitIntent, setFastLimitIntent] = useState<LimitInteractionIntent | null>(null);
-  const [limitDraftState, dispatchLimitDraft] = useReducer(
+  const [fastLimitIntent, setFastLimitIntent] = useState<(LimitInteractionIntent & { authorityKey: string }) | null>(null);
+  const [limitDraftState, rawDispatchLimitDraft] = useReducer(
     limitDraftReducer,
     EMPTY_LIMIT_DRAFT_STATE,
   );
@@ -505,6 +506,30 @@ export function App() {
     && accountProjection.read_only === false
     && accountProjection.capabilities?.stop === true
     && accountProjection.capabilities?.take === true;
+  // A gesture or draft belongs to the exact terminal account, generation and symbol.
+  // Never reinterpret an old MAIN confirmation as PAPER (or the reverse).
+  const draftAuthorityKey = mode === "TERMINAL" && accountProjection
+    && (mutationsAllowed || liveLimitAllowed)
+    ? JSON.stringify([accountProjection.provider, accountProjection.account_id,
+        accountProjection.session_generation, tradingSymbol])
+    : null;
+  const currentDraftAuthorityKey = useRef(draftAuthorityKey);
+  currentDraftAuthorityKey.current = draftAuthorityKey;
+  const dispatchLimitDraft = useCallback((action: LimitDraftAction) => {
+    if (action.type === "begin") {
+      if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
+          || action.draft.symbol !== tradingSymbol) return;
+      rawDispatchLimitDraft({ ...action, draft: { ...action.draft, authorityKey: draftAuthorityKey } });
+    } else {
+      rawDispatchLimitDraft(action);
+    }
+  }, [draftAuthorityKey, tradingSymbol]);
+  useEffect(() => {
+    setFastLimitIntent(null);
+    rawDispatchLimitDraft({ type: "dismiss-all" });
+  }, [draftAuthorityKey]);
+  const fastLimitActive = !!draftAuthorityKey
+    && fastLimitIntent?.authorityKey === draftAuthorityKey;
   const liveAuthoritySnapshot = useRef({
     projection: accountProjection,
     limitAllowed: liveLimitAllowed,
@@ -648,8 +673,6 @@ export function App() {
     : liveProtectionPosition?.averageEntry ?? null;
   useEffect(() => {
     if (mutationsAllowed) return;
-    setFastLimitIntent(null);
-    dispatchLimitDraft({ type: "dismiss-all" });
     dispatchStopDraft({ type: "clear" });
     dispatchTakeDraft({ type: "clear" });
     setProtectionSettings(null);
@@ -711,7 +734,7 @@ export function App() {
     }
     setWorkspaceSwitchError(null);
     setFastLimitIntent(null);
-    dispatchLimitDraft({ type: "dismiss-all" });
+    rawDispatchLimitDraft({ type: "dismiss-all" });
     dispatchStopDraft({ type: "clear" });
     dispatchTakeDraft({ type: "clear" });
     setProtectionSettings(null);
@@ -917,10 +940,12 @@ export function App() {
   };
 
   const createFastLimitDraft = useCallback(
-    (price: string) => {
+    (price: string, origin: "chart-fast" | "dom-fast" = "chart-fast") => {
       if (!mutationsAllowed && !liveLimitAllowed) return;
       if (
-        !fastLimitIntent ||
+        !fastLimitIntent || !draftAuthorityKey ||
+        currentDraftAuthorityKey.current !== draftAuthorityKey ||
+        fastLimitIntent.authorityKey !== draftAuthorityKey ||
         market.book.health !== "READY" ||
         market.tickSize === null ||
         !isValidSelectedVolume(fastLimitIntent.volumeUsdt)
@@ -931,10 +956,10 @@ export function App() {
       dispatchLimitDraft({
         type: "begin",
         draft: createLimitDraft({
-          draftId: `limit-draft-${tradingSymbol}-${fastLimitIntent.side.toLowerCase()}-${Date.now()}`,
+          draftId: `limit-draft-${tradingSymbol}-${fastLimitIntent.side.toLowerCase()}-${globalThis.crypto?.randomUUID?.() ?? Date.now()}`,
           symbol: tradingSymbol,
           side: fastLimitIntent.side,
-          origin: "chart-fast",
+          origin,
           volume: { unit: "usdt", amount: fastLimitIntent.volumeUsdt },
           sizingReferencePrice,
           price,
@@ -943,6 +968,8 @@ export function App() {
       });
     },
     [
+      dispatchLimitDraft,
+      draftAuthorityKey,
       fastLimitIntent,
       market.book.health,
       market.tickSize,
@@ -966,6 +993,11 @@ export function App() {
       : limitDraftState.draft;
     if (!draft) {
       setLimitSubmissionFeedback("Limit confirmation unavailable: draft no longer exists.");
+      return;
+    }
+    if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
+        || draft.authorityKey !== draftAuthorityKey || draft.symbol !== tradingSymbol) {
+      setLimitSubmissionFeedback("Limit confirmation unavailable: account or symbol changed.");
       return;
     }
     if (draft.status === "submitting" || draft.status === "ambiguous") return;
@@ -1003,9 +1035,17 @@ export function App() {
     return paperTradingStore
       .runMutation(`CREATE_LIMIT:${attempt.clientActionId}`, () => attempt.promise)
       .then(() => undefined);
-  }, [accountWorkspace, currentLiveAuthority, limitDraftState.draft, limitDraftState.drafts, liveLimitAllowed, mutationsAllowed]);
+  }, [accountWorkspace, currentLiveAuthority, dispatchLimitDraft, draftAuthorityKey, limitDraftState.draft, limitDraftState.drafts, liveLimitAllowed, mutationsAllowed, tradingSymbol]);
 
   const submitDomLimit = useCallback(async (price: string) => {
+    if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
+        || fastLimitIntent?.authorityKey !== draftAuthorityKey) return;
+    if (liveLimitAllowed) {
+      // MAIN always creates the existing explicit-confirmation Limit draft.
+      // Never reuse PAPER's immediate market conversion on a crossing price.
+      createFastLimitDraft(price, "dom-fast");
+      return;
+    }
     if (!mutationsAllowed) return;
     if (!fastLimitIntent || market.tickSize === null) return;
     const volumeUsdt = fastLimitIntent.volumeUsdt;
@@ -1074,7 +1114,10 @@ export function App() {
   }, [
     bestAsk,
     bestBid,
+    createFastLimitDraft,
+    draftAuthorityKey,
     fastLimitIntent,
+    liveLimitAllowed,
     market.tickSize,
     mutationsAllowed,
     sizingReferencePrice,
@@ -1636,9 +1679,14 @@ export function App() {
                   decision: record.assessment.decision, reason: record.assessment.reason };
               };
 
-  const visibleLimitDrafts =
-    limitDraftState.drafts ??
-    (limitDraftState.draft ? [limitDraftState.draft] : []);
+  const visibleLimitDrafts = (limitDraftState.drafts ??
+    (limitDraftState.draft ? [limitDraftState.draft] : [])).filter(
+      (draft) => !!draftAuthorityKey && draft.authorityKey === draftAuthorityKey,
+    );
+  const scopedLimitDraftState = {
+    draft: visibleLimitDrafts.find((draft) => draft.draftId === limitDraftState.draft?.draftId) ?? null,
+    drafts: visibleLimitDrafts,
+  };
 
   return (
     <main className={`workspace-shell${mode === "EDITOR" ? " workspace-editor" : ""}`}>
@@ -1939,10 +1987,10 @@ export function App() {
           symbol={mode === "EDITOR" && frozenSignal ? launchLink?.symbol ?? market.book.symbol : market.book.symbol}
           timeframe={mode === "EDITOR" && frozenSignal ? launchLink?.timeframe ?? timeframe : timeframe}
           activeLimitOrders={
-            mode === "TERMINAL" && currentPaperState?.ok ? currentPaperState.active_limit_orders :
+            mode === "TERMINAL" ? activeLimitOrders :
             mode === "AUTOPILOT" && robotPosition && currentPaperState?.ok ? currentPaperState.active_limit_orders : []
           }
-          pendingLimitDraft={mode !== "TERMINAL" ? null : limitDraftState.draft}
+          pendingLimitDraft={scopedLimitDraftState.draft}
           liveLimitDrafts={accountProjection?.provider === "BYBIT"}
           pendingLimitDrafts={mode !== "TERMINAL" ? [] : visibleLimitDrafts}
           pendingLimitVolumeValid={{
@@ -1962,7 +2010,7 @@ export function App() {
             dispatchLimitDraft({ type: "update-price", price, draftId })
           }
           onPendingLimitConfirm={submitLimitDraft}
-          fastLimitActive={mode === "TERMINAL" && fastLimitIntent !== null}
+          fastLimitActive={fastLimitActive}
           onFastLimitPriceSelect={createFastLimitDraft}
           onActiveLimitAmend={mode === "TERMINAL" ? amendPaperLimit : undefined}
           onActiveLimitCancel={mode === "TERMINAL" ? cancelPaperLimit : undefined}
@@ -2060,7 +2108,7 @@ export function App() {
                     }}
                     compression={domCompression}
                     onCompressionChange={setDomCompression}
-                    fastLimitActive={fastLimitIntent !== null}
+                    fastLimitActive={fastLimitActive}
                     onFastLimitPriceSelect={submitDomLimit}
                     onViewportGeometryChange={setDomViewportGeometry}
                   />
@@ -2089,11 +2137,13 @@ export function App() {
           authoritativeTickSize={
             market.tickSize === null ? null : String(market.tickSize)
           }
-          limitDraftState={limitDraftState}
+          limitDraftState={scopedLimitDraftState}
           dispatchLimitDraft={dispatchLimitDraft}
           onLimitDraftConfirm={submitLimitDraft}
           onFastLimitHoldChange={(intent) =>
-            setFastLimitIntent(intent ? { ...intent, origin: "chart-fast" } : null)
+            setFastLimitIntent(intent && draftAuthorityKey
+              && currentDraftAuthorityKey.current === draftAuthorityKey
+              ? { ...intent, origin: "chart-fast", authorityKey: draftAuthorityKey } : null)
           }
           selectedVolumes={selectedVolumes}
           onSelectedVolumeChange={(side, value) => {
