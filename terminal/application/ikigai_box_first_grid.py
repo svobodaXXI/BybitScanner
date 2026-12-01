@@ -256,3 +256,179 @@ def build_box_impulse_limit_intent(
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
             robot_protection.RobotProtectionError):
         return None
+
+
+def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
+    """Reuse the existing account headroom and portfolio collectors.
+
+    The legacy loss collector only bounds pending Box orders. An unowned
+    or non-Box working LIMIT cannot be silently omitted from its commitments.
+    The existing candidate reservation already occupies one RO; do not charge
+    a second RO for its one smaller order.
+    """
+    from mirror_retest_sidecar import read_account_facts
+    from retest_account_risk import DECISION_OK, account_risk_limit
+    from terminal.application.robot_portfolio import collect_portfolio_facts
+
+    portfolio = collect_portfolio_facts(store, account)
+    if (portfolio.get("available") is not True
+            or type(portfolio.get("occupied_ro")) is not int
+            or not 0 <= portfolio["occupied_ro"] <= portfolio["cap_ro"]):
+        return None
+    active = store.load_active_paper_limits_for_account(account)
+    if active:
+        candidates = store.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+        owners = set()
+        for candidate in candidates:
+            if candidate.signal_snapshot.get("pattern") != "IKIGAI_BOX":
+                continue
+            source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+            if not isinstance(source_id, str):
+                continue
+            owners.update(o.order_id.value for o in store.load_box_order_ownership(source_id))
+        if any(order.order_id.value not in owners for order in active):
+            return None
+    facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks)
+    risk = account_risk_limit(daily_gate=facts.daily_gate,
+                              committed_worst_case_usdt=facts.committed_worst_case_usdt)
+    return risk.limit_usdt if risk.decision == DECISION_OK else None
+
+
+def commit_box_impulse_entry(
+    store, *, candidate_id: str, expected_revision: int, expected_ready_version: int,
+    get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
+    max_book_age_ms: int,
+) -> RobotCandidateRecord | None:
+    """Atomic owner-side first-entry primitive, not a production activation.
+
+    Caller must select the approved standalone mode and arm protection first.
+    Callbacks read only already-available in-process facts; no network IO.
+    No legacy grid fallback, no dispatch/retry on an existing intent.
+    """
+    from terminal.application.normalization import floor_to_step
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+    from terminal.domain.models import Category, PositionKey, PositionSide
+    from terminal.persistence.sqlite_store import PersistenceError
+
+    if store.in_robot_admission_transaction():
+        raise ValueError("Box impulse entry owns its admission transaction")
+    account = PAPER_ACCOUNT_ID
+    with store.robot_admission_transaction():
+        record = store.get_robot_candidate(candidate_id)
+        runtime = store.get_robot_runtime_state(account)
+        if (record is None or record.trading_account_id != account
+                or record.status != "APPROVED" or record.state_revision != expected_revision
+                or runtime is None or runtime.mode != "ROBOT_RUNNING"
+                or runtime.recovery_status != "READY" or runtime.version != expected_ready_version
+                or not isinstance(record.robot_state, dict)
+                or record.robot_state.get("phase") != "BOX_ENTRY_READY"
+                or record.robot_state.get("execution") not in (None, {})
+                or record.robot_state.get("mirror_parent_candidate_id") is not None
+                or store.robot_symbol_quarantine_candidate_ids(account, record.symbol)):
+            return None
+        source_id = record.signal_snapshot.get("source_box_candidate_id")
+        if not isinstance(source_id, str):
+            return None
+        source = store.get_robot_candidate(source_id)
+        if source is None or source.status != "BOX_PLAN_ONLY":
+            return None
+        if store.load_box_order_ownership(source_id):
+            return None
+        if any(c.candidate_id != candidate_id for c in
+               store.load_active_robot_candidates_for_symbol(account, record.symbol)):
+            return None
+        key = PositionKey(account, Category.LINEAR, record.symbol, 0)
+        position = store.get_position_projection(key)
+        if (position is not None and (position.side is not PositionSide.FLAT
+                                     or position.quantity.value != 0)):
+            return None
+        if (store.load_active_paper_limits(account, record.symbol)
+                or store.get_protection_projection(key) is not None
+                or any(o.symbol == record.symbol for o in
+                       store.load_unresolved_paper_protection_obligations(account))):
+            return None
+        attempt = store.get_robot_reentry_attempt_index(account, candidate_id)
+        if attempt not in (None, 1):
+            return None
+        if coverage_ready(record.symbol.value) is not True:
+            return None
+        maximum = _box_impulse_account_limit(
+            store, account, now_ms=clock_ms(), daily_marks=daily_marks,
+        )
+        if maximum is None:
+            return None
+        # The existing account collector reserves the full legacy grid's
+        # planned loss while this genuine ENTRY remains working. Do not
+        # exceed that conservative existing accounting bound or the exact
+        # immutable campaign reservation if one already exists.
+        plan = source.signal_snapshot["plan"]
+        maximum = min(maximum, _decimal(plan["full_position"]["net_stop_loss"], "grid risk"))
+        reserved = store.get_robot_reentry_attempt_risk(account, candidate_id)
+        if reserved is not None:
+            maximum = min(maximum, reserved)
+        if instrument.tick_size != _decimal(source.signal_snapshot["inputs"]["tick_size"], "tick"):
+            return None
+        quantity = floor_to_step(min(_decimal(plan["limit_quantities"][0], "slice"),
+                                     instrument.max_order_quantity), instrument.quantity_step)
+        if quantity < instrument.min_order_quantity:
+            return None
+        receipt, book = get_receipt(record), get_book(record.symbol.value)
+        intent = build_box_impulse_limit_intent(
+            record, source, receipt, book, quantity=quantity, qty_step=instrument.quantity_step,
+            maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms,
+        )
+        if intent is None:
+            return None
+        spec = intent.order
+        if (not instrument.min_price <= spec.price <= instrument.max_price
+                or spec.price * spec.quantity < instrument.min_notional_value
+                or coverage_ready(record.symbol.value) is not True
+                or get_receipt(record) != receipt
+                or get_book(record.symbol.value) != book):
+            return None
+        if clock_ms() > intent.expires_at_ms:
+            return None
+        # Existing FLAT journal baseline, single real ENTRY identity and
+        # candidate intent share the very same BEGIN IMMEDIATE. No synthetic
+        # slots. An exception rolls back all three, including the risk record.
+        store.begin_box_attempt_ownership(source_id)
+        proof = store.prove_box_owned_position(source_id)
+        if proof.entry_quantity != 0 or proof.remaining_quantity != 0:
+            raise PersistenceError("Box impulse baseline is not pristine FLAT")
+        order, created = store.create_box_owned_paper_limit(
+            source_id, role="ENTRY", slot=1, client_action_id=spec.client_action_id,
+            request_fingerprint=spec.request_fingerprint, order_id=spec.order_id,
+            order_link_id=spec.order_link_id, trading_account_id=account,
+            symbol=record.symbol, side=spec.side, price=spec.price, quantity=spec.quantity,
+            created_at_ms=spec.created_at_ms,
+        )
+        if not created or order.order_id != spec.order_id:
+            raise PersistenceError("Box impulse entry already exists")
+        durable = {
+            "source_candidate_id": source_id, "source_snapshot_sha256": intent.source_snapshot_sha256,
+            "candidate_id": intent.candidate_id, "candidate_revision": intent.state_revision,
+            "snapshot_sha256": intent.snapshot_sha256, "generation": intent.generation,
+            "flow_end_ms": intent.flow_end_ms, "print_facts_sha256": intent.print_facts_sha256,
+            "book_received_at_ms": intent.book_received_at_ms, "decision_ms": spec.created_at_ms,
+            "expires_at_ms": intent.expires_at_ms, "entry_admission_version": runtime.version,
+            "order_id": spec.order_id.value, "client_action_id": spec.client_action_id,
+            "request_fingerprint": spec.request_fingerprint, "side": spec.side.value,
+            "price": str(spec.price), "quantity": str(spec.quantity),
+            "stop_price": str(intent.stop_price), "take_price": str(intent.take_price),
+            "reserved_loss": str(intent.reserved_loss), "net_rr": str(intent.net_rr),
+            "maximum_allowed_loss": str(intent.maximum_allowed_loss),
+        }
+        execution = {
+            "entry_mode": BOX_IMPULSE_LIMIT_MODE, "source_box_candidate_id": source_id,
+            "limit_order_ids": [spec.order_id.value], "box_ownership_ready": True,
+            "box_impulse_intent": durable,
+            "entry_admission_version": runtime.version,
+        }
+        now = clock_ms()
+        if now > intent.expires_at_ms or coverage_ready(record.symbol.value) is not True:
+            raise PersistenceError("Box impulse evidence expired before commit")
+        return store.save_robot_candidate_state(
+            candidate_id, status="APPROVED",
+            robot_state={**record.robot_state, "execution": execution},
+            expected_revision=record.state_revision, updated_at_ms=now,
+        )
