@@ -383,10 +383,13 @@ def test_installed_target_preserves_gateway_failure_without_installer_retry(tmp_
     transactions = tmp_path / "transactions"
     (transactions / target).mkdir(parents=True)
     monkeypatch.setattr(identity, "verify_release", lambda *_args: target)
+    from tools import paper_maintenance as maintenance
+    monkeypatch.setattr(maintenance, "_require_gateway_coordinator_contract", lambda *_: None)
     monkeypatch.setattr(gateway, "inspect_authenticated_site", lambda **_kw: None)
-    def blocked_gateway(*_args, **_kw):
+    def blocked_gateway(phase, sha, **_kw):
+        assert phase == "prepare" and sha == target
         raise gateway.MainGatewayBlocked("main_gateway_nginx_reload_unproven")
-    monkeypatch.setattr(gateway, "prepare_gateway", blocked_gateway)
+    monkeypatch.setattr(maintenance, "_installed_gateway_phase", blocked_gateway)
     calls = []
     result = deploy_staged_editor_only(
         target, stage=stage, root=root, transactions=transactions,
@@ -418,6 +421,8 @@ def test_main_gateway_auth_preflight_fails_before_any_canonical_stop(tmp_path, m
     calls = []
     def refuse_gateway(*, root):
         raise gateway.MainGatewayBlocked("authenticated_terminal_site_not_unique")
+    from tools import paper_maintenance as maintenance
+    monkeypatch.setattr(maintenance, "_require_gateway_coordinator_contract", lambda *_: None)
     monkeypatch.setattr(gateway, "inspect_authenticated_site", refuse_gateway)
     result = deploy_staged_editor_only(
         "a" * 40, stage=stage, root=root,
@@ -429,6 +434,94 @@ def test_main_gateway_auth_preflight_fails_before_any_canonical_stop(tmp_path, m
     assert result.startswith("BLOCKED: manual_main_gateway_auth_preflight:")
     assert "no STOP or deployment" in result
     assert calls == []
+
+
+def test_main_gateway_contract_mismatch_refuses_before_stop(tmp_path, monkeypatch):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_manual_main_gateway as gateway
+
+    root, stage = tmp_path / "installed", tmp_path / "stage"
+    root.mkdir()
+    for name in (
+        "deploy/systemd/bybitscanner-manual-main-read.service",
+        "deploy/terminal_ingress/nginx-authenticated.conf",
+    ):
+        path = stage / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("changed target contract")
+    monkeypatch.setattr(gateway, "inspect_authenticated_site",
+                        lambda **_: pytest.fail("different contract cannot preflight"))
+    result = maintenance.deploy_staged_editor_only(
+        "a" * 40, root=root, stage=stage, transactions=tmp_path / "journal",
+        stop=lambda *_: pytest.fail("must not STOP"),
+        installer=lambda *_a, **_kw: pytest.fail("must not install"),
+    )
+    assert "main_gateway_requires_exact_staged_coordinator" in result
+    assert "no STOP or deployment" in result
+
+
+def test_main_gateway_phases_load_exact_installed_source_in_fresh_process(tmp_path, monkeypatch):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_release_identity as identity
+
+    root = tmp_path / "installed"
+    modules = root / "tools"
+    modules.mkdir(parents=True)
+    (modules / "__init__.py").write_text("")
+    (modules / "vps_release_identity.py").write_text(
+        "def verify_release(root, manifest):\n"
+        "    return manifest.read_text()\n"
+    )
+    manifest = tmp_path / "manifest"
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    event_file = root / "events"
+    old, target = "a" * 40, "b" * 40
+    source = modules / "vps_manual_main_gateway.py"
+    source.write_text(
+        "def quiesce_gateway_after_paper_stop(*, root, unit_dir, uid):\n"
+        "    assert unit_dir.is_dir()\n"
+        "    (root / 'events').write_text('OLD_QUIESCE')\n"
+        "    return 'READY: old'\n"
+    )
+    monkeypatch.setattr(identity, "verify_release", lambda root, manifest: manifest.read_text())
+    manifest.write_text(old)
+    kwargs = dict(root=root, manifest=manifest, unit_dir=unit_dir, uid=0)
+    assert maintenance._installed_gateway_phase("quiesce", old, **kwargs).startswith("READY:")
+    assert event_file.read_text() == "OLD_QUIESCE"
+    # Replace the installed version exactly once. The new module has no
+    # old quiesce method; a cached old module has no prepare method.
+    source.write_text(
+        "def prepare_gateway(sha, *, root, unit_dir, uid, verify):\n"
+        "    assert verify(root) == sha\n"
+        "    (root / 'events').write_text('NEW_PREPARE')\n"
+        "    return 'READY: new'\n"
+    )
+    manifest.write_text(target)
+    with pytest.raises(ValueError, match="release_mismatch"):
+        maintenance._installed_gateway_phase("prepare", old, **kwargs)
+    assert event_file.read_text() == "OLD_QUIESCE"
+    assert maintenance._installed_gateway_phase("prepare", target, **kwargs).startswith("READY:")
+    assert event_file.read_text() == "NEW_PREPARE"
+
+
+def test_main_gateway_unknown_child_outcome_is_not_retried(tmp_path, monkeypatch):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_release_identity as identity
+
+    target = "a" * 40
+    monkeypatch.setattr(identity, "verify_release", lambda *_: target)
+    calls = []
+    def timeout(cmd, **kwargs):
+        calls.append(cmd)
+        raise subprocess.TimeoutExpired(cmd, 180)
+
+    with pytest.raises(ValueError, match="phase_outcome_unknown"):
+        maintenance._installed_gateway_phase(
+            "quiesce", target, root=tmp_path, manifest=tmp_path / "manifest",
+            unit_dir=tmp_path / "units", uid=0, runner=timeout,
+        )
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("arguments,reason", [
