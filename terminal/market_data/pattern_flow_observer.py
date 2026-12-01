@@ -1057,24 +1057,65 @@ class PatternFlowObserver:
         if self._triangle_receipts_current(record, pinned) != (result,):
             self._hub.release_box_flow_handoff(context)
             return False
+        # Freeze the original host too: after the canonical owner persists an
+        # intent its revision changes, but the live source must remain the SAME.
+        from copy import deepcopy
+        original = deepcopy(record)
         with self._lock:
-            self._triangle_entry_pin = pinned
+            self._triangle_entry_pin = (original, pinned)
         return True
 
     def get_pinned_triangle_recent(self, record):
         """One original pre-commit receipt, including after planned promotion."""
         with self._lock:
-            cached = self._triangle_entry_pin
-        results = self._triangle_receipts_current(record, cached)
+            pin = self._triangle_entry_pin
+        if pin is None:
+            return None
+        original, cached = pin
+        if not self._same_recent_host(record, cached[2]):
+            return None
+        results = self._triangle_receipts_current(original, cached)
         return results[0] if len(results) == 1 else None
+
+    def triangle_impulse_source_current(self, record, *, ready_version) -> bool:
+        """Check committed entry against its ORIGINAL pin, never a new wave."""
+        from robot_entry_limit import (
+            TRIANGLE_IMPULSE_LIMIT_MODE, triangle_impulse_intent_matches_source,
+        )
+        with self._lock:
+            pin = self._triangle_entry_pin
+        if pin is None:
+            return False
+        original, cached = pin
+        try:
+            execution = record.robot_state["execution"]
+            intent = execution["triangle_impulse_intent"]
+            if (record.status not in {"APPROVED", "OPEN"}
+                    or record.trading_account_id.value != "paper"
+                    or record.candidate_id != original.candidate_id
+                    or record.snapshot_sha256 != original.snapshot_sha256
+                    or record.signal_snapshot != original.signal_snapshot
+                    or record.symbol != original.symbol
+                    or record.state_revision <= original.state_revision
+                    or execution["entry_mode"] != TRIANGLE_IMPULSE_LIMIT_MODE
+                    or record.robot_state["direction"] != intent["direction"]
+                    or ready_version != cached[2][4]
+                    or execution["entry_admission_version"] != ready_version
+                    or self._clock() > intent["expires_at_ms"]):
+                return False
+            results = self._triangle_receipts_current(original, cached)
+            return len(results) == 1 and triangle_impulse_intent_matches_source(
+                intent, original, results[0], ready_version=ready_version)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return False
 
     def release_triangle_entry_pin(self) -> None:
         """Release only this passive handoff, never the protected subscription."""
         with self._lock:
-            cached = self._triangle_entry_pin
+            pin = self._triangle_entry_pin
             self._triangle_entry_pin = None
-        if cached is not None:
-            self._hub.release_box_flow_handoff(cached[1])
+        if pin is not None:
+            self._hub.release_box_flow_handoff(pin[1][1])
 
     def recent_once(self) -> bool:
         """One short-window read on the already selected opt-in Box lease.
