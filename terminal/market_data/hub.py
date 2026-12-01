@@ -213,6 +213,7 @@ class _FlowOnlyContext:
     liquidation_lease: LiquidationLease | None = None
     liquidation_subscription: LiquidationSubscription | None = None
     liquidation_socket: object | None = field(default=None, repr=False)
+    liquidation_release_request: str | None = None
 
     def reset_receipts(self) -> None:
         if self.liquidation_subscription is not None:
@@ -562,15 +563,36 @@ class MarketDataHub:
         if subscription is None:
             return
         subscription.invalidate(reason)
-        if self._ws is not None and context.liquidation_socket is self._ws:
+        if (self._ws is not None and context.liquidation_socket is self._ws
+                and context.liquidation_release_request is None):
+            request_id = "liq-release:" + uuid4().hex
+            # Reserve once even on ambiguous send failure: no blind retry.
+            context.liquidation_release_request = request_id
             try:
                 with self._send_lock:
                     self._ws.send(json.dumps({
-                        "op": "unsubscribe", "req_id": "liq-release:" + uuid4().hex,
+                        "op": "unsubscribe", "req_id": request_id,
                         "args": [subscription.topic],
                     }))
             except Exception:
                 pass  # No optional failure may prevent existing lease cleanup.
+
+    def end_passive_liquidation_capture(
+        self, context: object, lease: LiquidationLease,
+    ) -> bool:
+        """End exactly one candidate tape, without releasing its book or trades.
+
+        Re-arm on the same passive context only after a positive unsubscribe
+        ACK for this request, or a new connection. No retry on rejection.
+        """
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.liquidation_lease != lease
+                    or context.liquidation_subscription is None):
+                return False
+            self._release_liquidation_subscription(context, "CANDIDATE_ENDED")
+            return True
 
     def begin_passive_liquidation_capture(
         self, context: object, lease: LiquidationLease,
@@ -820,6 +842,7 @@ class MarketDataHub:
             context.liquidation_subscription = None
             context.liquidation_lease = None
             context.liquidation_socket = None
+            context.liquidation_release_request = None
         if context.capture_book and context.research_book_only:
             # A rejected/failed research subscription must never degrade the
             # independently subscribed publicTrade or trigger a reconnect.
@@ -1032,6 +1055,24 @@ class MarketDataHub:
             context.last_error = None
 
     def _apply_subscription_ack(self, message: dict) -> None:
+        if message.get("op") == "unsubscribe":
+            request_id = message.get("req_id")
+            if (not isinstance(request_id, str)
+                    or not request_id.startswith("liq-release:")
+                    or message.get("success") is not True):
+                return
+            with self._lock:
+                for flow in self._flow_only.values():
+                    if (flow.liquidation_release_request == request_id
+                            and self._ws is not None
+                            and flow.liquidation_socket is self._ws
+                            and flow.receipt_socket is self._ws):
+                        flow.liquidation_subscription = None
+                        flow.liquidation_lease = None
+                        flow.liquidation_socket = None
+                        flow.liquidation_release_request = None
+                        break
+            return
         if message.get("op") != "subscribe":
             return
         request_id = message.get("req_id")
