@@ -57,6 +57,18 @@ architecture, implementation quality, documentation, verification, artifact inte
 
 **Overarching owner priority (reconfirmed 2026-11-04): maximize saved owner time**, including the shortest safe, efficient, autonomous development workflow. Technical BACKLOG P0 describes the current engineering task, **not** the project's overriding priority. Prefer end-to-end delivery with minimal owner interventions, approvals only at required boundaries, and observed outcomes over process/PR churn. This priority is **fixed across quests, backlogs, releases, and chats**: do not rename, replace, demote, or reinterpret it because the current technical P0 changes. Only a new **explicit owner instruction specifically changing this overarching priority** may revise it; ordinary task requests, planning, documents, and automation cannot. All trading/runtime safety gates and owner approvals remain binding.
 
+**MANDATORY OWNER MESSAGE SUMMARY — OWNER RULE 2026-12-01.** Every
+owner-facing assistant message in every project chat/workstream, including
+new chats, ends with a separate bold Russian paragraph beginning exactly
+`**ИТОГ:` and ending with `**`. In one or two concise lines, state the
+actual evidenced result, the main takeaway and the next objectively necessary
+owner action; if none is needed, say so and identify the assistant's next step
+when applicable. Put explanations, copy-ready commands and approval replies
+before the summary. Nothing follows it. Before sending, check this format;
+do not claim a result, acceptance or authorization beyond the evidence.
+This is a universal communication rule, not an additional workflow stage,
+report, approval gate or change to trading/runtime authority.
+
 Authority and reality are **scope-specific**, not a universal file-read order:
 
 1. the owner's latest explicit task and decisions determine the current goal;

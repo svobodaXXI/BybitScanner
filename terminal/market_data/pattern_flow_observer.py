@@ -31,6 +31,9 @@ from terminal.market_data.pattern_flow_shadow_evidence import window_digest
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.private_box_host_evidence import inspect_private_box_receipts
 from terminal.market_data.impulse_producer import certified_snapshot
+from terminal.market_data.passive_box_replay import (
+    BoxL200PrintJoin, L200BookCursor, join_box_l200_certified_prints,
+)
 from terminal.persistence.sqlite_store import SQLiteStore
 
 
@@ -342,9 +345,13 @@ class PatternFlowObserver:
         # Capture-only and legacy source-only modes retain their old ordering.
         self._prioritize_early_wedge = not capture_only and impulse_early_paper_enabled()
         self._capture_host_key: tuple | None = None
+        # One optional Box observation; never part of the legacy entry receipt.
+        self._box_l200: tuple | None = None
+        self._box_cursor: tuple | None = None
 
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
+        self._clear_box_cursor()
         if self._capture_only:
             end = getattr(self._hub, "end_protected_research_capture", None)
             if end is not None:
@@ -353,7 +360,7 @@ class PatternFlowObserver:
         if release is not None:
             release(symbol)
 
-    def _sync_flow_probe(self, candidates: tuple) -> None:
+    def _sync_flow_probe(self, candidates: tuple) -> tuple | None:
         """Warm one APPROVED candidate, including before its first retest.
 
         Source warming alone grants no flow proof or order authority. When
@@ -489,7 +496,13 @@ class PatternFlowObserver:
                             # Optional L2 failure must not block trading flow.
                             pass
                 if not self._capture_only:
-                    self._observe_selected_box(chosen, context)
+                    selected = self._observe_selected_box(chosen, context)
+                    if selected is None and getattr(context, "rolling_book", False):
+                        # A same-symbol non-Box host cannot inherit this
+                        # optional rolling mode; do not subscribe a new topic.
+                        self._hub.promote_flow_research_book(context)
+                    return selected
+        return None
 
     def _box_capture_target(self, record) -> Path | None:
         """Bounded private archive; preserve the legacy first sample unchanged.
@@ -541,7 +554,7 @@ class PatternFlowObserver:
         seen, free = self._box_archive_index
         return free[0] if free and candidate_id not in seen else None
 
-    def _observe_selected_box(self, chosen, context) -> None:
+    def _observe_selected_box(self, chosen, context) -> tuple | None:
         """Research may promote only the selected, already-owned passive lease."""
         if (self._box_capture_path is None
                 or chosen.status != "APPROVED"
@@ -549,8 +562,8 @@ class PatternFlowObserver:
                 or (chosen.robot_state or {}).get("phase") != "BOX_ENTRY_READY"):
             return
         try:
-            if self._box_capture_target(chosen) is None:
-                return
+            # The existing Box research opt-in bounds source warming, not
+            # the number of files left in its immutable archive.
             for host, epoch in read_box_capture_hosts(
                     self._db_path, self._clock(), candidate_id=chosen.candidate_id):
                 if (host.candidate_id == chosen.candidate_id
@@ -558,12 +571,155 @@ class PatternFlowObserver:
                         and host.state_revision == chosen.state_revision
                         and host.updated_at_ms == chosen.updated_at_ms
                         and host.snapshot_sha256 == chosen.snapshot_sha256):
-                    if self._hub.promote_flow_research_book(context):
+                    if self._hub.promote_flow_research_book(context, rolling=True):
                         self._save_box_capture(host, epoch, context)
-                    return
+                        return host, epoch, context
+                    return None
         except Exception:
             # An optional research failure must not interrupt trading flow.
             return
+
+    def _clear_box_cursor(self) -> None:
+        self._box_cursor = None
+        with self._lock:
+            self._box_l200 = None
+
+    def _advance_box_cursor(self, selected, detached, *, decision: int) -> L200BookCursor | None:
+        """Observer-thread checkpoint; raw ingress remains a bounded deque."""
+        if selected is None or detached is None:
+            self._clear_box_cursor()
+            return None
+        host, epoch, context = selected
+        try:
+            tape = detached["tape"]
+            frames = detached["book_frames"]
+            acks = detached["subscription_acks"]
+            generation, book_epoch = tape["generation"], detached["book_epoch"]
+            symbol = host.symbol.value
+            if (tape["symbol"] != symbol or tape["invalid_frames"] != 0
+                    or type(generation) is not int or type(book_epoch) is not int
+                    or not frames):
+                self._clear_box_cursor()
+                return None
+            for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
+                ack = acks[topic]
+                if (ack["generation"] != generation
+                        or type(ack["received_at_ms"]) is not int):
+                    self._clear_box_cursor()
+                    return None
+            key = (host.candidate_id, host.state_revision, host.snapshot_sha256,
+                   host.updated_at_ms, epoch, generation, book_epoch, acks)
+            cached = self._box_cursor
+            if cached is None or cached[0] != key or cached[1] is not context:
+                self._clear_box_cursor()
+                cursor = L200BookCursor(symbol, generation, host.updated_at_ms,
+                                       epoch=book_epoch)
+                self._box_cursor = key, context, cursor
+            else:
+                cursor = cached[2]
+            if (not cursor.advance(frames, decision=decision)
+                    or cursor.anchor is None
+                    or any(ack["received_at_ms"] > cursor.anchor[0] for ack in acks.values())):
+                self._clear_box_cursor()
+                return None
+            return cursor
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+            self._clear_box_cursor()
+            return None
+
+    def _observe_box_join(self, selected, record, before, recent, previous, current,
+                          *, closed: int, decision: int) -> None:
+        """Use the already selected lease and same REST responses; no extra polling."""
+        if selected is None:
+            return
+        host, epoch, context = selected
+        try:
+            if (host.candidate_id != record.candidate_id
+                    or host.state_revision != record.state_revision
+                    or host.snapshot_sha256 != record.snapshot_sha256
+                    or host.updated_at_ms != record.updated_at_ms):
+                return
+            detached = self._hub.private_passive_wedge_snapshot(context)
+            if detached is None:
+                return
+            tape = detached["tape"]
+            if (tape["generation"] != before["generation"]
+                    or tape["invalid_frames"] != 0
+                    or tuple(p for p in tape["prints"] if p.timestamp_ms < closed)
+                    != tuple(p for p in before["prints"] if p.timestamp_ms < closed)):
+                return
+            decision = self._clock()
+            cursor = self._advance_box_cursor(selected, detached, decision=decision)
+            if cursor is None:
+                return
+            joined = join_box_l200_certified_prints(
+                record, detached, None, recent, previous, current,
+                closed_at_ms=closed, decision_ms=decision, cursor=cursor,
+            )
+            if joined is None or self._stop.is_set():
+                return
+            # Exact durable host + READY epoch after the calculation.
+            if not any(
+                ready == epoch and item.candidate_id == host.candidate_id
+                and item.state_revision == host.state_revision
+                and item.updated_at_ms == host.updated_at_ms
+                and item.snapshot_sha256 == host.snapshot_sha256
+                for item, ready in read_box_capture_hosts(
+                    self._db_path, self._clock(), candidate_id=host.candidate_id)
+            ):
+                return
+            latest = self._hub.private_passive_wedge_snapshot(context)
+            if (latest is None or latest["tape"]["generation"] != tape["generation"]
+                    or latest["tape"]["invalid_frames"] != 0
+                    or latest["subscription_acks"] != detached["subscription_acks"]
+                    or latest["book_epoch"] != detached["book_epoch"]
+                    or not any(row is cursor.last for row in latest["book_frames"])
+                    or tuple(p for p in latest["tape"]["prints"] if p.timestamp_ms < closed)
+                    != tuple(p for p in tape["prints"] if p.timestamp_ms < closed)):
+                return
+            with self._lock:
+                self._box_l200 = (joined, context, cursor.last, detached["book_epoch"],
+                                  detached["subscription_acks"], host.updated_at_ms,
+                                  tuple(p for p in tape["prints"]
+                                        if joined.closed_at_ms - 120_000 <= p.timestamp_ms < closed))
+            LOGGER.info("ROBOT_BOX_L200_JOIN status=OBSERVED_UNATTESTED")
+        except Exception:
+            # Optional evidence never interrupts the original certified flow.
+            return
+
+    def get_box_l200(self, record) -> BoxL200PrintJoin | None:
+        """Bounded descriptive observation; not an entry authorization."""
+        with self._lock:
+            cached = self._box_l200
+        if cached is None or self._stop.is_set():
+            return None
+        joined, context, witness, book_epoch, acks, updated, certified_prints = cached
+        bound = joined.absorption
+        try:
+            scope = existing_pattern_entry_scope(record)
+            now = self._clock()
+            if (scope is None or scope.pattern != "IKIGAI_BOX"
+                    or record.trading_account_id.value != "paper"
+                    or scope.candidate_id != bound.candidate_id
+                    or scope.state_revision != bound.state_revision
+                    or scope.symbol != bound.symbol or scope.direction != bound.observation.direction
+                    or record.updated_at_ms != updated
+                    or record.snapshot_sha256 != bound.snapshot_sha256
+                    or not bound.available_at_ms <= now <= joined.closed_at_ms + 120_000):
+                return None
+            current = self._hub.private_passive_wedge_snapshot(context)
+            if (current is None or current["tape"]["generation"] != bound.generation
+                    or current["tape"]["invalid_frames"] != 0
+                    or current["subscription_acks"] != acks
+                    or current["book_epoch"] != book_epoch
+                    or not any(row is witness for row in current["book_frames"])
+                    or tuple(p for p in current["tape"]["prints"]
+                             if joined.closed_at_ms - 120_000 <= p.timestamp_ms < joined.closed_at_ms)
+                    != certified_prints):
+                return None
+            return joined
+        except Exception:
+            return None
 
     @staticmethod
     def _passive_receipt(symbol: str, snapshot: dict | None, *,
@@ -1071,7 +1227,17 @@ class PatternFlowObserver:
             return 0
 
         candidates = tuple(self._get_candidates())
-        self._sync_flow_probe(candidates)
+        selected_box = self._sync_flow_probe(candidates)
+        # Keep the cursor warm even when the once-per-M1 REST attempt has
+        # already happened. No added REST requests or owner-thread work.
+        if selected_box is not None:
+            try:
+                detached = self._hub.private_passive_wedge_snapshot(selected_box[2])
+                self._advance_box_cursor(selected_box, detached, decision=self._clock())
+            except Exception:
+                self._clear_box_cursor()
+        else:
+            self._clear_box_cursor()
         list_contexts = getattr(
             self._hub, "list_flow_contexts", self._hub.list_contexts,
         )
@@ -1164,6 +1330,8 @@ class PatternFlowObserver:
                         or original != observed):
                     outcome("SOURCE_CHANGED_DURING_CERTIFICATION")
                     continue
+                self._observe_box_join(selected_box, record, before, recent, previous, current,
+                                       closed=closed, decision=decision)
                 # OPEN Wedge needs certified FADING facts, not a fresh
                 # standalone acceleration/entry signal.
                 open_wedge = _open_wedge_flow_scope(record)

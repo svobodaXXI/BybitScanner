@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from terminal.diary.campaign_lineage import (
     CampaignLineageUnproven, prove_robot_campaign_episodes,
-    project_selected_paper_campaign,
+    project_selected_paper_campaign, project_selected_campaign_context,
 )
 from terminal.diary.models import (
     AllocationRole, DiaryEnvironment, ExecutionAllocation,
@@ -369,4 +369,22 @@ def test_campaign_sqlite_reader_uses_actual_production_table_definitions(tmp_pat
     assert len(response["trade_episodes"]) == 2
     assert response["trade_episodes"][0]["execution_allocations"][0]["order_id"] == "entry-1"
     assert response["trade_episodes"][1]["execution_allocations"][-1]["order_id"] == "exit-2"
+    selected = response["trade_episodes"][1]
+    projection = {**selected, "account_id": "paper", "owner": "ROBOT",
+                  "cohort": "ROBOT", "source_revision": 5,
+                  "symbol": "BTCUSDT", "side": "LONG"}
+    context = project_selected_campaign_context(snapshot, projection)
+    assert context["exit_trigger_price"] == "99"
+    assert context["exit_execution_id"] == "close-2"
+    # Missing/invalid optional price must never destroy proven exit identity.
+    from dataclasses import replace
+    for invalid in ("0", "NaN", None):
+        rows = tuple({**row, "trigger_price": invalid}
+                     for row in snapshot.campaign_evidence["obligations"])
+        changed = replace(snapshot, campaign_evidence={
+            **snapshot.campaign_evidence, "obligations": rows,
+        })
+        context = project_selected_campaign_context(changed, projection)
+        assert context["exit_execution_id"] == "close-2"
+        assert "exit_trigger_price" not in context
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before

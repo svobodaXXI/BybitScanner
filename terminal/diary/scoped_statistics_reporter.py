@@ -182,7 +182,8 @@ def load_paper_source_snapshot(
                               FROM robot_trades WHERE trading_account_id=?""",
                 "entry_ownership": """SELECT trading_account_id,candidate_id,order_id,role
                                         FROM box_order_ownership WHERE trading_account_id=?""",
-                "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id
+                "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id,
+                                        symbol,trigger_price
                                    FROM paper_protection_obligations WHERE trading_account_id=?""",
             }
             try:
