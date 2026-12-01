@@ -6968,10 +6968,11 @@ class SQLiteStore:
                  _optional_decimal_value(fees_costs_usdt), updated_at_ms, trade_id),
             )
             # Keep the frozen source identity after a newly committed PAPER
-            # Wedge STOP. The marker is observation only, never reentry authority.
+            # Wedge STOP or CATAPULT_FULL. Observation is not reentry authority.
             # No network, geometry calculation or second transaction here.
             cursor = None
-            if (exit_reason == "STOP" and record.trading_account_id.value == "paper"
+            if (exit_reason in ("STOP", "CATAPULT_FULL")
+                    and record.trading_account_id.value == "paper"
                     and record.pattern in ("Falling Wedge", "Rising Wedge")):
                 cursor = self._connection.execute(
                     """UPDATE robot_candidates
@@ -6980,7 +6981,8 @@ class SQLiteStore:
                            robot_state_json=json_set(robot_state_json, '$.wedge_monitoring',
                                json_object('version', 1, 'status', 'PENDING',
                                    'snapshot_sha256', snapshot_sha256,
-                                   'stop_trade_id', ?, 'stop_exit_time_ms', ?))
+                                   'closed_trade_id', ?, 'closed_exit_time_ms', ?,
+                                   'closed_exit_reason', ?))
                        WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?
                          AND trading_account_id='paper'
                          AND json_extract(signal_snapshot_json, '$.pattern')=?
@@ -6988,8 +6990,8 @@ class SQLiteStore:
                          AND json_type(signal_snapshot_json, '$.scanner_geometry_cursor')='object'
                          AND json_type(robot_state_json)='object'
                          AND json_type(robot_state_json, '$.wedge_monitoring') IS NULL""",
-                    (updated_at_ms, record.trade_id, exit_time_ms, record.candidate_id,
-                     updated_at_ms, record.pattern),
+                    (updated_at_ms, record.trade_id, exit_time_ms, exit_reason,
+                     record.candidate_id, updated_at_ms, record.pattern),
                 )
             if cursor is None or cursor.rowcount != 1:
                 cursor = self._connection.execute(

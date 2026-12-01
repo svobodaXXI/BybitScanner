@@ -584,20 +584,37 @@ class RobotBreakoutMonitor:
             return False
         if record.status == "EXPIRED":
             if (state.get("phase") != robot_state_machine.PHASE_EXPIRED_AT_APEX
-                    or "stop_trade_id" in marker):
+                    or any(key in marker for key in (
+                        "closed_trade_id", "closed_exit_time_ms", "closed_exit_reason",
+                    ))):
                 return False
         else:
-            trade_id = marker.get("stop_trade_id")
-            if not isinstance(trade_id, str) or not trade_id:
+            trade_id = marker.get("closed_trade_id")
+            exit_reason = marker.get("closed_exit_reason")
+            if (not isinstance(trade_id, str) or not trade_id
+                    or exit_reason not in ("STOP", "CATAPULT_FULL")):
                 return False
             trade = store.get_robot_trade(trade_id)
             if (trade is None or trade.candidate_id != record.candidate_id
                     or trade.trading_account_id != self._account_id
                     or trade.symbol != record.symbol
                     or trade.pattern != record.signal_snapshot.get("pattern")
-                    or trade.exit_reason != "STOP" or trade.exit_time_ms is None
-                    or trade.exit_time_ms != marker.get("stop_exit_time_ms")):
+                    or trade.exit_reason != exit_reason or trade.exit_time_ms is None
+                    or trade.exit_time_ms != marker.get("closed_exit_time_ms")):
                 return False
+            if exit_reason == "CATAPULT_FULL":
+                from terminal.application.robot_manual_close_proof import (
+                    load_historical_robot_catapult_close,
+                )
+
+                # Reuse the canonical settled execution proof from #1518.
+                # A terminal reason string alone is not a closure attestation.
+                try:
+                    proof = load_historical_robot_catapult_close(store, trade_id)
+                except Exception:
+                    return False
+                if proof is None:
+                    return False
         previous = marker.get("last_proven_index")
         try:
             # Validate the persisted checkpoint before requesting evidence.

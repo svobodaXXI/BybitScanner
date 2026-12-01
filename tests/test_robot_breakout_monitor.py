@@ -3220,8 +3220,9 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         _, take_closed = self._close_x2_wedge("taken", "TAKE")
         self.assertEqual(closed.status, "CLOSED")
         marker = closed.robot_state["wedge_monitoring"]
-        self.assertEqual(marker["stop_trade_id"], trade.trade_id)
-        self.assertEqual(marker["stop_exit_time_ms"], trade.exit_time_ms)
+        self.assertEqual(marker["closed_trade_id"], trade.trade_id)
+        self.assertEqual(marker["closed_exit_time_ms"], trade.exit_time_ms)
+        self.assertEqual(marker["closed_exit_reason"], "STOP")
         self.assertEqual(marker["snapshot_sha256"], closed.snapshot_sha256)
         self.assertNotIn("wedge_monitoring", take_closed.robot_state)
         self.assertEqual(self.store.load_robot_candidates_by_status(
@@ -3241,6 +3242,38 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(self.store.get_robot_candidate(take_closed.candidate_id), take_closed)
         self.assertFalse(self.monitor._observe_one_expired_wedge())
         self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.executor.market_calls, [])
+        self.assertEqual(self.executor.protection_calls, [])
+
+    def test_x2_retains_catapult_only_with_canonical_historical_close_proof(self):
+        trade, closed = self._close_x2_wedge("catapulted", "CATAPULT_FULL")
+        marker = closed.robot_state["wedge_monitoring"]
+        self.assertEqual(marker["closed_trade_id"], trade.trade_id)
+        self.assertEqual(marker["closed_exit_reason"], "CATAPULT_FULL")
+        fetch = Mock(return_value=tuple(self._x2_observation_bar(
+            i, high=120 if i == 105 else 101,
+        ) for i in range(101, 107)))
+        self.monitor._get_wedge_observation_candles = fetch
+        # The isolated closure fixture deliberately lacks a real filled
+        # catapult command. It must not be sufficient for observation.
+        self.assertFalse(self.monitor._observe_one_expired_wedge())
+        fetch.assert_not_called()
+        self.assertEqual(self.store.get_robot_candidate(closed.candidate_id), closed)
+        from terminal.application.robot_manual_close_proof import RobotManualCloseEvidence
+        with patch(
+            "terminal.application.robot_manual_close_proof.load_historical_robot_catapult_close",
+            return_value=RobotManualCloseEvidence(
+                trade.exit_time_ms, trade.exit_price, trade.realized_pnl_usdt,
+                trade.realized_pnl_pct, trade.fees_costs_usdt,
+            ),
+        ) as proof:
+            self.assertTrue(self.monitor._observe_one_expired_wedge())
+            proof.assert_called_once_with(self.monitor._store(), trade.trade_id)
+        final = self.store.get_robot_candidate(closed.candidate_id)
+        self.assertEqual(final.status, "CLOSED")
+        self.assertEqual(final.robot_state["wedge_monitoring"]["end_reason"], "WEDGE_POTENTIAL_REACHED")
+        self.assertEqual(self.store.get_robot_trade(trade.trade_id), trade)
         self.assertEqual(self.executor.limit_calls, [])
         self.assertEqual(self.executor.market_calls, [])
         self.assertEqual(self.executor.protection_calls, [])
