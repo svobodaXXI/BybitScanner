@@ -629,6 +629,12 @@ def _triangle_recent_symbol(record, direction, decision_ms):
         return None
 
 
+def triangle_recent_directions(record, *, decision_ms):
+    """Eligible observation directions only, not a directional entry permit."""
+    return tuple(direction for direction in ("LONG", "SHORT")
+                 if _triangle_recent_symbol(record, direction, decision_ms) is not None)
+
+
 def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
     """Select an exact short past interval without requiring an M1 close."""
     symbol = _triangle_recent_symbol(record, direction, decision_ms)
