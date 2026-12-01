@@ -868,6 +868,11 @@ class ObserverTests(unittest.TestCase):
             "upper_line": {"slope": -1.0, "intercept": 202.0},
             "lower_line": {"slope": 1.0, "intercept": -2.0},
             "apex": {"index": 102, "price": 100.0, "valid_intersection": True},
+            "pair_metrics": {"reference_price": "100", "start_width": "10"},
+            "touches": {
+                "lower_touch_points": [{"index": 99, "price": "99", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
+            },
         }
         source_ms = 1_500_000
         record.signal_snapshot = {
@@ -918,6 +923,44 @@ class ObserverTests(unittest.TestCase):
                 self.assertFalse(results[0].trading_authorized)
                 self.assertEqual(notifications, [(record.candidate_id, 2)])
                 self.assertEqual(len(rest.requests), 1)
+                # Same real geometry + exact observed flow + independent
+                # executable READY book, no candle-derived direction.
+                from robot_entry_limit import (
+                    build_triangle_impulse_limit_research, RobotEntryLimitError,
+                )
+                from terminal.domain.models import Price, Quantity, Symbol, OrderSide
+                from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+                book = NormalizedOrderBook(
+                    symbol=Symbol(record.symbol.value),
+                    bids=(PriceLevel(Price(Decimal("101.5")), Quantity(Decimal("10"))),),
+                    asks=(PriceLevel(Price(Decimal("102")), Quantity(Decimal("10"))),),
+                    health=BookHealth.READY, received_at_ms=now, available_depth=1,
+                )
+                def quote(receipt=results[0], executable=book, clock=now):
+                    return build_triangle_impulse_limit_research(
+                        record, receipt, executable, tick_size=Decimal("0.01"), now_ms=clock)
+                plan = quote()
+                self.assertEqual(plan.request.side, OrderSide.BUY)
+                self.assertEqual(plan.quoted_price, Decimal("102"))
+                self.assertEqual(plan.stop_price, Decimal("100.47"))
+                self.assertEqual(plan.take_price, Decimal("109"))
+                self.assertFalse(plan.trading_authorized)
+                self.assertIsNone(record.robot_state["direction"])
+                self.assertEqual(plan.request.client_action_id, quote().request.client_action_id)
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(replace(results[0], boundary_crossing=None))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(replace(results[0], state_revision=record.state_revision+1))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(executable=replace(book, bids=(
+                        PriceLevel(Price(Decimal("100")), Quantity(Decimal("10"))),)))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(executable=replace(book, health=BookHealth.STALE))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(clock=window[1]+5001)
+                with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "100"}):
+                    with self.assertRaises(RobotEntryLimitError):
+                        quote()
                 self.assertFalse(observer.recent_once())
                 self.assertEqual(len(rest.requests), 1)
                 snapshots[0] = {**detached, "book_epoch": 2}
