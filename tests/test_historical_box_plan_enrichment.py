@@ -238,7 +238,8 @@ class RobotExitActionEnrichmentTests(unittest.TestCase):
             {"execution_id": "entry", "order_id": "entry-order",
              "controller": "ROBOT", "allocation_role": "OPEN", "allocated_quantity": "2"},
             {"execution_id": "partial", "order_id": "partial-order",
-             "controller": "ROBOT", "allocation_role": "REDUCE", "allocated_quantity": "1"},
+             "controller": "ROBOT", "allocation_role": "REDUCE", "allocated_quantity": "1",
+             "occurred_at_ms": 1500},
             {"execution_id": "exit", "order_id": "exit-order",
              "controller": "ROBOT", "allocation_role": "CLOSE", "allocated_quantity": "1"},
         ]
@@ -279,3 +280,28 @@ class RobotExitActionEnrichmentTests(unittest.TestCase):
                 store_episode(archive, json.dumps(changed).encode(),
                               trusted_exit_action_enrichment=True)
             self.assertEqual(recover_release_episode(here, eid), enriched)
+            stop = dict(new, source_revision=7, robot_breakeven_stop={
+                "action_id": "robot-be-stop-" + "a" * 32,
+                "partial_execution_id": "partial", "occurred_at_ms": 1600,
+                "previous_stop": "98", "stop_price": "100",
+            })
+            for patch in ({"occurred_at_ms": 1499}, {"occurred_at_ms": 2001},
+                          {"partial_execution_id": "exit"}, {"stop_price": "97"}):
+                bad = deepcopy(stop)
+                bad["robot_breakeven_stop"].update(patch)
+                with self.assertRaises(LocalEpisodeConflict):
+                    store_episode(archive, json.dumps(bad).encode(),
+                                  trusted_exit_action_enrichment=True)
+            stop_raw = json.dumps(stop).encode()
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(archive, stop_raw)
+            store_episode(archive, stop_raw, trusted_exit_action_enrichment=True)
+            self.assertEqual((archive / (eid + ".json")).read_bytes(), raw)
+            self.assertEqual((archive / (eid + ".exit-actions.json")).read_bytes(), enriched)
+            self.assertEqual(recover_release_episode(here, eid), stop_raw)
+            changed = deepcopy(stop)
+            changed["robot_breakeven_stop"]["stop_price"] = "101"
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(archive, json.dumps(changed).encode(),
+                              trusted_exit_action_enrichment=True)
+            self.assertEqual(recover_release_episode(here, eid), stop_raw)
