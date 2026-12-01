@@ -63,10 +63,18 @@ def load_manual_main_policy(path: Path | None = None, *, uid: int = 0) -> tuple[
                 raw = stream.read(4097)
         finally:
             os.close(directory)
-        if len(raw) > 4096:
-            raise ManualMainPolicyError("main_policy_size_invalid")
+    except OSError as exc:
+        raise ManualMainPolicyError("main_policy_unreadable") from exc
+    return parse_manual_main_policy(raw)
+
+
+def parse_manual_main_policy(raw: bytes) -> tuple[bool, Decimal]:
+    """The same strict schema for the protected writer and runtime loader."""
+    if len(raw) > 4096:
+        raise ManualMainPolicyError("main_policy_size_invalid")
+    try:
         policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
-    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ManualMainPolicyError("main_policy_unreadable") from exc
     if (not isinstance(policy, dict)
             or set(policy) != {"version", "enabled", "max_order_usdt"}
