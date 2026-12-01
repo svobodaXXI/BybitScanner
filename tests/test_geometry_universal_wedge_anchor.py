@@ -303,20 +303,15 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                     incomplete = sequence(151, ls=ls)
                 self.assertIsNone(incomplete["countertrend_start_witness"])
 
-    def test_apex_cap_sensitivity_on_frozen_controls(self):
-        # Offline counterfactual only, not a production policy change.
-        # Remove ONLY the distance cap for converging wedges; leave the
-        # relative-slope, compression, touch, locality, anchor and other
-        # gates untouched. Keep the red native SOXX acceptance below.
+    def test_apex_cap_change_preserves_frozen_controls(self):
+        # Compare the actual revised pipeline with the former distance cap.
+        # No mock of the new admission or selection behavior.
         import importlib
         from unittest.mock import patch
         from wedge.detector import detect_structure
         module = importlib.import_module("geometry.validation.geometry")
         native_quality = module.evaluate_apex_quality
-        def counterfactual(upper, lower, apex, start, end):
-            us, ls = upper["slope"], lower["slope"]
-            if us < ls and ((0 < us and 0 < ls) or (us < 0 and ls < 0)):
-                return native_quality(upper, lower, apex, start, end, max_ratio=float("inf"))
+        def former_quality(upper, lower, apex, start, end, **kwargs):
             return native_quality(upper, lower, apex, start, end)
         def identity(geometry, frame):
             if geometry is None:
@@ -337,18 +332,50 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                 columns=["time","open","high","low","close","volume"])
         for name, frame in frames.items():
             hs, ls = find_pivots(frame.copy())
-            baseline = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
-            with patch.object(module, "evaluate_apex_quality", side_effect=counterfactual):
-                variant = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
+            with patch.object(module, "evaluate_apex_quality", side_effect=former_quality):
+                baseline = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
+            variant = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
             print("APEX_CAP_SENSITIVITY", json.dumps(dict(
                 symbol=name, baseline=identity(baseline,frame),
                 variant=identity(variant,frame)), default=str, sort_keys=True))
-        # The independent almost-parallel gate MUST still fail even when
-        # the distance cap is disabled.
-        almost_parallel = counterfactual(
-            {"slope":1.0}, {"slope":1.01}, {"index":500}, 0, 100)
-        self.assertFalse(almost_parallel["valid"])
-        self.assertEqual(almost_parallel["reason"], "Trendlines almost parallel")
+            if name == "SOXX":
+                self.assertIsNone(baseline)
+                self.assertIsNotNone(variant)
+                self.assertEqual(identity(variant,frame)["anchors"], [159,189,155,194])
+                self.assertTrue(identity(variant,frame)["detected"])
+            else:
+                self.assertEqual(identity(baseline,frame), identity(variant,frame), name)
+                if name != "PONS":
+                    self.assertIsNone(variant, name)
+                else:
+                    self.assertEqual(identity(variant,frame)["anchors"], [143,167,145,186])
+
+    def test_apex_policy_preserves_independent_shape_gates(self):
+        from geometry.validation import validate_geometry
+        from geometry.apex import calculate_apex
+        from geometry.compression import calculate_compression
+        def validate(us, ls, width):
+            upper = {"slope":us, "intercept":100+width}
+            lower = {"slope":ls, "intercept":100.}
+            return validate_geometry(upper, lower, calculate_apex(upper,lower),
+                calculate_compression(upper,lower,0,100),
+                {"upper_touches":2,"lower_touches":2}, 0, 100)
+        # 10% compression with nearly parallel slopes still fails.
+        parallel = validate(1.,1.01,10.)
+        self.assertFalse(parallel["checks"]["apex_quality"]["valid"])
+        self.assertEqual(parallel["checks"]["apex_quality"]["reason"],
+                         "Trendlines almost parallel")
+        self.assertFalse(parallel["valid"])
+        # A converging wedge with <5% compression is still rejected.
+        shallow = validate(1.,1.1,300.)
+        self.assertFalse(shallow["checks"]["compression"]["valid"])
+        self.assertFalse(shallow["valid"])
+        # The existing distance cap for triangles is untouched.
+        triangle = validate(-.1,.1,100.)
+        self.assertFalse(triangle["checks"]["apex_quality"]["valid"])
+        self.assertEqual(triangle["checks"]["apex_quality"]["reason"],
+                         "Apex extension too large")
+        self.assertFalse(triangle["valid"])
 
     def test_native_soxx_selects_corrected_initial_anchors(self):
         # A/B acceptance alone does not establish native candidate generation
@@ -379,7 +406,7 @@ class CountertrendStartOwnerTest(unittest.TestCase):
             winner.lower_line["anchor_index"],winner.lower_line["second_index"]]
         print("SOXX_NATIVE", dict(expected=expected, observed=actual, traces=traces))
         self.assertIsNotNone(actual)
-        self.assertEqual((actual[0], actual[2]), (expected[0], expected[2]))
+        self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":
