@@ -1091,6 +1091,18 @@ further patches. For actual host entrypoints or runtime effects, use
 use `10-harness-and-publication.md`. Follow only applicable branches; these
 links add no approval or procedure beyond the owning rule.
 
+### Operational PAPER wiring from development — OWNER RULE 2026-12-01
+
+For an authorized operational PAPER mechanism, include its canonical startup/composition wiring, exact intended
+configuration and prerequisites in the original implementation scope; preserve existing settings and explicit
+disablement. Validate the applicable ordinary startup/configuration path and effective behavior, not just an
+isolated helper. A research-only or staged component must be identified as such, not presented as an operational
+mechanism. The same PR/task must carry the release delta and actual-function verification plan to MONOLITH under
+the [approved PAPER release rule](../GITHUB_FIRST_WORKFLOW.md#approved-paper-release-includes-activation--owner-rule-2026-12-01).
+Do not create a separate activation task or request consent twice for the same approved operational release.
+Missing safety or source prerequisites remain fail-closed; do not enable unrelated functions, relax protections,
+change risk or extend PAPER/LIVE authority. No additional approval gate or duplicate test pipeline is introduced.
+
 ## 6.1 OBJECTIVELY_NECESSARY_TESTING_RULE
 
 Do not create synthetic/fake UI tests for behavior the user can immediately and reliably verify in the real UI.
