@@ -537,6 +537,10 @@ def _boot_registration(*, run: Callable, installed: Path, uid: int) -> str:
     state = _command(["systemctl", "show", UNIT, "--property=UnitFileState",
                       "--value", "--no-pager"], run=run).strip()
     link = installed.parent / "multi-user.target.wants" / UNIT
+    if os.path.lexists(link.parent):
+        parent = link.parent.lstat()
+        _require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == uid
+                 and not parent.st_mode & 0o022, "main_gateway_boot_link_untrusted")
     if state == "disabled":
         _require(not os.path.lexists(link), "main_gateway_boot_link_conflict")
         return state
@@ -549,7 +553,7 @@ def _boot_registration(*, run: Callable, installed: Path, uid: int) -> str:
                  and stat.S_ISLNK(info.st_mode) and info.st_uid == uid
                  and link.resolve(strict=True) == installed.resolve(strict=True),
                  "main_gateway_boot_link_untrusted")
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise MainGatewayBlocked("main_gateway_boot_link_unproven") from exc
     return state
 
