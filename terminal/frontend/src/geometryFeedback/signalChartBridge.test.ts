@@ -36,6 +36,22 @@ describe("historical editor viewport", () => {
     expect(range!.to).toBeGreaterThan(referenceDrawings[0].anchors[1].logical);
   });
 
+  it("includes the full retained history before and after the original MIRROR anchor", () => {
+    const history = Array.from({ length: 120 }, (_, i) => ({
+      ...candles[0], time: new Date(Date.parse(candles[0].time) + i * 300_000).toISOString(),
+    }));
+    const anchorAt = Date.parse(history[101].time);
+    const { referenceDrawings } = projectSignalGeometry([{
+      id: "mirror", type: "horizontal-ray", anchors: [{ bar_open_time_ms: anchorAt, price: 12 }],
+    }], history);
+    expect(initialSourceGeometryRange(referenceDrawings)).toEqual({ from: 89, to: 113 });
+    const full = initialSourceGeometryRange(referenceDrawings, history.length);
+    expect(full!.from).toBeLessThanOrEqual(0);
+    expect(full!.to).toBeGreaterThanOrEqual(history.length - 1);
+    expect(referenceDrawings[0].anchors[0].logical).toBe(101);
+    expect(initialSourceGeometryRange(referenceDrawings, 101)).toBeNull();
+  });
+
   it("does not override the chart viewport without anchored source evidence", () => {
     expect(initialSourceGeometryRange([])).toBeNull();
   });

@@ -434,6 +434,15 @@ export function ChartPanel({
     setSelectedId(null);
   };
 
+  const showFrozenHistory = () => {
+    const chart = chartRef.current;
+    const range = initialSourceGeometryRange(referenceDrawings, candles.length);
+    if (!chart || !range) return;
+    followLatestRef.current = false;
+    chart.timeScale().setVisibleLogicalRange(range);
+    chart.priceScale("right").setAutoScale(true);
+  };
+
   const switchSignalDrawingMode = () => {
     if (reviewPending || proposalPending) return;
     if (newSignalMode) {
@@ -467,6 +476,7 @@ export function ChartPanel({
       setDrawings(historyRef.current.current);
       setNewSignalMode(true);
       setTool("crosshair");
+      showFrozenHistory();
     }
     setSelectedId(null);
     setClearConfirmationOpen(false);
@@ -652,7 +662,7 @@ export function ChartPanel({
     const previousCount = previousEditorBars.current;
     previousEditorBars.current = candles.length;
     if (editorMode && signalIdentity && !initialSourceFrameApplied.current) {
-      const sourceRange = initialSourceGeometryRange(referenceDrawings);
+      const sourceRange = initialSourceGeometryRange(referenceDrawings, candles.length);
       if (sourceRange) {
         timeScale.setVisibleLogicalRange(sourceRange);
         followLatestRef.current = false;
@@ -1256,6 +1266,8 @@ export function ChartPanel({
             </div>
             {!ownerChartMode && (
               <div className="editor-bottom-actions">
+                <button type="button" disabled={candles.length < 2}
+                  onClick={showFrozenHistory}>Вся сохранённая история</button>
                 <button type="button" disabled={extensionPending || reviewPending || proposalPending || !onExtendEditorHistory}
                   onClick={() => {
                     if (!onExtendEditorHistory || extensionPending || reviewPending || proposalPending) return;

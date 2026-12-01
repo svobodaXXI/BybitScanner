@@ -160,11 +160,12 @@ export function projectVerifiedSignalOverlay(
 }
 
 
-/** Frame the original detector anchors when opening a historical Editor snapshot.
+/** Frame the whole retained frozen candle window as well as detector anchors.
  * The ordinary trading chart continues following the latest candle.
  */
 export function initialSourceGeometryRange(
   referenceDrawings: readonly DrawingObject[],
+  candleCount?: number,
 ): { from: number; to: number } | null {
   const logicals = referenceDrawings.flatMap((drawing) =>
     drawing.anchors.map((anchor) => anchor.logical));
@@ -173,7 +174,12 @@ export function initialSourceGeometryRange(
   const earliest = Math.min(...logicals);
   const latest = Math.max(...logicals);
   const margin = Math.max(12, Math.ceil((latest - earliest) * 0.2));
-  return { from: earliest - margin, to: latest + margin };
+  const sourceRange = { from: earliest - margin, to: latest + margin };
+  if (candleCount === undefined) return sourceRange;
+  if (!Number.isSafeInteger(candleCount) || candleCount < 2 || latest >= candleCount)
+    return null;
+  return { from: Math.min(-1, sourceRange.from),
+    to: Math.max(candleCount - 1 + 6, sourceRange.to) };
 }
 
 
