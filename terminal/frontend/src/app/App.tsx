@@ -1939,7 +1939,7 @@ export function App() {
           symbol={mode === "EDITOR" && frozenSignal ? launchLink?.symbol ?? market.book.symbol : market.book.symbol}
           timeframe={mode === "EDITOR" && frozenSignal ? launchLink?.timeframe ?? timeframe : timeframe}
           activeLimitOrders={
-            mode === "TERMINAL" && currentPaperState?.ok ? currentPaperState.active_limit_orders :
+            mode === "TERMINAL" ? activeLimitOrders :
             mode === "AUTOPILOT" && robotPosition && currentPaperState?.ok ? currentPaperState.active_limit_orders : []
           }
           pendingLimitDraft={mode !== "TERMINAL" ? null : limitDraftState.draft}
