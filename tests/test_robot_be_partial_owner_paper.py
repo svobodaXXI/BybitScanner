@@ -158,6 +158,60 @@ def _assert_synthetic_catapult_preview_then_explicit_owner_close(case, direction
                      Decimal("0"))
 
 
+def _assert_partial_then_close_all(case, direction, *, book, split=False):
+    """Actual serialized PAPER close of the proven remainder, not a mock fill."""
+    from dataclasses import replace
+    from unittest.mock import patch
+    from terminal.api.models import ClientActionId, CloseAllCommandRequest
+
+    runtime = case.runtime
+    trade = runtime.store.get_robot_trade(case.trade_id)
+    position = runtime.store.get_position_projection(case.key)
+    before = runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(len(before), 2)
+    case.assertLess(position.quantity.value, trade.entry_quantity)
+    protection = runtime.store.get_protection_projection(case.key)
+    case.assertEqual(protection.status, "confirmed_active")
+    instrument_provider = runtime._instrument_provider
+    instrument = instrument_provider(case.symbol.value)
+    max_qty = position.quantity.value
+    if split:
+        max_qty = (max_qty // (2 * instrument.quantity_step)) * instrument.quantity_step
+        case.assertGreater(max_qty, Decimal(0))
+    def bounded_instrument(symbol):
+        return replace(instrument_provider(symbol), max_market_order_quantity=max_qty)
+
+    request = CloseAllCommandRequest(ClientActionId("partial-then-close-all-" + direction.lower()))
+    evidence = {case.symbol.value: book}
+    # Instrument limit changes only inside this isolated fixture. The native
+    # Close All loop must use its normal chunking and protection ownership.
+    with patch.object(runtime, "_instrument_provider", side_effect=bounded_instrument):
+        result = runtime.robot_close_all(request, evidence=evidence)
+    case.assertEqual(len(result.results), 1)
+    case.assertEqual(result.results[0].status, CommandResultStatus.COMPLETED)
+    final = runtime.store.get_robot_trade(case.trade_id)
+    fills = runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(final.exit_reason, "MANUAL")
+    case.assertEqual(runtime.store.get_position_projection(case.key).quantity.value, Decimal(0))
+    case.assertGreater(len(fills), 3) if split else case.assertEqual(len(fills), 3)
+    case.assertEqual(sum((f.quantity.value for f in fills[1:]), Decimal(0)), trade.entry_quantity)
+    case.assertEqual(sum((f.quantity.value for f in fills[2:]), Decimal(0)), position.quantity.value)
+    sign = Decimal(1) if direction == "LONG" else Decimal(-1)
+    gross = sum((sign * f.quantity.value * (f.price.value - trade.average_entry)
+                 for f in fills[1:]), Decimal(0))
+    fees = sum((f.fee for f in fills), Decimal(0))
+    case.assertEqual(final.realized_pnl_usdt, gross)
+    case.assertEqual(final.fees_costs_usdt, fees)
+    case.assertEqual(final.realized_pnl_pct,
+                     (gross - fees) / (trade.entry_quantity * trade.average_entry) * 100)
+    case.assertEqual(final.exit_price,
+                     sum((f.quantity.value * f.price.value for f in fills[1:]), Decimal(0))
+                     / trade.entry_quantity)
+    case.assertEqual(runtime.store.get_position_projection(case.key).side.value, "Flat")
+    runtime.robot_close_all(request, evidence=evidence)
+    case.assertEqual(runtime.store.load_executions_for_symbol(case.account, case.symbol), fills)
+
+
 def _assert_paired_native_exit_economics(case, direction):
     """Same frozen synthetic lot; independent PAPER baseline STOP/TAKE vs exit.
 
@@ -829,6 +883,35 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         )
 
 
+    def test_long_partial_then_manual_close_all_accounts_whole_lot(self):
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id, book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+            worst_case_slippage_ticks=2,
+        ).status, CommandResultStatus.COMPLETED)
+        _assert_partial_then_close_all(
+            self, "LONG", book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+        )
+
+    def test_unknown_partial_blocks_manual_close_all_before_dispatch(self):
+        from unittest.mock import patch
+        from terminal.api.models import ClientActionId, CloseAllCommandRequest, CommandResult
+
+        unknown = CommandResult("unknown-partial", CommandResultStatus.UNKNOWN, "unknown",
+                                "unconfirmed", None, True)
+        with patch.object(self.runtime._robot_api, "full_close", return_value=unknown):
+            self.assertEqual(self.run_partial().status, CommandResultStatus.UNKNOWN)
+        with patch.object(self.runtime._robot_api, "full_close",
+                          side_effect=AssertionError("unproven residual")) as send:
+            response = self.runtime.robot_close_all(CloseAllCommandRequest(
+                ClientActionId("unknown-partial-close-all"),
+            ))
+            self.assertEqual(send.call_count, 0)
+        self.assertEqual(response.results[0].reason_code, "robot_close_work_inflight")
+        self.assertEqual(self.runtime.store.get_position_projection(self.key).quantity.value, self.initial)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+
     def test_partial_then_native_stop_closes_full_trade_with_all_fills_and_fees(self):
         """Authoritative STOP after a reduce-only partial must close only remaining lot.
 
@@ -1350,6 +1433,13 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
             self.candidate_id,
         ).robot_state["execution"]["wedge_be_partial_intent"]
         self.assertTrue(intent["reduce_only_required"])
+
+    def test_short_partial_then_manual_close_all_accounts_whole_lot(self):
+        self.assertEqual(self._partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id, book=self._book(), worst_case_slippage_ticks=2,
+        ).status, CommandResultStatus.COMPLETED)
+        _assert_partial_then_close_all(self, "SHORT", book=self._book())
 
     def test_short_partial_then_native_stop_accounts_all_fills_once(self):
         """Synthetic SHORT partial -> fee-aware STOP -> FLAT, canonical Diary PnL."""
