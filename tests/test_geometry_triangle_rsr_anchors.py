@@ -115,7 +115,7 @@ class RsrOwnerReferenceTest(unittest.TestCase):
 
 class RecoveredStructuralStartTest(unittest.TestCase):
     def test_owner_stonk_alternating_anchors_use_same_context_in_pair_gate(self):
-        from geometry.engine import _pivot_keys, _uses_recovered_start
+        from geometry.engine import _pivot_keys, _uses_recovered_start, _recovered_impulse_valid
         from geometry.trendline import fit_anchor_trendline
 
         # Exact confirmed raw pivot prices from owner-reviewed STONKUSDT
@@ -143,6 +143,7 @@ class RecoveredStructuralStartTest(unittest.TestCase):
         self.assertFalse(anchor_order_possible(upper, lower, gh, gl))
         self.assertTrue(_uses_recovered_start(upper, lower, global_keys, local_keys))
         self.assertTrue(anchor_order_possible(upper, lower, lh, ll))
+        self.assertTrue(_recovered_impulse_valid(upper, lower, lh, ll))
         metrics = calculate_pair_metrics({"line": upper}, {"line": lower},
                                          198, highs=lh, lows=ll, candles=frame)
         self.assertTrue(metrics["anchor_sequence"]["valid"], metrics["anchor_sequence"])
