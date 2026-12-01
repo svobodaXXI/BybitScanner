@@ -964,6 +964,35 @@ class ObserverTests(unittest.TestCase):
                 self.assertFalse(plan.trading_authorized)
                 self.assertIsNone(record.robot_state["direction"])
                 self.assertEqual(plan.request.client_action_id, quote().request.client_action_id)
+                from robot_entry_limit import (
+                    freeze_triangle_impulse_intent, TRIANGLE_IMPULSE_LIMIT_MODE,
+                )
+                frozen_quote, intent = freeze_triangle_impulse_intent(
+                    record, results[0], book, ready_version=2,
+                    tick_size=Decimal("0.01"), now_ms=now)
+                self.assertEqual(frozen_quote, plan)
+                committed = deepcopy(record)
+                committed.state_revision += 1
+                committed.updated_at_ms = now
+                committed.robot_state["direction"] = "LONG"
+                committed.robot_state["execution"] = {
+                    "entry_mode": TRIANGLE_IMPULSE_LIMIT_MODE,
+                    "entry_admission_version": 2, "triangle_impulse_intent": intent,
+                }
+                self.assertTrue(observer.triangle_impulse_source_current(committed, ready_version=2))
+                self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=3))
+                for key, bad in (
+                    ("stop_price", "99"), ("take_price", "110"), ("net_rr", "99"),
+                    ("worst_loss_per_base_usdt", "0.01"), ("price", "103"),
+                    ("generation", intent["generation"]+1),
+                    ("expires_at_ms", intent["expires_at_ms"]+1),
+                    ("client_action_id", "other-order"),
+                ):
+                    with self.subTest(key=key):
+                        changed = deepcopy(committed)
+                        changed.robot_state["execution"]["triangle_impulse_intent"][key] = bad
+                        self.assertFalse(observer.triangle_impulse_source_current(changed, ready_version=2))
+                self.assertFalse(observer.triangle_impulse_source_current(record, ready_version=2))
                 with self.assertRaises(RobotEntryLimitError):
                     quote(replace(results[0], boundary_crossing=None))
                 with self.assertRaises(RobotEntryLimitError):
@@ -993,8 +1022,10 @@ class ObserverTests(unittest.TestCase):
                     "prints": detached["tape"]["prints"] + (late,)}}
                 self.assertEqual(observer.get_triangle_recent(record), ())
                 self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=2))
                 observer.release_triangle_entry_pin()
                 self.assertEqual(pins, [])
+                self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=2))
                 hosts.return_value = ()
                 self.assertEqual(observer.once(), 0)
                 self.assertEqual(observer.get_triangle_recent(record), ())
