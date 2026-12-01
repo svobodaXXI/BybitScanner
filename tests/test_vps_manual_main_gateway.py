@@ -391,13 +391,14 @@ def test_main_crash_recovery_unit_retains_release_and_authority_fences(tmp_path)
     original = source.read_bytes()
     installed.write_bytes(original)
     assert gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid()) == installed
-    assert b"[Install]" not in original
+    assert original.split(b"[Install]\n", 1)[1].strip() == b"WantedBy=multi-user.target"
     assert b"BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED" not in original
     assert b"BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT" not in original
     assert b"bybitscanner-paper-backend.service" not in original
     for changed in (
         original.replace(b"Restart=on-failure", b"Restart=always"),
         original.replace(b"ExecStartPre=", b"#ExecStartPre="),
+        original.replace(b"WantedBy=multi-user.target", b"WantedBy=bybitscanner-paper-start.service"),
     ):
         assert changed != original
         source.write_bytes(changed)
@@ -688,3 +689,89 @@ def test_unavailable_login_is_not_ready(tmp_path):
     params["open_url"] = open_url
     with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_login_probe_unavailable"):
         gateway.prepare_gateway("a" * 40, **params)
+
+
+def test_main_boot_registration_is_explicit_idempotent_and_never_starts_paper(tmp_path):
+    params, site, _, calls = _gateway_deploy_fixture(tmp_path)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert not any("enable" in call for call in calls)
+    base_run = params["run"]
+    installed = params["unit_dir"] / gateway.UNIT
+    wants = installed.parent / "multi-user.target.wants"
+    link = wants / gateway.UNIT
+
+    def runner(argv, **kwargs):
+        if "--property=UnitFileState" in argv:
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=0, stdout="enabled\n" if link.is_symlink() else "disabled\n")
+        if argv == ["systemctl", "enable", gateway.UNIT]:
+            calls.append(tuple(argv))
+            wants.mkdir()
+            link.symlink_to(installed)
+            return SimpleNamespace(returncode=0, stdout="")
+        return base_run(argv, **kwargs)
+
+    params["run"] = runner
+    calls.clear()
+    assert gateway.enable_gateway_boot("a" * 40, **params).startswith("READY:")
+    assert gateway.enable_gateway_boot("a" * 40, **params).startswith("READY:")
+    assert calls.count(("systemctl", "enable", gateway.UNIT)) == 1
+    assert link.resolve() == installed
+    assert not any(call[1:2] in (("start",), ("restart",), ("stop",), ("reload",)) for call in calls)
+    assert not any("paper-backend" in " ".join(call) or "paper-start" in " ".join(call) for call in calls)
+    # A subsequent ordinary release adoption neither enables nor disables MAIN.
+    calls.clear()
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert not any("enable" in call or "disable" in call for call in calls)
+    assert link.resolve() == installed
+
+
+def test_main_boot_registration_refuses_uninstalled_ingress(tmp_path):
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_boot_ingress_not_installed"):
+        gateway.enable_gateway_boot("a" * 40, **params)
+    assert not any(call[1:2] in (("enable",), ("start",), ("restart",)) for call in calls)
+
+
+def test_main_boot_registration_refuses_anonymous_access(tmp_path):
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    base_open = params["open_url"]
+
+    def open_url(url, **kwargs):
+        if url == "http://127.0.0.1:8081/api/manual-main/health":
+            return _GatewayHealth()
+        return base_open(url, **kwargs)
+
+    params["open_url"] = open_url
+    calls.clear()
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_auth_bypassed"):
+        gateway.enable_gateway_boot("a" * 40, **params)
+    assert not any("enable" in call for call in calls)
+
+
+def test_main_boot_registration_rejects_foreign_link(tmp_path):
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    base_run = params["run"]
+    installed = params["unit_dir"] / gateway.UNIT
+    wants = installed.parent / "multi-user.target.wants"
+    wants.mkdir()
+    unrelated = installed.parent / "unrelated.service"
+    unrelated.write_text("owner-owned")
+    link = wants / gateway.UNIT
+    link.symlink_to(unrelated)
+
+    def runner(argv, **kwargs):
+        if "--property=UnitFileState" in argv:
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=0, stdout="enabled\n")
+        return base_run(argv, **kwargs)
+
+    params["run"] = runner
+    calls.clear()
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_boot_link_untrusted"):
+        gateway.enable_gateway_boot("a" * 40, **params)
+    assert not any("enable" in call or "disable" in call for call in calls)
+    assert link.resolve() == unrelated
+    assert unrelated.read_text() == "owner-owned"

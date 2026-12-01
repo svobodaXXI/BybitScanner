@@ -194,7 +194,7 @@ class MainReadGatewayTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 checked_main_state_dir("relative-directory")
 
-    def test_manual_main_systemd_unit_is_separate_and_not_autostarted(self):
+    def test_manual_main_systemd_unit_has_independent_opt_in_boot_target(self):
         unit = Path("deploy/systemd/bybitscanner-manual-main-read.service").read_text()
         self.assertIn("StateDirectory=bybitscanner-manual-main", unit)
         self.assertIn("StateDirectoryMode=0700", unit)
@@ -206,7 +206,7 @@ class MainReadGatewayTests(unittest.TestCase):
         self.assertIn("ExecStartPre=/opt/BybitScanner/venv/bin/python -m tools.vps_release_identity verify", unit.splitlines())
         self.assertNotIn("BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED=1", unit)
         self.assertNotIn("BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT", unit)
-        self.assertNotIn("[Install]", unit)
+        self.assertEqual(unit.split("[Install]\n", 1)[1].strip(), "WantedBy=multi-user.target")
         self.assertNotIn("BYBITSCANNER_PAPER_DB", unit)
         self.assertNotIn("stop_robot_runtime", unit)
         self.assertNotIn("bybitscanner-paper-backend.service", unit)
