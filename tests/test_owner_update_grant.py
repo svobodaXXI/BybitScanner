@@ -179,3 +179,60 @@ def test_predecessor_rechecked_inside_monolith_lock_before_staging(monkeypatch, 
     else:
         assert events == ["lock", "verify", "unlock"]
         assert "approved_predecessor_changed" in capsys.readouterr().out
+
+
+@pytest.fixture
+def delegated_issuer():
+    from tools import owner_release_issuer as issuer
+    owner, diagnostic, responder = [ECC.generate(curve="Ed25519") for _ in range(3)]
+    public = dict(audience=AUDIENCE,
+                  approval_public=owner.public_key().export_key(format="raw").hex(),
+                  diagnostic_issuer_public=diagnostic.public_key().export_key(format="raw").hex(),
+                  diagnostic_responder_public=responder.public_key().export_key(format="raw").hex())
+    approved = dict(operation="update-and-start", owner_request_id=RID,
+                    expected_installed_sha=PREVIOUS, target_sha=TARGET,
+                    approved_at=NOW, expires_at=NOW + 120)
+    pins = dict(approval_public=owner.public_key(),
+                diagnostic_issuer_public=diagnostic.public_key(),
+                diagnostic_responder_public=responder.public_key(), audience=AUDIENCE)
+    return issuer, owner.seed.hex(), diagnostic.seed.hex(), public, approved, pins
+
+
+@pytest.mark.parametrize("operation", ["update", "update-and-start"])
+def test_delegated_issuer_produces_exact_canonical_grant(delegated_issuer, operation):
+    issuer, seed, _, public, approved, pins = delegated_issuer
+    approved = dict(approved, operation=operation)
+    wire = issuer.make_grant(public, approved, seed, now=NOW)
+    assert grant.verify_grant(wire, **pins, now=NOW) == dict(
+        approved, version=1, audience=AUDIENCE)
+
+
+def test_delegated_issuer_rejects_diagnostic_seed_and_nonindependent_pins(delegated_issuer):
+    issuer, seed, diagnostic_seed, public, approved, _ = delegated_issuer
+    with pytest.raises(ValueError, match="key pin mismatch"):
+        issuer.make_grant(public, approved, diagnostic_seed, now=NOW)
+    with pytest.raises(ValueError, match="independent"):
+        issuer.make_grant(dict(public, approval_public=public["diagnostic_issuer_public"]),
+                          approved, diagnostic_seed, now=NOW)
+    with pytest.raises(ValueError, match="independent"):
+        issuer.make_grant(dict(public, diagnostic_responder_public=public["approval_public"]),
+                          approved, seed, now=NOW)
+
+
+@pytest.mark.parametrize("change", [
+    {"operation": "live"}, {"operation": "start"},
+    {"expires_at": NOW}, {"expires_at": NOW + 301},
+    {"target_sha": PREVIOUS}, {"expected_installed_sha": "latest"},
+    {"target_sha": "stable"}, {"owner_request_id": ""},
+    {"audience": AUDIENCE}, {"approved": True},
+])
+def test_delegated_issuer_rejects_ambiguous_or_expanded_approval(delegated_issuer, change):
+    issuer, seed, _, public, approved, _ = delegated_issuer
+    with pytest.raises(ValueError):
+        issuer.make_grant(public, dict(approved, **change), seed, now=NOW)
+
+
+def test_delegated_issuer_never_refreshes_expired_approval(delegated_issuer):
+    issuer, seed, _, public, approved, _ = delegated_issuer
+    with pytest.raises(ValueError):
+        issuer.make_grant(public, approved, seed, now=approved["expires_at"])
