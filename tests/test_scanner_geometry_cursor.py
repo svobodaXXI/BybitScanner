@@ -2,7 +2,9 @@ import unittest
 
 import pandas as pd
 
-from robot_state_machine import boundary_price
+from robot_state_machine import (
+    RobotStateMachineError, boundary_price, replay_wedge_monitoring,
+)
 
 from scanner_geometry_cursor import (
     ScannerGeometryCursorError,
@@ -345,6 +347,84 @@ class ScannerGeometryCursorTests(unittest.TestCase):
         self.assertEqual(len(candles), 1)
         self.assertEqual(candles[0]["time_ms"], 1_980_000)
         self.assertEqual(candles[0]["geometry_index"], 202)
+
+    def _x2_snapshot(self, minutes=1):
+        snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+            geometry_index=199, source_candle_time_ms=1_800_000,
+            timeframe="1",
+        ), apex_index=202)
+        snapshot["scanner_source_timeframe"] = str(minutes)
+        snapshot["geometry"]["start_index"] = 180
+        snapshot["geometry"]["pair_metrics"] = {
+            "reference_price": 100, "start_width": 20,
+        }
+        snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe=str(minutes),
+        )
+        return snapshot
+
+    def test_x2_replay_preserves_intermediate_target_after_apex(self):
+        snapshot = self._x2_snapshot()
+        calls = []
+        frame = _frame([1_800_000 + i * 60_000 for i in range(8)])
+        frame.loc[4, "high"] = 120  # first target at index 203, AFTER apex 202
+
+        def loader(symbol, timeframe, limit, minimum):
+            calls.append((symbol, timeframe, limit, minimum))
+            return frame
+
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=loader, wedge_monitoring_only=True,
+        )
+        self.assertEqual(calls, [("TESTUSDT", "1", 27, 2)])
+        self.assertEqual([c["geometry_index"] for c in candles], list(range(200, 206)))
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (
+            203, "WEDGE_POTENTIAL_REACHED",
+        ))
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles[:3]), (202, None))
+        with self.assertRaisesRegex(RobotStateMachineError, "range is incomplete"):
+            replay_wedge_monitoring(snapshot, candles[1:])
+        wrong_time = dict(candles[0], time_ms=candles[1]["time_ms"])
+        with self.assertRaisesRegex(RobotStateMachineError, "timestamp differs"):
+            replay_wedge_monitoring(snapshot, [wrong_time])
+
+    def test_x2_catchup_skips_native_m5_constituents_and_rejects_live_gap(self):
+        snapshot = self._x2_snapshot(5)
+        frame = _frame([1_800_000 + i * 60_000 for i in range(7)])
+        frame.loc[3, "high"] = 120  # in already closed M5 source candle
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=lambda *a, **k: frame,
+            wedge_monitoring_only=True,
+        )
+        self.assertEqual([c["geometry_index"] for c in candles], [204])
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (204, None))
+        gap = _frame([1_800_000 + i * 60_000 for i in (0, 4, 6, 7)])
+        with self.assertRaisesRegex(ScannerGeometryCursorError, "incomplete or non-contiguous"):
+            load_scanner_catchup_closed_candles(
+                "TESTUSDT", snapshot, candle_loader=lambda *a, **k: gap,
+                wedge_monitoring_only=True,
+            )
+
+    def test_x2_equality_is_live_and_strictly_later_time_is_terminal(self):
+        snapshot = self._x2_snapshot()
+        # X2=224; equality still requires all preceding observations.
+        frame = _frame([1_800_000 + i * 60_000 for i in range(27)])
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=lambda *a, **k: frame,
+            wedge_monitoring_only=True,
+        )
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (224, None))
+        # A proven index strictly after X2 ends monitoring, even if an earlier
+        # target is unknown. This is not permission to replay order events.
+        late = _frame([1_800_000 + i * 60_000 for i in (26, 27)])
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=lambda *a, **k: late,
+            wedge_monitoring_only=True,
+        )
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (
+            225, "WEDGE_X2_EXCEEDED",
+        ))
 
     def test_catchup_validates_snapshot_before_market_data_read(self):
         calls = []
