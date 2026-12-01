@@ -108,6 +108,10 @@ async function mainProjectionFor(accountId: string, refresh: boolean): Promise<A
     const renewed = await fetch(marketApiRoutes.manualMainRefresh(accountId), { method: "POST" });
     if (!renewed.ok) throw new Error("main_refresh_unavailable");
   }
+  return mainSummaryFor(accountId);
+}
+
+async function mainSummaryFor(accountId: string): Promise<AccountWorkspaceProjection> {
   const summaryResponse = await fetch(marketApiRoutes.manualMainSummary(accountId), { cache: "no-store" });
   if (!summaryResponse.ok) throw new Error("main_summary_unavailable");
   const payload = await summaryResponse.json() as { ok?: boolean; summary?: unknown };
@@ -221,11 +225,12 @@ export function useModeAccountSelection() {
     return () => { live = false; if (timer !== undefined) window.clearTimeout(timer); };
   }, [mainId, mainProjection?.account_id]);
 
-  // Keep the selected read-only inventory fresh after reconnect. A writable
-  // session has separate order/confirmation generation fences; never poll it
-  // here and accidentally invalidate an in-flight manual action.
+  // Read-only inventory uses its existing refresh cadence. Writable MAIN
+  // only checks the server's current authority via GET: do not rotate a
+  // healthy generation in the inventory timer. If authority expires or
+  // transport fails, revoke the local projection and reuse reconnect.
   useEffect(() => {
-    if (!mainId || mainProjection?.account_id !== mainId || !mainProjection.read_only) return;
+    if (!mainId || mainProjection?.account_id !== mainId) return;
     const previous = mainProjection;
     let live = true;
     let timer: number | undefined;
@@ -236,10 +241,24 @@ export function useModeAccountSelection() {
         return;
       }
       try {
-        const next = await mainProjectionFor(mainId, true);
+        const next = previous.read_only
+          ? await mainProjectionFor(mainId, true)
+          : await mainSummaryFor(mainId);
         if (!live || currentMainId.current !== mainId) return;
         if (busy.current) {
           timer = window.setTimeout(refreshInventory, 1000);
+          return;
+        }
+        if (!previous.read_only && next.read_only) {
+          // A stale snapshot and a revoked policy both remove authority.
+          // Reconnect may restore writes only when the server proves them.
+          setMainProjection(current => current === previous ? null : current);
+          return;
+        }
+        if (!previous.read_only && next.session_generation === previous.session_generation) {
+          // Immutable generation, unchanged authority; do not replace the
+          // object or reset any in-flight confirmation/lifecycle state.
+          timer = window.setTimeout(refreshInventory, 15_000);
           return;
         }
         setMainProjection(current => current === previous ? next : current);
