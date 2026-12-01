@@ -932,11 +932,15 @@ def calculate_pair_metrics(
             and first_anchor_terminal
             and swing_contraction_valid
             and impulse_leg_valid
-            and countertrend_start_witness is None
             and (first_wave_single or extended_first_wave)
             and extension_terminal
             and (not extended_first_wave or extension_outer_contour_valid)
         )
+        # Only a candidate that passed every preexisting sequence gate can
+        # supply countertrend comparison evidence. The witness is not admission.
+        if not sequence_valid:
+            countertrend_start_witness = None
+        sequence_valid = sequence_valid and countertrend_start_witness is None
 
     else:
 
