@@ -142,6 +142,40 @@ def test_running_paper_auto_observes_startup_admission_flag(flag, expected):
     assert "robot_admission_ready" not in result
 
 
+@pytest.mark.parametrize("health, expected", [
+    (True, "OBSERVED"),
+    (False, "ATTENTION"),
+    (None, "UNKNOWN"),
+    ("false", "UNKNOWN"),
+    (0, "UNKNOWN"),
+])
+def test_flat_running_paper_auto_observes_protection_manager_health(health, expected):
+    source = status_payload(positions=0, robot="READY")
+    source[BACKEND + "/api/health"]["robot_admission_ready"] = True
+    source[BACKEND + "/api/scanner/status"]["mode"] = "SCANNER_RUNNING"
+    source[BACKEND + "/api/robot/autopilot"]["mode"] = "PAPER_AUTO"
+    if health is None:
+        source.pop(BACKEND + "/api/robot/protection-health")
+    else:
+        source[BACKEND + "/api/robot/protection-health"]["healthy"] = health
+
+    result = observe(lambda url: source[url])
+    assert result["position_count"] == 0
+    assert result["coverage"] == "NOT_APPLICABLE"
+    assert result["assessment"] == expected
+    from tools.github_status_reporter import _safe_snapshot
+    assert _safe_snapshot(result) == result
+    assert "PRIVATE_FAILURE" not in json.dumps(result)
+    assert "SECRETUSDT" not in json.dumps(result)
+
+
+def test_flat_idle_mode_preserves_existing_assessment():
+    source = status_payload(positions=0, covered=False, robot="READY")
+    result = observe(lambda url: source[url])
+    assert result["coverage"] == "NOT_APPLICABLE"
+    assert result["assessment"] == "OBSERVED"
+
+
 def test_admission_flag_does_not_override_other_incident_or_idle_modes():
     source = status_payload(positions=0, robot="READY")
     source[BACKEND + "/api/health"]["robot_admission_ready"] = False
