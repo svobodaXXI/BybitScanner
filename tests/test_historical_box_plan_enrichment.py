@@ -158,3 +158,74 @@ class BoxPlanEnrichmentTests(unittest.TestCase):
             store_episode(app / "paper-episode-facts", json.dumps(doc).encode())
         with self.assertRaises(LocalEpisodeConflict):
             recover_release_episode(app, eid)
+
+
+class MirrorOriginalEnrichmentTests(unittest.TestCase):
+    def test_authenticated_mirror_enrichment_preserves_facts_and_rejects_replacement(self):
+        from signal_geometry_snapshot import validate_snapshot
+        old, _ = _box_documents()
+        old["opened_at_ms"], old["closed_at_ms"] = 1_000_000, 2_000_000
+        episode = old["trade_episode_id"]
+        level = "lvl-" + "a" * 24
+        archive_id = "mirror-origin:" + "b" * 24
+        snapshot = {
+            "schema_version": 1, "signal_id": archive_id, "symbol": old["symbol"], "timeframe": "5",
+            "bars": [{"open_time_ms": t, "open": 100, "high": 102, "low": 98, "close": 101}
+                     for t in (0, 300_000)],
+            "boundaries": [{"boundary_id": level, "kind": "horizontal-ray",
+                            "anchors": [{"bar_open_time_ms": 0, "price": 99}]}],
+            "mirror_origin": {"level_id": level, "source": "swing_zone",
+                              "pattern": None, "retest_confirmed": False},
+        }
+        _, digest = validate_snapshot(snapshot, candidate_id=archive_id,
+                                      symbol=old["symbol"], timeframe="5")
+        original = {
+            "verified_signal": {
+                "status": "PROVEN", "pattern": "MIRROR", "candidate_id": "entry-42",
+                "source_timeframe": "1m", "trade_episode_id": episode, "source_revision": 6,
+                "provenance": "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+                "evidence_scope": "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+            },
+            "signal_time_ms": 600_000,
+            "mirror_lineage": {"level_id": level, "level_timeframe": "5", "entry_timeframe": "1",
+                               "confirmation_open_ms": 660_000, "confirmation_close_ms": 720_000,
+                               "candidate_snapshot_sha256": "c" * 64},
+            "geometry": {"schema": "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1",
+                         "source": "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE",
+                         "linkage_basis": "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE",
+                         "integrity": "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF",
+                         "signal_id": archive_id, "sent_at_ms": 601_000,
+                         "sha256": digest, "snapshot": snapshot},
+        }
+        new = dict(old, source_revision=6, mirror_original_geometry=original)
+        raw, enriched = json.dumps(old).encode(), json.dumps(new).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp)
+            directory = release_archive_root(here)
+            store_episode(directory, raw)
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(directory, enriched)
+            for change in ("hash", "allocation", "episode", "revision", "future"):
+                bad = deepcopy(new)
+                if change == "hash":
+                    bad["mirror_original_geometry"]["geometry"]["sha256"] = "0" * 64
+                elif change == "allocation":
+                    bad["execution_allocations"][0]["allocated_quantity"] = "2"
+                elif change == "episode":
+                    bad["mirror_original_geometry"]["verified_signal"]["trade_episode_id"] = "other"
+                elif change == "revision":
+                    bad["source_revision"] = 4
+                else:
+                    bad["mirror_original_geometry"]["mirror_lineage"]["confirmation_close_ms"] = 2_000_000
+                with self.assertRaises(LocalEpisodeConflict):
+                    store_episode(directory, json.dumps(bad).encode(), trusted_mirror_enrichment=True)
+            self.assertEqual(store_episode(directory, enriched, trusted_mirror_enrichment=True), episode)
+            self.assertEqual((directory / (episode + ".json")).read_bytes(), raw)
+            self.assertEqual(recover_release_episode(here, episode), enriched)
+            later = deepcopy(new)
+            later["source_revision"] = later["mirror_original_geometry"]["verified_signal"]["source_revision"] = 7
+            store_episode(directory, json.dumps(later).encode(), trusted_mirror_enrichment=True)
+            later["mirror_original_geometry"]["geometry"]["sent_at_ms"] += 1
+            with self.assertRaises(LocalEpisodeConflict):
+                store_episode(directory, json.dumps(later).encode(), trusted_mirror_enrichment=True)
+            self.assertEqual(recover_release_episode(here, episode), enriched)
