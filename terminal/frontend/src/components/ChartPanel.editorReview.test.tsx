@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { ChartPanel } from "./ChartPanel";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
@@ -140,6 +140,126 @@ it("frames the retained MIRROR history on open, reset and independent new signal
   fireEvent.click(screen.getByRole("button", { name: "Вернуться к исправлению" }));
   expect(overlay()?.referenceDrawings).toEqual([source]);
   expect(overlay()?.drawings).toEqual([corrected]);
+});
+
+it("loads preceding history in new-signal view, rebases undo and submits true UTC anchors", async () => {
+  const period = 300_000;
+  const start = Date.UTC(2026, 11, 1, 2);
+  const bar = (i: number) => ({
+    time: new Date(start + i * period).toISOString(),
+    open: 100, high: 115, low: 98, close: 105,
+  });
+  const candles = Array.from({ length: 30 }, (_, i) => bar(i));
+  const prefix = Array.from({ length: 20 }, (_, i) => bar(i - 20));
+  const source: DrawingObject = {
+    id: "mirror", type: "horizontal-ray", anchors: [{ logical: 20, price: 110 }],
+    style: { color: "#8195aa", lineWidth: 1.5 }, locked: true, hidden: false,
+  };
+  const corrected = { ...source, id: "editable:mirror", locked: false };
+  const onLoadPrecedingHistory = vi.fn().mockResolvedValue({
+    fromMs: start - 20 * period, barsSha256: "c".repeat(64), candles: prefix,
+  });
+  const onSubmitOwnerChart = vi.fn().mockResolvedValue({
+    proposalId: "a".repeat(64), decision: "AWAITING_OFFLINE_REPLAY", reason: "test",
+  });
+  render(<ChartPanel candles={candles} tickSize={null} editorMode
+    symbol="TESTUSDT" timeframe="5m" signalIdentity="preceding-history-editor-test"
+    originalPattern="MIRROR" referenceDrawings={[source]} editableSeedDrawings={[corrected]}
+    onLoadPrecedingHistory={onLoadPrecedingHistory} onSubmitOwnerChart={onSubmitOwnerChart} />);
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0]!;
+  expect(screen.queryByRole("button", { name: "Показать предыдущие свечи" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  const ray = (id: string, a: number, b: number, price: number): DrawingObject => ({
+    ...source, id, type: "ray", locked: false,
+    anchors: [{ logical: a, price }, { logical: b, price: price - 1 }],
+  });
+  const originalRay = ray("new-upper", 2, 8, 114);
+  act(() => overlay().onCommit([originalRay]));
+  act(() => overlay().onCommit([ray("new-upper", 3, 9, 114)]));
+  fireEvent.click(screen.getByRole("button", { name: "Показать предыдущие свечи" }));
+  await screen.findByText("Предшествующие свечи добавлены: 20");
+  expect(onLoadPrecedingHistory).toHaveBeenCalledOnce();
+  expect(overlay().candles).toEqual([...prefix, ...candles]);
+  expect(overlay().drawings[0].anchors.map(a => a.logical)).toEqual([23, 29]);
+  fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
+  expect(overlay().drawings[0].anchors.map(a => a.logical)).toEqual([22, 28]);
+  expect(overlay().candles[22].time).toBe(candles[2].time);
+  fireEvent.click(screen.getByRole("button", { name: "Вернуться к исправлению" }));
+  expect(overlay().candles).toEqual(candles);
+  expect(overlay().referenceDrawings).toEqual([source]);
+  expect(overlay().drawings).toEqual([corrected]);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  expect(overlay().candles).toEqual([...prefix, ...candles]);
+  expect(overlay().drawings[0].anchors.map(a => a.logical)).toEqual([22, 28]);
+  act(() => overlay().onCommit([ray("new-upper", 2, 8, 114), ray("new-lower", 3, 9, 102)]));
+  fireEvent.change(screen.getByRole("combobox", { name: "Направление движения графика" }), { target: { value: "DOWN" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Подтип клина" }), { target: { value: "CORRECTION" } });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить сигнал" }));
+  await waitFor(() => expect(onSubmitOwnerChart).toHaveBeenCalledOnce());
+  expect(onSubmitOwnerChart.mock.calls[0][0]).toMatchObject({
+    schema_version: 3, pattern: "Wedge", formation_movement: "DOWN", wedge_subtype: "CORRECTION",
+    proposed_boundaries: [
+      { anchors: [{ bar_open_time_ms: Date.parse(prefix[2].time), price: 114 },
+                  { bar_open_time_ms: Date.parse(prefix[8].time), price: 113 }] },
+      { anchors: [{ bar_open_time_ms: Date.parse(prefix[3].time), price: 102 },
+                  { bar_open_time_ms: Date.parse(prefix[9].time), price: 101 }] },
+    ],
+  });
+});
+
+it("reopens expanded draft only against identical server-confirmed preceding history", async () => {
+  const period = 300_000;
+  const start = Date.UTC(2026, 11, 1, 2);
+  const bar = (i: number) => ({
+    time: new Date(start + i * period).toISOString(),
+    open: 100, high: 115, low: 98, close: 105,
+  });
+  const candles = Array.from({ length: 30 }, (_, i) => bar(i));
+  const prefix = Array.from({ length: 20 }, (_, i) => bar(i - 20));
+  const verified = { fromMs: start - 20 * period, barsSha256: "c".repeat(64), candles: prefix };
+  const load = vi.fn().mockResolvedValue(verified);
+  const props = {
+    candles, tickSize: null, editorMode: true, symbol: "TESTUSDT", timeframe: "5m",
+    signalIdentity: "expanded-reopen-1455", snapshotRevision: "a".repeat(64), barsSha256: "b".repeat(64),
+    originalPattern: "MIRROR", onLoadPrecedingHistory: load,
+  };
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0]!;
+  const key = JSON.stringify(["bybitscanner:expanded-owner-draft:v1", props.symbol,
+    props.timeframe, props.signalIdentity, props.snapshotRevision, props.barsSha256, null, null]);
+  globalThis.localStorage.removeItem(key);
+  const view = render(<ChartPanel {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  fireEvent.click(screen.getByRole("button", { name: "Показать предыдущие свечи" }));
+  await screen.findByText("Предшествующие свечи добавлены: 20");
+  const ray: DrawingObject = {
+    id: "early-ray", type: "ray", locked: false, hidden: false,
+    style: { color: "#8195aa", lineWidth: 1.5 },
+    anchors: [{ logical: 2, price: 114 }, { logical: 8, price: 113 }],
+  };
+  act(() => overlay().onCommit([ray]));
+  fireEvent.change(screen.getByRole("combobox", { name: "Направление движения графика" }), { target: { value: "DOWN" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Подтип клина" }), { target: { value: "CORRECTION" } });
+  const saved = globalThis.localStorage.getItem(key);
+  expect(saved).not.toBeNull();
+  view.unmount();
+
+  load.mockResolvedValueOnce({ ...verified, barsSha256: "d".repeat(64) });
+  render(<ChartPanel {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  await screen.findByText(/Не удалось восстановить черновик/);
+  expect(load).toHaveBeenLastCalledWith(undefined, verified.fromMs);
+  expect(globalThis.localStorage.getItem(key)).toBe(saved);
+  expect(overlay().candles).toEqual(candles);
+  expect(screen.queryByRole("button", { name: "Вернуться к исправлению" })).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  await screen.findByText("Расширенный черновик восстановлен");
+  expect(overlay().candles).toEqual([...prefix, ...candles]);
+  expect(overlay().drawings).toEqual([ray]);
+  expect(screen.getByRole("combobox", { name: "Направление движения графика" })).toHaveValue("DOWN");
+  expect(screen.getByRole("combobox", { name: "Подтип клина" })).toHaveValue("CORRECTION");
+  expect(overlay().candles[2].time).toBe(prefix[2].time);
+  globalThis.localStorage.removeItem(key);
 });
 
 it("restores Telegram source lines locally with Undo but never invokes review save", () => {

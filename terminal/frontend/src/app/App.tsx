@@ -27,7 +27,7 @@ import {
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
 import { parseSignalWorkspaceLink, type SignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
-import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
+import { appendRetrospectiveCandles, verifiedPrecedingCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
 import type { Candle } from "../contracts/marketData";
@@ -1843,7 +1843,36 @@ export function App() {
           onShowCurrentEditorChart={mode === "EDITOR" && frozenSignal
             ? () => setShowCurrentEditorChart(true) : undefined}
           retrospectiveContext={mode === "EDITOR" ? frozenSignal?.context ?? null : null}
-          onExtendEditorHistory={mode === "EDITOR" && frozenSignal ? async () => {
+          onLoadPrecedingHistory={mode === "EDITOR" && frozenSignal && launchLink ? async (beforeMs, fromMs) => {
+            const current = frozenSignal;
+            const params = new URLSearchParams({
+              signal_id: current.signalId, source_revision: current.snapshotRevision,
+            });
+            if (beforeMs !== undefined) params.set("before_ms", String(beforeMs));
+            if (fromMs !== undefined) params.set("from_ms", String(fromMs));
+            const response = await fetch(
+              "/api/workspace/signal-geometry/preceding?" + params,
+              { credentials: "same-origin" },
+            );
+            const data = await response.json();
+            if (!response.ok || data.ok !== true ||
+                data.signal_id !== current.signalId ||
+                data.source_revision !== current.snapshotRevision ||
+                data.symbol !== launchLink.symbol ||
+                data.timeframe !== BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] ||
+                (fromMs !== undefined && data.from_ms !== fromMs) ||
+                !Array.isArray(data.bars) ||
+                typeof data.bars_sha256 !== "string" ||
+                !/^[0-9a-f]{64}$/.test(data.bars_sha256))
+              throw new Error(data.error || "Нет подтверждённых предшествующих свечей");
+            return {
+              fromMs: data.from_ms, barsSha256: data.bars_sha256,
+              candles: verifiedPrecedingCandles(
+                current.candles, data.bars as RetrospectiveOhlc[], launchLink.timeframe, data.from_ms,
+              ),
+            };
+          } : undefined}
+          onExtendEditorHistory={mode === "EDITOR" && frozenSignal ? async (precedingCount = 0) => {
             const current = frozenSignal;
             const response = await fetch(
               `/api/workspace/signal-geometry/continuation?signal_id=${encodeURIComponent(current.signalId)}${current.context ? `&after_ms=${current.context.asOfMs}` : ""}`,
@@ -1870,6 +1899,8 @@ export function App() {
               throw new Error("История свечей изменилась; текущая разметка сохранена");
             if (expanded.length === current.candles.length)
               throw new Error("Новых закрытых свечей пока нет");
+            if (expanded.length + precedingCount > 2000)
+              throw new Error("Достигнут предел исторического диапазона");
             setFrozenSignal((previous) =>
               previous?.launch === current.launch && previous.signalId === current.signalId &&
               previous.snapshotRevision === current.snapshotRevision
@@ -1920,6 +1951,8 @@ export function App() {
                 record?.submission?.idempotency_key !== proposal.idempotency_key ||
                 record?.submission?.context_as_of_ms !== proposal.context_as_of_ms ||
                 record?.submission?.context_bars_sha256 !== proposal.context_bars_sha256 ||
+                record?.submission?.context_from_ms !== proposal.context_from_ms ||
+                record?.submission?.context_prefix_sha256 !== proposal.context_prefix_sha256 ||
                 record?.candidate_created !== false || record?.robot_candidate_id !== null ||
                 typeof record?.assessment?.decision !== "string" ||
                 typeof record?.assessment?.reason !== "string")
