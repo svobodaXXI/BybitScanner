@@ -748,3 +748,30 @@ def test_main_boot_registration_refuses_anonymous_access(tmp_path):
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_auth_bypassed"):
         gateway.enable_gateway_boot("a" * 40, **params)
     assert not any("enable" in call for call in calls)
+
+
+def test_main_boot_registration_rejects_foreign_link(tmp_path):
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    base_run = params["run"]
+    installed = params["unit_dir"] / gateway.UNIT
+    wants = installed.parent / "multi-user.target.wants"
+    wants.mkdir()
+    unrelated = installed.parent / "unrelated.service"
+    unrelated.write_text("owner-owned")
+    link = wants / gateway.UNIT
+    link.symlink_to(unrelated)
+
+    def runner(argv, **kwargs):
+        if "--property=UnitFileState" in argv:
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=0, stdout="enabled\n")
+        return base_run(argv, **kwargs)
+
+    params["run"] = runner
+    calls.clear()
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_boot_link_untrusted"):
+        gateway.enable_gateway_boot("a" * 40, **params)
+    assert not any("enable" in call or "disable" in call for call in calls)
+    assert link.resolve() == unrelated
+    assert unrelated.read_text() == "owner-owned"
