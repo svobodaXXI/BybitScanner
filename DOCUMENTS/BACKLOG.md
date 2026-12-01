@@ -1,3 +1,9 @@
+## NOW — 2026-12-01 — IMPULSE_RESEARCH / SCANNER_ROBOT
+
+[Решение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304849307): «Охота за импульсом» полностью у IMPULSE_RESEARCH (#1386/#1253/#1254), включая реализацию, интеграцию, проверки и передачу MONOLITH. [Новые входы всех паттернов](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305462814): свечи/геометрия — только прицеливание, фактическое разрешение входа — свежие L2 + publicTrade импульсные доказательства. H-018 — H4/H1/M5/M1, дополнительный контекст, не veto. SCANNER_ROBOT сохраняет общие контракты, G4 Triangle и X2; #1499 не включает candle-only вход. Этот порядок заменяет конфликтующие исторические указания ниже, не изменяя чужие приоритеты. Сохранять единый Robot owner, отдельные merge/release/activation и PAPER-приёмку, без LIVE. Owning records и #1077 — фактические статусы.
+
+---
+
 ## NOW — 2026-11-30 — TELEGRAM_UI: ручная торговля с телефона
 
 Распоряжение владельца: сначала довести существующий мобильный Терминал до работающей ручной торговли, [#930](https://github.com/svobodaXXI/BybitScanner/issues/930#issuecomment-7287940122). BUY/SELL Market, LIMIT create/amend/cancel, меню всех открытых позиций, переходы и закрытие/защита, независимый выбор счёта. Первый шаг — read-only capability/inventory текущего контура; #965 gated MAIN adapter и #1413 feedback уже merged. Остальные TELEGRAM_UI задачи #1465/#1488/#1441 и прежняя очередь отложены. Приоритеты других направлений не меняются. Не включать LIVE и не отправлять реальные ордера без отдельной явной authority и действующих защит; Robot остаётся PAPER. Координация [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7287940911).
