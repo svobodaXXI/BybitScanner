@@ -2302,7 +2302,7 @@ class PaperRuntime:
             if fenced_entry_ids is None:
                 fenced_entry_ids = self._robot_entry_limit_ids_fenced_by_admission(
                     symbol, active_orders,
-                    event_received_at_ms=book.received_at_ms,
+                    event_received_at_ms=book.received_at_ms, event_book=book,
                     **({"observed_entries": observed_entries} if observed_entries is not None else {}),
                 )
             if order.order_id.value in fenced_entry_ids:
@@ -2478,6 +2478,7 @@ class PaperRuntime:
     def _robot_entry_limit_ids_fenced_by_admission(
         self, symbol: Symbol, active_orders, *, event_received_at_ms: int | None = None,
         observed_entries: dict | None = None,
+        event_book: NormalizedOrderBook | None = None,
     ) -> frozenset[str]:
         """Robot ENTRY LIMIT ids that must not fill on this book event (#608).
 
@@ -2519,13 +2520,39 @@ class PaperRuntime:
         # Admission and a candidate link alone must never reauthorize
         # price matching after the source wave's quote lifetime.
         stale_impulse_ids: set[str] = set()
+        from terminal.application.ikigai_box_first_grid import (
+            BOX_IMPULSE_LIMIT_MODE, box_impulse_entry_window_valid,
+            box_impulse_event_price_valid,
+        )
+        active_by_id = {order.order_id.value: order for order in active_orders}
         for candidate in self.store.load_active_robot_candidates_for_symbol(
             self._paper_account_id, symbol,
         ):
             candidate_state = candidate.robot_state or {}
             execution = candidate_state.get("execution") or {}
-            if (not isinstance(execution, Mapping)
-                    or execution.get("entry_mode") != "IMPULSE_EARLY_LIMIT"):
+            if not isinstance(execution, Mapping):
+                continue
+            if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+                # The real owned ENTRY identities, not arbitrary fields in
+                # intent, define what this mode may fill. An old epoch or an
+                # expired/gapped quote is never revived by generic Admission.
+                source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+                owners = (self.store.load_box_order_ownership(source_id)
+                          if isinstance(source_id, str) else ())
+                entries = [o.order_id.value for o in owners if o.role == "ENTRY"]
+                for order_id in entries:
+                    order = active_by_id.get(order_id)
+                    if order is not None and (
+                        len(entries) != 1 or not ready
+                        or not box_impulse_entry_window_valid(
+                            candidate, order, ready_version=state.version,
+                            event_ms=event_received_at_ms, now_ms=int(time.time() * 1000),
+                        )
+                        or not box_impulse_event_price_valid(candidate, event_book)
+                    ):
+                        stale_impulse_ids.add(order_id)
+                continue
+            if execution.get("entry_mode") != "IMPULSE_EARLY_LIMIT":
                 continue
             order_id = execution.get("limit_order_id")
             if not isinstance(order_id, str) or not order_id:
