@@ -80,7 +80,7 @@ from terminal.application.robot_admission import active_robot_owner_candidate_id
 from terminal.application.mirror_liquidity_observer import first_fill_receipt, prefill_classification
 from terminal.application.robot_manual_close_proof import (
     manual_close_intent_links, prove_robot_manual_close,
-    attest_wedge_manual_close_partial, load_proven_residual_market_fill,
+    attest_wedge_residual_for_protection, load_wedge_residual_close_prefix,
     build_catapult_intent, prove_robot_catapult_close, robot_owned_entry_fees,
 )
 from terminal.application.paper_close_all_report import (
@@ -3773,6 +3773,7 @@ class PaperRuntime:
                     try:
                         self._attested_wedge_partial_for_protection(
                             trade, remaining_quantity=position.quantity.value,
+                            position=position,
                         )
                     except (RuntimeError, ValueError, TypeError, robot_protection.RobotProtectionError):
                         LOGGER.exception(
@@ -3821,7 +3822,16 @@ class PaperRuntime:
 
     def _attested_wedge_partial_for_protection(
         self, trade: RobotTradeRecord, *, remaining_quantity: Decimal,
+        position=None, terminal_fill=None,
     ) -> robot_protection.AttestedPartialEconomics:
+        candidate = self.store.get_robot_candidate(trade.candidate_id)
+        state = (candidate.robot_state or {}).get("execution") or {} if candidate is not None else {}
+        intent = state.get("robot_close_all_manual_intent")
+        if isinstance(intent, Mapping) and "partial_command_id" in intent:
+            return attest_wedge_residual_for_protection(
+                self.store, trade, candidate, position,
+                remaining_quantity=remaining_quantity, terminal_fill=terminal_fill,
+            )
         return attest_wedge_partial(
             self.store, trade, remaining_quantity=remaining_quantity,
         )
@@ -3888,8 +3898,11 @@ class PaperRuntime:
                 and "wedge_be_partial_intent" in execution_state):
             try:
                 facts = self._attested_wedge_partial_for_protection(
-                    trade, remaining_quantity=exit_quantity,
+                    trade, remaining_quantity=exit_quantity, position=position,
+                    terminal_fill=execution,
                 )
+                residual_intent = execution_state.get("robot_close_all_manual_intent")
+                residual_close = isinstance(residual_intent, Mapping) and "partial_command_id" in residual_intent
                 if (execution.order_id != obligation.order_id
                         or execution.dedup_key.exec_id != obligation.exec_id
                         or execution.symbol != trade.symbol
@@ -3897,7 +3910,8 @@ class PaperRuntime:
                         or execution.side is not (
                             OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
                         )
-                        or execution.exchange_timestamp_ms <= facts.latest_partial_fill_ms
+                        or execution.exchange_timestamp_ms < facts.latest_partial_fill_ms
+                        or (not residual_close and execution.exchange_timestamp_ms == facts.latest_partial_fill_ms)
                         or trade.entry_quantity != facts.closed_quantity + exit_quantity):
                     raise RuntimeError("Wedge final STOP execution contradicts partial lineage")
                 realized_pnl_usdt += facts.realized_gross_pnl
@@ -5394,28 +5408,9 @@ class PaperRuntime:
         """
         execution = candidate.robot_state["execution"]
         partial = execution["wedge_be_partial_intent"]
-        prior, facts = attest_wedge_manual_close_partial(self.store, trade, candidate)
-        intent = execution.get("robot_close_all_manual_intent")
-        chunks = []
-        if intent is not None:
-            if (
-                not isinstance(intent, Mapping)
-                or intent.get("trade_id") != trade.trade_id
-                or intent.get("candidate_id") != candidate.candidate_id
-                or intent.get("symbol") != trade.symbol.value
-                or intent.get("entry_quantity") != str(trade.entry_quantity)
-                or intent.get("entry_position_version") != trade.entry_position_version
-                or intent.get("partial_command_id") != partial["command_id"]
-                or not isinstance(intent.get("chunks"), list)
-                or not intent["chunks"] or intent.get("order_link_id") is not None
-            ):
-                raise RuntimeError("Robot residual close intent unproven")
-            chunks = intent["chunks"]
-        fills = tuple(load_proven_residual_market_fill(self.store, trade, c) for c in chunks)
-        if (len({f.dedup_key for f in (prior, *fills)}) != 1 + len(fills)
-                or any(b.exchange_timestamp_ms < a.exchange_timestamp_ms
-                       for a, b in zip((prior, *fills), fills))):
-            raise RuntimeError("Robot residual close chunk lineage conflicts")
+        prior, facts, fills = load_wedge_residual_close_prefix(
+            self.store, trade, candidate,
+        )
         key = PositionKey(trade.trading_account_id, Category.LINEAR, trade.symbol, 0)
         position = self.store.get_position_projection(key)
         protection = self.store.get_protection_projection(key)
@@ -5431,7 +5426,7 @@ class PaperRuntime:
         ):
             raise RuntimeError("Robot residual close position lineage unproven")
         tick_size = self._instrument_provider(trade.symbol.value).tick_size
-        if not chunks:
+        if not fills:
             prove_wedge_partial_remainder(self.store, trade, position, protection, tick_size=tick_size)
         else:
             expected_stop, expected_take = wedge_expected_protection_prices(trade, tick_size=tick_size)
@@ -5451,7 +5446,7 @@ class PaperRuntime:
                        for c in self.store.load_unfinished_commands())
             ):
                 raise RuntimeError("Robot residual close protection unproven")
-        return len(chunks)
+        return len(fills)
 
     def _robot_prepare_manual_close(
         self, candidate, request: FullCloseCommandRequest,
