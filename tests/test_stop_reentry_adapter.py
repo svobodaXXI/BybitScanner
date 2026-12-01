@@ -5,6 +5,7 @@ pattern-specific entry-ready/risk mapping.
 """
 from dataclasses import replace
 from decimal import Decimal
+import json
 
 import pytest
 
@@ -412,6 +413,17 @@ def test_actual_paper_auto_stop_then_fresh_lshape_reserves_second_attempt(
     if not structure_compatible:
         assert admission.result.outcome == "WAIT", admission.result
         assert admission.result.reason_code == "REENTRY_THESIS_UNPROVEN"
+        assert json.loads(admission.decision.facts_json)["reentry_blocker"] == "FROZEN_LINEAGE_UNPROVEN"
+        assert admission.facts.reentry_blocker == "FROZEN_LINEAGE_UNPROVEN"
+        repeated = admit_arrived_auto_candidate(
+            store, account, source=SOURCE_SCANNER, candidate_ref="second",
+            protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+            candidate_store_dir=directory, clock_ms=lambda: 480_000,
+            daily_loss_gate_enabled=False,
+        )
+        assert repeated.decision == admission.decision
+        assert repeated.facts.reentry_blocker == "FROZEN_LINEAGE_UNPROVEN"
+        assert repeated.candidate is None
         assert admission.candidate is None
         assert not admission.candidate_created
         assert store.get_robot_candidate("second") is None
