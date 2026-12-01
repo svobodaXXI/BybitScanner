@@ -4,15 +4,18 @@ Keep native event AND host availability clocks; do not repair missing updates,
 claim complete prints, or turn a descriptive observation into entry advice.
 No file writer, network or trading side effect.
 """
+import hashlib
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
 from robot_entry_flow_evidence import (
-    FlowTransition, TakerPrint, existing_pattern_entry_scope,
+    FlowTransition, TakerPrint, aggregate_taker_prints, compare_flow_windows,
+    existing_pattern_entry_scope,
 )
 from terminal.market_data.ikigai_box_reversal_research import BoxBoundAbsorption
 from terminal.market_data.impulse_producer import certified_snapshot
+from terminal.market_data.impulse_observation import ObservedPrint, audit_recent_trade_overlap
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.sustained_absorption import (
     AbsorptionObservation, AvailablePrint, ReconstructedBook,
@@ -288,19 +291,8 @@ def join_box_l200_certified_prints(
     use candle colour as entry authority. No I/O, cache or order side effect.
     """
     try:
-        scope = existing_pattern_entry_scope(record)
-        if (scope is None or scope.pattern != "IKIGAI_BOX"
-                or record.trading_account_id.value != "paper"
-                or record.signal_snapshot["environment"] != "PAPER"
-                or record.signal_snapshot["execution_authorized"] is not False
-                or record.signal_snapshot["identity"]["symbol"] != scope.symbol
-                or record.signal_snapshot["plan"]["direction"] != scope.direction
-                or not isinstance(record.snapshot_sha256, str)
-                or len(record.snapshot_sha256) != 64
-                or any(c not in "0123456789abcdef" for c in record.snapshot_sha256)
-                or type(record.approved_at_ms) is not int
-                or type(record.updated_at_ms) is not int
-                or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
+        scope = _box_scope(record, decision_ms)
+        if scope is None:
             return None
         known = record.updated_at_ms
         tape, frames = snapshot["tape"], snapshot["book_frames"]
@@ -372,6 +364,149 @@ def join_box_l200_certified_prints(
             ),
             certified["flow_observation"]["transition"],
             source["print_facts_sha256"], closed_at_ms,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
+# Reuse the existing 20s/two-half observation and 5s preview freshness.
+# These are source-observation limits, not calibrated trading thresholds.
+RECENT_BOX_WINDOW_MS = 20_000
+RECENT_BOX_MAX_AGE_MS = 5_000
+
+
+def _box_scope(record, decision_ms):
+    try:
+        scope = existing_pattern_entry_scope(record)
+        if (scope is None or scope.pattern != "IKIGAI_BOX"
+                or record.trading_account_id.value != "paper"
+                or record.signal_snapshot["environment"] != "PAPER"
+                or record.signal_snapshot["execution_authorized"] is not False
+                or record.signal_snapshot["identity"]["symbol"] != scope.symbol
+                or record.signal_snapshot["plan"]["direction"] != scope.direction
+                or not isinstance(record.snapshot_sha256, str)
+                or len(record.snapshot_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in record.snapshot_sha256)
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int
+                or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
+            return None
+        return scope
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class BoxRecentPrintJoin:
+    absorption: BoxBoundAbsorption
+    print_transition: FlowTransition
+    print_facts_sha256: str
+    start_ms: int
+    end_ms: int
+    matched_prints: int
+    source_kind: str = field(default="BYBIT_RECENT_TRADE_EXACT_OVERLAP", init=False)
+    source_complete: bool = field(default=False, init=False)
+    trading_authorized: bool = field(default=False, init=False)
+
+
+def recent_box_window(record, snapshot, cursor, *, decision_ms):
+    """Select the latest bracketed past interval, without price selection or IO."""
+    try:
+        scope = _box_scope(record, decision_ms)
+        if scope is None or not isinstance(cursor, L200BookCursor):
+            return None
+        tape, frames = snapshot["tape"], snapshot["book_frames"]
+        if (cursor.symbol != scope.symbol or cursor.known != record.updated_at_ms
+                or tape["symbol"] != scope.symbol or tape["generation"] != cursor.generation
+                or tape["invalid_frames"] != 0 or tape["order_authority"] is not False
+                or tape["continuity"] != "UNPROVEN"
+                or type(cursor.epoch) is not int or cursor.epoch != snapshot["book_epoch"]
+                or cursor.anchor is None or not frames or cursor.last is not frames[-1]
+                or not isinstance(tape["prints"], tuple) or not tape["prints"]):
+            return None
+        for topic in (f"orderbook.200.{scope.symbol}", f"publicTrade.{scope.symbol}"):
+            ack = snapshot["subscription_acks"][topic]
+            if (ack["generation"] != cursor.generation
+                    or type(ack["received_at_ms"]) is not int
+                    or not 0 <= ack["received_at_ms"] <= cursor.anchor[0]):
+                return None
+        prints = tape["prints"]
+        if any(not isinstance(p, ObservedPrint) or type(p.received_at_ms) is not int
+               or not p.timestamp_ms <= p.received_at_ms <= decision_ms for p in prints):
+            return None
+        end = min(prints[-1].timestamp_ms, cursor.previous[2])
+        start = end - RECENT_BOX_WINDOW_MS
+        if not record.updated_at_ms < start < end <= decision_ms <= end + RECENT_BOX_MAX_AGE_MS:
+            return None
+        if prints[0].timestamp_ms >= start or prints[-1].timestamp_ms < end:
+            return None
+        midpoint = start + RECENT_BOX_WINDOW_MS // 2
+        if not any(start <= p.timestamp_ms < midpoint for p in prints) or not any(
+                midpoint <= p.timestamp_ms < end for p in prints):
+            return None
+        if not cursor.window(start=start, end=end, decision=decision_ms)[1]:
+            return None
+        return start, end
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
+def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
+                           window, decision_ms):
+    """REST-bracketed exact print overlap + causal L200, no M1 dependency.
+
+    The caller must fence the detached source across REST and reject late
+    changes to this window. Exact overlap is not an exchange completeness
+    claim; no entry or risk authority is provided.
+    """
+    try:
+        scope = _box_scope(record, decision_ms)
+        if scope is None or recent_box_window(record, snapshot, cursor,
+                                              decision_ms=decision_ms) != window:
+            return None
+        start, end = window
+        if (type(recent_response.get("time")) is not int
+                or not end <= recent_response["time"] <= decision_ms):
+            return None
+        # The REST bracket itself must be known by the response time.
+        rows = recent_response["result"]["list"]
+        if not isinstance(rows, list) or not 2 <= len(rows) <= 1000:
+            return None
+        if any(not isinstance(row["time"], str) or not row["time"].isascii()
+               or not row["time"].isdecimal()
+               or int(row["time"]) > recent_response["time"] for row in rows):
+            return None
+        tape = snapshot["tape"]
+        audit = audit_recent_trade_overlap(tape, recent_response,
+                                           start_ms=start, end_ms=end)
+        if audit.status != "EXACT_OVERLAP_MATCH":
+            return None
+        selected = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
+        midpoint = start + RECENT_BOX_WINDOW_MS // 2
+        windows = tuple(aggregate_taker_prints(
+            tuple(TakerPrint(scope.symbol, p.trade_id, p.timestamp_ms,
+                             p.side, p.price, p.quantity)
+                  for p in selected if left <= p.timestamp_ms < right),
+            symbol=scope.symbol, start_ms=left, end_ms=right,
+        ) for left, right in ((start, midpoint), (midpoint, end)))
+        if any(w is None for w in windows):
+            return None
+        result = _measure_l200_window(
+            cursor, direction=scope.direction, start=start, end=end,
+            decision=decision_ms, raw_prints=tuple(asdict(p) for p in selected),
+            bracketed=True,
+        )
+        if result.observation is None:
+            return None
+        digest = hashlib.sha256("\n".join(
+            f"{p.trade_id}|{p.timestamp_ms}|{p.sequence}|{p.side}|{p.price}|{p.quantity}"
+            for p in selected).encode("utf-8")).hexdigest()
+        return BoxRecentPrintJoin(
+            BoxBoundAbsorption(scope.candidate_id, scope.state_revision,
+                               record.snapshot_sha256, scope.symbol,
+                               cursor.generation, decision_ms, result.observation),
+            compare_flow_windows(*windows, decision_ms=decision_ms),
+            digest, start, end, audit.matched_count,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
         return None

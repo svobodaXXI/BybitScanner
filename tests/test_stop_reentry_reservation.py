@@ -317,6 +317,72 @@ def test_third_fresh_pattern_allowed_fourth_denied_without_new_budget(prepared):
     assert count(path) == 3
 
 
+def test_mixed_closed_attempt_costs_are_counted_but_catapult_does_not_authorize_retry(prepared):
+    from unittest.mock import patch
+    from terminal.application.robot_manual_close_proof import RobotManualCloseEvidence
+
+    store, path = prepared
+    with store.robot_admission_transaction():
+        assert reserve(store)
+    # Isolated budget-layer fixture. Exact real owner CATAPULT_FULL identity,
+    # command, fees and fill are tested separately in the PAPER owner suite.
+    store.create_robot_trade(
+        trade_id="trade-2", trading_account_id=ACCOUNT,
+        candidate_id="second", symbol=Symbol("LABUSDT"), direction="LONG",
+        pattern="Falling Wedge", source_timeframe="1", signal_time_ms=420,
+        entry_time_ms=470, entry_path="LIMIT", actual_wv=Decimal("1"),
+        average_entry=Decimal("1"), stop_price=Decimal("0.8"),
+        take_price=Decimal("1.2"), entry_quantity=Decimal("10"),
+        entry_position_version=4, created_at_ms=470,
+    )
+    store.close_robot_trade(
+        "trade-2", exit_time_ms=600, exit_price=Decimal("0.85"),
+        exit_reason="CATAPULT_FULL", realized_pnl_usdt=Decimal("-1.5"),
+        realized_pnl_pct=Decimal("-17"), fees_costs_usdt=Decimal("0.2"),
+        updated_at_ms=610,
+    )
+    store.create_robot_candidate(
+        candidate_id="third", trading_account_id=ACCOUNT,
+        symbol=Symbol("LABUSDT"), status="APPROVED",
+        signal_snapshot={"pattern": "Falling Wedge", "test": "third"},
+        approved_at_ms=750, updated_at_ms=750,
+    )
+    with store.robot_admission_transaction():
+        campaign = store._connection.execute(
+            "SELECT * FROM robot_reentry_campaigns WHERE campaign_id=?",
+            ("thesis-lab-long",),
+        ).fetchone()
+        rows = store._connection.execute(
+            "SELECT * FROM robot_reentry_attempts WHERE campaign_id=? ORDER BY attempt_index",
+            ("thesis-lab-long",),
+        ).fetchall()
+        with patch(
+            "terminal.application.robot_manual_close_proof.load_historical_robot_catapult_close",
+            return_value=None,
+        ):
+            with pytest.raises(PersistenceError, match="CATAPULT_FULL closure missing"):
+                store._prove_closed_reentry_campaign_spend(ACCOUNT, campaign, rows)
+        with patch(
+            "terminal.application.robot_manual_close_proof.load_historical_robot_catapult_close",
+            return_value=RobotManualCloseEvidence(
+                600, Decimal("0.85"), Decimal("-1.5"), Decimal("-17"), Decimal("0.2"),
+            ),
+        ) as proof:
+            # STOP 2 + 0.5; CATAPULT 1.5 + 0.2. Frozen budget stays 10.
+            spent, exit_ms, last_stop, has_catapult = (
+                store._prove_closed_reentry_campaign_spend(ACCOUNT, campaign, rows)
+            )
+            assert (spent, exit_ms, last_stop, has_catapult) == (
+                Decimal("4.2"), 600, None, True,
+            )
+            assert Decimal(campaign["original_risk_budget_usdt"]) - spent == Decimal("5.8")
+            proof.assert_called_once_with(store, "trade-2")
+            with pytest.raises(PersistenceError, match="shared impulse admission"):
+                reserve(store, candidate_id="third", confirmed_at_ms=700,
+                        reserved_at_ms=760, reserved_risk_usdt=Decimal("1"))
+    assert count(path) == 2
+
+
 def test_restart_with_outstanding_retry_limit_preserves_slot_and_blocks_new_order(prepared):
     """Crash/reopen after attempt 2 approval never loses its pending LIMIT.
 

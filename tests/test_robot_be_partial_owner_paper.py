@@ -455,6 +455,85 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(trade.realized_pnl_usdt,
                          (fills[-1].price.value - trade.average_entry) * self.initial)
 
+    def test_historical_catapult_proof_reuses_exact_settled_economics(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from terminal.application.robot_manual_close_proof import (
+            prove_historical_robot_catapult_close, prove_robot_catapult_close,
+            load_historical_robot_catapult_close, robot_owned_entry_fees,
+        )
+        from terminal.domain.models import CommandId
+
+        receipt, clock_ms, candle, decision = self._catapult_case()
+        with patch("time.time", return_value=clock_ms / 1000), patch(
+            "robot_protection.observe_wedge_catapult", side_effect=decision,
+        ):
+            book = _crossing_book(self.symbol.value, bid="64150", ask="64150.5")
+            result = self.runtime._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=candle,
+                book=book, fade_receipt=receipt,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        store = self.runtime.store
+        trade = store.get_robot_trade(self.trade_id)
+        candidate = store.get_robot_candidate(self.candidate_id)
+        intent = candidate.robot_state["execution"]["wedge_catapult_intent"]
+        command = store.get_command(CommandId(intent["command_id"]))
+        entry, exit_fill = store.load_executions_for_symbol(self.account, self.symbol)
+        args = dict(trade=trade, candidate=candidate, command=command,
+                    fill=exit_fill, entry_fees=entry.fee)
+        proof = prove_historical_robot_catapult_close(**args)
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof.realized_pnl_usdt, trade.realized_pnl_usdt)
+        self.assertEqual(proof.fees_costs_usdt, trade.fees_costs_usdt)
+        self.assertEqual(robot_owned_entry_fees(store, trade), entry.fee)
+        self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
+        self.assertIsNone(load_historical_robot_catapult_close(store, "missing-trade"))
+        with patch.object(store, "get_position_projection", side_effect=AssertionError(
+            "historical closure cannot depend on the current position",
+        )):
+            self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
+            # Exercise the actual campaign cost reader against the same
+            # committed trade and owned executions, with fixture membership
+            # only. No mocked close proof or financial facts, no reservation.
+            with store.robot_admission_transaction():
+                spent, exit_ms, stop_exec, has_catapult = (
+                    store._prove_closed_reentry_campaign_spend(
+                        self.account,
+                        {"symbol": self.symbol.value, "direction": trade.direction},
+                        ({"candidate_id": self.candidate_id},),
+                    )
+                )
+                self.assertEqual(spent, max(
+                    Decimal("0"), sum(f.fee for f in (entry, exit_fill))
+                    - (exit_fill.price.value - trade.average_entry) * self.initial,
+                ))
+                self.assertEqual(exit_ms, trade.exit_time_ms)
+                self.assertIsNone(stop_exec)
+                self.assertTrue(has_catapult)
+        # Today's projection is not a historical input. The live finalizer
+        # must still refuse an already closed trade even if currently FLAT.
+        self.assertIsNone(prove_robot_catapult_close(
+            **args, position=store.get_position_projection(self.key),
+        ))
+        for changed in (
+            dict(trade=replace(trade, exit_reason="STOP")),
+            dict(trade=replace(trade, realized_pnl_usdt=trade.realized_pnl_usdt + 1)),
+            dict(trade=replace(trade, fees_costs_usdt=trade.fees_costs_usdt + 1)),
+            dict(trade=replace(trade, exit_time_ms=trade.exit_time_ms + 1)),
+            dict(candidate=replace(candidate, status="OPEN")),
+            dict(candidate=replace(candidate, candidate_id="other-candidate")),
+            dict(entry_fees=entry.fee + 1),
+            dict(fill=entry),
+            dict(command=None),
+        ):
+            with self.subTest(changed=list(changed)):
+                self.assertIsNone(prove_historical_robot_catapult_close(
+                    **{**args, **changed},
+                ))
+        self.assertEqual(store.get_robot_trade(self.trade_id), trade)
+        self.assertEqual(store.get_robot_candidate(self.candidate_id), candidate)
+
     def test_catapult_unknown_restart_does_not_repeat_and_preserves_stop(self):
         from unittest.mock import patch
         from terminal.api.models import CommandResult

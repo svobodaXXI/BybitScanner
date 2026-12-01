@@ -919,7 +919,24 @@ try:
     from tools import vps_manual_main_gateway as gateway
     if Path(gateway.__file__).resolve() != root / "tools/vps_manual_main_gateway.py":
         raise ValueError("main_gateway_module_origin_unproven")
-    if phase == "quiesce":
+    if phase == "preflight":
+        # Reuse the installed predecessor's exact unit/state contract without
+        # calling its mutating quiesce function. An already stopped service
+        # must not leave an unexplained listener; reattest after actual STOP.
+        import subprocess
+        installed = units / gateway.UNIT
+        if not installed.exists():
+            if installed.is_symlink() or gateway._main_port_listening():
+                raise ValueError("unowned_main_gateway_port_or_unit")
+        else:
+            gateway._unit_attested(root, unit_dir=units, uid=int(uid_arg))
+            state = gateway._service_state(run=subprocess.run, installed=installed)
+            if state not in ("active", "starting", "inactive", "failed"):
+                raise ValueError("main_gateway_state_unproven")
+            if state in ("inactive", "failed") and gateway._main_port_listening():
+                raise ValueError("main_gateway_stopped_listener_unproven")
+        result = "READY: installed MAIN gateway preflight"
+    elif phase == "quiesce":
         result = gateway.quiesce_gateway_after_paper_stop(
             root=root, unit_dir=units, uid=int(uid_arg))
     elif phase == "prepare":
@@ -947,7 +964,7 @@ def _installed_gateway_phase(
     """
     from tools.vps_release_identity import verify_release
 
-    if phase not in ("quiesce", "prepare") or re.fullmatch(r"[0-9a-f]{40}", target) is None:
+    if phase not in ("preflight", "quiesce", "prepare") or re.fullmatch(r"[0-9a-f]{40}", target) is None:
         raise ValueError("main_gateway_phase_invalid")
     if verify_release(root, manifest) != target:
         raise ValueError("main_gateway_phase_release_mismatch")
@@ -1391,6 +1408,21 @@ def deploy_staged_editor_only(
                     target, stage=stage, root=root, manifest=manifest_path,
                     unit_dir=installed_units, uid=trusted_uid,
                 )
+                # Refuse a known old MAIN unit/state blocker before consuming
+                # a fresh canonical STOP intent. The actual quiesce still
+                # reattests after confirmed PAPER shutdown.
+                if gateway_scope:
+                    try:
+                        if not isinstance(current, str):
+                            raise ValueError("main_gateway_predecessor_unproven")
+                        _installed_gateway_phase(
+                            "preflight", current, root=root, manifest=manifest_path,
+                            unit_dir=installed_units, uid=trusted_uid,
+                        )
+                    except (OSError, ValueError) as exc:
+                        return ("BLOCKED: manual_main_gateway_pre_STOP_preflight:"
+                                + type(exc).__name__ + ":" + str(exc)[:160]
+                                + "; no STOP or deployment")
                 # Ordinary STOP is a single mutating action. The exact dual-orphan
                 # fallback requires its own explicit opt-in, never implied by update.
                 if stop is None:

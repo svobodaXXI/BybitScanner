@@ -1131,6 +1131,29 @@ class WedgeCatapultObservationTests(unittest.TestCase):
                 self.assertLess(choice.projected_net_usdt, 0)
                 self.assertEqual(choice.state_revision, host.state_revision)
 
+    def test_owner_decision_must_precede_apex_even_with_pre_apex_book(self):
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                host.signal_snapshot["robot_geometry"]["apex"]["index"] = 102.003
+                self.assertIsNotNone(evaluate(host, receipt, candle, book,
+                                              **(values | {"observed_at_ms": 360_179})))
+                for now in (360_180, 360_200):
+                    self.assertIsNone(evaluate(host, receipt, candle, book,
+                                               **(values | {"observed_at_ms": now})))
+
+    def test_newly_closed_minute_invalidates_previous_flow_certificate(self):
+        from dataclasses import replace
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                # Same still-fresh book; only the owner clock crosses the minute.
+                book = replace(book, received_at_ms=419_999)
+                self.assertIsNotNone(evaluate(host, receipt, candle, book,
+                                              **(values | {"observed_at_ms": 419_999})))
+                self.assertIsNone(evaluate(host, receipt, candle, book,
+                                           **(values | {"observed_at_ms": 420_000})))
+
     def test_missing_or_noncausal_evidence_never_requests_exit(self):
         from dataclasses import replace
         evaluate, host, receipt, candle, book, values = self.case()
