@@ -503,6 +503,18 @@ unchanged. Never reinterpret already-owned v0.1 orders or fills as this mode.
   limit, geometry, cumulative campaign risk or automatic reentry policy.
   LIVE remains prohibited.
 
+Runtime wiring (default OFF, implementation only): `BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER=1`
+selects the new standalone first-entry mode, with the existing active pattern-flow
+and Box L200 source opt-ins. If the new mode is selected but source evidence,
+coverage or owner dispatch is unavailable, the new standalone candidate waits;
+it does not create the old grid. Existing committed grid ownership and linked
+MIRROR lifecycle retain their existing handling. The observer notifies the
+canonical monitor on a fresh join (no extra fast polling of the whole Robot);
+the monitor uses its existing idle guard and serialized PAPER owner. The
+original receipt may survive the bounded protected-coverage promotion only
+within its original lifetime. Actual deployment/activation requires separate
+owner authority and the isolated end-to-end lifecycle evidence.
+
 The historic grid contract below remains authoritative for existing v0.1
 ownership and recovery, not a second order-placement option for an activated
 vNext first-attempt candidate.
