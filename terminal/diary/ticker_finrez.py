@@ -486,6 +486,7 @@ def project_paper_closed_episode_facts(
     if not evidence:
         raise StatisticsScopeError("execution_evidence_not_available")
     allocations: list[dict[str, object]] = []
+    exit_actions: list[dict[str, object]] = []
     total_fees = Decimal("0")
     for item in episode.allocations:
         execution = evidence.get(item.execution_key)
@@ -507,6 +508,16 @@ def project_paper_closed_episode_facts(
             "allocation_role": item.role.value,
             "controller": controller,
         })
+        action = (snapshot.robot_exit_actions or {}).get(item.execution_key)
+        if (owner == "ROBOT" and controller == "ROBOT"
+                and execution.quantity.value == item.quantity and execution.fee == item.fee
+                and ((action == "WEDGE_PARTIAL" and item.role is AllocationRole.REDUCE)
+                     or (action in {"CATAPULT_FULL", "CATAPULT_REMAINDER"} and item.role is AllocationRole.CLOSE))):
+            exit_actions.append({
+                "execution_id": item.execution_key.exec_id.value,
+                "order_id": execution.order_id.value,
+                "action": action,
+            })
     if len(allocations) != len(episode.allocations) or total_fees != episode.execution_fees:
         raise StatisticsScopeError("episode_allocation_fees_mismatch")
     return {
@@ -528,6 +539,7 @@ def project_paper_closed_episode_facts(
         "pnl_basis": "REALIZED_PRICE_MINUS_EXECUTION_FEES",
         "replay_evidence": "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
         "execution_allocations": allocations,
+        **({"robot_exit_actions": exit_actions} if exit_actions else {}),
     }
 
 
