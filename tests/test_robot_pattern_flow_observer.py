@@ -1073,6 +1073,20 @@ class ObserverTests(unittest.TestCase):
                             self.assertIsNone(committed_entry.robot_state["breakout_index"])
                             self.assertEqual(store.get_robot_reentry_attempt_index(account, stored.candidate_id), 1)
                             self.assertEqual(len(store.load_active_paper_limits(account, stored.symbol)), 1)
+                            from terminal.application.triangle_impulse_entry import (
+                                triangle_owned_order_identity_valid, triangle_impulse_entry_window_valid,
+                            )
+                            native_order, = store.load_active_paper_limits(account, stored.symbol)
+                            self.assertTrue(triangle_owned_order_identity_valid(committed_entry, native_order))
+                            def eligible(event=now, clock=now, version=runtime.version, order=native_order):
+                                return triangle_impulse_entry_window_valid(
+                                    committed_entry, order, ready_version=version, event_ms=event, now_ms=clock)
+                            self.assertTrue(eligible())
+                            self.assertFalse(eligible(version=runtime.version+1))
+                            self.assertFalse(eligible(event=now-1))
+                            self.assertFalse(eligible(clock=window[1]+5001))
+                            self.assertFalse(eligible(order=replace(native_order, filled_quantity=Decimal("0.5"))))
+                            self.assertFalse(eligible(order=replace(native_order, quantity=Decimal("2"))))
                             self.assertIsNone(commit())
                             self.assertEqual(len(calls), 2)
                     finally:
@@ -1086,6 +1100,12 @@ class ObserverTests(unittest.TestCase):
                     "entry_admission_version": 2, "triangle_impulse_intent": intent,
                 }
                 self.assertTrue(observer.triangle_impulse_source_current(committed, ready_version=2))
+                self.assertTrue(observer.triangle_impulse_event_valid(committed, book, ready_version=2, now_ms=now))
+                self.assertFalse(observer.triangle_impulse_event_valid(
+                    committed, replace(book, bids=(PriceLevel(Price(Decimal("100")), Quantity(Decimal("10"))),)),
+                    ready_version=2, now_ms=now))
+                self.assertFalse(observer.triangle_impulse_event_valid(
+                    committed, book, ready_version=3, now_ms=now))
                 self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=3))
                 for key, bad in (
                     ("stop_price", "99"), ("take_price", "110"), ("net_rr", "99"),
