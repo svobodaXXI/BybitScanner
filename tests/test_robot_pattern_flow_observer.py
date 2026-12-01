@@ -853,13 +853,37 @@ class ObserverTests(unittest.TestCase):
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
         from copy import deepcopy
         from dataclasses import replace
-        from robot_state_machine import STATE_VERSION
+        from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
         from tests.test_sustained_absorption import L200WindowTests
 
         record, original, _, recent, window, now = L200WindowTests().recent_fixture()
-        record.signal_snapshot = {"pattern": "Triangle Compression", "symbol": record.symbol.value}
-        record.robot_state = {"pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
-                              "direction": None, "state_version": STATE_VERSION}
+        # Real frozen M5→M1 handoff: the source M5 closes at 1,800,000,
+        # and the entire short-window observation occurs inside the first
+        # subsequent still-open M1 (index 105). Bounds there are 99/101.
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -1.0, "intercept": 202.0},
+            "lower_line": {"slope": 1.0, "intercept": -2.0},
+            "apex": {"index": 102, "price": 100.0, "valid_intersection": True},
+        }
+        source_ms = 1_500_000
+        record.signal_snapshot = {
+            "pattern": "Triangle Compression", "symbol": record.symbol.value,
+            "geometry": geometry, "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+        }
+        record.robot_state, _ = initialize_triangle_from_m5({
+            "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+        })
+        self.assertIsNone(record.robot_state["direction"])
+        self.assertEqual(triangle_flow_bounds(record, window[0]),
+                         (Decimal("99"), Decimal("101")))
         frames = deepcopy(original["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**original, "book_frames": frames}
@@ -883,7 +907,7 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(observer.once(), 0)
                 self.assertEqual(calls, [])
                 self.assertEqual(rest.requests, [])
-                observer.bind_triangle_flow(lambda host, stamp: (Decimal("99"), Decimal("101")),
+                observer.bind_triangle_flow(triangle_flow_bounds,
                                             lambda host, epoch: notifications.append((host.candidate_id, epoch)))
                 self.assertEqual(observer.once(), 0)
                 self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
