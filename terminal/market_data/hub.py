@@ -229,8 +229,6 @@ class _FlowOnlyContext:
         topics = [f"publicTrade.{self.symbol}"]
         if self.capture_book:
             topics.append(self.book_topic)
-        if self.liquidation_subscription is not None:
-            topics.append(self.liquidation_subscription.topic)
         return topics
 
     def __post_init__(self) -> None:
@@ -393,20 +391,17 @@ class MarketDataHub:
                 former = self._flow_only.pop(normalized, None)
                 context = self._context_factory(normalized, instrument.tick_size)
                 if former is not None:
-                    research_topics = [former.book_topic] if former.capture_book else []
-                    if former.liquidation_subscription is not None:
-                        former.liquidation_subscription.invalidate("PROTECTED_PROMOTION")
-                        research_topics.append(former.liquidation_subscription.topic)
-                    if research_topics and self._ws is not None:
+                    if former.capture_book and self._ws is not None:
                         try:
                             with self._send_lock:
                                 self._ws.send(json.dumps({
                                     "op": "unsubscribe",
                                     "req_id": f"flow:{normalized}:book-release",
-                                    "args": research_topics,
+                                    "args": [former.book_topic],
                                 }))
                         except Exception:
                             pass
+                    self._release_liquidation_subscription(former, "PROTECTED_PROMOTION")
                     former.book_frames.clear()
                     context.impulse_observation = former.impulse_observation
                     context.trades_subscription_state = former.trades_subscription_state
@@ -560,6 +555,23 @@ class MarketDataHub:
             return None
         return {"book": first, "trades": trades}
 
+    def _release_liquidation_subscription(self, context: _FlowOnlyContext,
+                                          reason: str) -> None:
+        """Caller holds hub lock; optional unsubscribe is isolated from other topics."""
+        subscription = context.liquidation_subscription
+        if subscription is None:
+            return
+        subscription.invalidate(reason)
+        if self._ws is not None and context.liquidation_socket is self._ws:
+            try:
+                with self._send_lock:
+                    self._ws.send(json.dumps({
+                        "op": "unsubscribe", "req_id": "liq-release:" + uuid4().hex,
+                        "args": [subscription.topic],
+                    }))
+            except Exception:
+                pass  # No optional failure may prevent existing lease cleanup.
+
     def begin_passive_liquidation_capture(
         self, context: object, lease: LiquidationLease,
     ) -> bool:
@@ -646,8 +658,6 @@ class MarketDataHub:
             passive.trade_bootstrap_complete = False
             passive.trades_subscription_state = "NOT_SUBSCRIBED"
             passive.impulse_observation.mark_gap()
-            if passive.liquidation_subscription is not None:
-                passive.liquidation_subscription.invalidate("LEASE_RELEASED")
             passive.book_frames.clear()
             # Atomically fence promotion of a protected full context until
             # this unsubscribe has been queued on the SAME socket.
@@ -662,6 +672,7 @@ class MarketDataHub:
                         }))
                 except Exception:
                     pass  # disconnect/reconnect still fences the source
+            self._release_liquidation_subscription(passive, "LEASE_RELEASED")
             return True
 
     def list_flow_contexts(self) -> tuple[SymbolContext | _FlowOnlyContext, ...]:
@@ -819,10 +830,7 @@ class MarketDataHub:
                 context.capture_book = False
                 context.book_frames.clear()
         else:
-            topics = [f"publicTrade.{context.symbol}"]
-            if context.capture_book:
-                topics.append(context.book_topic)
-            self._send_passive_request(ws, context, tuple(topics))
+            self._send_passive_request(ws, context, tuple(context.topics()))
 
     def _send_book_only(self, ws, context: SymbolContext) -> None:
         context.subscription_state = "SUBSCRIBING"
