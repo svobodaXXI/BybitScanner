@@ -122,7 +122,7 @@ from terminal.exchange.bybit_account_validation import BybitAccountValidator
 from terminal.exchange.bybit_v5_adapter import BybitCredentials, BybitV5ReadAdapter
 from terminal.exchange.bybit_v5_mutation_adapter import BybitEnvironment, BybitV5MutationAdapter
 from terminal.market_data.book_provider import MarketBookProvider
-from terminal.market_data.models import NormalizedOrderBook
+from terminal.market_data.models import BookHealth, NormalizedOrderBook
 from terminal.paper.executor import PaperLimitExecutor, PaperMarketExecutor
 from terminal.persistence.sqlite_store import (
     ExecutionApplyResult, PaperProtectionObligationRecord, RobotTradeRecord,
