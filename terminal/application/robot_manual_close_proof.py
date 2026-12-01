@@ -322,6 +322,37 @@ def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
         return None
 
 
+def robot_owned_entry_fees(store, trade) -> Decimal | None:
+    """Canonical fees of the attested Robot entry orders, not symbol-wide fees."""
+    from terminal.application.robot_breakout_monitor import (
+        RobotBreakoutMonitorError, robot_entry_order_ids,
+    )
+
+    candidate = store.get_robot_candidate(trade.candidate_id)
+    if (candidate is None or candidate.robot_state is None
+            or trade.entry_path not in {"LIMIT", "MARKET"}
+            or trade.entry_quantity is None):
+        return None
+    try:
+        order_ids = robot_entry_order_ids(
+            store, trade.trading_account_id, candidate,
+            candidate.robot_state.get("execution") or {}, entry_path=trade.entry_path,
+        )
+    except RobotBreakoutMonitorError:
+        return None
+    entry_side = OrderSide.BUY if trade.direction == "LONG" else OrderSide.SELL
+    fills = tuple(
+        fill
+        for order_id in order_ids
+        for fill in store.load_executions_for_order(trade.trading_account_id, order_id)
+    )
+    if (not fills
+            or any(fill.symbol != trade.symbol or fill.side is not entry_side for fill in fills)
+            or sum((fill.quantity.value for fill in fills), Decimal("0")) != trade.entry_quantity):
+        return None
+    return sum((fill.fee for fill in fills), Decimal("0"))
+
+
 def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
                                           entry_fees):
     """Re-attest a canonical settled PAPER trade, not today's position.
@@ -358,5 +389,34 @@ def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
         ):
             return None
         return evidence
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def load_historical_robot_catapult_close(store, trade_id: str):
+    """Read the exact settled close and owned entry fees from the owner ledger.
+
+    No current projection lookup, order dispatch, persistence or caller-supplied
+    fees. A consumer must independently establish current Admission authority.
+    """
+    from terminal.domain.models import CommandId, ExecutionDedupKey, ExecutionId
+
+    try:
+        trade = store.get_robot_trade(trade_id)
+        if trade is None or trade.exit_reason != "CATAPULT_FULL":
+            return None
+        candidate = store.get_robot_candidate(trade.candidate_id)
+        if candidate is None or candidate.status != "CLOSED":
+            return None
+        intent = candidate.robot_state["execution"]["wedge_catapult_intent"]
+        command = store.get_command(CommandId(intent["command_id"]))
+        fill = store.get_execution(ExecutionDedupKey(
+            trade.trading_account_id, Category.LINEAR,
+            ExecutionId("paper-exec-" + intent["order_link_id"]),
+        ))
+        return prove_historical_robot_catapult_close(
+            trade=trade, candidate=candidate, command=command, fill=fill,
+            entry_fees=robot_owned_entry_fees(store, trade),
+        )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
