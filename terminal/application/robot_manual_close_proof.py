@@ -95,8 +95,30 @@ def prove_robot_manual_close(
 
 
 def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent):
-    """Common exact fill, quantity, version and flat economics proof."""
-    if trade.exit_time_ms is not None or trade.pattern == "IKIGAI_BOX":
+    """Live finalization additionally requires the exact current FLAT projection."""
+    if trade.exit_time_ms is not None or candidate.status != "OPEN":
+        return None
+    evidence = _owned_full_close_economics(trade, candidate, fills, entry_fees, intent)
+    if evidence is None:
+        return None
+    if (
+        position.position_key.trading_account_id != trade.trading_account_id
+        or position.position_key.symbol != trade.symbol
+        or position.position_key.category is not Category.LINEAR
+        or position.position_key.position_idx != 0
+        or position.side is not PositionSide.FLAT
+        or position.quantity.value != 0
+        # Exactly one aggregate PAPER execution per registered chunk.
+        or position.version != trade.entry_position_version + len(fills)
+        or position.updated_at_ms != evidence.exit_time_ms
+    ):
+        return None
+    return evidence
+
+
+def _owned_full_close_economics(trade, candidate, fills, entry_fees, intent):
+    """Immutable lot identity, exact fills and economics, not FLAT proof."""
+    if trade.pattern == "IKIGAI_BOX":
         return None
     links = manual_close_intent_links(intent)
     if links is None or len(links) != len(fills):
@@ -109,7 +131,6 @@ def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, inten
         or intent.get("candidate_id") != candidate.candidate_id
         or intent.get("symbol") != trade.symbol.value
         or candidate.symbol != trade.symbol
-        or candidate.status != "OPEN"
         or trade.candidate_id != candidate.candidate_id
         or trade.entry_quantity is None
         or trade.entry_quantity <= 0
@@ -122,19 +143,6 @@ def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, inten
     except (InvalidOperation, TypeError, ValueError):
         return None
     if frozen_quantity != trade.entry_quantity:
-        return None
-    if (
-        position.position_key.trading_account_id != trade.trading_account_id
-        or position.position_key.symbol != trade.symbol
-        or position.position_key.category is not Category.LINEAR
-        or position.position_key.position_idx != 0
-        or position.side is not PositionSide.FLAT
-        or position.quantity.value != 0
-        # Exactly one aggregate PAPER Market execution per registered chunk
-        # must have advanced the previously attested Robot lot; any
-        # intervening fill outside this exact chunk sequence is ambiguous.
-        or position.version != trade.entry_position_version + len(links)
-    ):
         return None
     closing_side = (
         OrderSide.SELL if trade.direction == "LONG"
@@ -174,8 +182,6 @@ def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, inten
     # The whole chunk sequence must account for exactly the attested lot --
     # not a partial sequence (still-open risk) and never more (double fill).
     if total_quantity != trade.entry_quantity:
-        return None
-    if position.updated_at_ms != last_timestamp:
         return None
     if (
         entry_fees is None
@@ -254,9 +260,8 @@ def _catapult_identity(trade, revision, closed_ms, book_ms, source, vwap, net):
     }
 
 
-def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
-                               entry_fees):
-    """No synthetic MANUAL attribution, no retry; prove the one exact filled command."""
+def _verified_catapult_intent(*, trade, candidate, command, fill):
+    """Verify immutable catapult identity and its exact filled command."""
     try:
         if (trade.trading_account_id.value != "paper"
                 or candidate.trading_account_id != trade.trading_account_id
@@ -275,8 +280,7 @@ def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
             Decimal(intent["executable_vwap"]), Decimal(intent["projected_net_usdt"]),
         )
         if (dict(intent) != rebuilt
-                or candidate.state_revision < intent["source_revision"] + 1
-                or position.sync_state not in ("synced", "synchronized")):
+                or candidate.state_revision < intent["source_revision"] + 1):
             return None
         link = intent["order_link_id"]
         side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
@@ -297,8 +301,62 @@ def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
                 or fill.exchange_timestamp_ms < intent["book_received_at_ms"]
                 or fill.price.value != Decimal(intent["executable_vwap"])):
             return None
+        return intent
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
+                               entry_fees):
+    """Live finalization: exact command, fill AND synchronized FLAT projection."""
+    try:
+        intent = _verified_catapult_intent(
+            trade=trade, candidate=candidate, command=command, fill=fill,
+        )
+        if intent is None or position.sync_state not in ("synced", "synchronized"):
+            return None
         return _prove_owned_full_close(
             trade, candidate, position, (fill,), entry_fees, intent,
         )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
+                                          entry_fees):
+    """Re-attest a canonical settled PAPER trade, not today's position.
+
+    Inputs must be durable records from the existing owner ledger. The original
+    atomic close transaction supplies the terminal CLOSED/exit attestation;
+    immutable command, fill and economics must independently agree. This
+    cannot prove current FLAT or authorize a new order. A later Admission
+    transaction must prove current ownership/FLAT and all fresh entry gates.
+    """
+    try:
+        if (candidate.status != "CLOSED" or trade.exit_reason != "CATAPULT_FULL"
+                or trade.exit_time_ms is None
+                or trade.exit_time_ms < trade.entry_time_ms
+                or trade.updated_at_ms < trade.exit_time_ms
+                or candidate.updated_at_ms < trade.updated_at_ms):
+            return None
+        intent = _verified_catapult_intent(
+            trade=trade, candidate=candidate, command=command, fill=fill,
+        )
+        if intent is None:
+            return None
+        evidence = _owned_full_close_economics(
+            trade, candidate, (fill,), entry_fees, intent,
+        )
+        if evidence is None or (
+            evidence.exit_time_ms, evidence.exit_price,
+            evidence.realized_pnl_usdt, evidence.realized_pnl_pct,
+            evidence.fees_costs_usdt,
+        ) != (
+            trade.exit_time_ms, trade.exit_price,
+            trade.realized_pnl_usdt, trade.realized_pnl_pct,
+            trade.fees_costs_usdt,
+        ):
+            return None
+        return evidence
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
