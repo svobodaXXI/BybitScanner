@@ -1,0 +1,122 @@
+"""Atomic first Triangle impulse entry through canonical PAPER Admission/Limit owner.
+
+The caller supplies only already available pinned flow, executable book,
+coverage, instrument and daily marks. No second executor, exchange requests,
+or autonomous candidate admission.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from robot_entry_limit import (
+    TRIANGLE_IMPULSE_LIMIT_MODE, triangle_impulse_intent_matches_source,
+)
+from terminal.api.models import CommandResultStatus
+from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
+from terminal.application.robot_admission import PAPER_ACCOUNT_ID, reserve_triangle_first_impulse
+from terminal.application.robot_reentry_adapter import REENTRY_ADVERSE_SLIPPAGE_FRACTION
+from terminal.persistence.sqlite_store import PersistenceError
+
+TRIANGLE_IMPULSE_ENTRY_PHASE = "TRIANGLE_IMPULSE_ENTRY"
+
+
+class _RollbackEntry(PersistenceError):
+    """Expected failure after reservation/order write: roll back the entire unit."""
+
+
+def commit_triangle_impulse_entry(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size,
+    daily_marks, clock_ms, create_entry, max_book_age_ms=1000,
+):
+    """Commit first risk reservation, real ENTRY and exact candidate link together.
+
+    create_entry MUST be the canonical serialized PAPER LIMIT guard with
+    explicit participation in this Admission transaction. The new durable
+    mode remains fenced until its specific live-source matcher is wired.
+    An unproven account commitment is never silently omitted from headroom.
+    """
+    if store.in_robot_admission_transaction():
+        raise ValueError("Triangle impulse entry owns its Admission transaction")
+    account = PAPER_ACCOUNT_ID
+    try:
+        with store.robot_admission_transaction():
+            record = store.get_robot_candidate(candidate_id)
+            if (record is None or record.trading_account_id != account
+                    or record.status != "APPROVED" or record.state_revision != expected_revision
+                    or record.signal_snapshot.get("pattern") != "Triangle Compression"):
+                return None
+            # Reuse the current conservative account-risk collector. It
+            # refuses unknown/unbounded pending obligations (including
+            # non-Box working LIMITs) rather than inventing spare capacity.
+            maximum = _box_impulse_account_limit(
+                store, account, now_ms=clock_ms(), daily_marks=daily_marks)
+            if maximum is None or not maximum.is_finite() or maximum <= 0:
+                return None
+            book = get_book(record.symbol.value)
+            reserved = reserve_triangle_first_impulse(
+                store, candidate_id=candidate_id, expected_revision=expected_revision,
+                expected_ready_version=expected_ready_version,
+                get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
+                coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
+                max_book_age_ms=max_book_age_ms,
+            )
+            if reserved is None:
+                return None
+            quote, intent, proposal = reserved
+            receipt = get_pinned_receipt(record)
+            def source_current():
+                return (clock_ms() <= intent["expires_at_ms"]
+                        and coverage_ready(record.symbol.value) is True
+                        and get_book(record.symbol.value) == book
+                        and get_pinned_receipt(record) == receipt
+                        and triangle_impulse_intent_matches_source(
+                            intent, record, receipt, ready_version=expected_ready_version))
+            if (not source_current()
+                    or store.get_robot_paper_limit_by_create_action(
+                        account, record.symbol, intent["client_action_id"]) is not None):
+                raise _RollbackEntry("Triangle source/action no longer pristine")
+            # This creates the actual normalized quantity and native Robot
+            # ENTRY origin marker in the SAME uncommitted transaction.
+            result = create_entry(quote.request)
+            if (getattr(result, "status", None) is not CommandResultStatus.COMPLETED
+                    or getattr(result, "reason_code", None) == "duplicate_action"
+                    or not getattr(result, "order_id", None)):
+                raise _RollbackEntry("Triangle native LIMIT guard rejected")
+            order = store.get_robot_paper_limit_by_create_action(
+                account, record.symbol, intent["client_action_id"])
+            if (order is None or order.order_id.value != result.order_id
+                    or order.trading_account_id != account or order.symbol != record.symbol
+                    or order.side != quote.request.side or order.price != quote.quoted_price
+                    or order.quantity <= 0 or order.filled_quantity != 0
+                    or order.status != "open"
+                    or not intent["decision_ms"] <= order.created_at_ms <= clock_ms()
+                       <= intent["expires_at_ms"]
+                    or store.load_active_robot_entry_orders(account, record.symbol).get(
+                        order.order_id.value) != (record.symbol, expected_ready_version)):
+                raise _RollbackEntry("Triangle owned normalized LIMIT not proven")
+            risk = order.quantity * (
+                quote.worst_loss_per_base_usdt
+                + quote.quoted_price * REENTRY_ADVERSE_SLIPPAGE_FRACTION)
+            maximum = min(maximum, proposal.reserved_risk_usdt)
+            if not risk.is_finite() or not 0 < risk <= maximum or not source_current():
+                raise _RollbackEntry("Triangle normalized risk or source no longer admissible")
+            intent.update(order_id=order.order_id.value, quantity=str(order.quantity),
+                          reserved_loss=str(risk), maximum_allowed_loss=str(maximum))
+            execution = {
+                "entry_mode": TRIANGLE_IMPULSE_LIMIT_MODE,
+                "entry_admission_version": expected_ready_version,
+                "triangle_impulse_intent": intent,
+                "limit_order_id": order.order_id.value,
+            }
+            # No invented candle breakout/retest; the direction is bound by
+            # the original intrabar receipt, in its own owned execution phase.
+            return store.save_robot_candidate_state(
+                record.candidate_id, status="APPROVED", expected_revision=record.state_revision,
+                updated_at_ms=clock_ms(), robot_state={
+                    **record.robot_state, "phase": TRIANGLE_IMPULSE_ENTRY_PHASE,
+                    "direction": quote.direction, "execution": execution,
+                },
+            )
+    except _RollbackEntry:
+        return None
