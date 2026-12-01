@@ -158,6 +158,53 @@ def _assert_synthetic_catapult_preview_then_explicit_owner_close(case, direction
                      Decimal("0"))
 
 
+def _assert_historical_autonomous_exit_keys(case, expected):
+    """Use the same query-only snapshot contract as the canonical Diary."""
+    import sqlite3
+    from unittest.mock import patch
+    from terminal.application.robot_manual_close_proof import (
+        load_historical_robot_wedge_exit_execution_keys,
+    )
+    from terminal.persistence.sqlite_store import SQLiteStore
+
+    connection = sqlite3.connect(case.db.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        reader = SQLiteStore(connection, case.db, 1000)
+        with patch.object(reader, "get_position_projection", side_effect=AssertionError(
+            "historical attribution cannot use today's position",
+        )):
+            case.assertEqual(load_historical_robot_wedge_exit_execution_keys(
+                reader, case.trade_id,
+            ), expected)
+            case.assertEqual(load_historical_robot_wedge_exit_execution_keys(
+                reader, "missing-trade",
+            ), ())
+        # The actual Diary reader must classify those same immutable fills
+        # as Robot-owned while leaving ordinary owner Market closes manual.
+        from terminal.diary.scope_evidence import load_order_origins_from_connection
+        from terminal.domain.models import Origin
+        origins = load_order_origins_from_connection(connection, account_id="paper")
+        for key in expected:
+            case.assertIs(origins[key], Origin.ROBOT)
+        manual_fills = connection.execute(
+            """SELECT e.exec_id FROM executions e JOIN trading_commands c
+               ON c.trading_account_id=e.trading_account_id AND c.exchange_order_id=e.order_id
+               WHERE e.trading_account_id='paper' AND c.origin='terminal_manual'
+                 AND c.controller='manual'"""
+        ).fetchall()
+        expected_ids = {key.exec_id.value for key in expected}
+        for row in manual_fills:
+            if row["exec_id"] not in expected_ids:
+                key = next(k for k in origins if k.exec_id.value == row["exec_id"])
+                case.assertIs(origins[key], Origin.TERMINAL_MANUAL)
+        connection.rollback()
+    finally:
+        connection.close()
+
+
 def _assert_remainder_catapult(case, direction, *, unknown=False):
     """Actual owner partial + STOP + autonomous residual execution.
 
@@ -322,6 +369,11 @@ def _assert_remainder_catapult(case, direction, *, unknown=False):
         case.assertTrue(contains_catapult)
         case.assertEqual(runtime.store.get_robot_trade(case.trade_id), trade)
         case.assertEqual(runtime.store.load_executions_for_symbol(case.account, case.symbol), fills)
+    new_keys = tuple(f.dedup_key for f in fills if f not in previous)
+    case.assertEqual(len(new_keys), 1)
+    _assert_historical_autonomous_exit_keys(
+        case, (previous[1].dedup_key,) if unknown else (previous[1].dedup_key, *new_keys),
+    )
 
 
 def _assert_partial_then_close_all(case, direction, *, book, split=False):
@@ -385,6 +437,9 @@ def _assert_partial_then_close_all(case, direction, *, book, split=False):
     case.assertEqual(runtime.store.get_position_projection(case.key).side.value, "Flat")
     runtime.robot_close_all(request, evidence=evidence)
     case.assertEqual(runtime.store.load_executions_for_symbol(case.account, case.symbol), fills)
+    # The owner's manual residual chunks must remain manual even though the
+    # earlier autonomous partial belongs to the Robot.
+    _assert_historical_autonomous_exit_keys(case, (before[1].dedup_key,))
 
 
 def _assert_paired_native_exit_economics(case, direction):
@@ -845,6 +900,10 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(robot_owned_entry_fees(store, trade), entry.fee)
         self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
         self.assertIsNone(load_historical_robot_catapult_close(store, "missing-trade"))
+        _assert_historical_autonomous_exit_keys(self, (exit_fill.dedup_key,))
+        from terminal.application.robot_manual_close_proof import load_historical_robot_wedge_exit_execution_keys
+        with patch.object(store, "get_robot_candidate", return_value=replace(candidate, status="OPEN")):
+            self.assertEqual(load_historical_robot_wedge_exit_execution_keys(store, self.trade_id), ())
         with patch.object(store, "get_position_projection", side_effect=AssertionError(
             "historical closure cannot depend on the current position",
         )):

@@ -918,12 +918,16 @@ class ObserverTests(unittest.TestCase):
         from terminal.market_data.pattern_flow_observer import BOX_LIQUIDATION_PAPER_OPT_IN
         from tests.test_sustained_absorption import L200WindowTests
 
-        for mode in ("off", "events", "silence", "uncovered", "changed"):
+        for mode in ("off", "events", "silence", "uncovered", "changed",
+                     "entry", "host_changed_before_freeze", "source_changed_before_freeze"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 record, detached, _, recent, window, now = L200WindowTests().recent_fixture()
                 start, end = window
                 ctx = _Context(detached["tape"])
                 requests, snapshots, releases = [], [], []
+                callbacks = []
+                host_current = True
+                source_current = True
                 rest = _REST(recent, None, None)
                 legacy = Path(directory) / "box.json"
                 legacy.write_text(json.dumps({
@@ -934,13 +938,20 @@ class ObserverTests(unittest.TestCase):
                 companion = legacy.with_name("box.liquidation.json")
 
                 def snapshot(context, lease, *, start_ms, decision_ms):
+                    nonlocal host_current, source_current
                     self.assertIs(context, ctx)
                     self.assertEqual((start_ms, decision_ms), window)
                     snapshots.append(lease)
-                    if mode == "uncovered" or (mode == "changed" and len(snapshots) > 1):
+                    if (not source_current or mode == "uncovered"
+                            or (mode == "changed" and len(snapshots) > 1)):
                         return None
+                    if mode == "host_changed_before_freeze":
+                        host_current = False
+                    if mode == "source_changed_before_freeze":
+                        source_current = False
                     tape = LiquidationObservation(lease, start)
-                    if mode in ("events", "changed"):
+                    if mode in ("events", "changed", "entry",
+                                "host_changed_before_freeze", "source_changed_before_freeze"):
                         self.assertTrue(tape.observe(lease, {
                             "topic": f"allLiquidation.{lease.symbol}",
                             "type": "snapshot", "ts": start + 500,
@@ -952,7 +963,8 @@ class ObserverTests(unittest.TestCase):
 
                 hub = SimpleNamespace(
                     list_contexts=lambda: (ctx,),
-                    private_passive_wedge_snapshot=lambda context: detached,
+                    private_passive_wedge_snapshot=lambda context: (
+                        detached if source_current else None),
                     promote_flow_research_book=lambda context, rolling: True,
                     begin_passive_liquidation_capture=lambda context, lease: requests.append(lease),
                     end_passive_liquidation_capture=lambda context, lease: releases.append(lease),
@@ -964,19 +976,43 @@ class ObserverTests(unittest.TestCase):
                     observer = PatternFlowObserver(
                         hub, rest, Path(directory) / "paper.db", clock_ms=lambda: now,
                         get_candidates=lambda: (record,), box_capture_path=legacy)
+                def entry_callback(host, ready_epoch):
+                    nonlocal host_current, source_current
+                    self.assertEqual((host, ready_epoch), (record, 2))
+                    # The time-sensitive owner callback must precede all
+                    # archive discovery/writes. Simulate commit CAS and loss
+                    # of the old passive lease during coverage promotion.
+                    self.assertIsNone(observer._box_liquidation_archive_index)
+                    self.assertFalse(companion.exists())
+                    callbacks.append(host.candidate_id)
+                    if mode == "entry":
+                        host_current = False
+                        source_current = False
+                        return True
+                    return False
+
+                observer.bind_box_entry_callback(entry_callback)
                 try:
                     with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
-                               return_value=((record, 2),)):
+                               side_effect=lambda *args, **kwargs: (
+                                   ((record, 2),) if host_current else ())):
                         selected = observer._observe_selected_box(record, ctx)
                         self.assertIsNotNone(selected)
                         self.assertEqual(len(requests), 0 if mode == "off" else 1)
                         self.assertIsNotNone(observer._advance_box_cursor(
                             selected, detached, decision=now))
-                        self.assertTrue(observer.recent_once())
-                        self.assertIsNotNone(observer.get_box_recent(record))
+                        invalidated = mode in (
+                            "host_changed_before_freeze", "source_changed_before_freeze")
+                        self.assertEqual(observer.recent_once(), not invalidated)
+                        self.assertEqual(callbacks, [] if invalidated else [record.candidate_id])
+                        if mode in ("entry", "source_changed_before_freeze",
+                                    "host_changed_before_freeze"):
+                            self.assertIsNone(observer.get_box_recent(record))
+                        else:
+                            self.assertIsNotNone(observer.get_box_recent(record))
                         self.assertEqual(len(rest.requests), 1)
                         self.assertEqual(legacy.read_bytes(), original)
-                        self.assertEqual(companion.exists(), mode in ("events", "silence"))
+                        self.assertEqual(companion.exists(), mode in ("events", "silence", "entry"))
                         if companion.exists():
                             saved = json.loads(companion.read_text(encoding="utf-8"))
                             self.assertEqual(saved["schema"], "PAPER_BOX_LIQUIDATION_JOIN_V1")
@@ -990,8 +1026,11 @@ class ObserverTests(unittest.TestCase):
                             self.assertTrue(saved["prints"])
                             evidence = saved["liquidation_window"]
                             self.assertEqual(evidence["status"],
-                                "OBSERVED_EVENTS" if mode == "events" else "UNKNOWN")
-                            self.assertEqual(len(evidence["events"]), int(mode == "events"))
+                                "OBSERVED_EVENTS" if mode in ("events", "entry") else "UNKNOWN")
+                            self.assertEqual(len(evidence["events"]), int(mode in ("events", "entry")))
+                            self.assertEqual(saved["state_revision"], record.state_revision)
+                            self.assertEqual(saved["snapshot_sha256"], record.snapshot_sha256)
+                            self.assertEqual(evidence["lease"]["revision"], record.state_revision)
                             self.assertIsNone(observer._box_capture_target(
                                 record, liquidation_join=True))
                         observer._stop_box_liquidations()

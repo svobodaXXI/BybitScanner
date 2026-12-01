@@ -176,6 +176,41 @@ def load_order_origins_from_connection(
                     raise StatisticsScopeError("conflicting_robot_execution_ownership")
                 results[key] = Origin.ROBOT
 
+        # Autonomous Wedge Market reductions use the manual transport. Promote
+        # only immutable execution keys returned by the canonical historical
+        # owner proof, not an exit reason, ticker, quantity or command prefix.
+        if (account_id == "paper" and {"robot_trades", "robot_candidates"} <= tables
+                and Origin.TERMINAL_MANUAL in results.values()):
+            trade_columns = {row[1] for row in connection.execute("PRAGMA table_info(robot_trades)")}
+            if {"trade_id", "pattern", "exit_time_ms", "exit_reason"} <= trade_columns:
+                from terminal.application.robot_manual_close_proof import (
+                    load_historical_robot_wedge_exit_execution_keys,
+                )
+                from terminal.persistence.sqlite_store import SQLiteStore
+
+                database = next(row[2] for row in connection.execute("PRAGMA database_list")
+                                if row[1] == "main")
+                # Borrow the caller's connection; never open, migrate, commit
+                # or close the source database from this projection.
+                reader = SQLiteStore(connection, Path(database), 1000)
+                claims = set()
+                for trade in connection.execute(
+                    """SELECT trade_id FROM robot_trades
+                       WHERE trading_account_id=? AND pattern IN ('Falling Wedge','Rising Wedge')
+                         AND exit_time_ms IS NOT NULL AND exit_reason IS NOT NULL""",
+                    (account_id,),
+                ).fetchall():
+                    for key in load_historical_robot_wedge_exit_execution_keys(reader, trade["trade_id"]):
+                        if key in claims:
+                            raise StatisticsScopeError("ambiguous_robot_exit_execution_ownership")
+                        if (len(observed.get(key, ())) != 1
+                                or results.get(key) is not Origin.TERMINAL_MANUAL
+                                or observed[key][0]["command_id"] is None):
+                            raise StatisticsScopeError("conflicting_robot_exit_execution_ownership")
+                        claims.add(key)
+                for key in claims:
+                    results[key] = Origin.ROBOT
+
         return results
     except sqlite3.Error as exc:
         raise StatisticsScopeError("execution_source_unavailable") from exc

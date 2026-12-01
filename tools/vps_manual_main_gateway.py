@@ -499,7 +499,7 @@ def prepare_gateway(
     deadline = time.monotonic() + 20.0
     while True:
         try:
-            _read_gateway_health(open_url=open_url, expected_enabled=expected_policy[0],
+            _read_gateway_health(open_url=open_url, expected_enabled=expected_policy,
                                  expected_revision=manual_main_policy_revision(expected_policy))
             break
         except MainGatewayBlocked as exc:
@@ -584,7 +584,7 @@ def enable_gateway_boot(
              "main_gateway_boot_requires_active_service")
     policy = _main_policy()
     revision = manual_main_policy_revision(policy)
-    _read_gateway_health(open_url=open_url, expected_enabled=policy[0],
+    _read_gateway_health(open_url=open_url, expected_enabled=policy,
                          expected_revision=revision)
     _verify_anonymous_denial(open_url=open_url)
     _verify_effective_login(root=root, open_url=open_url)
@@ -599,7 +599,7 @@ def enable_gateway_boot(
 
 
 def set_gateway_policy(
-    target: str, *, root: Path, enabled: bool, max_order_usdt: str | None,
+    target: str, *, root: Path, enabled: bool,
     expected_revision: str, run: Callable = subprocess.run,
     open_url: Callable = urlopen, nginx_dir: Path = NGINX_DIR,
     unit_dir: Path = UNIT_DIR, uid: int = 0, verify: Callable = verify_release,
@@ -618,11 +618,8 @@ def set_gateway_policy(
     previous = _main_policy()
     _require(manual_main_policy_revision(previous) == expected_revision,
              "main_gateway_policy_revision_conflict")
-    _require(type(enabled) is bool and ((enabled and isinstance(max_order_usdt, str))
-             or (not enabled and max_order_usdt is None)), "main_gateway_policy_explicit_intent_required")
-    cap = max_order_usdt if enabled else format(previous[1], "f")
-    payload = (json.dumps({"version": 1, "enabled": enabled,
-                           "max_order_usdt": cap}, separators=(",", ":")) + "\n").encode()
+    _require(type(enabled) is bool, "main_gateway_policy_explicit_intent_required")
+    payload = (json.dumps({"version": 2, "enabled": enabled}, separators=(",", ":")) + "\n").encode()
     desired = parse_manual_main_policy(payload)
     revision = manual_main_policy_revision(desired)
     path = manual_main_policy.POLICY_PATH
@@ -652,7 +649,7 @@ def set_gateway_policy(
     state = _service_state(run=run, installed=installed)
     if state == "active":
         try:
-            _read_gateway_health(open_url=open_url, expected_enabled=previous[0],
+            _read_gateway_health(open_url=open_url, expected_enabled=previous,
                                  expected_revision=expected_revision)
         except MainGatewayBlocked:
             if enabled:
@@ -696,13 +693,11 @@ def main() -> int:
     actions.add_argument("--set-policy", choices=("enabled", "disabled"))
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--expected-policy-revision")
-    parser.add_argument("--max-order-usdt")
     args = parser.parse_args()
-    if args.enable_boot and (args.expected_policy_revision is not None or args.max_order_usdt is not None):
+    if args.enable_boot and args.expected_policy_revision is not None:
         parser.error("boot registration cannot change policy")
-    if args.set_policy and (args.expected_policy_revision is None or
-            (args.set_policy == "enabled") != (args.max_order_usdt is not None)):
-        parser.error("policy transition requires exact previous revision and explicit cap for enable")
+    if args.set_policy and args.expected_policy_revision is None:
+        parser.error("policy transition requires exact previous revision")
     try:
         with _owner_action_lifecycle_guard():
             if args.enable_boot:
@@ -710,7 +705,6 @@ def main() -> int:
             else:
                 result = set_gateway_policy(
                     args.expected_sha, root=ROOT, enabled=args.set_policy == "enabled",
-                    max_order_usdt=args.max_order_usdt,
                     expected_revision=args.expected_policy_revision,
                 )
         print(result)
