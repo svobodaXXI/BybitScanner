@@ -318,7 +318,7 @@ class L200WindowTests(unittest.TestCase):
         now = args["decision"] + shift
         prints = tuple(
             ObservedPrint(tid, stamp + shift, i + 1, side,
-                          Decimal(price), Decimal(size), stamp + shift)
+                          D(price), D(size), stamp + shift)
             for i, (tid, stamp, side, price, size) in enumerate((
                 ("pre", 900, "Sell", "100", "1"),
                 ("sell1", 1500, "Sell", "100", "4"),
