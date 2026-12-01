@@ -432,10 +432,13 @@ def analyze_geometry(
     # context in both the early chronology gate and the full evaluator.
     # Do not replace the global pivots or change ordinary pairs.
     local_highs, local_lows = local_alternation_pivots(candles, current_index)
-    global_keys = (_pivot_keys(highs), _pivot_keys(lows))
     local_keys = (_pivot_keys(local_highs), _pivot_keys(local_lows))
-    recovered_upper = _recovered_start_lines(local_highs, global_keys[0])
-    recovered_lower = _recovered_start_lines(local_lows, global_keys[1])
+    global_keys = (set(), set())
+    recovered_upper, recovered_lower = [], []
+    if local_keys[0] and local_keys[1]:
+        global_keys = (_pivot_keys(highs), _pivot_keys(lows))
+        recovered_upper = _recovered_start_lines(local_highs, global_keys[0])
+        recovered_lower = _recovered_start_lines(local_lows, global_keys[1])
     for candidate in recovered_upper + recovered_lower:
         candidate["recovered_structural_start"] = True
 
