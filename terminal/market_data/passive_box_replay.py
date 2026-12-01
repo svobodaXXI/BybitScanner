@@ -4,6 +4,7 @@ Keep native event AND host availability clocks; do not repair missing updates,
 claim complete prints, or turn a descriptive observation into entry advice.
 No file writer, network or trading side effect.
 """
+import hashlib
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
@@ -15,7 +16,6 @@ from robot_entry_flow_evidence import (
 from terminal.market_data.ikigai_box_reversal_research import BoxBoundAbsorption
 from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.market_data.impulse_observation import ObservedPrint, audit_recent_trade_overlap
-import hashlib
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.sustained_absorption import (
     AbsorptionObservation, AvailablePrint, ReconstructedBook,
@@ -467,6 +467,14 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         start, end = window
         if (type(recent_response.get("time")) is not int
                 or not end <= recent_response["time"] <= decision_ms):
+            return None
+        # The REST bracket itself must be known by the response time.
+        rows = recent_response["result"]["list"]
+        if not isinstance(rows, list) or not 2 <= len(rows) <= 1000:
+            return None
+        if any(not isinstance(row["time"], str) or not row["time"].isascii()
+               or not row["time"].isdecimal()
+               or int(row["time"]) > recent_response["time"] for row in rows):
             return None
         tape = snapshot["tape"]
         audit = audit_recent_trade_overlap(tape, recent_response,
