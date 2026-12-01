@@ -1310,6 +1310,10 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         crossing = _event_book(
             self.symbol.value, bid=stop_bid, ask=protection.stop_loss,
         )
+        # Force the actual fill to occur after the triggering quote rather
+        # than depending on both operations landing in the same millisecond.
+        executed_at_ms = crossing.received_at_ms + 10
+        self.runtime._market_executor.clock_ms = lambda: executed_at_ms
         result = self.runtime.evaluate_robot_protection_crossing(
             self.symbol.value, crossing,
             event_id="partial-then-native-stop",
@@ -1319,7 +1323,9 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(result.status, "RESOLVED")
         trade = self.runtime.store.get_robot_trade(self.trade_id)
         self.assertEqual(trade.exit_reason, "STOP")
-        self.assertIsNotNone(trade.exit_time_ms)
+        self.assertEqual(trade.exit_time_ms, executed_at_ms)
+        self.assertEqual(trade.updated_at_ms, executed_at_ms)
+        self.assertEqual(result.updated_at_ms, executed_at_ms)
         position = self.runtime.store.get_position_projection(self.key)
         self.assertEqual(position.quantity.value, Decimal("0"))
         self.assertEqual(position.side.value, "Flat")

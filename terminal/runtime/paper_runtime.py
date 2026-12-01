@@ -4112,6 +4112,9 @@ class PaperRuntime:
         realized_pnl_pct = (
             (realized_pnl_usdt - fees_costs_usdt) / actual_entry_notional_usdt * 100
         )
+        # The crossing receipt precedes execution on the owner thread.
+        # A settled ledger cannot be updated before its own immutable fill.
+        finalized_at_ms = max(now_ms, execution.exchange_timestamp_ms)
         self.store.close_robot_trade(
             trade.trade_id,
             exit_time_ms=execution.exchange_timestamp_ms,
@@ -4120,7 +4123,7 @@ class PaperRuntime:
             realized_pnl_usdt=realized_pnl_usdt,
             realized_pnl_pct=realized_pnl_pct,
             fees_costs_usdt=fees_costs_usdt,
-            updated_at_ms=now_ms,
+            updated_at_ms=finalized_at_ms,
         )
         if obligation.status == "DISPATCHING":
             obligation = self.store.transition_paper_protection_obligation(
@@ -4128,7 +4131,7 @@ class PaperRuntime:
                 expected_status="DISPATCHING",
                 next_status="RESOLVED",
                 expected_version=obligation.version,
-                updated_at_ms=now_ms,
+                updated_at_ms=finalized_at_ms,
             )
         return obligation
 
