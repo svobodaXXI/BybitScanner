@@ -303,6 +303,53 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                     incomplete = sequence(151, ls=ls)
                 self.assertIsNone(incomplete["countertrend_start_witness"])
 
+    def test_apex_cap_sensitivity_on_frozen_controls(self):
+        # Offline counterfactual only, not a production policy change.
+        # Remove ONLY the distance cap for converging wedges; leave the
+        # relative-slope, compression, touch, locality, anchor and other
+        # gates untouched. Keep the red native SOXX acceptance below.
+        import importlib
+        from unittest.mock import patch
+        from wedge.detector import detect_structure
+        module = importlib.import_module("geometry.validation.geometry")
+        native_quality = module.evaluate_apex_quality
+        def counterfactual(upper, lower, apex, start, end):
+            us, ls = upper["slope"], lower["slope"]
+            if us < ls and ((0 < us and 0 < ls) or (us < 0 and ls < 0)):
+                return native_quality(upper, lower, apex, start, end, max_ratio=float("inf"))
+            return native_quality(upper, lower, apex, start, end)
+        def identity(geometry, frame):
+            if geometry is None:
+                return None
+            return dict(
+                anchors=[geometry.upper_line["anchor_index"],
+                         geometry.upper_line["second_index"],
+                         geometry.lower_line["anchor_index"],
+                         geometry.lower_line["second_index"]],
+                end=geometry.end_index,
+                sequence=geometry.pair_metrics.get("anchor_sequence"),
+                apex=geometry.validation["checks"]["apex_quality"],
+                detected=detect_structure(geometry, candles=frame).get("detected"))
+        frames = {"SOXX": self._soxx_frame()}
+        cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
+        for name in ("PONS", "POL", "AEVO", "INJ", "XRP", "HIMS", "QQQ", "CHIP"):
+            frames[name] = pd.DataFrame(cases[name]["candles"],
+                columns=["time","open","high","low","close","volume"])
+        for name, frame in frames.items():
+            hs, ls = find_pivots(frame.copy())
+            baseline = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
+            with patch.object(module, "evaluate_apex_quality", side_effect=counterfactual):
+                variant = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
+            print("APEX_CAP_SENSITIVITY", json.dumps(dict(
+                symbol=name, baseline=identity(baseline,frame),
+                variant=identity(variant,frame)), default=str, sort_keys=True))
+        # The independent almost-parallel gate MUST still fail even when
+        # the distance cap is disabled.
+        almost_parallel = counterfactual(
+            {"slope":1.0}, {"slope":1.01}, {"index":500}, 0, 100)
+        self.assertFalse(almost_parallel["valid"])
+        self.assertEqual(almost_parallel["reason"], "Trendlines almost parallel")
+
     def test_native_soxx_selects_corrected_initial_anchors(self):
         # A/B acceptance alone does not establish native candidate generation
         # or selection. Exercise the real pipeline on the full owner window.
