@@ -7,6 +7,7 @@ Nginx site. Never invents an unauthenticated route or overwrites an unknown site
 from __future__ import annotations
 
 import ast
+import json
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from terminal.application.manual_main_policy import ManualMainPolicyError, load_manual_main_policy
 from tools.vps_gitless_release_activate import _atomic_file
 from tools.vps_release_identity import verify_release
 from tools.vps_main_store_key import KEY_NAME, KEY_PATH, verify_main_store_key
@@ -180,11 +182,19 @@ def _trusted_site(path: Path, *, nginx_dir: Path, uid: int) -> Path:
     return resolved
 
 
+def _main_policy():
+    try:
+        return load_manual_main_policy()
+    except ManualMainPolicyError as exc:
+        raise MainGatewayBlocked("main_gateway_policy_untrusted") from exc
+
+
 def inspect_authenticated_site(
     *, root: Path, run: Callable = subprocess.run,
     nginx_dir: Path = NGINX_DIR, uid: int = 0,
 ) -> tuple[Path, bytes, bytes]:
     """Read-only attestation. The caller must perform this *before* STOP."""
+    _main_policy()
     # Before any canonical STOP, attest the already-prepared sealed key for
     # releases whose MAIN service requires it. Never create/replace keys here.
     unit_source = root / "deploy/systemd" / UNIT
@@ -335,15 +345,22 @@ def _service_state(*, run: Callable, installed: Path) -> str:
     return state["ActiveState"]
 
 
-def _read_gateway_health(*, open_url: Callable) -> None:
+def _read_gateway_health(*, open_url: Callable, expected_enabled: bool = False) -> None:
     try:
         with open_url("http://127.0.0.1:8771/api/manual-main/health", timeout=5) as res:
-            data = res.read(4096)
-            _require(res.status == 200 and b'"manual_main_read"' in data
-                     and b'"trading_enabled":false' in data,
-                     "main_gateway_health_invalid")
+            status = res.status
+            raw = res.read(4097)
     except (OSError, URLError, ValueError) as exc:
         raise MainGatewayBlocked("main_gateway_health_unavailable") from exc
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise MainGatewayBlocked("main_gateway_health_invalid") from exc
+    _require(len(raw) <= 4096 and status == 200 and isinstance(data, dict)
+             and data.get("ok") is True
+             and data.get("component") == "manual_main_read"
+             and data.get("trading_enabled") is expected_enabled,
+             "main_gateway_health_invalid")
 
 
 def _verify_effective_login(*, root: Path, open_url: Callable) -> None:
@@ -459,6 +476,7 @@ def prepare_gateway(
     site, before, updated = inspect_authenticated_site(
         root=root, run=run, nginx_dir=nginx_dir, uid=uid,
     )
+    expected_policy = _main_policy()
     state = _service_state(run=run, installed=installed)
     if state == "failed":
         _command(["systemctl", "reset-failed", UNIT], run=run)
@@ -473,7 +491,7 @@ def prepare_gateway(
     deadline = time.monotonic() + 20.0
     while True:
         try:
-            _read_gateway_health(open_url=open_url)
+            _read_gateway_health(open_url=open_url, expected_enabled=expected_policy[0])
             break
         except MainGatewayBlocked as exc:
             if str(exc) != "main_gateway_health_unavailable" or time.monotonic() >= deadline:
@@ -502,4 +520,5 @@ def prepare_gateway(
             raise MainGatewayBlocked("main_gateway_" + phase + "_unproven") from exc
     _verify_anonymous_denial(open_url=open_url)
     _verify_effective_login(root=root, open_url=open_url)
-    return "READY: MAIN read-only service healthy, effective login and owner-authenticated Nginx route proven; PAPER unchanged"
+    _require(_main_policy() == expected_policy, "main_gateway_policy_changed")
+    return "READY: MAIN service healthy, configured authority and authenticated ingress proven; PAPER unchanged"
