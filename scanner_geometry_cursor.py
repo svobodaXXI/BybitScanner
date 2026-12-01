@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from copy import deepcopy
+from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 
@@ -174,6 +175,97 @@ def _frozen_apex_index(signal_snapshot: Mapping[str, Any]) -> float:
     if not math.isfinite(apex_index):
         raise ScannerGeometryCursorError("frozen apex index is invalid")
     return apex_index
+
+
+
+def wedge_monitoring_x2_index(signal_snapshot: Mapping[str, Any]) -> Decimal:
+    """Frozen START + 2*(APEX-START), projected once into Robot M1.
+
+    Derive both coordinates from the native Scanner geometry. Legacy
+    robot_geometry may still contain START in native source units.
+    This is observation context, not entry permission.
+    """
+    if not isinstance(signal_snapshot, Mapping) or signal_snapshot.get("pattern") not in (
+        "Falling Wedge", "Rising Wedge",
+    ):
+        raise ScannerGeometryCursorError("X2 requires a frozen Wedge snapshot")
+    current, source_time = _anchor_values(signal_snapshot)
+    geometry = signal_snapshot.get("geometry")
+    if not isinstance(geometry, Mapping):
+        raise ScannerGeometryCursorError("X2 native Scanner geometry is missing")
+    if geometry.get("current_index") != current:
+        raise ScannerGeometryCursorError("X2 native geometry differs from cursor anchor")
+    apex = geometry.get("apex")
+    if not isinstance(apex, Mapping) or apex.get("valid_intersection") is not True:
+        raise ScannerGeometryCursorError("X2 frozen apex is invalid")
+    start = _finite_float(geometry.get("start_index"), "X2 start_index")
+    apex_index = _finite_float(apex.get("index"), "X2 apex.index")
+    if not (start.is_integer() and 0 <= start <= current and apex_index > start):
+        raise ScannerGeometryCursorError("X2 frozen START/APEX ordering is invalid")
+    if signal_snapshot.get("scanner_source_candle_time_ms", source_time) != source_time:
+        raise ScannerGeometryCursorError("X2 source time differs from cursor anchor")
+
+    robot = signal_snapshot.get("robot_geometry")
+    source_tf = signal_snapshot.get("scanner_source_timeframe")
+    if robot is not None:
+        if not isinstance(robot, Mapping) or robot.get("robot_coordinate_timeframe") != "1":
+            raise ScannerGeometryCursorError("X2 projected geometry is invalid")
+        robot_tf = robot.get("scanner_source_timeframe")
+        if source_tf is not None and str(source_tf) != str(robot_tf):
+            raise ScannerGeometryCursorError("X2 source timeframe differs from projection")
+        source_tf = robot_tf
+    minutes = _source_interval_minutes(source_tf)
+    if robot is None and minutes != 1:
+        raise ScannerGeometryCursorError("X2 higher-timeframe projection is missing")
+    if robot is not None:
+        expected = project_frozen_geometry_to_robot_1m(
+            geometry, source_timeframe=str(minutes),
+        )
+        if any(robot.get(key) != expected[key] for key in ("current_index", "apex")):
+            raise ScannerGeometryCursorError("X2 frozen projection differs from source")
+
+    native_x2 = 2 * Decimal(str(apex.get("index"))) - Decimal(str(start))
+    anchor = Decimal(current)
+    return anchor + (native_x2 - anchor) * minutes
+
+
+def wedge_monitoring_end_reason(
+    signal_snapshot: Mapping[str, Any], *, geometry_index: int,
+    candle_high: object, candle_low: object,
+) -> str | None:
+    """Evaluate an authoritative closed M1 observation; never authorize entry.
+
+    Equality at X2 remains within the time horizon. The price target is the
+    full frozen Scanner potential, not the Robot's 90%-realization TAKE.
+    Callers must establish closed-candle continuity before using this result.
+    """
+    horizon = wedge_monitoring_x2_index(signal_snapshot)
+    anchor_index, _ = _anchor_values(signal_snapshot)
+    if (isinstance(geometry_index, bool) or not isinstance(geometry_index, int)
+            or geometry_index < anchor_index):
+        raise ScannerGeometryCursorError("X2 observation cursor is invalid")
+    if Decimal(geometry_index) > horizon:
+        return "WEDGE_X2_EXCEEDED"
+    try:
+        high = Decimal(str(candle_high))
+        low = Decimal(str(candle_low))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ScannerGeometryCursorError("X2 candle range is invalid") from exc
+    if not (high.is_finite() and low.is_finite() and 0 < low <= high):
+        raise ScannerGeometryCursorError("X2 candle range is invalid")
+
+    from robot_protection import RobotProtectionError, wedge_frozen_reference_target
+
+    direction = "LONG" if signal_snapshot["pattern"] == "Falling Wedge" else "SHORT"
+    try:
+        reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
+    except RobotProtectionError as exc:
+        raise ScannerGeometryCursorError("X2 frozen target is invalid") from exc
+    if reference <= 0 or target == reference:
+        raise ScannerGeometryCursorError("X2 frozen target is invalid")
+    if (high >= target if direction == "LONG" else low <= target):
+        return "WEDGE_POTENTIAL_REACHED"
+    return None
 
 
 def project_latest_geometry_index(
