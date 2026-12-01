@@ -26,7 +26,10 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Mapping, Sequence
 
-from terminal.domain.models import Category, Controller, Execution, OrderId, OrderSide, Origin, PositionSide
+from terminal.domain.models import (
+    Category, CommandId, Controller, Execution, ExecutionDedupKey, ExecutionId,
+    OrderId, OrderSide, Origin, PositionSide,
+)
 from terminal.domain.states import CommandState
 from terminal.application.command_identity import CommandIdentityFactory
 
@@ -72,9 +75,59 @@ def manual_close_intent_links(intent: Mapping) -> tuple[str, ...] | None:
     return None
 
 
+def load_proven_residual_market_fill(store, trade, chunk) -> Execution:
+    """Exact immutable PAPER Market command and its single aggregate fill."""
+    link = chunk["order_link_id"]
+    command = store.get_command(CommandId(chunk["command_id"]))
+    order_id = OrderId("paper-order-" + link)
+    key = ExecutionDedupKey(
+        trade.trading_account_id, Category.LINEAR, ExecutionId("paper-exec-" + link),
+    )
+    fill = store.get_execution(key)
+    side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
+    if (
+        trade.trading_account_id.value != "paper"
+        or trade.direction not in ("LONG", "SHORT")
+        or command is None or fill is None
+        or command.command_id.value != chunk["command_id"]
+        or command.current_state is not CommandState.FILLED
+        or command.trading_account_id != trade.trading_account_id
+        or command.category is not Category.LINEAR or command.position_idx != 0
+        or command.symbol != trade.symbol or command.command_kind != "create_market"
+        or command.side is not side or command.order_link_id != link
+        or command.origin is not Origin.TERMINAL_MANUAL
+        or command.controller is not Controller.MANUAL
+        or command.exchange_order_id != order_id
+        or command.normalized_quantity is None
+        or command.normalized_quantity.value != fill.quantity.value
+        or fill.dedup_key != key or fill.order_id != order_id
+        or fill.symbol != trade.symbol or fill.side is not side
+        or fill.quantity.value <= 0 or fill.price.value <= 0
+        or not fill.fee.is_finite() or fill.fee < 0
+        or store.load_executions_for_order(trade.trading_account_id, order_id) != (fill,)
+    ):
+        raise RuntimeError("Robot residual Market fill unproven")
+    return fill
+
+
+def attest_wedge_manual_close_partial(store, trade, candidate):
+    """Reuse the existing immutable partial proof, without requiring current FLAT."""
+    from terminal.application.robot_trade_ledger import attest_wedge_partial
+
+    partial = candidate.robot_state["execution"]["wedge_be_partial_intent"]
+    fill = load_proven_residual_market_fill(store, trade, partial)
+    facts = attest_wedge_partial(
+        store, trade, remaining_quantity=trade.entry_quantity - fill.quantity.value,
+    )
+    if (facts.closed_quantity != fill.quantity.value
+            or facts.latest_partial_fill_ms != fill.exchange_timestamp_ms):
+        raise RuntimeError("Robot residual close partial lineage unproven")
+    return fill, facts
+
+
 def prove_robot_manual_close(
     *, trade, candidate, position, fills: Sequence[Execution] | None,
-    entry_fees: Decimal | None,
+    entry_fees: Decimal | None, store=None,
 ) -> RobotManualCloseEvidence | None:
     """Return verified close economics, or None on any missing/mismatched fact.
 
@@ -91,14 +144,40 @@ def prove_robot_manual_close(
     intent = execution.get("robot_close_all_manual_intent")
     if not isinstance(intent, Mapping):
         return None
-    return _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent)
+    if "wedge_be_partial_intent" not in execution:
+        if "partial_command_id" in intent:
+            return None
+        return _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent)
+    # A previous Robot partial is not itself a manual close. Include it only
+    # after independently verifying its exact command/fill and frozen identity.
+    try:
+        partial = execution["wedge_be_partial_intent"]
+        if (store is None or intent.get("partial_command_id") != partial["command_id"]
+                or position.sync_state not in ("synced", "synchronized")):
+            return None
+        prior, facts = attest_wedge_manual_close_partial(store, trade, candidate)
+        chunks = intent["chunks"]
+        if (not isinstance(chunks, list)
+                or tuple(load_proven_residual_market_fill(store, trade, c) for c in chunks)
+                != tuple(fills)
+                or entry_fees != facts.total_entry_fees):
+            return None
+        return _prove_owned_full_close(
+            trade, candidate, position, fills, entry_fees, intent,
+            prior_partial=(partial["order_link_id"], prior),
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return None
 
 
-def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent):
+def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent,
+                            *, prior_partial=None):
     """Live finalization additionally requires the exact current FLAT projection."""
     if trade.exit_time_ms is not None or candidate.status != "OPEN":
         return None
-    evidence = _owned_full_close_economics(trade, candidate, fills, entry_fees, intent)
+    evidence = _owned_full_close_economics(
+        trade, candidate, fills, entry_fees, intent, prior_partial=prior_partial,
+    )
     if evidence is None:
         return None
     if (
@@ -109,20 +188,27 @@ def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, inten
         or position.side is not PositionSide.FLAT
         or position.quantity.value != 0
         # Exactly one aggregate PAPER execution per registered chunk.
-        or position.version != trade.entry_position_version + len(fills)
+        or position.version != trade.entry_position_version + len(fills) + int(prior_partial is not None)
         or position.updated_at_ms != evidence.exit_time_ms
     ):
         return None
     return evidence
 
 
-def _owned_full_close_economics(trade, candidate, fills, entry_fees, intent):
+def _owned_full_close_economics(trade, candidate, fills, entry_fees, intent,
+                                *, prior_partial=None):
     """Immutable lot identity, exact fills and economics, not FLAT proof."""
     if trade.pattern == "IKIGAI_BOX":
         return None
     links = manual_close_intent_links(intent)
     if links is None or len(links) != len(fills):
         return None
+    if prior_partial is not None:
+        link, fill = prior_partial
+        links = (link, *links)
+        fills = (fill, *fills)
+        if len(set(links)) != len(links):
+            return None
     for link in links:
         if not link.startswith("tw_") or len(link) != 36:
             return None
