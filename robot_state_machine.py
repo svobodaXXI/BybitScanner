@@ -42,6 +42,8 @@ _TERMINAL_PHASES = {
 
 
 SUPPORTED_PATTERNS = frozenset(_PATTERN_DIRECTION)
+# Pure lifecycle only: executable capability remains unchanged until owner integration.
+TRIANGLE_PATTERN = "Triangle Compression"
 
 
 class RobotStateMachineError(RuntimeError):
@@ -78,7 +80,7 @@ def _snapshot_geometry(signal_snapshot: Mapping[str, Any]) -> dict[str, Any]:
         raise RobotStateMachineError("signal snapshot must be a mapping")
 
     pattern = str(signal_snapshot.get("pattern", "")).strip()
-    if pattern not in _PATTERN_DIRECTION:
+    if pattern not in _PATTERN_DIRECTION and pattern != TRIANGLE_PATTERN:
         raise RobotStateMachineError(f"unsupported Robot v0.1 pattern: {pattern!r}")
 
     geometry = signal_snapshot.get("robot_geometry")
@@ -98,9 +100,9 @@ def _snapshot_geometry(signal_snapshot: Mapping[str, Any]) -> dict[str, Any]:
     if apex.get("valid_intersection") is False:
         raise RobotStateMachineError("frozen apex is not a valid intersection")
 
-    return {
+    frozen = {
         "pattern": pattern,
-        "direction": _PATTERN_DIRECTION[pattern],
+        "direction": _PATTERN_DIRECTION.get(pattern),
         "upper_slope": _finite_number(upper.get("slope"), "upper_line.slope"),
         "upper_intercept": _finite_number(
             upper.get("intercept"), "upper_line.intercept"
@@ -114,6 +116,21 @@ def _snapshot_geometry(signal_snapshot: Mapping[str, Any]) -> dict[str, Any]:
             geometry.get("current_index"), "geometry.current_index"
         ),
     }
+    if pattern == TRIANGLE_PATTERN:
+        if frozen["upper_slope"] >= frozen["lower_slope"]:
+            raise RobotStateMachineError("Triangle boundaries do not converge")
+        index = frozen["current_index"]
+        if index < frozen["apex_index"]:
+            upper_price = frozen["upper_slope"] * index + frozen["upper_intercept"]
+            lower_price = frozen["lower_slope"] * index + frozen["lower_intercept"]
+            if not (math.isfinite(upper_price) and math.isfinite(lower_price)
+                    and upper_price > lower_price > 0):
+                raise RobotStateMachineError("Triangle boundaries are invalid")
+        crossing = ((frozen["upper_intercept"] - frozen["lower_intercept"])
+                    / (frozen["lower_slope"] - frozen["upper_slope"]))
+        if not math.isclose(crossing, frozen["apex_index"], rel_tol=1e-8, abs_tol=1e-6):
+            raise RobotStateMachineError("Triangle apex differs from frozen boundaries")
+    return frozen
 
 
 def boundary_price(
@@ -176,7 +193,36 @@ def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]
     frozen = _snapshot_geometry(signal_snapshot)
     if state.get("pattern") != frozen["pattern"]:
         raise RobotStateMachineError("state pattern differs from frozen snapshot")
-    if state.get("direction") != frozen["direction"]:
+    if frozen["pattern"] == TRIANGLE_PATTERN:
+        direction = state.get("direction")
+        breakout = state.get("breakout_index")
+        phase = state.get("phase")
+        if direction is None:
+            if breakout is not None or phase not in (PHASE_WAITING_BREAKOUT, PHASE_EXPIRED_AT_APEX):
+                raise RobotStateMachineError("Triangle direction is not bound")
+        else:
+            if direction not in (DIRECTION_LONG, DIRECTION_SHORT) or phase == PHASE_WAITING_BREAKOUT:
+                raise RobotStateMachineError("Triangle direction is invalid")
+            index = _geometry_index(breakout, "triangle.breakout_index")
+            cursor = _geometry_index(state.get("geometry_cursor"), "state.geometry_cursor")
+            close = _finite_number(state.get("breakout_close"), "triangle.breakout_close")
+            side = "upper" if direction == DIRECTION_LONG else "lower"
+            level = boundary_price(signal_snapshot, side=side, geometry_index=index)
+            if not (frozen["current_index"] < index <= cursor and index < frozen["apex_index"]
+                    and close > 0 and (close > level if direction == DIRECTION_LONG else close < level)):
+                raise RobotStateMachineError("Triangle breakout direction proof is invalid")
+            if phase == PHASE_RETEST_DETECTED:
+                retest = _geometry_index(state.get("retest_index"), "triangle.retest_index")
+                extreme = _finite_number(state.get("retest_extreme"), "triangle.retest_extreme")
+                retest_close = _finite_number(state.get("retest_close"), "triangle.retest_close")
+                level = boundary_price(signal_snapshot, side=side, geometry_index=retest)
+                if not (index < retest <= cursor and retest < frozen["apex_index"]
+                        and extreme > 0 and retest_close > 0
+                        and (extreme <= level < retest_close if direction == DIRECTION_LONG
+                             else retest_close < level <= extreme)):
+                    raise RobotStateMachineError("Triangle retest proof is invalid")
+        frozen["direction"] = direction
+    elif state.get("direction") != frozen["direction"]:
         raise RobotStateMachineError("state direction differs from frozen snapshot")
 
     phase = state.get("phase")
@@ -225,6 +271,11 @@ def process_closed_candle(
     close = _finite_number(candle.get("close"), "candle.close")
     if low > high:
         raise RobotStateMachineError("candle low exceeds high")
+    triangle = frozen["pattern"] == TRIANGLE_PATTERN
+    if triangle and not (0 < low <= close <= high):
+        raise RobotStateMachineError("Triangle candle OHLC is invalid")
+    if triangle and index < frozen["apex_index"] and index != cursor + 1:
+        raise RobotStateMachineError("Triangle requires contiguous closed M1 evidence")
 
     new_state["geometry_cursor"] = index
 
@@ -234,6 +285,18 @@ def process_closed_candle(
         return new_state, EVENT_EXPIRED_AT_APEX
 
     if new_state["phase"] == PHASE_WAITING_BREAKOUT:
+        if triangle:
+            upper = boundary_price(signal_snapshot, side="upper", geometry_index=index)
+            lower = boundary_price(signal_snapshot, side="lower", geometry_index=index)
+            if not (upper > lower > 0):
+                raise RobotStateMachineError("Triangle boundaries are invalid")
+            direction = DIRECTION_LONG if close > upper else DIRECTION_SHORT if close < lower else None
+            if direction is None:
+                new_state["last_event"] = EVENT_NO_TRANSITION
+                return new_state, EVENT_NO_TRANSITION
+            frozen["direction"] = direction
+            new_state["direction"] = direction
+            new_state["breakout_close"] = close
         boundary_side = "upper" if frozen["direction"] == DIRECTION_LONG else "lower"
         boundary = boundary_price(
             signal_snapshot,
@@ -266,9 +329,15 @@ def process_closed_candle(
             if frozen["direction"] == DIRECTION_LONG
             else high >= boundary
         )
+        if triangle:
+            touched = touched and (close > boundary if frozen["direction"] == DIRECTION_LONG
+                                   else close < boundary)
         if touched:
             new_state["phase"] = PHASE_RETEST_DETECTED
             new_state["retest_index"] = index
+            if triangle:
+                new_state["retest_extreme"] = low if frozen["direction"] == DIRECTION_LONG else high
+                new_state["retest_close"] = close
             new_state["last_event"] = EVENT_RETEST
             return new_state, EVENT_RETEST
 
@@ -322,6 +391,8 @@ def resume_without_replay(
     if latest == cursor:
         return new_state, EVENT_IGNORED_STALE
 
+    if frozen["pattern"] == TRIANGLE_PATTERN and latest < frozen["apex_index"]:
+        raise RobotStateMachineError("Triangle requires closed M1 replay after downtime")
     new_state["geometry_cursor"] = latest
     if latest >= frozen["apex_index"]:
         new_state["phase"] = PHASE_EXPIRED_AT_APEX

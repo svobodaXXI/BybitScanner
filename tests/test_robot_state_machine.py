@@ -286,5 +286,71 @@ class RobotStateMachineTests(unittest.TestCase):
             self.assertEqual(reloaded["robot_state"]["revision"], 1)
 
 
+class TriangleLifecycleTests(unittest.TestCase):
+    def test_both_directions_require_closed_breakout_then_confirmed_retest(self):
+        from robot_state_machine import is_supported_pattern
+        self.assertFalse(is_supported_pattern("Triangle Compression"))
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                candidate = _candidate("Triangle Compression")
+                snapshot = candidate["signal_snapshot"]
+                original = deepcopy(snapshot)
+                state, _ = initialize_state(candidate)
+                self.assertIsNone(state["direction"])
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(101, high=101, low=93, close=96))
+                self.assertEqual(event, EVENT_NO_TRANSITION)
+                self.assertIsNone(state["direction"])
+                close = 99 if direction == "LONG" else 93
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(102, high=100, low=92, close=close))
+                self.assertEqual(event, EVENT_BREAKOUT)
+                self.assertEqual(state["direction"], direction)
+                self.assertIsNone(state["retest_index"])
+                opposite = 90 if direction == "LONG" else 100
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(103, high=101, low=89, close=opposite))
+                self.assertEqual(event, EVENT_NO_TRANSITION)
+                self.assertEqual(state["direction"], direction)
+                confirm = 97 if direction == "LONG" else 92
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(104, high=98, low=91, close=confirm))
+                self.assertEqual(event, EVENT_RETEST)
+                self.assertEqual(state["retest_extreme"], 91 if direction == "LONG" else 98)
+                self.assertEqual(state["retest_close"], confirm)
+                self.assertEqual(snapshot, original)
+                repeated, _ = process_closed_candle(snapshot, state,
+                    _candle(105, high=100, low=89, close=95))
+                self.assertEqual(repeated, state)
+
+    def test_triangle_rejects_gaps_bad_ohlc_and_inconsistent_geometry(self):
+        candidate = _candidate("Triangle Compression")
+        snapshot = candidate["signal_snapshot"]
+        state, _ = initialize_state(candidate)
+        with self.assertRaisesRegex(RobotStateMachineError, "contiguous"):
+            process_closed_candle(snapshot, state, _candle(102, high=101, low=93, close=99))
+        with self.assertRaisesRegex(RobotStateMachineError, "OHLC"):
+            process_closed_candle(snapshot, state, _candle(101, high=101, low=93, close=102))
+        with self.assertRaisesRegex(RobotStateMachineError, "replay"):
+            resume_without_replay(snapshot, state, latest_geometry_index=102)
+        expired, event = resume_without_replay(snapshot, state, latest_geometry_index=110)
+        self.assertEqual(event, EVENT_EXPIRED_AT_APEX)
+        self.assertIsNone(expired["direction"])
+        candidate["signal_snapshot"]["geometry"]["apex"]["index"] = 111
+        with self.assertRaisesRegex(RobotStateMachineError, "apex differs"):
+            initialize_state(candidate)
+
+    def test_triangle_direction_proof_cannot_be_flipped(self):
+        candidate = _candidate("Triangle Compression")
+        snapshot = candidate["signal_snapshot"]
+        state, _ = initialize_state(candidate)
+        state, event = process_closed_candle(snapshot, state,
+            _candle(101, high=101, low=95, close=100))
+        self.assertEqual(event, EVENT_BREAKOUT)
+        state["direction"] = "SHORT"
+        with self.assertRaisesRegex(RobotStateMachineError, "direction proof"):
+            process_closed_candle(snapshot, state, _candle(102, high=100, low=92, close=93))
+
+
 if __name__ == "__main__":
     unittest.main()
