@@ -176,3 +176,59 @@ def test_editor_mirror_origin_is_separate_from_review_pattern(monkeypatch, tmp_p
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+def test_editor_preceding_requires_exact_revision_before_market_read(monkeypatch, source):
+    import retrospective_signal_bars
+
+    seen = []
+    prefix = [{"open_time_ms": 0, "open": 10.0, "high": 12.0,
+               "low": 9.0, "close": 11.0}]
+    monkeypatch.setattr(signal_archive, "load_frozen_signal_geometry",
+                        lambda signal_id: source if signal_id == source["signal_id"] else None)
+
+    def fetch(snapshot, *, before_ms=None, from_ms=None):
+        assert snapshot is source
+        seen.append((before_ms, from_ms))
+        return 0, prefix
+
+    monkeypatch.setattr(retrospective_signal_bars, "fetch_closed_prefix", fetch)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    base = (f"http://127.0.0.1:{server.server_address[1]}"
+            "/api/workspace/signal-geometry/preceding?signal_id=")
+    revision = source_revision(source)
+    url = base + source["signal_id"] + "&source_revision=" + revision
+    try:
+        for bad, status in (
+            (base + source["signal_id"], 400),
+            (url + "&before_ms=", 400),
+            (url + "&before_ms=1&before_ms=2", 400),
+            (url + "&from_ms=0&before_ms=1000", 400),
+            (url + "&from_ms=invalid", 400),
+            (base + "absent&source_revision=" + revision, 404),
+            (base + source["signal_id"] + "&source_revision=" + "0" * 64, 409),
+        ):
+            with pytest.raises(HTTPError) as exc:
+                urlopen(bad, timeout=3)
+            assert exc.value.code == status
+        assert seen == []
+        with urlopen(url, timeout=3) as reply:
+            result = json.load(reply)
+        assert result == {
+            "ok": True, "signal_id": source["signal_id"], "source_revision": revision,
+            "symbol": source["symbol"], "timeframe": source["timeframe"],
+            "from_ms": 0, "bars": prefix,
+            "bars_sha256": retrospective_signal_bars.extension_digest(prefix),
+        }
+        with urlopen(url + "&before_ms=1000", timeout=3) as reply:
+            assert json.load(reply)["ok"] is True
+        with urlopen(url + "&from_ms=0", timeout=3) as reply:
+            assert json.load(reply) == result
+        assert seen == [(None, None), (1000, None), (None, 0)]
+        assert source_revision(source) == revision
+    finally:
+        server.shutdown()
+        worker.join(timeout=3)
+        server.server_close()

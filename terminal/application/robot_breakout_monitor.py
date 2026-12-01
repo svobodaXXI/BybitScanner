@@ -271,6 +271,7 @@ class RobotBreakoutMonitor:
         mirror_policy: "mirror.MirrorRobotPolicy | None" = None,
         wedge_be_auto_paper_enabled: bool = False,
         impulse_fade_paper_enabled: bool = False,
+        wedge_remainder_catapult_paper_enabled: bool = False,
         impulse_early_paper_enabled: bool = False,
         impulse_l_shape_paper_enabled: bool = False,
         box_impulse_paper_enabled: bool = False,
@@ -287,6 +288,9 @@ class RobotBreakoutMonitor:
         if type(impulse_fade_paper_enabled) is not bool:
             raise ValueError("Impulse fade PAPER gate must be explicit bool")
         self._impulse_fade_paper_enabled = impulse_fade_paper_enabled
+        if type(wedge_remainder_catapult_paper_enabled) is not bool:
+            raise ValueError("Wedge remainder catapult PAPER gate must be explicit bool")
+        self._wedge_remainder_catapult_paper_enabled = wedge_remainder_catapult_paper_enabled
         if type(impulse_early_paper_enabled) is not bool:
             raise ValueError("Impulse early PAPER gate must be explicit bool")
         self._impulse_early_paper_enabled = impulse_early_paper_enabled
@@ -614,7 +618,17 @@ class RobotBreakoutMonitor:
             raise RobotBreakoutMonitorError("Wedge BE execution state is malformed")
         candle = None
         fade_receipt = None
-        if ("wedge_be_partial_intent" not in execution
+        # Latched catapult recovery is independent of new market evidence.
+        if "wedge_catapult_intent" in execution:
+            result = step(record.candidate_id, record.symbol.value, None)
+            return getattr(result, "status", None) is CommandResultStatus.COMPLETED
+        has_partial = "wedge_be_partial_intent" in execution
+        remainder_observation = (
+            has_partial and self._wedge_remainder_catapult_paper_enabled
+            and "wedge_be_stop_intent" in execution
+            and "robot_close_all_manual_intent" not in execution
+        )
+        if ((not has_partial or remainder_observation)
                 and self._impulse_fade_paper_enabled
                 and self._get_pattern_flow_evidence is not None):
             # Only certified, same-candidate evidence may be evaluated by
@@ -623,17 +637,13 @@ class RobotBreakoutMonitor:
                 fade_receipt = self._get_pattern_flow_evidence(record)
             except Exception:
                 fade_receipt = None
-        if "wedge_catapult_intent" in execution:
-            # Recovery does not need a new candle or flow receipt.
-            result = step(record.candidate_id, record.symbol.value, None)
-            return getattr(result, "status", None) is CommandResultStatus.COMPLETED
-        if "wedge_be_partial_intent" not in execution:
+        if not has_partial or (remainder_observation and fade_receipt is not None):
             # Keep the legacy +2R candle available even with a candidate
             # fade source, so an unqualified fade never masks the old exit.
             try:
                 source = self._get_closed_candle(record.symbol.value)
             except Exception:
-                if fade_receipt is None:
+                if not has_partial and fade_receipt is None:
                     raise
                 source = None
             if isinstance(source, Mapping):
@@ -650,7 +660,7 @@ class RobotBreakoutMonitor:
                                 candle = {"time_ms": timestamp, "high": high, "low": low}
                         except (KeyError, ValueError, TypeError, ArithmeticError):
                             pass
-            if candle is None and fade_receipt is None:
+            if not has_partial and candle is None and fade_receipt is None:
                 return False
         if fade_receipt is not None:
             result = step(

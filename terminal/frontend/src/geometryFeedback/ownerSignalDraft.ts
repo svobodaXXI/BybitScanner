@@ -13,6 +13,8 @@ export type OwnerSignalDraft = {
   idempotency_key: string;
   context_as_of_ms?: number;
   context_bars_sha256?: string;
+  context_from_ms?: number;
+  context_prefix_sha256?: string;
 };
 
 /** New geometry is separate from the Scanner correction. Never reuse the
@@ -29,6 +31,7 @@ export function buildOwnerSignalDraft(input: {
   idempotencyKey: string;
   contextAsOfMs?: number | null;
   contextBarsSha256?: string | null;
+  precedingContext?: { fromMs: number; barsSha256: string } | null;
 }): OwnerSignalDraft {
   if (!input.signalId || !/^[0-9a-f]{64}$/i.test(input.snapshotRevision) ||
       !/^[0-9a-f]{64}$/i.test(input.barsSha256))
@@ -62,7 +65,15 @@ export function buildOwnerSignalDraft(input: {
       (!Number.isSafeInteger(input.contextAsOfMs) ||
        !/^[0-9a-f]{64}$/i.test(input.contextBarsSha256 ?? "")))
     throw new Error("Неверный контекст поздних свечей");
+  if (input.precedingContext && (!Number.isSafeInteger(input.precedingContext.fromMs) ||
+      input.precedingContext.fromMs < 0 ||
+      !/^[0-9a-f]{64}$/.test(input.precedingContext.barsSha256)))
+    throw new Error("Неверный контекст предшествующих свечей");
   return {
+    ...(input.precedingContext ? {
+      context_from_ms: input.precedingContext.fromMs,
+      context_prefix_sha256: input.precedingContext.barsSha256,
+    } : {}),
     ...(input.contextAsOfMs != null ? {
       context_as_of_ms: input.contextAsOfMs,
       context_bars_sha256: input.contextBarsSha256!,

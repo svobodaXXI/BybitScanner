@@ -86,7 +86,8 @@ def prove_robot_open_trade_ledger(
     )
 
 
-def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=None):
+def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=None,
+                         historical_catapult: bool = False):
 
     """Exact one-trade reduction lineage for STOP/TAKE and final PnL.
 
@@ -105,7 +106,11 @@ def attest_wedge_partial(store, trade, *, remaining_quantity: Decimal, position=
             or not Decimal(0) < remaining_quantity < trade.entry_quantity):
         raise RuntimeError("Wedge partial remainder not proven")
     candidate = store.get_robot_candidate(trade.candidate_id)
-    if (candidate is None or candidate.status != "OPEN"
+    if historical_catapult and (position is not None or trade.exit_reason != "CATAPULT_FULL"
+                                 or trade.exit_time_ms is None):
+        raise RuntimeError("Historical Wedge partial requires settled catapult ledger")
+    expected_status = "CLOSED" if historical_catapult else "OPEN"
+    if (candidate is None or candidate.status != expected_status
             or candidate.trading_account_id != trade.trading_account_id
             or candidate.symbol != trade.symbol
             or candidate.signal_snapshot.get("pattern") != trade.pattern

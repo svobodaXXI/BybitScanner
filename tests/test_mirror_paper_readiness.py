@@ -381,12 +381,27 @@ class MirrorLiquidityObservationTests(unittest.TestCase):
                 ("cross", crossed, "0", "MIRROR", False, 0),
                 ("unknown", replace(room, source_sequence=None), "0", "MIRROR", False, 0),
                 ("room", room, "0", "MIRROR", False, 1),
+                ("mode_missing", room, "0", "MIRROR", False, 0),
+                ("mode_unknown", room, "0", "MIRROR", False, 0),
+                ("mode_malformed", room, "0", "MIRROR", False, 0),
                 ("partial", crossed, "1", "MIRROR", False, 1),
                 ("other", crossed, "0", "Falling Wedge", False, 1),
                 ("ambiguous_box", room, "0", "MIRROR", True, 0),
             ):
                 with self.subTest(direction=direction, case=case):
                     candidate = replace(c, signal_snapshot={"pattern": pattern})
+                    if case.startswith("mode_"):
+                        execution = dict(candidate.robot_state["execution"])
+                        plan = dict(execution["mirror"])
+                        if case == "mode_missing":
+                            plan.pop("mode")
+                        else:
+                            plan["mode"] = ("UNRECOGNIZED" if case == "mode_unknown"
+                                            else {"mode": "STANDALONE"})
+                        execution["mirror"] = plan
+                        candidate = replace(candidate, robot_state={
+                            **candidate.robot_state, "execution": execution,
+                        })
                     order = replace(o, filled_quantity=Decimal(quantity),
                                     status="open" if quantity == "0" else "partially_filled")
                     box = replace(c, candidate_id="box", signal_snapshot={"pattern": "IKIGAI_BOX"},

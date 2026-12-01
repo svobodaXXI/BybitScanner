@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from research.local_replay_viewer import launch_bridge_agent as agent
-from research.local_replay_viewer.paper_episode_local_store import load_episode
+from research.local_replay_viewer.paper_episode_local_store import (
+    load_episode, store_episode, LocalEpisodeConflict,
+)
 
 
 EPISODE = "te_" + "a" * 24
@@ -63,6 +65,36 @@ class ExactDeliveryTests(unittest.TestCase):
                 owner="ROBOT", revision=9, opener=opener)
             self.assertEqual(events, [EPISODE])
             self.assertEqual(json.loads(opener.requests[-1][0].data)["launched"], True)
+
+    def test_repeat_authenticated_open_after_revision_change_preserves_exact_cached_bytes(self):
+        original = json.dumps(self.facts).encode()
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(agent, "HERE", Path(root)), \
+             patch.object(agent, "viewer_is_running", return_value=False):
+            archive = Path(root) / "paper-episode-facts"
+            store_episode(archive, original)
+            for revision, extra, state in (
+                (10, {}, "LAUNCHED"),
+                (11, {"execution_allocations": [{"execution_id": "different"}]}, "FAILED"),
+                (8, {}, "FAILED"),
+            ):
+                with self.subTest(revision=revision, state=state):
+                    facts = {**self.facts, "source_revision": revision, **extra}
+                    incoming = json.dumps(facts).encode()
+                    with self.assertRaises(LocalEpisodeConflict):
+                        store_episode(archive, incoming)
+                    poll = {"ok": True, "state": "OPEN_EPISODE",
+                            "request_id": REQUEST, "episode_id": EPISODE,
+                            "owner": "ROBOT", "source_revision": revision}
+                    opener = ReplyOpener([poll, incoming, {"ok": True, "state": state}])
+                    launches = []
+                    self.assertEqual(agent.poll_once(CONFIG, opener=opener, launch=launches.append),
+                                     "OPEN_REQUESTED" if state == "LAUNCHED" else "OPEN_FAILED")
+                    self.assertEqual(launches, [EPISODE] if state == "LAUNCHED" else [])
+                    self.assertEqual(json.loads(opener.requests[-1][0].data)["launched"],
+                                     state == "LAUNCHED")
+                    self.assertEqual(load_episode(archive, EPISODE), original)
+                    self.assertEqual(list(archive.iterdir()), [archive / (EPISODE + ".json")])
 
     def test_rejects_mismatched_facts_without_local_writes(self):
         for field, forged in (("owner", "MANUAL"), ("source_revision", 10),

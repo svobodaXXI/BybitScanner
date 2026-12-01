@@ -4412,7 +4412,8 @@ def test_monolith_one_action_update_and_start_completes_full_pipeline(monkeypatc
                         lambda sha, *, stage: (calls.append(("frontend", sha, stage)), bundle)[1])
     monkeypatch.setattr(maintenance, "deploy_staged_editor_only",
                         lambda sha, **kw: (
-                            calls.append(("deploy", sha, kw["stage"], kw["frontend_bundle"])),
+                            calls.append(("deploy", sha, kw["stage"], kw["frontend_bundle"],
+                                          kw["require_paper_preset"])),
                             "READY: exact EDITOR_ONLY"
                         )[1])
     monkeypatch.setattr(maintenance, "start_installed_paper_from_editor",
@@ -4425,7 +4426,7 @@ def test_monolith_one_action_update_and_start_completes_full_pipeline(monkeypatc
     assert calls == [
         ("stage", target),
         ("frontend", target, stage),
-        ("deploy", target, stage, bundle),
+        ("deploy", target, stage, bundle, True),
         ("start", target, "READY: exact EDITOR_ONLY"),
     ]
     assert "READY: exact PAPER runtime" in capsys.readouterr().out
@@ -5298,6 +5299,49 @@ def test_explicit_paper_impulse_preset_matches_exact_running_owner(
         assert observed is None
     else:
         assert expected in observed
+
+
+@pytest.mark.parametrize("configured,full_paper,blocked", [
+    (("0", "1"), True, True),
+    (("yes", "1"), True, True),
+    (("1", "1"), True, False),
+    (None, True, False),
+    (("0", "1"), False, False),
+])
+def test_fresh_update_preset_refusal_precedes_stop_intent(
+    monkeypatch, tmp_path, configured, full_paper, blocked,
+):
+    from tools import paper_maintenance as m
+    from tools import vps_release_identity as identity
+
+    old, target = "a" * 40, "b" * 40
+    root, stage = tmp_path / "installed", tmp_path / "stage"
+    root.mkdir()
+    stage.mkdir()
+    transactions = tmp_path / "transactions"
+    env = {} if configured is None else dict(zip(m._IMPULSE_PRESET_KEYS, configured))
+    monkeypatch.setattr(identity, "verify_release", lambda *_: old)
+    monkeypatch.setattr(m, "_environment", lambda *_: env)
+    sealed = []
+    # Stop at the existing intent boundary, even for the permitted cases.
+    monkeypatch.setattr(m, "_record_one_shot_stop_intent",
+                        lambda *_a, **_kw: (sealed.append(target), False)[1])
+    result = m.deploy_staged_editor_only(
+        target, stage=stage, root=root, transactions=transactions,
+        require_paper_preset=full_paper,
+        preflight=lambda *_a, **_kw: None,
+        stop=lambda *_: pytest.fail("must not STOP"),
+        installer=lambda *_a, **_kw: pytest.fail("must not install"),
+        resume=lambda *_a, **_kw: pytest.fail("must not resume"),
+    )
+    if blocked:
+        assert "PAPER_impulse_preset_invalid" in result
+        assert "no STOP or deployment" in result
+        assert sealed == []
+    else:
+        assert sealed == [target]
+        assert "prior_STOP_outcome_unproven" in result
+    assert not (transactions / (".stop-invoked-" + target)).exists()
 
 
 def test_preset_proof_does_not_expose_other_environment_values(monkeypatch):
