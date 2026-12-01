@@ -6,6 +6,7 @@ does not submit orders or change the durable command journal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -65,7 +66,7 @@ def load_manual_main_policy(path: Path | None = None, *, uid: int = 0) -> tuple[
         if len(raw) > 4096:
             raise ManualMainPolicyError("main_policy_size_invalid")
         policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ManualMainPolicyError("main_policy_unreadable") from exc
     if (not isinstance(policy, dict)
             or set(policy) != {"version", "enabled", "max_order_usdt"}
@@ -79,3 +80,10 @@ def load_manual_main_policy(path: Path | None = None, *, uid: int = 0) -> tuple[
     if policy["enabled"] and ceiling <= 0:
         raise ManualMainPolicyError("main_policy_ceiling_required")
     return policy["enabled"], ceiling
+
+
+def manual_main_policy_revision(policy: tuple[bool, Decimal]) -> str:
+    """Compare loaded settings without returning raw configuration in health."""
+    enabled, ceiling = policy
+    value = f"manual-main-policy-v1:{int(enabled)}:{ceiling}"
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
