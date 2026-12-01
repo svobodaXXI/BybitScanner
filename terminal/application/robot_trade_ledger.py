@@ -271,3 +271,75 @@ def prove_wedge_partial_remainder(
     ):
         raise RuntimeError("Wedge partial STOP loosens or crosses protection")
     return facts
+
+
+def attest_wedge_sufficient_stop(trade, candidate, facts, *, active_stop,
+                                 exit_fee_rate, not_after_ms, position=None,
+                                 protection=None, tick_size=None):
+    """Rebuild a NO_CHANGE proof; never treat it as an amendment action.
+
+    The caller independently attests the exact partial and owns the snapshot.
+    Live use additionally binds both unchanged authoritative projections.
+    Historical use rebuilds only the saved decision, never today's position.
+    """
+    execution = candidate.robot_state["execution"]
+    receipt = execution["wedge_be_stop_sufficient"]
+    partial = execution["wedge_be_partial_intent"]
+    if (
+        "wedge_be_stop_intent" in execution
+        or not isinstance(receipt, Mapping)
+        or set(receipt) != {
+            "version", "partial_command_id", "stop_price", "take_price",
+            "position_version", "protection_version", "protection_evidence_at_ms",
+            "observed_at_ms", "quote_price", "tick_size", "exit_fee_rate", "slippage_ticks",
+        }
+        or any(type(receipt[k]) is not int for k in (
+            "version", "position_version", "protection_version",
+            "protection_evidence_at_ms", "observed_at_ms", "slippage_ticks",
+        ))
+        or receipt["version"] != 1
+        or receipt["partial_command_id"] != partial["command_id"]
+        or receipt["position_version"] != trade.entry_position_version + 1
+        or receipt["protection_version"] < 1
+        or receipt["slippage_ticks"] != 2
+        or not 0 < receipt["protection_evidence_at_ms"] <= receipt["observed_at_ms"]
+        or not facts.latest_partial_fill_ms <= receipt["observed_at_ms"] <= min(
+            candidate.updated_at_ms, not_after_ms,
+        )
+        or (trade.exit_time_ms is not None and receipt["observed_at_ms"] > trade.exit_time_ms)
+    ):
+        raise RuntimeError("Wedge sufficient STOP receipt unproven")
+    stop, take, quote, tick, fee = (
+        Decimal(receipt[k]) for k in (
+            "stop_price", "take_price", "quote_price", "tick_size", "exit_fee_rate",
+        )
+    )
+    if (
+        not all(x.is_finite() for x in (stop, take, quote, tick, fee))
+        or min(stop, take, quote, tick) <= 0 or not 0 <= fee < 1
+        or stop != active_stop or fee != exit_fee_rate
+        or (tick_size is not None and tick != tick_size)
+        or (stop, take) != wedge_expected_protection_prices(trade, tick_size=tick)
+        or not (stop < quote < take if trade.direction == "LONG" else take < quote < stop)
+        or (position is None) != (protection is None)
+    ):
+        raise RuntimeError("Wedge sufficient STOP economics or identity conflicts")
+    if position is not None and (
+        position.version != receipt["position_version"]
+        or position.updated_at_ms != facts.latest_partial_fill_ms
+        or protection.version != receipt["protection_version"]
+        or protection.evidence_at_ms != receipt["protection_evidence_at_ms"]
+        or protection.stop_loss != stop or protection.take_profit != take
+    ):
+        raise RuntimeError("Wedge sufficient STOP projections changed")
+    result = robot_protection.fee_aware_break_even_stop(
+        trade.direction, average_entry=facts.average_entry,
+        original_quantity=facts.original_quantity, closed_quantity=facts.closed_quantity,
+        remaining_quantity=facts.remaining_quantity, realized_gross_pnl=facts.realized_gross_pnl,
+        total_entry_fees=facts.total_entry_fees, realized_exit_fees=facts.realized_exit_fees,
+        stop_exit_fee_rate=fee, tick_size=tick, current_stop=stop, executable_price=quote,
+        worst_case_slippage_ticks=receipt["slippage_ticks"],
+    )
+    if result != stop:
+        raise RuntimeError("Wedge existing STOP is not sufficient")
+    return dict(receipt)

@@ -26,7 +26,7 @@ from terminal.application.command_identity import (
 )
 from terminal.application.robot_trade_ledger import (
     attest_wedge_partial, prove_robot_open_trade_ledger, prove_wedge_partial_remainder,
-    wedge_expected_protection_prices,
+    wedge_expected_protection_prices, attest_wedge_sufficient_stop,
 )
 from terminal.api.models import (
     ClientActionId, CloseAllCommandRequest, CloseAllCommandResponse, CommandResult, CommandResultStatus,
@@ -3986,7 +3986,7 @@ class PaperRuntime:
         state = (candidate.robot_state or {}).get("execution") or {} if candidate is not None else {}
         intent = state.get("robot_close_all_manual_intent")
         catapult = state.get("wedge_catapult_intent")
-        if isinstance(catapult, Mapping) and catapult.get("version") == 2:
+        if isinstance(catapult, Mapping) and catapult.get("version") in (2, 3):
             # Serialized PAPER Market cannot apply later in the background.
             # A latched, unapplied remainder exit must not disable native STOP.
             # Never attribute or replace an applied catapult execution.
@@ -4904,7 +4904,9 @@ class PaperRuntime:
             if (self._wedge_remainder_catapult_paper_enabled
                     and self._impulse_fade_paper_enabled
                     and result.status is CommandResultStatus.COMPLETED
-                    and result.reason_code == "be_stop_already_confirmed"
+                    and (result.reason_code == "be_stop_already_confirmed"
+                         or (result.reason_code == "be_existing_stop_tighter"
+                             and "wedge_be_stop_sufficient" in execution))
                     and candle is not None and fade_receipt is not None):
                 choice = self._robot_try_remainder_catapult(record, fade_receipt, candle, book)
                 if choice is not None:
@@ -5296,7 +5298,8 @@ class PaperRuntime:
             return None
         execution = fresh.robot_state.get("execution") or {}
         if ("wedge_be_partial_intent" not in execution
-                or "wedge_be_stop_intent" not in execution
+                or not ("wedge_be_stop_intent" in execution
+                        or "wedge_be_stop_sufficient" in execution)
                 or "wedge_catapult_intent" in execution
                 or "robot_close_all_manual_intent" in execution):
             return None
@@ -5317,7 +5320,14 @@ class PaperRuntime:
                 self.store, trade, position, protection, tick_size=instrument.tick_size,
             )
             self._market_executor.validate_book(fresh.symbol, book)
-        except (RuntimeError, ValueError, TypeError, ArithmeticError):
+            if "wedge_be_stop_intent" not in execution:
+                attest_wedge_sufficient_stop(
+                    trade, fresh, facts, active_stop=protection.stop_loss,
+                    exit_fee_rate=self._market_executor.fee_rate,
+                    not_after_ms=receipt.closed_at_ms, position=position,
+                    protection=protection, tick_size=instrument.tick_size,
+                )
+        except (RuntimeError, ValueError, TypeError, ArithmeticError, AttributeError, KeyError):
             return None
         qty = facts.remaining_quantity
         if (instrument.quantity_step <= 0 or qty < instrument.min_order_quantity

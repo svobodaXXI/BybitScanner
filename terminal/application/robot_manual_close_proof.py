@@ -449,7 +449,7 @@ def _remainder_catapult_fields(trade, candidate, prior, facts, *, closed_ms, vwa
     """Rebuild the exact remainder and projected economics from owned facts."""
     execution = candidate.robot_state["execution"]
     partial = execution["wedge_be_partial_intent"]
-    stop = execution["wedge_be_stop_intent"]
+    stop = execution.get("wedge_be_stop_intent")
     qty = facts.remaining_quantity
     if (
         trade.trading_account_id.value != "paper"
@@ -464,13 +464,22 @@ def _remainder_catapult_fields(trade, candidate, prior, facts, *, closed_ms, vwa
         or not 0 <= exit_fee_rate < 1
         or not vwap.is_finite() or vwap <= 0 or not active_stop.is_finite() or active_stop <= 0
         or not (vwap > active_stop if trade.direction == "LONG" else vwap < active_stop)
-        or stop["partial_command_id"] != partial["command_id"]
-        or not isinstance(stop["client_action_id"], str) or not stop["client_action_id"]
-        or Decimal(str(stop["stop_price"])) != active_stop
         or facts.latest_partial_fill_ms >= closed_ms - 120_000
         or "robot_close_all_manual_intent" in execution
     ):
         raise ValueError("unproven catapult remainder identity")
+    if stop is not None:
+        if (stop["partial_command_id"] != partial["command_id"]
+                or not isinstance(stop["client_action_id"], str) or not stop["client_action_id"]
+                or Decimal(str(stop["stop_price"])) != active_stop):
+            raise ValueError("unproven amended catapult STOP")
+        stop_fields = {"stop_action_id": stop["client_action_id"]}
+    else:
+        from terminal.application.robot_trade_ledger import attest_wedge_sufficient_stop
+        stop_fields = {"stop_sufficient": attest_wedge_sufficient_stop(
+            trade, candidate, facts, active_stop=active_stop,
+            exit_fee_rate=exit_fee_rate, not_after_ms=closed_ms,
+        )}
     sign = Decimal(1) if trade.direction == "LONG" else Decimal(-1)
     gross = sign * (vwap - trade.average_entry) * qty
     fee = vwap * qty * exit_fee_rate
@@ -490,7 +499,7 @@ def _remainder_catapult_fields(trade, candidate, prior, facts, *, closed_ms, vwa
         "partial_fill_ms": facts.latest_partial_fill_ms,
         "remaining_quantity": str(qty),
         "remaining_position_version": trade.entry_position_version + 1,
-        "stop_action_id": stop["client_action_id"],
+        **stop_fields,
         "active_stop": str(active_stop),
         "exit_fee_rate": str(exit_fee_rate),
         "projected_remaining_net_usdt": str(remaining_net),
@@ -541,7 +550,8 @@ def _catapult_identity(trade, revision, closed_ms, book_ms, source, vwap, net, *
     digest = hashlib.sha256("\x00".join((domain, *ids)).encode()).hexdigest()[:32]
     identity = CommandIdentityFactory(lambda: uuid.UUID(hex=digest)).create()
     return {
-        "version": 1 if remainder is None else 2, "exit_reason": "CATAPULT_FULL", "account_id": "paper",
+        "version": 1 if remainder is None else (3 if "stop_sufficient" in remainder else 2),
+        "exit_reason": "CATAPULT_FULL", "account_id": "paper",
         **(remainder or {}),
         "trade_id": trade.trade_id, "candidate_id": trade.candidate_id,
         "symbol": trade.symbol.value, "direction": trade.direction,
@@ -635,7 +645,7 @@ def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
                                entry_fees, store=None):
     """Live finalization: exact command, fill AND synchronized FLAT projection."""
     try:
-        if candidate.robot_state["execution"]["wedge_catapult_intent"].get("version") == 2:
+        if candidate.robot_state["execution"]["wedge_catapult_intent"].get("version") in (2, 3):
             if store is None or position.sync_state not in ("synced", "synchronized"):
                 return None
             intent, prior, facts = _verified_remainder_catapult(
@@ -708,7 +718,7 @@ def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
                 or candidate.updated_at_ms < trade.updated_at_ms):
             return None
         prior_partial = None
-        if candidate.robot_state["execution"]["wedge_catapult_intent"].get("version") == 2:
+        if candidate.robot_state["execution"]["wedge_catapult_intent"].get("version") in (2, 3):
             if store is None:
                 return None
             intent, prior, facts = _verified_remainder_catapult(

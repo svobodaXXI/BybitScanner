@@ -213,7 +213,7 @@ def _assert_historical_autonomous_exit_keys(case, expected):
         connection.close()
 
 
-def _assert_remainder_catapult(case, direction, *, unknown=False):
+def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=False):
     """Actual owner partial + STOP + autonomous residual execution.
 
     The fixture has no frozen geometry; inject only the typed observation,
@@ -230,11 +230,18 @@ def _assert_remainder_catapult(case, direction, *, unknown=False):
     runtime = case.runtime
     is_long = direction == "LONG"
     if is_long:
-        case.assertEqual(case.run_partial().status, CommandResultStatus.COMPLETED)
+        if sufficient:
+            result = case.run_partial(
+                book=_crossing_book(case.symbol.value, bid="65200", ask="65200.5"),
+                candle_high=Decimal("65200"), candle_low=Decimal("64500"),
+            )
+        else:
+            result = case.run_partial()
         profit_book = _crossing_book(case.symbol.value, bid="64800", ask="64800.5")
     else:
-        case.assertEqual(case._partial().status, CommandResultStatus.COMPLETED)
+        result = case._partial(book=case._book(bid="63500", ask="63500.5")) if sufficient else case._partial()
         profit_book = case._book()
+    case.assertEqual(result.status, CommandResultStatus.COMPLETED)
     case.assertEqual(runtime._robot_wedge_be_reconcile_partial(
         case.candidate_id, book=profit_book, worst_case_slippage_ticks=2,
     ).status, CommandResultStatus.COMPLETED)
@@ -243,7 +250,12 @@ def _assert_remainder_catapult(case, direction, *, unknown=False):
     protection = runtime.store.get_protection_projection(case.key)
     previous = runtime.store.load_executions_for_symbol(case.account, case.symbol)
     case.assertEqual(len(previous), 2)
-    case.assertIn("wedge_be_stop_intent", record.robot_state["execution"])
+    if sufficient:
+        case.assertIn("wedge_be_stop_sufficient", record.robot_state["execution"])
+        case.assertNotIn("wedge_be_stop_intent", record.robot_state["execution"])
+        case.assertEqual(protection.stop_loss, case.fixture_stop)
+    else:
+        case.assertIn("wedge_be_stop_intent", record.robot_state["execution"])
     closed_ms = (max(f.exchange_timestamp_ms for f in previous) // 60_000 + 3) * 60_000
     clock_ms = closed_ms + 5000
     receipt = CandidateBoundFlowEvidence(
@@ -317,7 +329,10 @@ def _assert_remainder_catapult(case, direction, *, unknown=False):
             )
     candidate = runtime.store.get_robot_candidate(case.candidate_id)
     intent = candidate.robot_state["execution"]["wedge_catapult_intent"]
-    case.assertEqual(intent["version"], 2)
+    case.assertEqual(intent["version"], 3 if sufficient else 2)
+    if sufficient:
+        case.assertEqual(intent["stop_sufficient"], record.robot_state["execution"]["wedge_be_stop_sufficient"])
+        case.assertNotIn("stop_action_id", intent)
     case.assertEqual(intent["scope"], "REMAINDER")
     case.assertEqual(intent["remaining_quantity"], str(position.quantity.value))
     case.assertEqual(intent["partial_exec_id"], previous[1].dedup_key.exec_id.value)
@@ -1766,6 +1781,12 @@ class RobotBeSufficientStopOwnerPaperTests(unittest.TestCase):
     setUp = RobotBePartialOwnerPaperTests.setUp
     run_partial = RobotBePartialOwnerPaperTests.run_partial
 
+    def test_sufficient_stop_catapult_long(self):
+        _assert_remainder_catapult(self, "LONG", sufficient=True)
+
+    def test_sufficient_stop_unknown_catapult_preserves_native_stop(self):
+        _assert_remainder_catapult(self, "LONG", sufficient=True, unknown=True)
+
     def test_sufficient_stop_records_no_change_once(self):
         from unittest.mock import patch
         from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
@@ -2159,6 +2180,17 @@ class _OffTickProtectionRegression:
         self.assertEqual(len(self.runtime.store.load_executions()), before)
         execution = self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"]
         self.assertNotIn("wedge_be_stop_intent", execution)
+
+
+class RobotBeSufficientStopShortTests(unittest.TestCase):
+    fixture_stop = Decimal("64320")
+    fixture_take = Decimal("63400")
+    setUp = RobotBeShortOwnerPaperTests.setUp
+    _book = RobotBeShortOwnerPaperTests._book
+    _partial = RobotBeShortOwnerPaperTests._partial
+
+    def test_sufficient_stop_catapult_short(self):
+        _assert_remainder_catapult(self, "SHORT", sufficient=True)
 
 
 class RobotBeOffTickLongTests(_OffTickProtectionRegression, unittest.TestCase):
