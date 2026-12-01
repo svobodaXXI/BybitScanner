@@ -776,6 +776,12 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
                          (fills[-1].price.value - trade.average_entry) * self.initial)
 
     def test_x2_observes_actual_settled_paper_catapult(self):
+        self._assert_x2_observes_actual_paper_exit("CATAPULT_FULL")
+
+    def test_x2_observes_actual_settled_paper_stop(self):
+        self._assert_x2_observes_actual_paper_exit("STOP")
+
+    def _assert_x2_observes_actual_paper_exit(self, exit_reason):
         # Reuse the isolated real owner fixture. Supply the immutable source
         # at candidate creation; never rewrite a persisted signal or mock
         # the historical closure proof, command, executions or economics.
@@ -814,25 +820,41 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
 
         with patch.object(SQLiteStore, "create_robot_candidate", new=create_with_native_source):
             case.setUp()
-        receipt, clock_ms, candle, decision = case._catapult_case()
-        # The existing typed decision fixture is synthetic. Dispatch, fill,
-        # closure, persisted evidence and observer are the real PAPER paths.
-        with patch("time.time", return_value=clock_ms / 1000), patch(
-            "robot_protection.observe_wedge_catapult", side_effect=decision,
-        ):
-            result = case.runtime._robot_wedge_be_auto_step(
-                case.candidate_id, symbol=case.symbol.value, candle=candle,
-                book=_crossing_book(case.symbol.value, bid="64150", ask="64150.5"),
-                fade_receipt=receipt,
-            )
-        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        if exit_reason == "CATAPULT_FULL":
+            receipt, clock_ms, candle, decision = case._catapult_case()
+            # Synthetic typed decision; actual owner execution and settlement.
+            with patch("time.time", return_value=clock_ms / 1000), patch(
+                "robot_protection.observe_wedge_catapult", side_effect=decision,
+            ):
+                result = case.runtime._robot_wedge_be_auto_step(
+                    case.candidate_id, symbol=case.symbol.value, candle=candle,
+                    book=_crossing_book(case.symbol.value, bid="64150", ask="64150.5"),
+                    fade_receipt=receipt,
+                )
+            self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        else:
+            from tests.test_robot_paper_acceptance import _event_book
+
+            clock_ms = case.minute + 185_000
+            with patch("time.time", return_value=clock_ms / 1000):
+                crossing = _event_book(case.symbol.value, bid=Decimal("63999.5"),
+                                       ask=Decimal("64000"))
+                result = case.runtime.evaluate_robot_protection_crossing(
+                    case.symbol.value, crossing, event_id="x2-native-stop",
+                    received_at_ms=crossing.received_at_ms,
+                )
+            self.assertIsNotNone(result)
+            self.assertEqual(result.status, "RESOLVED")
+            self.assertEqual(result.winning_leg, "STOP")
         store = case.runtime.store
         trade = store.get_robot_trade(case.trade_id)
         closed = store.get_robot_candidate(case.candidate_id)
-        self.assertEqual(trade.exit_reason, "CATAPULT_FULL")
+        self.assertEqual(trade.exit_reason, exit_reason)
         self.assertEqual(closed.status, "CLOSED")
         self.assertEqual(closed.robot_state["wedge_monitoring"]["closed_trade_id"], trade.trade_id)
-        self.assertIsNotNone(load_historical_robot_catapult_close(store, trade.trade_id))
+        self.assertEqual(closed.robot_state["wedge_monitoring"]["closed_exit_reason"], exit_reason)
+        if exit_reason == "CATAPULT_FULL":
+            self.assertIsNotNone(load_historical_robot_catapult_close(store, trade.trade_id))
         fills = store.load_executions_for_symbol(case.account, case.symbol)
         self.assertEqual(len(fills), 2)
         self.assertEqual(store.get_position_projection(case.key).quantity.value, 0)
