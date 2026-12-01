@@ -312,5 +312,88 @@ class ConfirmedNonStrictHullEvidence(unittest.TestCase):
 
 
 
+class MandatoryControlContactEvidence(unittest.TestCase):
+    def test_native_dna_control_contact_precedes_opposite_extreme(self):
+        # Owner editor DNAUSDT M5, source-original:1722e94cf08c4ce9c7f71944.
+        # Frozen 199-bar OHLC projection; archive bars digest:
+        # c6fdb3f8bdd7a5c53d614c5444e3fc0cd817f88cf86e79b4b924903b68ed4fe8.
+        from unittest.mock import patch
+        from geometry.wedge_boundaries import (
+            build_wedge_hull_support_lines, control_anchor_pair_allowed,
+            prefer_mandatory_control_contacts,
+        )
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        rows = [list(map(int, x.split(","))) for x in """1559,1575,1559,1566 1566,1568,1563,1563 1563,1575,1563,1572 1572,1575,1570,1570 1570,1582,1569,1581 1581,1585,1576,1581 1581,1584,1576,1580 1580,1586,1568,1576 1576,1579,1573,1574 1574,1576,1571,1571
+1571,1600,1568,1589 1589,1589,1580,1580 1580,1591,1579,1582 1582,1585,1577,1585 1585,1593,1582,1593 1593,1595,1586,1586 1586,1588,1562,1577 1577,1582,1574,1576 1576,1595,1576,1588 1588,1588,1571,1577
+1577,1581,1575,1575 1575,1577,1574,1577 1577,1580,1560,1568 1568,1570,1562,1565 1565,1565,1553,1560 1560,1567,1559,1566 1566,1567,1562,1566 1566,1566,1562,1565 1565,1566,1562,1566 1566,1573,1563,1570
+1570,1585,1566,1585 1585,1585,1572,1574 1574,1577,1569,1575 1575,1592,1575,1579 1579,1582,1576,1576 1576,1585,1576,1584 1584,1590,1583,1590 1590,1592,1584,1588 1588,1595,1588,1590 1590,1592,1585,1586
+1586,1595,1585,1589 1589,1600,1589,1597 1597,1606,1578,1581 1581,1586,1575,1586 1586,1587,1582,1582 1582,1585,1576,1581 1581,1597,1580,1586 1586,1593,1584,1586 1586,1589,1576,1581 1581,1593,1580,1592
+1592,1592,1581,1586 1586,1587,1581,1586 1586,1586,1579,1582 1582,1583,1576,1578 1578,1582,1570,1582 1582,1587,1569,1581 1581,1630,1581,1615 1615,1619,1603,1609 1609,1628,1607,1622 1622,1625,1612,1612
+1612,1661,1610,1646 1646,1652,1615,1625 1625,1636,1623,1633 1633,1642,1628,1639 1639,1643,1630,1642 1642,1644,1626,1627 1627,1630,1615,1618 1618,1630,1618,1628 1628,1632,1615,1629 1629,1638,1629,1638
+1638,1647,1613,1633 1633,1639,1631,1634 1634,1643,1633,1636 1636,1646,1617,1631 1631,1636,1625,1636 1636,1636,1628,1629 1629,1629,1620,1622 1622,1627,1619,1623 1623,1625,1606,1613 1613,1634,1610,1634
+1634,1641,1624,1629 1629,1647,1629,1643 1643,1686,1638,1668 1668,1715,1663,1708 1708,1714,1680,1687 1687,1690,1672,1675 1675,1685,1669,1675 1675,1677,1658,1668 1668,1672,1623,1633 1633,1652,1631,1635
+1635,1636,1588,1594 1594,1609,1590,1595 1595,1604,1590,1604 1604,1621,1600,1607 1607,1623,1600,1614 1614,1618,1611,1616 1616,1618,1601,1607 1607,1607,1574,1574 1574,1586,1564,1580 1580,1580,1547,1566
+1566,1571,1562,1567 1567,1579,1548,1574 1574,1576,1557,1563 1563,1567,1555,1564 1564,1594,1563,1584 1584,1591,1571,1584 1584,1584,1576,1579 1579,1581,1573,1581 1581,1581,1568,1574 1574,1579,1570,1570
+1570,1578,1560,1562 1562,1564,1555,1564 1564,1575,1561,1570 1570,1572,1564,1564 1564,1564,1532,1538 1538,1539,1525,1529 1529,1533,1518,1519 1519,1540,1517,1531 1531,1536,1527,1533 1533,1541,1529,1537
+1537,1555,1530,1555 1555,1555,1536,1536 1536,1547,1536,1541 1541,1544,1536,1539 1539,1553,1539,1550 1550,1550,1538,1549 1549,1554,1546,1548 1548,1556,1547,1549 1549,1585,1549,1573 1573,1580,1563,1579
+1579,1584,1573,1578 1578,1600,1565,1598 1598,1606,1590,1603 1603,1619,1596,1614 1614,1633,1605,1624 1624,1631,1614,1626 1626,1700,1625,1637 1637,1652,1631,1635 1635,1653,1633,1647 1647,1650,1638,1645
+1645,1652,1643,1644 1644,1645,1622,1630 1630,1642,1630,1636 1636,1636,1621,1622 1622,1631,1620,1630 1630,1641,1628,1634 1634,1652,1634,1640 1640,1646,1637,1637 1637,1659,1637,1645 1645,1650,1637,1648
+1648,1658,1648,1654 1654,1656,1651,1651 1651,1654,1633,1636 1636,1646,1628,1646 1646,1655,1642,1642 1642,1647,1632,1632 1632,1643,1632,1639 1639,1639,1624,1636 1636,1638,1631,1631 1631,1639,1620,1637
+1637,1638,1632,1637 1637,1637,1632,1637 1637,1640,1625,1634 1634,1636,1631,1632 1632,1639,1632,1635 1635,1637,1632,1635 1635,1638,1614,1623 1623,1629,1617,1622 1622,1622,1613,1619 1619,1629,1618,1623
+1623,1631,1623,1631 1631,1632,1628,1632 1632,1632,1629,1631 1631,1635,1630,1630 1630,1645,1630,1639 1639,1640,1635,1640 1640,1640,1625,1626 1626,1635,1626,1633 1633,1635,1613,1617 1617,1619,1613,1614
+1614,1615,1604,1606 1606,1611,1603,1606 1606,1609,1595,1605 1605,1607,1600,1603 1603,1604,1593,1600 1600,1602,1594,1598 1598,1600,1598,1599 1599,1617,1599,1609 1609,1610,1606,1607 1607,1621,1605,1616
+1616,1621,1615,1619 1619,1634,1617,1619 1619,1622,1618,1620 1620,1623,1606,1613 1613,1622,1612,1617 1617,1617,1609,1609 1609,1615,1597,1608 1608,1612,1608,1611 1611,1611,1602,1607""".split()]
+        self.assertEqual(len(rows),199)
+        self.assertEqual(hashlib.sha256(json.dumps(rows,separators=(",",":")).encode()).hexdigest(),
+                         "4b7901a6d668180b83d15e96ea418793c52f383106ead6d12272cd1347d8dea3")
+        frame = pd.DataFrame(rows,columns=["open","high","low","close"])/10000
+        frame["time"] = [1795918500000+i*300000 for i in range(len(frame))]
+        frame["volume"] = 0.
+        hs,ls = find_pivots(frame.copy())
+        qh,ql = local_alternation_pivots(frame,198)
+        upper,lower = filter_candidates(build_candidate_lines(hs)),filter_candidates(build_candidate_lines(ls))
+        pick = lambda pool,a,b:next((p for p in pool if (p["anchor_index"],p["second_index"])==(a,b)),None)
+        old = pick(upper,136,191)
+        self.assertIsNotNone(old)
+        self.assertIsNone(pick(upper,136,174))
+        self.assertEqual(pick(build_candidate_lines(hs,min_confirmations=1),136,174)["confirmations"],1)
+        hu,hl = build_wedge_hull_support_lines(hs,ls,upper,lower,frame,198)
+        corrected = pick(hu,136,174)
+        other = pick(lower,144,184)
+        self.assertIsNotNone(corrected)
+        self.assertIsNotNone(other)
+        self.assertEqual(corrected["strict_wedge_control_contact"],174)
+        self.assertEqual(evaluate_strict_wedge_wicks(old["line"],frame,"upper",191,198),[])
+        self.assertEqual(evaluate_strict_wedge_wicks(corrected["line"],frame,"upper",184,198),[])
+        self.assertTrue(control_anchor_pair_allowed(corrected,other,qh,ql,frame,198))
+        self.assertFalse(control_anchor_pair_allowed(corrected,other,qh,ql,None,198))
+        outside = frame.copy()
+        outside.loc[180,"high"] = .18
+        self.assertFalse(control_anchor_pair_allowed(corrected,other,qh,ql,outside,198))
+        wrong = frame.copy()
+        wrong.loc[180,"low"] = .15
+        self.assertFalse(control_anchor_pair_allowed(corrected,other,qh,ql,wrong,198))
+        def identity(g):
+            return None if g is None else [
+                g.upper_line["anchor_index"],g.upper_line["second_index"],
+                g.lower_line["anchor_index"],g.lower_line["second_index"],g.end_index]
+        with patch.object(engine,"prefer_mandatory_control_contacts",
+                          side_effect=lambda cs:[c for c in cs if c["geometry"].pair_metrics.get("strict_wedge_control_contact") is None]):
+            baseline=engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate)
+        captured=[]
+        def prove(cs):
+            recovered=[c for c in cs if c["geometry"].pair_metrics.get("strict_wedge_control_contact") is not None]
+            self.assertEqual(prefer_mandatory_control_contacts(recovered),[])
+            captured.extend(recovered)
+            return prefer_mandatory_control_contacts(cs)
+        with patch.object(engine,"prefer_mandatory_control_contacts",side_effect=prove):
+            winner=engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate)
+        print("DNA_CONTROL_NATIVE",dict(baseline=identity(baseline),winner=identity(winner),
+            candidates=[identity(c["geometry"]) for c in captured]))
+        self.assertEqual(identity(baseline),[136,191,144,184,191])
+        self.assertEqual(identity(winner),[136,174,144,184,184])
+        self.assertTrue(winner.pair_metrics["anchor_sequence"]["valid"])
+
+
 if __name__=="__main__":
     unittest.main()
