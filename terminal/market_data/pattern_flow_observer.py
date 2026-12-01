@@ -362,7 +362,16 @@ class PatternFlowObserver:
         self._box_cursor: tuple | None = None
         self._box_recent: tuple | None = None
         self._box_entry_pin: tuple | None = None
+        self._box_entry_callback = None
         self._last_recent_request_ms: int | None = None
+
+    def bind_box_entry_callback(self, callback) -> None:
+        """Explicit pre-start binding to the existing PAPER Robot monitor."""
+        if self._started or self._capture_only or self._box_entry_callback is not None:
+            raise RuntimeError("Box entry callback cannot be bound")
+        if not callable(callback):
+            raise TypeError("Box entry callback must be callable")
+        self._box_entry_callback = callback
 
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
@@ -861,6 +870,14 @@ class PatternFlowObserver:
                     return False
                 self._box_recent = (result, context, key[:5], epoch, acks, witness, prints)
             LOGGER.info("ROBOT_BOX_RECENT_JOIN status=OBSERVED_UNATTESTED")
+            # Notify the existing canonical monitor before optional archive IO.
+            # This callback is absent in default/capture-only operation.
+            callback = self._box_entry_callback
+            if callback is not None:
+                try:
+                    callback(host, ready_epoch)
+                except Exception as error:
+                    LOGGER.warning("Box impulse owner step unavailable: %s", type(error).__name__)
             if self._box_liquidation_enabled:
                 self._save_box_liquidation_join(
                     host, ready_epoch, context, result, cursor, detached,
