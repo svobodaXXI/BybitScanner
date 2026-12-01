@@ -311,6 +311,49 @@ def _triangle_impulse_leg(
     )
 
 
+def first_wave_extension_valid(upper_line, lower_line, highs, lows):
+    """Recognize a confirmed extension of A->B, not an arbitrary skipped pivot.
+
+    The chronological first anchor A is immutable. A later opposite anchor
+    B can replace the nearest opposite pivot only if it strictly extends
+    every earlier opposite contact, with an intervening confirmed counter
+    pivot that never returns to A. Both anchors must be real confirmed
+    pivots and the established coarse incoming leg must dominate A->B.
+    The full evaluator additionally verifies the closed-candle extremes
+    and the normal A/B/C contraction. No future pivots or new thresholds.
+    """
+    try:
+        upper = (upper_line["anchor_index"], float(upper_line["anchor_price"]))
+        lower = (lower_line["anchor_index"], float(lower_line["anchor_price"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if upper[0] == lower[0]:
+        return False
+    if upper[0] < lower[0]:
+        a, b, side, same, opposite, sign = upper, lower, "high", highs, lows, -1
+    else:
+        a, b, side, same, opposite, sign = lower, upper, "low", lows, highs, 1
+    same = same or []
+    opposite = opposite or []
+    def points(source):
+        return [(p["index"], float(p["price"])) for p in source
+                if isinstance(p, dict) and p.get("index") is not None
+                and p.get("price") is not None]
+    sp, op = points(same), points(opposite)
+    if a not in sp or b not in op or sign * (b[1] - a[1]) <= 0:
+        return False
+    earlier = [(i, p) for i, p in op if a[0] < i < b[0]]
+    if not earlier or any(sign * (b[1] - p) <= 0 for i, p in earlier):
+        return False
+    counter = [(i, p) for i, p in sp if a[0] < i < b[0]]
+    if not any(min(i for i, _ in earlier) < i for i, _ in counter):
+        return False
+    if any(sign * (p - a[1]) <= 0 for _, p in counter):
+        return False
+    _, valid = _triangle_impulse_leg(side, a[0], a[1], b[1], same, opposite)
+    return valid
+
+
 def calculate_pair_metrics(
     upper_candidate,
     lower_candidate,
@@ -496,6 +539,7 @@ def calculate_pair_metrics(
     secondary_anchor = None
     expected_secondary_index = None
     sequence_valid = False
+    extended_first_wave = False
 
     if (
         upper_slope > 0
@@ -593,10 +637,20 @@ def calculate_pair_metrics(
                 else None
             )
 
-        # The second anchor must be the immediate next confirmed
-        # opposite-side pivot after the first anchor -- not merely any
-        # later opposite-side pivot skipped forward to from a
-        # different, later episode.
+        # Default: the next confirmed opposite-side pivot. A later B is
+        # allowed only with shared evidence of an extending first wave.
+        if (secondary_anchor != expected_secondary_index
+                and first_wave_extension_valid(upper_line, lower_line, highs, lows)):
+            extended_first_wave = True
+            expected_secondary_index = secondary_anchor
+
+        # Do not let a later pivot mask an earlier, more extreme candle.
+        # Pivots establish the extension; closed candle prices attest it.
+        extension_terminal = not extended_first_wave or _is_leg_extreme(
+            "low" if primary_side == "high" else "high",
+            float(secondary_price), primary_anchor, secondary_anchor,
+            candles, opposite_points
+        )
 
         # The first anchor must END the preceding impulse: the impulse leg
         # starts at the last confirmed opposite-side pivot before it and
@@ -745,7 +799,8 @@ def calculate_pair_metrics(
             and first_anchor_terminal
             and swing_contraction_valid
             and impulse_leg_valid
-            and first_wave_single
+            and (first_wave_single or extended_first_wave)
+            and extension_terminal
         )
 
     else:
@@ -795,6 +850,9 @@ def calculate_pair_metrics(
 
         "first_wave_single":
             first_wave_single,
+
+        "extended_first_wave":
+            extended_first_wave,
 
         "valid":
             sequence_valid
