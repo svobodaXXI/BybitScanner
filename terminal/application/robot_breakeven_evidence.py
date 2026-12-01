@@ -57,9 +57,36 @@ def _confirmed(connection, store, trade, candidate, execution):
         """SELECT operation, request_fingerprint, trading_account_id, symbol, created_at_ms
            FROM paper_protection_actions WHERE client_action_id=?""", (action_id,),
     ).fetchone()
-    return row is not None and tuple(row) == (
+    if row is None or tuple(row) != (
         "amend", fingerprint, "paper", trade.symbol.value, applied["evidence_at_ms"],
-    )
+    ):
+        return False
+    return {
+        "action_id": action_id,
+        "partial_execution_id": fill.dedup_key.exec_id.value,
+        "occurred_at_ms": applied["evidence_at_ms"],
+        "previous_stop": str(previous),
+        "stop_price": str(target),
+    }
+
+
+def load_confirmed_historical_wedge_breakeven_stop(connection, store, trade_id):
+    """Reuse the watcher proof on the caller's read-only snapshot, for one closed trade."""
+    try:
+        trade = store.get_robot_trade(trade_id)
+        if (trade is None or trade.trading_account_id.value != "paper"
+                or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+                or trade.exit_time_ms is None or not trade.exit_reason):
+            return None
+        candidate = store.get_robot_candidate(trade.candidate_id)
+        if (candidate is None or candidate.status != "CLOSED"
+                or candidate.trading_account_id != trade.trading_account_id
+                or candidate.symbol != trade.symbol
+                or candidate.signal_snapshot.get("pattern") != trade.pattern):
+            return None
+        return _confirmed(connection, store, trade, candidate, candidate.robot_state["execution"]) or None
+    except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return None
 
 
 def read_wedge_breakeven_evidence(database_path: Path) -> str:
