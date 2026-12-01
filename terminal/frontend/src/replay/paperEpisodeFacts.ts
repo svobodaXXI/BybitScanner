@@ -795,6 +795,37 @@ export function revealedPaperMarkers(
   return overlay.markers.filter(item => seen.has(item.candle_start_ms));
 }
 
+/** Seek only within the revealed verified public history. An execution at
+ * the exact M5 boundary belongs to the new bar, not the preceding one.
+ * Other already-visible observations may be inspected at their first
+ * covering closed bar. Never move forward or interpolate missing candles.
+ */
+export function paperEvidenceCursor(
+  document: ReplayDocument, overlay: PaperOverlay, currentCursor: number,
+  timeMs: number, executionId?: string,
+): number | null {
+  if (document.demo || document.mode !== "MARKET_ONLY" ||
+      !document.market_data_source || overlay.status !== "MATCHED" ||
+      !Number.isSafeInteger(timeMs) || !Number.isSafeInteger(currentCursor))
+    return null;
+  const limit = Math.max(0, Math.min(currentCursor, document.events.length));
+  const marker = executionId === undefined ? undefined
+    : overlay.markers.find(item => item.execution_id === executionId && item.time_ms === timeMs);
+  if (executionId !== undefined && !marker) return null;
+  for (let i = 0; i < limit; i++) {
+    const event = document.events[i], bar = event.candle;
+    if (event.kind !== "CANDLE_CLOSED" || !bar) continue;
+    const matches = marker
+      ? bar.start_ms === marker.candle_start_ms && bar.start_ms <= timeMs && timeMs < bar.end_ms
+      : bar.start_ms <= timeMs && timeMs <= bar.end_ms;
+    if (!matches || event.time_ms < timeMs) continue;
+    let next = i + 1;
+    while (next < limit && document.events[next].time_ms === event.time_ms) next++;
+    return next;
+  }
+  return null;
+}
+
 /** Count only revealed, source-proven PAPER allocations; never virtual fills. */
 export function visiblePaperExecutionCounts(
   facts: PaperEpisodeFacts | null, overlay: PaperOverlay, candles: readonly ReplayCandle[],
