@@ -305,6 +305,23 @@ def _assert_remainder_catapult(case, direction, *, unknown=False):
         case.assertIsNotNone(proof)
         case.assertEqual(proof.realized_pnl_usdt, gross)
         case.assertEqual(proof.fees_costs_usdt, trade.fees_costs_usdt)
+        # Reuse the canonical campaign cost reader after the actual partial
+        # and residual fills, with only campaign membership supplied by
+        # this isolated fixture. No new reservation or retry is authorized.
+        with runtime.store.robot_admission_transaction():
+            spent, exit_ms, last_stop_exec_id, contains_catapult = (
+                runtime.store._prove_closed_reentry_campaign_spend(
+                    case.account,
+                    {"symbol": case.symbol.value, "direction": direction},
+                    ({"candidate_id": case.candidate_id},),
+                )
+            )
+        case.assertEqual(spent, max(Decimal("0"), sum(f.fee for f in fills) - gross))
+        case.assertEqual(exit_ms, trade.exit_time_ms)
+        case.assertIsNone(last_stop_exec_id)
+        case.assertTrue(contains_catapult)
+        case.assertEqual(runtime.store.get_robot_trade(case.trade_id), trade)
+        case.assertEqual(runtime.store.load_executions_for_symbol(case.account, case.symbol), fills)
 
 
 def _assert_partial_then_close_all(case, direction, *, book, split=False):
