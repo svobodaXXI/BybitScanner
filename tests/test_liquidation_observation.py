@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 
 from terminal.market_data.liquidation_observation import (
-    LiquidationLease, LiquidationObservation,
+    LiquidationLease, LiquidationObservation, LiquidationSubscription,
 )
 
 
@@ -82,6 +82,71 @@ class LiquidationObservationTests(unittest.TestCase):
                                               received_at_ms=1200))
                 self.assertEqual(tape.snapshot(self.lease, start_ms=1000,
                     decision_ms=1300, connected_through_ms=1400)["reason"], "INVALID_EVENT")
+
+
+class LiquidationSubscriptionTests(unittest.TestCase):
+    def setUp(self):
+        self.lease = LiquidationLease("BTCUSDT", "candidate-1", 2, 3)
+        self.socket = object()
+        self.sub = LiquidationSubscription(self.lease, self.socket, 1000)
+        self.request = self.sub.request_payload()
+        self.ack = dict(op="subscribe", req_id=self.request["req_id"], success=True)
+        self.frame = dict(topic="allLiquidation.BTCUSDT", type="snapshot", ts=1100,
+                          data=[dict(T=1050, s="BTCUSDT", S="Buy",
+                                     v="0.01", p="10000.25")])
+
+    def snapshot(self, lease=None, socket=None):
+        return self.sub.snapshot(
+            lease or self.lease, socket or self.socket, start_ms=1050,
+            decision_ms=1300, connected_through_ms=1400)
+
+    def test_request_once_and_pre_ack_frames_excluded(self):
+        self.assertEqual(self.request["args"], ["allLiquidation.BTCUSDT"])
+        self.assertIsNone(self.sub.request_payload())
+        self.assertFalse(self.sub.observe(self.lease, self.socket, self.frame,
+                                          received_at_ms=1100))
+        self.assertEqual(self.snapshot()["reason"], "ACK_PENDING")
+        self.assertTrue(self.sub.acknowledge(self.lease, self.socket, self.ack,
+                                             received_at_ms=1050))
+        self.assertEqual(self.snapshot()["reason"], "NO_OBSERVED_EVENTS")
+        self.assertTrue(self.sub.observe(self.lease, self.socket, self.frame,
+                                         received_at_ms=1200))
+        self.assertEqual(len(self.snapshot()["events"]), 1)
+        self.assertFalse(self.snapshot()["trading_authorized"])
+
+    def test_stale_ack_wrong_socket_and_changed_lease(self):
+        for lease, socket, message in (
+            (self.lease, object(), self.ack),
+            (replace(self.lease, generation=4), self.socket, self.ack),
+            (self.lease, self.socket, dict(self.ack, req_id="liq:old")),
+        ):
+            self.assertFalse(self.sub.acknowledge(lease, socket, message,
+                                                  received_at_ms=1050))
+        self.assertTrue(self.sub.acknowledge(self.lease, self.socket, self.ack,
+                                             received_at_ms=1050))
+        self.assertFalse(self.sub.observe(self.lease, object(), self.frame,
+                                          received_at_ms=1200))
+        self.assertEqual(self.snapshot(socket=object())["reason"], "COVERAGE_UNPROVEN")
+        self.assertEqual(self.snapshot(lease=replace(self.lease, revision=3))["events"], ())
+
+    def test_rejection_and_disconnect_never_rearm(self):
+        self.assertFalse(self.sub.acknowledge(self.lease, self.socket,
+            dict(self.ack, success=False), received_at_ms=1050))
+        self.assertIsNone(self.sub.request_payload())
+        self.assertFalse(self.sub.acknowledge(self.lease, self.socket, self.ack,
+                                              received_at_ms=1050))
+        self.assertEqual(self.snapshot()["status"], "UNKNOWN")
+        self.sub = LiquidationSubscription(self.lease, self.socket, 1000)
+        request = self.sub.request_payload()
+        self.assertNotEqual(request["req_id"], self.request["req_id"])
+        self.assertTrue(self.sub.acknowledge(self.lease, self.socket,
+            dict(self.ack, req_id=request["req_id"]), received_at_ms=1050))
+        self.assertTrue(self.sub.observe(self.lease, self.socket, self.frame,
+                                         received_at_ms=1200))
+        self.sub.invalidate("DISCONNECTED")
+        self.assertEqual(self.snapshot()["reason"], "DISCONNECTED")
+        self.assertEqual(self.snapshot()["events"], ())
+        self.assertIsNone(self.sub.request_payload())
 
 
 if __name__ == "__main__":
