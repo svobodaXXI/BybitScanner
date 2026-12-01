@@ -6039,7 +6039,7 @@ class SQLiteStore:
     def next_pending_wedge_monitoring_candidate(
         self, trading_account_id: TradingAccountId, *, after_candidate_id: str = "",
     ) -> RobotCandidateRecord | None:
-        """One exact, newly marked observation-only candidate (never an order owner).
+        """One exact, newly marked terminal Wedge observation (never an order owner).
 
         The background Robot monitor uses keyset rotation. Existing historical
         EXPIRED rows without the explicit marker are not reopened or parsed.
@@ -6048,7 +6048,7 @@ class SQLiteStore:
         self._assert_owner()
         row = self._connection.execute(
             """SELECT * FROM robot_candidates
-               WHERE trading_account_id=? AND status='EXPIRED' AND candidate_id>?
+               WHERE trading_account_id=? AND status IN ('EXPIRED', 'CLOSED') AND candidate_id>?
                  AND json_extract(robot_state_json, '$.wedge_monitoring.version')=1
                  AND json_extract(robot_state_json, '$.wedge_monitoring.status')='PENDING'
                ORDER BY candidate_id LIMIT 1""",
@@ -6929,11 +6929,36 @@ class SQLiteStore:
                  _decimal_text(realized_pnl_usdt), _decimal_text(realized_pnl_pct),
                  _optional_decimal_value(fees_costs_usdt), updated_at_ms, trade_id),
             )
-            cursor = self._connection.execute(
-                """UPDATE robot_candidates SET status='CLOSED', updated_at_ms=?
-                   WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?""",
-                (updated_at_ms, record.candidate_id, updated_at_ms),
-            )
+            # Keep the frozen source identity after a newly committed PAPER
+            # Wedge STOP. The marker is observation only, never reentry authority.
+            # No network, geometry calculation or second transaction here.
+            cursor = None
+            if (exit_reason == "STOP" and record.trading_account_id.value == "paper"
+                    and record.pattern in ("Falling Wedge", "Rising Wedge")):
+                cursor = self._connection.execute(
+                    """UPDATE robot_candidates
+                       SET status='CLOSED', updated_at_ms=?,
+                           state_revision=state_revision+1,
+                           robot_state_json=json_set(robot_state_json, '$.wedge_monitoring',
+                               json_object('version', 1, 'status', 'PENDING',
+                                   'snapshot_sha256', snapshot_sha256,
+                                   'stop_trade_id', ?, 'stop_exit_time_ms', ?))
+                       WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?
+                         AND trading_account_id='paper'
+                         AND json_extract(signal_snapshot_json, '$.pattern')=?
+                         AND json_type(signal_snapshot_json, '$.geometry.start_index')='integer'
+                         AND json_type(signal_snapshot_json, '$.scanner_geometry_cursor')='object'
+                         AND json_type(robot_state_json)='object'
+                         AND json_type(robot_state_json, '$.wedge_monitoring') IS NULL""",
+                    (updated_at_ms, record.trade_id, exit_time_ms, record.candidate_id,
+                     updated_at_ms, record.pattern),
+                )
+            if cursor is None or cursor.rowcount != 1:
+                cursor = self._connection.execute(
+                    """UPDATE robot_candidates SET status='CLOSED', updated_at_ms=?
+                       WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?""",
+                    (updated_at_ms, record.candidate_id, updated_at_ms),
+                )
             if cursor.rowcount != 1:
                 raise ConcurrentUpdate("Robot candidate changed before trade close")
         return self.get_robot_trade(trade_id), True  # type: ignore[return-value]
