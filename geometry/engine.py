@@ -481,6 +481,7 @@ def analyze_geometry(
     #
 
     ranked_candidates = []
+    countertrend_comparisons = []
 
     # ATR(14) depends on the CLOSED candle window, not on the candidate
     # lines. Compute it once, then reuse its exact pandas values across
@@ -677,10 +678,20 @@ def analyze_geometry(
             # pool, and there is no fallback rescue through ranking/score.
             #
 
-            if not _is_anchor_sequence_valid(
-                geometry
-            ):
-                continue
+            comparison_only = False
+            if not _is_anchor_sequence_valid(geometry):
+                pm = getattr(geometry, "pair_metrics", {}) or {}
+                seq = pm.get("anchor_sequence") or {}
+                comparison_only = (
+                    seq.get("countertrend_start_witness") is not None
+                    and pm.get("countertrend_comparison_mode") in ("CANONICAL", "EXPLORATORY")
+                    and not pm.get("wedge_hull_support")
+                    and not pm.get("recovered_structural_start")
+                    and not pm.get("short_extension_contact")
+                    and _is_candidate_fresh(geometry, freshness_predicate)
+                )
+                if not comparison_only:
+                    continue
 
             #
             # 5. Geometry Ranking
@@ -704,6 +715,8 @@ def analyze_geometry(
                 "EXPLORATORY"
             )
 
+            if comparison_only:
+                geometry_mode = pair_metrics["countertrend_comparison_mode"]
             mode_priority = (
                 1
                 if geometry_mode == "CANONICAL"
@@ -717,7 +730,7 @@ def analyze_geometry(
                     geometry, freshness_predicate):
                 continue
 
-            ranked_candidates.append(
+            (countertrend_comparisons if comparison_only else ranked_candidates).append(
                 {
                     "geometry":
                         geometry,
@@ -774,7 +787,9 @@ def analyze_geometry(
     else:
         # Resolve proven same-episode ownership before comparing fit quality.
         eligible_candidates = _preserve_corrective_episode(eligible_candidates, candles)
-        eligible_candidates = prefer_recovered_wedge_hulls(eligible_candidates, candles)
+        eligible_candidates = prefer_recovered_wedge_hulls(
+            eligible_candidates, candles, comparison_only=countertrend_comparisons
+        )
 
     best_geometry = None
 
