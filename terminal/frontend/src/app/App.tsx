@@ -1843,12 +1843,13 @@ export function App() {
           onShowCurrentEditorChart={mode === "EDITOR" && frozenSignal
             ? () => setShowCurrentEditorChart(true) : undefined}
           retrospectiveContext={mode === "EDITOR" ? frozenSignal?.context ?? null : null}
-          onLoadPrecedingHistory={mode === "EDITOR" && frozenSignal && launchLink ? async (beforeMs) => {
+          onLoadPrecedingHistory={mode === "EDITOR" && frozenSignal && launchLink ? async (beforeMs, fromMs) => {
             const current = frozenSignal;
             const params = new URLSearchParams({
               signal_id: current.signalId, source_revision: current.snapshotRevision,
             });
             if (beforeMs !== undefined) params.set("before_ms", String(beforeMs));
+            if (fromMs !== undefined) params.set("from_ms", String(fromMs));
             const response = await fetch(
               "/api/workspace/signal-geometry/preceding?" + params,
               { credentials: "same-origin" },
@@ -1859,6 +1860,7 @@ export function App() {
                 data.source_revision !== current.snapshotRevision ||
                 data.symbol !== launchLink.symbol ||
                 data.timeframe !== BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] ||
+                (fromMs !== undefined && data.from_ms !== fromMs) ||
                 !Array.isArray(data.bars) ||
                 typeof data.bars_sha256 !== "string" ||
                 !/^[0-9a-f]{64}$/.test(data.bars_sha256))
