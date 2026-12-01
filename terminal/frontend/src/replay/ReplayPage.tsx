@@ -11,7 +11,7 @@ import {
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
@@ -687,6 +687,7 @@ export function ReplayPage() {
       .filter(item => visibleExecutionIds.has(item.execution_id))
       .map((item, index) => ({
         id: "paper:" + index + ":" + item.execution_id,
+        executionId: item.execution_id,
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
         summary: roleName[item.allocation_role] + " · " + item.order_side +
@@ -1641,15 +1642,28 @@ export function ReplayPage() {
             {paperTimeline.length > 0 && (
               <section aria-label="Хронология PAPER и D2" className="replay-d2-observations">
                 <strong>Фактические исполнения PAPER, наблюдения D2 и геометрии · не полный журнал команд Robot</strong>
-                {paperTimeline.map(item => (
-                  <div className="replay-events-item replay-evidence-event" key={item.id}>
-                    <time>{evidenceTimestampUtc(item.timeMs)}</time>
-                    <strong>{item.category}</strong>
-                    <span>{item.summary}</span>
-                    <span>{item.details}</span>
-                    <span>{item.provenance}</span>
-                  </div>
-                ))}
+                {paperTimeline.map(item => {
+                  const target = paperEvidenceCursor(document, paperOverlay, cursor, item.timeMs,
+                    "executionId" in item && typeof item.executionId === "string" ? item.executionId : undefined);
+                  return (
+                    <div className="replay-events-item replay-evidence-event" key={item.id}>
+                      <time>{evidenceTimestampUtc(item.timeMs)}</time>
+                      <strong>{item.category}</strong>
+                      <span>{item.summary}</span>
+                      <span>{item.details}</span>
+                      <span>{item.provenance}</span>
+                      <button type="button" disabled={target === null || historyLoading || runLoading}
+                        onClick={() => {
+                          if (target === null) return;
+                          setPlaying(false);
+                          setTimeframe("5m");
+                          setCursor(target);
+                        }}>
+                        К событию на M5
+                      </button>
+                    </div>
+                  );
+                })}
               </section>
             )}
             {journal.map(item => <div className="replay-events-item" key={item.sequence}>
