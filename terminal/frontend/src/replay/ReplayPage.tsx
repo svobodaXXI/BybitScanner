@@ -1644,7 +1644,7 @@ export function ReplayPage() {
                 <strong>Фактические исполнения PAPER, наблюдения D2 и геометрии · не полный журнал команд Robot</strong>
                 {paperTimeline.map(item => {
                   const target = paperEvidenceCursor(document, paperOverlay, cursor, item.timeMs,
-                    "executionId" in item ? item.executionId : undefined);
+                    "executionId" in item && typeof item.executionId === "string" ? item.executionId : undefined);
                   return (
                     <div className="replay-events-item replay-evidence-event" key={item.id}>
                       <time>{evidenceTimestampUtc(item.timeMs)}</time>
