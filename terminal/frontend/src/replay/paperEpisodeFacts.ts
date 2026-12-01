@@ -95,6 +95,19 @@ export type GeometryRevisionObservation = {
   current_boundary: OriginalBoundary;
 };
 
+export type PaperCampaignContext = {
+  campaign_id: string;
+  candidate_id: string;
+  attempt_index: number;
+  signal_time_ms: number;
+  signal_pattern: string;
+  signal_timeframe: string;
+  exit_reason: "STOP" | "TAKE";
+  exit_execution_id: string;
+  recorded_attempts: number;
+  campaign_terminal_state: "PROVEN" | "UNPROVEN";
+};
+
 export type PaperEpisodeFacts = {
   schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1";
   namespace: "PAPER_READ_ONLY";
@@ -115,6 +128,7 @@ export type PaperEpisodeFacts = {
   candidate_geometry?: PaperCandidateGeometry;
   box_plan_geometry?: PaperBoxPlanGeometry;
   geometry_revisions?: GeometryRevisionObservation[];
+  campaign_context?: PaperCampaignContext;
 };
 
 export type PaperMarker = {
@@ -535,6 +549,47 @@ export function visiblePaperBoundaryDrawings(
   });
 }
 
+function parseCampaignContext(
+  raw: unknown, facts: Record<string, unknown>, allocations: readonly PaperAllocation[],
+  opened: number, closed: number,
+): PaperCampaignContext {
+  const row = object(raw);
+  const index = time(row.attempt_index, "attempt_index");
+  const count = time(row.recorded_attempts, "recorded_attempts");
+  const signalTime = time(row.signal_time_ms, "signal_time_ms");
+  const terminal = row.campaign_terminal_state;
+  const exit = row.exit_reason;
+  const last = allocations[allocations.length - 1];
+  if (facts.owner !== "ROBOT" || facts.cohort !== "ROBOT" ||
+      row.schema !== "BYBITSCANNER_PAPER_EPISODE_CAMPAIGN_CONTEXT_V1" ||
+      row.source !== "EXACT_ROBOT_CAMPAIGN_ENTRY_AND_RESOLVED_PROTECTION_EXIT" ||
+      row.source_revision !== facts.source_revision ||
+      row.trade_episode_id !== facts.trade_episode_id ||
+      index < 1 || index > count || count > 3 || signalTime > opened ||
+      (terminal !== "PROVEN" && terminal !== "UNPROVEN") ||
+      (exit !== "STOP" && exit !== "TAKE") ||
+      (terminal === "UNPROVEN" && (count === 3 || exit === "TAKE")) ||
+      (exit === "TAKE" && index !== count) ||
+      (terminal === "PROVEN" && exit === "STOP" && index === count && count !== 3) ||
+      row.decisions_coverage !== "NOT_PROVIDED" ||
+      allocations[0].allocation_role !== "OPEN" ||
+      !allocations.slice(1, -1).every(a => a.allocation_role === "INCREASE") ||
+      new Set(allocations.map(a => a.execution_id)).size !== allocations.length ||
+      last.allocation_role !== "CLOSE" || last.controller !== "ROBOT" ||
+      last.occurred_at_ms !== closed || row.exit_execution_id !== last.execution_id)
+    throw new Error("Контекст кампании не соответствует исполнениям PAPER");
+  return {
+    campaign_id: id(row.campaign_id, "campaign_id"),
+    candidate_id: id(row.candidate_id, "candidate_id"),
+    attempt_index: index, recorded_attempts: count,
+    signal_time_ms: signalTime,
+    signal_pattern: id(row.signal_pattern, "signal_pattern"),
+    signal_timeframe: id(row.signal_timeframe, "signal_timeframe"),
+    exit_reason: exit, exit_execution_id: last.execution_id,
+    campaign_terminal_state: terminal,
+  };
+}
+
 /** Own immutable facts only; no remote requests, persistence or exchange access. */
 export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
   const f = object(input);
@@ -635,6 +690,11 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
         (d2?.status === "EXACT_D2_LINK" ? d2.original_geometry : undefined), f.side, closed);
     } catch { revisions = undefined; }
   }
+  let campaign: PaperCampaignContext | undefined;
+  if (f.campaign_context !== undefined) {
+    try { campaign = parseCampaignContext(f.campaign_context, f, allocations, opened, closed); }
+    catch { campaign = undefined; } // Optional context cannot hide valid execution facts.
+  }
   return {
     schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1", namespace: "PAPER_READ_ONLY",
     account_id: "paper", owner: f.owner, cohort: f.cohort as PaperEpisodeFacts["cohort"],
@@ -646,6 +706,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     ...(candidate ? { candidate_geometry: candidate } : {}),
     ...(boxPlan ? { box_plan_geometry: boxPlan } : {}),
     ...(revisions ? { geometry_revisions: revisions } : {}),
+    ...(campaign ? { campaign_context: campaign } : {}),
   };
 }
 
@@ -740,4 +801,30 @@ export function visiblePaperExecutionCounts(
     else if (item.allocation_role === "REDUCE" || item.allocation_role === "CLOSE") exits++;
   }
   return { entries, exits };
+}
+
+
+/** Reveal campaign metadata only at the actual signal/fill time.
+ * Attempt membership is visible from its first proven fill, not a guessed
+ * reservation timestamp. The export's overall campaign state is retrospective
+ * and is deliberately not returned as a causal event.
+ */
+export function visiblePaperCampaignContext(
+  facts: PaperEpisodeFacts | null, overlay: PaperOverlay,
+  candles: readonly ReplayCandle[], at: number | null,
+): { signal?: Pick<PaperCampaignContext, "signal_time_ms" | "signal_pattern" | "signal_timeframe" | "candidate_id">;
+     attemptIndex?: number; exitReason?: "STOP" | "TAKE" } {
+  const context = facts?.campaign_context;
+  if (!facts || !context || overlay.status !== "MATCHED" || at === null) return {};
+  const visible = new Set(revealedPaperMarkers(overlay, candles).map(marker => marker.execution_id));
+  const result: ReturnType<typeof visiblePaperCampaignContext> = {};
+  if (at >= context.signal_time_ms) result.signal = {
+    signal_time_ms: context.signal_time_ms, signal_pattern: context.signal_pattern,
+    signal_timeframe: context.signal_timeframe, candidate_id: context.candidate_id,
+  };
+  if (at >= facts.opened_at_ms && visible.has(facts.execution_allocations[0].execution_id))
+    result.attemptIndex = context.attempt_index;
+  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id))
+    result.exitReason = context.exit_reason;
+  return result;
 }

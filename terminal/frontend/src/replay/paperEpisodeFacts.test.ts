@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -567,4 +567,68 @@ it("passes through exact archived native Fibonacci without converting it to rays
     anchors: [{logical: t / 300000, price: 99}, {logical: (t + 300000) / 300000, price: 100}],
   })]);
   expect(visiblePaperFibonacci(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), originalArchive.sent_at_ms)).toEqual([]);
+});
+
+
+describe("Exact campaign metadata is causal and optional", () => {
+  const context = {
+    schema: "BYBITSCANNER_PAPER_EPISODE_CAMPAIGN_CONTEXT_V1",
+    source: "EXACT_ROBOT_CAMPAIGN_ENTRY_AND_RESOLVED_PROTECTION_EXIT",
+    source_revision: source.source_revision, trade_episode_id: source.trade_episode_id,
+    campaign_id: "campaign-1", candidate_id: "candidate-42",
+    attempt_index: 1, recorded_attempts: 1,
+    signal_time_ms: t + 300000 + 1000, signal_pattern: "IKIGAI_BOX", signal_timeframe: "5",
+    exit_reason: "STOP", exit_execution_id: "exec-2",
+    campaign_terminal_state: "UNPROVEN", decisions_coverage: "NOT_PROVIDED",
+  };
+  it("reveals signal, attempt and exact STOP only at their proven times", () => {
+    const facts = parsePaperEpisodeFacts({ ...source, campaign_context: context });
+    const history = market();
+    const overlay = matchPaperFactsToMarket(facts, history);
+    const candles = history.events.map(e => e.candle!);
+    expect(facts.campaign_context?.campaign_terminal_state).toBe("UNPROVEN");
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 1), t + 300000)).toEqual({});
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 2), t + 600000))
+      .toEqual({ signal: { signal_time_ms: context.signal_time_ms,
+        signal_pattern: "IKIGAI_BOX", signal_timeframe: "5", candidate_id: "candidate-42" } });
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 3), t + 900000))
+      .toMatchObject({ attemptIndex: 1 });
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 7), t + 7 * 300000).exitReason)
+      .toBeUndefined();
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 7), source.closed_at_ms).exitReason)
+      .toBeUndefined(); // Closing M5 is still not revealed.
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 8), t + 8 * 300000))
+      .toMatchObject({ attemptIndex: 1, exitReason: "STOP" });
+    expect(visiblePaperCampaignContext(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), candles, t + 3000000))
+      .toEqual({});
+    expect(facts.pnl_usdt).toBe(source.pnl_usdt);
+    expect(facts.execution_allocations).toEqual(source.execution_allocations);
+  });
+  it("rejects contradictory metadata without dropping execution evidence", () => {
+    for (const patch of [
+      { source_revision: 4 }, { trade_episode_id: "te_" + "b".repeat(24) },
+      { exit_execution_id: "exec-1" }, { exit_reason: "EMERGENCY_CLOSE" },
+      { attempt_index: 2 }, { recorded_attempts: 4 }, { signal_time_ms: source.opened_at_ms + 1 },
+      { campaign_terminal_state: "PROVEN" }, { decisions_coverage: "COMPLETE" },
+      { exit_reason: "TAKE" }, { recorded_attempts: 3 },
+    ]) {
+      const facts = parsePaperEpisodeFacts({ ...source, campaign_context: { ...context, ...patch } });
+      expect(facts.campaign_context).toBeUndefined();
+      expect(facts.execution_allocations).toEqual(source.execution_allocations);
+    }
+    const take = parsePaperEpisodeFacts({ ...source, campaign_context: {
+      ...context, exit_reason: "TAKE", campaign_terminal_state: "PROVEN",
+    } });
+    expect(take.campaign_context?.exit_reason).toBe("TAKE");
+    const priorStop = parsePaperEpisodeFacts({ ...source, campaign_context: {
+      ...context, recorded_attempts: 2, campaign_terminal_state: "PROVEN",
+    } });
+    expect(priorStop.campaign_context?.exit_reason).toBe("STOP");
+    const manual = parsePaperEpisodeFacts({
+      ...source, owner: "MANUAL", cohort: "MANUAL",
+      execution_allocations: source.execution_allocations.map(a => ({ ...a, controller: "MANUAL" })),
+      campaign_context: context,
+    });
+    expect(manual.campaign_context).toBeUndefined();
+  });
 });
