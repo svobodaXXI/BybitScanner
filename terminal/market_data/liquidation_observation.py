@@ -6,6 +6,7 @@ its existing ingress lock. No subscriptions, I/O, orders or completeness proof.
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
+from uuid import uuid4
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,5 +139,88 @@ class LiquidationObservation:
             "status": "OBSERVED_EVENTS" if events else "UNKNOWN",
             "reason": reason or (None if events else "NO_OBSERVED_EVENTS"),
             "events": events, "source_complete": False,
+            "trading_authorized": False,
+        }
+
+
+class LiquidationSubscription:
+    """One optional subscription request, tied to a passive lease and socket.
+
+    The existing hub owns serialization, send/unsubscribe and transport health.
+    This adapter never opens a socket, retries, or changes trade/book readiness.
+    A replacement or reconnect requires a new instance and a fresh ACK.
+    """
+
+    def __init__(self, lease: LiquidationLease, socket: object,
+                 requested_at_ms: int, *, capacity: int = 2048):
+        if socket is None:
+            raise ValueError("socket required")
+        # Validate all lease/capacity inputs before a request can be emitted.
+        LiquidationObservation(lease, requested_at_ms, capacity=capacity)
+        self._lease = lease
+        self._socket = socket
+        self._requested_at_ms = requested_at_ms
+        self._capacity = capacity
+        self._request_id = "liq:" + uuid4().hex
+        self._state = "NOT_SENT"
+        self._tape: LiquidationObservation | None = None
+
+    @property
+    def topic(self) -> str:
+        return f"allLiquidation.{self._lease.symbol}"
+
+    def request_payload(self) -> dict | None:
+        if self._state != "NOT_SENT":
+            return None
+        self._state = "ACK_PENDING"
+        return {"op": "subscribe", "req_id": self._request_id,
+                "args": [self.topic]}
+
+    def _matches(self, lease: LiquidationLease, socket: object) -> bool:
+        return lease == self._lease and socket is self._socket
+
+    def acknowledge(self, lease: LiquidationLease, socket: object,
+                    message: object, *, received_at_ms: int) -> bool:
+        if (self._state != "ACK_PENDING" or not self._matches(lease, socket)
+                or not isinstance(message, dict)
+                or message.get("op") != "subscribe"
+                or message.get("req_id") != self._request_id):
+            return False
+        if (message.get("success") is not True
+                or not _timestamp(received_at_ms)
+                or received_at_ms < self._requested_at_ms):
+            self.invalidate("ACK_REJECTED_OR_INVALID")
+            return False
+        self._tape = LiquidationObservation(
+            lease, received_at_ms, capacity=self._capacity)
+        self._state = "ACKNOWLEDGED"
+        return True
+
+    def invalidate(self, reason: str) -> None:
+        if self._state == "ACKNOWLEDGED" and self._tape is not None:
+            self._tape.invalidate(reason)
+        self._state = "INVALIDATED"
+
+    def observe(self, lease: LiquidationLease, socket: object,
+                message: object, *, received_at_ms: int) -> bool:
+        if (self._state != "ACKNOWLEDGED" or self._tape is None
+                or not self._matches(lease, socket)):
+            return False
+        return self._tape.observe(lease, message, received_at_ms=received_at_ms)
+
+    def snapshot(self, lease: LiquidationLease, socket: object, *,
+                 start_ms: int, decision_ms: int,
+                 connected_through_ms: int) -> dict:
+        if self._tape is not None and self._matches(lease, socket):
+            return self._tape.snapshot(
+                lease, start_ms=start_ms, decision_ms=decision_ms,
+                connected_through_ms=connected_through_ms)
+        return {
+            "lease": self._lease, "acknowledged_at_ms": None,
+            "start_ms": start_ms, "decision_ms": decision_ms,
+            "status": "UNKNOWN",
+            "reason": self._state if self._matches(lease, socket)
+                      else "COVERAGE_UNPROVEN",
+            "events": (), "source_complete": False,
             "trading_authorized": False,
         }
