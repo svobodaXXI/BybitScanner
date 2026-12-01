@@ -137,7 +137,7 @@ def load_proven_residual_market_fill(store, trade, chunk, *, protective=False) -
     return fill
 
 
-def attest_wedge_manual_close_partial(store, trade, candidate, *, historical_catapult=False):
+def attest_wedge_manual_close_partial(store, trade, candidate, *, historical_closed=False):
     """Reuse the existing immutable partial proof, without requiring current FLAT."""
     from terminal.application.robot_trade_ledger import attest_wedge_partial
 
@@ -145,7 +145,7 @@ def attest_wedge_manual_close_partial(store, trade, candidate, *, historical_cat
     fill = load_proven_residual_market_fill(store, trade, partial)
     facts = attest_wedge_partial(
         store, trade, remaining_quantity=trade.entry_quantity - fill.quantity.value,
-        historical_catapult=historical_catapult,
+        historical_closed=historical_closed,
     )
     if (facts.closed_quantity != fill.quantity.value
             or facts.latest_partial_fill_ms != fill.exchange_timestamp_ms):
@@ -606,7 +606,7 @@ def _verified_remainder_catapult(store, trade, candidate, command, fill, *, hist
     execution = candidate.robot_state["execution"]
     intent = execution["wedge_catapult_intent"]
     prior, facts = attest_wedge_manual_close_partial(
-        store, trade, candidate, historical_catapult=historical,
+        store, trade, candidate, historical_closed=historical,
     )
     vwap = Decimal(intent["executable_vwap"])
     net, fields = _remainder_catapult_fields(
@@ -768,3 +768,46 @@ def load_historical_robot_catapult_close(store, trade_id: str):
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
+
+
+def load_historical_robot_wedge_exit_execution_keys(store, trade_id: str) -> tuple[ExecutionDedupKey, ...]:
+    """Exact autonomous Market exit keys of one CLOSED PAPER Wedge.
+
+    Reuse the canonical immutable partial/full-close proofs; this read-only
+    adapter returns their exact input identities for Diary attribution. It
+    grants no current-position, reentry or trading authority. A caller must
+    use its existing query-only snapshot and reject ambiguous claims.
+    Ordinary manual, emergency and native STOP/TAKE exits are not promoted.
+    """
+    try:
+        trade = store.get_robot_trade(trade_id)
+        if (trade is None or trade.trading_account_id.value != "paper"
+                or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+                or trade.exit_time_ms is None or not trade.exit_reason):
+            return ()
+        candidate = store.get_robot_candidate(trade.candidate_id)
+        if (candidate is None or candidate.status != "CLOSED"
+                or candidate.trading_account_id != trade.trading_account_id
+                or candidate.symbol != trade.symbol
+                or candidate.signal_snapshot.get("pattern") != trade.pattern):
+            return ()
+        execution = candidate.robot_state["execution"]
+        keys = []
+        if "wedge_be_partial_intent" in execution:
+            partial, _ = attest_wedge_manual_close_partial(
+                store, trade, candidate, historical_closed=True,
+            )
+            keys.append(partial.dedup_key)
+        if trade.exit_reason == "CATAPULT_FULL":
+            # Never attribute based on the saved reason alone. Reuse the
+            # original historical proof, including both fills for v2.
+            if load_historical_robot_catapult_close(store, trade_id) is None:
+                return ()
+            intent = execution["wedge_catapult_intent"]
+            fill = load_proven_residual_market_fill(store, trade, intent)
+            if fill.dedup_key in keys:
+                return ()
+            keys.append(fill.dedup_key)
+        return tuple(keys)
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return ()
