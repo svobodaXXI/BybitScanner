@@ -732,3 +732,32 @@ describe("Exact MIRROR breakout archive with a different entry timeframe", () =>
     }
   });
 });
+
+
+it("labels only the exact autonomous partial and final catapult fills", () => {
+  const allocations = [
+    source.execution_allocations[0],
+    { ...source.execution_allocations[1], execution_id: "partial", order_id: "partial-order",
+      allocation_role: "REDUCE", allocated_quantity: "1", allocated_fee: "0.02",
+      occurred_at_ms: t + 5 * 300000 + 2000 },
+    { ...source.execution_allocations[1], allocated_quantity: "1", allocated_fee: "0.03" },
+  ];
+  const labels = [
+    { execution_id: "partial", order_id: "partial-order", action: "WEDGE_PARTIAL" },
+    { execution_id: "exec-2", order_id: "order-2", action: "CATAPULT_REMAINDER" },
+  ];
+  const doc = { ...source, execution_allocations: allocations, robot_exit_actions: labels };
+  expect(parsePaperEpisodeFacts(doc).execution_allocations.map(a => a.robot_exit_action))
+    .toEqual([undefined, "WEDGE_PARTIAL", "CATAPULT_REMAINDER"]);
+  for (const bad of [
+    [...labels, labels[0]],
+    [labels[0], { ...labels[1], order_id: "foreign" }],
+    [{ ...labels[0], action: "CATAPULT_FULL" }],
+    [{ ...labels[0], execution_id: "exec-1", order_id: "order-1" }],
+  ]) {
+    const parsed = parsePaperEpisodeFacts({ ...doc, robot_exit_actions: bad });
+    expect(parsed.execution_allocations).toHaveLength(3);
+    expect(parsed.execution_allocations.every(a => a.robot_exit_action === undefined)).toBe(true);
+    expect(parsed.pnl_usdt).toBe(source.pnl_usdt);
+  }
+});
