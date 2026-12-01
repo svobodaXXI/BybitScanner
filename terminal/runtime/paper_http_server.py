@@ -5520,6 +5520,15 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         return
 
 
+def wedge_remainder_catapult_paper_enabled(environ=None) -> bool:
+    """Independent default-off PAPER opt-in; existing flow gates stay required."""
+    from terminal.market_data.pattern_flow_observer import impulse_early_paper_enabled
+
+    values = os.environ if environ is None else environ
+    return (values.get("BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO") == "1"
+            and impulse_early_paper_enabled(values))
+
+
 def create_configured_paper_runtime(
     database_path: Path, *, book_provider, instrument_snapshot, instrument_provider,
     credential_store_factory=create_credential_store,
@@ -5545,6 +5554,7 @@ def create_configured_paper_runtime(
     wedge_be_auto_paper_enabled: bool = False,
     impulse_early_paper_enabled: bool = False,
     impulse_fade_paper_enabled: bool = False,
+    wedge_remainder_catapult_paper_enabled: bool = False,
 ) -> PaperRuntime:
     return PaperRuntime(
         database_path,
@@ -5580,6 +5590,7 @@ def create_configured_paper_runtime(
         wedge_be_auto_paper_enabled=wedge_be_auto_paper_enabled,
         impulse_early_paper_enabled=impulse_early_paper_enabled,
         impulse_fade_paper_enabled=impulse_fade_paper_enabled,
+        wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled,
     )
 
 
@@ -5718,6 +5729,7 @@ def main() -> None:
             impulse_early_paper_enabled=impulse_early_paper_enabled(),
             # Dynamic fade belongs to the same explicitly opted-in Wedge release.
             impulse_fade_paper_enabled=impulse_early_paper_enabled(),
+            wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled(),
         ))
         initial_market.add_update_listener(
             WorkspaceMarketDataManager._WORKSPACE_LISTENER, runtime.enqueue_book_update,

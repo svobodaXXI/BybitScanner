@@ -137,7 +137,7 @@ def load_proven_residual_market_fill(store, trade, chunk, *, protective=False) -
     return fill
 
 
-def attest_wedge_manual_close_partial(store, trade, candidate):
+def attest_wedge_manual_close_partial(store, trade, candidate, *, historical_catapult=False):
     """Reuse the existing immutable partial proof, without requiring current FLAT."""
     from terminal.application.robot_trade_ledger import attest_wedge_partial
 
@@ -145,6 +145,7 @@ def attest_wedge_manual_close_partial(store, trade, candidate):
     fill = load_proven_residual_market_fill(store, trade, partial)
     facts = attest_wedge_partial(
         store, trade, remaining_quantity=trade.entry_quantity - fill.quantity.value,
+        historical_catapult=historical_catapult,
     )
     if (facts.closed_quantity != fill.quantity.value
             or facts.latest_partial_fill_ms != fill.exchange_timestamp_ms):
@@ -434,6 +435,8 @@ def build_catapult_intent(*, trade, candidate, observation):
             or trade.entry_position_version is None or trade.entry_position_version < 1
             or trade.entry_quantity is None or trade.entry_quantity <= 0
             or observation.full_quantity != trade.entry_quantity
+            or observation.projected_remaining_net_usdt is not None
+            or observation.projected_stop_net_usdt is not None
             or observation.projected_net_usdt > 0):
         raise ValueError("unproven catapult lot or observation")
     return _catapult_identity(trade, observation.state_revision,
@@ -442,7 +445,88 @@ def build_catapult_intent(*, trade, candidate, observation):
                               observation.projected_net_usdt)
 
 
-def _catapult_identity(trade, revision, closed_ms, book_ms, source, vwap, net):
+def _remainder_catapult_fields(trade, candidate, prior, facts, *, closed_ms, vwap, active_stop, exit_fee_rate):
+    """Rebuild the exact remainder and projected economics from owned facts."""
+    execution = candidate.robot_state["execution"]
+    partial = execution["wedge_be_partial_intent"]
+    stop = execution["wedge_be_stop_intent"]
+    qty = facts.remaining_quantity
+    if (
+        trade.trading_account_id.value != "paper"
+        or candidate.trading_account_id != trade.trading_account_id
+        or candidate.candidate_id != trade.candidate_id or candidate.symbol != trade.symbol
+        or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+        or candidate.signal_snapshot.get("pattern") != trade.pattern
+        or trade.direction != ("LONG" if trade.pattern == "Falling Wedge" else "SHORT")
+        or trade.entry_position_version is None or trade.entry_position_version < 1
+        or facts.original_quantity != trade.entry_quantity or facts.average_entry != trade.average_entry
+        or not 0 < qty < trade.entry_quantity or facts.closed_quantity + qty != trade.entry_quantity
+        or not 0 <= exit_fee_rate < 1
+        or not vwap.is_finite() or vwap <= 0 or not active_stop.is_finite() or active_stop <= 0
+        or not (vwap > active_stop if trade.direction == "LONG" else vwap < active_stop)
+        or stop["partial_command_id"] != partial["command_id"]
+        or not isinstance(stop["client_action_id"], str) or not stop["client_action_id"]
+        or Decimal(str(stop["stop_price"])) != active_stop
+        or facts.latest_partial_fill_ms >= closed_ms - 120_000
+        or "robot_close_all_manual_intent" in execution
+    ):
+        raise ValueError("unproven catapult remainder identity")
+    sign = Decimal(1) if trade.direction == "LONG" else Decimal(-1)
+    gross = sign * (vwap - trade.average_entry) * qty
+    fee = vwap * qty * exit_fee_rate
+    net = gross - facts.total_entry_fees - fee
+    net += facts.realized_gross_pnl - facts.realized_exit_fees
+    remaining_net = gross - fee - facts.total_entry_fees * qty / trade.entry_quantity
+    stop_net = (
+        facts.realized_gross_pnl - facts.realized_exit_fees - facts.total_entry_fees
+        + sign * (active_stop - trade.average_entry) * qty - active_stop * qty * exit_fee_rate
+    )
+    if net <= stop_net:
+        raise ValueError("catapult remainder does not improve modeled STOP economics")
+    return net, {
+        "scope": "REMAINDER",
+        "partial_command_id": partial["command_id"],
+        "partial_exec_id": prior.dedup_key.exec_id.value,
+        "partial_fill_ms": facts.latest_partial_fill_ms,
+        "remaining_quantity": str(qty),
+        "remaining_position_version": trade.entry_position_version + 1,
+        "stop_action_id": stop["client_action_id"],
+        "active_stop": str(active_stop),
+        "exit_fee_rate": str(exit_fee_rate),
+        "projected_remaining_net_usdt": str(remaining_net),
+        "projected_stop_net_usdt": str(stop_net),
+    }
+
+
+def build_remainder_catapult_intent(*, store, trade, candidate, observation,
+                                   active_stop, exit_fee_rate):
+    """One deterministic close identity, bound to the proven earlier partial."""
+    from robot_protection import WedgeCatapultObservation
+    if (not isinstance(observation, WedgeCatapultObservation)
+            or candidate.status != "OPEN" or trade.exit_time_ms is not None
+            or observation.candidate_id != candidate.candidate_id
+            or observation.state_revision != candidate.state_revision):
+        raise ValueError("unproven remainder observation")
+    prior, facts = attest_wedge_manual_close_partial(store, trade, candidate)
+    net, fields = _remainder_catapult_fields(
+        trade, candidate, prior, facts, closed_ms=observation.closed_at_ms,
+        vwap=observation.executable_vwap, active_stop=active_stop, exit_fee_rate=exit_fee_rate,
+    )
+    if (
+        observation.full_quantity != facts.remaining_quantity
+        or observation.projected_net_usdt != net
+        or observation.projected_remaining_net_usdt != Decimal(fields["projected_remaining_net_usdt"])
+        or observation.projected_stop_net_usdt != Decimal(fields["projected_stop_net_usdt"])
+    ):
+        raise ValueError("remainder observation economics conflict")
+    return _catapult_identity(
+        trade, observation.state_revision, observation.closed_at_ms,
+        observation.book_received_at_ms, observation.source_sha256,
+        observation.executable_vwap, net, remainder=fields,
+    )
+
+
+def _catapult_identity(trade, revision, closed_ms, book_ms, source, vwap, net, *, remainder=None):
     ids = ("paper", trade.trade_id, trade.candidate_id, trade.symbol.value)
     if (any(not isinstance(x, str) or not x or "\x00" in x for x in ids)
             or type(revision) is not int or revision < 0
@@ -450,12 +534,15 @@ def _catapult_identity(trade, revision, closed_ms, book_ms, source, vwap, net):
             or type(book_ms) is not int or book_ms < closed_ms
             or not isinstance(source, str) or len(source) != 64
             or any(ch not in "0123456789abcdef" for ch in source.lower())
-            or not vwap.is_finite() or vwap <= 0 or not net.is_finite() or net > 0):
+            or not vwap.is_finite() or vwap <= 0 or not net.is_finite()
+            or (remainder is None and net > 0)):
         raise ValueError("invalid catapult provenance")
-    digest = hashlib.sha256("\x00".join(("robot-wedge-catapult-v1", *ids)).encode()).hexdigest()[:32]
+    domain = "robot-wedge-catapult-v1" if remainder is None else "robot-wedge-remainder-catapult-v1"
+    digest = hashlib.sha256("\x00".join((domain, *ids)).encode()).hexdigest()[:32]
     identity = CommandIdentityFactory(lambda: uuid.UUID(hex=digest)).create()
     return {
-        "version": 1, "exit_reason": "CATAPULT_FULL", "account_id": "paper",
+        "version": 1 if remainder is None else 2, "exit_reason": "CATAPULT_FULL", "account_id": "paper",
+        **(remainder or {}),
         "trade_id": trade.trade_id, "candidate_id": trade.candidate_id,
         "symbol": trade.symbol.value, "direction": trade.direction,
         "entry_quantity": str(trade.entry_quantity),
@@ -514,10 +601,52 @@ def _verified_catapult_intent(*, trade, candidate, command, fill):
         return None
 
 
+def _verified_remainder_catapult(store, trade, candidate, command, fill, *, historical=False):
+    """Exact immutable v2 intent and both settled executions, not a new order."""
+    execution = candidate.robot_state["execution"]
+    intent = execution["wedge_catapult_intent"]
+    prior, facts = attest_wedge_manual_close_partial(
+        store, trade, candidate, historical_catapult=historical,
+    )
+    vwap = Decimal(intent["executable_vwap"])
+    net, fields = _remainder_catapult_fields(
+        trade, candidate, prior, facts, closed_ms=intent["closed_at_ms"],
+        vwap=vwap, active_stop=Decimal(intent["active_stop"]),
+        exit_fee_rate=Decimal(intent["exit_fee_rate"]),
+    )
+    rebuilt = _catapult_identity(
+        trade, intent["source_revision"], intent["closed_at_ms"],
+        intent["book_received_at_ms"], intent["source_sha256"], vwap, net, remainder=fields,
+    )
+    if (
+        dict(intent) != rebuilt or candidate.state_revision < intent["source_revision"] + 1
+        or command is None or command.command_id.value != intent["command_id"]
+        or fill is None or fill != load_proven_residual_market_fill(store, trade, intent)
+        or fill.quantity.value != facts.remaining_quantity
+        or fill.price.value != vwap
+        or fill.exchange_timestamp_ms < intent["book_received_at_ms"]
+        or fill.dedup_key == prior.dedup_key
+    ):
+        raise ValueError("unproven remainder catapult fill")
+    return intent, prior, facts
+
+
 def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
-                               entry_fees):
+                               entry_fees, store=None):
     """Live finalization: exact command, fill AND synchronized FLAT projection."""
     try:
+        if candidate.robot_state["execution"]["wedge_catapult_intent"].get("version") == 2:
+            if store is None or position.sync_state not in ("synced", "synchronized"):
+                return None
+            intent, prior, facts = _verified_remainder_catapult(
+                store, trade, candidate, command, fill,
+            )
+            if entry_fees != facts.total_entry_fees:
+                return None
+            return _prove_owned_full_close(
+                trade, candidate, position, (fill,), entry_fees, intent,
+                prior_partial=(candidate.robot_state["execution"]["wedge_be_partial_intent"]["order_link_id"], prior),
+            )
         intent = _verified_catapult_intent(
             trade=trade, candidate=candidate, command=command, fill=fill,
         )
@@ -526,7 +655,7 @@ def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
         return _prove_owned_full_close(
             trade, candidate, position, (fill,), entry_fees, intent,
         )
-    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
         return None
 
 
@@ -562,7 +691,7 @@ def robot_owned_entry_fees(store, trade) -> Decimal | None:
 
 
 def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
-                                          entry_fees):
+                                          entry_fees, store=None):
     """Re-attest a canonical settled PAPER trade, not today's position.
 
     Inputs must be durable records from the existing owner ledger. The original
@@ -578,13 +707,24 @@ def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
                 or trade.updated_at_ms < trade.exit_time_ms
                 or candidate.updated_at_ms < trade.updated_at_ms):
             return None
-        intent = _verified_catapult_intent(
-            trade=trade, candidate=candidate, command=command, fill=fill,
-        )
-        if intent is None:
-            return None
+        prior_partial = None
+        if candidate.robot_state["execution"]["wedge_catapult_intent"].get("version") == 2:
+            if store is None:
+                return None
+            intent, prior, facts = _verified_remainder_catapult(
+                store, trade, candidate, command, fill, historical=True,
+            )
+            if entry_fees != facts.total_entry_fees:
+                return None
+            prior_partial = (candidate.robot_state["execution"]["wedge_be_partial_intent"]["order_link_id"], prior)
+        else:
+            intent = _verified_catapult_intent(
+                trade=trade, candidate=candidate, command=command, fill=fill,
+            )
+            if intent is None:
+                return None
         evidence = _owned_full_close_economics(
-            trade, candidate, (fill,), entry_fees, intent,
+            trade, candidate, (fill,), entry_fees, intent, prior_partial=prior_partial,
         )
         if evidence is None or (
             evidence.exit_time_ms, evidence.exit_price,
@@ -597,7 +737,7 @@ def prove_historical_robot_catapult_close(*, trade, candidate, command, fill,
         ):
             return None
         return evidence
-    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
         return None
 
 
@@ -624,7 +764,7 @@ def load_historical_robot_catapult_close(store, trade_id: str):
         ))
         return prove_historical_robot_catapult_close(
             trade=trade, candidate=candidate, command=command, fill=fill,
-            entry_fees=robot_owned_entry_fees(store, trade),
+            entry_fees=robot_owned_entry_fees(store, trade), store=store,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
