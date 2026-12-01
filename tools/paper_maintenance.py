@@ -901,6 +901,65 @@ def _proven_prior_exceptional_completion(
         return False
 
 
+# Each MAIN lifecycle phase must use the contract of the exact installed
+# release, not a module cached by the coordinator before a Gitless switch.
+_GATEWAY_INSTALLED_PHASE = r"""
+import sys
+from pathlib import Path
+phase, root_arg, sha, manifest_arg, units_arg, uid_arg = sys.argv[1:]
+root, manifest, units = map(Path, (root_arg, manifest_arg, units_arg))
+sys.path.insert(0, str(root))
+try:
+    from tools.vps_release_identity import verify_release
+    if verify_release(root, manifest) != sha:
+        raise ValueError("main_gateway_phase_release_mismatch")
+    from tools import vps_manual_main_gateway as gateway
+    if phase == "quiesce":
+        result = gateway.quiesce_gateway_after_paper_stop(
+            root=root, unit_dir=units, uid=int(uid_arg))
+    elif phase == "prepare":
+        result = gateway.prepare_gateway(
+            sha, root=root, unit_dir=units, uid=int(uid_arg),
+            verify=lambda path: verify_release(path, manifest))
+    else:
+        raise ValueError("main_gateway_phase_invalid")
+    if not isinstance(result, str) or not result.startswith("READY:"):
+        raise ValueError("main_gateway_phase_postcondition_unproven")
+except Exception:
+    sys.exit(2)
+print("MAIN_GATEWAY_PHASE_READY")
+"""
+
+
+def _installed_gateway_phase(
+    phase: str, target: str, *, root: Path, manifest: Path,
+    unit_dir: Path, uid: int, runner=subprocess.run,
+) -> str:
+    """Fixed synchronous child, inside the existing owner lifecycle lock.
+
+    No second STOP, owner request, service authority or arbitrary command.
+    Unknown child outcome is a blocker, never permission to retry.
+    """
+    from tools.vps_release_identity import verify_release
+
+    if phase not in ("quiesce", "prepare") or re.fullmatch(r"[0-9a-f]{40}", target) is None:
+        raise ValueError("main_gateway_phase_invalid")
+    if verify_release(root, manifest) != target:
+        raise ValueError("main_gateway_phase_release_mismatch")
+    try:
+        result = runner(
+            [sys.executable, "-I", "-B", "-X", "pycache_prefix=/dev/null",
+             "-c", _GATEWAY_INSTALLED_PHASE, phase, str(root), target,
+             str(manifest), str(unit_dir), str(uid)],
+            cwd=root, capture_output=True, text=True, timeout=180, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("main_gateway_phase_outcome_unknown") from exc
+    if result.returncode != 0 or result.stdout.strip() != "MAIN_GATEWAY_PHASE_READY":
+        raise ValueError("main_gateway_phase_postcondition_unproven")
+    return "READY: exact installed MAIN gateway phase verified"
+
+
 def deploy_staged_editor_only(
     target: str, *, stage: Path, root: Path = REPO, env_file: Path | None = None,
     dual_orphan_handoff: bool = False, proven_one_flat_orphan_handoff: bool = False,
@@ -986,14 +1045,14 @@ def deploy_staged_editor_only(
     def finish_frontend(observed: str) -> str:
         if isinstance(observed, str) and observed.startswith("READY:"):
             if gateway_scope:
-                from tools.vps_manual_main_gateway import (
-                    MainGatewayBlocked, prepare_gateway,
-                )
                 try:
-                    confirmation = prepare_gateway(target, root=root)
+                    confirmation = _installed_gateway_phase(
+                        "prepare", target, root=root, manifest=manifest_path,
+                        unit_dir=installed_units, uid=trusted_uid,
+                    )
                     if not confirmation.startswith("READY:"):
                         return "BLOCKED: manual_main_gateway_postcondition_unproven"
-                except (MainGatewayBlocked, OSError, ValueError) as exc:
+                except (OSError, ValueError) as exc:
                     return ("BLOCKED: manual_main_gateway_install_unproven:"
                             + type(exc).__name__ + ":" + str(exc)[:160]
                             + "; no STOP replay, PAPER retained")
@@ -1431,14 +1490,14 @@ def deploy_staged_editor_only(
             if not (getattr(result, "ok", False) is True
                     and getattr(result, "runtime_stopped", False) is True):
                 return "BLOCKED: main_gateway_requires_confirmed_PAPER_stop"
-            from tools.vps_manual_main_gateway import (
-                MainGatewayBlocked, quiesce_gateway_after_paper_stop,
-            )
             try:
-                quiesce_gateway_after_paper_stop(
-                    root=root, unit_dir=installed_units, uid=trusted_uid,
+                if not isinstance(current, str):
+                    raise ValueError("main_gateway_predecessor_unproven")
+                _installed_gateway_phase(
+                    "quiesce", current, root=root, manifest=manifest_path,
+                    unit_dir=installed_units, uid=trusted_uid,
                 )
-            except (MainGatewayBlocked, OSError, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 return ("BLOCKED: main_gateway_safe_quiescence_unproven:"
                         + type(exc).__name__ + ":" + str(exc)[:160]
                         + "; canonical STOP not retried")
