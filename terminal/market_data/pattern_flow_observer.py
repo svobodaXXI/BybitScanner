@@ -1074,6 +1074,14 @@ class PatternFlowObserver:
             )
             if result is None or self._stop.is_set():
                 return False
+            # Freeze only bounded in-memory research evidence before the
+            # existing host/source recheck. Entry must not wait for archive IO.
+            frozen_liquidation = None
+            if self._box_liquidation_enabled:
+                frozen_liquidation = self._freeze_box_liquidation_join(
+                    host, ready_epoch, context, result, cursor, detached,
+                    decision=decision, key=key, epoch=epoch, acks=acks,
+                    witness=witness, prints=prints)
             if self._current_box_host(key) is None:
                 self._clear_box_cursor()
                 return False
@@ -1099,25 +1107,25 @@ class PatternFlowObserver:
                     callback(host, ready_epoch)
                 except Exception as error:
                     LOGGER.warning("Box impulse owner step unavailable: %s", type(error).__name__)
-            if self._box_liquidation_enabled:
+            if frozen_liquidation is not None:
                 self._save_box_liquidation_join(
-                    host, ready_epoch, context, result, cursor, detached,
-                    decision=decision, key=key, epoch=epoch, acks=acks,
-                    witness=witness, prints=prints)
+                    host, ready_epoch, result, frozen_liquidation,
+                    decision=decision, epoch=epoch, acks=acks)
             return True
         except Exception as error:
             LOGGER.debug("Box recent source unavailable: %s", type(error).__name__)
             return False
 
-    def _save_box_liquidation_join(
+    def _freeze_box_liquidation_join(
         self, host, ready_epoch, context, result, cursor, detached, *,
         decision, key, epoch, acks, witness, prints,
-    ) -> None:
-        """One immutable companion per candidate, independent of event presence.
+    ) -> tuple | None:
+        """Freeze the causal prefix while the selected passive lease exists.
 
-        Reuse the already validated 20s recent Box join; no extra REST or
-        full-depth copies. Retain BBO, raw prints, raw liquidation events and
-        existing L200 metrics. This is not a full-depth or full-shock replay.
+        No archive discovery, serialization, DB read or file IO here. The
+        caller still rechecks the exact durable host and book/print source
+        before notifying the trading monitor. Optional failure never delays
+        the entry for a retry or changes its eligibility.
         """
         try:
             active = self._liquidation_host
@@ -1125,8 +1133,8 @@ class PatternFlowObserver:
                     or active[2] != key[:5] or active[1].generation != cursor.generation):
                 return
             lease = active[1]
-            path = self._box_capture_target(host, liquidation_join=True)
-            if path is None:
+            index = self._box_liquidation_archive_index
+            if index is not None and (host.candidate_id in index[0] or not index[1]):
                 return
             start, end = result.start_ms, result.end_ms
             snapshot = self._hub.private_liquidation_snapshot(
@@ -1155,22 +1163,42 @@ class PatternFlowObserver:
                              or start <= p.received_at_ms < end)
 
             raw_prints = retained_prints(detached)
+            if self._stop.is_set() or self._liquidation_host is not active:
+                return
+            current = self._hub.private_passive_wedge_snapshot(context)
+            if (not self._recent_source_matches(
+                    current, generation=cursor.generation, epoch=epoch,
+                    acks=acks, witness=witness, start=start, end=end, prints=prints)
+                    or retained_prints(current) != raw_prints
+                    or self._hub.private_liquidation_snapshot(
+                        context, lease, start_ms=start, decision_ms=end) != snapshot):
+                return
+            return evidence, states, raw_prints
+        except Exception as error:
+            LOGGER.debug("Box liquidation companion freeze skipped: %s", type(error).__name__)
+            return None
+
+    def _save_box_liquidation_join(
+        self, host, ready_epoch, result, frozen, *, decision, epoch, acks,
+    ) -> None:
+        """Publish a validated historical prefix, not a current-host receipt.
+
+        The synchronous entry may advance the candidate revision or promote
+        its passive lease. Those later changes cannot erase an already
+        observed window. No archive proves entry, fill or source completeness.
+        """
+        try:
+            if self._stop.is_set():
+                return
+            path = self._box_capture_target(host, liquidation_join=True)
+            if path is None:
+                return
+            evidence, states, raw_prints = frozen
+            start, end = result.start_ms, result.end_ms
             bbo = [{"update_id": row.update_id, "event_ms": row.event_ms,
                     "received_at_ms": row.available_at_ms,
                     "bid": row.bids[0][0], "ask": row.asks[0][0]}
                    for row in states]
-            def still_authorized():
-                if self._stop.is_set() or self._liquidation_host is not active:
-                    return False
-                current = self._hub.private_passive_wedge_snapshot(context)
-                return (self._current_box_host(key) is not None
-                        and self._recent_source_matches(
-                            current, generation=cursor.generation, epoch=epoch,
-                            acks=acks, witness=witness, start=start, end=end, prints=prints)
-                        and retained_prints(current) == raw_prints
-                        and self._hub.private_liquidation_snapshot(
-                            context, lease, start_ms=start, decision_ms=end) == snapshot)
-
             payload = json.dumps({
                 "schema": "PAPER_BOX_LIQUIDATION_JOIN_V1",
                 "candidate_id": host.candidate_id,
@@ -1179,14 +1207,16 @@ class PatternFlowObserver:
                 "candidate_updated_at_ms": host.updated_at_ms,
                 "ready_epoch": ready_epoch, "symbol": host.symbol.value,
                 "start_ms": start, "end_ms": end, "decision_ms": decision,
-                "captured_at_ms": now, "book_epoch": epoch, "subscription_acks": acks,
+                "captured_at_ms": evidence["captured_at_ms"],
+                "book_epoch": epoch, "subscription_acks": acks,
                 "book_and_print_join": asdict(result),
                 "book_bbo": bbo, "prints": [asdict(p) for p in raw_prints],
                 "liquidation_window": evidence, "source_complete": False,
                 "trading_authorized": False,
             }, default=str, separators=(",", ":")).encode("utf-8")
             self._publish_box_archive(
-                host, path, payload, still_authorized, liquidation_join=True)
+                host, path, payload, lambda: not self._stop.is_set(),
+                liquidation_join=True)
         except Exception as error:
             LOGGER.debug("Box liquidation companion skipped: %s", type(error).__name__)
 
