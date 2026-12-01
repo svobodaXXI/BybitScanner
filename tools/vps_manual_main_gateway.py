@@ -298,8 +298,11 @@ def _unit_attested(root: Path, *, unit_dir: Path, uid: int) -> Path:
         _require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
                  and not info.st_mode & 0o022
                  and raw == source.read_bytes(), "main_gateway_unit_untrusted")
-        _require(b"\nRestart=on-failure\n" in raw and b"\nRestartSec=3s\n" in raw
-                 and b"StateDirectoryMode=0700" in raw
+        lines = raw.splitlines()
+        _require(b"Restart=on-failure" in lines and b"RestartSec=5s" in lines
+                 and b"StartLimitIntervalSec=60" in lines and b"StartLimitBurst=5" in lines
+                 and b"ExecStartPre=/opt/BybitScanner/venv/bin/python -m tools.vps_release_identity verify" in lines
+                 and b"StateDirectoryMode=0700" in lines
                  and b"User=bybitscanner" in raw
                  and b"ExecStart=/opt/BybitScanner/venv/bin/python -m terminal.runtime.manual_main_read_server" in raw
                  and b"[Install]" not in raw, "main_gateway_unit_contract_changed")
@@ -311,7 +314,7 @@ def _unit_attested(root: Path, *, unit_dir: Path, uid: int) -> Path:
 def _service_state(*, run: Callable, installed: Path) -> str:
     text = _command([
         "systemctl", "show", UNIT,
-        "--property=LoadState,ActiveState,MainPID,FragmentPath,DropInPaths",
+        "--property=LoadState,ActiveState,SubState,MainPID,FragmentPath,DropInPaths",
         "--no-pager",
     ], run=run)
     state = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
@@ -322,9 +325,14 @@ def _service_state(*, run: Callable, installed: Path) -> str:
         _require(state.get("MainPID", "0").isdigit()
                  and int(state["MainPID"]) > 0, "main_gateway_process_unproven")
         return "active"
-    _require(state.get("ActiveState") == "inactive" and state.get("MainPID") == "0",
+    _require(state.get("MainPID") == "0", "main_gateway_process_unproven")
+    if state.get("ActiveState") == "activating":
+        _require(state.get("SubState") in ("auto-restart", "start-pre"),
+                 "main_gateway_transition_unproven")
+        return "starting"
+    _require(state.get("ActiveState") in ("inactive", "failed"),
              "main_gateway_not_stopped")
-    return "inactive"
+    return state["ActiveState"]
 
 
 def _read_gateway_health(*, open_url: Callable) -> None:
@@ -424,10 +432,10 @@ def quiesce_gateway_after_paper_stop(
         return "READY: MAIN gateway not previously installed"
     _unit_attested(root, unit_dir=unit_dir, uid=uid)
     state = _service_state(run=run, installed=installed)
-    if state == "active":
+    if state in ("active", "starting"):
         _command(["systemctl", "stop", UNIT], run=run)
         state = _service_state(run=run, installed=installed)
-    _require(state == "inactive" and not port_listening(),
+    _require(state in ("inactive", "failed") and not port_listening(),
              "main_gateway_shutdown_not_proven")
     return "READY: MAIN read-only gateway quiescent; PAPER stop was independently confirmed"
 
@@ -452,6 +460,10 @@ def prepare_gateway(
         root=root, run=run, nginx_dir=nginx_dir, uid=uid,
     )
     state = _service_state(run=run, installed=installed)
+    if state == "failed":
+        _command(["systemctl", "reset-failed", UNIT], run=run)
+        state = _service_state(run=run, installed=installed)
+        _require(state == "inactive", "main_gateway_reset_unproven")
     if state == "inactive":
         _command(["systemctl", "start", UNIT], run=run)
         _require(_service_state(run=run, installed=installed) == "active",
@@ -467,6 +479,8 @@ def prepare_gateway(
             if str(exc) != "main_gateway_health_unavailable" or time.monotonic() >= deadline:
                 raise
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    _require(_service_state(run=run, installed=installed) == "active",
+             "main_gateway_start_unproven")
     _require(site.read_bytes() == before, "auth_site_changed_after_preflight")
     if before != updated:
         info = site.stat()
