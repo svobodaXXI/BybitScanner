@@ -498,5 +498,114 @@ class HimsStopRefusalOwnerThreadCloseTests(HimsOwnerThreadFillTests):
             ACCOUNT, symbol), (record.candidate_id,))
 
 
+class BoxImpulseOwnerThreadLifecycleTests(unittest.TestCase):
+    def test_real_paper_impulse_partial_fill_stop_cancel_and_take(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from terminal.domain.models import Category, PositionKey, PositionSide, Price, Quantity
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from tests.test_terminal_paper_runtime import MutableBookProvider, _instrument, _set_admission
+
+        from tests.test_sustained_absorption import L200WindowTests
+
+        original, source, receipt, book, now = L200WindowTests().impulse_entry_fixture()
+        account = original.trading_account_id
+        symbol = original.symbol
+        clock = [now]
+        instrument = replace(
+            _instrument(), tick_size=D("0.01"), quantity_step=D("0.1"),
+            min_order_quantity=D("0.1"),
+        )
+        provider = MutableBookProvider(symbol.value, book)
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
+                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+            runtime = PaperRuntime(
+                Path(directory) / "paper.sqlite3", book_provider=provider,
+                instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                box_impulse_paper_enabled=True,
+            )
+            try:
+                _set_admission(runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+                store = runtime.store
+                saved, _ = store.save_box_plan_only(snapshot=source.signal_snapshot, created_at_ms=3001)
+                record, _ = store.handoff_box_plan_to_robot(
+                    saved.candidate_id, symbol=saved.symbol,
+                    expected_snapshot_sha256=saved.snapshot_sha256,
+                    approved_at_ms=original.approved_at_ms,
+                )
+                self.assertEqual(original, record)
+                epoch = store.get_robot_runtime_state(account).version
+                runtime._box_impulse_observer = SimpleNamespace(get_pinned_box_recent=lambda _: receipt)
+                runtime._box_impulse_coverage_ready = lambda _: True
+                runtime._box_impulse_source_current = lambda _: True
+                runtime._autopilot_protection_health = lambda: True
+                committed = runtime._robot_commit_box_impulse_entry(record, epoch, ({}, 5000))
+                self.assertIsNotNone(committed)
+                intent = committed.robot_state["execution"]["box_impulse_intent"]
+                entry_id = intent["order_id"]
+                stop = D(intent["stop_price"])
+                take = D(intent["take_price"])
+                key = PositionKey(account, Category.LINEAR, symbol, 0)
+                self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 1)
+
+                def event(sequence, bid, ask, qty):
+                    update = replace(
+                        book, received_at_ms=clock[0], source_generation=0,
+                        source_sequence=sequence, source_update_id=sequence,
+                        source_event_at_ms=clock[0],
+                        bids=(replace(book.bids[0], price=Price(D(bid)), quantity=Quantity(D(qty))),),
+                        asks=(replace(book.asks[0], price=Price(D(ask)), quantity=Quantity(D(qty))),),
+                    )
+                    provider.set_book(symbol.value, update)
+                    return runtime.process_robot_market_event(
+                        symbol.value, update, event_id=f"{symbol.value}:{sequence}",
+                        received_at_ms=clock[0],
+                    )
+
+                clock[0] += 1
+                event(1, "92.39", "92.4", "0.7")
+                position = store.get_position_projection(key)
+                self.assertEqual((position.side, position.quantity.value), (PositionSide.LONG, D("0.7")))
+                self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
+                trade = store.get_open_robot_trade_for_symbol(account, symbol)
+                self.assertIsNotNone(trade)
+                self.assertEqual(trade.entry_quantity, D("0.7"))
+                self.assertEqual(store.get_paper_limit(entry_id, account).filled_quantity, D("0.7"))
+
+                clock[0] = intent["expires_at_ms"] + 1
+                runtime._box_impulse_source_current = lambda _: False
+                event(2, "92.39", "92.4", "5")
+                self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
+                runtime.robot_synchronize_pending_entries()
+                entry = store.get_paper_limit(entry_id, account)
+                self.assertEqual(entry.status, "cancelled")
+                self.assertEqual(entry.filled_quantity, D("0.7"))
+                owners = store.load_box_order_ownership(source.candidate_id)
+                exits = [o for o in owners if o.role == "EXIT"]
+                self.assertEqual(len(exits), 1)
+                target = store.get_paper_limit(exits[0].order_id.value, account)
+                self.assertEqual((target.quantity, target.price), (D("0.7"), take))
+                self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
+
+                clock[0] += 1
+                event(3, str(take), str(take + D("0.01")), "5")
+                self.assertEqual(store.get_position_projection(key).quantity.value, 0)
+                closed = store.get_robot_trade(trade.trade_id)
+                self.assertEqual(closed.exit_reason, "TAKE")
+                self.assertEqual(store.get_robot_candidate(record.candidate_id).status, "CLOSED")
+                self.assertEqual(store.load_active_paper_limits(account, symbol), ())
+            finally:
+                runtime.close()
+
+
 if __name__ == "__main__":
     unittest.main()
