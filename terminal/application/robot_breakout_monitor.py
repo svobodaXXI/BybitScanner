@@ -57,6 +57,7 @@ from terminal.application.command_identity import (
 )
 from terminal.application.ikigai_box_first_grid import (
     BOX_IMPULSE_LIMIT_MODE, build_box_first_grid_specs,
+    box_impulse_entry_window_valid,
 )
 from terminal.application.ikigai_box_catchup import (
     build_box_emergency_close_market_plan,
@@ -561,7 +562,10 @@ class RobotBreakoutMonitor:
                         and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
                         and record.robot_state.get("phase") == "BOX_ENTRY_READY"
                         and (
-                            self._advance_mirror_box(record)
+                            self._advance_owned_box_impulse(record)
+                            if (record.robot_state.get("execution") or {}).get("entry_mode")
+                                == BOX_IMPULSE_LIMIT_MODE
+                            else self._advance_mirror_box(record)
                             or self._sync_box_trade(
                                 record, record.robot_state.get("execution") or {},
                             )
@@ -669,6 +673,10 @@ class RobotBreakoutMonitor:
                 execution = record.robot_state.get("execution") or {}
                 try:
                     if record.signal_snapshot.get("pattern") == "IKIGAI_BOX":
+                        if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+                            if self._advance_owned_box_impulse(record):
+                                advanced.append(record.candidate_id)
+                            continue
                         if self._sync_box_trade(record, execution):
                             advanced.append(record.candidate_id)
                         # Exposure proven owned and protected in this epoch: the
@@ -1512,6 +1520,8 @@ class RobotBreakoutMonitor:
                 RobotBreakoutMonitorError("resuming committed Box EXIT-0"),
             )
             return False
+        if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+            return self._advance_owned_box_impulse(record)
         source = self._box_source(record, execution)
         catchup = execution.get("box_catchup")
         if (
@@ -1787,6 +1797,58 @@ class RobotBreakoutMonitor:
         record = self._confirm_entry_admission(record, execution)
         return self._sync_box_trade(record, execution, create_trade=True)
 
+    def _advance_owned_box_impulse(self, record: RobotCandidateRecord) -> bool:
+        """Continue only the committed single ENTRY, never fall back to a grid.
+
+        The ordered fill path independently fences matching by original epoch
+        and quote lifetime. This pass retires the remainder and keeps all
+        actual exposure on the existing Box STOP/TAKE lifecycle.
+        """
+        execution = dict((record.robot_state or {}).get("execution") or {})
+        source = self._box_source(record, execution)
+        owners = self._store().load_box_order_ownership(source.candidate_id)
+        entries = tuple(owner for owner in owners if owner.role == "ENTRY")
+        if len(entries) != 1 or entries[0].slot != 1:
+            self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_OWNERSHIP_CONFLICT")
+            return False
+        order = self._store().get_paper_limit(entries[0].order_id.value, self._account_id)
+        if order is None:
+            self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_ORDER_MISSING")
+            return False
+        proof = self._store().prove_box_owned_position(source.candidate_id)
+        # Protection first, even when evidence or Admission has expired.
+        if proof.entry_quantity > 0:
+            if not self._sync_box_trade(record, execution):
+                return False
+            record = self._store().get_robot_candidate(record.candidate_id)
+            if record is None or record.status not in {"APPROVED", "OPEN"}:
+                return True
+            execution = dict((record.robot_state or {}).get("execution") or {})
+        runtime = self._store().get_robot_runtime_state(self._account_id)
+        now = self._now_ms()
+        admitted = (runtime is not None and runtime.mode == "ROBOT_RUNNING"
+                    and runtime.recovery_status == "READY"
+                    and not self._store().robot_symbol_quarantine_candidate_ids(
+                        self._account_id, record.symbol))
+        if order.status not in INACTIVE_LIMIT_STATUSES:
+            if admitted and box_impulse_entry_window_valid(
+                record, order, ready_version=runtime.version, event_ms=now, now_ms=now,
+            ):
+                return proof.entry_quantity > 0
+            self._mirror_cancel_owned_limits(record, source, roles={"ENTRY"})
+            order = self._store().get_paper_limit(order.order_id.value, self._account_id)
+            if order is None or order.status not in INACTIVE_LIMIT_STATUSES:
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_CANCEL_UNPROVEN")
+                return False
+        proof = self._store().prove_box_owned_position(source.candidate_id)
+        if proof.entry_quantity > 0:
+            return self._sync_box_trade(record, execution)
+        if order.filled_quantity != 0 or proof.remaining_quantity != 0:
+            self._escalate_reconciliation("ROBOT_BOX_IMPULSE_FLAT_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(record, reason="BOX_IMPULSE_ENTRY_TERMINAL_UNFILLED")
+        return True
+
     def _sync_box_trade(
         self,
         record: RobotCandidateRecord,
@@ -1831,6 +1893,19 @@ class RobotBreakoutMonitor:
         if proof.average_entry is None:
             raise RobotBreakoutMonitorError("Box open exposure lacks average entry")
         try:
+            if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+                # The quote's pre-entry STOP is a ceiling on risk, even if a
+                # later actual fill would allow a wider legacy grid STOP.
+                intent = execution["box_impulse_intent"]
+                reserved_stop = Decimal(intent["stop_price"])
+                if not reserved_stop.is_finite() or reserved_stop <= 0:
+                    raise RobotBreakoutMonitorError("Box impulse reserved STOP invalid")
+                if existing_stop is None:
+                    existing_stop = reserved_stop
+                elif record.robot_state["direction"] == "LONG":
+                    existing_stop = max(existing_stop, reserved_stop)
+                else:
+                    existing_stop = min(existing_stop, reserved_stop)
             plan = robot_protection.build_box_stop_only_plan(
                 self._candidate_payload(record),
                 record.robot_state,
