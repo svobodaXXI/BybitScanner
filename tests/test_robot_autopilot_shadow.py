@@ -236,6 +236,59 @@ class ShadowObserverTests(unittest.TestCase):
         self.assertEqual((later.result.outcome, later.result.reason_code), (OUTCOME_WAIT, REASON_SYMBOL_OWNED))
         self.assertEqual([d.candidate_ref for d in db.decisions()], ["first", "later"])  # arrival order
 
+    def test_triangle_auto_stages_directionless_m5_without_entry_or_campaign(self):
+        from unittest.mock import patch
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from terminal.application.robot_autopilot_shadow import admit_paper_auto_candidate
+
+        native = {
+            "current_index": 100,
+            "upper_line": {"slope": -1.0, "intercept": 202.0},
+            "lower_line": {"slope": 1.0, "intercept": -2.0},
+            "apex": {"index": 102, "price": 100.0, "valid_intersection": True},
+        }
+        source_ms = 1_500_000
+        snapshot = {
+            "symbol": "ONGUSDT", "pattern": "Triangle Compression",
+            "scanner_source_timeframe": "5", "scanner_source_candle_time_ms": source_ms,
+            "robot_handoff_ready": True, "geometry": native,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(native, source_timeframe="5"),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+        }
+        self.assertTrue(integration.is_robot_executable_signal(snapshot, timeframe="5"))
+        self.assertFalse(integration.is_robot_executable_signal(snapshot, timeframe="1"))
+        self.assertFalse(integration.is_robot_executable_signal(
+            {**snapshot, "robot_handoff_ready": False}, timeframe="5"))
+        with tempfile.TemporaryDirectory() as temp:
+            db = _Db(Path(temp))
+            try:
+                create_signal_snapshot(snapshot, timeframe="5", store_dir=db.candidates,
+                                       candidate_id="tri-stage")
+                allowed = db.observe("tri-stage", health=lambda: True, now=1_800_001)
+                self.assertEqual(allowed.result.outcome, OUTCOME_ALLOW)
+                mode = db.store.get_robot_autopilot_state(ACCOUNT)
+                db.store.update_robot_autopilot_state(
+                    ACCOUNT, mode="PAPER_AUTO", expected_version=mode.version, updated_at_ms=1_800_002)
+                with patch.dict("os.environ", {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+                    result = admit_paper_auto_candidate(
+                        db.store, ACCOUNT, allow_decision_id=allowed.decision.decision_id,
+                        source=SOURCE_SCANNER, protection_healthy=lambda: True,
+                        candidate_fresh=lambda *_: True,
+                        candidate_store_dir=db.candidates, clock_ms=lambda: 1_800_003,
+                    )
+                self.assertEqual(result.result.outcome, OUTCOME_ALLOW)
+                self.assertEqual(result.candidate.robot_state["phase"], "WAITING_BREAKOUT")
+                self.assertIsNone(result.candidate.robot_state["direction"])
+                self.assertIsNone(result.candidate.robot_state.get("execution"))
+                self.assertIsNone(db.store.get_robot_reentry_attempt_index(ACCOUNT, "tri-stage"))
+                self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, Symbol("ONGUSDT")), ())
+                self.assertEqual(collect_portfolio_facts(db.store, ACCOUNT)["occupied_ro"], 1)
+            finally:
+                db.store.close()
+
     def test_paper_auto_rechecks_competing_cap_and_converts_own_ro_once(self):
         from terminal.application.robot_autopilot_shadow import admit_paper_auto_candidate
 
