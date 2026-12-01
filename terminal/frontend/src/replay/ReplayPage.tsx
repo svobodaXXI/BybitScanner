@@ -683,6 +683,11 @@ export function ReplayPage() {
       INCREASE: "Увеличение позиции", REDUCE: "Сокращение позиции",
       CLOSE: "Закрытие позиции",
     };
+    const actionName = {
+      WEDGE_PARTIAL: "Автоматическая частичная фиксация",
+      CATAPULT_FULL: "Катапультирование",
+      CATAPULT_REMAINDER: "Катапультирование остатка",
+    } as const;
     const executions = paperFacts.execution_allocations
       .filter(item => visibleExecutionIds.has(item.execution_id))
       .map((item, index) => ({
@@ -690,10 +695,10 @@ export function ReplayPage() {
         executionId: item.execution_id,
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
-        summary: roleName[item.allocation_role] + " · " + item.order_side +
+        summary: (item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
           (item.allocation_role === "OPEN" && paperCampaignVisible.attemptIndex !== undefined
             ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
-          (item.allocation_role === "CLOSE"
+          (item.allocation_role === "CLOSE" && !item.robot_exit_action
             ? " · " + (paperCampaignVisible.exitReason
               ? paperCampaignVisible.exitReason + " (подтверждено исполнением защиты)" +
                 (paperCampaignVisible.exitTriggerPrice

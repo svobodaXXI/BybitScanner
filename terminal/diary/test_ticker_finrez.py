@@ -665,6 +665,26 @@ class ClosedEpisodeFactsTests(unittest.TestCase):
         self.assertNotIn("strategy", doc)
         self.assertNotIn("robot_decisions", doc)
 
+    def test_exports_only_exact_full_fill_exit_actions(self):
+        from dataclasses import replace
+        identity, snapshot = self._snapshot()
+        entry, increase, close = snapshot.executions
+        snapshot = replace(snapshot, robot_exit_actions={
+            entry.dedup_key: "CATAPULT_FULL",
+            increase.dedup_key: "WEDGE_PARTIAL",
+            close.dedup_key: "CATAPULT_FULL",
+        })
+        doc = project_paper_closed_episode_facts(
+            snapshot, account_id="paper", owner="ROBOT",
+            trade_episode_id=identity, source_revision=8, now_ms=_ms(9, 12),
+        )
+        self.assertEqual(doc["robot_exit_actions"], [{
+            "execution_id": close.dedup_key.exec_id.value,
+            "order_id": close.order_id.value,
+            "action": "CATAPULT_FULL",
+        }])
+        self.assertEqual(doc["pnl_usdt"], "4.7")
+
     def test_fails_closed_for_stale_index_wrong_owner_or_missing_source_facts(self):
         identity, snapshot = self._snapshot()
         args = dict(account_id="paper", owner="ROBOT", trade_episode_id=identity, now_ms=_ms(9, 12))

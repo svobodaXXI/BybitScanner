@@ -285,15 +285,59 @@ def _same_episode_at_newer_revision(previous: bytes, incoming: bytes) -> bool:
         return False
 
 
+def _exit_actions_update(previous: bytes, incoming: bytes) -> bool:
+    """Append exact execution labels, never replace any existing evidence."""
+    try:
+        old, new = json.loads(previous), json.loads(incoming)
+        old_revision, revision = old.pop("source_revision"), new.pop("source_revision")
+        old_actions = old.pop("robot_exit_actions", None)
+        actions = new.pop("robot_exit_actions")
+        if (type(old_revision) is not int or type(revision) is not int
+                or not 0 < old_revision <= revision or old != new
+                or new.get("owner") != "ROBOT" or not isinstance(actions, list)
+                or not 0 < len(actions) <= len(new["execution_allocations"])):
+            return False
+        if old_actions is not None and old_actions != actions:
+            return False
+        seen = set()
+        for row in actions:
+            eid = row["execution_id"]
+            matches = [a for a in new["execution_allocations"] if a["execution_id"] == eid]
+            if len(matches) != 1 or eid in seen:
+                return False
+            allocation = matches[0]
+            action = row["action"]
+            if (allocation["order_id"] != row["order_id"] or allocation["controller"] != "ROBOT"
+                    or not ((action == "WEDGE_PARTIAL" and allocation["allocation_role"] == "REDUCE")
+                            or (action in ("CATAPULT_FULL", "CATAPULT_REMAINDER")
+                                and allocation["allocation_role"] == "CLOSE"))):
+                return False
+            seen.add(eid)
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _with_exit_actions(directory: Path, episode_id: str, base: bytes | None) -> bytes | None:
+    supplement = _read_exact(directory / (episode_id + ".exit-actions.json"), episode_id)
+    if supplement is None:
+        return base
+    if base is None or not _exit_actions_update(base, supplement):
+        raise LocalEpisodeConflict("episode_exit_actions_conflict")
+    return supplement
+
+
 def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool = False,
                   trusted_revision_reopen: bool = False,
-                  trusted_mirror_enrichment: bool = False) -> str:
+                  trusted_mirror_enrichment: bool = False,
+                  trusted_exit_action_enrichment: bool = False) -> str:
     episode_id, exact = _record(raw)
     target = _root(directory) / (episode_id + ".json")
     supplement = directory / (episode_id + ".box-plan.json")
     previous = _read_exact(target, episode_id)
     effective = _with_mirror_original(directory, episode_id,
                                       _with_box_plan(directory, episode_id, previous))
+    effective = _with_exit_actions(directory, episode_id, effective)
     if previous is not None:
         if any(exact == old or json.loads(exact) == json.loads(old)
                for old in (previous, effective) if old is not None):
@@ -301,6 +345,15 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
         if (trusted_revision_reopen and effective is not None
                 and _same_episode_at_newer_revision(effective, exact)):
             return episode_id  # no overwrite or replacement of historical evidence
+        if trusted_exit_action_enrichment and effective is not None and _exit_actions_update(effective, exact):
+            if "robot_exit_actions" in json.loads(effective):
+                return episode_id
+            if not _publish_exclusive(directory, directory / (episode_id + ".exit-actions.json"), exact):
+                return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
+                                     trusted_revision_reopen=trusted_revision_reopen,
+                                     trusted_mirror_enrichment=trusted_mirror_enrichment,
+                                     trusted_exit_action_enrichment=True)
+            return episode_id
         if trusted_mirror_enrichment and effective is not None and _mirror_update(effective, exact):
             if "mirror_original_geometry" in json.loads(effective):
                 return episode_id  # identical original at a newer source revision
@@ -308,7 +361,8 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
             if not _publish_exclusive(directory, target_mirror, exact):
                 return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
                                      trusted_revision_reopen=trusted_revision_reopen,
-                                     trusted_mirror_enrichment=trusted_mirror_enrichment)
+                                     trusted_mirror_enrichment=trusted_mirror_enrichment,
+                                     trusted_exit_action_enrichment=trusted_exit_action_enrichment)
             return episode_id
         if not trusted_box_enrichment or effective is None or not _box_update(effective, exact):
             raise LocalEpisodeConflict("episode_identity_conflict")
@@ -321,12 +375,14 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
         if not _publish_exclusive(directory, supplement, exact):
             return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
                                  trusted_revision_reopen=trusted_revision_reopen,
-                                 trusted_mirror_enrichment=trusted_mirror_enrichment)
+                                 trusted_mirror_enrichment=trusted_mirror_enrichment,
+                                     trusted_exit_action_enrichment=trusted_exit_action_enrichment)
         return episode_id
     if not _publish_exclusive(directory, target, exact):
         return store_episode(directory, exact, trusted_box_enrichment=trusted_box_enrichment,
                              trusted_revision_reopen=trusted_revision_reopen,
-                             trusted_mirror_enrichment=trusted_mirror_enrichment)
+                             trusted_mirror_enrichment=trusted_mirror_enrichment,
+                                     trusted_exit_action_enrichment=trusted_exit_action_enrichment)
     return episode_id
 
 
@@ -364,7 +420,7 @@ def recover_release_episode(here: Path, episode_id: str) -> bytes | None:
     root = release_archive_root(here)
     result = load_episode(root, episode_id)
     if root == here.resolve() / "paper-episode-facts":
-        return _with_mirror_original(root, episode_id, _with_box_plan(root, episode_id, result))
+        return _with_exit_actions(root, episode_id, _with_mirror_original(root, episode_id, _with_box_plan(root, episode_id, result)))
     releases = here.resolve().parent.parent
     for version in sorted(releases.iterdir()):
         if version.is_symlink() or not re.fullmatch(r"[0-9a-f]{40}", version.name):
@@ -380,4 +436,4 @@ def recover_release_episode(here: Path, episode_id: str) -> bytes | None:
                 result = raw
     if result is not None:
         store_episode(root, result)
-    return _with_mirror_original(root, episode_id, _with_box_plan(root, episode_id, result))
+    return _with_exit_actions(root, episode_id, _with_mirror_original(root, episode_id, _with_box_plan(root, episode_id, result)))

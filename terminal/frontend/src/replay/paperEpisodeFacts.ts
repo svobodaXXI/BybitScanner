@@ -10,6 +10,8 @@ import { timeToDrawingLogical } from "./replayDrawingCoordinates";
 import { projectArchivedBoundary } from "../chart/archivedBoundaryDrawings";
 import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
 
+export type RobotExitAction = "WEDGE_PARTIAL" | "CATAPULT_FULL" | "CATAPULT_REMAINDER";
+
 export type PaperAllocation = {
   execution_id: string;
   order_id: string;
@@ -20,6 +22,7 @@ export type PaperAllocation = {
   occurred_at_ms: number;
   allocation_role: "OPEN" | "REVERSAL_OPEN" | "INCREASE" | "REDUCE" | "CLOSE";
   controller: "ROBOT" | "MANUAL";
+  robot_exit_action?: RobotExitAction;
 };
 
 export type D2DecisionObservation = {
@@ -676,7 +679,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     throw new Error("Нет ограниченного набора исходных исполнений");
   const openingSide = f.side === "LONG" ? "Buy" : "Sell";
   let previous = opened;
-  const allocations = f.execution_allocations.map((raw, i) => {
+  const allocations: PaperAllocation[] = f.execution_allocations.map((raw, i) => {
     const item = object(raw);
     const role = item.allocation_role;
     if (!["OPEN", "REVERSAL_OPEN", "INCREASE", "REDUCE", "CLOSE"].includes(role as string)
@@ -722,6 +725,28 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
       || (f.cohort === "ROBOT_MANUAL_CLOSE" && !assisted)
       || (f.cohort === "JOINT_MANAGEMENT" && !joint))
     throw new Error("Источник управления противоречит исполнениям");
+
+  // Optional labels identify the same validated fills, never new decisions.
+  // Discard the whole optional set on ambiguity; retain the immutable facts.
+  if (f.owner === "ROBOT" && Array.isArray(f.robot_exit_actions)
+      && f.robot_exit_actions.length <= allocations.length) {
+    const labels = new Map<PaperAllocation, RobotExitAction>();
+    let valid = true;
+    for (const raw of f.robot_exit_actions) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
+      const row = raw as Record<string, unknown>;
+      const matches = allocations.filter(a => a.execution_id === row.execution_id);
+      const item = matches[0];
+      const action = row.action;
+      if (matches.length !== 1 || item.order_id !== row.order_id || item.controller !== "ROBOT"
+          || labels.has(item)
+          || !((action === "WEDGE_PARTIAL" && item.allocation_role === "REDUCE")
+               || ((action === "CATAPULT_FULL" || action === "CATAPULT_REMAINDER")
+                   && item.allocation_role === "CLOSE"))) { valid = false; break; }
+      labels.set(item, action as RobotExitAction);
+    }
+    if (valid) for (const [item, label] of labels) item.robot_exit_action = label;
+  }
 
   const d2 = f.setup_context !== undefined
     ? parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened) : undefined;
