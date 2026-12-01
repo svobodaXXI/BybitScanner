@@ -641,7 +641,7 @@ def test_one_flat_successor_requires_exact_sealed_receipts_before_unlock(
     installed = tmp_path / "installed"
     installed.mkdir()
     stop_marker = transactions / (".stop-invoked-" + prior)
-    stop_marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    stop_marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     stop_marker.chmod(0o600)
     journal = transactions / target
     journal.mkdir(mode=0o700)
@@ -1006,7 +1006,7 @@ def test_partial_editor_resume_rejects_active_telegram_unit_without_restarting(m
     root = tmp_path / "release"
     source = root / "deploy/systemd/bybitscanner-telegram.service"
     source.parent.mkdir(parents=True)
-    source.write_text("[Service]\\nExecStart=/bin/true\\n")
+    source.write_text("[Service]\nExecStart=/bin/true\n")
     units = tmp_path / "systemd"
     units.mkdir()
     (units / source.name).write_bytes(source.read_bytes())
@@ -1458,7 +1458,7 @@ def test_staged_gitless_corrupted_stop_confirmation_blocks_without_mutation(
     transactions.mkdir(mode=0o700)
     target = "a" * 40
     (transactions / (".stop-invoked-" + target)).write_bytes(
-        b"STOP_INVOKED; not install authorization\\n"
+        b"STOP_INVOKED; not install authorization\n"
     )
     (transactions / (".stop-confirmed-" + target)).write_text("tampered")
     monkeypatch.setattr(release, "verify_release", lambda *_: "b" * 40)
@@ -1603,7 +1603,7 @@ def test_monolith_routes_only_opted_single_prior_stop_to_existing_recovery(
         path.mkdir()
     target, previous, old = "a" * 40, "b" * 40, "c" * 40
     marker = journal / (".stop-invoked-" + previous)
-    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     marker.chmod(0o600)
     monkeypatch.setattr(release, "verify_release", lambda *_: old)
     calls = []
@@ -1651,7 +1651,7 @@ def test_auto_recovery_never_replays_ambiguous_or_unauthorized_stop(
     prior = target if same_target else "b" * 40
     for sha in ((prior, "d" * 40) if extra_marker else (prior,)):
         marker = journal / (".stop-invoked-" + sha)
-        marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+        marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
         marker.chmod(0o600)
     monkeypatch.setattr(release, "verify_release", lambda *_: old)
     monkeypatch.setattr(
@@ -1687,7 +1687,7 @@ def test_auto_route_preserves_unknown_handoff_result_without_stop_retry(
     for path in (root, stage, journal):
         path.mkdir()
     marker = journal / (".stop-invoked-" + "b" * 40)
-    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     marker.chmod(0o600)
     monkeypatch.setattr(release, "verify_release", lambda *_: "c" * 40)
     calls = []
@@ -1736,7 +1736,7 @@ def _proven_exceptional_prior_stop(monkeypatch, tmp_path):
     units.write_text("{}")
     units.chmod(0o600)
     original = transactions / (".stop-invoked-" + recovery.PRIOR_TARGET)
-    original.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    original.write_bytes(b"STOP_INVOKED; not install authorization\n")
     original.chmod(0o600)
     chatops = transactions / (".chatops-invoked-" + recovery.PRIOR_TARGET)
     chatops.write_text(recovery.PRIOR_TARGET + "\n")
@@ -1777,7 +1777,7 @@ def test_proven_exceptional_old_stop_allows_new_target_without_replay(
     )
     assert result == "READY: EDITOR_ONLY"
     assert stops == ["all"]  # One new STOP, never replay the old one.
-    assert old_stop.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
+    assert old_stop.read_bytes() == b"STOP_INVOKED; not install authorization\n"
     assert (transactions / installed / "editor-ready").exists() is False
     assert (transactions / target / "editor-ready").read_bytes() == target.encode()
 
@@ -3402,7 +3402,7 @@ def test_exceptional_gitless_receipt_reuses_original_protected_handoff(
     units.write_text("{}")
     units.chmod(0o600)
     stop = journal_root / (".stop-invoked-" + recovery.PRIOR_TARGET)
-    stop.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    stop.write_bytes(b"STOP_INVOKED; not install authorization\n")
     stop.chmod(0o600)
     for phase in ("handoff-proven", "backend-exited"):
         receipt = journal_root / (
@@ -3483,7 +3483,7 @@ def test_new_handoff_ready_receipt_seals_original_stop_without_replay(
     units.write_text("{}")
     units.chmod(0o600)
     marker = transactions / (".stop-invoked-" + partial.PRIOR_TARGET)
-    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     marker.chmod(0o600)
     for phase in ("handoff-attempt", "backend-exited", "handoff-proven"):
         receipt = transactions / (
@@ -3673,7 +3673,7 @@ def abandoned_stop_case(tmp_path, monkeypatch):
     (journal / ".release.lock").write_bytes(b"")
     (journal / ".release.lock").chmod(0o600)
     (journal / (".stop-invoked-" + TARGET)).write_bytes(
-        b"STOP_INVOKED; not install authorization\\n")
+        b"STOP_INVOKED; not install authorization\n")
     (journal / (".stop-confirmed-" + TARGET)).write_bytes(
         f"CANONICAL_ALL_STOP_CONFIRMED:{OLD}:{TARGET}\n".encode("ascii"))
     monkeypatch.setattr(recovery, "verify_release", lambda root: OLD)
@@ -4539,7 +4539,7 @@ def test_monolith_stop_action_blocks_unresolved_previous_release_before_stop(
     lock.write_bytes(b"")
     lock.chmod(0o600)
     marker = transactions / (".stop-invoked-" + pending)
-    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     marker.chmod(0o600)
     monkeypatch.setattr(maintenance, "REPO", installed)
     monkeypatch.setattr(activate, "TRANSACTIONS", transactions)
@@ -4553,7 +4553,7 @@ def test_monolith_stop_action_blocks_unresolved_previous_release_before_stop(
         old, env_file=None, trusted_uid=os.geteuid(),
     )
     assert result == "BLOCKED: installed_STOP_prior_outcome_unproven; no_replay"
-    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
+    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\n"
 
 
 def test_monolith_stop_action_invokes_existing_canonical_stop_only_once(
@@ -4648,7 +4648,7 @@ def test_monolith_stop_only_ready_receipt_does_not_trust_unknown_result(
     _monolith_stop_owner_health(monkeypatch, installed, sha)
     stop_id = maintenance._owner_stop_only_target(sha, "fixed-process")
     marker = journal / (".stop-invoked-" + stop_id)
-    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     marker.chmod(0o600)
     # A forged/corrupted ready payload is not sufficient: canonical STOP
     # receipt is required even when the old intent and owner appear stable.
@@ -4679,7 +4679,7 @@ def unsealed_paused_case(monkeypatch, tmp_path):
     (journal / ".release.lock").chmod(0o600)
     old, prior, target = "b" * 40, "c" * 40, "a" * 40
     marker = journal / (".stop-invoked-" + prior)
-    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     marker.chmod(0o600)
     monkeypatch.setattr(identity, "verify_release", lambda *_a, **_kw: old)
     return installed, stage, journal, old, prior, target, marker
@@ -4693,7 +4693,7 @@ def test_legacy_unsealed_paused_rejects_nonhistorical_lf_marker(
     root, stage, journal, old, prior, target, marker = unsealed_paused_case
     # The original persisted STOP marker ends with literal backslash+n (5c 6e).
     # A real LF is a different, unproven history: never create continuation.
-    assert marker.read_bytes().endswith(b"\\n")
+    assert marker.read_bytes().endswith(b"\n")
     marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     with pytest.raises(ValueError, match="unsealed_paused_journal_untrusted"):
         maintenance._write_unsealed_paused_receipt(
@@ -4746,7 +4746,7 @@ def test_legacy_unsealed_paused_flat_continues_only_remaining_phases_once(
     assert maintenance._unsealed_paused_receipt(
         journal, old, prior, target, "completed", os.geteuid(),
     )
-    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
+    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\n"
     second = maintenance.deploy_staged_editor_only(target, **options)
     assert second == "READY: EDITOR_ONLY"
     assert calls.count("remaining-phases") == 1
@@ -4864,7 +4864,7 @@ def test_legacy_unsealed_paused_successor_only_retires_prior_after_editor_ready(
     assert maintenance._proven_prior_exceptional_completion(
         journal, prior, root=root, uid=os.geteuid(),
     )
-    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
+    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\n"
     # Even valid continuation receipts cannot rehabilitate a changed STOP marker.
     marker.write_bytes(b"STOP_INVOKED; not install authorization\n")
     assert not maintenance._unsealed_paused_successor_proven(
@@ -5459,3 +5459,46 @@ def test_new_release_preset_process_reader_allowlist(monkeypatch):
     raw += "\0SECRET_TOKEN=DO_NOT_EXPORT\0"
     monkeypatch.setattr(Path, "read_bytes", lambda _path: raw.encode("ascii"))
     assert m._read_impulse_process_env(101) == flags
+
+
+def test_release_unit_defaults_preserve_explicit_owner_settings(tmp_path):
+    from pathlib import Path
+    from tools import paper_maintenance as m
+
+    source = Path(m.__file__).resolve().parents[1]
+    flow, early = m._IMPULSE_PRESET_KEYS
+    saved = {flow: "1", early: "1", m._BOX_CAPTURE: "1",
+             "UNRELATED_SETTING": "unchanged"}
+    expected = dict(saved, **{m._BOX_IMPULSE: "1", m._BOX_LIQUIDATION: "1",
+                              m._WEDGE_REMAINDER: "1"})
+    assert m._release_preset_environment(source, saved) == expected
+    assert m._impulse_preset_configuration_blocker(expected) is None
+    explicit = dict(saved, **{m._BOX_IMPULSE: "0", m._BOX_LIQUIDATION: "0"})
+    resolved = m._release_preset_environment(source, explicit)
+    assert resolved[m._BOX_IMPULSE] == resolved[m._BOX_LIQUIDATION] == "0"
+    assert resolved[m._WEDGE_REMAINDER] == "1"
+    assert saved == {flow: "1", early: "1", m._BOX_CAPTURE: "1",
+                     "UNRELATED_SETTING": "unchanged"}
+    # Legacy release / test tree must not inherit newer defaults.
+    assert m._release_preset_environment(tmp_path, saved) == saved
+
+
+def test_release_unit_defaults_do_not_manufacture_missing_sources():
+    from pathlib import Path
+    from tools import paper_maintenance as m
+
+    source = Path(m.__file__).resolve().parents[1]
+    effective = m._release_preset_environment(source, {})
+    assert effective == dict.fromkeys(
+        (m._BOX_IMPULSE, m._BOX_LIQUIDATION, m._WEDGE_REMAINDER), "1")
+    assert "preset_invalid" in m._impulse_preset_configuration_blocker(effective)
+
+
+def test_release_unit_defaults_reject_ambiguous_declaration(tmp_path):
+    from tools import paper_maintenance as m
+
+    unit = tmp_path / "deploy/systemd/bybitscanner-paper-backend.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"[Service]\nEnvironment={m._BOX_IMPULSE}=1\nEnvironment={m._BOX_IMPULSE}=0\n")
+    with pytest.raises(ValueError, match="declaration unproven"):
+        m._release_preset_environment(tmp_path, {})
