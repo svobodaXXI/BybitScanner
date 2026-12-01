@@ -518,6 +518,97 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(trade.realized_pnl_usdt,
                          (fills[-1].price.value - trade.average_entry) * self.initial)
 
+    def test_x2_observes_actual_settled_paper_catapult(self):
+        # Reuse the isolated real owner fixture. Supply the immutable source
+        # at candidate creation; never rewrite a persisted signal or mock
+        # the historical closure proof, command, executions or economics.
+        from unittest.mock import Mock, patch
+        from tests.test_robot_breakout_monitor import _snapshot
+        from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from terminal.application.robot_manual_close_proof import (
+            load_historical_robot_catapult_close,
+        )
+
+        case = RobotBePartialOwnerPaperTests(
+            "test_catapult_real_paper_full_close_exact_fees_and_reason",
+        )
+        self.addCleanup(case.doCleanups)
+        create = SQLiteStore.create_robot_candidate
+
+        def create_with_native_source(store, **kwargs):
+            if kwargs["candidate_id"] == case.candidate_id:
+                snapshot = _snapshot(
+                    symbol=case.symbol.value, apex_index=110,
+                    reference_price=64250.5, start_width=1200,
+                )
+                snapshot["scanner_source_timeframe"] = "1"
+                snapshot["geometry"]["start_index"] = 90
+                snapshot["geometry"]["apex"]["price"] = 64000
+                snapshot["geometry"]["upper_line"] = {"slope": -80, "intercept": 72800}
+                snapshot["geometry"]["lower_line"] = {"slope": -20, "intercept": 66200}
+                snapshot["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
+                    geometry_index=100, source_candle_time_ms=case.minute - 60000,
+                    timeframe="1",
+                )
+                kwargs["signal_snapshot"] = snapshot
+            return create(store, **kwargs)
+
+        with patch.object(SQLiteStore, "create_robot_candidate", new=create_with_native_source):
+            case.setUp()
+        receipt, clock_ms, candle, decision = case._catapult_case()
+        # The existing typed decision fixture is synthetic. Dispatch, fill,
+        # closure, persisted evidence and observer are the real PAPER paths.
+        with patch("time.time", return_value=clock_ms / 1000), patch(
+            "robot_protection.observe_wedge_catapult", side_effect=decision,
+        ):
+            result = case.runtime._robot_wedge_be_auto_step(
+                case.candidate_id, symbol=case.symbol.value, candle=candle,
+                book=_crossing_book(case.symbol.value, bid="64150", ask="64150.5"),
+                fade_receipt=receipt,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        store = case.runtime.store
+        trade = store.get_robot_trade(case.trade_id)
+        closed = store.get_robot_candidate(case.candidate_id)
+        self.assertEqual(trade.exit_reason, "CATAPULT_FULL")
+        self.assertEqual(closed.status, "CLOSED")
+        self.assertEqual(closed.robot_state["wedge_monitoring"]["closed_trade_id"], trade.trade_id)
+        self.assertIsNotNone(load_historical_robot_catapult_close(store, trade.trade_id))
+        fills = store.load_executions_for_symbol(case.account, case.symbol)
+        self.assertEqual(len(fills), 2)
+        self.assertEqual(store.get_position_projection(case.key).quantity.value, 0)
+        bars = tuple({
+            "geometry_index": index, "closed": True, "timeframe": "1",
+            "time_ms": case.minute - 60000 + (index - 100) * 60000,
+            "high": 65451 if index == 105 else 64500,
+            "low": 64100, "close": 64300,
+        } for index in range(101, 106))
+        self.assertGreater(bars[-1]["time_ms"], trade.exit_time_ms)
+        fetch = Mock(return_value=bars)
+        monitor = RobotBreakoutMonitor(
+            lambda: SQLiteStore.open(case.db), case.account,
+            get_closed_candle=lambda symbol: None,
+            action_executor=Mock(),
+            tick_size_provider=lambda symbol: Decimal("0.5"),
+            clock_ms=lambda: clock_ms + 600000,
+            get_wedge_observation_candles=fetch,
+        )
+        self.addCleanup(monitor.close)
+        self.assertTrue(monitor._observe_one_expired_wedge())
+        final = store.get_robot_candidate(case.candidate_id)
+        self.assertEqual(final.status, "CLOSED")
+        self.assertEqual(final.snapshot_sha256, closed.snapshot_sha256)
+        self.assertEqual(final.robot_state["execution"], closed.robot_state["execution"])
+        self.assertEqual(final.robot_state["wedge_monitoring"]["end_reason"], "WEDGE_POTENTIAL_REACHED")
+        self.assertEqual(final.robot_state["wedge_monitoring"]["last_proven_index"], 105)
+        self.assertEqual(store.get_robot_trade(case.trade_id), trade)
+        self.assertEqual(store.load_executions_for_symbol(case.account, case.symbol), fills)
+        self.assertEqual(store.get_position_projection(case.key).quantity.value, 0)
+        self.assertFalse(monitor._observe_one_expired_wedge())
+        fetch.assert_called_once()
+
     def test_historical_catapult_proof_reuses_exact_settled_economics(self):
         from dataclasses import replace
         from unittest.mock import patch
