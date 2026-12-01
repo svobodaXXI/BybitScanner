@@ -312,6 +312,58 @@ def _triangle_impulse_leg(
     )
 
 
+def _countertrend_start_witness(side, a, pa, b, pb, same, opposite, candles, current_index):
+    """A proved intermediate countertrend pivot, not a universal impulse-size gate.
+
+    Reuse the coarse impulse origin. Only reject A when a prior more extreme
+    same-side pivot, a weaker incoming leg, continuation to a new opposite
+    extreme B, and a confirmed contracting B/C/D episode all agree.
+    No witness (including incomplete history) leaves the legacy gate intact.
+    """
+    if candles is None or a is None or b is None or pa is None or pb is None:
+        return None
+    other = "low" if side == "high" else "high"
+    sign = 1 if side == "high" else -1
+    def points(source):
+        return sorted((p["index"], float(p["price"])) for p in (source or [])
+                      if p.get("index") is not None and p.get("price") is not None
+                      and p["index"] <= current_index)
+    sp, op = points(same), points(opposite)
+    pa, pb = float(pa), float(pb)
+    if (a, pa) not in sp or (b, pb) not in op:
+        return None
+    if not any(i < a and sign * (p - pa) > 0 for i, p in sp):
+        return None
+    if next((i for i, _ in op if i > a), None) != b:
+        return None
+    origin, _ = _triangle_impulse_leg(side, a, pa, pb, same, opposite)
+    if origin is None:
+        return None
+    po = dict(op).get(origin)
+    if po is None or not (abs(pa-po) < abs(pb-pa) and sign * (pb-po) < 0):
+        return None
+    c = next(((i,p) for i,p in sp if i > b), None)
+    if c is None:
+        return None
+    d = next(((i,p) for i,p in op if i > c[0]), None)
+    if d is None or not abs(d[1]-c[1]) < abs(c[1]-pb):
+        return None
+    _, dominates = _triangle_impulse_leg(other, b, pb, c[1], opposite, same)
+    if not dominates:
+        return None
+    # The new impulse terminal B must be the actual extreme through C.
+    if not _is_leg_extreme(other, pb, a, c[0], candles, opposite):
+        return None
+    try:
+        if any(float(candles.iloc[i][s]) != p for i,p,s in
+               ((a,pa,side),(origin,po,other),(b,pb,other),
+                (c[0],c[1],side),(d[0],d[1],other))):
+            return None
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    return b
+
+
 def first_wave_extension_valid(upper_line, lower_line, highs, lows):
     """Recognize a confirmed extension of A->B, not an arbitrary skipped pivot.
 
@@ -599,6 +651,7 @@ def calculate_pair_metrics(
     sequence_valid = False
     extended_first_wave = False
     extension_outer_contour_valid = None
+    countertrend_start_witness = None
 
     if (
         upper_slope > 0
@@ -827,6 +880,18 @@ def calculate_pair_metrics(
                     opposite_points
                 )
 
+        # A/B/C alone can accept a small countertrend leg inside the
+        # preceding directional impulse. Reject only a proven continuation
+        # and already confirmed subsequent contracting episode, not all
+        # wedges whose coarse incoming leg is shorter than A->B.
+        if (anchor_family in ("rising", "falling")
+                and first_anchor_terminal and swing_contraction_valid
+                and not extended_first_wave):
+            countertrend_start_witness = _countertrend_start_witness(
+                primary_side, primary_anchor, primary_price, secondary_anchor,
+                secondary_price, same_points, opposite_points, candles, current_index
+            )
+
         # TRI-WAVE-1: a triangle's first wave A->B is one swing -- A and B
         # are adjacent opposite-type confirmed pivots, so no confirmed pivot
         # on A's side lies strictly between them (owner case KERNELUSDT 5m:
@@ -865,6 +930,7 @@ def calculate_pair_metrics(
             and first_anchor_terminal
             and swing_contraction_valid
             and impulse_leg_valid
+            and countertrend_start_witness is None
             and (first_wave_single or extended_first_wave)
             and extension_terminal
             and (not extended_first_wave or extension_outer_contour_valid)
@@ -917,6 +983,9 @@ def calculate_pair_metrics(
 
         "first_wave_single":
             first_wave_single,
+
+        "countertrend_start_witness":
+            countertrend_start_witness,
 
         "extended_first_wave":
             extended_first_wave,
