@@ -364,6 +364,10 @@ def _prior_wick_rejection(level: MirrorLevel, rows, breakout_open_ms: int) -> st
                 or (end_ms - anchor_ms) % step):
             return "prior_wick_history_unavailable"
         first = end_ms + step
+    # L-shape permits equal trough contacts; MIRROR requires a pristine ray.
+    # Its extreme is the source anchor, not the later breakout decision.
+    if level.pattern == "L-shape":
+        first = anchor_ms + step
     if first >= breakout_open_ms:
         return None
     earlier = [r for r in rows if first <= int(r["open_time_ms"]) < breakout_open_ms]
