@@ -54,18 +54,6 @@ def validate_geometry(
     """
 
 
-    # For converging wedges the independent distance cap duplicates the
-    # compression gate (ratio <= 3 implicitly requires >= 25% compression).
-    # Retain actual forward intersection, relative slope separation,
-    # compression and all other gates. Triangle policy is unchanged.
-    try:
-        us = float((upper_line or {}).get("slope", 0))
-        ls = float((lower_line or {}).get("slope", 0))
-        converging_wedge = us < ls and ((0 < us and 0 < ls) or (us < 0 and ls < 0))
-    except (TypeError, ValueError):
-        converging_wedge = False
-    apex_quality_options = {"max_ratio": float("inf")} if converging_wedge else {}
-
     checks = {
 
         "slopes":
@@ -96,8 +84,7 @@ def validate_geometry(
                 lower_line,
                 apex,
                 start_index,
-                end_index,
-                **apex_quality_options
+                end_index
             ),
 
 
