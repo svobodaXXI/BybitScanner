@@ -20,7 +20,7 @@ the same proof, byte-identical in outcome to before this file changed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -75,36 +75,63 @@ def manual_close_intent_links(intent: Mapping) -> tuple[str, ...] | None:
     return None
 
 
-def load_proven_residual_market_fill(store, trade, chunk) -> Execution:
-    """Exact immutable PAPER Market command and its single aggregate fill."""
+def load_proven_residual_market_fill(store, trade, chunk, *, protective=False) -> Execution | None:
+    """Exact local PAPER Market execution, not transport status alone.
+
+    Only the protection path may inspect an unresolved command: an immutable
+    applied fill proves its economic effect, and an absent fill proves nothing
+    about command completion. The caller must additionally prove the exact
+    current position revision before closing. Manual dispatch stays strict.
+    """
     link = chunk["order_link_id"]
-    command = store.get_command(CommandId(chunk["command_id"]))
+    command_id = chunk["command_id"]
+    if (not isinstance(link, str) or not link.startswith("tw_") or len(link) != 36
+            or not isinstance(command_id, str) or not command_id
+            or trade.trading_account_id.value != "paper"
+            or trade.direction not in ("LONG", "SHORT")):
+        raise RuntimeError("Robot residual Market identity unproven")
+    command = store.get_command(CommandId(command_id))
     order_id = OrderId("paper-order-" + link)
     key = ExecutionDedupKey(
         trade.trading_account_id, Category.LINEAR, ExecutionId("paper-exec-" + link),
     )
     fill = store.get_execution(key)
+    order_fills = store.load_executions_for_order(trade.trading_account_id, order_id)
     side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
+    if command is None:
+        if protective and fill is None and not order_fills:
+            return None
+        raise RuntimeError("Robot residual Market command unproven")
     if (
-        trade.trading_account_id.value != "paper"
-        or trade.direction not in ("LONG", "SHORT")
-        or command is None or fill is None
-        or command.command_id.value != chunk["command_id"]
-        or command.current_state is not CommandState.FILLED
+        command.command_id.value != command_id
         or command.trading_account_id != trade.trading_account_id
         or command.category is not Category.LINEAR or command.position_idx != 0
         or command.symbol != trade.symbol or command.command_kind != "create_market"
         or command.side is not side or command.order_link_id != link
         or command.origin is not Origin.TERMINAL_MANUAL
         or command.controller is not Controller.MANUAL
-        or command.exchange_order_id != order_id
         or command.normalized_quantity is None
+        or command.normalized_quantity.value <= 0
+        or command.exchange_order_id not in (None, order_id)
+    ):
+        raise RuntimeError("Robot residual Market command identity unproven")
+    if protective and fill is None and not order_fills and command.current_state is not CommandState.FILLED:
+        return None
+    if (
+        fill is None
+        or (command.current_state is CommandState.FILLED and command.exchange_order_id != order_id)
+        or (command.current_state is not CommandState.FILLED and (
+            not protective or command.current_state not in (
+                CommandState.SUBMITTING, CommandState.ACKNOWLEDGED,
+                CommandState.UNKNOWN, CommandState.RECONCILING,
+            )
+        ))
         or command.normalized_quantity.value != fill.quantity.value
         or fill.dedup_key != key or fill.order_id != order_id
         or fill.symbol != trade.symbol or fill.side is not side
         or fill.quantity.value <= 0 or fill.price.value <= 0
         or not fill.fee.is_finite() or fill.fee < 0
-        or store.load_executions_for_order(trade.trading_account_id, order_id) != (fill,)
+        or order_fills != (fill,)
     ):
         raise RuntimeError("Robot residual Market fill unproven")
     return fill
@@ -123,6 +150,98 @@ def attest_wedge_manual_close_partial(store, trade, candidate):
             or facts.latest_partial_fill_ms != fill.exchange_timestamp_ms):
         raise RuntimeError("Robot residual close partial lineage unproven")
     return fill, facts
+
+
+def load_wedge_residual_close_prefix(store, trade, candidate, *, protective=False):
+    """Prove the original Robot partial and the ordered residual executions.
+
+    A protective exit may win over one trailing, still unexecuted local
+    Market intent. No command is cleared, replayed or marked complete here.
+    """
+    execution = candidate.robot_state["execution"]
+    partial = execution["wedge_be_partial_intent"]
+    prior, facts = attest_wedge_manual_close_partial(store, trade, candidate)
+    intent = execution.get("robot_close_all_manual_intent")
+    if intent is None:
+        return prior, facts, ()
+    if (
+        not isinstance(intent, Mapping)
+        or intent.get("trade_id") != trade.trade_id
+        or intent.get("candidate_id") != candidate.candidate_id
+        or intent.get("symbol") != trade.symbol.value
+        or intent.get("entry_quantity") != str(trade.entry_quantity)
+        or intent.get("entry_position_version") != trade.entry_position_version
+        or intent.get("partial_command_id") != partial["command_id"]
+        or not isinstance(intent.get("chunks"), list)
+        or not intent["chunks"] or intent.get("order_link_id") is not None
+    ):
+        raise RuntimeError("Robot residual close intent unproven")
+    seen_links = {partial["order_link_id"]}
+    seen_commands = {partial["command_id"]}
+    fills = []
+    for index, chunk in enumerate(intent["chunks"]):
+        link, command_id = chunk["order_link_id"], chunk["command_id"]
+        if link in seen_links or command_id in seen_commands:
+            raise RuntimeError("Robot residual close identity reused")
+        seen_links.add(link)
+        seen_commands.add(command_id)
+        fill = load_proven_residual_market_fill(store, trade, chunk, protective=protective)
+        if fill is None:
+            if not protective or index != len(intent["chunks"]) - 1:
+                raise RuntimeError("Robot residual close prefix is incomplete")
+            break
+        if fill.exchange_timestamp_ms < (fills[-1] if fills else prior).exchange_timestamp_ms:
+            raise RuntimeError("Robot residual close time conflicts")
+        fills.append(fill)
+    return prior, facts, tuple(fills)
+
+
+def attest_wedge_residual_for_protection(store, trade, candidate, position, *,
+                                         remaining_quantity, terminal_fill=None):
+    """Prove current exposure or terminal FLAT from the exact applied prefix."""
+    prior, facts, fills = load_wedge_residual_close_prefix(
+        store, trade, candidate, protective=True,
+    )
+    quantity = sum((f.quantity.value for f in fills), Decimal(0))
+    remaining = facts.remaining_quantity - quantity
+    last_ms = (fills[-1] if fills else prior).exchange_timestamp_ms
+    version = trade.entry_position_version + 1 + len(fills)
+    if (
+        position is None or remaining <= 0 or remaining != remaining_quantity
+        or position.sync_state not in ("synced", "synchronized")
+        or position.position_key.trading_account_id != trade.trading_account_id
+        or position.position_key.symbol != trade.symbol
+        or position.position_key.category is not Category.LINEAR
+        or position.position_key.position_idx != 0
+    ):
+        raise RuntimeError("Robot residual protection exposure unproven")
+    if terminal_fill is None:
+        side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
+        if (position.side is not side or position.quantity.value != remaining
+                or position.version != version or position.updated_at_ms != last_ms
+                or position.average_entry is None or position.average_entry.value != trade.average_entry):
+            raise RuntimeError("Robot residual protection position unproven")
+    elif (
+        position.side is not PositionSide.FLAT or position.quantity.value != 0
+        or position.version != version + 1
+        or position.updated_at_ms != terminal_fill.exchange_timestamp_ms
+        or terminal_fill.quantity.value != remaining
+        or terminal_fill.dedup_key in {f.dedup_key for f in (prior, *fills)}
+        or terminal_fill.exchange_timestamp_ms < last_ms
+        or terminal_fill.exchange_timestamp_ms <= facts.latest_partial_fill_ms
+    ):
+        raise RuntimeError("Robot residual protection terminal execution unproven")
+    sign = Decimal(1) if trade.direction == "LONG" else Decimal(-1)
+    return replace(
+        facts, closed_quantity=facts.closed_quantity + quantity,
+        remaining_quantity=remaining,
+        realized_gross_pnl=facts.realized_gross_pnl + sum(
+            (sign * f.quantity.value * (f.price.value - trade.average_entry) for f in fills),
+            Decimal(0),
+        ),
+        realized_exit_fees=facts.realized_exit_fees + sum((f.fee for f in fills), Decimal(0)),
+        latest_partial_fill_ms=last_ms,
+    )
 
 
 def prove_robot_manual_close(
@@ -155,12 +274,8 @@ def prove_robot_manual_close(
         if (store is None or intent.get("partial_command_id") != partial["command_id"]
                 or position.sync_state not in ("synced", "synchronized")):
             return None
-        prior, facts = attest_wedge_manual_close_partial(store, trade, candidate)
-        chunks = intent["chunks"]
-        if (not isinstance(chunks, list)
-                or tuple(load_proven_residual_market_fill(store, trade, c) for c in chunks)
-                != tuple(fills)
-                or entry_fees != facts.total_entry_fees):
+        prior, facts, residual = load_wedge_residual_close_prefix(store, trade, candidate)
+        if (residual != tuple(fills) or entry_fees != facts.total_entry_fees):
             return None
         return _prove_owned_full_close(
             trade, candidate, position, fills, entry_fees, intent,
