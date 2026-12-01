@@ -1,5 +1,7 @@
 """Gateway deployment preflight and failure-safety tests (no VPS actions)."""
 from pathlib import Path
+from decimal import Decimal
+import json
 from types import SimpleNamespace
 from urllib.error import HTTPError
 import os
@@ -13,6 +15,7 @@ def _prepared_sealed_key(monkeypatch):
     # Host key attestation is covered independently; fake Nginx fixtures
     # cannot access a real root-owned encrypted systemd credential.
     monkeypatch.setattr(gateway, "verify_main_store_key", lambda: "VERIFIED")
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("0")))
 
 
 def test_preflight_refuses_unproven_main_store_key_before_nginx(tmp_path, monkeypatch):
@@ -436,7 +439,10 @@ class _GatewayHealth:
     def __exit__(self, *_args):
         return False
     def read(self, *_args):
-        return b'{"ok":true,"component":"manual_main_read","trading_enabled":false}'
+        return json.dumps({
+            "ok": True, "component": "manual_main_read", "trading_enabled": False,
+            "policy_revision": gateway.manual_main_policy_revision((False, Decimal("0"))),
+        }).encode("utf-8")
 
 
 def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
@@ -485,6 +491,53 @@ def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
     return dict(root=root, run=runner, open_url=open_url, nginx_dir=ng,
                 unit_dir=unit_dir, uid=os.geteuid(),
                 verify=lambda _path: "a" * 40), site, original, calls
+
+
+def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
+    params, site, original, calls = _gateway_deploy_fixture(tmp_path)
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("100")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert site.read_text() == original
+    assert not any(call[:2] == ("systemctl", "reload") for call in calls)
+    original_open = params["open_url"]
+
+    class WritableHealth(_GatewayHealth):
+        def read(self, *_args):
+            return json.dumps({
+                "ok": True, "component": "manual_main_read", "trading_enabled": True,
+                "policy_revision": gateway.manual_main_policy_revision((True, Decimal("100"))),
+            }).encode("utf-8")
+
+    def open_url(url, **kwargs):
+        if url == "http://127.0.0.1:8771/api/manual-main/health":
+            return WritableHealth()
+        return original_open(url, **kwargs)
+
+    params["open_url"] = open_url
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("200")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
+        gateway.prepare_gateway("a" * 40, **params)
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("100")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
+
+
+def test_untrusted_policy_blocks_before_main_gateway_preflight(tmp_path, monkeypatch):
+    root, ng, site, _ = _site(tmp_path)
+    calls = []
+
+    def invalid_policy():
+        raise gateway.ManualMainPolicyError("main_policy_untrusted")
+
+    monkeypatch.setattr(gateway, "load_manual_main_policy", invalid_policy)
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_policy_untrusted"):
+        gateway.inspect_authenticated_site(
+            root=root, run=_runner(site, calls), nginx_dir=ng, uid=os.geteuid(),
+        )
+    assert calls == []
 
 
 def test_gateway_install_succeeds_once_and_remains_idempotent(tmp_path):

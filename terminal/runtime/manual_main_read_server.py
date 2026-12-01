@@ -20,7 +20,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from terminal.application.manual_main_accounts import ManualMainAccounts
 from terminal.application.manual_main_trading import (
-    ManualMainTrader, ManualMainTradeLedger, ManualMainTradeBlocked, enabled_from_environment,
+    ManualMainTrader, ManualMainTradeLedger, ManualMainTradeBlocked,
+)
+from terminal.application.manual_main_policy import (
+    ManualMainPolicyError, load_manual_main_policy, manual_main_policy_revision,
 )
 from terminal.persistence.main_credential_store import create_main_credential_store
 from terminal.persistence.live_account_store import LiveAccountProjectionStore
@@ -51,6 +54,7 @@ class MainReadHandler(BaseHTTPRequestHandler):
     """Only owner-authenticated MAIN provisioning and reads, no order execution."""
     accounts: ManualMainAccounts
     trader: ManualMainTrader | None = None
+    policy_revision: str | None = None
 
     def _json(self, status: int, body: dict) -> None:
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -78,7 +82,8 @@ class MainReadHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == PREFIX + "/health":
             self._json(200, {"ok": True, "component": "manual_main_read",
-                             "trading_enabled": bool(self.trader and self.trader.enabled)})
+                             "trading_enabled": bool(self.trader and self.trader.enabled),
+                             "policy_revision": self.policy_revision})
         elif path == PREFIX + "/terminal-preference":
             try:
                 selected = self.accounts.terminal_preference()
@@ -275,9 +280,11 @@ class MainReadHandler(BaseHTTPRequestHandler):
 
 
 def serve(accounts: ManualMainAccounts, *, port: int = PORT,
-          trader: ManualMainTrader | None = None) -> None:
+          trader: ManualMainTrader | None = None, policy_revision: str | None = None) -> None:
     """Intentionally loopback-bound; Nginx owner auth is the public boundary."""
-    handler = type("BoundManualMainReadHandler", (MainReadHandler,), {"accounts": accounts, "trader": trader})
+    handler = type("BoundManualMainReadHandler", (MainReadHandler,), {
+        "accounts": accounts, "trader": trader, "policy_revision": policy_revision,
+    })
     server = ThreadingHTTPServer((HOST, port), handler)
     try:
         server.serve_forever()
@@ -293,11 +300,18 @@ def main() -> None:
         LiveAccountProjectionStore(state_dir / "main.snapshots.sqlite3", check_same_thread=False),
         terminal_preferences=ModeAccountPreferenceStore(state_dir / "terminal.preference.json"),
     )
-    enabled, ceiling = enabled_from_environment()
+    policy_revision = None
+    try:
+        enabled, ceiling = load_manual_main_policy()
+        policy_revision = manual_main_policy_revision((enabled, ceiling))
+    except ManualMainPolicyError:
+        # Keep account reads available, but never inherit trading authority.
+        _LOG.error("MAIN_POLICY_INVALID: manual execution disabled")
+        enabled, ceiling = False, 0
     ledger = ManualMainTradeLedger(state_dir / "main.actions.sqlite3") if enabled and ceiling > 0 else None
     trader = ManualMainTrader(accounts, ledger, enabled=enabled, max_notional=ceiling) if ledger else None
     try:
-        serve(accounts, trader=trader)
+        serve(accounts, trader=trader, policy_revision=policy_revision)
     finally:
         if ledger:
             ledger.close()
