@@ -27,6 +27,9 @@ from robot_entry_flow_evidence import (
 )
 from terminal.domain.models import TradingAccountId
 from terminal.market_data.impulse_observation import ObservedPrint
+from terminal.market_data.liquidation_observation import (
+    LiquidationLease, liquidation_archive_window,
+)
 from terminal.market_data.pattern_flow_shadow_evidence import window_digest
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.private_box_host_evidence import inspect_private_box_receipts
@@ -47,6 +50,7 @@ BOX_ARCHIVE_SLOTS = 16
 BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
 IMPULSE_EARLY_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_IMPULSE_EARLY_PAPER_AUTO"
+BOX_LIQUIDATION_PAPER_OPT_IN = "BYBITSCANNER_BOX_LIQUIDATION_CAPTURE_PAPER"
 
 
 def pattern_flow_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -341,6 +345,12 @@ class PatternFlowObserver:
         self._box_capture_path = box_capture_path
         # Single observer writer, lazily recovered from immutable slots.
         self._box_archive_index: tuple[set[str], list[Path]] | None = None
+        self._box_liquidation_archive_index: tuple[set[str], list[Path]] | None = None
+        self._box_liquidation_enabled = (
+            not capture_only and box_capture_path is not None
+            and os.environ.get(BOX_LIQUIDATION_PAPER_OPT_IN) == "1"
+        )
+        self._liquidation_host: tuple | None = None
         # Private opt-in recorder only: no certified flow or Robot advice.
         self._capture_only = capture_only
         # Same owner-approved dual opt-in as the canonical PAPER entry.
@@ -356,6 +366,7 @@ class PatternFlowObserver:
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
         self._clear_box_cursor()
+        self._stop_box_liquidations()
         if self._capture_only:
             end = getattr(self._hub, "end_protected_research_capture", None)
             if end is not None:
@@ -501,14 +512,17 @@ class PatternFlowObserver:
                             pass
                 if not self._capture_only:
                     selected = self._observe_selected_box(chosen, context)
+                    if selected is None:
+                        self._stop_box_liquidations()
                     if selected is None and getattr(context, "rolling_book", False):
                         # A same-symbol non-Box host cannot inherit this
                         # optional rolling mode; do not subscribe a new topic.
                         self._hub.promote_flow_research_book(context)
                     return selected
+        self._stop_box_liquidations()
         return None
 
-    def _box_capture_target(self, record) -> Path | None:
+    def _box_capture_target(self, record, *, liquidation_join: bool = False) -> Path | None:
         """Bounded private archive; preserve the legacy first sample unchanged.
 
         Active-flow samples are keyed by candidate, not state revision.
@@ -520,14 +534,20 @@ class PatternFlowObserver:
         if first is None:
             return None
         if self._capture_only:
-            return None if first.exists() else first
+            return None if liquidation_join or first.exists() else first
+        index_attr = "_box_archive_index"
+        schema = "PAPER_BOX_PASSIVE_L200_V1"
+        if liquidation_join:
+            first = first.with_name(f"{first.stem}.liquidation{first.suffix}")
+            index_attr = "_box_liquidation_archive_index"
+            schema = "PAPER_BOX_LIQUIDATION_JOIN_V1"
         candidate_id = record.candidate_id
         if not isinstance(candidate_id, str) or not candidate_id:
             return None
-        if self._box_archive_index is None:
+        if getattr(self, index_attr) is None:
             # Fail closed for this observer lifetime on corrupt inventory;
             # do not repeatedly parse large files on the flow loop.
-            self._box_archive_index = set(), []
+            setattr(self, index_attr, (set(), []))
             seen: set[str] = set()
             free: list[Path] = []
             slots = [first] + [
@@ -549,14 +569,41 @@ class PatternFlowObserver:
                     return None
                 existing = json.loads(raw)
                 identity = existing.get("candidate_id")
-                if (existing.get("schema") != "PAPER_BOX_PASSIVE_L200_V1"
+                if (existing.get("schema") != schema
                         or not isinstance(identity, str) or not identity
                         or identity in seen):
                     return None
                 seen.add(identity)
-            self._box_archive_index = seen, free
-        seen, free = self._box_archive_index
+            setattr(self, index_attr, (seen, free))
+        seen, free = getattr(self, index_attr)
         return free[0] if free and candidate_id not in seen else None
+
+    def _stop_box_liquidations(self) -> None:
+        previous, self._liquidation_host = self._liquidation_host, None
+        if previous is not None:
+            try:
+                self._hub.end_passive_liquidation_capture(previous[0], previous[1])
+            except Exception:
+                pass  # Optional observation never blocks existing flow.
+
+    def _sync_box_liquidations(self, host, epoch, context) -> None:
+        if not self._box_liquidation_enabled:
+            return
+        try:
+            generation = context.impulse_observation.snapshot()["generation"]
+            lease = LiquidationLease(
+                host.symbol.value, host.candidate_id, host.state_revision, generation)
+            key = (host.candidate_id, host.state_revision, host.snapshot_sha256,
+                   host.updated_at_ms, epoch)
+            previous = self._liquidation_host
+            if (previous is not None and
+                    (previous[0] is not context or previous[1:] != (lease, key))):
+                self._stop_box_liquidations()
+            self._liquidation_host = context, lease, key
+            # The hub deduplicates requests and fences ACK/replacement.
+            self._hub.begin_passive_liquidation_capture(context, lease)
+        except Exception:
+            self._stop_box_liquidations()
 
     def _observe_selected_box(self, chosen, context) -> tuple | None:
         """Research may promote only the selected, already-owned passive lease."""
@@ -576,6 +623,7 @@ class PatternFlowObserver:
                         and host.updated_at_ms == chosen.updated_at_ms
                         and host.snapshot_sha256 == chosen.snapshot_sha256):
                     if self._hub.promote_flow_research_book(context, rolling=True):
+                        self._sync_box_liquidations(host, epoch, context)
                         self._save_box_capture(host, epoch, context)
                         return host, epoch, context
                     return None
@@ -812,10 +860,96 @@ class PatternFlowObserver:
                     return False
                 self._box_recent = (result, context, key[:5], epoch, acks, witness, prints)
             LOGGER.info("ROBOT_BOX_RECENT_JOIN status=OBSERVED_UNATTESTED")
+            if self._box_liquidation_enabled:
+                self._save_box_liquidation_join(
+                    host, ready_epoch, context, result, cursor, detached,
+                    decision=decision, key=key, epoch=epoch, acks=acks,
+                    witness=witness, prints=prints)
             return True
         except Exception as error:
             LOGGER.debug("Box recent source unavailable: %s", type(error).__name__)
             return False
+
+    def _save_box_liquidation_join(
+        self, host, ready_epoch, context, result, cursor, detached, *,
+        decision, key, epoch, acks, witness, prints,
+    ) -> None:
+        """One immutable companion per candidate, independent of event presence.
+
+        Reuse the already validated 20s recent Box join; no extra REST or
+        full-depth copies. Retain BBO, raw prints, raw liquidation events and
+        existing L200 metrics. This is not a full-depth or full-shock replay.
+        """
+        try:
+            active = self._liquidation_host
+            if (active is None or active[0] is not context
+                    or active[2] != key[:5] or active[1].generation != cursor.generation):
+                return
+            lease = active[1]
+            path = self._box_capture_target(host, liquidation_join=True)
+            if path is None:
+                return
+            start, end = result.start_ms, result.end_ms
+            snapshot = self._hub.private_liquidation_snapshot(
+                context, lease, start_ms=start, decision_ms=end)
+            now = self._clock()
+            evidence = liquidation_archive_window(
+                snapshot, lease, host_snapshot_sha256=host.snapshot_sha256,
+                host_known_at_ms=max(host.updated_at_ms, host.approved_at_ms),
+                ready_epoch=ready_epoch, start_ms=start, end_ms=end,
+                captured_at_ms=now)
+            # Do not consume a candidate's only companion slot before ACK
+            # covers the complete interval. Covered silence remains UNKNOWN.
+            if (evidence["status"] != "OBSERVED_EVENTS"
+                    and evidence["reason"] != "NO_OBSERVED_EVENTS"):
+                return
+            if not (type(evidence["acknowledged_at_ms"]) is int
+                    and host.updated_at_ms <= evidence["acknowledged_at_ms"] <= start):
+                return
+            _, states = cursor.window(start=start, end=end, decision=decision)
+            if not states:
+                return
+
+            def retained_prints(source):
+                return tuple(p for p in source["tape"]["prints"]
+                             if start <= p.timestamp_ms < end
+                             or start <= p.received_at_ms < end)
+
+            raw_prints = retained_prints(detached)
+            bbo = [{"update_id": row.update_id, "event_ms": row.event_ms,
+                    "received_at_ms": row.available_at_ms,
+                    "bid": row.bids[0][0], "ask": row.asks[0][0]}
+                   for row in states]
+            def still_authorized():
+                if self._stop.is_set() or self._liquidation_host is not active:
+                    return False
+                current = self._hub.private_passive_wedge_snapshot(context)
+                return (self._current_box_host(key) is not None
+                        and self._recent_source_matches(
+                            current, generation=cursor.generation, epoch=epoch,
+                            acks=acks, witness=witness, start=start, end=end, prints=prints)
+                        and retained_prints(current) == raw_prints
+                        and self._hub.private_liquidation_snapshot(
+                            context, lease, start_ms=start, decision_ms=end) == snapshot)
+
+            payload = json.dumps({
+                "schema": "PAPER_BOX_LIQUIDATION_JOIN_V1",
+                "candidate_id": host.candidate_id,
+                "state_revision": host.state_revision,
+                "snapshot_sha256": host.snapshot_sha256,
+                "candidate_updated_at_ms": host.updated_at_ms,
+                "ready_epoch": ready_epoch, "symbol": host.symbol.value,
+                "start_ms": start, "end_ms": end, "decision_ms": decision,
+                "captured_at_ms": now, "book_epoch": epoch, "subscription_acks": acks,
+                "book_and_print_join": asdict(result),
+                "book_bbo": bbo, "prints": [asdict(p) for p in raw_prints],
+                "liquidation_window": evidence, "source_complete": False,
+                "trading_authorized": False,
+            }, default=str, separators=(",", ":")).encode("utf-8")
+            self._publish_box_archive(
+                host, path, payload, still_authorized, liquidation_join=True)
+        except Exception as error:
+            LOGGER.debug("Box liquidation companion skipped: %s", type(error).__name__)
 
     def get_box_recent(self, record) -> BoxRecentPrintJoin | None:
         """Fresh same-host observation, never admission or a trading signal."""
@@ -1038,30 +1172,36 @@ class PatternFlowObserver:
                 "passive_receipt": receipt,
                 "source_complete": False, "trading_authorized": False,
             }, default=str, separators=(",", ":")).encode("utf-8")
-            if len(payload) > BOX_SAMPLE_MAX_BYTES or not still_authorized():
-                return
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-                    temporary = Path(output.name)
-                    output.write(payload)
-                if still_authorized():
-                    try:
-                        os.link(temporary, path)
-                    except FileExistsError:
-                        # Never overwrite; reload durable index if a slot
-                        # appeared unexpectedly before atomic publication.
-                        self._box_archive_index = None
-                    else:
-                        if self._box_archive_index is not None:
-                            seen, free = self._box_archive_index
-                            seen.add(record.candidate_id)
-                            free.remove(path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
+            self._publish_box_archive(record, path, payload, still_authorized)
         except Exception as error:
             LOGGER.warning("Box passive capture skipped: %s", type(error).__name__)
+
+    def _publish_box_archive(self, record, path, payload, still_authorized, *,
+                             liquidation_join: bool = False) -> None:
+        """Shared bounded, immutable, off-ingress archive publication."""
+        if len(payload) > BOX_SAMPLE_MAX_BYTES or not still_authorized():
+            return
+        index_attr = ("_box_liquidation_archive_index" if liquidation_join
+                      else "_box_archive_index")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                output.write(payload)
+            if still_authorized():
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    setattr(self, index_attr, None)
+                else:
+                    index = getattr(self, index_attr)
+                    if index is not None:
+                        seen, free = index
+                        seen.add(record.candidate_id)
+                        free.remove(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _save_wedge_capture(self, record, context) -> None:
         path = self._wedge_capture_path
