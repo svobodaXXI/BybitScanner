@@ -1,5 +1,7 @@
 """Gateway deployment preflight and failure-safety tests (no VPS actions)."""
 from pathlib import Path
+from decimal import Decimal
+import json
 from types import SimpleNamespace
 from urllib.error import HTTPError
 import os
@@ -436,7 +438,10 @@ class _GatewayHealth:
     def __exit__(self, *_args):
         return False
     def read(self, *_args):
-        return b'{"ok":true,"component":"manual_main_read","trading_enabled":false}'
+        return json.dumps({
+            "ok": True, "component": "manual_main_read", "trading_enabled": False,
+            "policy_revision": gateway.manual_main_policy_revision((False, Decimal("0"))),
+        }).encode("utf-8")
 
 
 def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
@@ -488,7 +493,6 @@ def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
 
 
 def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
-    from decimal import Decimal
     params, site, original, calls = _gateway_deploy_fixture(tmp_path)
     monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("100")))
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
@@ -499,7 +503,10 @@ def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
 
     class WritableHealth(_GatewayHealth):
         def read(self, *_args):
-            return b'{"ok":true,"component":"manual_main_read","trading_enabled":true}'
+            return json.dumps({
+                "ok": True, "component": "manual_main_read", "trading_enabled": True,
+                "policy_revision": gateway.manual_main_policy_revision((True, Decimal("100"))),
+            }).encode("utf-8")
 
     def open_url(url, **kwargs):
         if url == "http://127.0.0.1:8771/api/manual-main/health":
@@ -508,6 +515,9 @@ def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
 
     params["open_url"] = open_url
     assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("200")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
+        gateway.prepare_gateway("a" * 40, **params)
     monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("100")))
     with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
         gateway.prepare_gateway("a" * 40, **params)
