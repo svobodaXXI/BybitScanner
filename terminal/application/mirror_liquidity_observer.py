@@ -51,7 +51,9 @@ def prefill_classification(candidate, order, book, *, instrument, now_ms):
         if not isinstance(plan, Mapping):
             return "UNKNOWN"
         if plan.get("mode") != "STANDALONE":
-            return "UNKNOWN" if plan.get("mode") is None else None
+            # A native MIRROR first entry has no other supported mode.
+            # An unknown mode is invalid evidence, not an out-of-scope order.
+            return "UNKNOWN"
         if (candidate.trading_account_id != order.trading_account_id
                 or candidate.symbol != order.symbol
                 or execution.get("limit_order_id") != order.order_id.value
