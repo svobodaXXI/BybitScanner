@@ -69,7 +69,9 @@ from terminal.diary.scoped_statistics_archive import (
     StatisticsScopeError, load_latest_scoped_statistics_read_only,
 )
 from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
-from terminal.diary.campaign_lineage import CampaignLineageUnproven, project_selected_paper_campaign
+from terminal.diary.campaign_lineage import (
+    CampaignLineageUnproven, project_selected_paper_campaign, project_selected_campaign_context,
+)
 from terminal.diary.wedge_lineage import (
     WedgeLineageUnproven, attach_verified_wedge_signals, project_selected_paper_wedge,
 )
@@ -3479,9 +3481,12 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 self._json_response(400, {"ok": False, "error": "episode_facts_identity_invalid"})
                 return
             try:
-                snapshot = load_paper_source_snapshot(
-                    self.server.diary_source_db_path, include_wedge_evidence=not market_context,
-                )
+                snapshot = (load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=False,
+                ) if market_context else load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=True,
+                    include_optional_campaign_evidence=params["owner"][0] == "ROBOT",
+                ))
                 project_episode = (project_paper_closed_episode_market_locator if market_context
                                    else project_paper_closed_episode_facts)
                 projection = project_episode(
@@ -3513,6 +3518,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                         "closed_at_ms": projection["closed_at_ms"], **market,
                     })
                     return
+                campaign_context = project_selected_campaign_context(snapshot, projection)
+                if campaign_context is not None:
+                    projection["campaign_context"] = campaign_context
                 # The optional D2 setup/decision database is independent from
                 # PAPER. It is read only by exact episode ID, never initialized.
                 # Its lack of a link is explicitly NOT proof of a Robot signal.
@@ -4322,12 +4330,16 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         # Freeze exact verified evidence at owner request time, not device poll time.
         snapshot = load_paper_source_snapshot(
             self.server.diary_source_db_path, include_wedge_evidence=True,
+            include_optional_campaign_evidence=owner == "ROBOT",
         )
         projection = project_paper_closed_episode_facts(
             snapshot, account_id="paper", owner=owner,
             trade_episode_id=episode_id, source_revision=revision,
             now_ms=int(time.time() * 1000),
         )
+        campaign_context = project_selected_campaign_context(snapshot, projection)
+        if campaign_context is not None:
+            projection["campaign_context"] = campaign_context
         # The paired device receives the same exact-ID, read-only D2
         # and immutable archived signal geometry as the owner export.
         # No fallback ticker/time correlation or geometry refitting.

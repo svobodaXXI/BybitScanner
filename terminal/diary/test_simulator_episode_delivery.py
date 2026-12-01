@@ -91,8 +91,8 @@ def test_episode_bridge_exact_device_and_revision(tmp_path: Path, monkeypatch, l
     from types import SimpleNamespace
     snapshot = SimpleNamespace(source_revision=9)
 
-    def load(path, *, include_wedge_evidence=False):
-        assert include_wedge_evidence is True
+    def load(path, *, include_wedge_evidence=False, include_optional_campaign_evidence=False):
+        assert include_wedge_evidence is True and include_optional_campaign_evidence is True
         calls.append(("read", path))
         return snapshot
 

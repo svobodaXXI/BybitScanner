@@ -39,8 +39,13 @@ def prove_robot_campaign_episodes(
     trades: Sequence[Mapping[str, object]],
     entry_ownership: Sequence[Mapping[str, object]],
     obligations: Sequence[Mapping[str, object]],
+    allow_observed_prefix: bool = False,
 ) -> dict[str, object]:
-    """Prove a CLOSED campaign using exact durable candidate/order/execution IDs.
+    """Prove a CLOSED campaign, or an explicitly nonterminal observed prefix.
+
+    The default complete-campaign contract is unchanged. An observed prefix
+    requires every recorded attempt to have its exact closed episode, not just
+    the selected trade. Its schema does not attest campaign terminality.
 
     Does not fetch candles, invent historical decisions, infer a trade from ticker
     proximity, or change any PAPER/Robot state. The caller MUST load every
@@ -177,7 +182,8 @@ def prove_robot_campaign_episodes(
                       != {candidate}
                    for a in open_allocations):
                 continue
-            if episode.closed_at_ms != exit_execution.exchange_timestamp_ms:
+            if (episode.closed_at_ms != exit_execution.exchange_timestamp_ms
+                    or episode.opened_at_ms != trade["entry_time_ms"]):
                 continue
             # A closing fill may reverse a position: the Diary then allocates
             # only part of that execution to this episode. Such a fill must
@@ -250,12 +256,14 @@ def prove_robot_campaign_episodes(
         _deny("campaign_requested_episode_not_linked")
     # A resolved STOP at attempts 1/2 does not prove that the campaign cannot
     # re-enter later. A TAKE or the durable three-attempt maximum is terminal.
-    if previous_winner != "TAKE" and len(ordered) != 3:
+    terminal = previous_winner == "TAKE" or len(ordered) == 3
+    if not terminal and not allow_observed_prefix:
         _deny("campaign_terminal_state_unproven")
     if any(row.get("candidate_id") not in candidates for row in trades):
         _deny("campaign_foreign_trade")
     result: dict[str, object] = {
-        "schema": "BYBITSCANNER_PAPER_CAMPAIGN_LINEAGE_V1",
+        "schema": ("BYBITSCANNER_PAPER_CAMPAIGN_LINEAGE_V1" if terminal else
+                   "BYBITSCANNER_PAPER_CAMPAIGN_OBSERVED_PREFIX_V1"),
         "namespace": "PAPER_READ_ONLY",
         "account_id": account_id,
         "source_revision": source_revision,
@@ -270,6 +278,9 @@ def prove_robot_campaign_episodes(
         "decisions_coverage": "NOT_PROVIDED",
         "market_candles_coverage": "NOT_PROVIDED",
     }
+    if not terminal:
+        result["campaign_terminal_state"] = "UNPROVEN"
+        result["attempt_coverage"] = "ALL_RECORDED_ATTEMPTS_PROVEN_AT_SOURCE_REVISION"
     # SHA-256 detects a changed serialization. It is NOT origin authentication.
     result["source_sha256"] = hashlib.sha256(json.dumps(
         result, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -345,8 +356,9 @@ def _native_campaign_entries(snapshot: PaperSourceSnapshot, episodes):
 def project_selected_paper_campaign(
     snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
     trade_episode_id: str, source_revision: int,
+    allow_observed_prefix: bool = False,
 ) -> dict[str, object]:
-    """Resolve a selected Diary episode to a fully proven, closed Robot campaign.
+    """Resolve a selected episode; default requires a proven closed campaign.
 
     Durable Box ownership and exact existing Diary MIRROR/L-shape entry proofs
     are supported. Missing campaign or other strategy provenance stays unavailable,
@@ -432,4 +444,58 @@ def project_selected_paper_campaign(
         trades=trades,
         entry_ownership=entry_ownership,
         obligations=obligations,
+        allow_observed_prefix=allow_observed_prefix,
     )
+
+
+def project_selected_campaign_context(snapshot: PaperSourceSnapshot, projection: Mapping[str, object]):
+    """Optional exact selected-attempt metadata for the existing episode export.
+
+    A prefix is not a final campaign total. Do not copy other episodes' fills
+    into a single-episode export, infer reentry refusals, or hide valid fills
+    when additional campaign proof is absent.
+    """
+    if (projection.get("account_id") != "paper" or projection.get("owner") != "ROBOT"
+            or projection.get("cohort") != "ROBOT"
+            or getattr(snapshot, "campaign_evidence", None) is None):
+        return None
+    try:
+        campaign = project_selected_paper_campaign(
+            snapshot, account_id="paper", owner="ROBOT",
+            trade_episode_id=projection["trade_episode_id"],
+            source_revision=projection["source_revision"],
+            allow_observed_prefix=True,
+        )
+        selected = _one([
+            row for row in campaign["trade_episodes"]
+            if row["trade_episode_id"] == projection["trade_episode_id"]
+        ], "campaign_requested_episode_not_linked")
+    except CampaignLineageUnproven:
+        return None
+    if (campaign["symbol"] != projection.get("symbol")
+            or campaign["direction"] != projection.get("side")
+            or any(selected[key] != projection.get(key) for key in (
+                "opened_at_ms", "closed_at_ms", "pnl_usdt", "execution_allocations",
+                "realized_price_pnl_usdt", "known_execution_fees_usdt",
+            ))):
+        return None
+    return {
+        "schema": "BYBITSCANNER_PAPER_EPISODE_CAMPAIGN_CONTEXT_V1",
+        "source": "EXACT_ROBOT_CAMPAIGN_ENTRY_AND_RESOLVED_PROTECTION_EXIT",
+        "source_revision": campaign["source_revision"],
+        "trade_episode_id": selected["trade_episode_id"],
+        "campaign_id": campaign["campaign_id"],
+        "candidate_id": selected["candidate_id"],
+        "attempt_index": selected["attempt_index"],
+        "signal_time_ms": selected["signal_time_ms"],
+        "signal_pattern": selected["signal_pattern"],
+        "signal_timeframe": selected["signal_timeframe"],
+        "exit_reason": selected["exit_reason"],
+        "exit_execution_id": selected["exit_execution_id"],
+        "recorded_attempts": len(campaign["trade_episodes"]),
+        "campaign_terminal_state": (
+            "PROVEN" if campaign["schema"] == "BYBITSCANNER_PAPER_CAMPAIGN_LINEAGE_V1"
+            else "UNPROVEN"
+        ),
+        "decisions_coverage": "NOT_PROVIDED",
+    }

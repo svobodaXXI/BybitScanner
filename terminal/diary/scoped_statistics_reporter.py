@@ -94,6 +94,7 @@ def _load_verified_box_handoffs(conn: sqlite3.Connection):
 def load_paper_source_snapshot(
     db_path: str | Path, *, include_campaign_evidence: bool = False,
     include_wedge_evidence: bool = False,
+    include_optional_campaign_evidence: bool = False,
 ) -> PaperSourceSnapshot:
     """Use ONE read-only transaction for fills, provenance and optional Robot lineage."""
     path = Path(db_path)
@@ -164,7 +165,7 @@ def load_paper_source_snapshot(
                 # Never publish partial/empty lineage as authoritative.
                 wedge_evidence = None
         campaign_evidence = None
-        if include_campaign_evidence:
+        if include_campaign_evidence or include_optional_campaign_evidence:
             # Optional read-only projection. Missing tables mean UNKNOWN lineage,
             # never an empty authoritative campaign history. All joins share
             # the same WAL snapshot as immutable fills and controller origins.
@@ -184,19 +185,26 @@ def load_paper_source_snapshot(
                 "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id
                                    FROM paper_protection_obligations WHERE trading_account_id=?""",
             }
-            campaign_evidence = {
-                name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
-                for name, sql in queries.items()
-            }
             try:
-                if wedge_evidence is not None and "box_handoffs" in wedge_evidence:
-                    campaign_evidence["box_handoffs"] = wedge_evidence["box_handoffs"]
-                else:
-                    campaign_evidence["box_handoffs"] = _load_verified_box_handoffs(conn)
+                campaign_evidence = {
+                    name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
+                    for name, sql in queries.items()
+                }
             except sqlite3.Error:
-                # Missing optional handoff evidence cannot prove a clone.
-                # Preserve direct durable Box ownership for legacy sources.
-                pass
+                if include_campaign_evidence:
+                    raise
+                # Episode export may still contain valid immutable fills.
+                campaign_evidence = None
+            if campaign_evidence is not None:
+                try:
+                    if wedge_evidence is not None and "box_handoffs" in wedge_evidence:
+                        campaign_evidence["box_handoffs"] = wedge_evidence["box_handoffs"]
+                    else:
+                        campaign_evidence["box_handoffs"] = _load_verified_box_handoffs(conn)
+                except sqlite3.Error:
+                    # Missing optional handoff evidence cannot prove a clone.
+                    # Preserve direct durable Box ownership for legacy sources.
+                    pass
         conn.rollback()
     except sqlite3.Error as exc:
         raise StatisticsScopeError("paper_source_unavailable") from exc
