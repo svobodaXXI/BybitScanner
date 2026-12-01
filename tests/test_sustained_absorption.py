@@ -385,6 +385,115 @@ class L200WindowTests(unittest.TestCase):
         }}))
 
 
+    def impulse_entry_fixture(self, direction="LONG"):
+        from pathlib import Path
+        import tempfile
+        from terminal.domain.models import Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tests.test_box_plan_persistence import snapshot
+
+        candidate, detached, cursor, recent, window, now = self.recent_fixture()
+        receipt = join_box_recent_prints(candidate, detached, cursor, recent,
+                                         window=window, decision_ms=now)
+        self.assertIsNotNone(receipt)
+        data = snapshot()
+        if direction == "SHORT":
+            data["identity"]["direction"] = direction
+            data["anchors"] = {"a_price": "87.05501618122977", "b_price": "100"}
+            data["fibonacci"] = {"f1": "100", "f1618": "108", "f2618": "120.94498381877023"}
+            data["plan"].update(direction=direction, frozen_f1618="108",
+                limit_prices=["106", "106.8", "107.6", "108.4"],
+                stop_price="110.4", take_price="100.8")
+            data["plan"]["full_position"]["average_entry"] = "107.2"
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore.open(Path(directory) / "paper.sqlite3")
+            try:
+                source, _ = store.save_box_plan_only(snapshot=data, created_at_ms=3001)
+                record, _ = store.handoff_box_plan_to_robot(
+                    source.candidate_id, symbol=source.symbol,
+                    expected_snapshot_sha256=source.snapshot_sha256,
+                    approved_at_ms=candidate.approved_at_ms,
+                )
+            finally:
+                store.close()
+        metric = replace(receipt.absorption.observation, direction=direction)
+        receipt = replace(receipt, absorption=replace(
+            receipt.absorption, candidate_id=record.candidate_id,
+            state_revision=record.state_revision, snapshot_sha256=record.snapshot_sha256,
+            observation=metric,
+        ))
+        if direction == "SHORT":
+            receipt = replace(receipt, print_transition=replace(
+                receipt.print_transition, buy_wave_accelerating=False,
+                sell_wave_accelerating=True,
+            ))
+        def level(price):
+            return PriceLevel(Price(D(price)), Quantity(D("10")))
+        book = NormalizedOrderBook(
+            Symbol("BTCUSDT"),
+            (level("92.39" if direction == "LONG" else "107.6"),),
+            (level("92.4" if direction == "LONG" else "107.61"),),
+            BookHealth.READY, now, 1,
+        )
+        return record, source, receipt, book, now
+
+    def test_owner_approved_single_impulse_quote_reuses_box_stop_and_take(self):
+        from terminal.application.ikigai_box_first_grid import (
+            build_box_impulse_limit_intent, build_box_first_grid_specs,
+        )
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                record, source, receipt, book, now = self.impulse_entry_fixture(direction)
+                args = dict(quantity=D("2"), qty_step=D("0.1"),
+                            maximum_allowed_loss_usdt=D("10"),
+                            now_ms=now, max_book_age_ms=1000)
+                intent = build_box_impulse_limit_intent(record, source, receipt, book, **args)
+                self.assertIsNotNone(intent)
+                self.assertEqual(intent.order.slot, 1)
+                self.assertEqual(intent.order.quantity, D("2"))
+                self.assertEqual(intent.order.price, D("92.4" if direction == "LONG" else "107.6"))
+                self.assertEqual(intent.order.side.value, "Buy" if direction == "LONG" else "Sell")
+                self.assertEqual(intent.take_price, D("99.2" if direction == "LONG" else "100.8"))
+                self.assertGreaterEqual(intent.net_rr, D("2"))
+                self.assertEqual(intent.reserved_loss, D("5.6"))
+                self.assertNotIn(intent.order.order_id, {
+                    slot.order_id for slot in build_box_first_grid_specs(source, created_at_ms=now)
+                })
+                self.assertEqual(intent, build_box_impulse_limit_intent(
+                    record, source, receipt, book, **args))
+                self.assertLessEqual(intent.expires_at_ms, now + 1000)
+
+    def test_single_impulse_quote_rejects_stale_conflicting_or_unfunded_entry(self):
+        from terminal.application.ikigai_box_first_grid import build_box_impulse_limit_intent
+        from terminal.domain.models import Price
+        from terminal.market_data.models import BookHealth
+        record, source, receipt, book, now = self.impulse_entry_fixture()
+        args = dict(quantity=D("2"), qty_step=D("0.1"),
+                    maximum_allowed_loss_usdt=D("10"), now_ms=now, max_book_age_ms=1000)
+        def plan(candidate=record, evidence=receipt, quote=book, **overrides):
+            return build_box_impulse_limit_intent(
+                candidate, source, evidence, quote, **(args | overrides),
+            )
+        self.assertIsNone(plan(quantity=D("2.1")))
+        self.assertIsNone(plan(quantity=D("1.01")))
+        self.assertIsNone(plan(maximum_allowed_loss_usdt=D("5")))
+        self.assertIsNone(plan(maximum_allowed_loss_usdt=None))
+        self.assertIsNone(plan(now_ms=receipt.end_ms + 5001))
+        self.assertIsNone(plan(quote=replace(book, health=BookHealth.STALE)))
+        self.assertIsNone(plan(quote=replace(book, received_at_ms=now - 1001)))
+        self.assertIsNone(plan(quote=replace(book, asks=(
+            replace(book.asks[0], price=Price(D("94.01"))),))))
+        self.assertIsNone(plan(candidate=replace(record, state_revision=record.state_revision + 1)))
+        self.assertIsNone(plan(candidate=replace(record, robot_state={
+            **record.robot_state, "execution": {"entry_mode": "BOX_CATCHUP"},
+        })))
+        self.assertIsNone(plan(evidence=replace(receipt, print_transition=replace(
+            receipt.print_transition, buy_wave_accelerating=False))))
+        self.assertIsNone(plan(evidence=replace(receipt, absorption=replace(
+            receipt.absorption, observation=replace(
+                receipt.absorption.observation, adverse_quote_break=True)))))
+
 
 if __name__ == "__main__":
     unittest.main()
