@@ -775,3 +775,134 @@ def test_main_boot_registration_rejects_foreign_link(tmp_path):
     assert not any("enable" in call or "disable" in call for call in calls)
     assert link.resolve() == unrelated
     assert unrelated.read_text() == "owner-owned"
+
+
+def _policy_transition_fixture(tmp_path, monkeypatch):
+    from terminal.application import manual_main_policy as policy
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    policy_path = tmp_path / "manual-main-policy.json"
+    monkeypatch.setattr(policy, "POLICY_PATH", policy_path)
+    monkeypatch.setattr(gateway, "load_manual_main_policy",
+                        lambda: policy.load_manual_main_policy(uid=os.geteuid()))
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    base_run, base_open = params["run"], params["open_url"]
+    installed = params["unit_dir"] / gateway.UNIT
+    active = [True]
+    loaded = [gateway._main_policy()]
+    stop_ok = [True]
+
+    def runner(argv, **kwargs):
+        if argv[:2] == ["systemctl", "show"]:
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=0, stdout=(
+                "LoadState=loaded\n"
+                f"ActiveState={'active' if active[0] else 'inactive'}\n"
+                f"MainPID={'123' if active[0] else '0'}\n"
+                f"FragmentPath={installed}\nDropInPaths=\n"
+            ))
+        if argv == ["systemctl", "stop", gateway.UNIT]:
+            calls.append(tuple(argv))
+            if not stop_ok[0]:
+                return SimpleNamespace(returncode=1, stdout="")
+            active[0] = False
+            return SimpleNamespace(returncode=0, stdout="")
+        if argv == ["systemctl", "start", gateway.UNIT]:
+            calls.append(tuple(argv))
+            loaded[0] = gateway._main_policy()
+            active[0] = True
+            return SimpleNamespace(returncode=0, stdout="")
+        return base_run(argv, **kwargs)
+
+    def open_url(url, **kwargs):
+        if url == "http://127.0.0.1:8771/api/manual-main/health":
+            assert active[0]
+
+            class Health(_GatewayHealth):
+                def read(self, *_args):
+                    return json.dumps({
+                        "ok": True, "component": "manual_main_read",
+                        "trading_enabled": loaded[0][0],
+                        "policy_revision": policy.manual_main_policy_revision(loaded[0]),
+                    }).encode()
+
+            return Health()
+        return base_open(url, **kwargs)
+
+    params.update(run=runner, open_url=open_url, port_listening=lambda: active[0])
+    calls.clear()
+    return params, policy_path, calls, loaded, stop_ok
+
+
+def test_main_policy_transition_restores_exact_intent_without_touching_paper(tmp_path, monkeypatch):
+    params, path, calls, loaded, _ = _policy_transition_fixture(tmp_path, monkeypatch)
+    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
+    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125.50",
+                                      expected_revision=rev, **params).startswith("READY:")
+    assert loaded[0] == (True, Decimal("125.50"))
+    assert gateway._main_policy() == loaded[0]
+    assert path.stat().st_mode & 0o777 == 0o644
+    assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+    assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
+    rev = gateway.manual_main_policy_revision(loaded[0])
+    calls.clear()
+    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125.50",
+                                      expected_revision=rev, **params).startswith("READY:")
+    assert not any(call[1:2] in (("stop",), ("start",)) for call in calls)
+    assert gateway.set_gateway_policy("a" * 40, enabled=False, max_order_usdt=None,
+                                      expected_revision=rev, **params).startswith("READY:")
+    assert loaded[0] == (False, Decimal("125.50"))
+    assert gateway._main_policy() == loaded[0]
+    assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+    assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
+    assert not any("paper-backend" in " ".join(call) or "paper-start" in " ".join(call)
+                   or "enable" in call or "disable" in call for call in calls)
+
+
+def test_main_policy_transition_rejects_stale_revision_and_invalid_cap_before_stop(tmp_path, monkeypatch):
+    params, path, calls, _, _ = _policy_transition_fixture(tmp_path, monkeypatch)
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_policy_revision_conflict"):
+        gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+                                   expected_revision="stale", **params)
+    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
+    with pytest.raises(gateway.ManualMainPolicyError):
+        gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="0",
+                                   expected_revision=rev, **params)
+    assert not path.exists()
+    assert not any(call[1:2] in (("stop",), ("start",)) for call in calls)
+
+
+def test_main_policy_transition_unproven_stop_never_publishes_enable(tmp_path, monkeypatch):
+    params, path, calls, loaded, stop_ok = _policy_transition_fixture(tmp_path, monkeypatch)
+    stop_ok[0] = False
+    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="gateway_command_failed"):
+        gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+                                   expected_revision=rev, **params)
+    assert not path.exists()
+    assert loaded[0] == (False, Decimal("0"))
+    assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+    assert not any(call[1:2] == ("start",) for call in calls)
+
+
+def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
+    params, path, calls, loaded, _ = _policy_transition_fixture(tmp_path, monkeypatch)
+    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
+    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+                                      expected_revision=rev, **params).startswith("READY:")
+    rev = gateway.manual_main_policy_revision(loaded[0])
+    original_open = params["open_url"]
+
+    def unavailable(url, **kwargs):
+        if url.startswith("http://127.0.0.1:8081/"):
+            raise OSError("ingress unavailable")
+        return original_open(url, **kwargs)
+
+    params["open_url"] = unavailable
+    calls.clear()
+    result = gateway.set_gateway_policy("a" * 40, enabled=False, max_order_usdt=None,
+                                        expected_revision=rev, **params)
+    assert result.startswith("BLOCKED: MAIN policy disabled and worker stopped;")
+    assert gateway._main_policy() == (False, Decimal("125"))
+    assert not params["port_listening"]()
+    assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+    assert not any(call[1:2] == ("start",) for call in calls)
