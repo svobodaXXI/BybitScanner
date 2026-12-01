@@ -500,6 +500,15 @@ class HimsStopRefusalOwnerThreadCloseTests(HimsOwnerThreadFillTests):
 
 class BoxImpulseOwnerThreadLifecycleTests(unittest.TestCase):
     def test_real_paper_impulse_partial_fill_stop_cancel_and_take(self):
+        self._exercise_impulse_lifecycle(restart=False, exit_leg="TAKE")
+
+    def test_real_paper_impulse_restart_retires_old_entry_and_preserves_take(self):
+        self._exercise_impulse_lifecycle(restart=True, exit_leg="TAKE")
+
+    def test_real_paper_impulse_restart_preserves_stop_and_closes_exact_remainder(self):
+        self._exercise_impulse_lifecycle(restart=True, exit_leg="STOP")
+
+    def _exercise_impulse_lifecycle(self, *, restart, exit_leg):
         import tempfile
         from pathlib import Path
         from types import SimpleNamespace
@@ -581,9 +590,29 @@ class BoxImpulseOwnerThreadLifecycleTests(unittest.TestCase):
                 self.assertEqual(trade.entry_quantity, D("0.7"))
                 self.assertEqual(store.get_paper_limit(entry_id, account).filled_quantity, D("0.7"))
 
+                if restart:
+                    # Reopen the actual same SQLite file; do not inject a new
+                    # READY epoch, source pin, or simulated position/order.
+                    clock[0] += 1
+                    runtime.close()
+                    runtime = PaperRuntime(
+                        Path(directory) / "paper.sqlite3", book_provider=provider,
+                        instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                        box_impulse_paper_enabled=True,
+                    )
+                    store = runtime.store
+                    self.assertIsNone(runtime._box_impulse_source_current)
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
+                    self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
+                    # Even before wall-clock expiry a lost original pin cannot
+                    # fill the remaining entry after restart.
+                    self.assertLess(clock[0], intent["expires_at_ms"])
+                    event(2, "92.39", "92.4", "5")
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
+
                 clock[0] = intent["expires_at_ms"] + 1
                 runtime._box_impulse_source_current = lambda _: False
-                event(2, "92.39", "92.4", "5")
+                event(3, "92.39", "92.4", "5")
                 self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
                 runtime.robot_synchronize_pending_entries()
                 entry = store.get_paper_limit(entry_id, account)
@@ -597,10 +626,14 @@ class BoxImpulseOwnerThreadLifecycleTests(unittest.TestCase):
                 self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
 
                 clock[0] += 1
-                event(3, str(take), str(take + D("0.01")), "5")
+                if exit_leg == "TAKE":
+                    event(4, str(take), str(take + D("0.01")), "5")
+                else:
+                    actual_stop = store.get_protection_projection(key).stop_loss
+                    event(4, str(actual_stop - D("0.01")), str(actual_stop), "5")
                 self.assertEqual(store.get_position_projection(key).quantity.value, 0)
                 closed = store.get_robot_trade(trade.trade_id)
-                self.assertEqual(closed.exit_reason, "TAKE")
+                self.assertEqual(closed.exit_reason, exit_leg)
                 self.assertEqual(store.get_robot_candidate(record.candidate_id).status, "CLOSED")
                 self.assertEqual(store.load_active_paper_limits(account, symbol), ())
             finally:
