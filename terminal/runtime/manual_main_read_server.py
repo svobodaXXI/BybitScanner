@@ -20,8 +20,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from terminal.application.manual_main_accounts import ManualMainAccounts
 from terminal.application.manual_main_trading import (
-    ManualMainTrader, ManualMainTradeLedger, ManualMainTradeBlocked, enabled_from_environment,
+    ManualMainTrader, ManualMainTradeLedger, ManualMainTradeBlocked,
 )
+from terminal.application.manual_main_policy import ManualMainPolicyError, load_manual_main_policy
 from terminal.persistence.main_credential_store import create_main_credential_store
 from terminal.persistence.live_account_store import LiveAccountProjectionStore
 from terminal.persistence.mode_account_preference import ModeAccountPreferenceStore
@@ -293,7 +294,12 @@ def main() -> None:
         LiveAccountProjectionStore(state_dir / "main.snapshots.sqlite3", check_same_thread=False),
         terminal_preferences=ModeAccountPreferenceStore(state_dir / "terminal.preference.json"),
     )
-    enabled, ceiling = enabled_from_environment()
+    try:
+        enabled, ceiling = load_manual_main_policy()
+    except ManualMainPolicyError:
+        # Keep account reads available, but never inherit trading authority.
+        _LOG.error("MAIN_POLICY_INVALID: manual execution disabled")
+        enabled, ceiling = False, 0
     ledger = ManualMainTradeLedger(state_dir / "main.actions.sqlite3") if enabled and ceiling > 0 else None
     trader = ManualMainTrader(accounts, ledger, enabled=enabled, max_notional=ceiling) if ledger else None
     try:
