@@ -5622,7 +5622,7 @@ class PaperRuntime:
             "partial_command_id": intent["command_id"],
         }
         state["execution"] = execution
-        self.store.save_robot_candidate_state(
+        latched = self.store.save_robot_candidate_state(
             candidate.candidate_id, status="OPEN", robot_state=state,
             expected_revision=candidate.state_revision,
             updated_at_ms=max(candidate.updated_at_ms, int(time.time() * 1000)),
@@ -5632,6 +5632,37 @@ class PaperRuntime:
                 ClientActionId(action_id), candidate.symbol.value, proposed_stop,
             )
         )
+        # The existing action row also records no-op amendments. Preserve
+        # only the missing non-no-op owner outcome in the same candidate
+        # intent. Evidence failure must NEVER undo or replay an armed STOP.
+        # A crash between the action commit and this evidence CAS is UNKNOWN.
+        if (result.status is CommandResultStatus.COMPLETED
+                and result.reason_code == "amended"
+                and result.client_action_id == action_id):
+            try:
+                confirmed = self.store.get_protection_projection(key)
+                current = self.store.get_position_projection(key)
+                if (confirmed is not None and current is not None
+                        and confirmed.status == "confirmed_active"
+                        and confirmed.pending_command_id is None
+                        and confirmed.stop_loss == proposed_stop
+                        and confirmed.take_profit == projection.take_profit
+                        and confirmed.version == projection.version + 1
+                        and current == position):
+                    execution["wedge_be_stop_intent"]["applied"] = {
+                        "version": 1,
+                        "previous_stop": str(projection.stop_loss),
+                        "position_version": current.version,
+                        "protection_version": confirmed.version,
+                        "evidence_at_ms": confirmed.evidence_at_ms,
+                    }
+                    self.store.save_robot_candidate_state(
+                        candidate.candidate_id, status="OPEN", robot_state=state,
+                        expected_revision=latched.state_revision,
+                        updated_at_ms=max(latched.updated_at_ms, int(time.time() * 1000)),
+                    )
+            except Exception:
+                LOGGER.exception("Wedge BE outcome evidence unavailable")
         return CommandResult(
             action_id, result.status,
             "be_stop_amended" if result.status is CommandResultStatus.COMPLETED else "be_stop_unproven",
