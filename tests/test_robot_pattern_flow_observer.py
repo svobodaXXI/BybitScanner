@@ -850,6 +850,92 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_liquidation_companion_is_opt_in_bound_and_immutable(self):
+        from terminal.market_data.liquidation_observation import LiquidationObservation
+        from terminal.market_data.pattern_flow_observer import BOX_LIQUIDATION_PAPER_OPT_IN
+        from tests.test_sustained_absorption import L200WindowTests
+
+        for mode in ("off", "events", "silence", "uncovered", "changed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                record, detached, _, recent, window, now = L200WindowTests().recent_fixture()
+                start, end = window
+                ctx = _Context(detached["tape"])
+                requests, snapshots, releases = [], [], []
+                rest = _REST(recent, None, None)
+                legacy = Path(directory) / "box.json"
+                legacy.write_text(json.dumps({
+                    "schema": "PAPER_BOX_PASSIVE_L200_V1",
+                    "candidate_id": record.candidate_id,
+                }), encoding="utf-8")
+                original = legacy.read_bytes()
+                companion = legacy.with_name("box.liquidation.json")
+
+                def snapshot(context, lease, *, start_ms, decision_ms):
+                    self.assertIs(context, ctx)
+                    self.assertEqual((start_ms, decision_ms), window)
+                    snapshots.append(lease)
+                    if mode == "uncovered" or (mode == "changed" and len(snapshots) > 1):
+                        return None
+                    tape = LiquidationObservation(lease, start)
+                    if mode in ("events", "changed"):
+                        self.assertTrue(tape.observe(lease, {
+                            "topic": f"allLiquidation.{lease.symbol}",
+                            "type": "snapshot", "ts": start + 500,
+                            "data": [{"T": start + 400, "s": lease.symbol,
+                                      "S": "Buy", "v": "1", "p": "100"}],
+                        }, received_at_ms=start + 600))
+                    return tape.snapshot(lease, start_ms=start, decision_ms=end,
+                                         connected_through_ms=now)
+
+                hub = SimpleNamespace(
+                    list_contexts=lambda: (ctx,),
+                    private_passive_wedge_snapshot=lambda context: detached,
+                    promote_flow_research_book=lambda context, rolling: True,
+                    begin_passive_liquidation_capture=lambda context, lease: requests.append(lease),
+                    end_passive_liquidation_capture=lambda context, lease: releases.append(lease),
+                    private_liquidation_snapshot=snapshot,
+                )
+                with patch.dict(os.environ, {
+                    BOX_LIQUIDATION_PAPER_OPT_IN: "0" if mode == "off" else "1",
+                }):
+                    observer = PatternFlowObserver(
+                        hub, rest, Path(directory) / "paper.db", clock_ms=lambda: now,
+                        get_candidates=lambda: (record,), box_capture_path=legacy)
+                try:
+                    with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                               return_value=((record, 2),)):
+                        selected = observer._observe_selected_box(record, ctx)
+                        self.assertIsNotNone(selected)
+                        self.assertEqual(len(requests), 0 if mode == "off" else 1)
+                        self.assertIsNotNone(observer._advance_box_cursor(
+                            selected, detached, decision=now))
+                        self.assertTrue(observer.recent_once())
+                        self.assertIsNotNone(observer.get_box_recent(record))
+                        self.assertEqual(len(rest.requests), 1)
+                        self.assertEqual(legacy.read_bytes(), original)
+                        self.assertEqual(companion.exists(), mode in ("events", "silence"))
+                        if companion.exists():
+                            saved = json.loads(companion.read_text(encoding="utf-8"))
+                            self.assertEqual(saved["schema"], "PAPER_BOX_LIQUIDATION_JOIN_V1")
+                            self.assertEqual(saved["candidate_id"], record.candidate_id)
+                            self.assertEqual(saved["ready_epoch"], 2)
+                            self.assertEqual((saved["start_ms"], saved["end_ms"]), window)
+                            self.assertEqual(saved["decision_ms"], now)
+                            self.assertFalse(saved["source_complete"])
+                            self.assertFalse(saved["trading_authorized"])
+                            self.assertTrue(saved["book_bbo"])
+                            self.assertTrue(saved["prints"])
+                            evidence = saved["liquidation_window"]
+                            self.assertEqual(evidence["status"],
+                                "OBSERVED_EVENTS" if mode == "events" else "UNKNOWN")
+                            self.assertEqual(len(evidence["events"]), int(mode == "events"))
+                            self.assertIsNone(observer._box_capture_target(
+                                record, liquidation_join=True))
+                        observer._stop_box_liquidations()
+                        self.assertEqual(releases, requests)
+                finally:
+                    observer.close()
+
     def test_selected_box_joins_l200_even_without_legacy_direction_certificate(self):
         from tests.test_sustained_absorption import L200WindowTests
 
