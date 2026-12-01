@@ -18,6 +18,9 @@ import websocket
 
 from terminal.market_data.instrument_registry import InstrumentRegistry
 from terminal.market_data.impulse_observation import PublicTradeObservation
+from terminal.market_data.liquidation_observation import (
+    LiquidationLease, LiquidationSubscription,
+)
 from terminal.runtime.incident_telemetry import report_incident
 
 LOGGER = logging.getLogger(__name__)
@@ -207,7 +210,14 @@ class _FlowOnlyContext:
     pending_acks: dict[str, tuple[str, ...]] = field(default_factory=dict)
     subscription_acks: dict[str, dict] = field(default_factory=dict)
 
+    liquidation_lease: LiquidationLease | None = None
+    liquidation_subscription: LiquidationSubscription | None = None
+    liquidation_socket: object | None = field(default=None, repr=False)
+    liquidation_release_request: str | None = None
+
     def reset_receipts(self) -> None:
+        if self.liquidation_subscription is not None:
+            self.liquidation_subscription.invalidate("RECEIPTS_RESET")
         self.receipt_socket = None
         self.pending_acks.clear()
         self.subscription_acks.clear()
@@ -392,6 +402,7 @@ class MarketDataHub:
                                 }))
                         except Exception:
                             pass
+                    self._release_liquidation_subscription(former, "PROTECTED_PROMOTION")
                     former.book_frames.clear()
                     context.impulse_observation = former.impulse_observation
                     context.trades_subscription_state = former.trades_subscription_state
@@ -545,6 +556,106 @@ class MarketDataHub:
             return None
         return {"book": first, "trades": trades}
 
+    def _release_liquidation_subscription(self, context: _FlowOnlyContext,
+                                          reason: str) -> None:
+        """Caller holds hub lock; optional unsubscribe is isolated from other topics."""
+        subscription = context.liquidation_subscription
+        if subscription is None:
+            return
+        subscription.invalidate(reason)
+        if (self._ws is not None and context.liquidation_socket is self._ws
+                and context.liquidation_release_request is None):
+            request_id = "liq-release:" + uuid4().hex
+            # Reserve once even on ambiguous send failure: no blind retry.
+            context.liquidation_release_request = request_id
+            try:
+                with self._send_lock:
+                    self._ws.send(json.dumps({
+                        "op": "unsubscribe", "req_id": request_id,
+                        "args": [subscription.topic],
+                    }))
+            except Exception:
+                pass  # No optional failure may prevent existing lease cleanup.
+
+    def end_passive_liquidation_capture(
+        self, context: object, lease: LiquidationLease,
+    ) -> bool:
+        """End exactly one candidate tape, without releasing its book or trades.
+
+        Re-arm on the same passive context only after a positive unsubscribe
+        ACK for this request, or a new connection. No retry on rejection.
+        """
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.liquidation_lease != lease
+                    or context.liquidation_subscription is None):
+                return False
+            self._release_liquidation_subscription(context, "CANDIDATE_ENDED")
+            return True
+
+    def begin_passive_liquidation_capture(
+        self, context: object, lease: LiquidationLease,
+    ) -> bool:
+        """Explicit opt-in on an existing passive lease; True means request sent, not ACK.
+
+        No new symbol, connection, retry or trading permission. The caller
+        validates the durable candidate/revision before starting capture.
+        """
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or not isinstance(lease, LiquidationLease)
+                    or lease.symbol != context.symbol
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.symbol in self._contexts
+                    or self._ws is None or context.receipt_socket is not self._ws
+                    or self._stop.is_set()
+                    or context.liquidation_subscription is not None):
+                return False
+            tape = context.impulse_observation.snapshot()
+            ack = context.subscription_acks.get(f"publicTrade.{context.symbol}")
+            if (ack is None or ack["generation"] != lease.generation
+                    or tape["generation"] != lease.generation
+                    or tape["invalid_frames"] != 0):
+                return False
+            try:
+                subscription = LiquidationSubscription(
+                    lease, self._ws, int(time.time() * 1000))
+            except ValueError:
+                return False
+            context.liquidation_lease = lease
+            context.liquidation_subscription = subscription
+            context.liquidation_socket = self._ws
+            try:
+                with self._send_lock:
+                    self._ws.send(json.dumps(subscription.request_payload()))
+            except Exception:
+                subscription.invalidate("SEND_FAILED")
+                return False
+            return True
+
+    def private_liquidation_snapshot(
+        self, context: object, lease: LiquidationLease, *,
+        start_ms: int, decision_ms: int,
+    ) -> dict | None:
+        """Read-only receipt-time evidence, never an executable signal."""
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or self._ws is None or context.receipt_socket is not self._ws
+                    or context.liquidation_socket is not self._ws
+                    or context.liquidation_lease != lease
+                    or context.liquidation_subscription is None
+                    or self._stop.is_set()):
+                return None
+            tape = context.impulse_observation.snapshot()
+            if tape["generation"] != lease.generation or tape["invalid_frames"] != 0:
+                context.liquidation_subscription.invalidate("TRADE_SOURCE_CHANGED")
+                return None
+            return context.liquidation_subscription.snapshot(
+                lease, self._ws, start_ms=start_ms, decision_ms=decision_ms,
+                connected_through_ms=int(time.time() * 1000))
+
     def private_passive_wedge_snapshot(self, context: object) -> dict | None:
         """One atomic private passive capture; no order or completeness claim."""
         with self._lock:
@@ -583,6 +694,7 @@ class MarketDataHub:
                         }))
                 except Exception:
                     pass  # disconnect/reconnect still fences the source
+            self._release_liquidation_subscription(passive, "LEASE_RELEASED")
             return True
 
     def list_flow_contexts(self) -> tuple[SymbolContext | _FlowOnlyContext, ...]:
@@ -683,6 +795,8 @@ class MarketDataHub:
             if witness is not None:
                 witness.close()
         for context in passive:
+            if context.liquidation_subscription is not None:
+                context.liquidation_subscription.invalidate("HUB_CLOSED")
             context.impulse_observation.mark_gap()
         if ws is not None:
             try:
@@ -724,6 +838,11 @@ class MarketDataHub:
         context.trades_subscription_state = "SUBSCRIBING"
         context.trade_bootstrap_complete = False
         context.reset_receipts()
+        if context.liquidation_socket is not ws:
+            context.liquidation_subscription = None
+            context.liquidation_lease = None
+            context.liquidation_socket = None
+            context.liquidation_release_request = None
         if context.capture_book and context.research_book_only:
             # A rejected/failed research subscription must never degrade the
             # independently subscribed publicTrade or trigger a reconnect.
@@ -867,6 +986,16 @@ class MarketDataHub:
                 # passive ingress; the protected path is unchanged.
                 if flow is None or self._flow_only.get(symbol) is not flow:
                     return
+                if topic == f"allLiquidation.{flow.symbol}":
+                    if (flow.liquidation_subscription is not None
+                            and flow.liquidation_lease is not None
+                            and self._ws is not None
+                            and flow.receipt_socket is self._ws
+                            and flow.liquidation_socket is self._ws):
+                        flow.liquidation_subscription.observe(
+                            flow.liquidation_lease, self._ws, message,
+                            received_at_ms=int(time.time() * 1000))
+                    return
                 if flow.capture_book and topic == flow.book_topic:
                     frame_type = message.get("type")
                     if frame_type == "snapshot":
@@ -926,10 +1055,40 @@ class MarketDataHub:
             context.last_error = None
 
     def _apply_subscription_ack(self, message: dict) -> None:
+        if message.get("op") == "unsubscribe":
+            request_id = message.get("req_id")
+            if (not isinstance(request_id, str)
+                    or not request_id.startswith("liq-release:")
+                    or message.get("success") is not True):
+                return
+            with self._lock:
+                for flow in self._flow_only.values():
+                    if (flow.liquidation_release_request == request_id
+                            and self._ws is not None
+                            and flow.liquidation_socket is self._ws
+                            and flow.receipt_socket is self._ws):
+                        flow.liquidation_subscription = None
+                        flow.liquidation_lease = None
+                        flow.liquidation_socket = None
+                        flow.liquidation_release_request = None
+                        break
+            return
         if message.get("op") != "subscribe":
             return
         request_id = message.get("req_id")
         if not isinstance(request_id, str):
+            return
+        if request_id.startswith("liq:"):
+            with self._lock:
+                for flow in self._flow_only.values():
+                    if (flow.liquidation_subscription is not None
+                            and flow.liquidation_lease is not None
+                            and self._ws is not None
+                            and flow.receipt_socket is self._ws
+                            and flow.liquidation_socket is self._ws):
+                        flow.liquidation_subscription.acknowledge(
+                            flow.liquidation_lease, self._ws, message,
+                            received_at_ms=int(time.time() * 1000))
             return
         if request_id.startswith("f:"):
             with self._lock:
