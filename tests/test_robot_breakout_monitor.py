@@ -3077,6 +3077,101 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.monitor.tick()  # polls the now-resting LIMIT: matches first
         self.assertEqual(match_calls, [SYMBOL])
 
+    def _expire_x2_observation_candidate(self):
+        snapshot = _snapshot(apex_index=104)
+        snapshot["scanner_source_timeframe"] = "1"
+        snapshot["geometry"]["start_index"] = 90
+        self.store.create_robot_candidate(
+            candidate_id="x2-candidate", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=snapshot, approved_at_ms=1, updated_at_ms=1,
+        )
+        self.monitor.tick()
+        self.feed.push(SYMBOL, _candle_at(104, high=101, low=99, close=100))
+        self.monitor.tick()
+        record = self.store.get_robot_candidate("x2-candidate")
+        self.assertEqual(record.status, "EXPIRED")
+        self.assertEqual(record.robot_state["phase"], robot_state_machine.PHASE_EXPIRED_AT_APEX)
+        self.assertEqual(record.robot_state["wedge_monitoring"]["status"], "PENDING")
+        return record
+
+    @staticmethod
+    def _x2_observation_bar(index, *, high=101):
+        return {
+            **_candle_at(index, high=high, low=99, close=100),
+            "geometry_index": index, "closed": True, "timeframe": "1",
+        }
+
+    def test_x2_observes_new_expiry_without_order_owner_and_recovers_after_restart(self):
+        # A historical/legacy expiry is not retroactively made an observation.
+        self._create_candidate("old-candidate", apex_index=100, current_index=100)
+        self.monitor.tick()
+        legacy = self.store.get_robot_candidate("old-candidate")
+        self.assertNotIn("wedge_monitoring", legacy.robot_state)
+
+        record = self._expire_x2_observation_candidate()
+        self.assertEqual(self.store.load_robot_candidates_by_status(
+            ACCOUNT_ID, ("APPROVED", "OPEN"),
+        ), ())
+        fetch = Mock(return_value=tuple(
+            self._x2_observation_bar(i) for i in range(101, 105)
+        ))
+        self.monitor._get_wedge_observation_candles = fetch
+        self.assertEqual(self.monitor.tick(), ())  # ordinary order tick does not fetch
+        fetch.assert_not_called()
+        self.assertTrue(self.monitor._observe_one_expired_wedge())
+        pending = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(pending.status, "EXPIRED")
+        self.assertEqual(pending.robot_state["wedge_monitoring"]["last_proven_index"], 104)
+        self.assertEqual(pending.robot_state["wedge_monitoring"]["status"], "PENDING")
+
+        # A fresh monitor instance sees the same durable pending identity.
+        fetch.return_value = tuple(self._x2_observation_bar(
+            i, high=120 if i == 105 else 101,
+        ) for i in range(101, 107))
+        self.monitor.close()
+        self.monitor = RobotBreakoutMonitor(
+            lambda: SQLiteStore.open(self.db_path), ACCOUNT_ID,
+            get_closed_candle=self.feed, action_executor=self.executor,
+            tick_size_provider=lambda symbol: Decimal("0.1"), clock_ms=self.clock,
+            get_wedge_observation_candles=fetch,
+        )
+        self.assertTrue(self.monitor._observe_one_expired_wedge())
+        final = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(final.status, "EXPIRED")
+        self.assertEqual(final.robot_state["phase"], robot_state_machine.PHASE_EXPIRED_AT_APEX)
+        self.assertEqual(final.robot_state["geometry_cursor"], 104)
+        self.assertEqual(final.robot_state["wedge_monitoring"]["last_proven_index"], 105)
+        self.assertEqual(final.robot_state["wedge_monitoring"]["end_reason"], "WEDGE_POTENTIAL_REACHED")
+        self.assertEqual(final.robot_state["wedge_monitoring"]["status"], "COMPLETE")
+        self.assertEqual(final.snapshot_sha256, record.snapshot_sha256)
+        self.assertFalse(self.monitor._observe_one_expired_wedge())
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(self.store.get_robot_candidate("old-candidate"), legacy)
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.executor.cancel_calls, [])
+        self.assertEqual(self.executor.market_calls, [])
+        self.assertEqual(self.executor.protection_calls, [])
+
+    def test_x2_expired_observation_rejects_gaps_and_ends_only_after_x2(self):
+        record = self._expire_x2_observation_candidate()
+        fetch = Mock(return_value=(self._x2_observation_bar(102),))
+        self.monitor._get_wedge_observation_candles = fetch
+        self.assertFalse(self.monitor._observe_one_expired_wedge())
+        self.assertEqual(self.store.get_robot_candidate(record.candidate_id), record)
+        # START=90, APEX=104, X2=118. Equality is still live.
+        fetch.return_value = tuple(self._x2_observation_bar(i) for i in range(101, 119))
+        self.assertTrue(self.monitor._observe_one_expired_wedge())
+        pending = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(pending.robot_state["wedge_monitoring"]["last_proven_index"], 118)
+        self.assertEqual(pending.robot_state["wedge_monitoring"]["status"], "PENDING")
+        fetch.return_value = (self._x2_observation_bar(119),)
+        self.assertTrue(self.monitor._observe_one_expired_wedge())
+        final = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(final.status, "EXPIRED")
+        self.assertEqual(final.robot_state["wedge_monitoring"]["end_reason"], "WEDGE_X2_EXCEEDED")
+        self.assertEqual(self.executor.limit_calls, [])
+
     def test_candidate_expires_at_apex_without_submitting_a_limit(self):
         self._create_candidate(apex_index=100, current_index=100)
 
