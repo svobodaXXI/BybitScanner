@@ -1655,19 +1655,27 @@ def run_maintenance(target: str, *, root: Path = REPO, runner=subprocess.run,
                                  target=target)
 
 
-# These are the existing two independent PAPER opt-ins, not a new strategy
-# policy. Keep their defaults and owner revocation intact. Only prove the
-# already explicit configuration; never manufacture consent by writing env.
+# These are existing PAPER opt-ins, not a new strategy policy. Keep their
+# defaults and owner revocation intact. Only prove configuration; never
+# manufacture consent by writing env.
 _IMPULSE_PRESET_KEYS = (
     "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO",
     "BYBITSCANNER_ROBOT_IMPULSE_EARLY_PAPER_AUTO",
 )
 
 
+_BOX_CAPTURE = "BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER"
+_BOX_IMPULSE = "BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER"
+_BOX_LIQUIDATION = "BYBITSCANNER_BOX_LIQUIDATION_CAPTURE_PAPER"
+_WEDGE_REMAINDER = "BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO"
+_RELEASE_PRESET_KEYS = (*_IMPULSE_PRESET_KEYS, _BOX_CAPTURE, _BOX_IMPULSE,
+                        _BOX_LIQUIDATION, _WEDGE_REMAINDER)
+
+
 def _read_impulse_process_env(pid: int) -> dict[str, str]:
     # /proc contains secrets. Extract only this allowlist, never expose raw
     # environment bytes, runner stdout, or rejected values in a receipt.
-    keys = (*_IMPULSE_PRESET_KEYS, "BYBITSCANNER_BUILD_SHA")
+    keys = (*_RELEASE_PRESET_KEYS, "BYBITSCANNER_BUILD_SHA")
     allowed = {key.encode("ascii"): key for key in keys}
     result = {}
     for entry in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
@@ -1682,10 +1690,20 @@ def _read_impulse_process_env(pid: int) -> dict[str, str]:
 
 
 def _impulse_preset_configuration_blocker(env) -> str | None:
-    """Validate the existing two saved opt-ins without reading any process."""
+    """Validate saved opt-ins and their production wiring prerequisites."""
     expected = tuple(env.get(key, "0") for key in _IMPULSE_PRESET_KEYS)
     if any(value not in ("0", "1") for value in expected) or expected == ("0", "1"):
         return "BLOCKED: PAPER_impulse_preset_invalid; no automatic override"
+    if any(env.get(key, "0") not in ("0", "1") for key in _RELEASE_PRESET_KEYS):
+        return "BLOCKED: PAPER_impulse_preset_invalid; no automatic override"
+    flow, early = expected
+    capture = env.get(_BOX_CAPTURE, "0")
+    if ((env.get(_BOX_IMPULSE, "0") == "1"
+         or env.get(_BOX_LIQUIDATION, "0") == "1")
+            and (flow != "1" or capture != "1")):
+        return "BLOCKED: PAPER_impulse_preset_invalid; Box source prerequisites missing"
+    if env.get(_WEDGE_REMAINDER, "0") == "1" and (flow, early) != ("1", "1"):
+        return "BLOCKED: PAPER_impulse_preset_invalid; Wedge source prerequisites missing"
     return None
 
 
@@ -1696,12 +1714,12 @@ def _impulse_preset_blocker(env, target: str) -> str | None:
     rewrite it, enable an absent opt-in or restart a running owner for config.
     Older configurations with neither opt-in explicit retain prior semantics.
     """
-    if not any(key in env for key in _IMPULSE_PRESET_KEYS):
+    if not any(key in env for key in _RELEASE_PRESET_KEYS):
         return None
     invalid = _impulse_preset_configuration_blocker(env)
     if invalid is not None:
         return invalid
-    expected = tuple(env.get(key, "0") for key in _IMPULSE_PRESET_KEYS)
+    expected = tuple(env.get(key, "0") for key in _RELEASE_PRESET_KEYS)
     from tools.flat_paper_recovery_transition import (
         FlatRecoveryBlocked, _service_pid, _process_start_token,
         _has_exact_local_listener,
@@ -1716,7 +1734,7 @@ def _impulse_preset_blocker(env, target: str) -> str | None:
                 or not _has_exact_local_listener(pid)
                 or running.get("BYBITSCANNER_BUILD_SHA") != target):
             raise ValueError("PAPER_process_identity_changed")
-        actual = tuple(running.get(key, "0") for key in _IMPULSE_PRESET_KEYS)
+        actual = tuple(running.get(key, "0") for key in _RELEASE_PRESET_KEYS)
         if actual != expected:
             return "BLOCKED: PAPER_impulse_preset_not_loaded; preserve current Backend"
     except (FlatRecoveryBlocked, OSError, ValueError, subprocess.SubprocessError):
