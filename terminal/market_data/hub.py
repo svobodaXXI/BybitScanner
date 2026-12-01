@@ -199,6 +199,8 @@ class _FlowOnlyContext:
     capture_book: bool = False
     # Active trading leases must keep book ACKs independent on reconnect.
     research_book_only: bool = False
+    rolling_book: bool = False
+    book_epoch: int = 0
     book_frames: deque[tuple[int, dict]] = field(default_factory=lambda: deque(maxlen=1024))
     # Private diagnostics only; never consulted by execution readiness.
     receipt_socket: object | None = field(default=None, repr=False)
@@ -451,7 +453,7 @@ class MarketDataHub:
                     self._send_flow_only(ws, passive)
         return passive
 
-    def promote_flow_research_book(self, context: object) -> bool:
+    def promote_flow_research_book(self, context: object, *, rolling: bool = False) -> bool:
         """Add only L200 to an existing passive lease, never acquire a symbol."""
         with self._lock:
             if (not isinstance(context, _FlowOnlyContext)
@@ -459,7 +461,14 @@ class MarketDataHub:
                     or context.symbol in self._contexts or self._stop.is_set()):
                 return False
             if context.capture_book:
-                return context.research_book_only
+                if not context.research_book_only:
+                    return False
+                if context.rolling_book and not rolling and context.book_frames:
+                    if context.book_frames[0][1].get("type") != "snapshot":
+                        context.book_frames.clear()
+                        context.book_epoch += 1
+                context.rolling_book = rolling
+                return True
             if self._ws is None:
                 return False
             try:
@@ -468,6 +477,7 @@ class MarketDataHub:
                 return False
             context.book_frames.clear()
             context.research_book_only = True
+            context.rolling_book = rolling
             context.capture_book = True
             return True
 
@@ -548,7 +558,7 @@ class MarketDataHub:
             acks = {topic: dict(context.subscription_acks[topic]) for topic in topics
                     if topic in context.subscription_acks}
             return {"book_frames": tuple(context.book_frames), "tape": tape,
-                    "subscription_acks": acks}
+                    "subscription_acks": acks, "book_epoch": context.book_epoch}
 
     def release_flow_only(self, symbol: str) -> bool:
         """Release ONLY a passive topic; never unsubscribe protected books."""
@@ -861,11 +871,15 @@ class MarketDataHub:
                     frame_type = message.get("type")
                     if frame_type == "snapshot":
                         flow.book_frames.clear()
+                        flow.book_epoch += 1
                     elif frame_type != "delta" or not flow.book_frames:
                         return
-                    elif len(flow.book_frames) == flow.book_frames.maxlen:
+                    elif len(flow.book_frames) == flow.book_frames.maxlen and not flow.rolling_book:
                         flow.book_frames.clear()
+                        flow.book_epoch += 1
                         return
+                    # Only the selected Box cursor may consume a rolling raw
+                    # suffix. Archive-only leases still fail closed on overflow.
                     flow.book_frames.append((int(time.time() * 1000), message))
                     return
                 if topic == f"publicTrade.{flow.symbol}":
