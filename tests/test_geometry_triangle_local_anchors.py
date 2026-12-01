@@ -202,53 +202,180 @@ class TriangleImpulseLegTest(unittest.TestCase):
 
 
 class StructuralFirstWaveExtensionTest(unittest.TestCase):
-    def test_owner_first_wave_examples(self):
-        from geometry.triangle_boundaries import anchor_order_possible
-        from geometry.pair_metrics import first_wave_extension_valid
+    def _owner_case(self, mirror=False):
+        # Exact OHLC slice 104..198 of the frozen PIEVERSEUSDT M5
+        # editor review. Indices below are relative to that slice.
+        # Pivots were confirmed in the full 199-bar decision prefix.
+        values = [
+            [34352,34655,34026,34173],
+            [34173,35368,34173,34980],
+            [34980,35106,34605,34712],
+            [34712,34981,34644,34774],
+            [34774,34774,34219,34251],
+            [34251,34493,34234,34392],
+            [34392,34475,34067,34139],
+            [34139,34164,34031,34072],
+            [34072,34072,33736,33811],
+            [33811,34045,33693,33864],
+            [33864,33918,33755,33779],
+            [33779,33827,33284,33346],
+            [33346,33346,32615,32991],
+            [32991,33546,32795,32985],
+            [32985,33352,32863,33053],
+            [33053,33120,32278,32450],
+            [32450,32579,32149,32193],
+            [32193,32213,31299,31625],
+            [31625,32863,31602,32438],
+            [32438,33851,32352,33132],
+            [33132,33180,31905,32364],
+            [32364,33055,31902,32185],
+            [32185,32651,31884,31931],
+            [31931,32232,31580,31677],
+            [31677,32515,31635,31909],
+            [31909,32964,31892,32886],
+            [32886,32886,32076,32424],
+            [32424,33264,32276,33134],
+            [33134,34290,33047,33712],
+            [33712,34554,33533,34320],
+            [34320,34669,34027,34528],
+            [34528,34539,33704,33883],
+            [33883,34044,32940,33103],
+            [33103,33609,32556,32819],
+            [32819,33208,32687,32899],
+            [32899,33302,32602,32721],
+            [32721,32859,32450,32631],
+            [32631,32974,32484,32768],
+            [32768,32808,32346,32463],
+            [32463,32616,32078,32185],
+            [32185,33168,32185,33120],
+            [33120,33120,32525,32739],
+            [32739,32844,32363,32707],
+            [32707,32856,32496,32559],
+            [32559,32571,32162,32463],
+            [32463,32668,32311,32632],
+            [32632,32906,32464,32520],
+            [32520,32529,32273,32392],
+            [32392,32726,32353,32671],
+            [32671,32936,32596,32862],
+            [32862,33258,32784,33028],
+            [33028,33216,32578,32614],
+            [32614,32884,32556,32842],
+            [32842,32967,32725,32751],
+            [32751,33392,32676,33373],
+            [33373,34197,33278,34104],
+            [34104,34128,33498,33909],
+            [33909,34344,33863,34224],
+            [34224,34230,33756,33788],
+            [33788,33821,33084,33216],
+            [33216,33447,33075,33310],
+            [33310,33310,33017,33113],
+            [33113,33278,33024,33157],
+            [33157,33474,33120,33189],
+            [33189,33638,33107,33437],
+            [33437,33484,33239,33352],
+            [33352,33355,32896,32961],
+            [32961,33066,32901,32915],
+            [32915,32993,32202,32360],
+            [32360,33597,32337,33374],
+            [33374,33525,33269,33348],
+            [33348,33354,32983,33100],
+            [33100,33100,32783,32785],
+            [32785,32852,32447,32494],
+            [32494,32651,32482,32534],
+            [32534,32608,32277,32306],
+            [32306,32796,31825,32604],
+            [32604,32866,32473,32534],
+            [32534,32549,32267,32467],
+            [32467,32664,32330,32555],
+            [32555,32581,32335,32388],
+            [32388,32400,32195,32215],
+            [32215,32244,32024,32126],
+            [32126,32364,32125,32177],
+            [32177,32205,32025,32040],
+            [32040,32120,31965,31979],
+            [31979,32215,31940,32061],
+            [32061,32172,31956,32013],
+            [32013,32123,31924,31985],
+            [31985,32139,31932,32079],
+            [32079,32238,32040,32146],
+            [32146,32231,32087,32100],
+            [32100,32410,32076,32375],
+            [32375,32436,32109,32113],
+            [32113,32121,31668,31731],
+        ]
+        frame = pd.DataFrame(values, columns=["open", "high", "low", "close"]) / 10000
+        hs = [(105, 3.5368), (123, 3.3851), (134, 3.4669), (144, 3.3168),
+              (161, 3.4344), (168, 3.3638), (181, 3.2866)]
+        ls = [(104, 3.4026), (121, 3.1299), (127, 3.158), (143, 3.2078),
+              (156, 3.2556), (165, 3.3017), (172, 3.2202), (180, 3.1825),
+              (192, 3.1924)]
+        def points(pairs):
+            return [dict(index=i-104, price=p) for i, p in pairs]
+        def candidate(pairs):
+            from geometry.trendline import fit_anchor_trendline
+            pts = points(pairs)
+            return dict(line=fit_anchor_trendline(pts), points=pts)
+        if mirror:
+            # Price reflection gives a symmetric synthetic control.
+            frame = 7 - frame
+            frame[["high", "low"]] = frame[["low", "high"]].to_numpy()
+            reflect = lambda seq: [(i, 7-p) for i,p in seq]
+            return (frame, points(reflect(ls)), points(reflect(hs)),
+                    candidate(reflect([(121,3.1299),(192,3.1924)])),
+                    candidate(reflect([(134,3.4669),(161,3.4344)])))
+        return (frame, points(hs), points(ls),
+                candidate([(134,3.4669),(161,3.4344)]),
+                candidate([(121,3.1299),(192,3.1924)]))
 
-        # Exact confirmed filtered pivot prices from frozen owner-corrected
-        # PIEVERSEUSDT / PYTHUSDT 5m windows. These are pair-level fixtures,
-        # not claims of successful end-to-end Scanner replay.
-        cases = (
-            ("PIEVERSE", [(19, 3.7315), (105, 3.5368), (123, 3.3851),
-                          (134, 3.4669), (144, 3.3168), (161, 3.4344)],
-             [(104, 3.4026), (121, 3.1299), (127, 3.158), (143, 3.2078),
-              (192, 3.1924)], 121, 134, 161, 192),
-            ("PYTH", [(13, .04699), (63, .04487), (77, .04594), (84, .04573),
-                       (90, .04608), (97, .04543), (171, .04538)],
-             [(53, .04475), (64, .04423), (83, .0454), (102, .04462),
-              (150, .04463)], 64, 90, 171, 150),
-        )
-        for name, hs, ls, a, b, u2, l2 in cases:
-            for mirror in (False, True):
-                with self.subTest(symbol=name, mirror=mirror):
-                    def line(points, start, end):
-                        p, q = dict(points)[start], dict(points)[end]
-                        slope = (q-p)/(end-start)
-                        return dict(anchor_index=start, anchor_price=p,
-                                    slope=slope, intercept=p-slope*start,
-                                    structure_span=end-start)
-                    upper, lower = line(hs, b, u2), line(ls, a, l2)
-                    highs = [dict(index=i, price=p) for i, p in hs]
-                    lows = [dict(index=i, price=p) for i, p in ls]
-                    if mirror:
-                        # Price reflection preserves wave lengths and chronology.
-                        ceiling = 2*max(p for _, p in hs)
-                        def reflected(points):
-                            return [dict(index=p["index"], price=ceiling-p["price"])
-                                    for p in points]
-                        def reflected_line(value):
-                            return dict(value, anchor_price=ceiling-value["anchor_price"],
-                                        slope=-value["slope"], intercept=ceiling-value["intercept"])
-                        highs, lows = reflected(lows), reflected(highs)
-                        upper, lower = reflected_line(lower), reflected_line(upper)
-                    self.assertTrue(first_wave_extension_valid(upper, lower, highs, lows))
-                    self.assertTrue(anchor_order_possible(upper, lower, highs, lows))
-                    seq = calculate_pair_metrics({"line": upper}, {"line": lower},
-                        198, highs=highs, lows=lows)["anchor_sequence"]
-                    self.assertEqual(seq["expected_secondary_index"], b)
-                    self.assertTrue(seq["extended_first_wave"])
-                    self.assertTrue(seq["valid"], seq)
+    def test_owner_pieverse_contour_proof_and_mirror(self):
+        from geometry.triangle_boundaries import anchor_order_possible
+        for mirror in (False, True):
+            with self.subTest(mirror=mirror):
+                frame, highs, lows, upper, lower = self._owner_case(mirror)
+                self.assertTrue(anchor_order_possible(upper["line"], lower["line"],
+                                                      highs, lows))
+                def sequence(candles):
+                    return calculate_pair_metrics(upper, lower, 94, highs=highs,
+                        lows=lows, candles=candles)["anchor_sequence"]
+                seq = sequence(frame)
+                self.assertTrue(seq["extended_first_wave"], seq)
+                self.assertTrue(seq["extension_outer_contour_valid"], seq)
+                self.assertTrue(seq["valid"], seq)
+                self.assertFalse(sequence(None)["valid"])
+                # Post-END breakout candles cannot change this proof.
+                changed = frame.copy()
+                changed.loc[89:, ["open","high","low","close"]] *= 2
+                self.assertEqual(sequence(changed), seq)
+                # Independent later structural contact is mandatory.
+                h, l = highs, lows
+                if mirror:
+                    l = [p for p in lows if p["index"] <= 30]
+                else:
+                    h = [p for p in highs if p["index"] <= 30]
+                rejected = calculate_pair_metrics(upper, lower, 94, highs=h,
+                    lows=l, candles=frame)["anchor_sequence"]
+                self.assertFalse(rejected["valid"], rejected)
+                # The replacement boundary must itself enclose the episode.
+                changed = frame.copy()
+                changed.loc[57, "high"] += .1
+                self.assertFalse(sequence(changed)["valid"])
+
+    def test_expressive_wave_without_contour_witness_is_not_skipped(self):
+        from geometry.pair_metrics import first_wave_extension_valid
+        # An extension and contraction alone do not prove an enclosing
+        # replacement. The old draft accepted these pivot lists alone.
+        highs = [dict(index=i, price=p) for i,p in
+                 [(0, 120.),(20,108.),(40,110.),(55,109.)]]
+        lows = [dict(index=i, price=p) for i,p in
+                [(10,100.),(30,101.),(50,103.)]]
+        upper = dict(slope=-.1, intercept=114., anchor_index=40,
+                     anchor_price=110., structure_span=20)
+        lower = dict(slope=.05, intercept=99.5, anchor_index=10,
+                     anchor_price=100., structure_span=40)
+        self.assertTrue(first_wave_extension_valid(upper, lower, highs, lows))
+        seq = calculate_pair_metrics({"line":upper},{"line":lower},60,
+                                      highs=highs,lows=lows)["anchor_sequence"]
+        self.assertFalse(seq["valid"], seq)
 
     def test_kernel_later_lower_high_cannot_replace_earlier_outer_high(self):
         # Recovered KERNEL fixture: LOW108 -> HIGH164 skips higher contacts.
