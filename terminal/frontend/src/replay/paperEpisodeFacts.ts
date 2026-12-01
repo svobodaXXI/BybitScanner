@@ -113,6 +113,14 @@ export type PaperCampaignContext = {
   campaign_terminal_state: "PROVEN" | "UNPROVEN";
 };
 
+export type PaperBreakevenStop = {
+  action_id: string;
+  partial_execution_id: string;
+  occurred_at_ms: number;
+  previous_stop: string;
+  stop_price: string;
+};
+
 export type PaperEpisodeFacts = {
   schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1";
   namespace: "PAPER_READ_ONLY";
@@ -134,6 +142,7 @@ export type PaperEpisodeFacts = {
   box_plan_geometry?: PaperBoxPlanGeometry;
   geometry_revisions?: GeometryRevisionObservation[];
   campaign_context?: PaperCampaignContext;
+  robot_breakeven_stop?: PaperBreakevenStop;
 };
 
 export type PaperMarker = {
@@ -748,6 +757,27 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     if (valid) for (const [item, label] of labels) item.robot_exit_action = label;
   }
 
+  let breakeven: PaperBreakevenStop | undefined;
+  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop !== undefined) {
+    try {
+      const row = object(f.robot_breakeven_stop);
+      const actionId = id(row.action_id, "action_id");
+      const partialId = id(row.partial_execution_id, "partial_execution_id");
+      const stamp = time(row.occurred_at_ms, "occurred_at_ms");
+      const previousStop = decimal(row.previous_stop, "previous_stop", true);
+      const stopPrice = decimal(row.stop_price, "stop_price", true);
+      const partials = allocations.filter(a => a.execution_id === partialId &&
+        a.robot_exit_action === "WEDGE_PARTIAL");
+      if (/^robot-be-stop-[a-f0-9]{32}$/.test(actionId) && partials.length === 1
+          && stamp >= partials[0].occurred_at_ms && stamp <= closed
+          && (f.side === "LONG" ? Number(stopPrice) > Number(previousStop)
+                               : Number(stopPrice) < Number(previousStop))) {
+        breakeven = { action_id: actionId, partial_execution_id: partialId,
+          occurred_at_ms: stamp, previous_stop: previousStop, stop_price: stopPrice };
+      }
+    } catch { /* Missing or malformed optional proof never hides factual executions. */ }
+  }
+
   const d2 = f.setup_context !== undefined
     ? parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened) : undefined;
   let candidate = f.candidate_geometry !== undefined
@@ -786,6 +816,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     ...(boxPlan ? { box_plan_geometry: boxPlan } : {}),
     ...(revisions ? { geometry_revisions: revisions } : {}),
     ...(campaign ? { campaign_context: campaign } : {}),
+    ...(breakeven ? { robot_breakeven_stop: breakeven } : {}),
   };
 }
 
