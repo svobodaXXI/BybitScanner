@@ -70,6 +70,7 @@ export type PaperD2Context =
 export type PaperCandidateGeometry = {
   pattern: string;
   timeframe: string;
+  original_timeframe?: string;
   signal_time_ms: number;
   geometry: PaperOriginalGeometry;
 };
@@ -336,7 +337,7 @@ function parseD2Context(
 
 function parseCandidateGeometry(
   source: unknown, facts: Record<string, unknown>, opened: number,
-  d2: PaperD2Context | undefined,
+  d2: PaperD2Context | undefined, mirrorOriginal = false,
 ): PaperCandidateGeometry {
   const record = object(source);
   const proof = object(record.verified_signal);
@@ -352,6 +353,48 @@ function parseCandidateGeometry(
   const pattern = d2Text(proof.pattern, "pattern");
   const timeframe = d2Text(proof.source_timeframe, "source_timeframe");
   const signalTime = time(record.signal_time_ms, "signal_time_ms");
+  if (mirrorOriginal) {
+    const lineage = object(record.mirror_lineage);
+    const archive = object(record.geometry);
+    const frozen = object(archive.snapshot);
+    const origin = object(frozen.mirror_origin);
+    const levelId = d2Text(lineage.level_id, "mirror level");
+    const levelTf = d2Text(lineage.level_timeframe, "mirror level timeframe");
+    const entryTf = d2Text(lineage.entry_timeframe, "mirror entry timeframe");
+    const durations: Record<string, number> = {"1": 60_000, "5": 300_000,
+      "15": 900_000, "60": 3_600_000, "240": 14_400_000};
+    const confirmationOpen = time(lineage.confirmation_open_ms, "mirror confirmation open");
+    const confirmationClose = time(lineage.confirmation_close_ms, "mirror confirmation close");
+    const archiveId = d2Text(archive.signal_id, "mirror archive id");
+    if (pattern !== "MIRROR" ||
+        proof.evidence_scope !== "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE" ||
+        !/^[a-f0-9]{64}$/.test(String(lineage.candidate_snapshot_sha256)) ||
+        !/^lvl-[a-f0-9]{24}$/.test(levelId) ||
+        !/^mirror-origin:[a-f0-9]{24}$/.test(archiveId) || archiveId === candidate ||
+        !Object.hasOwn(durations, levelTf) || !Object.hasOwn(durations, entryTf) ||
+        ![entryTf, entryTf + "m"].includes(timeframe) ||
+        signalTime <= 0 || signalTime > confirmationOpen ||
+        confirmationClose - confirmationOpen !== durations[entryTf] ||
+        confirmationClose > opened ||
+        origin.level_id !== levelId || origin.retest_confirmed !== false ||
+        !["swing_zone", "pattern_boundary"].includes(String(origin.source)) ||
+        (origin.source === "swing_zone" ? origin.pattern !== null :
+          typeof origin.pattern !== "string" || !origin.pattern))
+      throw new Error("Не доказана связь оригинального уровня MIRROR со сделкой");
+    const geometry = parseOriginalGeometry(record.geometry, {
+      setup_id: archiveId, symbol: facts.symbol as string, timeframe: levelTf,
+    }, opened, "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE");
+    const bars = frozen.bars as unknown[];
+    const boundary = geometry.boundaries.find(b => b.boundary_id === levelId);
+    if (signalTime > geometry.sent_at_ms ||
+        time(object(bars[bars.length - 1]).open_time_ms, "mirror breakout candle") +
+          durations[levelTf] !== signalTime ||
+        !boundary || !["ray", "horizontal-ray"].includes(boundary.kind) ||
+        (origin.source === "swing_zone" && boundary.kind !== "horizontal-ray"))
+      throw new Error("Неверная геометрия исходного уровня MIRROR");
+    return { pattern, timeframe, original_timeframe: levelTf,
+      signal_time_ms: signalTime, geometry };
+  }
   const geometry = parseOriginalGeometry(record.geometry, {
     setup_id: candidate, symbol: facts.symbol as string, timeframe,
   }, opened, "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE");
@@ -682,8 +725,12 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
 
   const d2 = f.setup_context !== undefined
     ? parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened) : undefined;
-  const candidate = f.candidate_geometry !== undefined
+  let candidate = f.candidate_geometry !== undefined
     ? parseCandidateGeometry(f.candidate_geometry, f, opened, d2) : undefined;
+  if (!candidate && f.mirror_original_geometry !== undefined) {
+    try { candidate = parseCandidateGeometry(f.mirror_original_geometry, f, opened, d2, true); }
+    catch { /* Optional lineage cannot hide independently proven executions. */ }
+  }
   let boxPlan: PaperBoxPlanGeometry | undefined;
   if (f.box_plan_geometry !== undefined && !candidate) {
     try { boxPlan = parseBoxPlanGeometry(f.box_plan_geometry, f, opened, d2); }

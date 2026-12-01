@@ -677,3 +677,58 @@ describe("Exact campaign metadata is causal and optional", () => {
     expect(manual.campaign_context).toBeUndefined();
   });
 });
+
+
+describe("Exact MIRROR breakout archive with a different entry timeframe", () => {
+  const d2 = { status: "D2_STORE_ABSENT", source: "TRADING_DIARY_D2",
+    geometry_status: "NOT_EXPORTED", decision_scope: "D2_OBSERVATIONS_NOT_ROBOT_RUNTIME_LOG" };
+  const levelId = "lvl-" + "a".repeat(24);
+  const archiveId = "mirror-origin:" + "b".repeat(24);
+  const payload = {
+    verified_signal: {
+      trade_episode_id: source.trade_episode_id, source_revision: source.source_revision,
+      candidate_id: "entry-42", pattern: "MIRROR", source_timeframe: "1m",
+      status: "PROVEN", provenance: "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+      evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+    },
+    signal_time_ms: t + 300_000,
+    mirror_lineage: {
+      level_id: levelId, level_timeframe: "5", entry_timeframe: "1",
+      confirmation_open_ms: t + 360_000, confirmation_close_ms: t + 420_000,
+      candidate_snapshot_sha256: "c".repeat(64),
+    },
+    geometry: {
+      ...originalArchive, signal_id: archiveId,
+      linkage_basis: "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE",
+      snapshot: {
+        ...originalArchive.snapshot, signal_id: archiveId, timeframe: "5",
+        bars: [
+          {open_time_ms: t - 300_000, open: 100, high: 102, low: 98, close: 101},
+          {open_time_ms: t, open: 100, high: 102, low: 98, close: 101},
+        ],
+        mirror_origin: {level_id: levelId, source: "swing_zone", pattern: null, retest_confirmed: false},
+        boundaries: [{boundary_id: levelId, kind: "horizontal-ray",
+          anchors: [{bar_open_time_ms: t - 300_000, price: 99}]}],
+      },
+    },
+  };
+  it("preserves both timeframes and the immutable source anchors", () => {
+    const facts = parsePaperEpisodeFacts({...source, setup_context: d2, mirror_original_geometry: payload});
+    expect(facts.candidate_geometry?.geometry.signal_id).toBe(archiveId);
+    expect(facts.candidate_geometry?.geometry.boundaries).toEqual(payload.geometry.snapshot.boundaries);
+    expect(facts.candidate_geometry?.timeframe).toBe("1m");
+    expect(facts.candidate_geometry?.original_timeframe).toBe("5");
+  });
+  it("does not hide fills when optional MIRROR lineage conflicts", () => {
+    for (const bad of [
+      {...payload, verified_signal: {...payload.verified_signal, source_revision: 99}},
+      {...payload, mirror_lineage: {...payload.mirror_lineage, level_id: "lvl-" + "d".repeat(24)}},
+      {...payload, mirror_lineage: {...payload.mirror_lineage, entry_timeframe: "5"}},
+      {...payload, signal_time_ms: t + 300_001},
+    ]) {
+      const facts = parsePaperEpisodeFacts({...source, setup_context: d2, mirror_original_geometry: bad});
+      expect(facts.candidate_geometry).toBeUndefined();
+      expect(facts.execution_allocations).toHaveLength(2);
+    }
+  });
+});
