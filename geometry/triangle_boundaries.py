@@ -32,6 +32,7 @@ from .candidate import (
     build_candidate_lines
 )
 from .trendline import calculate_price
+from .pair_metrics import first_wave_extension_valid
 
 
 # Same pivot definition and noise filter the Scanner passes to Geometry
@@ -50,8 +51,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
     before the expensive pair evaluation.
 
     Same rule as pair_metrics.calculate_pair_metrics: the later anchor must
-    be the first confirmed opposite-side pivot after the earlier anchor;
-    equal anchor indices never form a valid sequence. A pair failing it can
+    be the first confirmed opposite-side pivot after the earlier anchor, or a
+    confirmed first-wave extension. Equal anchor indices never form a valid sequence. A pair failing it can
     never be admitted, so skipping it changes no result.
     """
 
@@ -76,7 +77,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
         )
     ]
 
-    return bool(following) and min(following) == secondary
+    return (bool(following) and min(following) == secondary
+            or first_wave_extension_valid(upper_line, lower_line, highs, lows))
 
 
 def _line_key(candidate):
