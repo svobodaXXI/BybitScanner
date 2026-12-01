@@ -55,6 +55,7 @@ class WedgeRuntimeObserver:
         self.tracks = {}
         self.epoch = None
         self.seeds = {}
+        self.coverage_states = {}
 
     def start(self):
         self.thread.start()
@@ -72,6 +73,14 @@ class WedgeRuntimeObserver:
         for candidate_id in tuple(self.tracks):
             self._drop(candidate_id)
         self.seeds.clear()
+        self.coverage_states.clear()
+
+    def _report_coverage(self, record, status):
+        key = record.candidate_id
+        state = (record.snapshot_sha256, status)
+        if self.coverage_states.get(key) != state:
+            self.coverage_states[key] = state
+            LOGGER.info("WEDGE_GEOMETRY_COVERAGE %s candidate=%s", status, key)
 
     def _sources(self):
         return {c.impulse_observation.symbol: c.impulse_observation
@@ -112,16 +121,27 @@ class WedgeRuntimeObserver:
         for key in tuple(self.seeds):
             if key not in active:
                 self.seeds.pop(key)
+        for key in tuple(self.coverage_states):
+            if key not in active:
+                self.coverage_states.pop(key)
         for key, r in active.items():
+            if key in self.tracks:
+                continue
             if len(self.tracks) >= MAX_TRACKS:
-                break
+                self._report_coverage(r, "CAPACITY_LIMIT")
+                continue
             source = sources.get(r.symbol.value)
-            if key in self.tracks or source is None or counts[r.symbol.value] != 1:
+            if source is None:
+                self._report_coverage(r, "NO_FLOW_CONTEXT")
+                continue
+            if counts[r.symbol.value] != 1:
+                self._report_coverage(r, "AMBIGUOUS_SYMBOL")
                 continue
             cached = self.seeds.get(key)
             if cached is None or cached[0] != r.snapshot_sha256:
                 seed = self.load_seed(r)
                 if seed is None:
+                    self._report_coverage(r, "SEED_UNAVAILABLE")
                     continue  # source archive may not have been published yet
                 self.seeds[key] = (r.snapshot_sha256, seed)
             else:
@@ -131,6 +151,9 @@ class WedgeRuntimeObserver:
                 identity = r.snapshot_sha256
                 track.allow_publish = lambda key=key, identity=identity, source=source, epoch=epoch: self._allowed(key, identity, source, epoch)
                 self.tracks[key] = (track, identity, epoch)
+                self._report_coverage(r, "ATTACHED")
+            else:
+                self._report_coverage(r, "PREFIX_OR_INBOX_UNAVAILABLE")
 
     def drain(self):
         for key, (track, _, _) in tuple(self.tracks.items()):

@@ -532,8 +532,6 @@ class WedgeControlAnchorTest(unittest.TestCase):
             self.assertTrue(source.observe({"topic":"publicTrade.TESTUSDT","data":[{
                 "s":"TESTUSDT","i":identity,"T":at,"S":"Sell","p":price,"v":"1","seq":at,
             }]}, received_at_ms=at+1))
-        push("before",179999,"90")
-        push("at",180000,"85")
         bars = pd.DataFrame(dict(open_time_ms=[60000,120000], open=[100.,95.],
                                  high=[101.,96.], low=[90.,85.], close=[95.,90.]))
         pivots = [dict(index=0,price=101.,known_at_ms=180000),
@@ -546,11 +544,34 @@ class WedgeControlAnchorTest(unittest.TestCase):
                                  snapshot_sha256="b"*64)
         state = [1,(record,)]
         # No subscribe API exists on this hub double.
-        hub = SimpleNamespace(list_flow_contexts=lambda: (SimpleNamespace(impulse_observation=source),))
+        contexts = []
+        hub = SimpleNamespace(list_flow_contexts=lambda: tuple(contexts))
         with TemporaryDirectory() as directory:
             observer = WedgeRuntimeObserver(hub,Path(directory)/"paper.sqlite3",
                 read_records=lambda candidate_id=None: tuple(state),load_seed=lambda r: seed)
-            observer.sync()
+            logger = "geometry.wedge_runtime_observer"
+            with self.assertLogs(logger, level="INFO") as missing:
+                observer.sync()
+            self.assertIn("WEDGE_GEOMETRY_COVERAGE NO_FLOW_CONTEXT candidate=seed", missing.output[0])
+            self.assertEqual(observer.tracks, {})
+            with self.assertNoLogs(logger, level="INFO"):
+                observer.sync()
+
+            contexts.append(SimpleNamespace(impulse_observation=source))
+            with self.assertLogs(logger, level="INFO") as unavailable:
+                observer.sync()
+            self.assertIn("WEDGE_GEOMETRY_COVERAGE PREFIX_OR_INBOX_UNAVAILABLE candidate=seed", unavailable.output[0])
+            self.assertEqual(observer.tracks, {})
+            with self.assertNoLogs(logger, level="INFO"):
+                observer.sync()
+
+            push("before",179999,"90")
+            push("at",180000,"85")
+            with self.assertLogs(logger, level="INFO") as attached:
+                observer.sync()
+            self.assertIn("WEDGE_GEOMETRY_COVERAGE ATTACHED candidate=seed", attached.output[0])
+            with self.assertNoLogs(logger, level="INFO"):
+                observer.sync()
             track = observer.tracks["seed"][0]
             self.assertTrue(track.allow_publish())
             observer.drain()
@@ -561,5 +582,6 @@ class WedgeControlAnchorTest(unittest.TestCase):
             self.assertFalse(track.allow_publish())
             observer.sync()
             self.assertEqual(observer.tracks,{})
+            self.assertEqual(observer.coverage_states,{})
             self.assertFalse(source.print_inbox_current(track.inbox,track.generation,track.invalid_frames))
             observer.close()
