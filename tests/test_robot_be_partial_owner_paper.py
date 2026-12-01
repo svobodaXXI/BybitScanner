@@ -197,18 +197,24 @@ def _assert_partial_then_close_all(case, direction, *, book, split=False):
         case.assertGreater(len(fills), 3)
     else:
         case.assertEqual(len(fills), 3)
-    case.assertEqual(sum((f.quantity.value for f in fills[1:]), Decimal(0)), trade.entry_quantity)
-    case.assertEqual(sum((f.quantity.value for f in fills[2:]), Decimal(0)), position.quantity.value)
+    # Equal PAPER millisecond timestamps are sorted by exec_id, not by
+    # causal order. Identify new residual executions by immutable keys.
+    previous_keys = {f.dedup_key for f in before}
+    case.assertTrue(previous_keys <= {f.dedup_key for f in fills})
+    residual = tuple(f for f in fills if f.dedup_key not in previous_keys)
+    exits = (before[1], *residual)
+    case.assertEqual(sum((f.quantity.value for f in exits), Decimal(0)), trade.entry_quantity)
+    case.assertEqual(sum((f.quantity.value for f in residual), Decimal(0)), position.quantity.value)
     sign = Decimal(1) if direction == "LONG" else Decimal(-1)
     gross = sum((sign * f.quantity.value * (f.price.value - trade.average_entry)
-                 for f in fills[1:]), Decimal(0))
+                 for f in exits), Decimal(0))
     fees = sum((f.fee for f in fills), Decimal(0))
     case.assertEqual(final.realized_pnl_usdt, gross)
     case.assertEqual(final.fees_costs_usdt, fees)
     case.assertEqual(final.realized_pnl_pct,
                      (gross - fees) / (trade.entry_quantity * trade.average_entry) * 100)
     case.assertEqual(final.exit_price,
-                     sum((f.quantity.value * f.price.value for f in fills[1:]), Decimal(0))
+                     sum((f.quantity.value * f.price.value for f in exits), Decimal(0))
                      / trade.entry_quantity)
     case.assertEqual(runtime.store.get_position_projection(case.key).side.value, "Flat")
     runtime.robot_close_all(request, evidence=evidence)
@@ -920,6 +926,30 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self, "LONG", book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
             split=True,
         )
+
+    def test_unknown_residual_close_chunk_never_redispatches(self):
+        from unittest.mock import patch
+        from terminal.api.models import ClientActionId, CloseAllCommandRequest, CommandResult
+
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        before = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        position = self.runtime.store.get_position_projection(self.key)
+        request = CloseAllCommandRequest(ClientActionId("unknown-residual-close"))
+        unknown = CommandResult("unknown-residual", CommandResultStatus.UNKNOWN, "unknown",
+                                "unconfirmed", None, True)
+        with patch.object(self.runtime._robot_api, "full_close", return_value=unknown) as send:
+            result = self.runtime.robot_close_all(request)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(result.results[0].status, CommandResultStatus.UNKNOWN)
+        with patch.object(self.runtime._robot_api, "full_close",
+                          side_effect=AssertionError("latched residual replay")) as send:
+            result = self.runtime.robot_close_all(request)
+            self.assertEqual(send.call_count, 0)
+            self.assertEqual(result.results[0].reason_code, "robot_close_work_inflight")
+        self.assertEqual(self.runtime.store.load_executions_for_symbol(self.account, self.symbol), before)
+        self.assertEqual(self.runtime.store.get_position_projection(self.key), position)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protection)
 
     def test_unknown_partial_blocks_manual_close_all_before_dispatch(self):
         from unittest.mock import patch
