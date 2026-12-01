@@ -80,6 +80,7 @@ from terminal.application.robot_admission import active_robot_owner_candidate_id
 from terminal.application.mirror_liquidity_observer import first_fill_receipt, prefill_classification
 from terminal.application.robot_manual_close_proof import (
     manual_close_intent_links, prove_robot_manual_close,
+    attest_wedge_manual_close_partial, load_proven_residual_market_fill,
     build_catapult_intent, prove_robot_catapult_close, robot_owned_entry_fees,
 )
 from terminal.application.paper_close_all_report import (
@@ -4687,6 +4688,11 @@ class PaperRuntime:
             raise RuntimeError("BE persisted execution is invalid")
         if "wedge_catapult_intent" in execution:
             return self._robot_recover_catapult(record)
+        if "robot_close_all_manual_intent" in execution:
+            return CommandResult(
+                "be-manual-close-" + candidate_id, CommandResultStatus.UNKNOWN,
+                "be_manual_close_latched", "Manual close requires reconciliation", None, True,
+            )
         if "wedge_be_partial_intent" in execution:
             intent = execution["wedge_be_partial_intent"]
             if not isinstance(intent, Mapping):
@@ -4793,6 +4799,11 @@ class PaperRuntime:
         execution = dict(candidate.robot_state.get("execution") or {})
         if "wedge_catapult_intent" in execution:
             return self._robot_recover_catapult(candidate)
+        if "robot_close_all_manual_intent" in execution:
+            return CommandResult(
+                "be-manual-close-" + candidate_id, CommandResultStatus.UNKNOWN,
+                "be_manual_close_latched", "Manual close requires reconciliation", None, True,
+            )
         if "wedge_be_partial_intent" in execution:
             return CommandResult(
                 "be-latched-" + candidate.candidate_id,
@@ -5375,6 +5386,73 @@ class PaperRuntime:
             None, result.status is not CommandResultStatus.COMPLETED,
         )
 
+    def _robot_wedge_manual_close_progress(self, candidate, trade) -> int:
+        """Prove the exact remaining lot and every prior settled close chunk.
+
+        An unresolved partial or latched residual chunk is never resent.
+        This read-only proof is used before the first or next owner chunk.
+        """
+        execution = candidate.robot_state["execution"]
+        partial = execution["wedge_be_partial_intent"]
+        prior, facts = attest_wedge_manual_close_partial(self.store, trade, candidate)
+        intent = execution.get("robot_close_all_manual_intent")
+        chunks = []
+        if intent is not None:
+            if (
+                not isinstance(intent, Mapping)
+                or intent.get("trade_id") != trade.trade_id
+                or intent.get("candidate_id") != candidate.candidate_id
+                or intent.get("symbol") != trade.symbol.value
+                or intent.get("entry_quantity") != str(trade.entry_quantity)
+                or intent.get("entry_position_version") != trade.entry_position_version
+                or intent.get("partial_command_id") != partial["command_id"]
+                or not isinstance(intent.get("chunks"), list)
+                or not intent["chunks"] or intent.get("order_link_id") is not None
+            ):
+                raise RuntimeError("Robot residual close intent unproven")
+            chunks = intent["chunks"]
+        fills = tuple(load_proven_residual_market_fill(self.store, trade, c) for c in chunks)
+        if (len({f.dedup_key for f in (prior, *fills)}) != 1 + len(fills)
+                or any(b.exchange_timestamp_ms < a.exchange_timestamp_ms
+                       for a, b in zip((prior, *fills), fills))):
+            raise RuntimeError("Robot residual close chunk lineage conflicts")
+        key = PositionKey(trade.trading_account_id, Category.LINEAR, trade.symbol, 0)
+        position = self.store.get_position_projection(key)
+        protection = self.store.get_protection_projection(key)
+        remaining = facts.remaining_quantity - sum((f.quantity.value for f in fills), Decimal(0))
+        side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
+        if (
+            remaining <= 0 or position is None or position.side is not side
+            or position.sync_state not in ("synced", "synchronized")
+            or position.quantity.value != remaining
+            or position.version != trade.entry_position_version + 1 + len(fills)
+            or position.average_entry is None or position.average_entry.value != trade.average_entry
+            or position.updated_at_ms != (fills[-1] if fills else prior).exchange_timestamp_ms
+        ):
+            raise RuntimeError("Robot residual close position lineage unproven")
+        tick_size = self._instrument_provider(trade.symbol.value).tick_size
+        if not chunks:
+            prove_wedge_partial_remainder(self.store, trade, position, protection, tick_size=tick_size)
+        else:
+            expected_stop, expected_take = wedge_expected_protection_prices(trade, tick_size=tick_size)
+            stop_intent = execution.get("wedge_be_stop_intent")
+            if stop_intent is not None:
+                if (not isinstance(stop_intent, Mapping)
+                        or stop_intent.get("partial_command_id") != partial["command_id"]):
+                    raise RuntimeError("Robot residual close STOP intent unproven")
+                expected_stop = Decimal(str(stop_intent["stop_price"]))
+            if (
+                protection is None or protection.status != "confirmed_active"
+                or protection.pending_command_id is not None
+                or protection.stop_loss != expected_stop or protection.take_profit != expected_take
+                or self.store.load_active_paper_limits(trade.trading_account_id, trade.symbol)
+                or self.store.load_unresolved_paper_protection_obligations(trade.trading_account_id)
+                or any(c.trading_account_id == trade.trading_account_id and c.symbol == trade.symbol
+                       for c in self.store.load_unfinished_commands())
+            ):
+                raise RuntimeError("Robot residual close protection unproven")
+        return len(chunks)
+
     def _robot_prepare_manual_close(
         self, candidate, request: FullCloseCommandRequest,
         identity: CommandIdentityCandidate, *, chunk_index: int = 0,
@@ -5416,6 +5494,12 @@ class PaperRuntime:
         # manual close identity while its exact command/fill is unresolved.
         if "wedge_catapult_intent" in execution:
             raise RuntimeError("Robot catapult close requires reconciliation")
+        partial = execution.get("wedge_be_partial_intent")
+        partial_binding = {}
+        if "wedge_be_partial_intent" in execution:
+            if self._robot_wedge_manual_close_progress(fresh, trade) != chunk_index:
+                raise RuntimeError("Robot residual close may not replay an existing chunk")
+            partial_binding = {"partial_command_id": partial["command_id"]}
         intent = execution.get("robot_close_all_manual_intent")
         if isinstance(intent, Mapping):
             if (
@@ -5468,6 +5552,7 @@ class PaperRuntime:
                 "symbol": trade.symbol.value,
                 "entry_quantity": str(trade.entry_quantity),
                 "entry_position_version": trade.entry_position_version,
+                **partial_binding,
                 "chunks": [*chunks, {
                     "client_action_id": request.client_action_id.value,
                     "command_id": identity.command_id.value,
@@ -5494,8 +5579,8 @@ class PaperRuntime:
         )
         if (
             side is None or position is None or position.side is not side
-            or position.quantity.value != trade.entry_quantity
-            or position.version != trade.entry_position_version
+            or (not partial_binding and (position.quantity.value != trade.entry_quantity
+                                        or position.version != trade.entry_position_version))
         ):
             raise RuntimeError("Robot manual close position attestation differs from trade")
         execution["robot_close_all_manual_intent"] = {
@@ -5504,6 +5589,7 @@ class PaperRuntime:
             "symbol": trade.symbol.value,
             "entry_quantity": str(trade.entry_quantity),
             "entry_position_version": trade.entry_position_version,
+            **partial_binding,
             "chunks": [{
                 "client_action_id": request.client_action_id.value,
                 "command_id": identity.command_id.value,
@@ -5633,7 +5719,7 @@ class PaperRuntime:
         )
         proof = prove_robot_manual_close(
             trade=trade, candidate=fresh, position=position,
-            fills=fills, entry_fees=entry_fees,
+            fills=fills, entry_fees=entry_fees, store=self.store,
         )
         if proof is None:
             return False
@@ -5732,6 +5818,7 @@ class PaperRuntime:
         # dispatch, rather than pretending the whole campaign is atomic.
         # These existing owner-store reads do not cancel or mutate any order.
         conflicting_work_symbols: set[str] = set()
+        residual_progress: dict[str, int] = {}
         if candidate_symbols and not unproven_owner_symbols:
             try:
                 active_entries = self.store.load_active_robot_entry_orders(self._account_id)
@@ -5754,6 +5841,17 @@ class PaperRuntime:
                     ):
                         conflicting_work_symbols.add(symbol.value)
                         continue
+                    candidate = next(item for item in open_candidates if item.symbol == symbol)
+                    execution = (candidate.robot_state or {}).get("execution") or {}
+                    if "wedge_be_partial_intent" in execution:
+                        try:
+                            trade = self.store.get_open_robot_trade_for_symbol(self._paper_account_id, symbol)
+                            if trade is None or trade.candidate_id != candidate.candidate_id:
+                                raise RuntimeError("Robot residual close trade unproven")
+                            residual_progress[symbol.value] = self._robot_wedge_manual_close_progress(candidate, trade)
+                        except Exception:
+                            conflicting_work_symbols.add(symbol.value)
+                            continue
                     # Historical/Box entry LIMITs may predate robot_entry_orders.
                     # The runtime's existing linked-entry lookup identifies
                     # their ownership; unrelated manual and Box EXIT limits
@@ -5830,16 +5928,21 @@ class PaperRuntime:
                     first_quantity = (first_quantity // step) * step
                     if first_quantity <= 0:
                         raise RuntimeError("Robot close chunk below quantity step")
-                    order_link_id = f"tw_{digest}{sum(bytes.fromhex(digest)) & 0xF:x}"
+                    first_index = residual_progress.get(symbol, 0)
+                    first_digest = digest if first_index == 0 else hashlib.sha256(
+                        f"{request.client_action_id.value}\0{symbol}\0chunk{first_index}".encode("utf-8")
+                    ).hexdigest()[:32]
+                    first_command_id = f"cmd_{digest}" if first_index == 0 else f"cmd_{digest}_{first_index}"
+                    order_link_id = f"tw_{first_digest}{sum(bytes.fromhex(first_digest)) & 0xF:x}"
                     manual_request, manual_identity = self._robot_prepare_manual_close(
                         candidate,
                         FullCloseCommandRequest(
                             client_action_id, symbol, quantity=first_quantity,
                         ),
                         CommandIdentityCandidate(
-                            CommandId(f"cmd_{digest}"), order_link_id,
+                            CommandId(first_command_id), order_link_id,
                         ),
-                        chunk_index=0,
+                        chunk_index=first_index,
                     )
                     if self._robot_finalize_manual_close(candidate):
                         # A previous HTTP delivery filled every chunk of this
@@ -5874,7 +5977,7 @@ class PaperRuntime:
                             position_key = PositionKey(
                                 self._account_id, Category.LINEAR, candidate.symbol, 0,
                             )
-                            chunk_index = 1
+                            chunk_index = first_index + 1
                             # Bounded defensively; a real sequence is a handful
                             # of chunks at most (position / instrument maximum).
                             while chunk_index < 1000:
