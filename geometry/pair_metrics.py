@@ -346,7 +346,9 @@ def _countertrend_start_witness(side, a, pa, b, pb, same, opposite, candles, cur
     if c is None:
         return None
     d = next(((i,p) for i,p in op if i > c[0]), None)
-    if d is None or not abs(d[1]-c[1]) < abs(c[1]-pb):
+    if (d is None or not sign * (c[1]-pb) > 0
+            or not sign * (c[1]-d[1]) > 0
+            or not abs(d[1]-c[1]) < abs(c[1]-pb)):
         return None
     _, dominates = _triangle_impulse_leg(other, b, pb, c[1], opposite, same)
     if not dominates:
