@@ -55,10 +55,13 @@ from terminal.api.models import (
 from terminal.application.command_identity import (
     CommandIdentityCandidate, robot_emergency_close_identity,
 )
-from terminal.application.ikigai_box_first_grid import build_box_first_grid_specs
+from terminal.application.ikigai_box_first_grid import (
+    BOX_IMPULSE_LIMIT_MODE, build_box_first_grid_specs,
+)
 from terminal.application.ikigai_box_catchup import (
     build_box_emergency_close_market_plan,
     build_box_exit_specs,
+    build_box_impulse_exit_spec,
     build_box_market_ownership_specs,
     build_box_market_plans,
     classify_box_catchup_slots,
@@ -1934,7 +1937,29 @@ class RobotBreakoutMonitor:
         self._record_box_first_fill_protection(record, plan, proof, now_ms)
 
         mirror_execution = record.robot_state.get("execution") or {}
-        if mirror.retest_exit_requested(mirror_execution):
+        if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+            # One genuine ENTRY slot. STOP has already been established
+            # above; never size the TAKE from unfilled grid quantities.
+            owners = self._store().load_box_order_ownership(source.candidate_id)
+            entries = tuple(owner for owner in owners if owner.role == "ENTRY")
+            if len(entries) != 1 or entries[0].slot != 1:
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_OWNERSHIP_CONFLICT")
+                return False
+            entry_order = self._store().get_paper_limit(
+                entries[0].order_id.value, self._account_id,
+            )
+            if entry_order is None:
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_ORDER_MISSING")
+                return False
+            try:
+                spec = build_box_impulse_exit_spec(
+                    source, proof, entry_order, created_at_ms=now_ms,
+                )
+            except (ValueError, TypeError, AttributeError, ArithmeticError):
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_TAKE_QUANTITY_UNPROVEN")
+                return False
+            exit_specs = () if spec is None else (spec,)
+        elif mirror.retest_exit_requested(mirror_execution):
             exit_specs = ()                         # the MIRROR remainder close owns the exit now
         elif mirror.is_attached(mirror_execution):
             exit_specs = mirror.partial_exit_specs(
