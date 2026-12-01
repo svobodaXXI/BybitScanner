@@ -16,7 +16,7 @@ from terminal.domain.models import OrderId, OrderSide, Symbol
 from terminal.persistence.sqlite_store import SQLiteStore
 from terminal.persistence.schema import (
     SCHEMA_STATEMENTS, SCHEMA_V25_MIGRATION_STATEMENTS,
-    SCHEMA_V26_MIGRATION_STATEMENTS, SCHEMA_VERSION,
+    SCHEMA_V26_MIGRATION_STATEMENTS, SCHEMA_V27_MIGRATION_STATEMENTS, SCHEMA_VERSION,
 )
 from tests.test_robot_autopilot_shadow import _Db, _wedge, _l_shape, ACCOUNT
 
@@ -465,7 +465,7 @@ class PortfolioTests(unittest.TestCase):
     def test_v24_additive_migration_preserves_rows_and_immutable_triggers(self):
         path = self.root / 'legacy.sqlite3'
         connection = sqlite3.connect(path)
-        for statement in SCHEMA_STATEMENTS[:-(len(SCHEMA_V25_MIGRATION_STATEMENTS) + len(SCHEMA_V26_MIGRATION_STATEMENTS))]:
+        for statement in SCHEMA_STATEMENTS[:-(len(SCHEMA_V25_MIGRATION_STATEMENTS) + len(SCHEMA_V26_MIGRATION_STATEMENTS) + len(SCHEMA_V27_MIGRATION_STATEMENTS))]:
             connection.execute(statement)
         connection.execute("PRAGMA user_version=24")
         connection.execute("INSERT INTO robot_autopilot_state VALUES ('paper','SHADOW',NULL,1,1)")
