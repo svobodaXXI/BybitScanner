@@ -496,7 +496,12 @@ class PatternFlowObserver:
                             # Optional L2 failure must not block trading flow.
                             pass
                 if not self._capture_only:
-                    return self._observe_selected_box(chosen, context)
+                    selected = self._observe_selected_box(chosen, context)
+                    if selected is None and getattr(context, "rolling_book", False):
+                        # A same-symbol non-Box host cannot inherit this
+                        # optional rolling mode; do not subscribe a new topic.
+                        self._hub.promote_flow_research_book(context)
+                    return selected
         return None
 
     def _box_capture_target(self, record) -> Path | None:
