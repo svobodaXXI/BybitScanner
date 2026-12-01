@@ -47,7 +47,8 @@ from terminal.application.robot_autopilot_shadow import (
 from terminal.application.wedge_source_terminal_producer import WedgeTerminalProducerWorker
 from mirror_retest_robot import build_runtime_policy as build_mirror_robot_policy
 from terminal.application.robot_breakout_monitor import (
-    DEFAULT_TICK_INTERVAL_S, EmergencyClosePath, INACTIVE_LIMIT_STATUSES, RobotBreakoutMonitor,
+    DEFAULT_TICK_INTERVAL_S, DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+    EmergencyClosePath, INACTIVE_LIMIT_STATUSES, RobotBreakoutMonitor,
     RobotBreakoutMonitorError, robot_entry_order_ids,
 )
 from terminal.application.live_market_execution import LiveMarketMutationCoordinator, LiveMarketMutationGates
@@ -294,6 +295,9 @@ class RobotPaperActionExecutor:
 
     def __init__(self, runtime: "PaperRuntime") -> None:
         self._runtime = runtime
+
+    def box_impulse_entry(self, record, ready_epoch):
+        return self._runtime._dispatch_box_impulse_entry(record, ready_epoch)
 
     def create_limit(self, request):
         return self._runtime._dispatch_robot_command(lambda runtime: runtime._robot_create_limit(request))
@@ -807,6 +811,7 @@ class PaperRuntime:
         wedge_be_auto_paper_enabled: bool = False,
         impulse_fade_paper_enabled: bool = False,
         impulse_early_paper_enabled: bool = False,
+        box_impulse_paper_enabled: bool = False,
     ) -> None:
         # Bound (if given) via this constructor argument, or later via
         # start_robot_monitor() once a real one exists -- see the class
@@ -822,6 +827,11 @@ class PaperRuntime:
             raise ValueError("PAPER early impulse opt-in must be explicit bool")
         self._impulse_early_paper_enabled = impulse_early_paper_enabled
         self._box_impulse_source_current = None
+        if type(box_impulse_paper_enabled) is not bool:
+            raise ValueError("Box impulse PAPER gate must be explicit bool")
+        self._box_impulse_paper_enabled = box_impulse_paper_enabled
+        self._box_impulse_observer = None
+        self._box_impulse_coverage_ready = None
         # (arm, release) of RobotProtectionCoverageManager, bound by the composition
         # root before the monitor may create a resting entry LIMIT.
         self._robot_entry_coverage: tuple[
@@ -1174,6 +1184,7 @@ class PaperRuntime:
             wedge_be_auto_paper_enabled=wedge_be_auto_paper_enabled,
             impulse_fade_paper_enabled=impulse_fade_paper_enabled,
             impulse_early_paper_enabled=impulse_early_paper_enabled,
+            box_impulse_paper_enabled=box_impulse_paper_enabled,
             arm_entry_coverage=self._arm_robot_entry_coverage,
             release_entry_coverage=self._release_robot_entry_coverage,
             incident_dir=self._robot_incident_dir,
@@ -1250,7 +1261,7 @@ class PaperRuntime:
         return self._robot_breakout_monitor.inspect_private_box(candidate_id)
 
     def bind_robot_pattern_flow_observer(
-        self, observer, *, box_impulse_source_current=None,
+        self, observer, *, box_impulse_source_current=None, box_impulse_observer=None,
     ) -> None:
         """Bind read-only source evidence, never enable a new trading mode."""
         if self._robot_command_dispatcher is not None:
@@ -1259,6 +1270,11 @@ class PaperRuntime:
             raise TypeError("Box impulse source validator must be callable")
         self._robot_breakout_monitor.bind_pattern_flow_observer(observer)
         self._box_impulse_source_current = box_impulse_source_current
+        if self._box_impulse_paper_enabled and box_impulse_observer is not None:
+            box_impulse_observer.bind_box_entry_callback(
+                self._robot_breakout_monitor.on_box_impulse_observation,
+            )
+            self._box_impulse_observer = box_impulse_observer
 
     def start_robot_monitor(
         self, dispatcher: Callable[[Callable[["PaperRuntime"], object]], object],
@@ -1303,9 +1319,13 @@ class PaperRuntime:
 
     def bind_robot_entry_coverage(
         self, arm: Callable[[str], bool], release: Callable[[str], None],
+        *, box_impulse_ready=None,
     ) -> None:
         """Bind the synchronous protection-coverage arm used before entry LIMITs."""
+        if box_impulse_ready is not None and not callable(box_impulse_ready):
+            raise TypeError("Box impulse coverage attestation must be callable")
         self._robot_entry_coverage = (arm, release)
+        self._box_impulse_coverage_ready = box_impulse_ready
 
     def _arm_robot_entry_coverage(self, symbol: str) -> bool:
         # Fail closed when unbound, and never arm from the owner thread: the
@@ -1653,6 +1673,94 @@ class PaperRuntime:
         if self._robot_command_dispatcher is None:
             raise RuntimeError("Robot command dispatcher is not bound")
         return self._robot_command_dispatcher(operation)
+
+    def _dispatch_box_impulse_entry(self, record, ready_epoch):
+        """Off-owner bounded handoff using the existing Robot execution port.
+
+        The observer callback shares the monitor's idle guard. REST marks
+        and subscription arming stay off-owner, and a missed deadline is
+        a missed entry, not a queued MARKET or a fresh grid.
+        """
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        if (not self._box_impulse_paper_enabled or self.store.is_owned_by_current_thread()
+                or self._robot_command_dispatcher is None):
+            return None
+        observer = self._box_impulse_observer
+        if observer is None or self._box_impulse_coverage_ready is None:
+            return None
+        receipt = observer.get_box_recent(record)
+        if receipt is None:
+            return None
+        metric, flow = receipt.absorption.observation, receipt.print_transition
+        if (metric.adverse_quote_break or not metric.repeated_recovery_observed
+                or not (flow.buy_wave_accelerating if metric.direction == "LONG"
+                        else flow.sell_wave_accelerating)):
+            return None
+        deadline = receipt.end_ms + RECENT_BOX_MAX_AGE_MS
+        if not observer.pin_box_recent_for_entry(record):
+            return None
+        symbol = record.symbol.value
+        armed = False
+        dispatch_started = False
+        result = None
+        try:
+            marks = self._prepare_autopilot_daily_marks()
+            if observer.get_pinned_box_recent(record) is None:
+                return None
+            if not self._arm_robot_entry_coverage(symbol):
+                return None
+            armed = True
+            # A new full book is not immediately READY. Wait only within the
+            # original certificate lifetime, off the serialized owner.
+            while int(time.time() * 1000) <= deadline:
+                if observer.get_pinned_box_recent(record) is None:
+                    return None
+                if self._box_impulse_coverage_ready(symbol) is True:
+                    book = self._streamed_book(record.symbol)
+                    if book is not None and book.health is BookHealth.READY:
+                        break
+                time.sleep(0.02)
+            else:
+                return None
+            dispatch_started = True
+            result = self._dispatch_robot_command(lambda owner: owner._robot_commit_box_impulse_entry(
+                record, ready_epoch, marks,
+            ))
+            dispatch_started = False  # definitive result, not an ambiguous owner failure
+            return result
+        finally:
+            if result is None and not dispatch_started:
+                observer.release_box_entry_pin()
+                if armed:
+                    self._release_robot_entry_coverage(symbol)
+            # If dispatch raised, never retire a potentially committed arm.
+            # The existing expiry fence and orphan-arm proof handle recovery.
+
+    def _robot_commit_box_impulse_entry(self, record, ready_epoch, marks):
+        """Serialized PAPER owner only, no network requests or coverage mutation."""
+        from terminal.application.ikigai_box_first_grid import commit_box_impulse_entry
+        if (not self._box_impulse_paper_enabled or self._box_impulse_observer is None
+                or self._box_impulse_coverage_ready is None
+                or self._shadow_protection_health() is not True):
+            return None
+        instrument = self._instrument_provider(record.symbol.value)
+        if (instrument.symbol != record.symbol.value or instrument.category is not Category.LINEAR
+                or instrument.status != "Trading"):
+            return None
+
+        def coverage_ready(symbol):
+            return (self._box_impulse_coverage_ready(symbol) is True
+                    and self._shadow_protection_health() is True)
+
+        return commit_box_impulse_entry(
+            self.store, candidate_id=record.candidate_id,
+            expected_revision=record.state_revision, expected_ready_version=ready_epoch,
+            get_receipt=self._box_impulse_observer.get_pinned_box_recent,
+            get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
+            instrument=instrument, coverage_ready=coverage_ready,
+            daily_marks=lambda: marks, clock_ms=lambda: int(time.time() * 1000),
+            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+        )
 
     def _dispatch_robot_match_symbol(self, symbol: str) -> int:
         return self._dispatch_robot_command(lambda runtime: runtime.robot_match_symbol(symbol))
