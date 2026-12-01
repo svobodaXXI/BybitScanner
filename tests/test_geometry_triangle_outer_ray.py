@@ -247,6 +247,14 @@ class ConfirmedNonStrictHullEvidence(unittest.TestCase):
         self.assertEqual(prefer_recovered_wedge_hulls([previous,corrected],frame),[corrected])
         self.assertEqual(prefer_recovered_wedge_hulls([corrected,previous],frame),[corrected])
         self.assertEqual(prefer_recovered_wedge_hulls([corrected],frame),[])
+        self.assertEqual(prefer_recovered_wedge_hulls(
+            [corrected],frame,comparison_only=[previous]),[corrected])
+        self.assertEqual(prefer_recovered_wedge_hulls(
+            [],frame,comparison_only=[previous]),[])
+        self.assertEqual(prefer_recovered_wedge_hulls(
+            [corrected],None,comparison_only=[previous]),[])
+        self.assertFalse(previous["geometry"].pair_metrics["anchor_sequence"]["valid"])
+        self.assertEqual(previous["geometry"].pair_metrics["anchor_sequence"]["countertrend_start_witness"],120)
         self.assertEqual(prefer_recovered_wedge_hulls([previous,corrected],None),[previous])
         for field,value in (("fresh",False),("mode_priority",0),("body_breaches",1)):
             self.assertEqual(prefer_recovered_wedge_hulls([previous,dict(corrected,**{field:value})],frame),[previous])

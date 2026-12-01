@@ -190,7 +190,7 @@ def wedge_hull_pair_allowed(upper, lower, highs, lows, candles, current_index):
             and evaluate_strict_wedge_wicks(ll, candles, "lower", end, current_index) == [])
 
 
-def prefer_recovered_wedge_hulls(candidates, candles):
+def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
     """Replace only a proven defective competing boundary of the same episode.
 
     A recovered hull must share both strict contacts, the other second
@@ -200,12 +200,13 @@ def prefer_recovered_wedge_hulls(candidates, candles):
     must actually cross a wick; the corrected pair must enclose both
     sides. Otherwise the recovered alternative cannot change selection.
     """
-    def details(candidate):
+    def details(candidate, allow_countertrend=False):
         g = candidate["geometry"]
         pm = getattr(g, "pair_metrics", {}) or {}
         seq = pm.get("anchor_sequence") or {}
         family = seq.get("family")
-        if family not in ("rising", "falling") or not seq.get("valid"):
+        if family not in ("rising", "falling") or not (seq.get("valid") or (
+                allow_countertrend and seq.get("countertrend_start_witness") is not None)):
             return None
         strict, other = ((g.upper_line, g.lower_line) if family == "falling"
                          else (g.lower_line, g.upper_line))
@@ -218,11 +219,20 @@ def prefer_recovered_wedge_hulls(candidates, candles):
     for i, candidate in enumerate(candidates):
         g = candidate["geometry"]
         pm = getattr(g, "pair_metrics", {}) or {}
-        d = details(candidate)
+        d = details(candidate, allow_countertrend=not pm.get("wedge_hull_support"))
         if pm.get("wedge_hull_support"):
             additions.append((i, candidate, d))
         elif d is not None:
             originals.setdefault(d[-1], []).append((i, candidate, d))
+    # Separate evidence pool: these candidates can prove a replacement,
+    # but cannot appear in the returned selection pool.
+    for candidate in comparison_only:
+        pm = candidate["geometry"].pair_metrics
+        if pm.get("wedge_hull_support"):
+            continue
+        d = details(candidate, allow_countertrend=True)
+        if d is not None:
+            originals.setdefault(d[-1], []).append((None, candidate, d))
     if not additions:
         return candidates
     drop = {i for i, _, _ in additions}
@@ -253,5 +263,6 @@ def prefer_recovered_wedge_hulls(candidates, candles):
             breaches = evaluate_strict_wedge_wicks(oo, candles, side, og.end_index, og.current_index)
             if breaches:
                 drop.discard(i)
-                drop.add(j)
+                if j is not None:
+                    drop.add(j)
     return [c for i, c in enumerate(candidates) if i not in drop]
