@@ -3873,6 +3873,8 @@ class RobotBreakoutMonitor:
         if fresh is None or fresh.status not in {"APPROVED", "OPEN"} or fresh.robot_state is None:
             return record
         current = dict(fresh.robot_state.get("execution") or {})
+        if current.get("entry_mode") == robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
+            return fresh  # A new READY epoch cannot renew the original impulse.
         if execution is not None:
             execution["entry_admission_version"] = state.version
         if current.get("entry_admission_version") == state.version:
