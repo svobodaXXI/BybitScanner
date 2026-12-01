@@ -3103,6 +3103,47 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             "geometry_index": index, "closed": True, "timeframe": "1",
         }
 
+    def test_x2_default_public_source_reuses_canonical_closed_candle_loader(self):
+        import sys
+        import pandas as pd
+        from scanner_geometry_cursor import load_scanner_catchup_closed_candles
+
+        record = self._expire_x2_observation_candidate()
+        # The production loader receives a normalized frame from its own
+        # PublicRadarSource. Keep the network boundary synthetic and run the
+        # actual canonical cursor loader and terminal observation replay.
+        frame = pd.DataFrame([
+            {"time": T0_MS + (i - 100) * 60000,
+             "open": 100, "high": 120 if i == 105 else 101,
+             "low": 99, "close": 100}
+            for i in range(100, 107)
+        ])
+        source = Mock()
+        source.candles.return_value = frame
+        factory = Mock(return_value=source)
+        self.monitor.close()
+        self.monitor = RobotBreakoutMonitor(
+            lambda: SQLiteStore.open(self.db_path), ACCOUNT_ID,
+            get_closed_candle=self.feed, action_executor=self.executor,
+            tick_size_provider=lambda symbol: Decimal("0.1"),
+            clock_ms=self.clock,
+            get_admission_catchup_candles=load_scanner_catchup_closed_candles,
+        )
+        with patch.dict(sys.modules, {"bybit_api": SimpleNamespace(
+            PublicRadarSource=factory,
+        )}):
+            self.assertTrue(self.monitor._observe_one_expired_wedge())
+        factory.assert_called_once_with()
+        source.candles.assert_called_once_with(SYMBOL, "1", 20)
+        complete = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(complete.status, "EXPIRED")
+        self.assertEqual(complete.robot_state["wedge_monitoring"]["end_reason"],
+                         "WEDGE_POTENTIAL_REACHED")
+        self.assertEqual(complete.robot_state["wedge_monitoring"]["last_proven_index"], 105)
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.executor.market_calls, [])
+        self.assertEqual(self.executor.protection_calls, [])
+
     def test_stalled_x2_observation_does_not_block_trading_ticks(self):
         record = self._expire_x2_observation_candidate()
         fetching = threading.Event()
