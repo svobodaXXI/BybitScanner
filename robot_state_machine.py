@@ -305,6 +305,8 @@ def replay_closed_candles(
 def replay_wedge_monitoring(
     signal_snapshot: Mapping[str, Any],
     candles: Iterable[Mapping[str, Any]],
+    *,
+    after_geometry_index: int | None = None,
 ) -> tuple[int, str | None]:
     """Recover the independent observation lifetime from frozen source evidence.
 
@@ -325,7 +327,9 @@ def replay_wedge_monitoring(
     )
 
     try:
-        cursor, horizon = wedge_monitoring_window(signal_snapshot)
+        cursor, horizon = wedge_monitoring_window(
+            signal_snapshot, after_geometry_index=after_geometry_index,
+        )
         wedge_monitoring_target(signal_snapshot)
         if cursor > horizon:
             return cursor, "WEDGE_X2_EXCEEDED"
