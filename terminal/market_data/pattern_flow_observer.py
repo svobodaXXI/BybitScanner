@@ -361,6 +361,7 @@ class PatternFlowObserver:
         self._box_l200: tuple | None = None
         self._box_cursor: tuple | None = None
         self._box_recent: tuple | None = None
+        self._box_entry_pin: tuple | None = None
         self._last_recent_request_ms: int | None = None
 
     def _release_flow_probe(self, symbol: str) -> None:
@@ -980,6 +981,137 @@ class PatternFlowObserver:
             return result
         except Exception:
             return None
+
+    def _pinned_box_source_current(self, cached) -> bool:
+        """Check exact certificate and native tail after the original witness.
+
+        No REST, subscription, DB read or mutation on the matching owner.
+        A new snapshot, missing native delta, stale clock, lost lease or late
+        print invalidates the original impulse; never renew its deadline.
+        """
+        try:
+            result, context, _host_key, epoch, acks, witness, prints = cached
+            now = self._clock()
+            if self._stop.is_set() or not result.absorption.available_at_ms <= now <= (
+                    result.end_ms + RECENT_BOX_MAX_AGE_MS):
+                return False
+            current = self._hub.private_passive_wedge_snapshot(context)
+            if not self._recent_source_matches(
+                current, generation=result.absorption.generation, epoch=epoch,
+                acks=acks, witness=witness, start=result.start_ms,
+                end=result.end_ms, prints=prints,
+            ):
+                return False
+            frames = current["book_frames"]
+            first = next(i for i, row in enumerate(frames) if row is witness)
+            prior = None
+            for received, frame in frames[first:]:
+                ids = _vendor_id(frame)
+                if (ids is None or frame.get("topic") != f"orderbook.200.{result.absorption.symbol}"
+                        or frame["data"].get("s") != result.absorption.symbol
+                        or type(received) is not int):
+                    return False
+                u, seq, cts, stamp = ids
+                if not 0 <= cts <= stamp <= received <= now:
+                    return False
+                if prior is not None and (
+                    frame.get("type") != "delta" or u != prior[0] + 1
+                    or seq <= prior[1] or cts < prior[2] or stamp < prior[3]
+                    or received < prior[4]
+                ):
+                    return False
+                prior = u, seq, cts, stamp, received
+            return prior is not None and 0 <= now - prior[4] <= 2000
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, StopIteration):
+            return False
+
+    def pin_box_recent_for_entry(self, record) -> bool:
+        """Off-owner preparation: retain the exact observation through coverage arm.
+
+        This pin never grants order authority, never extends the original
+        certificate and never substitutes another candidate's source.
+        """
+        result = self.get_box_recent(record)
+        with self._lock:
+            cached = self._box_recent
+        if result is None or cached is None or cached[0] is not result:
+            return False
+        if not self._pinned_box_source_current(cached):
+            return False
+        context = cached[1]
+        if not self._hub.retain_box_flow_for_promotion(
+                context, expires_at_ms=result.end_ms + RECENT_BOX_MAX_AGE_MS):
+            return False
+        if not self._pinned_box_source_current(cached):
+            self._hub.release_box_flow_handoff(context)
+            return False
+        with self._lock:
+            self._box_entry_pin = cached
+        return True
+
+    def get_pinned_box_recent(self, record) -> BoxRecentPrintJoin | None:
+        """Read the exact pre-entry pin, including after planned promotion."""
+        with self._lock:
+            cached = self._box_entry_pin
+        if cached is None:
+            return None
+        result, _, host_key, *_ = cached
+        try:
+            if (record.candidate_id, record.state_revision, record.snapshot_sha256,
+                    record.updated_at_ms) != host_key[:4]:
+                return None
+            if (record.status != "APPROVED" or record.trading_account_id.value != "paper"
+                    or record.robot_state.get("phase") != "BOX_ENTRY_READY"
+                    or record.robot_state.get("execution") not in (None, {})):
+                return None
+            return result if self._pinned_box_source_current(cached) else None
+        except (AttributeError, TypeError, KeyError):
+            return None
+
+    def box_impulse_source_current(self, record) -> bool:
+        """Validate a committed intent against its ORIGINAL in-process pin.
+
+        The planned durable candidate revision changed once on commit. Do not
+        call the original APPROVED revision getter or certify a fresh wave
+        for an already-owned order. Restart loses the pin, hence blocks entry.
+        """
+        with self._lock:
+            cached = self._box_entry_pin
+        if cached is None:
+            return False
+        result, _, host_key, *_ = cached
+        try:
+            execution = record.robot_state["execution"]
+            intent = execution["box_impulse_intent"]
+            if (record.trading_account_id.value != "paper"
+                    or record.status not in {"APPROVED", "OPEN"}
+                    or record.signal_snapshot["pattern"] != "IKIGAI_BOX"
+                    or execution["entry_mode"] != "BOX_IMPULSE_LIMIT_V1"
+                    or record.candidate_id != host_key[0]
+                    or record.snapshot_sha256 != host_key[2]
+                    or record.symbol.value != result.absorption.symbol
+                    or intent["candidate_id"] != host_key[0]
+                    or intent["candidate_revision"] != host_key[1]
+                    or intent["snapshot_sha256"] != host_key[2]
+                    or intent["entry_admission_version"] != host_key[4]
+                    or intent["generation"] != result.absorption.generation
+                    or intent["flow_end_ms"] != result.end_ms
+                    or intent["print_facts_sha256"] != result.print_facts_sha256
+                    or not result.absorption.available_at_ms <= intent["decision_ms"]
+                    <= intent["expires_at_ms"] <= result.end_ms + RECENT_BOX_MAX_AGE_MS
+                    or self._clock() > intent["expires_at_ms"]):
+                return False
+            return self._pinned_box_source_current(cached)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
+    def release_box_entry_pin(self) -> None:
+        """Off-owner cleanup after a failed handoff; never release protection."""
+        with self._lock:
+            cached = self._box_entry_pin
+            self._box_entry_pin = None
+        if cached is not None:
+            self._hub.release_box_flow_handoff(cached[1])
 
     @staticmethod
     def _passive_receipt(symbol: str, snapshot: dict | None, *,
