@@ -626,7 +626,9 @@ class PatternFlowObserver:
                 return
             with self._lock:
                 self._box_l200 = (joined, context, detached["book_frames"][0],
-                                  detached["subscription_acks"], host.updated_at_ms)
+                                  detached["subscription_acks"], host.updated_at_ms,
+                                  tuple(p for p in tape["prints"]
+                                        if joined.closed_at_ms - 120_000 <= p.timestamp_ms < closed))
             LOGGER.info("ROBOT_BOX_L200_JOIN status=OBSERVED_UNATTESTED")
         except Exception:
             # Optional evidence never interrupts the original certified flow.
@@ -638,12 +640,13 @@ class PatternFlowObserver:
             cached = self._box_l200
         if cached is None or self._stop.is_set():
             return None
-        joined, context, first, acks, updated = cached
+        joined, context, first, acks, updated, certified_prints = cached
         bound = joined.absorption
         try:
             scope = existing_pattern_entry_scope(record)
             now = self._clock()
             if (scope is None or scope.pattern != "IKIGAI_BOX"
+                    or record.trading_account_id.value != "paper"
                     or scope.candidate_id != bound.candidate_id
                     or scope.state_revision != bound.state_revision
                     or scope.symbol != bound.symbol or scope.direction != bound.observation.direction
@@ -655,7 +658,10 @@ class PatternFlowObserver:
             if (current is None or current["tape"]["generation"] != bound.generation
                     or current["tape"]["invalid_frames"] != 0
                     or current["subscription_acks"] != acks
-                    or not current["book_frames"] or current["book_frames"][0] is not first):
+                    or not current["book_frames"] or current["book_frames"][0] is not first
+                    or tuple(p for p in current["tape"]["prints"]
+                             if joined.closed_at_ms - 120_000 <= p.timestamp_ms < joined.closed_at_ms)
+                    != certified_prints):
                 return None
             return joined
         except Exception:
