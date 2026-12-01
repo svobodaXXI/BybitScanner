@@ -409,22 +409,48 @@ class BoxRecentPrintJoin:
     trading_authorized: bool = field(default=False, init=False)
 
 
-def recent_box_window(record, snapshot, cursor, *, decision_ms):
+@dataclass(frozen=True, slots=True)
+class PatternRecentPrintJoin:
+    """Candidate-bound L200/print observation, never admission or a fill proof.
+
+    The caller owns frozen geometry, the current host/lease recheck after REST,
+    and independent READY book, risk and protected execution. Direction of the
+    observation is not a Robot state transition.
+    """
+    candidate_id: str
+    state_revision: int
+    snapshot_sha256: str
+    symbol: str
+    pattern: str
+    generation: int
+    book_epoch: int
+    available_at_ms: int
+    absorption: AbsorptionObservation
+    print_transition: FlowTransition
+    print_facts_sha256: str
+    start_ms: int
+    end_ms: int
+    matched_prints: int
+    source_kind: str = field(default="BYBIT_RECENT_TRADE_EXACT_OVERLAP", init=False)
+    source_complete: bool = field(default=False, init=False)
+    trading_authorized: bool = field(default=False, init=False)
+
+
+def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
     """Select the latest bracketed past interval, without price selection or IO."""
     try:
-        scope = _box_scope(record, decision_ms)
-        if scope is None or not isinstance(cursor, L200BookCursor):
+        if not isinstance(cursor, L200BookCursor):
             return None
         tape, frames = snapshot["tape"], snapshot["book_frames"]
-        if (cursor.symbol != scope.symbol or cursor.known != record.updated_at_ms
-                or tape["symbol"] != scope.symbol or tape["generation"] != cursor.generation
+        if (cursor.symbol != symbol or cursor.known != record.updated_at_ms
+                or tape["symbol"] != symbol or tape["generation"] != cursor.generation
                 or tape["invalid_frames"] != 0 or tape["order_authority"] is not False
                 or tape["continuity"] != "UNPROVEN"
                 or type(cursor.epoch) is not int or cursor.epoch != snapshot["book_epoch"]
                 or cursor.anchor is None or not frames or cursor.last is not frames[-1]
                 or not isinstance(tape["prints"], tuple) or not tape["prints"]):
             return None
-        for topic in (f"orderbook.200.{scope.symbol}", f"publicTrade.{scope.symbol}"):
+        for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
             ack = snapshot["subscription_acks"][topic]
             if (ack["generation"] != cursor.generation
                     or type(ack["received_at_ms"]) is not int
@@ -451,8 +477,8 @@ def recent_box_window(record, snapshot, cursor, *, decision_ms):
         return None
 
 
-def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
-                           window, decision_ms):
+def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
+                                symbol, direction, window, decision_ms):
     """REST-bracketed exact print overlap + causal L200, no M1 dependency.
 
     The caller must fence the detached source across REST and reject late
@@ -460,9 +486,8 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
     claim; no entry or risk authority is provided.
     """
     try:
-        scope = _box_scope(record, decision_ms)
-        if scope is None or recent_box_window(record, snapshot, cursor,
-                                              decision_ms=decision_ms) != window:
+        if _recent_pattern_window(record, snapshot, cursor, symbol=symbol,
+                                  decision_ms=decision_ms) != window or window is None:
             return None
         start, end = window
         if (type(recent_response.get("time")) is not int
@@ -484,15 +509,15 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         selected = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
         midpoint = start + RECENT_BOX_WINDOW_MS // 2
         windows = tuple(aggregate_taker_prints(
-            tuple(TakerPrint(scope.symbol, p.trade_id, p.timestamp_ms,
+            tuple(TakerPrint(symbol, p.trade_id, p.timestamp_ms,
                              p.side, p.price, p.quantity)
                   for p in selected if left <= p.timestamp_ms < right),
-            symbol=scope.symbol, start_ms=left, end_ms=right,
+            symbol=symbol, start_ms=left, end_ms=right,
         ) for left, right in ((start, midpoint), (midpoint, end)))
         if any(w is None for w in windows):
             return None
         result = _measure_l200_window(
-            cursor, direction=scope.direction, start=start, end=end,
+            cursor, direction=direction, start=start, end=end,
             decision=decision_ms, raw_prints=tuple(asdict(p) for p in selected),
             bracketed=True,
         )
@@ -501,12 +526,105 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         digest = hashlib.sha256("\n".join(
             f"{p.trade_id}|{p.timestamp_ms}|{p.sequence}|{p.side}|{p.price}|{p.quantity}"
             for p in selected).encode("utf-8")).hexdigest()
-        return BoxRecentPrintJoin(
-            BoxBoundAbsorption(scope.candidate_id, scope.state_revision,
-                               record.snapshot_sha256, scope.symbol,
-                               cursor.generation, decision_ms, result.observation),
-            compare_flow_windows(*windows, decision_ms=decision_ms),
-            digest, start, end, audit.matched_count,
+        return PatternRecentPrintJoin(
+            candidate_id=record.candidate_id, state_revision=record.state_revision,
+            snapshot_sha256=record.snapshot_sha256, symbol=symbol,
+            pattern=record.signal_snapshot["pattern"], generation=cursor.generation,
+            book_epoch=cursor.epoch, available_at_ms=decision_ms,
+            absorption=result.observation,
+            print_transition=compare_flow_windows(*windows, decision_ms=decision_ms),
+            print_facts_sha256=digest, start_ms=start, end_ms=end,
+            matched_prints=audit.matched_count,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
         return None
+
+
+
+def recent_box_window(record, snapshot, cursor, *, decision_ms):
+    scope = _box_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=scope.symbol, decision_ms=decision_ms,
+    )
+
+
+def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
+                           window, decision_ms):
+    scope = _box_scope(record, decision_ms)
+    if scope is None:
+        return None
+    joined = _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=scope.symbol,
+        direction=scope.direction, window=window, decision_ms=decision_ms,
+    )
+    if joined is None:
+        return None
+    return BoxRecentPrintJoin(
+        BoxBoundAbsorption(joined.candidate_id, joined.state_revision,
+                           joined.snapshot_sha256, joined.symbol, joined.generation,
+                           joined.available_at_ms, joined.absorption),
+        joined.print_transition, joined.print_facts_sha256,
+        joined.start_ms, joined.end_ms, joined.matched_prints,
+    )
+
+
+def _triangle_recent_symbol(record, direction, decision_ms):
+    """Observation scope only; the Triangle adapter owns geometry validation.
+
+    Before the candle-derived breakout, both directions can be evaluated from
+    the same detached source. An already bound opposite direction is rejected.
+    """
+    try:
+        from robot_state_machine import STATE_VERSION
+        snapshot, state = record.signal_snapshot, record.robot_state
+        symbol = record.symbol.value
+        phase = state["phase"]
+        if (type(decision_ms) is not int or direction not in ("LONG", "SHORT")
+                or record.status != "APPROVED"
+                or record.trading_account_id.value != "paper"
+                or snapshot["pattern"] != "Triangle Compression"
+                or snapshot.get("symbol", symbol) != symbol
+                or state["pattern"] != snapshot["pattern"]
+                or state["state_version"] != STATE_VERSION
+                or phase not in ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED")
+                or (state.get("direction") is not None if phase == "WAITING_BREAKOUT"
+                    else state.get("direction") != direction)
+                or state.get("execution") not in (None, {})
+                or not isinstance(symbol, str) or not symbol.isalnum()
+                or not symbol.endswith("USDT")
+                or not isinstance(record.candidate_id, str) or not record.candidate_id
+                or type(record.state_revision) is not int or record.state_revision < 0
+                or not isinstance(record.snapshot_sha256, str)
+                or len(record.snapshot_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in record.snapshot_sha256)
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int
+                or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
+            return None
+        return symbol
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
+    """Select an exact short past interval without requiring an M1 close."""
+    symbol = _triangle_recent_symbol(record, direction, decision_ms)
+    if symbol is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=symbol, decision_ms=decision_ms,
+    )
+
+
+def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,
+                                direction, window, decision_ms):
+    """Measure the same source as Box, without Box levels or entry predicates."""
+    symbol = _triangle_recent_symbol(record, direction, decision_ms)
+    if symbol is None:
+        return None
+    return _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=symbol,
+        direction=direction, window=window, decision_ms=decision_ms,
+    )
