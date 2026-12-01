@@ -186,7 +186,15 @@ def _assert_historical_autonomous_exit_keys(case, expected):
         # as Robot-owned while leaving ordinary owner Market closes manual.
         from terminal.diary.scope_evidence import load_order_origins_from_connection
         from terminal.domain.models import Origin
-        origins = load_order_origins_from_connection(connection, account_id="paper")
+        actions = {}
+        origins = load_order_origins_from_connection(
+            connection, account_id="paper", verified_exit_actions=actions,
+        )
+        expected_actions = ["WEDGE_PARTIAL"] if expected else []
+        if expected and reader.get_robot_trade(case.trade_id).exit_reason == "CATAPULT_FULL":
+            expected_actions = (["WEDGE_PARTIAL", "CATAPULT_REMAINDER"] if len(expected) == 2
+                                else ["CATAPULT_FULL"])
+        case.assertEqual(actions, dict(zip(expected, expected_actions)))
         for key in expected:
             case.assertIs(origins[key], Origin.ROBOT)
         manual_fills = connection.execute(
