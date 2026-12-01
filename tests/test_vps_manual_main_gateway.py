@@ -298,30 +298,6 @@ def test_preflight_existing_exact_route_is_idempotent(tmp_path):
     assert old == same
 
 
-def test_main_gateway_crash_recovery_does_not_grant_trading_or_boot_authority(tmp_path):
-    root, ng, _site_path, _old = _site(tmp_path)
-    unit_dir = ng / "units"
-    unit_dir.mkdir()
-    source = root / "deploy/systemd" / gateway.UNIT
-    target = unit_dir / gateway.UNIT
-    unit = source.read_bytes()
-    target.write_bytes(unit)
-    assert gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid()) == target
-    assert b"\nRestart=on-failure\n" in unit
-    assert b"\nRestartSec=3s\n" in unit
-    assert b"[Install]" not in unit
-    assert b"BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED" not in unit
-    assert b"BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT" not in unit
-    assert b"bybitscanner-paper-backend.service" not in unit
-
-    # A matched but obsolete unit must not attest as the new recovery contract.
-    old_unit = unit.replace(b"Restart=on-failure\nRestartSec=3s\n", b"Restart=no\n")
-    source.write_bytes(old_unit)
-    target.write_bytes(old_unit)
-    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_unit_contract_changed"):
-        gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid())
-
-
 def test_protected_gateway_unit_requires_exact_installed_bytes(tmp_path):
     root, ng, site, _ = _site(tmp_path)
     unit_dir = ng / "units"
@@ -368,6 +344,63 @@ def test_quiesce_existing_main_only_after_proven_paper_stop(tmp_path):
         port_listening=lambda: active[0],
     )
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+
+
+@pytest.mark.parametrize("substate", ["auto-restart", "start-pre"])
+def test_quiesce_cancels_pending_main_restart_before_switch(tmp_path, substate):
+    root, ng, _site_path, _old = _site(tmp_path)
+    unit_dir = ng / "units"
+    unit_dir.mkdir()
+    installed = unit_dir / gateway.UNIT
+    installed.write_bytes((root / "deploy/systemd" / gateway.UNIT).read_bytes())
+    pending = [True]
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(tuple(argv))
+        if argv[:2] == ["systemctl", "show"]:
+            return SimpleNamespace(returncode=0, stdout=(
+                "LoadState=loaded\n"
+                f"ActiveState={'activating' if pending[0] else 'inactive'}\n"
+                f"SubState={substate if pending[0] else 'dead'}\n"
+                "MainPID=0\n"
+                f"FragmentPath={installed}\nDropInPaths=\n"
+            ))
+        assert argv == ["systemctl", "stop", gateway.UNIT]
+        pending[0] = False
+        return SimpleNamespace(returncode=0, stdout="")
+
+    result = gateway.quiesce_gateway_after_paper_stop(
+        root=root, unit_dir=unit_dir, run=run, uid=os.geteuid(),
+        port_listening=lambda: False,
+    )
+    assert result.startswith("READY:")
+    assert not pending[0]
+    assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+
+
+def test_main_crash_recovery_unit_retains_release_and_authority_fences(tmp_path):
+    root, ng, _site_path, _old = _site(tmp_path)
+    unit_dir = ng / "units"
+    unit_dir.mkdir()
+    source = root / "deploy/systemd" / gateway.UNIT
+    installed = unit_dir / gateway.UNIT
+    original = source.read_bytes()
+    installed.write_bytes(original)
+    assert gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid()) == installed
+    assert b"[Install]" not in original
+    assert b"BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED" not in original
+    assert b"BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT" not in original
+    assert b"bybitscanner-paper-backend.service" not in original
+    for changed in (
+        original.replace(b"Restart=on-failure", b"Restart=always"),
+        original.replace(b"ExecStartPre=", b"#ExecStartPre="),
+    ):
+        assert changed != original
+        source.write_bytes(changed)
+        installed.write_bytes(changed)
+        with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_unit_contract_changed"):
+            gateway._unit_attested(root, unit_dir=unit_dir, uid=os.geteuid())
 
 
 def test_unproven_main_gateway_stop_is_not_retried(tmp_path):
@@ -467,6 +500,33 @@ def test_gateway_install_succeeds_once_and_remains_idempotent(tmp_path):
     assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
     assert calls.count(("systemctl", "reload", "nginx")) == 1
     assert not any("paper-backend" in " ".join(call) for call in calls)
+
+
+def test_authorized_prepare_recovers_failed_main_once(tmp_path):
+    params, _site_path, _original, calls = _gateway_deploy_fixture(tmp_path)
+    original_run = params["run"]
+    failed = [True]
+
+    def runner(argv, **kwargs):
+        if argv[:2] == ["systemctl", "show"] and failed[0]:
+            calls.append(tuple(argv))
+            installed = params["unit_dir"] / gateway.UNIT
+            return SimpleNamespace(returncode=0, stdout=(
+                "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\n"
+                f"FragmentPath={installed}\nDropInPaths=\n"
+            ))
+        if argv == ["systemctl", "reset-failed", gateway.UNIT]:
+            calls.append(tuple(argv))
+            failed[0] = False
+            return SimpleNamespace(returncode=0, stdout="")
+        return original_run(argv, **kwargs)
+
+    params["run"] = runner
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert calls.count(("systemctl", "reset-failed", gateway.UNIT)) == 1
+    assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
+    assert not any("paper-backend" in " ".join(call) or "enable" in call for call in calls)
 
 
 def test_nginx_validation_failure_restores_exact_prior_auth_site(tmp_path):
