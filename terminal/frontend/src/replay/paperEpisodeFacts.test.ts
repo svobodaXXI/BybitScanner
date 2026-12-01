@@ -581,6 +581,26 @@ describe("Exact campaign metadata is causal and optional", () => {
     exit_reason: "STOP", exit_execution_id: "exec-2",
     campaign_terminal_state: "UNPROVEN", decisions_coverage: "NOT_PROVIDED",
   };
+  it("reveals the proven trigger only with the closing candle, not before", () => {
+    const facts = parsePaperEpisodeFacts({ ...source, campaign_context: {
+      ...context, exit_trigger_price: "99.25",
+    } });
+    const history = market();
+    const overlay = matchPaperFactsToMarket(facts, history);
+    const candles = history.events.map(e => e.candle!);
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 7), source.closed_at_ms).exitTriggerPrice)
+      .toBeUndefined();
+    expect(visiblePaperCampaignContext(facts, overlay, candles.slice(0, 8), t + 8 * 300000).exitTriggerPrice)
+      .toBe("99.25");
+    for (const price of ["0", "NaN", "-2", 99]) {
+      const bad = parsePaperEpisodeFacts({ ...source, campaign_context: {
+        ...context, exit_trigger_price: price,
+      } });
+      expect(bad.campaign_context?.exit_trigger_price).toBeUndefined();
+      expect(bad.campaign_context?.exit_reason).toBe("STOP");
+      expect(bad.execution_allocations).toEqual(source.execution_allocations);
+    }
+  });
   it("reveals signal, attempt and exact STOP only at their proven times", () => {
     const facts = parsePaperEpisodeFacts({ ...source, campaign_context: context });
     const history = market();

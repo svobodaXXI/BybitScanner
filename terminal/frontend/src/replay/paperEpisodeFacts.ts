@@ -104,6 +104,7 @@ export type PaperCampaignContext = {
   signal_timeframe: string;
   exit_reason: "STOP" | "TAKE";
   exit_execution_id: string;
+  exit_trigger_price?: string;
   recorded_attempts: number;
   campaign_terminal_state: "PROVEN" | "UNPROVEN";
 };
@@ -578,7 +579,13 @@ function parseCampaignContext(
       last.allocation_role !== "CLOSE" || last.controller !== "ROBOT" ||
       last.occurred_at_ms !== closed || row.exit_execution_id !== last.execution_id)
     throw new Error("Контекст кампании не соответствует исполнениям PAPER");
+  let trigger: string | undefined;
+  if (row.exit_trigger_price !== undefined) {
+    try { trigger = decimal(row.exit_trigger_price, "exit_trigger_price", true); }
+    catch { /* Optional trigger evidence must not hide a proven exit. */ }
+  }
   return {
+    ...(trigger !== undefined ? { exit_trigger_price: trigger } : {}),
     campaign_id: id(row.campaign_id, "campaign_id"),
     candidate_id: id(row.candidate_id, "candidate_id"),
     attempt_index: index, recorded_attempts: count,
@@ -813,7 +820,7 @@ export function visiblePaperCampaignContext(
   facts: PaperEpisodeFacts | null, overlay: PaperOverlay,
   candles: readonly ReplayCandle[], at: number | null,
 ): { signal?: Pick<PaperCampaignContext, "signal_time_ms" | "signal_pattern" | "signal_timeframe" | "candidate_id">;
-     attemptIndex?: number; exitReason?: "STOP" | "TAKE" } {
+     attemptIndex?: number; exitReason?: "STOP" | "TAKE"; exitTriggerPrice?: string } {
   const context = facts?.campaign_context;
   if (!facts || !context || overlay.status !== "MATCHED" || at === null) return {};
   const visible = new Set(revealedPaperMarkers(overlay, candles).map(marker => marker.execution_id));
@@ -824,7 +831,10 @@ export function visiblePaperCampaignContext(
   };
   if (at >= facts.opened_at_ms && visible.has(facts.execution_allocations[0].execution_id))
     result.attemptIndex = context.attempt_index;
-  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id))
+  if (at >= facts.closed_at_ms && visible.has(context.exit_execution_id)) {
     result.exitReason = context.exit_reason;
+    if (context.exit_trigger_price !== undefined)
+      result.exitTriggerPrice = context.exit_trigger_price;
+  }
   return result;
 }
