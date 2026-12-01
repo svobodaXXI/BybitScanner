@@ -9,7 +9,7 @@ from geometry_feedback_export import reviewed_example, GeometryExportError
 from geometry_feedback_store import bars_digest, latest_review, record_review, source_revision
 from retrospective_signal_bars import (
     RetrospectiveBarsError, extension_digest, fetch_closed_extension,
-    fetch_closed_trade_timeframe, validate_extension,
+    fetch_closed_prefix, fetch_closed_trade_timeframe, validate_extension,
 )
 from signal_archive import record_original_signal
 from tests.test_geometry_feedback_export import _snapshot
@@ -231,3 +231,85 @@ def test_trade_chart_other_timeframe_is_real_closed_ohlc_and_bounded():
         fetch_closed_trade_timeframe(
             snap, interval="1", after_ms=current - minute, now_ms=current,
         )
+
+
+def test_preceding_editor_history_reuses_exact_identity_and_never_mutates_source():
+    snap = _snapshot("source-original:" + "e" * 24)
+    period = 300_000
+    shift = 1200 * period
+    for bar in snap["bars"]:
+        bar["open_time_ms"] += shift
+    for boundary in snap["boundaries"]:
+        for anchor in boundary["anchors"]:
+            anchor["bar_open_time_ms"] += shift
+    frozen = json.dumps(snap, sort_keys=True)
+    first = snap["bars"][0]["open_time_ms"]
+    current = snap["bars"][-1]["open_time_ms"] + period
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, value):
+            self.value = value
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.value
+
+    class FakeHttp:
+        def __init__(self, *, flaw=None):
+            self.flaw = flaw
+
+        def get(self, url, *, params, timeout):
+            calls.append(params)
+            assert url.endswith("/v5/market/kline")
+            assert params["symbol"] == snap["symbol"]
+            assert params["interval"] == "5" and params["category"] == "linear"
+            assert params["end"] == first - period
+            assert params["limit"] <= 1000 and timeout <= 10
+            rows = [
+                [str(params["end"] - n * period), "10", "11", "9", "10"]
+                for n in range(params["limit"])
+            ]
+            if self.flaw == "gap":
+                rows[-1][0] = rows[-2][0]
+            if self.flaw == "incomplete":
+                rows.pop()
+            if self.flaw == "invalid":
+                rows[0][2] = "1"
+            return FakeResponse({"retCode": 0, "result": {
+                "category": "spot" if self.flaw == "category" else "linear",
+                "symbol": "ETHUSDT" if self.flaw == "symbol" else snap["symbol"],
+                "list": rows,
+            }})
+
+    start, prefix = fetch_closed_prefix(snap, session=FakeHttp(), now_ms=current)
+    assert start == first - 100 * period
+    assert len(prefix) == 100
+    assert prefix[0]["open_time_ms"] == start
+    assert prefix[-1]["open_time_ms"] + period == first
+    earlier, expanded = fetch_closed_prefix(
+        snap, before_ms=start, session=FakeHttp(), now_ms=current,
+    )
+    assert earlier == first - 200 * period
+    assert len(expanded) == 200 and expanded[-100:] == prefix
+    assert fetch_closed_prefix(
+        snap, from_ms=earlier, session=FakeHttp(), now_ms=current,
+    ) == (earlier, expanded)
+    assert json.dumps(snap, sort_keys=True) == frozen
+    assert len(calls) == 3
+
+    for flaw in ("gap", "incomplete", "invalid", "category", "symbol"):
+        with pytest.raises(RetrospectiveBarsError):
+            fetch_closed_prefix(snap, session=FakeHttp(flaw=flaw), now_ms=current)
+    calls_before = len(calls)
+    for kwargs in (
+        {"from_ms": first}, {"from_ms": first - 1001 * period},
+        {"from_ms": first - period + 1}, {"before_ms": first + period},
+        {"from_ms": start, "before_ms": start},
+    ):
+        with pytest.raises(RetrospectiveBarsError):
+            fetch_closed_prefix(snap, session=FakeHttp(), now_ms=current, **kwargs)
+    assert len(calls) == calls_before
+    assert json.dumps(snap, sort_keys=True) == frozen
