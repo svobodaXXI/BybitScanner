@@ -218,13 +218,12 @@ class PonsUniversalAnchorPositiveControlTest(unittest.TestCase):
 
 
 class CountertrendStartOwnerTest(unittest.TestCase):
-    def test_soxx_original_and_corrected_start(self):
+    def _soxx_frame(self):
         # SOXXUSDT M5, source-original:a26b8e14c03f76058e8d6e69.
-        # Complete 199-bar high/low projection, original decision prefix
-        # from EDITOR_ANCHORS_20261201_150545.zip; not fabricated OHLC.
+        # Original 199-bar OHLC from EDITOR_ANCHORS_20261201_150545.zip.
+        # Opens equal preceding closes in this exact window (checked against
+        # the source); preserve the complete OHLC digest independently.
         import hashlib
-        from geometry.pair_metrics import calculate_pair_metrics
-        from geometry.trendline import fit_anchor_trendline
         encoded = """13942,13908 13988,13908 14015,13975 13999,13963 13969,13953 13967,13928 13983,13931 13985,13956 13956,13935 13953,13919
 13930,13908 13947,13924 13939,13939 13941,13918 13928,13870 13910,13870 13910,13891 13915,13895 13916,13895 13895,13875
 13884,13872 13904,13881 13904,13887 13896,13887 13893,13875 13903,13882 13903,13867 13909,13877 13889,13839 13848,13840
@@ -249,12 +248,28 @@ class CountertrendStartOwnerTest(unittest.TestCase):
         self.assertEqual(len(rows), 199)
         self.assertEqual(hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest(),
                          "d35a677261a77ee9c94e66fa0ff08b49ed44ff5dd8e7ff89510c403e45942cf5")
-        original = pd.DataFrame(rows, columns=["high", "low"]) / 100
+        closes = [int(x) for x in """13908,13988,13988,13963,13967,13931,13983,13956,13935,13925,13924,13939,13939,13928,13870,13910,13895,13909,13895,13875,13881,13904,13887,13893,13882,13903,13881,13889,13842,13841,13844,13856,13833,13862,13868,13896,13868,13907,13811,13768,13784,13775,13792,13795,13781,13770,13779,13763,13763,13763,13763,13821,13813,13814,13828,13795,13794,13805,13806,13778,13774,13788,13788,13879,13922,13911,13924,13924,13904,13870,13885,13890,13914,13920,13927,13935,13910,13885,13846,13831,13798,13839,13830,13831,13816,13871,13865,13894,13905,13886,13855,13861,13830,13793,13859,13866,13884,13862,13860,13936,13938,13930,13971,14009,13995,13998,14039,14039,14070,14107,14119,14165,14154,14118,14095,14101,14079,14026,14013,14040,14014,14036,14032,14016,14008,13996,13965,13960,13996,14026,14019,14021,14025,13986,13991,13989,13962,13963,13966,13947,13958,13950,13928,13943,13963,13932,13909,13873,13877,13855,13856,13827,13807,13841,13780,13809,13822,13840,13876,13869,13851,13841,13824,13810,13837,13844,13859,13873,13891,13874,13936,13900,13875,13896,13902,13907,13886,13917,13911,13912,13890,13902,13880,13913,13934,13943,13954,13946,13995,14007,13990,13977,13974,13941,13980,14043,14045,14049,14042""".split(",")]
+        opens = [13942] + closes[:-1]
+        ohlc = [[o, h, l, c] for o, (h, l), c in zip(opens, rows, closes)]
+        self.assertEqual(len(ohlc), 199)
+        self.assertEqual(hashlib.sha256(json.dumps(ohlc, separators=(",", ":")).encode()).hexdigest(),
+                         "36162b5f117b9ec0f41f17d2ed82aac2b0ccd01cb6b5aca2f836d3e0058fc41d")
+        frame = pd.DataFrame(ohlc, columns=["open", "high", "low", "close"]) / 100
+        frame["time"] = [1796060700000 + i * 300000 for i in range(len(frame))]
+        # Editor OHLC has no volume; Geometry selection does not use it.
+        frame["volume"] = 0.
+        return frame
+
+    def test_soxx_original_and_corrected_start(self):
+        from geometry.pair_metrics import calculate_pair_metrics
+        from geometry.trendline import fit_anchor_trendline
+        original = self._soxx_frame()
         for mirror in (False, True):
             with self.subTest(mirror=mirror):
                 frame = original.copy()
                 if mirror:
                     frame["high"], frame["low"] = 300-original["low"], 300-original["high"]
+                    frame["open"], frame["close"] = 300-original["open"], 300-original["close"]
                 highs, lows = find_pivots(frame.copy())
                 def candidate(side, first, second):
                     points = [dict(index=i, price=float(frame.iloc[i][side])) for i in (first,second)]
@@ -287,6 +302,37 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                     ls = [p for p in lows if p["index"] <= 155]
                     incomplete = sequence(151, ls=ls)
                 self.assertIsNone(incomplete["countertrend_start_witness"])
+
+    def test_native_soxx_selects_corrected_initial_anchors(self):
+        # A/B acceptance alone does not establish native candidate generation
+        # or selection. Exercise the real pipeline on the full owner window.
+        import geometry.engine as engine
+        from unittest.mock import patch
+        frame = self._soxx_frame()
+        highs, lows = find_pivots(frame.copy())
+        expected = [159, 189, 155, 194]
+        previous = [151, 189, 155, 194]
+        traces = []
+        native = engine.evaluate_candidate_pair
+        def observe(u, l, *args, **kwargs):
+            g = native(u, l, *args, **kwargs)
+            keys = [u["line"]["anchor_index"],u["line"]["second_index"],
+                    l["line"]["anchor_index"],l["line"]["second_index"]]
+            if keys in (expected, previous):
+                traces.append((keys, None if g is None else dict(
+                    sequence=g.pair_metrics.get("anchor_sequence"),
+                    validation=g.validation,
+                    boundary=engine._is_boundary_structurally_valid(g),
+                    fresh=engine._is_candidate_fresh(g, _freshness_predicate))))
+            return g
+        with patch.object(engine, "evaluate_candidate_pair", side_effect=observe):
+            winner = engine.analyze_geometry(highs,lows,198,frame,_freshness_predicate)
+        actual = None if winner is None else [
+            winner.upper_line["anchor_index"],winner.upper_line["second_index"],
+            winner.lower_line["anchor_index"],winner.lower_line["second_index"]]
+        print("SOXX_NATIVE", dict(expected=expected, observed=actual, traces=traces))
+        self.assertIsNotNone(actual)
+        self.assertEqual((actual[0], actual[2]), (expected[0], expected[2]))
 
 
 if __name__ == "__main__":
