@@ -55,9 +55,9 @@ import type { Candle } from "../contracts/marketData";
 import {
   visibleRobotTradeMarkers, tradeTrianglePoints, tradeMarkerPaint, type RobotTradeMarker,
 } from "../chart/robotTradeMarkers";
-import { EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
+import { serializeReviewDrawings, EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
 import { initialSourceGeometryRange } from "../geometryFeedback/signalChartBridge";
-import { buildOwnerChartDraftV3, buildOwnerSignalDraft, type OwnerChartDraftV3, type OwnerChartPatternV3, type OwnerChartMovement, type OwnerWedgeSubtype, type OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
+import { OWNER_CHART_PATTERNS_V3, buildOwnerChartDraftV3, buildOwnerSignalDraft, type OwnerChartDraftV3, type OwnerChartPatternV3, type OwnerChartMovement, type OwnerWedgeSubtype, type OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import type { MarketSide, PaperLimitOrder } from "../contracts/trading";
 import type { LimitDraft } from "../orders/limitDraft";
 import { normalizedLimitDraftPrice } from "../orders/limitDraft";
@@ -240,7 +240,7 @@ export function ChartPanel({
   onSubmitOwnerSignal?: (proposal: OwnerSignalDraft) => Promise<{ proposalId: string; decision: string; reason: string }>;
   retrospectiveContext?: { asOfMs: number; barsSha256: string } | null;
   onExtendEditorHistory?: (precedingCount?: number) => Promise<void>;
-  onLoadPrecedingHistory?: (beforeMs?: number) => Promise<{ fromMs: number; barsSha256: string; candles: Candle[] }>;
+  onLoadPrecedingHistory?: (beforeMs?: number, fromMs?: number) => Promise<{ fromMs: number; barsSha256: string; candles: Candle[] }>;
   onEditorNavigate?: (mode: "TERMINAL" | "AUTOPILOT") => void;
   onShowCurrentEditorChart?: () => void;
   ownerChartMode?: boolean;
@@ -285,6 +285,11 @@ export function ChartPanel({
     ? [...preceding.candles, ...baseCandles] : baseCandles,
     [newSignalMode, preceding, baseCandles]);
   const [precedingStatus, setPrecedingStatus] = useState("");
+  const expandedDraftKey = editorMode && signalIdentity && snapshotRevision && barsSha256
+    ? JSON.stringify(["bybitscanner:expanded-owner-draft:v1", symbol, timeframe, signalIdentity,
+        snapshotRevision, barsSha256, retrospectiveContext?.asOfMs ?? null,
+        retrospectiveContext?.barsSha256 ?? null])
+    : null;
   const storageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}${newSignalMode && preceding ? `:preceding-${preceding.fromMs}-${preceding.barsSha256}` : ""}`;
   const historyRef = useRef(
     new DrawingHistory(
@@ -483,7 +488,7 @@ export function ChartPanel({
     }
   };
 
-  const switchSignalDrawingMode = () => {
+  const switchSignalDrawingMode = async () => {
     if (reviewPending || proposalPending || extensionPending) return;
     if (newSignalMode) {
       proposalHistoryRef.current = historyRef.current;
@@ -493,6 +498,56 @@ export function ChartPanel({
       setTool("select");
     } else {
       correctionHistoryRef.current = historyRef.current;
+      if (!preceding && expandedDraftKey && onLoadPrecedingHistory) {
+        let saved: string | null = null;
+        try { saved = globalThis.localStorage?.getItem(expandedDraftKey) ?? null; } catch { /* optional cache */ }
+        if (saved !== null) {
+          setExtensionPending(true);
+          setPrecedingStatus("Восстанавливается расширенный черновик…");
+          try {
+            const cached = JSON.parse(saved);
+            if (!cached || !Number.isSafeInteger(cached.fromMs) || cached.fromMs < 0 ||
+                typeof cached.barsSha256 !== "string" || !/^[0-9a-f]{64}$/.test(cached.barsSha256) ||
+                !Array.isArray(cached.drawings) || cached.drawings.length > 8 ||
+                !OWNER_CHART_PATTERNS_V3.includes(cached.pattern) ||
+                !["", "UP", "DOWN"].includes(cached.direction) ||
+                !["", "SLOWDOWN", "CORRECTION"].includes(cached.wedgeSubtype) ||
+                typeof cached.note !== "string" || cached.note.length > 1024)
+              throw new Error("Некорректный сохранённый черновик");
+            const verified = await onLoadPrecedingHistory(undefined, cached.fromMs);
+            const expanded = [...verified.candles, ...baseCandles];
+            if (verified.fromMs !== cached.fromMs || verified.barsSha256 !== cached.barsSha256 ||
+                expanded.length > 2000 ||
+                cached.drawings.some((line: DrawingObject) =>
+                  !["ray", "trend", "horizontal", "horizontal-ray", "vertical", "fibonacci", "ruler", "rectangle"].includes(line.type) ||
+                  line.locked !== false || line.hidden !== false ||
+                  typeof line.style?.color !== "string" || !Number.isFinite(line.style?.lineWidth) ||
+                  line.style.lineWidth <= 0))
+              throw new Error("История черновика не подтверждена");
+            serializeReviewDrawings(cached.drawings, expanded);
+            proposalHistoryRef.current = new DrawingHistory(cached.drawings);
+            setProposalPattern(cached.pattern);
+            setProposalDirection(cached.direction);
+            setProposalWedgeSubtype(cached.wedgeSubtype);
+            setProposalNote(cached.note);
+            setPreceding(verified);
+            setPrecedingStatus("Расширенный черновик восстановлен");
+          } catch (error) {
+            setPrecedingStatus("Не удалось восстановить черновик: " + (error instanceof Error ? error.message : "ошибка"));
+            return; // Keep cached work intact; no fallback to different candle indices.
+          } finally {
+            setExtensionPending(false);
+          }
+          // Do not load legacy base-window drawings after exact-window recovery.
+          historyRef.current = proposalHistoryRef.current;
+          setDrawings(historyRef.current.current);
+          setNewSignalMode(true);
+          setTool("crosshair");
+          setSelectedId(null);
+          setClearConfirmationOpen(false);
+          return;
+        }
+      }
       // Restore the owner's separate new-signal draft only from this exact
       // source signal, never from the original Scanner correction cache.
       if (proposalHistoryRef.current.current.length === 0 && !preceding) {
@@ -594,6 +649,17 @@ export function ChartPanel({
       // drawing cache must not crash the Editor or alter feedback authority.
     }
   }, [drawings, storageKey]);
+  useEffect(() => {
+    if (!newSignalMode || !preceding || !expandedDraftKey) return;
+    try {
+      globalThis.localStorage?.setItem(expandedDraftKey, JSON.stringify({
+        fromMs: preceding.fromMs, barsSha256: preceding.barsSha256, drawings,
+        pattern: proposalPattern, direction: proposalDirection, wedgeSubtype: proposalWedgeSubtype,
+        note: proposalNote,
+      }));
+    } catch { /* optional cache; server archive is independent */ }
+  }, [newSignalMode, preceding, expandedDraftKey, drawings, proposalPattern, proposalDirection,
+      proposalWedgeSubtype, proposalNote]);
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -1333,7 +1399,7 @@ export function ChartPanel({
                   onClick={() => onShowCurrentEditorChart?.()}>
                   Актуальный график
                 </button>
-                {newSignalMode && precedingStatus && <output role="status" aria-live="polite">{precedingStatus}</output>}
+                {precedingStatus && <output role="status" aria-live="polite">{precedingStatus}</output>}
                 {!newSignalMode && <button type="button" disabled={extensionPending || reviewPending || proposalPending}
                   aria-pressed={false} onClick={switchSignalDrawingMode}>
                   Создать новый сигнал
