@@ -1,11 +1,14 @@
 # MANUAL MAIN read-only service. The authorized Gitless EDITOR_ONLY monolith
 # may install/start this unit only after authenticated ingress attestation.
-# It is never enabled at boot and has no trading, PAPER DB or Robot authority.
+# Recover unexpected process failure only; explicit stop cancels restart.
+# No boot enablement or trading, PAPER DB or Robot authority.
 # Unlike PaperRuntime this process has no Robot/PAPER DB/STOP/TAKE owner.
 [Unit]
 Description=BybitScanner manual MAIN read gateway (loopback, no trading)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -16,8 +19,10 @@ Environment=BYBITSCANNER_MAIN_STATE_DIR=/var/lib/bybitscanner-manual-main
 LoadCredentialEncrypted=bybitscanner-main-store-key:/etc/bybitscanner/main-store-key.cred
 StateDirectory=bybitscanner-manual-main
 StateDirectoryMode=0700
+ExecStartPre=/opt/BybitScanner/venv/bin/python -m tools.vps_release_identity verify
 ExecStart=/opt/BybitScanner/venv/bin/python -m terminal.runtime.manual_main_read_server
-Restart=no
+Restart=on-failure
+RestartSec=5s
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
