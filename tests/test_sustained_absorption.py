@@ -4,7 +4,7 @@ import unittest
 
 from robot_entry_flow_evidence import TakerPrint
 from terminal.market_data.passive_box_replay import (
-    join_box_l200_certified_prints, observe_l200_window, replay_passive_box,
+    L200BookCursor, join_box_l200_certified_prints, observe_l200_window, replay_passive_box,
 )
 from terminal.market_data.sustained_absorption import (
     AvailablePrint, ReconstructedBook, observe_sustained_absorption,
@@ -168,14 +168,23 @@ class L200WindowTests(unittest.TestCase):
         self.assertEqual(observe_l200_window(**args).status, "INVALID_RECEIPT")
 
 
-    def joined_fixture(self):
+    def joined_fixture(self, *, rolling=False):
         from types import SimpleNamespace
         from tests.test_robot_pattern_flow_source import PatternFlowSourceTests
 
         tape, recent, previous, current = PatternFlowSourceTests.fading_source()
         close = PatternFlowSourceTests.CLOSE
         args = self.fixture()
-        shift = close - 60_000 - 900
+        shift = close - 21_000 if rolling else close - 60_000 - 900
+        if rolling:
+            tape["prints"] = tuple(
+                replace(p, timestamp_ms=p.timestamp_ms + 40_000,
+                        received_at_ms=p.received_at_ms + 40_000)
+                if p.trade_id in ("c", "d") else p for p in tape["prints"]
+            )
+            for row in recent["result"]["list"]:
+                if row["execId"] in ("c", "d"):
+                    row["time"] = str(int(row["time"]) + 40_000)
         frames = tuple((received + shift, {
             **frame, "cts": frame["cts"] + shift, "ts": frame["ts"] + shift,
         }) for received, frame in args["frames"])
@@ -202,7 +211,7 @@ class L200WindowTests(unittest.TestCase):
                          "source_box_candidate_id": source_id},
         )
         snapshot = {"tape": tape, "book_frames": frames,
-                    "subscription_acks": receipt["subscription_acks"]}
+                    "subscription_acks": receipt["subscription_acks"], "book_epoch": 1}
         return record, snapshot, receipt, recent, previous, current, close
 
     def test_exact_l200_interval_uses_certified_tape_without_entry_direction(self):
@@ -240,6 +249,59 @@ class L200WindowTests(unittest.TestCase):
         self.assertIsNone(join({**snapshot, "book_frames": shifted}))
         record.updated_at_ms = snapshot["book_frames"][0][0] + 1
         self.assertIsNone(join())
+
+    def test_cursor_survives_raw_snapshot_eviction_only_with_native_continuity(self):
+        args = self.fixture()
+        initial = args["frames"][0]
+        frames = (initial,) + tuple(
+            (999 + i * 100, {
+                "type": "delta", "topic": "orderbook.200.BTCUSDT",
+                "cts": 999 + i * 100, "ts": 999 + i * 100,
+                "data": {"s": "BTCUSDT", "u": 100 + i, "seq": 1000 + i,
+                         "b": [], "a": []},
+            }) for i in range(1, 1031)
+        )
+        cursor = L200BookCursor("BTCUSDT", 1, 100, epoch=1)
+        self.assertTrue(cursor.advance(frames[:1000], decision=200_000))
+        self.assertTrue(cursor.advance(frames[-1024:], decision=200_000))
+        self.assertIs(cursor.anchor, initial)
+        self.assertIs(cursor.last, frames[-1])
+        self.assertEqual(len(cursor.states), 1024)
+        end = frames[-1][0]
+        status, states = cursor.window(start=end - 20_000, end=end, decision=200_000)
+        self.assertEqual(status, "OBSERVED_UNATTESTED")
+        self.assertTrue(states)
+        self.assertEqual(states[-1].update_id, 1129)
+        self.assertEqual(states[-1].bids, cursor.states[-1].bids)
+        bad = (end + 200, {
+            **frames[-1][1], "cts": end + 200, "ts": end + 200,
+            "data": {**frames[-1][1]["data"], "u": 1132, "seq": 2032},
+        })
+        self.assertFalse(cursor.advance((bad,), decision=200_000))
+        self.assertEqual(cursor.status, "BOOK_CONTINUITY_UNPROVEN")
+        self.assertFalse(cursor.states)
+        self.assertFalse(cursor.advance(frames[-20:], decision=200_000))
+        self.assertEqual(cursor.status, "NO_BASELINE")
+
+    def test_cursor_join_uses_latest_complete_interval_and_native_epoch(self):
+        record, snapshot, receipt, recent, previous, current, close = self.joined_fixture(rolling=True)
+        cursor = L200BookCursor("BTCUSDT", snapshot["tape"]["generation"],
+                                record.updated_at_ms, epoch=snapshot["book_epoch"])
+        self.assertTrue(cursor.advance(snapshot["book_frames"][:15], decision=close + 5000))
+        self.assertTrue(cursor.advance(snapshot["book_frames"][10:], decision=close + 5000))
+        detached = {**snapshot, "book_frames": snapshot["book_frames"][10:]}
+        result = join_box_l200_certified_prints(
+            record, detached, None, recent, previous, current,
+            closed_at_ms=close, decision_ms=close + 5000, cursor=cursor,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.absorption.observation.windows[0].start_ms, close - 20_000)
+        self.assertEqual(result.absorption.observation.windows[-1].end_ms, close)
+        self.assertFalse(result.trading_authorized)
+        self.assertIsNone(join_box_l200_certified_prints(
+            record, {**detached, "book_epoch": 2}, None, recent, previous, current,
+            closed_at_ms=close, decision_ms=close + 5000, cursor=cursor,
+        ))
 
 
 if __name__ == "__main__":
