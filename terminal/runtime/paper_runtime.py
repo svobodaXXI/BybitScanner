@@ -2589,7 +2589,7 @@ class PaperRuntime:
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
             stamp = execution.get("entry_admission_version")
-            if candidate.signal_snapshot.get("pattern") == "Triangle Compression":
+            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
                 if (candidate.status == "APPROVED" and phase == "TRIANGLE_IMPULSE_ENTRY"
                         and execution.get("entry_mode") == "TRIANGLE_IMPULSE_LIMIT_V1"):
                     order_id = execution.get("limit_order_id")
@@ -2693,7 +2693,7 @@ class PaperRuntime:
             execution = candidate_state.get("execution") or {}
             if not isinstance(execution, Mapping):
                 continue
-            if candidate.signal_snapshot.get("pattern") == "Triangle Compression":
+            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
                 from terminal.application.triangle_impulse_entry import triangle_impulse_entry_window_valid
                 order_id = execution.get("limit_order_id")
                 order = active_by_id.get(order_id)
@@ -2832,7 +2832,7 @@ class PaperRuntime:
                     continue
                 execution = candidate.robot_state.get("execution") or {}
                 phase = candidate.robot_state.get("phase")
-                if candidate.signal_snapshot.get("pattern") == "Triangle Compression":
+                if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
                     if (candidate.status == "APPROVED" and phase == "TRIANGLE_IMPULSE_ENTRY"
                             and execution.get("entry_mode") == "TRIANGLE_IMPULSE_LIMIT_V1"):
                         order_id = execution.get("limit_order_id")
@@ -3698,7 +3698,7 @@ class PaperRuntime:
                 continue
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
-            if candidate.signal_snapshot.get("pattern") == "Triangle Compression":
+            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
                 if (phase != "TRIANGLE_IMPULSE_ENTRY"
                         or execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1"):
                     continue
