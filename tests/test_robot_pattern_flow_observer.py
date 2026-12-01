@@ -958,7 +958,7 @@ class ObserverTests(unittest.TestCase):
                     quote(executable=replace(book, health=BookHealth.STALE))
                 with self.assertRaises(RobotEntryLimitError):
                     quote(clock=window[1]+5001)
-                with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "100"}):
+                with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "10"}):
                     with self.assertRaises(RobotEntryLimitError):
                         quote()
                 self.assertFalse(observer.recent_once())
