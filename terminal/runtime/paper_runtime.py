@@ -5445,6 +5445,10 @@ class PaperRuntime:
             raise RuntimeError("Robot manual close candidate is not OPEN")
         state = dict(fresh.robot_state or {})
         execution = dict(state.get("execution") or {})
+        # A latched autonomous full close cannot be replaced by a second
+        # manual close identity while its exact command/fill is unresolved.
+        if "wedge_catapult_intent" in execution:
+            raise RuntimeError("Robot catapult close requires reconciliation")
         intent = execution.get("robot_close_all_manual_intent")
         if isinstance(intent, Mapping):
             if (
@@ -5768,6 +5772,15 @@ class PaperRuntime:
                     self._account_id
                 )
                 for symbol in candidate_symbols:
+                    if any(
+                        "wedge_catapult_intent" in ((item.robot_state or {}).get("execution") or {})
+                        for item in open_candidates if item.symbol == symbol
+                    ):
+                        # Whole-campaign preflight, before any second Market
+                        # intent; explicit reconciliation may finalize a
+                        # proven flat catapult, never blindly resubmit it.
+                        conflicting_work_symbols.add(symbol.value)
+                        continue
                     if (
                         any(item_symbol == symbol for item_symbol, _ in active_entries.values())
                         or any(item.symbol == symbol for item in obligations)

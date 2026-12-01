@@ -486,6 +486,17 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
         self.assertEqual(reopened.store.get_protection_projection(self.key).take_profit, self.fixture_take)
         self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+        from terminal.api.models import ClientActionId, CloseAllCommandRequest
+        with patch.object(reopened._robot_api, "full_close",
+                          side_effect=AssertionError("competing Market close")) as send:
+            response = reopened.robot_close_all(CloseAllCommandRequest(
+                ClientActionId("catapult-unresolved-close-all"),
+            ))
+            self.assertEqual(send.call_count, 0)
+        self.assertEqual(len(response.results), 1)
+        self.assertEqual(response.results[0].reason_code, "robot_close_work_inflight")
+        self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
+        self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
 
     def test_dynamic_fade_uses_same_reduce_only_owner_and_tightens_stop_after_fill(self):
         from unittest.mock import patch
