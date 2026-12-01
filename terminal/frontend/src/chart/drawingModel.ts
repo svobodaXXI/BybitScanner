@@ -152,6 +152,20 @@ export class DrawingHistory {
   constructor(initial: DrawingObject[] = []) {
     this.current = snapshotDrawings(initial);
   }
+  /** Reindex the entire undo/redo history when candles are prepended. Prices
+   * and the actual candle identities must remain unchanged. */
+  prependCandles(count: number) {
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error("Invalid candle prefix");
+    if (count === 0) return this.current;
+    const shift = (drawings: DrawingObject[]) => drawings.map((drawing) => ({
+      ...drawing,
+      anchors: drawing.anchors.map((anchor) => ({ ...anchor, logical: anchor.logical + count })),
+    }));
+    this.past = this.past.map(shift);
+    this.future = this.future.map(shift);
+    this.current = shift(this.current);
+    return this.current;
+  }
   canUndo() { return this.past.length > 0; }
   commit(next: DrawingObject[]) {
     // One pointer gesture / completed drawing = one reversible step.
