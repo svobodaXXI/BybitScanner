@@ -11,6 +11,8 @@ from scanner_geometry_cursor import (
     load_scanner_catchup_closed_candles,
     project_frozen_geometry_to_robot_1m,
     project_latest_geometry_index,
+    wedge_monitoring_x2_index,
+    wedge_monitoring_end_reason,
 )
 
 
@@ -139,6 +141,79 @@ class ScannerGeometryCursorTests(unittest.TestCase):
         self.assertLess(0.12681, boundary_price(
             snapshot, side="upper", geometry_index=index,
         ))
+
+    def test_wedge_x2_projects_native_start_and_fractional_apex_once(self):
+        from decimal import Decimal
+        for minutes in (1, 5, 60):
+            with self.subTest(minutes=minutes):
+                snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+                    geometry_index=199, source_candle_time_ms=1_800_000,
+                    timeframe="1",
+                ), apex_index=220.25)
+                source = snapshot["geometry"]
+                source["start_index"] = 180
+                source["pair_metrics"] = {"reference_price": 100, "start_width": 20}
+                snapshot["scanner_source_timeframe"] = str(minutes)
+                snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+                    source, source_timeframe=str(minutes),
+                )
+                self.assertEqual(snapshot["robot_geometry"]["start_index"], 180)
+                horizon = Decimal(199) + Decimal("61.5") * minutes
+                self.assertEqual(wedge_monitoring_x2_index(snapshot), horizon)
+                self.assertIsNone(wedge_monitoring_end_reason(
+                    snapshot, geometry_index=int(horizon), candle_high=119, candle_low=99,
+                ))
+                self.assertEqual(wedge_monitoring_end_reason(
+                    snapshot, geometry_index=int(horizon) + 1, candle_high=119, candle_low=99,
+                ), "WEDGE_X2_EXCEEDED")
+
+    def test_wedge_monitoring_target_is_full_potential_both_directions(self):
+        for pattern, before, touched in (
+            ("Falling Wedge", (119, 99), (120, 99)),
+            ("Rising Wedge", (101, 81), (101, 80)),
+        ):
+            with self.subTest(pattern=pattern):
+                snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+                    geometry_index=199, source_candle_time_ms=1_800_000,
+                    timeframe="1",
+                ), apex_index=220)
+                snapshot["pattern"] = pattern
+                snapshot["scanner_source_timeframe"] = "1"
+                snapshot["geometry"]["start_index"] = 180
+                snapshot["geometry"]["pair_metrics"] = {
+                    "reference_price": 100, "start_width": 20,
+                }
+                for index in (200, 220, 221, 260):
+                    self.assertIsNone(wedge_monitoring_end_reason(
+                        snapshot, geometry_index=index, candle_high=before[0], candle_low=before[1],
+                    ))
+                    self.assertEqual(wedge_monitoring_end_reason(
+                        snapshot, geometry_index=index, candle_high=touched[0], candle_low=touched[1],
+                    ), "WEDGE_POTENTIAL_REACHED")
+                self.assertEqual(wedge_monitoring_end_reason(
+                    snapshot, geometry_index=261, candle_high=before[0], candle_low=before[1],
+                ), "WEDGE_X2_EXCEEDED")
+
+    def test_wedge_x2_rejects_missing_or_inconsistent_frozen_evidence(self):
+        snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+            geometry_index=199, source_candle_time_ms=1_800_000, timeframe="1",
+        ))
+        snapshot["scanner_source_timeframe"] = "5"
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_x2_index(snapshot)
+        snapshot["geometry"]["start_index"] = 180
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_x2_index(snapshot)
+        snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe="5",
+        )
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_end_reason(
+                snapshot, geometry_index=200, candle_high=101, candle_low=99,
+            )
+        snapshot["robot_geometry"]["apex"]["index"] += 1
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_x2_index(snapshot)
 
     def test_projection_advances_in_frozen_index_space(self):
         snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
