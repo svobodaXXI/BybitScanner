@@ -642,7 +642,12 @@ def test_wick_sweep_owner_mirror_pristine_slope_still_allows_breakout(root, fixe
 
 
 @pytest.mark.parametrize("premature_wick", [False, True])
-def test_wedge_mirror_checks_post_end_confirmation_gap(root, fixed_levels, premature_wick):
+@pytest.mark.parametrize("pattern,side", [
+    ("Falling Wedge", "upper"), ("Triangle Compression", "upper"),
+    ("Triangle Compression", "lower"),
+])
+def test_compression_mirror_checks_post_end_confirmation_gap(
+        root, fixed_levels, premature_wick, pattern, side):
     from mirror_levels.levels import levels_from_geometry
 
     geometry = {
@@ -652,12 +657,20 @@ def test_wedge_mirror_checks_post_end_confirmation_gap(root, fixed_levels, prema
                        "slope": -0.005, "intercept": 99.0},
         "end_index": 24,
     }
+    if pattern == "Triangle Compression":
+        geometry["lower_line"]["slope"] = 0.005
+    if side == "lower":
+        upper, lower = geometry["upper_line"], geometry["lower_line"]
+        geometry["upper_line"], geometry["lower_line"] = (
+            {**lower, "slope": -lower["slope"], "intercept": 200-lower["intercept"]},
+            {**upper, "slope": -upper["slope"], "intercept": 200-upper["intercept"]},
+        )
     levels = levels_from_geometry(
-        symbol="TESTUSDT", timeframe="1", pattern="Falling Wedge",
+        symbol="TESTUSDT", timeframe="1", pattern=pattern,
         geometry=geometry, candle_times_ms=[i * M for i in range(29)],
         decision_index=27,
     )
-    level = next(lv for lv in levels if lv.side == "upper")
+    level = next(lv for lv in levels if lv.side == side)
     assert level.confirmed_at_ms == 28 * M
     assert level.provenance["formation_end_open_ms"] == 24 * M
     fixed_levels["levels"] = [level]
@@ -666,6 +679,8 @@ def test_wedge_mirror_checks_post_end_confirmation_gap(root, fixed_levels, prema
     if premature_wick:
         bars[26] = (99.5, 102.75, 99.1, 99.5)  # before confirmation, after END
     bars.append((99.5, 105.0, 99.4, 104.0))
+    if side == "lower":
+        bars = [(200-o, 200-l, 200-h, 200-c) for o,h,l,c in bars]
     summary = observe(frame(bars), root)
     record = ms.load_state("TESTUSDT", "1", root)["records"][level.level_id]
     assert record["candidate"] is (not premature_wick)
@@ -782,13 +797,16 @@ def test_triangle_chart_preserves_exact_pair_after_opposite_alias(selected_side,
     assert set(registry.levels) == {earlier.level_id, selected.level_id}
 
 
-def test_legacy_engine_wedge_without_end_cannot_prove_freshness():
+@pytest.mark.parametrize("pattern", ["Falling Wedge", "Triangle Compression"])
+def test_legacy_engine_compression_without_end_cannot_prove_freshness(pattern):
     level = line_level(symbol="TESTUSDT", timeframe="1",
-                       pattern="Falling Wedge", side="upper",
+                       pattern=pattern, side="upper",
                        first=(0, 103.0), second=(5 * M, 102.95),
                        confirmed_at_ms=28 * M,
                        provenance={"decision_index": 27})
-    assert ms._prior_wick_rejection(level, [], 30 * M) == "prior_wick_history_unavailable"
+    rows = [{"open_time_ms": i*M, "close_time_ms": (i+1)*M,
+             "high": 100.0, "low": 99.0} for i in (28, 29)]
+    assert ms._prior_wick_rejection(level, rows, 30 * M) == "prior_wick_history_unavailable"
 
 
 def test_level_without_parent_fresh_breakout_becomes_candidate_and_first_retest_is_terminal(root, fixed_levels):
