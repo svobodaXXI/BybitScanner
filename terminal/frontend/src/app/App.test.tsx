@@ -121,6 +121,43 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   }, { timeout: 3000 });
 });
 
+it("renders only selected writable MAIN limit orders in the manual chart", async () => {
+  const accountId = "bybit-chart";
+  const order = (symbol: string, order_id: string, status = "open") => ({
+    account_id: accountId, symbol, order_id, status, side: "Buy",
+    order_type: "Limit", price: "99", quantity: "1",
+  });
+  const reply = (body: unknown, ok = true) => ({ ok, json: async () => body });
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/manual-main/terminal-preference")
+      return reply({ ok: true, account_id: accountId });
+    if (url === "/api/accounts/mode-preferences")
+      return reply({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
+    if (url === "/api/manual-main/accounts")
+      return reply({ ok: true, accounts: [{ id: accountId, provider: "BYBIT",
+        environment: "MAINNET", status: "READY" }] });
+    if (url === "/api/manual-main/accounts/" + accountId + "/refresh" && options?.method === "POST")
+      return reply({ ok: true });
+    if (url === "/api/manual-main/accounts/" + accountId + "/summary")
+      return reply({ ok: true, summary: {
+        account_id: accountId, environment: "MAINNET", status: "READY",
+        refresh_generation: 1, trading_enabled: true, wallet_balance_usdt: "100",
+        total_equity_usdt: "100", available_balance_usdt: "100", positions: [],
+        orders: [order("BTCUSDT", "active"), order("ETHUSDT", "other"),
+          order("BTCUSDT", "closed", "cancelled")],
+      } });
+    return reply({}, false);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+  expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
+  fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
+});
+
 it("collapses and restores one DOM plus Smart Tape side panel", () => {
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false })));
   render(<App />);
