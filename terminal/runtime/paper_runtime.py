@@ -6225,6 +6225,7 @@ class PaperRuntime:
             tick_size_provider=lambda symbol: self._instrument_provider(symbol).tick_size,
             clock_ms=lambda: int(time.time() * 1000),
             incident_dir=self._robot_incident_dir,
+            box_impulse_paper_enabled=self._box_impulse_paper_enabled,
         )
         monitor.tick()
 
