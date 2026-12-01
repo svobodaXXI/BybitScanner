@@ -115,6 +115,12 @@ def check_npm_lock(frontend, tree, uid):
     for path in tree.iterdir():
         if path.name in (".bin", ".package-lock.json"):
             continue
+        if path.name == ".vite-temp":
+            # Vite may leave its temporary config directory after a build.
+            # Only an empty trusted directory is disposable without npm metadata.
+            protected_dir(path, uid)
+            require(not any(path.iterdir()), "vite_temp_not_empty")
+            continue
         members = list(path.iterdir()) if path.name.startswith("@") and path.is_dir() and not path.is_symlink() else [path]
         require(bool(members) and all(
             "node_modules/" + member.relative_to(tree).as_posix() in actual
