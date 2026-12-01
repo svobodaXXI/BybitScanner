@@ -16,6 +16,7 @@ upper / lower geometry candidates.
 
 
 from .compression import calculate_compression
+from .envelope_metrics import evaluate_formation_body_fit, evaluate_strict_wedge_wicks
 
 
 def line_value(
@@ -354,6 +355,63 @@ def first_wave_extension_valid(upper_line, lower_line, highs, lows):
     return valid
 
 
+def _extension_has_outer_contour_evidence(upper_candidate, lower_candidate,
+                                          highs, lows, candles, current_index):
+    """Prove the earlier B cannot enclose this episode, not merely a worse fit.
+
+    Hold the opposite boundary fixed. A converging upper ray cannot be
+    steeper than the lower ray; a converging lower ray cannot be flatter
+    than the upper ray. For a triangle the moved side also has its own
+    required slope sign. The limiting slope is therefore the most outward
+    possible ray through the skipped pivot, NOT a published boundary.
+    A later structural contact within a multi-body breach run beyond that
+    limit proves every admissible ray through the skipped pivot fails.
+    Require the proposed two real rays to enclose all candles to their
+    actual supporting END. No candle evidence, no exception to A/B.
+    """
+    if candles is None:
+        return False
+    upper, lower = upper_candidate["line"], lower_candidate["line"]
+    try:
+        ui, li = upper["anchor_index"], lower["anchor_index"]
+        us, ls = upper["slope"], lower["slope"]
+        end = max(p["index"] for candidate in (upper_candidate, lower_candidate)
+                  for p in (candidate.get("points") or []))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not (us < ls and ((us < 0 and ls < 0) or (0 < us and 0 < ls)
+                         or (us < 0 < ls))):
+        return False
+    if end > current_index:
+        return False
+    if any(evaluate_strict_wedge_wicks(line, candles, side, end, current_index) != []
+           for side, line in (("upper", upper), ("lower", lower))):
+        return False
+    if li < ui:
+        side, a, b, points = "upper", li, ui, highs or []
+        limit = 0 if us < 0 < ls else ls
+    else:
+        side, a, b, points = "lower", ui, li, lows or []
+        limit = 0 if us < 0 < ls else us
+    # Must contain a subsequent confirmed structural contact, not just
+    # the new B or an isolated wick. Keep the existing ATR body measure.
+    later = {p["index"] for p in points if b < p["index"] <= end}
+    skipped = [p for p in points if a < p["index"] < b]
+    if not later or not skipped:
+        return False
+    for p in skipped:
+        i, price = p["index"], float(p["price"])
+        bound = dict(anchor_index=i, slope=limit, intercept=price-limit*i)
+        bound_upper, bound_lower = (bound, lower) if side == "upper" else (upper, bound)
+        fit = evaluate_formation_body_fit(bound_upper, bound_lower, candles, end)
+        if fit is None or not any(
+                last >= max(first, b+1)+1
+                and any(max(first, b+1) <= k <= last for k in later)
+                for first, last in fit[side]["breach_runs"]):
+            return False
+    return True
+
+
 def calculate_pair_metrics(
     upper_candidate,
     lower_candidate,
@@ -540,6 +598,7 @@ def calculate_pair_metrics(
     expected_secondary_index = None
     sequence_valid = False
     extended_first_wave = False
+    extension_outer_contour_valid = None
 
     if (
         upper_slope > 0
@@ -651,6 +710,10 @@ def calculate_pair_metrics(
             float(secondary_price), primary_anchor, secondary_anchor,
             candles, opposite_points
         )
+        if extended_first_wave:
+            extension_outer_contour_valid = _extension_has_outer_contour_evidence(
+                upper_candidate, lower_candidate, highs, lows, candles, current_index
+            )
 
         # The first anchor must END the preceding impulse: the impulse leg
         # starts at the last confirmed opposite-side pivot before it and
@@ -801,6 +864,7 @@ def calculate_pair_metrics(
             and impulse_leg_valid
             and (first_wave_single or extended_first_wave)
             and extension_terminal
+            and (not extended_first_wave or extension_outer_contour_valid)
         )
 
     else:
@@ -853,6 +917,9 @@ def calculate_pair_metrics(
 
         "extended_first_wave":
             extended_first_wave,
+
+        "extension_outer_contour_valid":
+            extension_outer_contour_valid,
 
         "valid":
             sequence_valid
