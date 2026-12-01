@@ -158,6 +158,155 @@ def _assert_synthetic_catapult_preview_then_explicit_owner_close(case, direction
                      Decimal("0"))
 
 
+def _assert_remainder_catapult(case, direction, *, unknown=False):
+    """Actual owner partial + STOP + autonomous residual execution.
+
+    The fixture has no frozen geometry; inject only the typed observation,
+    while pure observation tests separately cover the causal geometry.
+    """
+    from dataclasses import replace
+    from unittest.mock import patch
+    from robot_protection import WedgeCatapultObservation
+    from robot_entry_flow_evidence import CandidateBoundFlowEvidence, FlowTransition
+    from terminal.application.robot_manual_close_proof import load_historical_robot_catapult_close
+    from terminal.api.models import CommandResult
+    from tests.test_robot_paper_acceptance import _event_book
+
+    runtime = case.runtime
+    is_long = direction == "LONG"
+    if is_long:
+        case.assertEqual(case.run_partial().status, CommandResultStatus.COMPLETED)
+        profit_book = _crossing_book(case.symbol.value, bid="64800", ask="64800.5")
+    else:
+        case.assertEqual(case._partial().status, CommandResultStatus.COMPLETED)
+        profit_book = case._book()
+    case.assertEqual(runtime._robot_wedge_be_reconcile_partial(
+        case.candidate_id, book=profit_book, worst_case_slippage_ticks=2,
+    ).status, CommandResultStatus.COMPLETED)
+    record = runtime.store.get_robot_candidate(case.candidate_id)
+    position = runtime.store.get_position_projection(case.key)
+    protection = runtime.store.get_protection_projection(case.key)
+    previous = runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(len(previous), 2)
+    case.assertIn("wedge_be_stop_intent", record.robot_state["execution"])
+    closed_ms = (max(f.exchange_timestamp_ms for f in previous) // 60_000 + 3) * 60_000
+    clock_ms = closed_ms + 5000
+    receipt = CandidateBoundFlowEvidence(
+        candidate_id=case.candidate_id, state_revision=record.state_revision,
+        symbol=case.symbol.value, direction=direction,
+        source_kind="BYBIT_TRIPLE_CLOSED_M1_CERTIFIED",
+        closed_at_ms=closed_ms, decision_ms=closed_ms + 2000,
+        print_facts_sha256="b" * 64, source_complete=True,
+        receipt_cutoff_proven=True, transport_generation_proven=True,
+        transition=FlowTransition(
+            known_at_ms=closed_ms + 2000, current_delta_fraction=Decimal("-0.24" if is_long else "0.24"),
+            current_price_change_bps=Decimal("-3" if is_long else "3"),
+            buy_wave_accelerating=not is_long, sell_wave_accelerating=is_long,
+            buy_impact_fading=False, sell_impact_fading=False,
+            bid_refill_observed=None, ask_refill_observed=None,
+            buy_absorption_candidate=None, sell_absorption_candidate=None,
+        ),
+    )
+    candle = {"time_ms": closed_ms - 60_000, "high": "64800", "low": "63700"}
+    def observation(candidate, flow, bar, book, *, partial, **facts):
+        case.assertEqual(candidate.state_revision, record.state_revision)
+        case.assertEqual(partial.remaining_quantity, position.quantity.value)
+        case.assertEqual(facts["active_stop"], protection.stop_loss)
+        case.assertEqual(flow, receipt)
+        case.assertEqual(bar, candle)
+        price = book.bids[0].price.value if is_long else book.asks[0].price.value
+        sign = Decimal(1) if is_long else Decimal(-1)
+        qty, avg = partial.remaining_quantity, partial.average_entry
+        gross = sign * (price - avg) * qty
+        fee = price * qty * facts["exit_fee_rate"]
+        net = gross - partial.total_entry_fees - fee
+        net += partial.realized_gross_pnl - partial.realized_exit_fees
+        remainder_net = gross - fee - partial.total_entry_fees * qty / partial.original_quantity
+        stop_net = (
+            partial.realized_gross_pnl - partial.realized_exit_fees - partial.total_entry_fees
+            + sign * (protection.stop_loss - avg) * qty
+            - protection.stop_loss * qty * facts["exit_fee_rate"]
+        )
+        return WedgeCatapultObservation(
+            candidate.candidate_id, candidate.state_revision, flow.closed_at_ms,
+            book.received_at_ms, flow.print_facts_sha256, qty, price, net,
+            remainder_net, stop_net,
+        )
+    runtime._wedge_be_auto_paper_enabled = True
+    runtime._impulse_fade_paper_enabled = True
+    case.assertFalse(runtime._wedge_remainder_catapult_paper_enabled)
+    with patch("time.time", return_value=clock_ms / 1000), patch(
+        "robot_protection.observe_wedge_remainder_catapult", side_effect=observation,
+    ) as observe:
+        book = (_crossing_book(case.symbol.value, bid="64800", ask="64800.5")
+                if is_long else case._book())
+        # Existing two flags alone must not activate this new policy.
+        result = runtime._robot_wedge_be_auto_step(
+            case.candidate_id, symbol=case.symbol.value, candle=candle, book=book, fade_receipt=receipt,
+        )
+        case.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        case.assertEqual(observe.call_count, 0)
+        case.assertEqual(runtime.store.load_executions_for_symbol(case.account, case.symbol), previous)
+        runtime._wedge_remainder_catapult_paper_enabled = True
+        if unknown:
+            unconfirmed = CommandResult("unknown-rem", CommandResultStatus.UNKNOWN, "unknown",
+                                        "unconfirmed", None, True)
+            with patch.object(runtime._robot_api, "full_close", return_value=unconfirmed) as send:
+                result = runtime._robot_wedge_be_auto_step(
+                    case.candidate_id, symbol=case.symbol.value, candle=candle, book=book, fade_receipt=receipt,
+                )
+                case.assertEqual(send.call_count, 1)
+        else:
+            result = runtime._robot_wedge_be_auto_step(
+                case.candidate_id, symbol=case.symbol.value, candle=candle, book=book, fade_receipt=receipt,
+            )
+    candidate = runtime.store.get_robot_candidate(case.candidate_id)
+    intent = candidate.robot_state["execution"]["wedge_catapult_intent"]
+    case.assertEqual(intent["version"], 2)
+    case.assertEqual(intent["scope"], "REMAINDER")
+    case.assertEqual(intent["remaining_quantity"], str(position.quantity.value))
+    case.assertEqual(intent["partial_exec_id"], previous[1].dedup_key.exec_id.value)
+    if unknown:
+        case.assertEqual(result.status, CommandResultStatus.UNKNOWN)
+        case.assertEqual(runtime.store.get_protection_projection(case.key), protection)
+        case.assertEqual(runtime.store.get_position_projection(case.key), position)
+        with patch.object(runtime._robot_api, "full_close", side_effect=AssertionError("no repeat")) as send:
+            replay = runtime._robot_catapult_recovery_without_book(case.candidate_id, case.symbol.value)
+            case.assertEqual(replay.status, CommandResultStatus.UNKNOWN)
+            case.assertEqual(send.call_count, 0)
+        with patch("time.time", return_value=(clock_ms + 1000) / 1000):
+            crossing = (_event_book(case.symbol.value, bid=protection.stop_loss - Decimal("0.5"),
+                                    ask=protection.stop_loss) if is_long else
+                        _event_book(case.symbol.value, bid=protection.stop_loss,
+                                    ask=protection.stop_loss + Decimal("0.5")))
+            obligation = runtime.evaluate_robot_protection_crossing(
+                case.symbol.value, crossing, event_id="unknown-remainder-native-stop",
+                received_at_ms=crossing.received_at_ms,
+            )
+            case.assertEqual(obligation.status, "RESOLVED")
+    else:
+        case.assertEqual(result.status, CommandResultStatus.COMPLETED)
+    trade = runtime.store.get_robot_trade(case.trade_id)
+    case.assertEqual(trade.exit_reason, "STOP" if unknown else "CATAPULT_FULL")
+    case.assertEqual(runtime.store.get_position_projection(case.key).quantity.value, 0)
+    fills = runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(len(fills), 3)
+    exits = tuple(f for f in fills if f.side.value == ("Sell" if is_long else "Buy"))
+    sign = Decimal(1) if is_long else Decimal(-1)
+    gross = sum((sign * f.quantity.value * (f.price.value - trade.average_entry)
+                 for f in exits), Decimal(0))
+    case.assertEqual(sum(f.quantity.value for f in exits), trade.entry_quantity)
+    case.assertEqual(trade.realized_pnl_usdt, gross)
+    case.assertEqual(trade.fees_costs_usdt, sum(f.fee for f in fills))
+    if not unknown:
+        with patch.object(runtime.store, "get_position_projection",
+                          side_effect=AssertionError("historical read must not use current position")):
+            proof = load_historical_robot_catapult_close(runtime.store, case.trade_id)
+        case.assertIsNotNone(proof)
+        case.assertEqual(proof.realized_pnl_usdt, gross)
+        case.assertEqual(proof.fees_costs_usdt, trade.fees_costs_usdt)
+
+
 def _assert_partial_then_close_all(case, direction, *, book, split=False):
     """Actual serialized PAPER close of the proven remainder, not a mock fill."""
     from dataclasses import replace
@@ -495,6 +644,12 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
             SQLiteStore._initialize_or_validate_schema(conn)
             self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
+
+    def test_long_remainder_catapult_exact_actual_fills_and_historical_proof(self):
+        _assert_remainder_catapult(self, "LONG")
+
+    def test_unknown_remainder_catapult_preserves_native_stop(self):
+        _assert_remainder_catapult(self, "LONG", unknown=True)
 
     def test_catapult_real_paper_full_close_exact_fees_and_reason(self):
         from unittest.mock import patch
@@ -1560,6 +1715,9 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
             self.candidate_id,
         ).robot_state["execution"]["wedge_be_partial_intent"]
         self.assertTrue(intent["reduce_only_required"])
+
+    def test_short_remainder_catapult_exact_actual_fills_and_historical_proof(self):
+        _assert_remainder_catapult(self, "SHORT")
 
     def test_short_partial_then_manual_close_all_accounts_whole_lot(self):
         self.assertEqual(self._partial().status, CommandResultStatus.COMPLETED)
