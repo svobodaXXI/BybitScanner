@@ -565,6 +565,47 @@ def test_take_closed_update_is_one_detached_pinned_stage_owner_request(monkeypat
     assert all("PAPER_AUTO" not in str(s) for s in unit)
 
 
+def test_staged_coordinator_preserves_exact_owner_request_and_predecessor(tmp_path, monkeypatch, capsys):
+    isolated_owner_request_journal(tmp_path, monkeypatch)
+    from pathlib import Path
+    import json
+    import pytest
+    stage = Path("/var/lib/bybitscanner-stage-git-" + SHA)
+    monkeypatch.setattr(control, "_verified_take_closed_stage", lambda sha: stage)
+    old = "c" * 40
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == "systemctl":
+            return completed(cmd, out="LoadState=not-found\n")
+        return completed(cmd)
+
+    with pytest.raises(ValueError, match="staged_coordinator_requires"):
+        control.submit("update-and-start", SHA, R, "win-pc", run=run, uid=0,
+                       staged_coordinator=True)
+    assert not calls
+    assert control.submit("update-and-start", SHA, R, "win-pc", run=run, uid=0,
+                          staged_coordinator=True, expected_installed_sha=old) == 0
+    assert len(calls) == 2
+    unit = calls[1]
+    assert "--working-directory=" + str(stage) in unit
+    assert unit[-7:] == ["-m", "tools.paper_maintenance", SHA,
+                         "--action", "update-and-start",
+                         "--expected-installed-sha", old]
+    recorded = control._owner_request_path(R).read_bytes()
+    assert json.loads(recorded)["staged_coordinator"] is True
+    assert control.submit("update-and-start", SHA, R, "win-pc", run=run, uid=0,
+                          expected_installed_sha=old) == 2
+    assert "IDENTITY_MISMATCH" in capsys.readouterr().out
+    assert control.submit("update-and-start", SHA, R, "win-pc", run=run, uid=0,
+                          staged_coordinator=True, expected_installed_sha=old) == 2
+    assert control._owner_request_path(R).read_bytes() == recorded
+    assert sum(cmd[0] == "systemd-run" for cmd in calls) == 1
+    control._print_unknown_request_intent(R)
+    assert "REQUEST_INTENT=RECORDED" in capsys.readouterr().out
+
+
 def test_take_closed_update_refuses_unverified_old_installed_source(monkeypatch, tmp_path):
     isolated_owner_request_journal(tmp_path, monkeypatch)
     from pathlib import Path
