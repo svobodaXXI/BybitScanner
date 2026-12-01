@@ -59,6 +59,7 @@ from .triangle_boundaries import (
     anchor_order_possible,
     build_triangle_only_lines,
     build_closed_wick_triangle_pairs,
+    local_alternation_pivots,
     is_triangle_only
 )
 
@@ -280,6 +281,31 @@ def _preserve_corrective_episode(candidates, candles):
             if i not in tails or tails[i] not in owners]
 
 
+def _pivot_keys(points):
+    return {(point["index"], float(point["price"])) for point in points}
+
+
+def _line_anchor_key(line):
+    return line["anchor_index"], float(line["anchor_price"])
+
+
+def _recovered_start_lines(local_points, global_keys):
+    # Reuse the normal candidate construction and bounded filter. Only
+    # previously omitted, confirmed alternating starts enter this pool.
+    return filter_candidates([
+        candidate for candidate in build_candidate_lines(local_points)
+        if _line_anchor_key(candidate["line"]) not in global_keys
+    ])
+
+
+def _uses_recovered_start(upper_line, lower_line, global_keys, local_keys):
+    u, l = _line_anchor_key(upper_line), _line_anchor_key(lower_line)
+    return (
+        (u not in global_keys[0] or l not in global_keys[1])
+        and u in local_keys[0] and l in local_keys[1]
+    )
+
+
 def analyze_geometry(
     highs,
     lows,
@@ -394,9 +420,21 @@ def analyze_geometry(
         max_span=(round((current_index+1)*GEOMETRY_MAX_STRUCTURE_SPAN_RATIO)
                   if current_index is not None else None),
     )
-    upper_candidates = upper_candidates + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs]
+    # Recover a confirmed alternating swing omitted by the global same-side
+    # price filter. Its candidate pair must use the SAME structural pivot
+    # context in both the early chronology gate and the full evaluator.
+    # Do not replace the global pivots or change ordinary pairs.
+    local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    global_keys = (_pivot_keys(highs), _pivot_keys(lows))
+    local_keys = (_pivot_keys(local_highs), _pivot_keys(local_lows))
+    recovered_upper = _recovered_start_lines(local_highs, global_keys[0])
+    recovered_lower = _recovered_start_lines(local_lows, global_keys[1])
+    for candidate in recovered_upper + recovered_lower:
+        candidate["recovered_structural_start"] = True
 
-    lower_candidates = lower_candidates + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs]
+    upper_candidates = upper_candidates + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
+
+    lower_candidates = lower_candidates + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
 
     if (
         not upper_candidates
@@ -431,14 +469,29 @@ def analyze_geometry(
             if upper_episode != lower_episode:
                 continue
 
+            uses_recovery = _uses_recovered_start(
+                upper_candidate["line"], lower_candidate["line"], global_keys, local_keys
+            )
+            if (upper_candidate.get("recovered_structural_start")
+                    or lower_candidate.get("recovered_structural_start")) and not uses_recovery:
+                continue
+            pair_highs, pair_lows = (local_highs, local_lows) if uses_recovery else (highs, lows)
+            if uses_recovery:
+                us, ls = upper_candidate["line"]["slope"], lower_candidate["line"]["slope"]
+                if not ((us > 0 and ls > 0) or (us < 0 and ls < 0) or (us < 0 < ls)):
+                    continue
+                if not anchor_order_possible(upper_candidate["line"], lower_candidate["line"],
+                                             pair_highs, pair_lows):
+                    continue
+
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
             if not wedge_hull_pair_allowed(upper_candidate, lower_candidate,
-                                           highs, lows, candles, current_index):
+                                           pair_highs, pair_lows, candles, current_index):
                 continue
             if (is_strict_wedge_support(upper_candidate) or
                     is_strict_wedge_support(lower_candidate)) and not anchor_order_possible(
-                        upper_candidate["line"], lower_candidate["line"], highs, lows):
+                        upper_candidate["line"], lower_candidate["line"], pair_highs, pair_lows):
                 continue
 
             #
@@ -456,8 +509,8 @@ def analyze_geometry(
                 and anchor_order_possible(
                     upper_candidate["line"],
                     lower_candidate["line"],
-                    highs,
-                    lows
+                    pair_highs,
+                    pair_lows
                 )
             ):
                 continue
@@ -465,8 +518,8 @@ def analyze_geometry(
             geometry = evaluate_candidate_pair(
                 upper_candidate,
                 lower_candidate,
-                highs=highs,
-                lows=lows,
+                highs=pair_highs,
+                lows=pair_lows,
                 current_index=current_index,
                 candles=candles,
                 **atr_kwargs
@@ -581,7 +634,7 @@ def analyze_geometry(
             # A newly recovered two-contact edge is a fresh formation
             # alternative only. Do not introduce new stale diagnostics into
             # the legacy fallback pool (INJ frozen control).
-            if (pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick")) and not _is_candidate_fresh(
+            if (uses_recovery or pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick")) and not _is_candidate_fresh(
                     geometry, freshness_predicate):
                 continue
 
