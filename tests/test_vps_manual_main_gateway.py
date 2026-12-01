@@ -487,6 +487,48 @@ def _gateway_deploy_fixture(tmp_path, *, fail_nginx_test=False):
                 verify=lambda _path: "a" * 40), site, original, calls
 
 
+def test_gateway_accepts_only_the_persisted_authority(tmp_path, monkeypatch):
+    from decimal import Decimal
+    params, site, original, calls = _gateway_deploy_fixture(tmp_path)
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (True, Decimal("100")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert site.read_text() == original
+    assert not any(call[:2] == ("systemctl", "reload") for call in calls)
+    original_open = params["open_url"]
+
+    class WritableHealth(_GatewayHealth):
+        def read(self, *_args):
+            return b'{"ok":true,"component":"manual_main_read","trading_enabled":true}'
+
+    def open_url(url, **kwargs):
+        if url == "http://127.0.0.1:8771/api/manual-main/health":
+            return WritableHealth()
+        return original_open(url, **kwargs)
+
+    params["open_url"] = open_url
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    monkeypatch.setattr(gateway, "load_manual_main_policy", lambda: (False, Decimal("100")))
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_health_invalid"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert calls.count(("systemctl", "start", gateway.UNIT)) == 1
+
+
+def test_untrusted_policy_blocks_before_main_gateway_preflight(tmp_path, monkeypatch):
+    root, ng, site, _ = _site(tmp_path)
+    calls = []
+
+    def invalid_policy():
+        raise gateway.ManualMainPolicyError("main_policy_untrusted")
+
+    monkeypatch.setattr(gateway, "load_manual_main_policy", invalid_policy)
+    with pytest.raises(gateway.MainGatewayBlocked, match="main_gateway_policy_untrusted"):
+        gateway.inspect_authenticated_site(
+            root=root, run=_runner(site, calls), nginx_dir=ng, uid=os.geteuid(),
+        )
+    assert calls == []
+
+
 def test_gateway_install_succeeds_once_and_remains_idempotent(tmp_path):
     params, site, original, calls = _gateway_deploy_fixture(tmp_path)
     assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
