@@ -5181,7 +5181,12 @@ class PaperRuntime:
 
     def _robot_recover_catapult(self, candidate) -> CommandResult:
         """Prove original execution or fence admission; never redispatch."""
-        if self._robot_finalize_catapult(candidate):
+        try:
+            finalized = self._robot_finalize_catapult(candidate)
+        except Exception:
+            LOGGER.exception("Catapult ledger finalization failed candidate=%s", candidate.candidate_id)
+            finalized = False
+        if finalized:
             return CommandResult("catapult-" + candidate.candidate_id,
                                  CommandResultStatus.COMPLETED, "catapult_full_proven",
                                  "Original full close and flat position proven")

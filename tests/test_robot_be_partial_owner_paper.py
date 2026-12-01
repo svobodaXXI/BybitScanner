@@ -382,6 +382,57 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             )
         return receipt, clock_ms, candle, decision
 
+    def test_catapult_v26_migration_preserves_historical_trade_and_protection(self):
+        import sqlite3
+        from terminal.persistence.schema import (
+            SCHEMA_STATEMENTS, SCHEMA_V27_MIGRATION_STATEMENTS,
+        )
+        from terminal.persistence.sqlite_store import SQLiteStore
+
+        # Isolated fixture only: construct the exact old schema, populate a
+        # historical closed trade and its dependent protection obligation.
+        with sqlite3.connect(":memory:", isolation_level=None) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            for statement in SCHEMA_STATEMENTS[:-len(SCHEMA_V27_MIGRATION_STATEMENTS)]:
+                conn.execute(statement)
+            conn.execute("PRAGMA user_version=26")
+            conn.execute(
+                "INSERT INTO robot_candidates VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("historical", "paper", "BTCUSDT", "CLOSED", "{}", "a"*64,
+                 "{}", 1, 1000, 4000),
+            )
+            conn.execute(
+                """INSERT INTO robot_trades (
+                    trade_id,trading_account_id,candidate_id,symbol,direction,pattern,
+                    source_timeframe,signal_time_ms,entry_time_ms,entry_path,actual_wv,
+                    average_entry,stop_price,take_price,exit_time_ms,exit_price,exit_reason,
+                    realized_pnl_usdt,realized_pnl_pct,fees_costs_usdt,version,created_at_ms,
+                    updated_at_ms,entry_quantity,entry_position_version
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("historical-trade","paper","historical","BTCUSDT","LONG","Falling Wedge",
+                 "1",1000,2000,"LIMIT","0.8","100","99","104",3000,"99","STOP",
+                 "-4","-1.1","0.4",2,2000,3000,"4",7),
+            )
+            conn.execute(
+                """INSERT INTO paper_protection_obligations (
+                    obligation_id,trade_id,trading_account_id,symbol,protection_version,
+                    winning_leg,trigger_price,observed_exit_price,observed_quantity,
+                    market_event_id,source_received_at_ms,latched_at_ms,order_id,exec_id,
+                    status,version,updated_at_ms
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("historical-obligation","historical-trade","paper","BTCUSDT",1,
+                 "STOP","99","99","4","event",3000,3000,"order","exec","RESOLVED",3,3000),
+            )
+            tables = ("robot_candidates", "robot_trades", "paper_protection_obligations")
+            before = {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables}
+            SQLiteStore._initialize_or_validate_schema(conn)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 27)
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
+            SQLiteStore._initialize_or_validate_schema(conn)
+            self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
+
     def test_catapult_real_paper_full_close_exact_fees_and_reason(self):
         from unittest.mock import patch
         receipt, clock_ms, candle, decision = self._catapult_case()

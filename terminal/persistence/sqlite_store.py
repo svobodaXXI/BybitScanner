@@ -61,6 +61,7 @@ from .schema import (
     SCHEMA_V24_MIGRATION_STATEMENTS,
     SCHEMA_V25_MIGRATION_STATEMENTS,
     SCHEMA_V26_MIGRATION_STATEMENTS,
+    SCHEMA_V27_MIGRATION_STATEMENTS,
     SCHEMA_VERSION,
 )
 
@@ -1360,6 +1361,10 @@ class SQLiteStore:
         if version == SCHEMA_VERSION:
             SQLiteStore._validate_required_tables(connection, version=SCHEMA_VERSION)
             return
+        if version == 26:
+            SQLiteStore._validate_required_tables(connection, version=26)
+            SQLiteStore._migrate_v26_to_v27(connection)
+            return
         if version == 25:
             SQLiteStore._validate_required_tables(connection, version=25)
             SQLiteStore._migrate_v25_to_v26(connection)
@@ -1846,7 +1851,35 @@ class SQLiteStore:
         except Exception:
             connection.execute("ROLLBACK")
             raise
-        SQLiteStore._validate_required_tables(connection, version=26)
+        SQLiteStore._migrate_v26_to_v27(connection)
+
+    @staticmethod
+    def _migrate_v26_to_v27(connection: sqlite3.Connection) -> None:
+        # Keep child protection obligations bound to the unchanged trade IDs,
+        # as in the v22 parent-table migration. Only the canonical schema
+        # migration may do this; never repair individual historical rows.
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            # Refuse unexpected schema extensions instead of dropping them.
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE tbl_name='robot_trades' "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            ).fetchone() is not None:
+                raise SchemaError("Robot trade migration has unexpected schema objects")
+            for statement in SCHEMA_V27_MIGRATION_STATEMENTS:
+                connection.execute(statement)
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise SchemaError("Robot trade migration found a foreign key violation")
+            connection.execute("PRAGMA user_version = 27")
+            connection.execute("COMMIT")
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+        SQLiteStore._validate_required_tables(connection, version=27)
 
     @staticmethod
     def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
