@@ -342,9 +342,10 @@ class RobotPaperActionExecutor:
         # back to a synchronous exchange request from its single writer.
         evidence = self._runtime._dispatch_robot_market_book(symbol)
         if evidence is None:
-            return CommandResult(
-                "be-book-" + candidate_id, CommandResultStatus.UNAVAILABLE,
-                "be_book_missing", "BE requires a fresh streamed L2 book",
+            # Recovery of an already dispatched full exit depends only on
+            # durable command/fill/FLAT proof, not another market quote.
+            return self._runtime._dispatch_robot_command(
+                lambda runtime: runtime._robot_catapult_recovery_without_book(candidate_id, symbol)
             )
         return self._runtime._dispatch_robot_command(
             lambda runtime: runtime._robot_wedge_be_auto_step(
@@ -4675,6 +4676,18 @@ class PaperRuntime:
         )
         return result
 
+
+    def _robot_catapult_recovery_without_book(self, candidate_id: str, symbol: str) -> CommandResult:
+        candidate = self.store.get_robot_candidate(candidate_id)
+        if (candidate is not None and candidate.status == "OPEN"
+                and candidate.trading_account_id == self._paper_account_id
+                and candidate.symbol.value == symbol
+                and "wedge_catapult_intent" in ((candidate.robot_state or {}).get("execution") or {})):
+            return self._robot_recover_catapult(candidate)
+        return CommandResult(
+            "be-book-" + candidate_id, CommandResultStatus.UNAVAILABLE,
+            "be_book_missing", "BE requires a fresh streamed L2 book",
+        )
 
     def _robot_wedge_be_auto_step(
         self, candidate_id: str, *, symbol: str,

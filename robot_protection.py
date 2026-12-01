@@ -634,6 +634,8 @@ def observe_wedge_catapult(
                 or type(book.received_at_ms) is not int
                 or not receipt.decision_ms <= book.received_at_ms <= observed_at_ms
                 or observed_at_ms - book.received_at_ms > max_book_age_ms
+                or any(type(value) is not int or value < 0 for value in (
+                    book.source_generation, book.source_sequence, book.source_update_id))
                 or not book.bids or not book.asks):
             return None
         bid, ask = book.bids[0].price.value, book.asks[0].price.value

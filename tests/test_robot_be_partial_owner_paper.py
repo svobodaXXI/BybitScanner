@@ -353,6 +353,89 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             transport_generation_proven=True, transition=impact,
         )
 
+    def _catapult_case(self):
+        from dataclasses import replace
+        from robot_protection import WedgeCatapultObservation
+        receipt = self._fade_receipt()
+        receipt = replace(receipt, transition=replace(
+            receipt.transition, sell_wave_accelerating=True, buy_impact_fading=False,
+        ))
+        clock_ms = receipt.closed_at_ms + 5_000
+        candle = {"time_ms": receipt.closed_at_ms - 60_000,
+                  "high": Decimal("64200"), "low": Decimal("64100")}
+        self.runtime._impulse_fade_paper_enabled = True
+        self.runtime._wedge_be_auto_paper_enabled = True
+        # The existing helper's immutable snapshot intentionally contains no
+        # geometry. The pure observation tests cover real frozen boundaries;
+        # here inject only a typed decision, exercise actual owner/executor.
+        def decision(candidate, flow, bar, book, **facts):
+            self.assertEqual(candidate.candidate_id, self.candidate_id)
+            self.assertEqual(facts["remaining_quantity"], self.initial)
+            self.assertEqual(facts["active_stop"], Decimal("64000"))
+            self.assertEqual(facts["active_take"], Decimal("65300"))
+            self.assertEqual(flow, receipt)
+            self.assertEqual(bar, candle)
+            return WedgeCatapultObservation(
+                candidate.candidate_id, candidate.state_revision, flow.closed_at_ms,
+                book.received_at_ms, flow.print_facts_sha256,
+                self.initial, book.bids[0].price.value, Decimal("-1"),
+            )
+        return receipt, clock_ms, candle, decision
+
+    def test_catapult_real_paper_full_close_exact_fees_and_reason(self):
+        from unittest.mock import patch
+        receipt, clock_ms, candle, decision = self._catapult_case()
+        with patch("time.time", return_value=clock_ms / 1000), patch(
+            "robot_protection.observe_wedge_catapult", side_effect=decision,
+        ):
+            book = _crossing_book(self.symbol.value, bid="64150", ask="64150.5")
+            result = self.runtime._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=candle,
+                book=book, fade_receipt=receipt,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        trade = self.runtime.store.get_robot_trade(self.trade_id)
+        self.assertEqual(trade.exit_reason, "CATAPULT_FULL")
+        self.assertEqual(self.runtime.store.get_position_projection(self.key).quantity.value, 0)
+        fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(fills), 2)
+        self.assertEqual(fills[-1].quantity.value, self.initial)
+        self.assertEqual(trade.fees_costs_usdt, sum(f.fee for f in fills))
+        self.assertEqual(trade.realized_pnl_usdt,
+                         (fills[-1].price.value - trade.average_entry) * self.initial)
+
+    def test_catapult_unknown_restart_does_not_repeat_and_preserves_stop(self):
+        from unittest.mock import patch
+        from terminal.api.models import CommandResult
+        receipt, clock_ms, candle, decision = self._catapult_case()
+        unknown = CommandResult("catapult-unknown", CommandResultStatus.UNKNOWN,
+                                "mutation_unknown", "unconfirmed", None, True)
+        with patch("time.time", return_value=clock_ms / 1000), patch(
+            "robot_protection.observe_wedge_catapult", side_effect=decision,
+        ), patch.object(self.runtime._robot_api, "full_close", return_value=unknown) as send:
+            book = _crossing_book(self.symbol.value, bid="64150", ask="64150.5")
+            result = self.runtime._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=candle,
+                book=book, fade_receipt=receipt,
+            )
+            self.assertEqual(result.status, CommandResultStatus.UNKNOWN)
+            self.assertEqual(send.call_count, 1)
+        intent = self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"]["wedge_catapult_intent"]
+        self.assertEqual(self.runtime.store.get_robot_runtime_state(self.account).recovery_status,
+                         "RECONCILIATION_REQUIRED")
+        self.runtime.close()
+        reopened = _runtime(self.db)
+        self.addCleanup(reopened.close)
+        reopened._wedge_be_auto_paper_enabled = True
+        with patch.object(reopened._robot_api, "full_close", side_effect=AssertionError("no repeat")) as send:
+            result = reopened._robot_catapult_recovery_without_book(self.candidate_id, self.symbol.value)
+            self.assertEqual(result.status, CommandResultStatus.UNKNOWN)
+            self.assertEqual(send.call_count, 0)
+        self.assertEqual(reopened.store.get_robot_candidate(self.candidate_id).robot_state["execution"]["wedge_catapult_intent"], intent)
+        self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
+        self.assertEqual(reopened.store.get_protection_projection(self.key).take_profit, self.fixture_take)
+        self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+
     def test_dynamic_fade_uses_same_reduce_only_owner_and_tightens_stop_after_fill(self):
         from unittest.mock import patch
 
