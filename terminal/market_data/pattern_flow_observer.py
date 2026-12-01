@@ -395,6 +395,7 @@ class PatternFlowObserver:
         self._triangle_callback = None
         self._triangle_selected: tuple | None = None
         self._triangle_recent: tuple | None = None
+        self._triangle_entry_pin: tuple | None = None
         self._last_recent_request_ms: int | None = None
 
     def bind_box_entry_callback(self, callback) -> None:
@@ -984,10 +985,8 @@ class PatternFlowObserver:
             LOGGER.debug("Triangle recent source unavailable: %s", type(error).__name__)
             return False
 
-    def get_triangle_recent(self, record) -> tuple:
-        """Live exact-host receipt, with no REST, DB writes or order authority."""
-        with self._lock:
-            cached = self._triangle_recent
+    def _triangle_receipts_current(self, record, cached) -> tuple:
+        """Check original host and native live tail on one retained lease."""
         if cached is None or self._stop.is_set():
             return ()
         results, context, key, epoch, acks, witness, prints = cached
@@ -1006,7 +1005,9 @@ class PatternFlowObserver:
                         or not result.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS
                         or not self._recent_source_matches(
                             current, generation=result.generation, epoch=epoch, acks=acks,
-                            witness=witness, start=result.start_ms, end=result.end_ms, prints=prints)):
+                            witness=witness, start=result.start_ms, end=result.end_ms, prints=prints)
+                        or not self._recent_native_tail_current(
+                            current, witness=witness, symbol=result.symbol, now=now)):
                     continue
                 # A known later print back inside/opposite invalidates the
                 # crossing. Do not ignore a late source fact or invent a new one.
@@ -1027,6 +1028,53 @@ class PatternFlowObserver:
             return tuple(valid)
         except Exception:
             return ()
+
+    def get_triangle_recent(self, record) -> tuple:
+        """Live exact-host receipt, with no REST, DB writes or order authority."""
+        with self._lock:
+            cached = self._triangle_recent
+        return self._triangle_receipts_current(record, cached)
+
+    def pin_triangle_recent_for_entry(self, record) -> bool:
+        """Retain one original directional wave through protected promotion.
+
+        Reuse the same hub lease as Box. Ambiguous direction, stale tail or an
+        existing pin cannot create another order or extend the wave deadline.
+        """
+        with self._lock:
+            cached = self._triangle_recent
+            if self._triangle_entry_pin is not None or self._box_entry_pin is not None:
+                return False
+        results = self._triangle_receipts_current(record, cached)
+        if len(results) != 1 or results[0].boundary_crossing.wave_accelerating is not True:
+            return False
+        result, = results
+        _, context, *rest = cached
+        pinned = ((result,), context, *rest)
+        if not self._hub.retain_box_flow_for_promotion(
+                context, expires_at_ms=result.end_ms + RECENT_BOX_MAX_AGE_MS):
+            return False
+        if self._triangle_receipts_current(record, pinned) != (result,):
+            self._hub.release_box_flow_handoff(context)
+            return False
+        with self._lock:
+            self._triangle_entry_pin = pinned
+        return True
+
+    def get_pinned_triangle_recent(self, record):
+        """One original pre-commit receipt, including after planned promotion."""
+        with self._lock:
+            cached = self._triangle_entry_pin
+        results = self._triangle_receipts_current(record, cached)
+        return results[0] if len(results) == 1 else None
+
+    def release_triangle_entry_pin(self) -> None:
+        """Release only this passive handoff, never the protected subscription."""
+        with self._lock:
+            cached = self._triangle_entry_pin
+            self._triangle_entry_pin = None
+        if cached is not None:
+            self._hub.release_box_flow_handoff(cached[1])
 
     def recent_once(self) -> bool:
         """One short-window read on the already selected opt-in Box lease.
@@ -1270,13 +1318,22 @@ class PatternFlowObserver:
                 end=result.end_ms, prints=prints,
             ):
                 return False
+            return self._recent_native_tail_current(
+                current, witness=witness, symbol=result.absorption.symbol, now=now)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, StopIteration):
+            return False
+
+    @staticmethod
+    def _recent_native_tail_current(current, *, witness, symbol, now) -> bool:
+        """Shared native L200 tail check for the original pinned wave."""
+        try:
             frames = current["book_frames"]
             first = next(i for i, row in enumerate(frames) if row is witness)
             prior = None
             for received, frame in frames[first:]:
                 ids = _vendor_id(frame)
-                if (ids is None or frame.get("topic") != f"orderbook.200.{result.absorption.symbol}"
-                        or frame["data"].get("s") != result.absorption.symbol
+                if (ids is None or frame.get("topic") != f"orderbook.200.{symbol}"
+                        or frame["data"].get("s") != symbol
                         or type(received) is not int):
                     return False
                 u, seq, cts, stamp = ids
@@ -1302,6 +1359,8 @@ class PatternFlowObserver:
         result = self.get_box_recent(record)
         with self._lock:
             cached = self._box_recent
+            if self._triangle_entry_pin is not None:
+                return False
         if result is None or cached is None or cached[0] is not result:
             return False
         if not self._pinned_box_source_current(cached):
