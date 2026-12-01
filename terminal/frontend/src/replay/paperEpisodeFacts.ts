@@ -145,6 +145,33 @@ export type PaperEpisodeFacts = {
   robot_breakeven_stop?: PaperBreakevenStop;
 };
 
+/** Keep the proven partial → STOP amendment → terminal close order when
+ * exchange timestamps tie. Other rows keep their original sorted slots. */
+export function orderPaperTimeline<T extends { id: string; timeMs: number; executionId?: string }>(
+  rows: T[], facts: Pick<PaperEpisodeFacts, "robot_breakeven_stop" | "closed_at_ms" | "execution_allocations">,
+): T[] {
+  const ordered = [...rows].sort((a, b) => a.timeMs - b.timeMs || a.id.localeCompare(b.id));
+  const stop = facts.robot_breakeven_stop;
+  if (!stop || stop.occurred_at_ms !== facts.closed_at_ms) return ordered;
+  const stopId = "stop:" + stop.action_id;
+  if (!ordered.some(row => row.id === stopId && row.timeMs === stop.occurred_at_ms) ||
+      !ordered.some(row => row.executionId === stop.partial_execution_id && row.timeMs <= stop.occurred_at_ms))
+    return ordered;
+  const closeIds = new Set(facts.execution_allocations
+    .filter(row => row.allocation_role === "CLOSE" && row.occurred_at_ms === stop.occurred_at_ms)
+    .map(row => row.execution_id));
+  const rank = (row: T): number => {
+    if (row.timeMs !== stop.occurred_at_ms) return -1;
+    if (row.executionId === stop.partial_execution_id) return 0;
+    if (row.id === stopId) return 1;
+    if (row.executionId !== undefined && closeIds.has(row.executionId)) return 2;
+    return -1;
+  };
+  const linked = ordered.filter(row => rank(row) >= 0).sort((a, b) => rank(a) - rank(b));
+  let next = 0;
+  return ordered.map(row => rank(row) >= 0 ? linked[next++] : row);
+}
+
 export type PaperMarker = {
   time_ms: number;
   candle_start_ms: number;
