@@ -49,6 +49,27 @@ existing PR/task workflow, not an extra ticket, approval or dashboard.
 Do not change CI filters, branch protections, transaction/harness contracts
 or trading safety rules to make the critical path appear green.
 
+## Approved PAPER release includes activation — OWNER RULE 2026-12-01
+
+For a completed PAPER mechanism approved by the owner for operational release,
+the authorized release includes enabling that mechanism in its approved scope
+and verifying its effective configuration and operation. Do not request a second
+permission solely to activate the same released mechanism. Workstreams must
+handoff the exact mechanism, required configuration and prerequisites to MONOLITH
+for the existing protected release procedure, rather than deliver inert code as
+a completed operational outcome.
+
+This rule does not authorize deployment from a merge alone, LIVE, a new or
+unapproved strategy, a change in risk limits, or bypass of Admission, STOP/TAKE,
+reconciliation, runtime ownership or protection. Preserve existing settings and
+explicit owner disablements except for the exact approved release delta. Do not
+turn on unrelated default-off research or trading mechanisms, or silently enable
+missing prerequisites. If a necessary prerequisite or safe transition is not
+proven, fail closed and report the concrete blocker. Technical activation evidence
+is not owner-only real-world acceptance or proof of profitability.
+
+Authority: [owner decision, 2026-12-01, #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7318542639).
+
 ## Bounded routine squash merge — OWNER RULE 2026-11-27
 
 The owner grants ChatGPT standing permission to squash-merge a single safe routine PR after required evidence passes. This is a narrow publication permission, not automatic task authorization, GitHub auto-merge, bulk merge, deployment or acceptance.
