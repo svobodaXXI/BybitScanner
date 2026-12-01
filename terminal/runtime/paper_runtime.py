@@ -81,7 +81,8 @@ from terminal.application.mirror_liquidity_observer import first_fill_receipt, p
 from terminal.application.robot_manual_close_proof import (
     manual_close_intent_links, prove_robot_manual_close,
     attest_wedge_residual_for_protection, load_wedge_residual_close_prefix,
-    build_catapult_intent, prove_robot_catapult_close, robot_owned_entry_fees,
+    build_catapult_intent, build_remainder_catapult_intent,
+    load_proven_residual_market_fill, prove_robot_catapult_close, robot_owned_entry_fees,
 )
 from terminal.application.paper_close_all_report import (
     paper_close_all_market_link, unproven, verified_manual_close,
@@ -807,6 +808,7 @@ class PaperRuntime:
         robot_tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
         wedge_be_auto_paper_enabled: bool = False,
         impulse_fade_paper_enabled: bool = False,
+        wedge_remainder_catapult_paper_enabled: bool = False,
         impulse_early_paper_enabled: bool = False,
     ) -> None:
         # Bound (if given) via this constructor argument, or later via
@@ -819,6 +821,9 @@ class PaperRuntime:
         if type(impulse_fade_paper_enabled) is not bool:
             raise ValueError("PAPER impulse fade opt-in must be explicit bool")
         self._impulse_fade_paper_enabled = impulse_fade_paper_enabled
+        if type(wedge_remainder_catapult_paper_enabled) is not bool:
+            raise ValueError("PAPER remainder catapult opt-in must be explicit bool")
+        self._wedge_remainder_catapult_paper_enabled = wedge_remainder_catapult_paper_enabled
         if type(impulse_early_paper_enabled) is not bool:
             raise ValueError("PAPER early impulse opt-in must be explicit bool")
         self._impulse_early_paper_enabled = impulse_early_paper_enabled
@@ -1173,6 +1178,7 @@ class PaperRuntime:
             tick_interval_s=robot_tick_interval_s,
             wedge_be_auto_paper_enabled=wedge_be_auto_paper_enabled,
             impulse_fade_paper_enabled=impulse_fade_paper_enabled,
+            wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled,
             impulse_early_paper_enabled=impulse_early_paper_enabled,
             arm_entry_coverage=self._arm_robot_entry_coverage,
             release_entry_coverage=self._release_robot_entry_coverage,
@@ -3827,6 +3833,17 @@ class PaperRuntime:
         candidate = self.store.get_robot_candidate(trade.candidate_id)
         state = (candidate.robot_state or {}).get("execution") or {} if candidate is not None else {}
         intent = state.get("robot_close_all_manual_intent")
+        catapult = state.get("wedge_catapult_intent")
+        if isinstance(catapult, Mapping) and catapult.get("version") == 2:
+            # Serialized PAPER Market cannot apply later in the background.
+            # A latched, unapplied remainder exit must not disable native STOP.
+            # Never attribute or replace an applied catapult execution.
+            if load_proven_residual_market_fill(self.store, trade, catapult, protective=True) is not None:
+                raise RuntimeError("Remainder catapult already has an execution")
+            return attest_wedge_residual_for_protection(
+                self.store, trade, candidate, position,
+                remaining_quantity=remaining_quantity, terminal_fill=terminal_fill,
+            )
         if isinstance(intent, Mapping) and "partial_command_id" in intent:
             return attest_wedge_residual_for_protection(
                 self.store, trade, candidate, position,
@@ -4724,9 +4741,20 @@ class PaperRuntime:
                     "Reconcile original partial command, never resubmit",
                     command_id, True,
                 )
-            return self._robot_wedge_be_reconcile_partial(
+            result = self._robot_wedge_be_reconcile_partial(
                 candidate_id, book=book, worst_case_slippage_ticks=2,
             )
+            # Do not evaluate a remainder exit on the same step that latches
+            # or amends STOP. Require already settled, durable protection.
+            if (self._wedge_remainder_catapult_paper_enabled
+                    and self._impulse_fade_paper_enabled
+                    and result.status is CommandResultStatus.COMPLETED
+                    and result.reason_code == "be_stop_already_confirmed"
+                    and candle is not None and fade_receipt is not None):
+                choice = self._robot_try_remainder_catapult(record, fade_receipt, candle, book)
+                if choice is not None:
+                    return choice
+            return result
         if fade_receipt is not None and self._impulse_fade_paper_enabled:
             # Source and source_time are independently re-attested by the
             # same serialized owner after position/STOP/fees preflight.
@@ -5104,15 +5132,74 @@ class PaperRuntime:
         )
 
 
-    def _robot_dispatch_catapult(self, candidate, trade, choice, book) -> CommandResult:
+    def _robot_try_remainder_catapult(self, candidate, receipt, candle, book):
+        """Read-only preflight of a settled remainder; dispatch only exact owner lot."""
+        if not (self._wedge_remainder_catapult_paper_enabled and self._impulse_fade_paper_enabled):
+            return None
+        fresh = self.store.get_robot_candidate(candidate.candidate_id)
+        if fresh is None or fresh.status != "OPEN" or fresh.state_revision != candidate.state_revision:
+            return None
+        execution = fresh.robot_state.get("execution") or {}
+        if ("wedge_be_partial_intent" not in execution
+                or "wedge_be_stop_intent" not in execution
+                or "wedge_catapult_intent" in execution
+                or "robot_close_all_manual_intent" in execution):
+            return None
+        trade = self.store.get_open_robot_trade_for_symbol(self._paper_account_id, fresh.symbol)
+        if (trade is None or trade.candidate_id != fresh.candidate_id
+                or self.store.robot_symbol_quarantine_candidate_ids(self._paper_account_id, fresh.symbol)
+                or self.store.get_paper_protection_obligation_for_trade(trade.trade_id) is not None):
+            return None
+        runtime = self.store.get_robot_runtime_state(self._paper_account_id)
+        if runtime is None or runtime.mode != ROBOT_RUNNING or runtime.recovery_status != READY:
+            return None
+        key = PositionKey(self._paper_account_id, Category.LINEAR, fresh.symbol, 0)
+        position = self.store.get_position_projection(key)
+        protection = self.store.get_protection_projection(key)
+        instrument = self._instrument_provider(fresh.symbol.value)
+        try:
+            facts = prove_wedge_partial_remainder(
+                self.store, trade, position, protection, tick_size=instrument.tick_size,
+            )
+            self._market_executor.validate_book(fresh.symbol, book)
+        except (RuntimeError, ValueError, TypeError, ArithmeticError):
+            return None
+        qty = facts.remaining_quantity
+        if (instrument.quantity_step <= 0 or qty < instrument.min_order_quantity
+                or qty > instrument.max_market_order_quantity or qty % instrument.quantity_step != 0):
+            return None
+        choice = robot_protection.observe_wedge_remainder_catapult(
+            fresh, receipt, candle, book, partial=facts,
+            first_entry_fill_ms=facts.first_entry_ms, average_entry=trade.average_entry,
+            original_quantity=trade.entry_quantity, remaining_quantity=qty,
+            total_entry_fees=facts.total_entry_fees, exit_fee_rate=self._market_executor.fee_rate,
+            active_stop=protection.stop_loss, active_take=protection.take_profit,
+            observed_at_ms=int(time.time() * 1000),
+            max_book_age_ms=self._market_executor.max_book_age_ms,
+        )
+        if choice is None:
+            return None
+        return self._robot_dispatch_catapult(fresh, trade, choice, book, remainder_stop=protection.stop_loss)
+
+    def _robot_dispatch_catapult(self, candidate, trade, choice, book, *, remainder_stop=None) -> CommandResult:
         """One latched reduce-only dispatch on the existing serialized PAPER owner."""
-        intent = build_catapult_intent(trade=trade, candidate=candidate, observation=choice)
         state = dict(candidate.robot_state)
         execution = dict(state.get("execution") or {})
-        if any(key in execution for key in ("wedge_catapult_intent",
-                                             "wedge_be_partial_intent",
-                                             "robot_close_all_manual_intent")):
+        if any(key in execution for key in ("wedge_catapult_intent", "robot_close_all_manual_intent")):
             raise RuntimeError("catapult competing close intent")
+        if remainder_stop is None:
+            if "wedge_be_partial_intent" in execution:
+                raise RuntimeError("unsplit catapult cannot close a partial lot")
+            intent = build_catapult_intent(trade=trade, candidate=candidate, observation=choice)
+        else:
+            if not (self._wedge_remainder_catapult_paper_enabled
+                    and self._impulse_fade_paper_enabled
+                    and "wedge_be_partial_intent" in execution):
+                raise RuntimeError("remainder catapult is not authorized")
+            intent = build_remainder_catapult_intent(
+                store=self.store, trade=trade, candidate=candidate, observation=choice,
+                active_stop=remainder_stop, exit_fee_rate=self._market_executor.fee_rate,
+            )
         execution["wedge_catapult_intent"] = intent
         state["execution"] = execution
         self.store.save_robot_candidate_state(
@@ -5158,7 +5245,7 @@ class PaperRuntime:
         key = PositionKey(self._paper_account_id, Category.LINEAR, fresh.symbol, 0)
         proof = prove_robot_catapult_close(
             trade=trade, candidate=fresh, position=self.store.get_position_projection(key),
-            command=command, fill=fill, entry_fees=self._robot_entry_fees(trade),
+            command=command, fill=fill, entry_fees=self._robot_entry_fees(trade), store=self.store,
         )
         if proof is None:
             return False
