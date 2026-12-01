@@ -1290,15 +1290,20 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         last STOP event. Repeat event/restart must not double-book economics.
         """
         from tests.test_robot_paper_acceptance import _event_book
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "NONE")
 
         before = len(self.runtime.store.load_executions())
         self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
         reconcile = self.runtime._robot_wedge_be_reconcile_partial(
             self.candidate_id,
             book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
             worst_case_slippage_ticks=2,
         )
         self.assertEqual(reconcile.status, CommandResultStatus.COMPLETED)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "CONFIRMED")
         protection = self.runtime.store.get_protection_projection(self.key)
         self.assertGreater(protection.stop_loss, Decimal("64000"))
         stop_bid = protection.stop_loss - Decimal("0.5")
@@ -1318,6 +1323,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         position = self.runtime.store.get_position_projection(self.key)
         self.assertEqual(position.quantity.value, Decimal("0"))
         self.assertEqual(position.side.value, "Flat")
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "CONFIRMED")
         fills = self.runtime.store.load_executions_for_symbol(
             self.account, self.symbol,
         )
@@ -1350,6 +1356,37 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             )),
             before + 2,
         )
+
+    def test_be_evidence_write_failure_never_undoes_or_replays_stop(self):
+        from unittest.mock import patch
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        save = self.runtime.store.save_robot_candidate_state
+
+        def fail_only_outcome(*args, **kwargs):
+            execution = kwargs["robot_state"]["execution"]
+            if "applied" in execution.get("wedge_be_stop_intent", {}):
+                raise RuntimeError("isolated evidence persistence failure")
+            return save(*args, **kwargs)
+
+        with patch.object(self.runtime.store, "save_robot_candidate_state", side_effect=fail_only_outcome):
+            result = self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id, book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                worst_case_slippage_ticks=2,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        protected = self.runtime.store.get_protection_projection(self.key)
+        self.assertGreater(protected.stop_loss, self.fixture_stop)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+        with patch.object(self.runtime, "_robot_amend_stop", side_effect=AssertionError("never replay STOP")):
+            result = self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id, book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                worst_case_slippage_ticks=2,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protected)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
 
     def test_partial_unproven_stops_at_existing_protection_obligation(self):
         """An unknown/foreign partial cannot authorize remainder STOP dispatch."""
