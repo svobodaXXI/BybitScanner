@@ -882,3 +882,27 @@ def test_main_policy_transition_unproven_stop_never_publishes_enable(tmp_path, m
     assert loaded[0] == (False, Decimal("0"))
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
+
+
+def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
+    params, path, calls, loaded, _ = _policy_transition_fixture(tmp_path, monkeypatch)
+    rev = gateway.manual_main_policy_revision((False, Decimal("0")))
+    assert gateway.set_gateway_policy("a" * 40, enabled=True, max_order_usdt="125",
+                                      expected_revision=rev, **params).startswith("READY:")
+    rev = gateway.manual_main_policy_revision(loaded[0])
+    original_open = params["open_url"]
+
+    def unavailable(url, **kwargs):
+        if url.startswith("http://127.0.0.1:8081/"):
+            raise OSError("ingress unavailable")
+        return original_open(url, **kwargs)
+
+    params["open_url"] = unavailable
+    calls.clear()
+    result = gateway.set_gateway_policy("a" * 40, enabled=False, max_order_usdt=None,
+                                        expected_revision=rev, **params)
+    assert result.startswith("BLOCKED: MAIN policy disabled and worker stopped;")
+    assert gateway._main_policy() == (False, Decimal("125"))
+    assert not params["port_listening"]()
+    assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
+    assert not any(call[1:2] == ("start",) for call in calls)
