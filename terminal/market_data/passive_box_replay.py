@@ -6,7 +6,7 @@ No file writer, network or trading side effect.
 """
 import hashlib
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 
 from robot_entry_flow_evidence import (
@@ -410,6 +410,26 @@ class BoxRecentPrintJoin:
 
 
 @dataclass(frozen=True, slots=True)
+class BoundaryCrossingObservation:
+    """Observed directional print crossing followed by a two-sided L200 quote.
+
+    Not a claim of sustained breakout, complete exchange coverage, passive
+    execution or order authority. The owning adapter supplies its canonical
+    frozen, pre-apex geometry at each native event time.
+    """
+    inside_print_at_ms: int
+    outside_print_at_ms: int
+    last_outside_print_at_ms: int
+    directional_outside_prints: int
+    book_event_at_ms: int
+    book_available_at_ms: int
+    boundary_at_end: Decimal
+    best_bid: Decimal
+    best_ask: Decimal
+    wave_accelerating: bool
+
+
+@dataclass(frozen=True, slots=True)
 class PatternRecentPrintJoin:
     """Candidate-bound L200/print observation, never admission or a fill proof.
 
@@ -431,6 +451,7 @@ class PatternRecentPrintJoin:
     start_ms: int
     end_ms: int
     matched_prints: int
+    boundary_crossing: BoundaryCrossingObservation | None = None
     source_kind: str = field(default="BYBIT_RECENT_TRADE_EXACT_OVERLAP", init=False)
     source_complete: bool = field(default=False, init=False)
     trading_authorized: bool = field(default=False, init=False)
@@ -618,13 +639,101 @@ def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
     )
 
 
+def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
+    """Use only the already joined exact source; never infer a candle breakout.
+
+    bounds_at_ms is the owning adapter's frozen geometry query: (lower, upper)
+    as Decimals, or None outside the valid pre-apex geometry. This helper is
+    deliberately descriptive until that adapter and the canonical owner recheck
+    geometry identity, live lease, READY executable book and risk.
+    """
+    try:
+        if not callable(bounds_at_ms):
+            return None
+
+        def bounds(stamp):
+            lower, upper = bounds_at_ms(stamp)
+            if (not isinstance(lower, Decimal) or not isinstance(upper, Decimal)
+                    or not lower.is_finite() or not upper.is_finite()
+                    or not 0 < lower < upper):
+                raise ValueError("unproven frozen bounds")
+            return lower, upper
+
+        direction = joined.absorption.direction
+        long = direction == "LONG"
+        side = "Buy" if long else "Sell"
+        inside_at = first_outside = last_outside = None
+        directional_count = 0
+        for p in snapshot["tape"]["prints"]:
+            if not joined.start_ms <= p.timestamp_ms < joined.end_ms:
+                continue
+            lower, upper = bounds(p.timestamp_ms)
+            if lower <= p.price <= upper:
+                # A return into the pattern invalidates the earlier crossing.
+                inside_at = p.timestamp_ms
+                first_outside = last_outside = None
+                directional_count = 0
+                continue
+            if not (p.price > upper if long else p.price < lower):
+                inside_at = first_outside = last_outside = None
+                directional_count = 0
+                continue
+            if inside_at is None or inside_at >= p.timestamp_ms:
+                continue
+            if first_outside is None:
+                if p.side != side:
+                    # Do not infer the crossing from a later same-side trade.
+                    inside_at = None
+                    continue
+                first_outside = p.timestamp_ms
+            last_outside = p.timestamp_ms
+            directional_count += int(p.side == side)
+
+        if first_outside is None or last_outside is None:
+            return None
+        _, states = cursor.window(start=joined.start_ms, end=joined.end_ms,
+                                  decision=joined.available_at_ms)
+        if not states:
+            return None
+        book = states[-1]
+        # An outside print alone is not enough: a strictly later complete
+        # two-sided book must also have cleared the same frozen boundary.
+        if (book.event_ms <= last_outside
+                or joined.end_ms - book.event_ms > 2000):
+            return None
+        bid, ask = book.bids[0][0], book.asks[0][0]
+        lower_book, upper_book = bounds(book.event_ms)
+        lower_end, upper_end = bounds(joined.end_ms)
+        if not (bid > max(upper_book, upper_end) if long
+                else ask < min(lower_book, lower_end)):
+            return None
+        transition = joined.print_transition
+        return BoundaryCrossingObservation(
+            inside_at, first_outside, last_outside, directional_count,
+            book.event_ms, book.available_at_ms, upper_end if long else lower_end,
+            bid, ask, transition.buy_wave_accelerating if long
+            else transition.sell_wave_accelerating,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
 def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,
-                                direction, window, decision_ms):
-    """Measure the same source as Box, without Box levels or entry predicates."""
+                                direction, window, decision_ms, bounds_at_ms=None):
+    """Measure the same source as Box, without Box levels or entry predicates.
+
+    An optional canonical geometry query adds observed print/book crossing
+    facts to the SAME receipt. Missing geometry or crossing stays None.
+    """
     symbol = _triangle_recent_symbol(record, direction, decision_ms)
     if symbol is None:
         return None
-    return _join_pattern_recent_prints(
+    joined = _join_pattern_recent_prints(
         record, snapshot, cursor, recent_response, symbol=symbol,
         direction=direction, window=window, decision_ms=decision_ms,
     )
+    if joined is None or bounds_at_ms is None:
+        return joined
+    return replace(joined, boundary_crossing=_observe_boundary_crossing(
+        joined, snapshot, cursor, bounds_at_ms=bounds_at_ms,
+    ))
