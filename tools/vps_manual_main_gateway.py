@@ -298,7 +298,8 @@ def _unit_attested(root: Path, *, unit_dir: Path, uid: int) -> Path:
         _require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
                  and not info.st_mode & 0o022
                  and raw == source.read_bytes(), "main_gateway_unit_untrusted")
-        _require(b"Restart=no" in raw and b"StateDirectoryMode=0700" in raw
+        _require(b"\nRestart=on-failure\n" in raw and b"\nRestartSec=3s\n" in raw
+                 and b"StateDirectoryMode=0700" in raw
                  and b"User=bybitscanner" in raw
                  and b"ExecStart=/opt/BybitScanner/venv/bin/python -m terminal.runtime.manual_main_read_server" in raw
                  and b"[Install]" not in raw, "main_gateway_unit_contract_changed")
