@@ -31,6 +31,14 @@ REENTRY_ADVERSE_SLIPPAGE_FRACTION = Decimal("0.002")
 CAMPAIGN_MAX_TRADES = 3
 
 
+class ReentryProposalRejected(PersistenceError):
+    """Existing refusal with a stable, audit-only classification."""
+
+    def __init__(self, reason_code: str, message: str):
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
 @dataclass(frozen=True, slots=True)
 class ProvenPatternEntry:
     pattern: str
@@ -314,13 +322,13 @@ def automatic_reentry_proposal(
             (account.value, parent["campaign_id"]),
         ).fetchall()
         if not rows:
-            raise PersistenceError("campaign has no original attempt")
+            raise ReentryProposalRejected("CAMPAIGN_ORIGIN_MISSING", "campaign has no original attempt")
         last = rows[-1]
         if last["exit_time_ms"] is None or evidence.confirmed_at_ms <= int(last["exit_time_ms"]):
-            raise PersistenceError("new pattern was not confirmed after previous close")
+            raise ReentryProposalRejected("CONFIRMATION_NOT_POST_CLOSE", "new pattern was not confirmed after previous close")
         if last["exit_reason"] == "STOP":
             if last["exec_id"] is None:
-                raise PersistenceError("STOP protection execution not proven")
+                raise ReentryProposalRejected("STOP_EXECUTION_UNPROVEN", "STOP protection execution not proven")
             previous = store.get_robot_candidate(last["candidate_id"])
             if (previous is None
                     or previous.trading_account_id != account
@@ -332,9 +340,9 @@ def automatic_reentry_proposal(
                         new_snapshot=snapshot,
                         direction=evidence.direction,
                     )):
-                raise PersistenceError("cross-pattern frozen thesis lineage unproven")
+                raise ReentryProposalRejected("FROZEN_LINEAGE_UNPROVEN", "cross-pattern frozen thesis lineage unproven")
             if len(rows) >= CAMPAIGN_MAX_TRADES:
-                raise PersistenceError("STOP reentry campaign exhausted")
+                raise ReentryProposalRejected("CAMPAIGN_ATTEMPTS_EXHAUSTED", "STOP reentry campaign exhausted")
             return RobotReentryAdmissionRequest(
                 campaign_id=parent["campaign_id"], direction=evidence.direction,
                 frozen_thesis_sha256=parent["frozen_thesis_sha256"],
@@ -346,7 +354,7 @@ def automatic_reentry_proposal(
         # A verified TAKE closes the old directional campaign; a later new
         # formation starts a NEW independently frozen thesis and risk budget.
         if last["exit_reason"] != "TAKE":
-            raise PersistenceError("previous campaign is not safely terminal")
+            raise ReentryProposalRejected("PRIOR_EXIT_NOT_ELIGIBLE", "previous campaign is not safely terminal")
     # Prevent even a *historical* unlinked STOP from being silently turned
     # into a brand-new budget merely because the most recent campaign took
     # profit. The latest actual executed trade must be the terminal TAKE of
@@ -361,19 +369,20 @@ def automatic_reentry_proposal(
     ).fetchone()
     if newest_trade is not None:
         if newest_trade["exit_time_ms"] is None:
-            raise PersistenceError("unresolved Robot trade blocks new campaign")
+            raise ReentryProposalRejected("PRIOR_TRADE_UNRESOLVED", "unresolved Robot trade blocks new campaign")
         if matches:
             terminal = rows[-1]
             if (newest_trade["candidate_id"] != terminal["candidate_id"]
                     or newest_trade["exit_reason"] != "TAKE"):
-                raise PersistenceError("unlinked trade after campaign requires lineage proof")
+                raise ReentryProposalRejected("UNLINKED_TRADE_AFTER_CAMPAIGN", "unlinked trade after campaign requires lineage proof")
         elif newest_trade["exit_reason"] != "TAKE":
             # A pre-v26/unlinked trade has no durable campaign identity.  Only
             # an authoritative TAKE proves that the old idea ended without a
             # STOP retry budget to preserve.  MANUAL/TAKEOVER/emergency exits
             # (and any future terminal reason) are ambiguous for automatic
             # lineage and must never mint a fresh three-attempt budget.
-            raise PersistenceError(
+            raise ReentryProposalRejected(
+                "UNLINKED_PRIOR_TRADE",
                 "unlinked prior trade requires canonical TAKE or lineage proof"
             )
     # New independent idea only when the last campaign closed at TAKE or no
