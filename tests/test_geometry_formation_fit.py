@@ -169,6 +169,29 @@ class HistoricalFormationFitTest(unittest.TestCase):
                     self.assertEqual(evaluate_strict_wedge_wicks(
                         upper, frame, "upper", g["end"], len(frame)-1
                     ), [])
+                if identity(geometry) != expected_identity(want):
+                    # Isolate recovery generation from the changed context
+                    # on the very same historical input. Do not refresh the
+                    # frozen expectations merely because a new path wins.
+                    frame = self.frames[name]
+                    highs, lows = find_pivots(frame.copy())
+                    def replay():
+                        return engine.analyze_geometry(
+                            highs, lows, len(frame)-1, frame, _freshness_predicate
+                        )
+                    with patch.object(engine, "_recovered_start_lines", return_value=[]):
+                        context_only = replay()
+                        with patch.object(engine, "_uses_recovered_start", return_value=False):
+                            baseline = replay()
+                    print("ANCHOR_RECOVERY_BOUNDARY", json.dumps({
+                        "symbol": name,
+                        "expected": expected_identity(want),
+                        "baseline": identity(baseline),
+                        "context_only": identity(context_only),
+                        "full": identity(geometry),
+                        "full_sequence": geometry.pair_metrics.get("anchor_sequence") if geometry else None,
+                        "full_detected": detect_structure(geometry, candles=frame).get("detected") if geometry else None,
+                    }, default=str, sort_keys=True))
                 self.assertEqual(identity(geometry), expected_identity(want))
                 if geometry is None:
                     continue
