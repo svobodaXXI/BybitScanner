@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -774,4 +774,32 @@ it("labels only the exact autonomous partial and final catapult fills", () => {
     expect(parsed.execution_allocations.every(a => a.robot_exit_action === undefined)).toBe(true);
     expect(parsed.pnl_usdt).toBe(source.pnl_usdt);
   }
+});
+
+it("keeps confirmed partial, STOP amendment and terminal close causal at a tied timestamp", () => {
+  const timeMs = source.closed_at_ms;
+  const partial = { id: "paper:2:partial", timeMs, executionId: "partial" };
+  const close = { id: "paper:10:close", timeMs, executionId: "close" };
+  const stop = { id: "stop:action", timeMs };
+  const unrelated = { id: "geometry:1:trade", timeMs };
+  const earlier = { id: "paper:0:entry", timeMs: timeMs - 1, executionId: "entry" };
+  const rows = [close, earlier, stop, unrelated, partial];
+  const facts = {
+    closed_at_ms: timeMs,
+    robot_breakeven_stop: {
+      action_id: "action", partial_execution_id: "partial", occurred_at_ms: timeMs,
+      previous_stop: "98", stop_price: "100",
+    },
+    execution_allocations: [
+      { ...source.execution_allocations[1], execution_id: "close", allocation_role: "CLOSE" as const, controller: "ROBOT" as const, order_side: "Sell" as const },
+    ],
+  };
+  expect(orderPaperTimeline(rows, facts)).toEqual([earlier, unrelated, partial, stop, close]);
+  expect(orderPaperTimeline(rows, { ...facts, robot_breakeven_stop: undefined }))
+    .toEqual([earlier, unrelated, close, partial, stop]);
+  const earlierPartial = { ...partial, timeMs: timeMs - 2 };
+  expect(orderPaperTimeline([close, earlier, stop, unrelated, earlierPartial], facts))
+    .toEqual([earlierPartial, earlier, unrelated, stop, close]);
+  expect(orderPaperTimeline([close, earlier, stop, unrelated], facts))
+    .toEqual([earlier, unrelated, close, stop]);
 });
