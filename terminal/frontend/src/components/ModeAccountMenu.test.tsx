@@ -207,7 +207,7 @@ describe("Terminal Full Close confirmation scope", () => {
       })),
     };
     const { rerender } = render(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={mainProjection} />);
-    const openClose = () => fireEvent.click(screen.getByRole("button", { name: "Закрыть позицию", exact: true }));
+    const openClose = () => fireEvent.click(screen.getByRole("button", { name: "Закрыть позицию" }));
     const dialog = () => screen.queryByRole("dialog", { name: "Закрыть позицию?" });
     const closeCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/manual-main/trade/full-close");
     openClose();
@@ -224,7 +224,7 @@ describe("Terminal Full Close confirmation scope", () => {
     rerender(<ModePanel {...props} symbol="ETHUSDT" accountWorkspaceProjection={nextSession} />);
     openClose();
     expect(dialog()).toHaveTextContent("ETHUSDT");
-    fireEvent.click(screen.getByRole("button", { name: "ЗАКРЫТЬ ПОЗИЦИЮ", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "ЗАКРЫТЬ ПОЗИЦИЮ" }));
     await waitFor(() => expect(closeCalls()).toHaveLength(1));
     expect(JSON.parse(String(closeCalls()[0]?.[1]?.body))).toMatchObject({
       symbol: "ETHUSDT", account_id: main.id, session_generation: 2, confirmed: true,
