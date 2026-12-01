@@ -701,7 +701,6 @@ def calculate_pair_metrics(
         if (secondary_anchor != expected_secondary_index
                 and first_wave_extension_valid(upper_line, lower_line, highs, lows)):
             extended_first_wave = True
-            expected_secondary_index = secondary_anchor
 
         # Do not let a later pivot mask an earlier, more extreme candle.
         # Pivots establish the extension; closed candle prices attest it.
@@ -714,6 +713,10 @@ def calculate_pair_metrics(
             extension_outer_contour_valid = _extension_has_outer_contour_evidence(
                 upper_candidate, lower_candidate, highs, lows, candles, current_index
             )
+            # The proposed extension is not the expected structural B
+            # until its terminal extreme and enclosing contour are proven.
+            if extension_terminal and extension_outer_contour_valid:
+                expected_secondary_index = secondary_anchor
 
         # The first anchor must END the preceding impulse: the impulse leg
         # starts at the last confirmed opposite-side pivot before it and
