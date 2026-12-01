@@ -217,5 +217,77 @@ class PonsUniversalAnchorPositiveControlTest(unittest.TestCase):
         self.assertTrue(anchor_sequence["valid"])
 
 
+class CountertrendStartOwnerTest(unittest.TestCase):
+    def test_soxx_original_and_corrected_start(self):
+        # SOXXUSDT M5, source-original:a26b8e14c03f76058e8d6e69.
+        # Complete 199-bar high/low projection, original decision prefix
+        # from EDITOR_ANCHORS_20261201_150545.zip; not fabricated OHLC.
+        import hashlib
+        from geometry.pair_metrics import calculate_pair_metrics
+        from geometry.trendline import fit_anchor_trendline
+        encoded = """13942,13908 13988,13908 14015,13975 13999,13963 13969,13953 13967,13928 13983,13931 13985,13956 13956,13935 13953,13919
+13930,13908 13947,13924 13939,13939 13941,13918 13928,13870 13910,13870 13910,13891 13915,13895 13916,13895 13895,13875
+13884,13872 13904,13881 13904,13887 13896,13887 13893,13875 13903,13882 13903,13867 13909,13877 13889,13839 13848,13840
+13862,13839 13862,13843 13865,13833 13862,13833 13879,13860 13896,13864 13901,13865 13944,13856 13912,13796 13811,13739
+13784,13754 13788,13770 13792,13775 13802,13785 13795,13781 13781,13770 13781,13764 13779,13756 13772,13763 13763,13763
+13763,13763 13821,13763 13821,13806 13824,13809 13829,13810 13828,13795 13798,13790 13805,13794 13808,13794 13806,13778
+13778,13773 13788,13774 13788,13788 13881,13785 13931,13869 13928,13911 13924,13911 13924,13924 13924,13896 13904,13870
+13896,13868 13896,13875 13918,13885 13923,13911 13927,13917 13937,13898 13935,13910 13910,13885 13885,13846 13857,13831
+13831,13798 13843,13795 13839,13810 13831,13825 13831,13816 13872,13816 13871,13854 13894,13828 13918,13894 13923,13885
+13887,13850 13874,13850 13861,13829 13830,13780 13864,13793 13871,13834 13899,13866 13884,13837 13881,13853 13943,13848
+13950,13928 13952,13930 13980,13930 14015,13966 14024,13991 14024,13980 14050,13998 14043,14027 14075,14039 14113,14070
+14129,14093 14168,14119 14178,14151 14154,14118 14118,14091 14101,14076 14125,14077 14079,14003 14026,14002 14040,14010
+14056,14004 14038,13990 14036,14016 14039,14006 14023,13998 14019,13989 13996,13965 13973,13949 13996,13960 14026,13996
+14026,14012 14021,14015 14025,14021 14025,13985 14004,13986 13995,13973 13989,13959 13966,13936 13982,13962 13966,13947
+13967,13947 13965,13934 13950,13928 13943,13928 13963,13931 13963,13932 13946,13903 13914,13873 13896,13873 13892,13855
+13866,13841 13991,13827 13841,13802 13845,13798 13841,13780 13809,13739 13822,13775 13842,13804 13876,13840 13882,13848
+13871,13847 13869,13841 13852,13823 13828,13804 13837,13810 13844,13826 13869,13844 13873,13856 13891,13870 13891,13874
+13943,13872 13942,13900 13915,13874 13896,13875 13927,13896 13926,13902 13907,13886 13923,13884 13917,13894 13920,13911
+13914,13884 13902,13880 13902,13880 13953,13879 13959,13903 13951,13934 13977,13943 13966,13942 14004,13936 14015,13982
+14008,13990 13997,13968 13977,13973 13974,13941 13983,13930 14043,13958 14080,14022 14059,14035 14073,14007"""
+        rows = [list(map(int, row.split(","))) for row in encoded.split()]
+        self.assertEqual(len(rows), 199)
+        self.assertEqual(hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest(),
+                         "d35a677261a77ee9c94e66fa0ff08b49ed44ff5dd8e7ff89510c403e45942cf5")
+        original = pd.DataFrame(rows, columns=["high", "low"]) / 100
+        for mirror in (False, True):
+            with self.subTest(mirror=mirror):
+                frame = original.copy()
+                if mirror:
+                    frame["high"], frame["low"] = 300-original["low"], 300-original["high"]
+                highs, lows = find_pivots(frame.copy())
+                def candidate(side, first, second):
+                    points = [dict(index=i, price=float(frame.iloc[i][side])) for i in (first,second)]
+                    line = fit_anchor_trendline(points)
+                    line["structure_span"] = second-first
+                    return dict(line=line, points=points)
+                def sequence(first, candles=frame, hs=highs, ls=lows):
+                    if mirror:
+                        upper, lower = candidate("high",155,194), candidate("low",first,189)
+                    else:
+                        upper, lower = candidate("high",first,189), candidate("low",155,194)
+                    return calculate_pair_metrics(upper,lower,198,
+                        highs=hs,lows=ls,candles=candles)["anchor_sequence"]
+                old = sequence(151)
+                self.assertTrue(old["first_anchor_terminal"], old)
+                self.assertTrue(old["swing_contraction_valid"], old)
+                self.assertEqual(old["countertrend_start_witness"],155)
+                self.assertFalse(old["valid"], old)
+                corrected = sequence(159)
+                self.assertIsNone(corrected["countertrend_start_witness"])
+                self.assertTrue(corrected["valid"], corrected)
+                # With no candles the new proof is unavailable.
+                self.assertIsNone(sequence(151, candles=None)["countertrend_start_witness"])
+                # No confirmed contraction following the alternative B/C:
+                # the new witness must not reject an unproved start.
+                if mirror:
+                    hs = [p for p in highs if p["index"] <= 155]
+                    incomplete = sequence(151, hs=hs)
+                else:
+                    ls = [p for p in lows if p["index"] <= 155]
+                    incomplete = sequence(151, ls=ls)
+                self.assertIsNone(incomplete["countertrend_start_witness"])
+
+
 if __name__ == "__main__":
     unittest.main()
