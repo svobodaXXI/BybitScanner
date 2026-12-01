@@ -433,7 +433,8 @@ class MarketDataHub:
             ):
                 return False
             if self._box_handoff is not None:
-                return self._box_handoff == (context, expires_at_ms)
+                return (self._box_handoff[0] is context
+                        and self._box_handoff[1] == expires_at_ms)
             self._box_handoff = (context, expires_at_ms)
             return True
 
@@ -730,10 +731,12 @@ class MarketDataHub:
     def private_passive_wedge_snapshot(self, context: object) -> dict | None:
         """One atomic private passive capture; no order or completeness claim."""
         with self._lock:
-            self._expire_box_handoff()
+            # This read may run on the PAPER owner. Expired promoted leases
+            # are invisible immediately; cleanup/send belongs to hub ingress.
             if (not isinstance(context, _FlowOnlyContext)
                     or (self._flow_only.get(context.symbol) is not context
                         and not (self._box_handoff is not None and self._box_handoff[0] is context
+                                 and int(time.time() * 1000) <= self._box_handoff[1]
                                  and self._contexts.get(context.symbol) is not None
                                  and self._contexts[context.symbol].impulse_observation
                                      is context.impulse_observation))
