@@ -4,10 +4,14 @@ Keep native event AND host availability clocks; do not repair missing updates,
 claim complete prints, or turn a descriptive observation into entry advice.
 No file writer, network or trading side effect.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 
-from robot_entry_flow_evidence import TakerPrint
+from robot_entry_flow_evidence import (
+    FlowTransition, TakerPrint, existing_pattern_entry_scope,
+)
+from terminal.market_data.ikigai_box_reversal_research import BoxBoundAbsorption
+from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.sustained_absorption import (
     AbsorptionObservation, AvailablePrint, ReconstructedBook,
@@ -160,3 +164,96 @@ def observe_l200_window(
         return PassiveBoxReplay("OBSERVED_UNATTESTED", observation, bracketed)
     except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError, IndexError):
         return invalid
+
+
+@dataclass(frozen=True, slots=True)
+class BoxL200PrintJoin:
+    """Same-host observation with independently corroborated print interval.
+
+    Native book reconstruction does not certify external delivery or fills.
+    The live caller must still check the lease, host revision and freshness.
+    """
+
+    absorption: BoxBoundAbsorption
+    print_transition: FlowTransition
+    print_facts_sha256: str
+    closed_at_ms: int
+    source_complete: bool = field(default=False, init=False)
+    trading_authorized: bool = field(default=False, init=False)
+
+
+def join_box_l200_certified_prints(
+    record, snapshot: dict, receipt: dict, recent_response: object,
+    previous_kline: object, current_kline: object, *,
+    closed_at_ms: int, decision_ms: int,
+) -> BoxL200PrintJoin | None:
+    """Corroborate the exact retained 20s L200 interval, not another tape.
+
+    The caller owns live lease / original Box plan attestation and obtains
+    REST responses in the same pass. Both calculations consume the SAME
+    detached tape. Never turn partial overlap into complete 20s prints or
+    use candle colour as entry authority. No I/O, cache or order side effect.
+    """
+    try:
+        scope = existing_pattern_entry_scope(record)
+        if (scope is None or scope.pattern != "IKIGAI_BOX"
+                or record.trading_account_id.value != "paper"
+                or record.signal_snapshot["environment"] != "PAPER"
+                or record.signal_snapshot["execution_authorized"] is not False
+                or record.signal_snapshot["identity"]["symbol"] != scope.symbol
+                or record.signal_snapshot["plan"]["direction"] != scope.direction
+                or not isinstance(record.snapshot_sha256, str)
+                or len(record.snapshot_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in record.snapshot_sha256)
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int
+                or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
+            return None
+        known = record.updated_at_ms
+        tape, frames = snapshot["tape"], snapshot["book_frames"]
+        if (tape["symbol"] != scope.symbol
+                or type(tape["generation"]) is not int
+                or receipt["trade_generation"] != tape["generation"]
+                or receipt["subscription_acks"] != snapshot["subscription_acks"]
+                or not isinstance(frames, tuple) or not 2 <= len(frames) <= 1024):
+            return None
+        first = _vendor_id(frames[0][1])
+        if first is None or type(frames[0][0]) is not int:
+            return None
+        # Identical fixed-window selection as the passive capture writer.
+        start = max(first[2], frames[0][0]) + 1
+        end = start + 20_000
+        if (type(closed_at_ms) is not int or type(decision_ms) is not int
+                or not known < start
+                or not closed_at_ms - 120_000 <= start < end <= closed_at_ms):
+            return None
+        cutoff = next((i for i, (_, frame) in enumerate(frames)
+                       if (_vendor_id(frame) or (0, 0, 0, 0))[2] >= end), None)
+        if cutoff is None:
+            return None
+        certified = certified_snapshot(
+            tape, recent_response, previous_kline, current_kline,
+            closed_at_ms=closed_at_ms, decision_ms=decision_ms, source_only=True,
+        )
+        if certified is None:
+            return None
+        source = certified["flow_source"]
+        prints = tuple(asdict(item) for item in tape["prints"]
+                       if start <= item.timestamp_ms < end)
+        result = observe_l200_window(
+            symbol=scope.symbol, direction=scope.direction, start=start,
+            end=end, decision=decision_ms, known=known, receipt=receipt,
+            frames=frames[:cutoff + 1], raw_prints=prints,
+        )
+        if result.observation is None:
+            return None
+        return BoxL200PrintJoin(
+            BoxBoundAbsorption(
+                scope.candidate_id, scope.state_revision, record.snapshot_sha256,
+                scope.symbol, tape["generation"], decision_ms, result.observation,
+            ),
+            certified["flow_observation"]["transition"],
+            source["print_facts_sha256"], closed_at_ms,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
