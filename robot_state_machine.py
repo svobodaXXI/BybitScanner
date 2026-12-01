@@ -302,6 +302,64 @@ def replay_closed_candles(
     return new_state, tuple(events)
 
 
+def replay_wedge_monitoring(
+    signal_snapshot: Mapping[str, Any],
+    candles: Iterable[Mapping[str, Any]],
+) -> tuple[int, str | None]:
+    """Recover the independent observation lifetime from frozen source evidence.
+
+    Return the last proven observation cursor and a terminal reason, if any.
+    APEX and RETEST_DETECTED terminate neither this replay nor observation.
+    This result is not a Robot entry phase, order permission or proof of
+    present freshness beyond the supplied candles.
+
+    A closed candle strictly beyond X2 alone proves time expiry, even if the
+    earlier reason is unavailable. Inside the horizon require every closed
+    M1 candle after the already closed Scanner source interval. Never use a
+    gap, an open bar or an extrapolated crossed boundary to infer a new entry.
+    """
+    from scanner_geometry_cursor import (
+        ScannerGeometryCursorError, project_latest_geometry_index,
+        wedge_monitoring_end_reason, wedge_monitoring_target,
+        wedge_monitoring_window,
+    )
+
+    try:
+        cursor, horizon = wedge_monitoring_window(signal_snapshot)
+        wedge_monitoring_target(signal_snapshot)
+        if cursor > horizon:
+            return cursor, "WEDGE_X2_EXCEEDED"
+        for candle in candles:
+            if (not isinstance(candle, Mapping) or candle.get("closed") is not True
+                    or str(candle.get("timeframe", "")).strip() != "1"):
+                raise RobotStateMachineError("X2 requires authoritative closed M1 evidence")
+            index = candle.get("geometry_index")
+            if type(index) is not int or index <= cursor:
+                raise RobotStateMachineError("X2 observation cursor is stale or invalid")
+            projected = project_latest_geometry_index(
+                signal_snapshot, latest_closed_candle_time_ms=candle.get("time_ms"),
+            )
+            if projected != index:
+                raise RobotStateMachineError("X2 observation timestamp differs from frozen cursor")
+            high = _finite_number(candle.get("high"), "X2 candle.high")
+            low = _finite_number(candle.get("low"), "X2 candle.low")
+            close = _finite_number(candle.get("close"), "X2 candle.close")
+            if not (0 < low <= close <= high):
+                raise RobotStateMachineError("X2 candle OHLC is invalid")
+            if index <= horizon and index != cursor + 1:
+                raise RobotStateMachineError("X2 closed M1 observation range is incomplete")
+            reason = wedge_monitoring_end_reason(
+                signal_snapshot, geometry_index=index,
+                candle_high=candle["high"], candle_low=candle["low"],
+            )
+            cursor = index
+            if reason is not None:
+                return cursor, reason
+        return cursor, None
+    except ScannerGeometryCursorError as exc:
+        raise RobotStateMachineError(str(exc)) from exc
+
+
 def resume_without_replay(
     signal_snapshot: Mapping[str, Any],
     state: Mapping[str, Any],
