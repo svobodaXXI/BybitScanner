@@ -178,7 +178,7 @@ def _frozen_apex_index(signal_snapshot: Mapping[str, Any]) -> float:
 
 
 
-def wedge_monitoring_x2_index(signal_snapshot: Mapping[str, Any]) -> Decimal:
+def wedge_monitoring_window(signal_snapshot: Mapping[str, Any]) -> tuple[int, Decimal]:
     """Frozen START + 2*(APEX-START), projected once into Robot M1.
 
     Derive both coordinates from the native Scanner geometry. Legacy
@@ -226,7 +226,29 @@ def wedge_monitoring_x2_index(signal_snapshot: Mapping[str, Any]) -> Decimal:
 
     native_x2 = 2 * Decimal(str(apex.get("index"))) - Decimal(str(start))
     anchor = Decimal(current)
-    return anchor + (native_x2 - anchor) * minutes
+    return current + minutes - 1, anchor + (native_x2 - anchor) * minutes
+
+
+def wedge_monitoring_x2_index(signal_snapshot: Mapping[str, Any]) -> Decimal:
+    """Return only the X2 bound; the first value of the window is source close."""
+    return wedge_monitoring_window(signal_snapshot)[1]
+
+
+def wedge_monitoring_target(signal_snapshot: Mapping[str, Any]) -> Decimal:
+    """Reuse the canonical full potential price, not the 90% TAKE."""
+    from robot_protection import RobotProtectionError, wedge_frozen_reference_target
+
+    pattern = signal_snapshot.get("pattern")
+    if pattern not in ("Falling Wedge", "Rising Wedge"):
+        raise ScannerGeometryCursorError("X2 requires a frozen Wedge snapshot")
+    direction = "LONG" if pattern == "Falling Wedge" else "SHORT"
+    try:
+        reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
+    except RobotProtectionError as exc:
+        raise ScannerGeometryCursorError("X2 frozen target is invalid") from exc
+    if reference <= 0 or target == reference:
+        raise ScannerGeometryCursorError("X2 frozen target is invalid")
+    return target
 
 
 def wedge_monitoring_end_reason(
@@ -239,10 +261,9 @@ def wedge_monitoring_end_reason(
     full frozen Scanner potential, not the Robot's 90%-realization TAKE.
     Callers must establish closed-candle continuity before using this result.
     """
-    horizon = wedge_monitoring_x2_index(signal_snapshot)
-    anchor_index, _ = _anchor_values(signal_snapshot)
+    source_end, horizon = wedge_monitoring_window(signal_snapshot)
     if (isinstance(geometry_index, bool) or not isinstance(geometry_index, int)
-            or geometry_index < anchor_index):
+            or geometry_index < source_end):
         raise ScannerGeometryCursorError("X2 observation cursor is invalid")
     if Decimal(geometry_index) > horizon:
         return "WEDGE_X2_EXCEEDED"
@@ -254,16 +275,8 @@ def wedge_monitoring_end_reason(
     if not (high.is_finite() and low.is_finite() and 0 < low <= high):
         raise ScannerGeometryCursorError("X2 candle range is invalid")
 
-    from robot_protection import RobotProtectionError, wedge_frozen_reference_target
-
-    direction = "LONG" if signal_snapshot["pattern"] == "Falling Wedge" else "SHORT"
-    try:
-        reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
-    except RobotProtectionError as exc:
-        raise ScannerGeometryCursorError("X2 frozen target is invalid") from exc
-    if reference <= 0 or target == reference:
-        raise ScannerGeometryCursorError("X2 frozen target is invalid")
-    if (high >= target if direction == "LONG" else low <= target):
+    target = wedge_monitoring_target(signal_snapshot)
+    if (high >= target if signal_snapshot["pattern"] == "Falling Wedge" else low <= target):
         return "WEDGE_POTENTIAL_REACHED"
     return None
 
@@ -379,8 +392,14 @@ def load_scanner_catchup_closed_candles(
     signal_snapshot: Mapping[str, Any],
     *,
     candle_loader=None,
+    wedge_monitoring_only: bool = False,
 ) -> tuple[dict[str, object], ...]:
-    """Return the authoritative closed 1m range needed for admission catch-up.
+    """Return authoritative closed M1 evidence for entry catch-up or observation.
+
+    The explicit Wedge observation route extends the history through X2, skips
+    all constituents of the already closed source candle and does not infer a
+    terminal event merely because APEX was reached. It does not grant entry
+    authority. Existing order/admission replay retains its pre-apex contract.
 
     The immutable Scanner cursor anchor is validated before any market-data read.
     One bounded Scanner candle request is made, sized only far enough to cover the
@@ -402,14 +421,27 @@ def load_scanner_catchup_closed_candles(
 
     anchor_index, source_time = _anchor_values(signal_snapshot)
     apex_index = _frozen_apex_index(signal_snapshot)
+    if wedge_monitoring_only:
+        source_end, horizon = wedge_monitoring_window(signal_snapshot)
+        wedge_monitoring_target(signal_snapshot)
+        # Native source timestamp is the first M1 constituent, not its close.
+        source_time += (source_end - anchor_index) * ONE_MINUTE_MS
+        anchor_index = source_end
 
     if candle_loader is None:
         from analyzer.candles import load_candles
 
         candle_loader = load_candles
 
-    steps_to_apex = max(0, math.ceil(apex_index - anchor_index))
-    limit = max(3, steps_to_apex + 1)
+    if wedge_monitoring_only:
+        # At equality X2 is still live; the first integer strictly beyond it
+        # proves time expiry. A bounded request is enough; a truncated live
+        # history is UNKNOWN, never evidence that the target was not reached.
+        steps = max(0, math.floor(horizon) + 1 - anchor_index)
+        limit = min(1000, max(3, steps + 1))
+    else:
+        steps_to_apex = max(0, math.ceil(apex_index - anchor_index))
+        limit = max(3, steps_to_apex + 1)
     frame = candle_loader(symbol_value, "1", limit, minimum=2)
     required_columns = {"time", "high", "low", "close"}
     if frame is None or len(frame) < 2 or not required_columns.issubset(frame.columns):
@@ -420,7 +452,13 @@ def load_scanner_catchup_closed_candles(
     latest_time = int(latest_candle["time_ms"])
     latest_geometry_index = int(latest_candle["geometry_index"])
 
-    if latest_geometry_index >= apex_index:
+    if wedge_monitoring_only:
+        if latest_geometry_index < anchor_index:
+            raise ScannerGeometryCursorError("X2 source candle is not proven closed")
+        if Decimal(latest_geometry_index) > horizon:
+            # Time expiry is proven, but an earlier potential touch is unknown.
+            return (latest_candle,)
+    elif latest_geometry_index >= apex_index:
         return (latest_candle,)
     if latest_time == source_time:
         return ()
