@@ -362,6 +362,8 @@ class MarketDataHub:
         # At most ONE opt-in, trade-only watch on the EXISTING WebSocket.
         # It never enters list_contexts(), Workspace or protection coverage.
         self._flow_only: dict[str, _FlowOnlyContext] = {}
+        # One explicit short Box handoff; never renewed or resubscribed.
+        self._box_handoff: tuple[_FlowOnlyContext, int] | None = None
         # At most one optional raw-frame witness for an EXISTING full context.
         # No new subscription, vendor buffer, listeners or protection owner.
         self._protected_research: _ProtectedResearchCapture | None = None
@@ -379,11 +381,73 @@ class MarketDataHub:
             self._started = True
             self._thread.start()
 
+    def _expire_box_handoff(self, *, force: bool = False) -> None:
+        """Caller holds hub lock. Never unsubscribe the full book or tape."""
+        handoff = self._box_handoff
+        if handoff is None:
+            return
+        flow, expires = handoff
+        if not force and int(time.time() * 1000) <= expires:
+            return
+        self._box_handoff = None
+        if self._flow_only.get(flow.symbol) is flow:
+            return  # normal passive lease remains unchanged
+        full = self._contexts.get(flow.symbol)
+        if (full is not None and flow.receipt_socket is self._ws
+                and self._ws is not None
+                and full.public_orderbook.depth != 200):
+            try:
+                with self._send_lock:
+                    self._ws.send(json.dumps({
+                        "op": "unsubscribe", "req_id": f"flow:{flow.symbol}:handoff-end",
+                        "args": [flow.book_topic],
+                    }))
+            except Exception:
+                pass
+        flow.book_frames.clear()
+        flow.reset_receipts()
+
+    def retain_box_flow_for_promotion(self, context: object, *, expires_at_ms: int) -> bool:
+        """Pin an already ACKed rolling Box witness for its existing lifetime.
+
+        This does not arm protection or authorize entry. No new subscription.
+        A promotion may preserve this L200 stream ONLY until this deadline.
+        """
+        with self._lock:
+            self._expire_box_handoff()
+            now = int(time.time() * 1000)
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.symbol in self._contexts
+                    or self._stop.is_set() or self._ws is None
+                    or context.receipt_socket is not self._ws
+                    or not context.capture_book or not context.research_book_only
+                    or not context.rolling_book or not context.book_frames
+                    or not context.trade_bootstrap_complete
+                    or type(expires_at_ms) is not int or not now <= expires_at_ms <= now + 5_000):
+                return False
+            tape = context.impulse_observation.snapshot()
+            if tape["invalid_frames"] != 0 or any(
+                context.subscription_acks.get(topic, {}).get("generation") != tape["generation"]
+                for topic in (context.book_topic, f"publicTrade.{context.symbol}")
+            ):
+                return False
+            if self._box_handoff is not None:
+                return self._box_handoff == (context, expires_at_ms)
+            self._box_handoff = (context, expires_at_ms)
+            return True
+
+    def release_box_flow_handoff(self, context: object) -> None:
+        with self._lock:
+            if self._box_handoff is not None and self._box_handoff[0] is context:
+                self._expire_box_handoff(force=True)
+
     def subscribe(self, symbol: str) -> SymbolContext:
         instrument = self._instruments.get(symbol)
         normalized = instrument.symbol
         created = False
         with self._lock:
+            self._expire_box_handoff()
             context = self._contexts.get(normalized)
             former = None
             if context is None:
@@ -392,7 +456,12 @@ class MarketDataHub:
                 former = self._flow_only.pop(normalized, None)
                 context = self._context_factory(normalized, instrument.tick_size)
                 if former is not None:
-                    if former.capture_book and self._ws is not None:
+                    retained = (self._box_handoff is not None
+                                and self._box_handoff[0] is former
+                                and context.public_orderbook.depth != 200)
+                    if self._box_handoff is not None and self._box_handoff[0] is former and not retained:
+                        self._box_handoff = None
+                    if former.capture_book and self._ws is not None and not retained:
                         try:
                             with self._send_lock:
                                 self._ws.send(json.dumps({
@@ -403,7 +472,8 @@ class MarketDataHub:
                         except Exception:
                             pass
                     self._release_liquidation_subscription(former, "PROTECTED_PROMOTION")
-                    former.book_frames.clear()
+                    if not retained:
+                        former.book_frames.clear()
                     context.impulse_observation = former.impulse_observation
                     context.trades_subscription_state = former.trades_subscription_state
                     context.trade_bootstrap_complete = former.trade_bootstrap_complete
@@ -451,7 +521,8 @@ class MarketDataHub:
                     passive.book_frames.clear()
                     passive.capture_book = True
                 return passive
-            if self._stop.is_set() or self._flow_only:
+            self._expire_box_handoff()
+            if self._stop.is_set() or self._flow_only or self._box_handoff is not None:
                 return None
             passive = _FlowOnlyContext(normalized, capture_book=capture_book)
             self._flow_only[normalized] = passive
@@ -659,8 +730,13 @@ class MarketDataHub:
     def private_passive_wedge_snapshot(self, context: object) -> dict | None:
         """One atomic private passive capture; no order or completeness claim."""
         with self._lock:
+            self._expire_box_handoff()
             if (not isinstance(context, _FlowOnlyContext)
-                    or self._flow_only.get(context.symbol) is not context
+                    or (self._flow_only.get(context.symbol) is not context
+                        and not (self._box_handoff is not None and self._box_handoff[0] is context
+                                 and self._contexts.get(context.symbol) is not None
+                                 and self._contexts[context.symbol].impulse_observation
+                                     is context.impulse_observation))
                     or self._ws is None or context.receipt_socket is not self._ws
                     or self._stop.is_set() or not context.capture_book):
                 return None
@@ -674,6 +750,8 @@ class MarketDataHub:
     def release_flow_only(self, symbol: str) -> bool:
         """Release ONLY a passive topic; never unsubscribe protected books."""
         with self._lock:
+            if self._box_handoff is not None and self._box_handoff[0].symbol == symbol:
+                self._expire_box_handoff(force=True)
             passive = self._flow_only.pop(symbol, None)
             if passive is None:
                 return False
@@ -767,6 +845,8 @@ class MarketDataHub:
         with self._lock:
             if self._contexts.get(context.symbol) is not context:
                 return
+            if self._box_handoff is not None and self._box_handoff[0].symbol == context.symbol:
+                self._expire_box_handoff(force=True)
             del self._contexts[context.symbol]
             if (self._protected_research is not None
                     and self._protected_research.context is context):
@@ -785,6 +865,7 @@ class MarketDataHub:
         self._stop.set()
         with self._lock:
             ws = self._ws
+            self._expire_box_handoff(force=True)
             self._ws = None
             contexts = tuple(self._contexts.values())
             passive = tuple(self._flow_only.values())
@@ -907,6 +988,8 @@ class MarketDataHub:
                     try:
                         message = json.loads(ws.recv())
                     except websocket.WebSocketTimeoutException:
+                        with self._lock:
+                            self._expire_box_handoff()
                         continue
                     self._dispatch(message)
             except Exception as exc:
@@ -961,6 +1044,7 @@ class MarketDataHub:
             finally:
                 with self._lock:
                     if self._ws is ws:
+                        self._expire_box_handoff(force=True)
                         self._ws = None
                 if ws is not None:
                     try:
@@ -977,9 +1061,24 @@ class MarketDataHub:
             return
         symbol = topic.rsplit(".", 1)[-1]
         with self._lock:
+            self._expire_box_handoff()
             context = self._contexts.get(symbol)
             flow = self._flow_only.get(symbol) if context is None else None
             witness = self._protected_research if context is not None else None
+            handoff = self._box_handoff
+            if (context is not None and handoff is not None
+                    and handoff[0].symbol == symbol and topic == handoff[0].book_topic):
+                pinned = handoff[0]
+                if pinned.receipt_socket is not self._ws:
+                    self._expire_box_handoff(force=True)
+                    return
+                if message.get("type") == "snapshot":
+                    pinned.book_frames.clear()
+                    pinned.book_epoch += 1
+                elif message.get("type") != "delta" or not pinned.book_frames:
+                    return
+                pinned.book_frames.append((int(time.time() * 1000), message))
+                return
         if context is None:
             with self._lock:
                 # Fence snapshots against concurrent release, promotion and
