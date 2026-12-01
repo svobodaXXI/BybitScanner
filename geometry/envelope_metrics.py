@@ -1340,12 +1340,23 @@ def calculate_envelope_metrics(
     # minimum support threshold is unchanged.
     #
 
+    # A recovered mandatory control ray has exactly two confirmed
+    # contacts. Count them over its own frozen formation interval, not
+    # the shared interval that omits its first contact. The engine
+    # requires clean containment and same-episode predecessor proof
+    # before allowing this exceptional candidate to replace anything.
+    # Ordinary boundaries retain the existing shared-window metrics.
+    upper_control = upper_candidate.get("strict_wedge_control_contact")
+    lower_control = lower_candidate.get("strict_wedge_control_contact")
+    control_end = max((p["index"] for p in
+                       (upper_candidate.get("points") or []) +
+                       (lower_candidate.get("points") or [])), default=current_index)
     upper = evaluate_boundary(
         upper_line,
         _with_own_points(highs, upper_candidate),
         "upper",
-        common_start,
-        current_index,
+        upper_anchor if upper_control is not None else common_start,
+        control_end if upper_control is not None else current_index,
         tolerance_percent
     )
 
@@ -1353,8 +1364,8 @@ def calculate_envelope_metrics(
         lower_line,
         _with_own_points(lows, lower_candidate),
         "lower",
-        common_start,
-        current_index,
+        lower_anchor if lower_control is not None else common_start,
+        control_end if lower_control is not None else current_index,
         tolerance_percent
     )
 
