@@ -18,8 +18,10 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from terminal.application import manual_main_policy
 from terminal.application.manual_main_policy import (
     ManualMainPolicyError, load_manual_main_policy, manual_main_policy_revision,
+    parse_manual_main_policy,
 )
 from tools.vps_gitless_release_activate import _atomic_file
 from tools.vps_release_identity import verify_release
@@ -596,19 +598,113 @@ def enable_gateway_boot(
     return "READY: MAIN persistent boot registration proven; no service start or order"
 
 
+def set_gateway_policy(
+    target: str, *, root: Path, enabled: bool, max_order_usdt: str | None,
+    expected_revision: str, run: Callable = subprocess.run,
+    open_url: Callable = urlopen, nginx_dir: Path = NGINX_DIR,
+    unit_dir: Path = UNIT_DIR, uid: int = 0, verify: Callable = verify_release,
+    port_listening: Callable = _main_port_listening,
+) -> str:
+    """Explicit owner policy transition. Caller holds the owner lifecycle lock.
+
+    No exchange mutations, PAPER operations, implicit boot enablement or
+    journal resets. Stop the attested MAIN process before publishing a new
+    policy; an interrupted submission remains fenced by its existing ledger.
+    """
+    _require(os.geteuid() == uid, "main_gateway_policy_root_required")
+    _require(re.fullmatch(r"[0-9a-f]{40}", target) is not None
+             and verify(root) == target, "main_gateway_release_not_installed")
+    installed = _unit_attested(root, unit_dir=unit_dir, uid=uid)
+    previous = _main_policy()
+    _require(manual_main_policy_revision(previous) == expected_revision,
+             "main_gateway_policy_revision_conflict")
+    _require(type(enabled) is bool and ((enabled and isinstance(max_order_usdt, str))
+             or (not enabled and max_order_usdt is None)), "main_gateway_policy_explicit_intent_required")
+    cap = max_order_usdt if enabled else format(previous[1], "f")
+    payload = (json.dumps({"version": 1, "enabled": enabled,
+                           "max_order_usdt": cap}, separators=(",", ":")) + "\n").encode()
+    desired = parse_manual_main_policy(payload)
+    revision = manual_main_policy_revision(desired)
+    path = manual_main_policy.POLICY_PATH
+    parent = path.parent.lstat()
+    _require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == uid
+             and not parent.st_mode & 0o022, "main_gateway_policy_directory_untrusted")
+    site, before, updated = inspect_authenticated_site(
+        root=root, run=run, nginx_dir=nginx_dir, uid=uid,
+    )
+    _require(before == updated, "main_gateway_policy_ingress_not_installed")
+    _verify_anonymous_denial(open_url=open_url)
+    _verify_effective_login(root=root, open_url=open_url)
+    state = _service_state(run=run, installed=installed)
+    if state == "active":
+        try:
+            _read_gateway_health(open_url=open_url, expected_enabled=previous[0],
+                                 expected_revision=expected_revision)
+        except MainGatewayBlocked:
+            if enabled:
+                raise
+            # Explicit disabling may stop an attested worker even if its old
+            # policy health is unavailable. Never use that exception to enable.
+        else:
+            if revision == expected_revision:
+                return "READY: MAIN policy already effective; no restart or order"
+    _require(state in ("active", "inactive", "failed") or
+             (state == "starting" and not enabled), "main_gateway_policy_transition_unproven")
+    _require(verify(root) == target and site.read_bytes() == before
+             and manual_main_policy_revision(_main_policy()) == expected_revision,
+             "main_gateway_policy_precondition_changed")
+    if state in ("active", "starting"):
+        _command(["systemctl", "stop", UNIT], run=run)
+        state = _service_state(run=run, installed=installed)
+    _require(state in ("inactive", "failed") and not port_listening(),
+             "main_gateway_policy_stop_unproven")
+    _require(verify(root) == target and site.read_bytes() == before
+             and manual_main_policy_revision(_main_policy()) == expected_revision,
+             "main_gateway_policy_precondition_changed")
+    if revision != expected_revision:
+        _atomic_file(path, payload, 0o644)
+    _require(manual_main_policy_revision(_main_policy()) == revision,
+             "main_gateway_policy_write_unproven")
+    # No automatic replay of STOP or of a trading request if recovery fails.
+    return prepare_gateway(target, root=root, run=run, open_url=open_url,
+                           nginx_dir=nginx_dir, unit_dir=unit_dir, uid=uid,
+                           verify=verify)
+
+
 def main() -> int:
     import argparse
     from tools.vps_release_identity import ROOT
 
-    parser = argparse.ArgumentParser(description="Register independent MAIN for boot only after separate owner approval")
-    parser.add_argument("--enable-boot", action="store_true", required=True)
+    from tools.paper_maintenance import _owner_action_lifecycle_guard
+
+    parser = argparse.ArgumentParser(description="Explicit owner-authorized independent MAIN lifecycle")
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--enable-boot", action="store_true")
+    actions.add_argument("--set-policy", choices=("enabled", "disabled"))
     parser.add_argument("--expected-sha", required=True)
+    parser.add_argument("--expected-policy-revision")
+    parser.add_argument("--max-order-usdt")
     args = parser.parse_args()
+    if args.enable_boot and (args.expected_policy_revision is not None or args.max_order_usdt is not None):
+        parser.error("boot registration cannot change policy")
+    if args.set_policy and (args.expected_policy_revision is None or
+            (args.set_policy == "enabled") != (args.max_order_usdt is not None)):
+        parser.error("policy transition requires exact previous revision and explicit cap for enable")
     try:
-        print(enable_gateway_boot(args.expected_sha, root=ROOT))
+        with _owner_action_lifecycle_guard():
+            if args.enable_boot:
+                result = enable_gateway_boot(args.expected_sha, root=ROOT)
+            else:
+                result = set_gateway_policy(
+                    args.expected_sha, root=ROOT, enabled=args.set_policy == "enabled",
+                    max_order_usdt=args.max_order_usdt,
+                    expected_revision=args.expected_policy_revision,
+                )
+        print(result)
         return 0
     except (MainGatewayBlocked, OSError, ValueError) as exc:
-        print("BLOCKED: MAIN boot registration: " + type(exc).__name__ + ":" + str(exc)[:120])
+        print("BLOCKED: MAIN lifecycle: " + type(exc).__name__ + ":" + str(exc)[:120]
+              + "; inspect persisted policy and worker state before retry")
         return 2
 
 
