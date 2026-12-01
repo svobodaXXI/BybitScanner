@@ -850,6 +850,69 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, cursor, recent, window, now = L200WindowTests().recent_fixture()
+        ctx = _Context(detached["tape"])
+        snapshots = [detached]
+        rest = _REST(recent, None, None)
+        clock = [now]
+        pins = []
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            private_passive_wedge_snapshot=lambda context: snapshots[0],
+            retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                pins.append((context, expires_at_ms)) or True,
+            release_box_flow_handoff=lambda context: pins.clear(),
+        )
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"),
+        )
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                       return_value=((record, 2),)):
+                self.assertIsNotNone(observer._advance_box_cursor(
+                    (record, 2, ctx), detached, decision=now))
+                self.assertTrue(observer.recent_once())
+                self.assertTrue(observer.pin_box_recent_for_entry(record))
+                result = observer.get_pinned_box_recent(record)
+                self.assertIsNotNone(result)
+                self.assertEqual(pins, [(ctx, result.end_ms + 5000)])
+                execution = {"entry_mode": "BOX_IMPULSE_LIMIT_V1",
+                             "box_impulse_intent": {
+                    "candidate_id": record.candidate_id,
+                    "candidate_revision": record.state_revision,
+                    "snapshot_sha256": record.snapshot_sha256,
+                    "entry_admission_version": 2, "generation": result.absorption.generation,
+                    "flow_end_ms": result.end_ms,
+                    "print_facts_sha256": result.print_facts_sha256,
+                    "decision_ms": now, "expires_at_ms": min(now + 1000, result.end_ms + 5000),
+                }}
+                committed = SimpleNamespace(**{
+                    **vars(record), "state_revision": record.state_revision + 1,
+                    "robot_state": {**record.robot_state, "execution": execution},
+                })
+                self.assertTrue(observer.box_impulse_source_current(committed))
+                received, last = detached["book_frames"][-1]
+                gap = {**last, "type": "delta",
+                       "data": {**last["data"], "u": last["data"]["u"] + 2,
+                                "seq": last["data"]["seq"] + 2}}
+                snapshots[0] = {**detached, "book_frames":
+                    detached["book_frames"] + ((received, gap),)}
+                self.assertFalse(observer.box_impulse_source_current(committed))
+                snapshots[0] = detached
+                execution["box_impulse_intent"]["print_facts_sha256"] = "0" * 64
+                self.assertFalse(observer.box_impulse_source_current(committed))
+                execution["box_impulse_intent"]["print_facts_sha256"] = result.print_facts_sha256
+                clock[0] = execution["box_impulse_intent"]["expires_at_ms"] + 1
+                self.assertFalse(observer.box_impulse_source_current(committed))
+                observer.release_box_entry_pin()
+                self.assertEqual(pins, [])
+        finally:
+            observer.close()
+
     def test_liquidation_companion_is_opt_in_bound_and_immutable(self):
         from terminal.market_data.liquidation_observation import LiquidationObservation
         from terminal.market_data.pattern_flow_observer import BOX_LIQUIDATION_PAPER_OPT_IN

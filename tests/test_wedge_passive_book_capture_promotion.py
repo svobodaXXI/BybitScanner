@@ -310,6 +310,44 @@ class BoxPassiveResearchTests(unittest.TestCase):
                 self.assertEqual(hub._contexts, {})
                 hub.release_flow_only("BTCUSDT")
 
+    def test_box_entry_pin_survives_only_bounded_protected_promotion(self):
+        socket = _WebSocket()
+        full = SimpleNamespace(symbol="BTCUSDT", public_orderbook=SimpleNamespace(depth=1000))
+        registry = SimpleNamespace(get=lambda symbol: SimpleNamespace(
+            symbol=symbol, tick_size=Decimal("0.01")))
+        hub = MarketDataHub(registry, lambda *_: full)
+        hub._ws = socket
+        with patch("terminal.market_data.hub.time.time", return_value=100.0) as clock:
+            passive = hub.subscribe_flow_only("BTCUSDT")
+            self.assertTrue(hub.promote_flow_research_book(passive, rolling=True))
+            for message in socket.messages[:]:
+                hub._dispatch({"op": "subscribe", "req_id": message["req_id"], "success": True})
+            topic = passive.book_topic
+            hub._dispatch({"topic": topic, "type": "snapshot"})
+            witness = passive.book_frames[0]
+            self.assertTrue(hub.retain_box_flow_for_promotion(passive, expires_at_ms=105000))
+            self.assertIs(hub.subscribe("BTCUSDT"), full)
+            self.assertIs(full.impulse_observation, passive.impulse_observation)
+            self.assertNotIn("BTCUSDT", hub._flow_only)
+            self.assertEqual(socket.messages[-1]["args"], ["orderbook.1000.BTCUSDT"])
+            self.assertEqual(len(socket.messages), 3)  # two original topics + protected book
+            self.assertIsNone(hub.subscribe_flow_only("ETHUSDT"))
+            clock.return_value = 101.0
+            hub._dispatch({"topic": topic, "type": "delta"})
+            read = hub.private_passive_wedge_snapshot(passive)
+            self.assertIsNotNone(read)
+            self.assertIs(read["book_frames"][0], witness)
+            self.assertEqual(len(read["book_frames"]), 2)
+            clock.return_value = 105.001
+            self.assertIsNone(hub.private_passive_wedge_snapshot(passive))
+            self.assertEqual(len(socket.messages), 3)  # owner read never sends
+            hub._dispatch({"topic": topic, "type": "delta"})
+            self.assertIsNone(hub._box_handoff)
+            self.assertEqual(socket.messages[-1]["op"], "unsubscribe")
+            self.assertEqual(socket.messages[-1]["args"], [topic])
+            self.assertIs(hub._contexts["BTCUSDT"], full)
+            self.assertIs(full.impulse_observation, passive.impulse_observation)
+
     def test_selected_box_source_warms_even_if_archive_has_no_slot(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

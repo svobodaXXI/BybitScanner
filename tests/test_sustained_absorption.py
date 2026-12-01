@@ -385,6 +385,378 @@ class L200WindowTests(unittest.TestCase):
         }}))
 
 
+    def impulse_entry_fixture(self, direction="LONG"):
+        from pathlib import Path
+        import tempfile
+        from terminal.domain.models import Price, Quantity, Symbol
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tests.test_box_plan_persistence import snapshot
+
+        candidate, detached, cursor, recent, window, now = self.recent_fixture()
+        receipt = join_box_recent_prints(candidate, detached, cursor, recent,
+                                         window=window, decision_ms=now)
+        self.assertIsNotNone(receipt)
+        data = snapshot()
+        if direction == "SHORT":
+            data["identity"]["direction"] = direction
+            data["anchors"] = {"a_price": "87.05501618122977", "b_price": "100"}
+            data["fibonacci"] = {"f1": "100", "f1618": "108", "f2618": "120.94498381877023"}
+            data["plan"].update(direction=direction, frozen_f1618="108",
+                limit_prices=["106", "106.8", "107.6", "108.4"],
+                stop_price="110.4", take_price="100.8")
+            data["plan"]["full_position"]["average_entry"] = "107.2"
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore.open(Path(directory) / "paper.sqlite3")
+            try:
+                source, _ = store.save_box_plan_only(snapshot=data, created_at_ms=3001)
+                record, _ = store.handoff_box_plan_to_robot(
+                    source.candidate_id, symbol=source.symbol,
+                    expected_snapshot_sha256=source.snapshot_sha256,
+                    approved_at_ms=candidate.approved_at_ms,
+                )
+            finally:
+                store.close()
+        metric = replace(receipt.absorption.observation, direction=direction)
+        receipt = replace(receipt, absorption=replace(
+            receipt.absorption, candidate_id=record.candidate_id,
+            state_revision=record.state_revision, snapshot_sha256=record.snapshot_sha256,
+            observation=metric,
+        ))
+        if direction == "SHORT":
+            receipt = replace(receipt, print_transition=replace(
+                receipt.print_transition, buy_wave_accelerating=False,
+                sell_wave_accelerating=True,
+            ))
+        def level(price):
+            return PriceLevel(Price(D(price)), Quantity(D("10")))
+        book = NormalizedOrderBook(
+            Symbol("BTCUSDT"),
+            (level("92.39" if direction == "LONG" else "107.6"),),
+            (level("92.4" if direction == "LONG" else "107.61"),),
+            BookHealth.READY, now, 1,
+        )
+        return record, source, receipt, book, now
+
+    def test_owner_approved_single_impulse_quote_reuses_box_stop_and_take(self):
+        from terminal.application.ikigai_box_first_grid import (
+            build_box_impulse_limit_intent, build_box_first_grid_specs,
+        )
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                record, source, receipt, book, now = self.impulse_entry_fixture(direction)
+                args = dict(quantity=D("2"), qty_step=D("0.1"),
+                            maximum_allowed_loss_usdt=D("10"),
+                            now_ms=now, max_book_age_ms=1000)
+                intent = build_box_impulse_limit_intent(record, source, receipt, book, **args)
+                self.assertIsNotNone(intent)
+                self.assertEqual(intent.order.slot, 1)
+                self.assertEqual(intent.order.quantity, D("2"))
+                self.assertEqual(intent.order.price, D("92.4" if direction == "LONG" else "107.6"))
+                self.assertEqual(intent.order.side.value, "Buy" if direction == "LONG" else "Sell")
+                self.assertEqual(intent.take_price, D("99.2" if direction == "LONG" else "100.8"))
+                self.assertGreaterEqual(intent.net_rr, D("2"))
+                self.assertEqual(intent.reserved_loss, D("5.6"))
+                self.assertNotIn(intent.order.order_id, {
+                    slot.order_id for slot in build_box_first_grid_specs(source, created_at_ms=now)
+                })
+                self.assertEqual(intent, build_box_impulse_limit_intent(
+                    record, source, receipt, book, **args))
+                self.assertLessEqual(intent.expires_at_ms, now + 1000)
+
+    def test_single_impulse_quote_rejects_stale_conflicting_or_unfunded_entry(self):
+        from terminal.application.ikigai_box_first_grid import build_box_impulse_limit_intent
+        from terminal.domain.models import Price
+        from terminal.market_data.models import BookHealth
+        record, source, receipt, book, now = self.impulse_entry_fixture()
+        args = dict(quantity=D("2"), qty_step=D("0.1"),
+                    maximum_allowed_loss_usdt=D("10"), now_ms=now, max_book_age_ms=1000)
+        def plan(candidate=record, evidence=receipt, quote=book, **overrides):
+            return build_box_impulse_limit_intent(
+                candidate, source, evidence, quote, **(args | overrides),
+            )
+        self.assertIsNone(plan(quantity=D("2.1")))
+        self.assertIsNone(plan(quantity=D("1.01")))
+        self.assertIsNone(plan(maximum_allowed_loss_usdt=D("5")))
+        self.assertIsNone(plan(maximum_allowed_loss_usdt=None))
+        self.assertIsNone(plan(now_ms=receipt.end_ms + 5001))
+        self.assertIsNone(plan(quote=replace(book, health=BookHealth.STALE)))
+        self.assertIsNone(plan(quote=replace(book, received_at_ms=now - 1001)))
+        self.assertIsNone(plan(quote=replace(book, asks=(
+            replace(book.asks[0], price=Price(D("94.01"))),))))
+        self.assertIsNone(plan(candidate=replace(record, state_revision=record.state_revision + 1)))
+        self.assertIsNone(plan(candidate=replace(record, robot_state={
+            **record.robot_state, "execution": {"entry_mode": "BOX_CATCHUP"},
+        })))
+        self.assertIsNone(plan(evidence=replace(receipt, print_transition=replace(
+            receipt.print_transition, buy_wave_accelerating=False))))
+        self.assertIsNone(plan(evidence=replace(receipt, absorption=replace(
+            receipt.absorption, observation=replace(
+                receipt.absorption.observation, adverse_quote_break=True)))))
+
+    def test_single_impulse_take_uses_terminal_actual_fill_not_grid_slice(self):
+        from types import SimpleNamespace
+        from terminal.application.ikigai_box_first_grid import build_box_impulse_limit_intent
+        from terminal.application.ikigai_box_catchup import (
+            build_box_exit_specs, build_box_impulse_exit_spec,
+        )
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                record, source, receipt, book, now = self.impulse_entry_fixture(direction)
+                intent = build_box_impulse_limit_intent(
+                    record, source, receipt, book, quantity=D("1.5"), qty_step=D("0.1"),
+                    maximum_allowed_loss_usdt=D("10"), now_ms=now, max_book_age_ms=1000,
+                )
+                self.assertIsNotNone(intent)
+                order = SimpleNamespace(
+                    trading_account_id=source.trading_account_id, symbol=source.symbol,
+                    order_id=intent.order.order_id, side=intent.order.side,
+                    quantity=intent.order.quantity, filled_quantity=D("0.7"),
+                    status="partially_filled",
+                )
+                proof = SimpleNamespace(
+                    candidate_id=source.candidate_id, entry_by_slot=(D("0.7"), D(0), D(0), D(0)),
+                    exit_by_slot=(D(0),) * 4, entry_quantity=D("0.7"),
+                    exit_quantity=D(0), remaining_quantity=D("0.7"),
+                )
+                def plan():
+                    return build_box_impulse_exit_spec(source, proof, order, created_at_ms=now)
+                self.assertIsNone(plan())
+                order.status = "cancelled"
+                spec = plan()
+                self.assertIsNotNone(spec)
+                self.assertEqual(spec.quantity, D("0.7"))
+                self.assertEqual(spec.price, intent.take_price)
+                self.assertEqual(spec.side.value, "Sell" if direction == "LONG" else "Buy")
+                legacy, = build_box_exit_specs(source, slots=(1,), created_at_ms=now)
+                self.assertEqual(spec.order_id, legacy.order_id)
+                self.assertNotEqual(spec.request_fingerprint, legacy.request_fingerprint)
+                self.assertEqual(spec, plan())
+                order.filled_quantity = D("0.6")
+                with self.assertRaises(ValueError):
+                    plan()
+                order.filled_quantity = D("0.7")
+                order.status = "filled"
+                with self.assertRaises(ValueError):
+                    plan()
+                order.status = "cancelled"
+                proof.exit_by_slot = (D("0.1"), D(0), D(0), D(0))
+                proof.exit_quantity = D("0.1")
+                proof.remaining_quantity = D("0.6")
+                self.assertIsNone(plan())
+                proof.entry_by_slot = (D("0.7"), D("0.1"), D(0), D(0))
+                with self.assertRaises(ValueError):
+                    plan()
+
+    def atomic_impulse_fixture(self):
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from terminal.persistence.sqlite_store import SQLiteStore
+
+        record, source, receipt, book, now = self.impulse_entry_fixture()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = SQLiteStore.open(Path(directory.name) / "paper.sqlite3")
+        self.addCleanup(store.close)
+        account = record.trading_account_id
+        store.initialize_paper_account(account, D("5000"), updated_at_ms=1)
+        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+        runtime = store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY", reason=None,
+            expected_version=runtime.version, updated_at_ms=2,
+        )
+        saved, _ = store.save_box_plan_only(snapshot=source.signal_snapshot, created_at_ms=3001)
+        linked, _ = store.handoff_box_plan_to_robot(
+            saved.candidate_id, symbol=saved.symbol,
+            expected_snapshot_sha256=saved.snapshot_sha256,
+            approved_at_ms=record.approved_at_ms,
+        )
+        self.assertEqual(linked, record)
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        args = dict(candidate_id=record.candidate_id, expected_revision=record.state_revision,
+                    expected_ready_version=runtime.version, get_receipt=lambda _: receipt,
+                    get_book=lambda _: book, coverage_ready=lambda _: True,
+                    daily_marks=None, clock_ms=lambda: now, max_book_age_ms=1000,
+                    instrument=SimpleNamespace(
+                        tick_size=D("0.01"), quantity_step=D("0.1"),
+                        min_order_quantity=D("0.1"), max_order_quantity=D("10"),
+                        min_price=D("1"), max_price=D("1000"), min_notional_value=D("5")))
+        return store, record, source, facts, args
+
+    def test_atomic_impulse_entry_commits_one_identity_and_risk_together(self):
+        from unittest.mock import patch
+        from terminal.application.ikigai_box_first_grid import (
+            BOX_IMPULSE_LIMIT_MODE, commit_box_impulse_entry,
+        )
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts) as risk:
+            result = commit_box_impulse_entry(store, **args)
+            self.assertIsNotNone(result)
+            self.assertEqual(risk.call_count, 1)
+            execution = result.robot_state["execution"]
+            self.assertEqual(execution["entry_mode"], BOX_IMPULSE_LIMIT_MODE)
+            intent = execution["box_impulse_intent"]
+            owners = store.load_box_order_ownership(source.candidate_id)
+            self.assertEqual(len(owners), 1)
+            self.assertEqual((owners[0].role, owners[0].slot), ("ENTRY", 1))
+            self.assertEqual(owners[0].order_id.value, intent["order_id"])
+            order = store.get_paper_limit(intent["order_id"], record.trading_account_id)
+            self.assertEqual(order.quantity, D("2"))
+            self.assertEqual(order.price, D("92.4"))
+            self.assertEqual(D(intent["reserved_loss"]), D("5.6"))
+            self.assertEqual(store.prove_box_owned_position(source.candidate_id).entry_quantity, 0)
+            self.assertIsNone(commit_box_impulse_entry(store, **args))
+            self.assertEqual(len(store.load_active_paper_limits(
+                record.trading_account_id, record.symbol)), 1)
+
+    def test_atomic_impulse_entry_rejects_risk_and_rolls_back_order_on_failure(self):
+        from unittest.mock import patch
+        from terminal.application.ikigai_box_first_grid import commit_box_impulse_entry
+        from terminal.persistence.sqlite_store import PersistenceError
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            self.assertIsNone(commit_box_impulse_entry(
+                store, **(args | {"coverage_ready": lambda _: False})))
+            self.assertIsNone(commit_box_impulse_entry(
+                store, **(args | {"expected_ready_version": args["expected_ready_version"] + 1})))
+            facts.committed_worst_case_usdt = (D("49"),)
+            self.assertIsNone(commit_box_impulse_entry(store, **args))
+            facts.committed_worst_case_usdt = ()
+            self.assertIsNone(commit_box_impulse_entry(
+                store, **(args | {"get_receipt": lambda _: None})))
+            with patch.object(store, "save_robot_candidate_state",
+                              side_effect=PersistenceError("injected final state failure")):
+                with self.assertRaises(PersistenceError):
+                    commit_box_impulse_entry(store, **args)
+            self.assertEqual(store.get_robot_candidate(record.candidate_id), record)
+            self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())
+            self.assertEqual(store.load_active_paper_limits(
+                record.trading_account_id, record.symbol), ())
+            # A new transaction can commit normally: no orphan order, no
+            # committed baseline or half-written risk intent.
+            self.assertIsNotNone(commit_box_impulse_entry(store, **args))
+
+    def test_committed_impulse_never_revives_after_expiry_or_ready_epoch_change(self):
+        from unittest.mock import patch
+        from terminal.application.ikigai_box_first_grid import (
+            commit_box_impulse_entry, box_impulse_entry_window_valid,
+            box_impulse_event_price_valid,
+        )
+        from terminal.domain.models import Price
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            committed = commit_box_impulse_entry(store, **args)
+        self.assertIsNotNone(committed)
+        intent = committed.robot_state["execution"]["box_impulse_intent"]
+        order = store.get_paper_limit(intent["order_id"], record.trading_account_id)
+        now, expiry = intent["decision_ms"], intent["expires_at_ms"]
+        epoch = intent["entry_admission_version"]
+        def valid(candidate=committed, entry=order, **kwargs):
+            return box_impulse_entry_window_valid(candidate, entry, **(
+                dict(ready_version=epoch, event_ms=now, now_ms=now) | kwargs))
+        self.assertTrue(valid())
+        self.assertTrue(valid(event_ms=expiry, now_ms=expiry))
+        self.assertFalse(valid(event_ms=now - 1))
+        self.assertFalse(valid(now_ms=expiry + 1))
+        self.assertFalse(valid(event_ms=expiry + 1, now_ms=expiry + 1))
+        self.assertFalse(valid(event_ms=None))
+        self.assertFalse(valid(entry=replace(order, quantity=D("3"))))
+        refreshed = replace(committed, robot_state={
+            **committed.robot_state,
+            "execution": {**committed.robot_state["execution"],
+                          "entry_admission_version": epoch + 1},
+        })
+        self.assertFalse(valid(candidate=refreshed, ready_version=epoch + 1))
+        book = args["get_book"](record.symbol.value)
+        self.assertTrue(box_impulse_event_price_valid(committed, book))
+        self.assertFalse(box_impulse_event_price_valid(committed, replace(
+            book, bids=(replace(book.bids[0], price=Price(D("91.59"))),),
+            asks=(replace(book.asks[0], price=Price(D("91.6"))),),
+        )))
+        self.assertFalse(box_impulse_event_price_valid(committed, None))
+
+    def test_source_callback_routes_only_enabled_box_to_serialized_owner(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.domain.models import Category
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        store, record, source, facts, args = self.atomic_impulse_fixture()
+        receipt = args["get_receipt"](record)
+        book = args["get_book"](record.symbol.value)
+        clock = args["clock_ms"]()
+        epoch = args["expected_ready_version"]
+        effects = []
+        pin = [False]
+        observer = SimpleNamespace(
+            get_box_recent=lambda _: receipt,
+            pin_box_recent_for_entry=lambda _: pin.__setitem__(0, True) or True,
+            get_pinned_box_recent=lambda _: receipt if pin[0] else None,
+            release_box_entry_pin=lambda: pin.__setitem__(0, False),
+        )
+        instrument = SimpleNamespace(**vars(args["instrument"]),
+                                     symbol=record.symbol.value,
+                                     category=Category.LINEAR, status="Trading")
+        owner = SimpleNamespace(
+            store=store, _box_impulse_paper_enabled=True,
+            _box_impulse_observer=observer, _box_impulse_coverage_ready=lambda _: True,
+            _shadow_protection_health=lambda: True, _instrument_provider=lambda _: instrument,
+            _streamed_book=lambda _: book,
+        )
+        owner._robot_commit_box_impulse_entry = lambda *a: (
+            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a))
+        off_owner = SimpleNamespace(
+            store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
+            _box_impulse_paper_enabled=True, _robot_command_dispatcher=lambda _: None,
+            _box_impulse_observer=observer, _box_impulse_coverage_ready=lambda _: True,
+            _prepare_autopilot_daily_marks=lambda: ({}, 5000),
+            _arm_robot_entry_coverage=lambda _: effects.append("arm") or True,
+            _release_robot_entry_coverage=lambda _: effects.append("release"),
+            _streamed_book=lambda _: book,
+            _dispatch_robot_command=lambda call: call(owner),
+        )
+        step = lambda candidate, epoch: PaperRuntime._dispatch_box_impulse_entry(
+            off_owner, candidate, epoch)
+        monitor = SimpleNamespace(
+            _box_impulse_paper_enabled=False, _account_id=record.trading_account_id,
+            _started=True, _stop=threading.Event(), _tick_lock=threading.Lock(),
+            _action_executor=SimpleNamespace(box_impulse_entry=step),
+        )
+        notify = lambda: RobotBreakoutMonitor.on_box_impulse_observation(monitor, record, epoch)
+        with patch("mirror_retest_sidecar.read_account_facts", return_value=facts), patch(
+                "terminal.runtime.paper_runtime.time.time", return_value=(clock + 0.1) / 1000):
+            self.assertFalse(notify())
+            self.assertEqual(effects, [])
+            monitor._box_impulse_paper_enabled = True
+            with monitor._tick_lock:
+                self.assertFalse(notify())
+            self.assertEqual(effects, [])
+            owner._box_impulse_paper_enabled = False
+            self.assertFalse(notify())
+            self.assertEqual(effects, ["arm", "owner", "release"])
+            self.assertFalse(pin[0])
+            self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())
+            effects.clear()
+            owner._box_impulse_paper_enabled = True
+            self.assertTrue(notify())
+            self.assertEqual(effects, ["arm", "owner"])
+            self.assertTrue(pin[0])
+            self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 1)
+            committed = store.get_robot_candidate(record.candidate_id)
+            self.assertEqual(committed.robot_state["execution"]["entry_mode"],
+                             "BOX_IMPULSE_LIMIT_V1")
+            self.assertFalse(RobotBreakoutMonitor.on_box_impulse_observation(
+                monitor, committed, epoch))
+
+
 
 if __name__ == "__main__":
     unittest.main()

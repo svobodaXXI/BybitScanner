@@ -3418,7 +3418,11 @@ class SQLiteStore:
         self._assert_owner()
         if not self._box_account_allowed(trading_account_id):
             raise ValueError("Box owned limit requires PAPER or isolated SIMULATION account")
-        with self._transaction():
+        # Reuse the canonical Admission writer when the caller must commit
+        # intent, ownership and the actual order as one atomic operation.
+        context = (nullcontext() if self.in_robot_admission_transaction()
+                   else self._transaction())
+        with context:
             self._reserve_box_order_identity(
                 candidate_id, order_id=order_id, role=role, slot=slot,
             )
@@ -5048,7 +5052,11 @@ class SQLiteStore:
             journal_hash, legacy_flat_row_is_provably_clean,
         )
 
-        with self._transaction():
+        # Reuse the canonical Admission writer when the caller must commit
+        # intent, ownership and the actual order as one atomic operation.
+        context = (nullcontext() if self.in_robot_admission_transaction()
+                   else self._transaction())
+        with context:
             candidate = self._box_ownership_candidate(candidate_id)
             if self._connection.execute(
                 "SELECT 1 FROM box_attempt_ownership WHERE candidate_id=?", (candidate_id,),
@@ -5921,6 +5929,23 @@ class SQLiteStore:
             (account.value, candidate_id),
         ).fetchone()
         return int(row["attempt_index"]) if row is not None else None
+
+    def get_robot_reentry_attempt_risk(
+        self, account: TradingAccountId, candidate_id: str,
+    ) -> Decimal | None:
+        """Read the exact existing attempt reservation; never grant a new budget."""
+        self._assert_owner()
+        row = self._connection.execute(
+            "SELECT reserved_risk_usdt FROM robot_reentry_attempts "
+            "WHERE trading_account_id=? AND candidate_id=?",
+            (account.value, candidate_id),
+        ).fetchone()
+        if row is None:
+            return None
+        amount = Decimal(row["reserved_risk_usdt"])
+        if not amount.is_finite() or amount <= 0:
+            raise PersistenceError("invalid existing reentry risk reservation")
+        return amount
 
     def load_robot_reentry_campaign_trades(
         self, account: TradingAccountId, candidate_id: str,

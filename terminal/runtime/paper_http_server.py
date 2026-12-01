@@ -2640,6 +2640,13 @@ class RobotProtectionCoverageManager:
         with self._lock:
             self._covered[symbol] = context
 
+    def box_impulse_coverage_ready(self, symbol: str) -> bool:
+        """Read-only proof of attached healthy protection, including pending arm."""
+        normalized = symbol.strip().upper()
+        with self._lock:
+            return (not self._stop.is_set() and normalized in self._covered
+                    and normalized in self._roles and not self._unhealthy)
+
     def arm_entry_coverage(self, symbol: str) -> bool:
         """Synchronously cover ``symbol`` before a resting entry LIMIT is created.
 
@@ -5562,6 +5569,7 @@ def create_configured_paper_runtime(
     impulse_early_paper_enabled: bool = False,
     impulse_fade_paper_enabled: bool = False,
     wedge_remainder_catapult_paper_enabled: bool = False,
+    box_impulse_paper_enabled: bool = False,
 ) -> PaperRuntime:
     return PaperRuntime(
         database_path,
@@ -5598,6 +5606,7 @@ def create_configured_paper_runtime(
         impulse_early_paper_enabled=impulse_early_paper_enabled,
         impulse_fade_paper_enabled=impulse_fade_paper_enabled,
         wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled,
+        box_impulse_paper_enabled=box_impulse_paper_enabled,
     )
 
 
@@ -5737,6 +5746,9 @@ def main() -> None:
             # Dynamic fade belongs to the same explicitly opted-in Wedge release.
             impulse_fade_paper_enabled=impulse_early_paper_enabled(),
             wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled(),
+            # Separate default-OFF PAPER activation. A missing source when
+            # explicitly enabled blocks new standalone Box entries.
+            box_impulse_paper_enabled=os.environ.get("BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER") == "1",
         ))
         initial_market.add_update_listener(
             WorkspaceMarketDataManager._WORKSPACE_LISTENER, runtime.enqueue_book_update,
@@ -5757,6 +5769,7 @@ def main() -> None:
         runtime.call(lambda owned: owned.bind_robot_entry_coverage(
             robot_protection_coverage.arm_entry_coverage,
             robot_protection_coverage.release_entry_coverage,
+            box_impulse_ready=robot_protection_coverage.box_impulse_coverage_ready,
         ))
         runtime.call(lambda owned: owned.bind_autopilot_protection_health(
             make_autopilot_protection_health(robot_protection_coverage, runtime),
@@ -5793,6 +5806,8 @@ def main() -> None:
                 # advisory source evidence into live PAPER decisions.
                 runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
                     pattern_flow_observer.get,
+                    box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
+                    box_impulse_observer=pattern_flow_observer,
                 ))
         # One canonical Robot-start request also binds optional PRIVATE Box
         # inspection; no extra owner RPC, capture, subscription or public API.
