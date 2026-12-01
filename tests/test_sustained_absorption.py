@@ -494,6 +494,60 @@ class L200WindowTests(unittest.TestCase):
             receipt.absorption, observation=replace(
                 receipt.absorption.observation, adverse_quote_break=True)))))
 
+    def test_single_impulse_take_uses_terminal_actual_fill_not_grid_slice(self):
+        from types import SimpleNamespace
+        from terminal.application.ikigai_box_first_grid import build_box_impulse_limit_intent
+        from terminal.application.ikigai_box_catchup import (
+            build_box_exit_specs, build_box_impulse_exit_spec,
+        )
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                record, source, receipt, book, now = self.impulse_entry_fixture(direction)
+                intent = build_box_impulse_limit_intent(
+                    record, source, receipt, book, quantity=D("1.5"), qty_step=D("0.1"),
+                    maximum_allowed_loss_usdt=D("10"), now_ms=now, max_book_age_ms=1000,
+                )
+                self.assertIsNotNone(intent)
+                order = SimpleNamespace(
+                    trading_account_id=source.trading_account_id, symbol=source.symbol,
+                    order_id=intent.order.order_id, side=intent.order.side,
+                    quantity=intent.order.quantity, filled_quantity=D("0.7"),
+                    status="partially_filled",
+                )
+                proof = SimpleNamespace(
+                    candidate_id=source.candidate_id, entry_by_slot=(D("0.7"), D(0), D(0), D(0)),
+                    exit_by_slot=(D(0),) * 4, entry_quantity=D("0.7"),
+                    exit_quantity=D(0), remaining_quantity=D("0.7"),
+                )
+                def plan():
+                    return build_box_impulse_exit_spec(source, proof, order, created_at_ms=now)
+                self.assertIsNone(plan())
+                order.status = "cancelled"
+                spec = plan()
+                self.assertIsNotNone(spec)
+                self.assertEqual(spec.quantity, D("0.7"))
+                self.assertEqual(spec.price, intent.take_price)
+                self.assertEqual(spec.side.value, "Sell" if direction == "LONG" else "Buy")
+                legacy, = build_box_exit_specs(source, slots=(1,), created_at_ms=now)
+                self.assertEqual(spec.order_id, legacy.order_id)
+                self.assertNotEqual(spec.request_fingerprint, legacy.request_fingerprint)
+                self.assertEqual(spec, plan())
+                order.filled_quantity = D("0.6")
+                with self.assertRaises(ValueError):
+                    plan()
+                order.filled_quantity = D("0.7")
+                order.status = "filled"
+                with self.assertRaises(ValueError):
+                    plan()
+                order.status = "cancelled"
+                proof.exit_by_slot = (D("0.1"), D(0), D(0), D(0))
+                proof.exit_quantity = D("0.1")
+                proof.remaining_quantity = D("0.6")
+                self.assertIsNone(plan())
+                proof.entry_by_slot = (D("0.7"), D("0.1"), D(0), D(0))
+                with self.assertRaises(ValueError):
+                    plan()
+
 
 if __name__ == "__main__":
     unittest.main()
