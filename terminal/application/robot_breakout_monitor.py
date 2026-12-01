@@ -317,18 +317,14 @@ class RobotBreakoutMonitor:
         ):
             get_admission_catchup_candles = load_scanner_catchup_closed_candles
         self._get_admission_catchup_candles = get_admission_catchup_candles
-        # The production background monitor already owns this candle loader.
-        # Owner-thread one-shot monitors must not perform observation REST.
+        # Use the existing bounded public HTTP source on the observation
+        # thread only, not the shared Scanner/entry session.
         if (get_wedge_observation_candles is None
                 and get_admission_catchup_candles is load_scanner_catchup_closed_candles):
-            get_wedge_observation_candles = lambda symbol, snapshot, after: (
-                load_scanner_catchup_closed_candles(
-                    symbol, snapshot, wedge_monitoring_only=True,
-                    after_geometry_index=after,
-                )
-            )
+            get_wedge_observation_candles = self._load_wedge_observation_candles
         self._get_wedge_observation_candles = get_wedge_observation_candles
         self._wedge_observation_after_id = ""
+        self._wedge_observation_thread: threading.Thread | None = None
         self._action_executor = action_executor
         self._tick_size_provider = tick_size_provider
         self._clock_ms = clock_ms
@@ -499,6 +495,13 @@ class RobotBreakoutMonitor:
             return
         self._started = True
         self._thread.start()
+        if (self._account_id.value == "paper"
+                and self._get_wedge_observation_candles is not None):
+            self._wedge_observation_thread = threading.Thread(
+                target=self._run_wedge_observation,
+                name="robot-wedge-x2-observation", daemon=True,
+            )
+            self._wedge_observation_thread.start()
         if self._wedge_geometry_observer is not None:
             try:
                 self._wedge_geometry_observer.start()
@@ -513,6 +516,9 @@ class RobotBreakoutMonitor:
         self._private_box_inspector = None
         if self._started and self._thread is not threading.current_thread():
             self._thread.join(timeout=5)
+        observation = self._wedge_observation_thread
+        if observation is not None and observation is not threading.current_thread():
+            observation.join(timeout=5)
         self._close_local_store()
 
     def _close_local_store(self) -> None:
@@ -534,9 +540,6 @@ class RobotBreakoutMonitor:
                     continue
                 try:
                     self.tick()
-                    # One bounded observation after trading work, never on a
-                    # synchronous tick / owner-thread order recovery.
-                    self._observe_one_expired_wedge()
                 except Exception as error:
                     print(
                         "[ROBOT BREAKOUT MONITOR LOOP ERROR] "
@@ -550,6 +553,37 @@ class RobotBreakoutMonitor:
                 except Exception:
                     pass
             self._close_local_store()
+
+    def _load_wedge_observation_candles(self, symbol, snapshot, after):
+        # The existing public source owns its own session, short timeouts
+        # and rate-limit backoff. No new subscription or shared HTTP mutation.
+        from bybit_api import PublicRadarSource
+
+        source = getattr(self._local, "wedge_observation_source", None)
+        if source is None:
+            source = PublicRadarSource()
+            self._local.wedge_observation_source = source
+        return load_scanner_catchup_closed_candles(
+            symbol, snapshot, wedge_monitoring_only=True,
+            after_geometry_index=after,
+            candle_loader=lambda s, tf, limit, minimum: source.candles(s, tf, limit),
+        )
+
+    def _run_wedge_observation(self) -> None:
+        """One sequential observation worker; never executes a trading tick."""
+        try:
+            while not self._stop.wait(self._tick_interval_s):
+                try:
+                    self._observe_one_expired_wedge()
+                except Exception as error:
+                    print("[WEDGE X2 OBSERVATION ERROR]", type(error).__name__)
+        finally:
+            source = getattr(self._local, "wedge_observation_source", None)
+            try:
+                if source is not None:
+                    source.close()
+            finally:
+                self._close_local_store()
 
     def _observe_one_expired_wedge(self) -> bool:
         """Advance one explicitly marked terminal candidate without reviving it.

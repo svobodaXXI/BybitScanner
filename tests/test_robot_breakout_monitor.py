@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -3101,6 +3102,37 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             **_candle_at(index, high=high, low=99, close=100),
             "geometry_index": index, "closed": True, "timeframe": "1",
         }
+
+    def test_stalled_x2_observation_does_not_block_trading_ticks(self):
+        record = self._expire_x2_observation_candidate()
+        fetching = threading.Event()
+        release = threading.Event()
+        tick_during_fetch = threading.Event()
+
+        def stalled_fetch(*args):
+            fetching.set()
+            release.wait(timeout=5)
+            return (self._x2_observation_bar(101),)
+
+        def trading_tick():
+            if fetching.is_set() and not release.is_set():
+                tick_during_fetch.set()
+            return ()
+
+        self.monitor._get_wedge_observation_candles = stalled_fetch
+        self.monitor._tick_interval_s = 0.02
+        with patch.object(self.monitor, "tick", side_effect=trading_tick):
+            try:
+                self.monitor.start()
+                self.assertTrue(fetching.wait(timeout=2))
+                self.assertTrue(tick_during_fetch.wait(timeout=2))
+                # Stop while the fetch is still outstanding; no stale write.
+                self.monitor._stop.set()
+            finally:
+                release.set()
+                self.monitor.close()
+        self.assertEqual(self.store.get_robot_candidate(record.candidate_id), record)
+        self.assertFalse(self.monitor._wedge_observation_thread.is_alive())
 
     def test_x2_observes_new_expiry_without_order_owner_and_recovers_after_restart(self):
         # A historical/legacy expiry is not retroactively made an observation.
