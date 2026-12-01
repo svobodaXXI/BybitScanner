@@ -274,6 +274,40 @@ class HistoricalDependencyRetentionTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.invoke(apply_plan=plan)
 
+    def test_empty_vite_temp_is_in_exact_plan(self):
+        cache = self.tree / ".vite-temp"
+        cache.mkdir()
+        plan = self.plan()
+        self.assertTrue(cache.is_dir())
+        self.assertIn("RETENTION_FINISHED", self.invoke(apply_plan=plan))
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(ui.inspect_bundle(self.bundle, self.sha), self.original_bundle)
+        self.assertEqual(self.retention.create_manifest(self.stage, self.sha),
+                         self.target_manifest)
+        self.assertEqual((self.journal / self.sha / "old.json").read_bytes(),
+                         self.old_receipt)
+
+    def test_nonempty_vite_temp_refuses_even_after_plan(self):
+        cache = self.tree / ".vite-temp"
+        cache.mkdir()
+        plan = self.plan()
+        note = cache / "owner-notes.txt"
+        note.write_text("owner work")
+        with self.assertRaisesRegex(ValueError, "vite_temp_not_empty"):
+            self.invoke(apply_plan=plan)
+        self.assertEqual(note.read_text(), "owner work")
+
+    def test_vite_temp_symlink_and_file_refuse(self):
+        cache = self.tree / ".vite-temp"
+        cache.symlink_to("example", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "untrusted_directory"):
+            self.invoke()
+        cache.unlink()
+        cache.write_text("owner work")
+        with self.assertRaisesRegex(ValueError, "untrusted_directory"):
+            self.invoke()
+        self.assertEqual(cache.read_text(), "owner work")
+
     def test_changed_plan_refuses_before_removal(self):
         plan = self.plan()
         (self.tree / "example/index.js").write_text("modified after plan")
