@@ -279,11 +279,18 @@ def _owned_full_close_economics(trade, candidate, fills, entry_fees, intent,
     ):
         return None
     exit_price = weighted_price / total_quantity
-    gross = (
-        total_quantity * (exit_price - trade.average_entry)
-        if trade.direction == "LONG"
-        else total_quantity * (trade.average_entry - exit_price)
-    )
+    if prior_partial is not None:
+        # Weighted exit_price is the whole-lot average, but compute actual
+        # gross directly from fills to avoid rounding the average first.
+        sign = Decimal(1) if trade.direction == "LONG" else Decimal(-1)
+        gross = sum((sign * f.quantity.value * (f.price.value - trade.average_entry)
+                     for f in fills), Decimal(0))
+    else:
+        gross = (
+            total_quantity * (exit_price - trade.average_entry)
+            if trade.direction == "LONG"
+            else total_quantity * (trade.average_entry - exit_price)
+        )
     fees = entry_fees + total_fill_fees
     net_pct = (gross - fees) / (trade.entry_quantity * trade.average_entry) * Decimal("100")
     return RobotManualCloseEvidence(
