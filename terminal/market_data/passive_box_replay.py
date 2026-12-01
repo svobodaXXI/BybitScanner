@@ -1,8 +1,8 @@
-"""Offline-only adapter for the private Box L200 research file.
+"""Shared in-memory and private archive Box L200 research reconstruction.
 
 Keep native event AND host availability clocks; do not repair missing updates,
 claim complete prints, or turn a descriptive observation into entry advice.
-No runtime caller, file writer, network or trading side effect.
+No file writer, network or trading side effect.
 """
 from dataclasses import dataclass
 from decimal import Decimal
@@ -31,14 +31,39 @@ def replay_passive_box(payload: dict) -> PassiveBoxReplay:
                 or payload["source_complete"] is not False
                 or payload["trading_authorized"] is not False):
             return invalid
-        symbol, direction = payload["symbol"], payload["direction"]
-        start, end, decision = (payload[key] for key in
-                                ("start_ms", "end_ms", "captured_at_ms"))
+        # The archive contract remains unchanged, including JSON list types.
+        if (not isinstance(payload["book_frames"], list)
+                or not isinstance(payload["prints"], list)):
+            return invalid
         known = max(payload["approved_at_ms"], payload["candidate_updated_at_ms"])
+        return observe_l200_window(
+            symbol=payload["symbol"], direction=payload["direction"],
+            start=payload["start_ms"], end=payload["end_ms"],
+            decision=payload["captured_at_ms"], known=known,
+            receipt=payload["passive_receipt"], frames=payload["book_frames"],
+            raw_prints=payload["prints"],
+        )
+    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError, IndexError):
+        return invalid
+
+
+def observe_l200_window(
+    *, symbol: str, direction: str, start: int, end: int, decision: int,
+    known: int, receipt: dict, frames: tuple | list, raw_prints: tuple | list,
+) -> PassiveBoxReplay:
+    """Shared bounded reconstruction from a retained in-memory L200 window.
+
+    The caller must bind the native frames, prints and receipt to one actual
+    candidate and transport generation. No archive slot, file I/O or JSON
+    round trip is needed. The fixed 20s observation retains the existing
+    research semantics; even a valid result is not a completeness certificate
+    or trading authorization.
+    """
+    invalid = PassiveBoxReplay("INVALID_RECEIPT")
+    try:
         if (any(type(v) is not int for v in (start, end, decision, known))
                 or not 0 <= known < start < end <= decision or end-start != 20_000):
             return invalid
-        receipt = payload["passive_receipt"]
         generation = receipt["trade_generation"]
         bracketed = receipt["trade_interval_bracketed"]
         if (type(generation) is not int or generation < 0
@@ -46,9 +71,8 @@ def replay_passive_box(payload: dict) -> PassiveBoxReplay:
                 or receipt["book_update_ids_contiguous"] is not True
                 or receipt["public_trade_completeness"] != "UNPROVEN"):
             return invalid
-        frames, raw_prints = payload["book_frames"], payload["prints"]
-        if (not isinstance(frames, list) or not 2 <= len(frames) <= 1024
-                or not isinstance(raw_prints, list) or not 1 <= len(raw_prints) <= 1000):
+        if (not isinstance(frames, (list, tuple)) or not 2 <= len(frames) <= 1024
+                or not isinstance(raw_prints, (list, tuple)) or not 1 <= len(raw_prints) <= 1000):
             return invalid
         acks = receipt["subscription_acks"]
         topic = f"orderbook.200.{symbol}"
