@@ -1022,6 +1022,59 @@ class ObserverTests(unittest.TestCase):
                                 self.assertIsNone(reserve())
                                 raise RuntimeError("abort owner commit")
                         self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+                        from terminal.api.models import CommandResultStatus
+                        from terminal.domain.models import OrderId
+                        from terminal.persistence.sqlite_store import PersistenceError
+                        with self.assertRaises(PersistenceError):
+                            store.create_paper_limit(
+                                client_action_id="wrong", request_fingerprint="wrong",
+                                order_id=OrderId("wrong"), order_link_id="wrong",
+                                trading_account_id=account, symbol=stored.symbol,
+                                side=OrderSide.BUY, price=Decimal("102"), quantity=Decimal("1"),
+                                created_at_ms=now, robot_entry=True, admission_transaction=True)
+                        calls = []
+                        def commit(quantity=Decimal("1")):
+                            def native_create(request):
+                                calls.append(request)
+                                order, created = store.create_paper_limit(
+                                    client_action_id=request.client_action_id.value,
+                                    request_fingerprint="normalized-test-intent",
+                                    order_id=OrderId("triangle-native-entry"),
+                                    order_link_id="triangle-native-entry",
+                                    trading_account_id=account, symbol=stored.symbol,
+                                    side=request.side, price=request.limit_price, quantity=quantity,
+                                    created_at_ms=now, robot_entry=True, admission_transaction=True)
+                                self.assertTrue(created)
+                                return SimpleNamespace(status=CommandResultStatus.COMPLETED,
+                                                       order_id=order.order_id.value)
+                            return commit_triangle_impulse_entry(
+                                store, candidate_id=stored.candidate_id,
+                                expected_revision=stored.state_revision,
+                                expected_ready_version=runtime.version,
+                                get_pinned_receipt=lambda _: proof, get_book=lambda _: book,
+                                coverage_ready=lambda _: True, tick_size=Decimal("0.01"),
+                                daily_marks=lambda: {}, clock_ms=lambda: now, create_entry=native_create)
+                        # A normalized size exceeding the real campaign budget
+                        # rolls back both the native order and reservation.
+                        with patch("terminal.application.triangle_impulse_entry._box_impulse_account_limit",
+                                   return_value=Decimal("100")):
+                            self.assertIsNone(commit(Decimal("100")))
+                            self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                            self.assertEqual(store.load_active_paper_limits(account, stored.symbol), ())
+                            self.assertEqual(store.get_robot_candidate(stored.candidate_id).state_revision,
+                                             stored.state_revision)
+                            committed_entry = commit()
+                            self.assertIsNotNone(committed_entry)
+                            execution = committed_entry.robot_state["execution"]
+                            self.assertEqual(execution["limit_order_id"], "triangle-native-entry")
+                            self.assertEqual(execution["entry_mode"], TRIANGLE_IMPULSE_LIMIT_MODE)
+                            self.assertEqual(committed_entry.robot_state["direction"], "LONG")
+                            self.assertIsNone(committed_entry.robot_state["breakout_index"])
+                            self.assertEqual(store.get_robot_reentry_attempt_index(account, stored.candidate_id), 1)
+                            self.assertEqual(len(store.load_active_paper_limits(account, stored.symbol)), 1)
+                            self.assertIsNone(commit())
+                            self.assertEqual(len(calls), 2)
                     finally:
                         store.close()
                 committed = deepcopy(record)
