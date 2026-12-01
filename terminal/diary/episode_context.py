@@ -537,6 +537,50 @@ def project_exact_candidate_archive_geometry(snapshot, projection, d2_context):
             "geometry": geometry}
 
 
+def project_exact_mirror_original_geometry(snapshot, projection, d2_context):
+    """Separate optional proof: the breakout archive is not the entry candidate.
+
+    The caller exports this under a new optional field so an older importer
+    never mistakes a different archive ID/timeframe for the entry candidate.
+    """
+    proof = _exact_candidate_proof(snapshot, projection, d2_context)
+    if proof is None or proof.get("pattern") != "MIRROR":
+        return None
+    evidence = snapshot.wedge_evidence
+    matches = [
+        row for row in evidence.get("mirror_candidate_snapshots", ())
+        if row.get("candidate_id") == proof.get("candidate_id")
+    ]
+    if len(matches) != 1 or matches[0].get("symbol") != projection["symbol"]:
+        return None
+    record = matches[0]
+    frozen = record["signal_snapshot"]
+    entry_tf = frozen.get("timeframe")
+    if (not isinstance(entry_tf, str) or proof.get("source_timeframe") not in
+            {entry_tf, entry_tf + "m"}):
+        return None
+    original = resolve_standalone_mirror_original(
+        frozen, symbol=projection["symbol"], side=projection["side"],
+        entry_timeframe=entry_tf, opened_at_ms=projection["opened_at_ms"],
+    )
+    if original is None:
+        return None
+    terms = frozen["mirror_entry"]
+    return {
+        "verified_signal": proof,
+        "signal_time_ms": terms["level_breakout_close_ms"],
+        "geometry": original,
+        "mirror_lineage": {
+            "candidate_snapshot_sha256": record["snapshot_sha256"],
+            "level_id": terms["level_id"],
+            "level_timeframe": terms["level_timeframe"],
+            "entry_timeframe": entry_tf,
+            "confirmation_open_ms": terms["confirmation"]["open_time_ms"],
+            "confirmation_close_ms": terms["confirmation"]["close_time_ms"],
+        },
+    }
+
+
 def project_wedge_revision_history(database_path, projection):
     """Expose recorded geometry events on the existing exact episode facts path.
 
