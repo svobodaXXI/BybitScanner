@@ -32,7 +32,9 @@ from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.private_box_host_evidence import inspect_private_box_receipts
 from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.market_data.passive_box_replay import (
-    BoxL200PrintJoin, L200BookCursor, join_box_l200_certified_prints,
+    BoxL200PrintJoin, BoxRecentPrintJoin, L200BookCursor,
+    RECENT_BOX_MAX_AGE_MS, join_box_l200_certified_prints,
+    recent_box_window, join_box_recent_prints,
 )
 from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -348,6 +350,8 @@ class PatternFlowObserver:
         # One optional Box observation; never part of the legacy entry receipt.
         self._box_l200: tuple | None = None
         self._box_cursor: tuple | None = None
+        self._box_recent: tuple | None = None
+        self._last_recent_request_ms: int | None = None
 
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
@@ -583,6 +587,7 @@ class PatternFlowObserver:
         self._box_cursor = None
         with self._lock:
             self._box_l200 = None
+            self._box_recent = None
 
     def _advance_box_cursor(self, selected, detached, *, decision: int) -> L200BookCursor | None:
         """Observer-thread checkpoint; raw ingress remains a bounded deque."""
@@ -718,6 +723,127 @@ class PatternFlowObserver:
                     != certified_prints):
                 return None
             return joined
+        except Exception:
+            return None
+
+    @staticmethod
+    def _window_prints(snapshot, start: int, end: int) -> tuple:
+        return tuple((p, p.received_at_ms) for p in snapshot["tape"]["prints"]
+                     if start <= p.timestamp_ms < end)
+
+    def _current_box_host(self, key):
+        """Read the exact existing approved host; never choose another symbol."""
+        for host, epoch in read_box_capture_hosts(
+                self._db_path, self._clock(), candidate_id=key[0]):
+            if (host.candidate_id, host.state_revision, host.snapshot_sha256,
+                    host.updated_at_ms, epoch) == key[:5]:
+                return host, epoch
+        return None
+
+    @staticmethod
+    def _recent_source_matches(snapshot, *, generation, epoch, acks, witness,
+                               start, end, prints) -> bool:
+        return (snapshot is not None
+                and snapshot["tape"]["generation"] == generation
+                and snapshot["tape"]["invalid_frames"] == 0
+                and snapshot["book_epoch"] == epoch
+                and snapshot["subscription_acks"] == acks
+                and any(row is witness for row in snapshot["book_frames"])
+                and PatternFlowObserver._window_prints(snapshot, start, end) == prints)
+
+    def recent_once(self) -> bool:
+        """One short-window read on the already selected opt-in Box lease.
+
+        No new candidate selection, subscription, candle request or order.
+        The existing eight-second observer loop is the only caller. Reuse the
+        existing recent-trade request cadence fence; never queue catch-up reads.
+        """
+        if self._capture_only or self._box_capture_path is None or self._stop.is_set():
+            return False
+        cached = self._box_cursor
+        if cached is None:
+            return False
+        key, context, _ = cached
+        try:
+            now = self._clock()
+            if (self._last_recent_request_ms is not None
+                    and now - self._last_recent_request_ms < 8_000):
+                return False
+            host_and_epoch = self._current_box_host(key)
+            if host_and_epoch is None:
+                self._clear_box_cursor()
+                return False
+            host, ready_epoch = host_and_epoch
+            selected = host, ready_epoch, context
+            detached = self._hub.private_passive_wedge_snapshot(context)
+            cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
+            if cursor is None:
+                return False
+            window = recent_box_window(host, detached, cursor, decision_ms=self._clock())
+            if window is None:
+                return False
+            start, end = window
+            prints = self._window_prints(detached, start, end)
+            witness, epoch = cursor.last, detached["book_epoch"]
+            acks = detached["subscription_acks"]
+            recent = self._json("/v5/market/recent-trade", params={
+                "category": "linear", "symbol": host.symbol.value, "limit": 1000,
+            })
+            decision = self._clock()
+            result = join_box_recent_prints(
+                host, detached, cursor, recent, window=window, decision_ms=decision,
+            )
+            if result is None or self._stop.is_set():
+                return False
+            if self._current_box_host(key) is None:
+                self._clear_box_cursor()
+                return False
+            if not self._recent_source_matches(
+                self._hub.private_passive_wedge_snapshot(context),
+                generation=cursor.generation, epoch=epoch, acks=acks, witness=witness,
+                start=start, end=end, prints=prints,
+            ):
+                self._clear_box_cursor()
+                return False
+            if self._clock() > end + RECENT_BOX_MAX_AGE_MS:
+                return False
+            with self._lock:
+                if self._stop.is_set():
+                    return False
+                self._box_recent = (result, context, key[:5], epoch, acks, witness, prints)
+            LOGGER.info("ROBOT_BOX_RECENT_JOIN status=OBSERVED_UNATTESTED")
+            return True
+        except Exception as error:
+            LOGGER.debug("Box recent source unavailable: %s", type(error).__name__)
+            return False
+
+    def get_box_recent(self, record) -> BoxRecentPrintJoin | None:
+        """Fresh same-host observation, never admission or a trading signal."""
+        with self._lock:
+            cached = self._box_recent
+        if cached is None or self._stop.is_set():
+            return None
+        result, context, host_key, epoch, acks, witness, prints = cached
+        bound = result.absorption
+        try:
+            scope = existing_pattern_entry_scope(record)
+            now = self._clock()
+            if (scope is None or scope.pattern != "IKIGAI_BOX"
+                    or record.trading_account_id.value != "paper"
+                    or scope.candidate_id != bound.candidate_id
+                    or scope.state_revision != bound.state_revision
+                    or scope.symbol != bound.symbol or scope.direction != bound.observation.direction
+                    or record.updated_at_ms != host_key[3]
+                    or record.snapshot_sha256 != bound.snapshot_sha256
+                    or not bound.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS):
+                return None
+            if not self._recent_source_matches(
+                self._hub.private_passive_wedge_snapshot(context),
+                generation=bound.generation, epoch=epoch, acks=acks, witness=witness,
+                start=result.start_ms, end=result.end_ms, prints=prints,
+            ):
+                return None
+            return result
         except Exception:
             return None
 
@@ -1181,6 +1307,8 @@ class PatternFlowObserver:
         )
 
     def _json(self, endpoint: str, *, params: dict) -> dict:
+        if endpoint == "/v5/market/recent-trade":
+            self._last_recent_request_ms = self._clock()
         if getattr(self._rest, "verify", True) is False:
             raise ValueError("unverified REST TLS")
         response = self._rest.get(
@@ -1387,7 +1515,12 @@ class PatternFlowObserver:
     def _run(self) -> None:
         while not self._stop.wait(8):
             try:
+                previous_request = self._last_recent_request_ms
                 self.once()
+                # Preserve legacy closed-M1 priority and avoid a second
+                # recent-trade request in the same observer pass.
+                if previous_request == self._last_recent_request_ms:
+                    self.recent_once()
             except Exception as error:
                 LOGGER.warning(
                     "Pattern flow observer skipped: %s", type(error).__name__,
