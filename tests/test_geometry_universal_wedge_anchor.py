@@ -304,15 +304,11 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                 self.assertIsNone(incomplete["countertrend_start_witness"])
 
     def test_apex_cap_change_preserves_frozen_controls(self):
-        # Compare the actual revised pipeline with the former distance cap.
-        # No mock of the new admission or selection behavior.
-        import importlib
+        # Compare the actual revised pipeline with the same pipeline
+        # without the narrowly proven distant-apex replacement.
+        import geometry.engine as engine
         from unittest.mock import patch
         from wedge.detector import detect_structure
-        module = importlib.import_module("geometry.validation.geometry")
-        native_quality = module.evaluate_apex_quality
-        def former_quality(upper, lower, apex, start, end, **kwargs):
-            return native_quality(upper, lower, apex, start, end)
         def identity(geometry, frame):
             if geometry is None:
                 return None
@@ -332,7 +328,7 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                 columns=["time","open","high","low","close","volume"])
         for name, frame in frames.items():
             hs, ls = find_pivots(frame.copy())
-            with patch.object(module, "evaluate_apex_quality", side_effect=former_quality):
+            with patch.object(engine, "_recover_countertrend_apex", return_value=[]):
                 baseline = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
             variant = analyze_geometry(hs,ls,len(frame)-1,frame,_freshness_predicate)
             print("APEX_CAP_SENSITIVITY", json.dumps(dict(
@@ -343,6 +339,10 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                 self.assertIsNotNone(variant)
                 self.assertEqual(identity(variant,frame)["anchors"], [159,189,155,194])
                 self.assertTrue(identity(variant,frame)["detected"])
+                proof = variant.pair_metrics["countertrend_apex_recovery"]
+                self.assertEqual((proof["rejected_start"], proof["replacement_start"]), (151,155))
+                self.assertEqual(proof["original_apex_quality"]["reason"], "Apex extension too large")
+                self.assertFalse(proof["original_apex_quality"]["valid"])
             else:
                 self.assertEqual(identity(baseline,frame), identity(variant,frame), name)
                 if name != "PONS":
@@ -370,6 +370,11 @@ class CountertrendStartOwnerTest(unittest.TestCase):
         shallow = validate(1.,1.1,300.)
         self.assertFalse(shallow["checks"]["compression"]["valid"])
         self.assertFalse(shallow["valid"])
+        # The default distance cap remains binding for ordinary wedges.
+        distant = validate(1.,1.1,50.)
+        self.assertFalse(distant["valid"])
+        self.assertEqual(distant["checks"]["apex_quality"]["reason"],
+                         "Apex extension too large")
         # The existing distance cap for triangles is untouched.
         triangle = validate(-.1,.1,100.)
         self.assertFalse(triangle["checks"]["apex_quality"]["valid"])
@@ -399,7 +404,20 @@ class CountertrendStartOwnerTest(unittest.TestCase):
                     boundary=engine._is_boundary_structurally_valid(g),
                     fresh=engine._is_candidate_fresh(g, _freshness_predicate))))
             return g
-        with patch.object(engine, "evaluate_candidate_pair", side_effect=observe):
+        # Observe the real evidence, then prove no recovery is possible
+        # without the rejected predecessor or with altered episode evidence.
+        from copy import deepcopy
+        recover = engine._recover_countertrend_apex
+        def prove(deferred, comparisons):
+            self.assertTrue(deferred)
+            self.assertEqual(recover(deepcopy(deferred), []), [])
+            mismatched = deepcopy(comparisons)
+            for record in mismatched:
+                record["geometry"].pair_metrics["anchor_sequence"]["third_pivot_index"] = -1
+            self.assertEqual(recover(deepcopy(deferred), mismatched), [])
+            return recover(deferred, comparisons)
+        with patch.object(engine, "evaluate_candidate_pair", side_effect=observe), \
+                patch.object(engine, "_recover_countertrend_apex", side_effect=prove):
             winner = engine.analyze_geometry(highs,lows,198,frame,_freshness_predicate)
         actual = None if winner is None else [
             winner.upper_line["anchor_index"],winner.upper_line["second_index"],
