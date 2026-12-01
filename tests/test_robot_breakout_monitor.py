@@ -3128,7 +3128,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         # A fresh monitor instance sees the same durable pending identity.
         fetch.return_value = tuple(self._x2_observation_bar(
             i, high=120 if i == 105 else 101,
-        ) for i in range(101, 107))
+        ) for i in range(105, 107))
         self.monitor.close()
         self.monitor = RobotBreakoutMonitor(
             lambda: SQLiteStore.open(self.db_path), ACCOUNT_ID,
@@ -3147,6 +3147,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(final.snapshot_sha256, record.snapshot_sha256)
         self.assertFalse(self.monitor._observe_one_expired_wedge())
         self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_args.args[2], 104)
         self.assertEqual(self.store.get_robot_candidate("old-candidate"), legacy)
         self.assertEqual(self.executor.limit_calls, [])
         self.assertEqual(self.executor.cancel_calls, [])
