@@ -120,3 +120,59 @@ def commit_triangle_impulse_entry(
             )
     except _RollbackEntry:
         return None
+
+
+def triangle_owned_order_identity_valid(record, order) -> bool:
+    """Durable identity, independent of whether the source is still live.
+
+    Required for cancellation and protection even after restart/expiry.
+    """
+    try:
+        execution = record.robot_state["execution"]
+        intent = execution["triangle_impulse_intent"]
+        return (
+            record.trading_account_id == PAPER_ACCOUNT_ID
+            and record.signal_snapshot["pattern"] == "Triangle Compression"
+            and record.robot_state["phase"] == TRIANGLE_IMPULSE_ENTRY_PHASE
+            and execution["entry_mode"] == TRIANGLE_IMPULSE_LIMIT_MODE
+            and intent["version"] == TRIANGLE_IMPULSE_LIMIT_MODE
+            and intent["candidate_id"] == record.candidate_id
+            and intent["snapshot_sha256"] == record.snapshot_sha256
+            and intent["symbol"] == record.symbol.value
+            and intent["direction"] == record.robot_state["direction"]
+            and intent["direction"] in ("LONG", "SHORT")
+            and intent["side"] == ("Buy" if intent["direction"] == "LONG" else "Sell")
+            and order.trading_account_id == PAPER_ACCOUNT_ID
+            and order.symbol == record.symbol
+            and execution["limit_order_id"] == intent["order_id"] == order.order_id.value
+            and order.side.value == intent["side"]
+            and order.price == Decimal(intent["price"]) > 0
+            and order.quantity == Decimal(intent["quantity"]) > 0
+            and 0 <= order.filled_quantity <= order.quantity
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def triangle_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    """No new epoch, partial fill or expired wave may authorize another fill."""
+    try:
+        if not triangle_owned_order_identity_valid(record, order):
+            return False
+        execution = record.robot_state["execution"]
+        intent = execution["triangle_impulse_intent"]
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        decision, expires = intent["decision_ms"], intent["expires_at_ms"]
+        return (
+            record.status == "APPROVED" and order.status == "open"
+            and order.filled_quantity == 0
+            and all(type(v) is int for v in (
+                ready_version, event_ms, now_ms, decision, expires,
+                intent["entry_admission_version"], intent["flow_end_ms"]))
+            and execution["entry_admission_version"] == intent["entry_admission_version"] == ready_version
+            and expires == intent["flow_end_ms"] + RECENT_BOX_MAX_AGE_MS
+            and 0 <= decision <= order.created_at_ms <= event_ms <= now_ms <= expires
+            and 0 < Decimal(intent["reserved_loss"]) <= Decimal(intent["maximum_allowed_loss"])
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
