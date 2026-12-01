@@ -360,6 +360,73 @@ class L200WindowTests(unittest.TestCase):
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
 
+    def test_triangle_recent_join_uses_same_source_before_m1_breakout(self):
+        from robot_state_machine import STATE_VERSION
+        from terminal.market_data.passive_box_replay import (
+            recent_triangle_window, join_triangle_recent_prints,
+        )
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        box = join_box_recent_prints(record, snapshot, cursor, recent,
+                                     window=window, decision_ms=now)
+        self.assertIsNotNone(box)
+        record.signal_snapshot = {"pattern": "Triangle Compression",
+                                  "symbol": record.symbol.value}
+        record.robot_state = {"pattern": "Triangle Compression",
+                              "phase": "WAITING_BREAKOUT", "direction": None,
+                              "state_version": STATE_VERSION}
+        self.assertNotEqual(window[1] % 60_000, 0)
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                self.assertEqual(recent_triangle_window(
+                    record, snapshot, cursor, direction=direction, decision_ms=now,
+                ), window)
+                result = join_triangle_recent_prints(
+                    record, snapshot, cursor, recent, direction=direction,
+                    window=window, decision_ms=now,
+                )
+                self.assertIsNotNone(result)
+                self.assertEqual(result.candidate_id, record.candidate_id)
+                self.assertEqual(result.state_revision, record.state_revision)
+                self.assertEqual(result.snapshot_sha256, record.snapshot_sha256)
+                self.assertEqual(result.pattern, "Triangle Compression")
+                self.assertEqual(result.absorption.direction, direction)
+                self.assertEqual(result.book_epoch, cursor.epoch)
+                self.assertEqual(result.print_facts_sha256, box.print_facts_sha256)
+                self.assertEqual(result.print_transition, box.print_transition)
+                self.assertFalse(result.source_complete)
+                self.assertFalse(result.trading_authorized)
+                if direction == "LONG":
+                    self.assertEqual(result.absorption, box.absorption.observation)
+        self.assertIsNone(record.robot_state["direction"])
+
+    def test_triangle_recent_join_rejects_unproven_scope_or_source(self):
+        from robot_state_machine import STATE_VERSION
+        from terminal.market_data.passive_box_replay import join_triangle_recent_prints
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        record.signal_snapshot = {"pattern": "Triangle Compression",
+                                  "symbol": record.symbol.value}
+        record.robot_state = {"pattern": "Triangle Compression",
+                              "phase": "WAITING_BREAKOUT", "direction": None,
+                              "state_version": STATE_VERSION}
+
+        def join(source=snapshot, decision=now):
+            return join_triangle_recent_prints(
+                record, source, cursor, recent, direction="LONG",
+                window=window, decision_ms=decision,
+            )
+
+        self.assertIsNotNone(join())
+        self.assertIsNone(join({**snapshot, "book_epoch": cursor.epoch + 1}))
+        self.assertIsNone(join(decision=window[1] + 5001))
+        record.robot_state["execution"] = {"limit_order_id": "already-owned"}
+        self.assertIsNone(join())
+        record.robot_state.pop("execution")
+        record.robot_state.update(phase="WAITING_RETEST", direction="SHORT")
+        self.assertIsNone(join())
+        record.robot_state.update(phase="WAITING_BREAKOUT", direction=None)
+        record.updated_at_ms += 1
+        self.assertIsNone(join())
+
     def test_recent_join_rejects_mismatch_missing_bracket_future_stale_and_epoch(self):
         from copy import deepcopy
         record, snapshot, cursor, recent, window, now = self.recent_fixture()
