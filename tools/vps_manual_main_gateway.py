@@ -629,12 +629,26 @@ def set_gateway_policy(
     parent = path.parent.lstat()
     _require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == uid
              and not parent.st_mode & 0o022, "main_gateway_policy_directory_untrusted")
-    site, before, updated = inspect_authenticated_site(
-        root=root, run=run, nginx_dir=nginx_dir, uid=uid,
-    )
-    _require(before == updated, "main_gateway_policy_ingress_not_installed")
-    _verify_anonymous_denial(open_url=open_url)
-    _verify_effective_login(root=root, open_url=open_url)
+    site = before = None
+    try:
+        candidate, original, updated = inspect_authenticated_site(
+            root=root, run=run, nginx_dir=nginx_dir, uid=uid,
+        )
+        _require(original == updated, "main_gateway_policy_ingress_not_installed")
+        _verify_anonymous_denial(open_url=open_url)
+        _verify_effective_login(root=root, open_url=open_url)
+        site, before = candidate, original
+    except (MainGatewayBlocked, OSError, ValueError):
+        if enabled:
+            raise
+        # Revocation must not depend on a working mobile login. If ingress
+        # cannot be attested, persist disabled intent and leave MAIN stopped.
+
+    def unchanged() -> bool:
+        return (verify(root) == target
+                and (site is None or site.read_bytes() == before)
+                and manual_main_policy_revision(_main_policy()) == expected_revision)
+
     state = _service_state(run=run, installed=installed)
     if state == "active":
         try:
@@ -646,25 +660,24 @@ def set_gateway_policy(
             # Explicit disabling may stop an attested worker even if its old
             # policy health is unavailable. Never use that exception to enable.
         else:
-            if revision == expected_revision:
+            if revision == expected_revision and site is not None:
+                _require(unchanged(), "main_gateway_policy_precondition_changed")
                 return "READY: MAIN policy already effective; no restart or order"
     _require(state in ("active", "inactive", "failed") or
              (state == "starting" and not enabled), "main_gateway_policy_transition_unproven")
-    _require(verify(root) == target and site.read_bytes() == before
-             and manual_main_policy_revision(_main_policy()) == expected_revision,
-             "main_gateway_policy_precondition_changed")
+    _require(unchanged(), "main_gateway_policy_precondition_changed")
     if state in ("active", "starting"):
         _command(["systemctl", "stop", UNIT], run=run)
         state = _service_state(run=run, installed=installed)
     _require(state in ("inactive", "failed") and not port_listening(),
              "main_gateway_policy_stop_unproven")
-    _require(verify(root) == target and site.read_bytes() == before
-             and manual_main_policy_revision(_main_policy()) == expected_revision,
-             "main_gateway_policy_precondition_changed")
+    _require(unchanged(), "main_gateway_policy_precondition_changed")
     if revision != expected_revision:
         _atomic_file(path, payload, 0o644)
     _require(manual_main_policy_revision(_main_policy()) == revision,
              "main_gateway_policy_write_unproven")
+    if site is None:
+        return "BLOCKED: MAIN policy disabled and worker stopped; ingress recovery required"
     # No automatic replay of STOP or of a trading request if recovery fails.
     return prepare_gateway(target, root=root, run=run, open_url=open_url,
                            nginx_dir=nginx_dir, unit_dir=unit_dir, uid=uid,
@@ -701,7 +714,7 @@ def main() -> int:
                     expected_revision=args.expected_policy_revision,
                 )
         print(result)
-        return 0
+        return 0 if result.startswith("READY:") else 2
     except (MainGatewayBlocked, OSError, ValueError) as exc:
         print("BLOCKED: MAIN lifecycle: " + type(exc).__name__ + ":" + str(exc)[:120]
               + "; inspect persisted policy and worker state before retry")
