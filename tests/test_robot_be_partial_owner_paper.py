@@ -645,6 +645,36 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             SQLiteStore._initialize_or_validate_schema(conn)
             self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
 
+    def test_remainder_catapult_backend_configuration_is_independent_default_off(self):
+        from terminal.runtime.paper_http_server import (
+            wedge_remainder_catapult_paper_enabled, create_configured_paper_runtime,
+        )
+        from terminal.market_data.pattern_flow_observer import (
+            PATTERN_FLOW_PAPER_OPT_IN, IMPULSE_EARLY_PAPER_OPT_IN,
+        )
+        from unittest.mock import patch, MagicMock
+
+        key = "BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO"
+        source = {PATTERN_FLOW_PAPER_OPT_IN: "1", IMPULSE_EARLY_PAPER_OPT_IN: "1"}
+        for env in ({}, source, {key: "1"}, source | {key: "true"},
+                    source | {key: "0"}, {key: "1", PATTERN_FLOW_PAPER_OPT_IN: "1"}):
+            self.assertFalse(wedge_remainder_catapult_paper_enabled(env))
+        self.assertTrue(wedge_remainder_catapult_paper_enabled(source | {key: "1"}))
+        factories = dict(
+            credential_store_factory=MagicMock(), account_validator_factory=MagicMock(),
+            live_account_store_factory=MagicMock(),
+            active_account_preference_store_factory=MagicMock(),
+            mode_account_preference_store_factory=MagicMock(),
+        )
+        with patch("terminal.runtime.paper_http_server.PaperRuntime") as owner:
+            for enabled in (False, True):
+                create_configured_paper_runtime(
+                    self.db, book_provider=MagicMock(), instrument_snapshot=MagicMock(),
+                    instrument_provider=MagicMock(), **factories,
+                    wedge_remainder_catapult_paper_enabled=enabled,
+                )
+                self.assertIs(owner.call_args.kwargs["wedge_remainder_catapult_paper_enabled"], enabled)
+
     def test_long_remainder_catapult_exact_actual_fills_and_historical_proof(self):
         _assert_remainder_catapult(self, "LONG")
 
