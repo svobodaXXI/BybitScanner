@@ -64,8 +64,9 @@ class L200BookCursor:
     the checkpoint. A new genuine snapshot can establish a new baseline.
     """
 
-    def __init__(self, symbol: str, generation: int, known: int) -> None:
+    def __init__(self, symbol: str, generation: int, known: int, *, epoch: int | None = None) -> None:
         self.symbol, self.generation, self.known = symbol, generation, known
+        self.epoch = epoch
         self.reset()
 
     def reset(self) -> None:
@@ -161,7 +162,8 @@ class L200BookCursor:
 
     def window(self, *, start: int, end: int, decision: int):
         """A last pre-window baseline and actual end witness are mandatory."""
-        if self.previous is None or self.previous[2] < end:
+        if not any(item.event_ms >= end and item.available_at_ms <= decision
+                   for item in self.states):
             return "WINDOW_INCOMPLETE", ()
         states = tuple(item for item in self.states if item.event_ms < end)
         baseline = next((i for i in range(len(states)-1, -1, -1)
@@ -211,7 +213,25 @@ def observe_l200_window(
 
         cursor = L200BookCursor(symbol, generation, known)
         if not cursor.advance(frames, decision=decision):
-            return PassiveBoxReplay(cursor.status)
+            return PassiveBoxReplay("INVALID_RECEIPT" if cursor.status == "NO_BASELINE"
+                                    else cursor.status)
+        return _measure_l200_window(
+            cursor, direction=direction, start=start, end=end, decision=decision,
+            raw_prints=raw_prints, bracketed=bracketed,
+        )
+    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError, IndexError):
+        return invalid
+
+
+def _measure_l200_window(cursor: L200BookCursor, *, direction: str,
+                         start: int, end: int, decision: int, raw_prints,
+                         bracketed: bool = False) -> PassiveBoxReplay:
+    invalid = PassiveBoxReplay("INVALID_RECEIPT")
+    try:
+        if (not cursor.known < start < end <= decision or end - start != 20_000
+                or not isinstance(raw_prints, (tuple, list)) or not 1 <= len(raw_prints) <= 1000):
+            return invalid
+        symbol, generation = cursor.symbol, cursor.generation
         status, states = cursor.window(start=start, end=end, decision=decision)
         if not states:
             return PassiveBoxReplay(status)
@@ -256,9 +276,9 @@ class BoxL200PrintJoin:
 
 
 def join_box_l200_certified_prints(
-    record, snapshot: dict, receipt: dict, recent_response: object,
+    record, snapshot: dict, receipt: dict | None, recent_response: object,
     previous_kline: object, current_kline: object, *,
-    closed_at_ms: int, decision_ms: int,
+    closed_at_ms: int, decision_ms: int, cursor: L200BookCursor | None = None,
 ) -> BoxL200PrintJoin | None:
     """Corroborate the exact retained 20s L200 interval, not another tape.
 
@@ -286,23 +306,42 @@ def join_box_l200_certified_prints(
         tape, frames = snapshot["tape"], snapshot["book_frames"]
         if (tape["symbol"] != scope.symbol
                 or type(tape["generation"]) is not int
-                or receipt["trade_generation"] != tape["generation"]
-                or receipt["subscription_acks"] != snapshot["subscription_acks"]
-                or not isinstance(frames, tuple) or not 2 <= len(frames) <= 1024):
+                or not isinstance(frames, tuple) or not 1 <= len(frames) <= 1024
+                or type(closed_at_ms) is not int or type(decision_ms) is not int):
             return None
-        first = _vendor_id(frames[0][1])
-        if first is None or type(frames[0][0]) is not int:
-            return None
-        # Identical fixed-window selection as the passive capture writer.
-        start = max(first[2], frames[0][0]) + 1
-        end = start + 20_000
-        if (type(closed_at_ms) is not int or type(decision_ms) is not int
-                or not known < start
-                or not closed_at_ms - 120_000 <= start < end <= closed_at_ms):
-            return None
-        cutoff = next((i for i, (_, frame) in enumerate(frames)
-                       if (_vendor_id(frame) or (0, 0, 0, 0))[2] >= end), None)
-        if cutoff is None:
+        if cursor is None:
+            if (receipt is None or receipt["trade_generation"] != tape["generation"]
+                    or receipt["subscription_acks"] != snapshot["subscription_acks"]
+                    or len(frames) < 2):
+                return None
+            first = _vendor_id(frames[0][1])
+            if first is None or type(frames[0][0]) is not int:
+                return None
+            # Preserve the fixed research-archive window.
+            start = max(first[2], frames[0][0]) + 1
+            end = start + 20_000
+            cutoff = next((i for i, (_, frame) in enumerate(frames)
+                           if (_vendor_id(frame) or (0, 0, 0, 0))[2] >= end), None)
+            if cutoff is None:
+                return None
+        else:
+            # Latest complete 20s of the already certified M1 pair; no
+            # selecting a favourable window from the retained history.
+            if (not isinstance(cursor, L200BookCursor)
+                    or cursor.symbol != scope.symbol or cursor.known != known
+                    or cursor.generation != tape["generation"]
+                    or type(cursor.epoch) is not int or cursor.epoch != snapshot["book_epoch"]
+                    or cursor.anchor is None or cursor.last is not frames[-1]):
+                return None
+            for topic in (f"orderbook.200.{scope.symbol}", f"publicTrade.{scope.symbol}"):
+                ack = snapshot["subscription_acks"][topic]
+                if (ack["generation"] != cursor.generation
+                        or type(ack["received_at_ms"]) is not int
+                        or not 0 <= ack["received_at_ms"] <= cursor.anchor[0]):
+                    return None
+            end = closed_at_ms
+            start = end - 20_000
+        if not known < start or not closed_at_ms - 120_000 <= start < end <= closed_at_ms:
             return None
         certified = certified_snapshot(
             tape, recent_response, previous_kline, current_kline,
@@ -313,11 +352,17 @@ def join_box_l200_certified_prints(
         source = certified["flow_source"]
         prints = tuple(asdict(item) for item in tape["prints"]
                        if start <= item.timestamp_ms < end)
-        result = observe_l200_window(
-            symbol=scope.symbol, direction=scope.direction, start=start,
-            end=end, decision=decision_ms, known=known, receipt=receipt,
-            frames=frames[:cutoff + 1], raw_prints=prints,
-        )
+        if cursor is None:
+            result = observe_l200_window(
+                symbol=scope.symbol, direction=scope.direction, start=start,
+                end=end, decision=decision_ms, known=known, receipt=receipt,
+                frames=frames[:cutoff + 1], raw_prints=prints,
+            )
+        else:
+            result = _measure_l200_window(
+                cursor, direction=scope.direction, start=start, end=end,
+                decision=decision_ms, raw_prints=prints,
+            )
         if result.observation is None:
             return None
         return BoxL200PrintJoin(
