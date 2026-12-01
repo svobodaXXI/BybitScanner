@@ -821,6 +821,7 @@ class PaperRuntime:
         if type(impulse_early_paper_enabled) is not bool:
             raise ValueError("PAPER early impulse opt-in must be explicit bool")
         self._impulse_early_paper_enabled = impulse_early_paper_enabled
+        self._box_impulse_source_current = None
         # (arm, release) of RobotProtectionCoverageManager, bound by the composition
         # root before the monitor may create a resting entry LIMIT.
         self._robot_entry_coverage: tuple[
@@ -1248,11 +1249,16 @@ class PaperRuntime:
             return PrivateBoxReceiptEvidence("UNKNOWN")
         return self._robot_breakout_monitor.inspect_private_box(candidate_id)
 
-    def bind_robot_pattern_flow_observer(self, observer) -> None:
-        """Bind a read-only market-flow hint to the EXISTING Robot monitor."""
+    def bind_robot_pattern_flow_observer(
+        self, observer, *, box_impulse_source_current=None,
+    ) -> None:
+        """Bind read-only source evidence, never enable a new trading mode."""
         if self._robot_command_dispatcher is not None:
             raise RuntimeError("Cannot bind pattern flow after Robot monitor start")
+        if box_impulse_source_current is not None and not callable(box_impulse_source_current):
+            raise TypeError("Box impulse source validator must be callable")
         self._robot_breakout_monitor.bind_pattern_flow_observer(observer)
+        self._box_impulse_source_current = box_impulse_source_current
 
     def start_robot_monitor(
         self, dispatcher: Callable[[Callable[["PaperRuntime"], object]], object],
@@ -2540,10 +2546,21 @@ class PaperRuntime:
                 owners = (self.store.load_box_order_ownership(source_id)
                           if isinstance(source_id, str) else ())
                 entries = [o.order_id.value for o in owners if o.role == "ENTRY"]
-                for order_id in entries:
+                declared = execution.get("limit_order_ids")
+                declared_ids = (
+                    {item for item in declared if isinstance(item, str)}
+                    if isinstance(declared, (list, tuple)) else set()
+                )
+                validator = getattr(self, "_box_impulse_source_current", None)
+                try:
+                    source_current = callable(validator) and validator(candidate) is True
+                except Exception:
+                    source_current = False
+                for order_id in set(entries) | declared_ids:
                     order = active_by_id.get(order_id)
                     if order is not None and (
-                        len(entries) != 1 or not ready
+                        len(entries) != 1 or set(entries) != declared_ids
+                        or not ready or not source_current
                         or not box_impulse_entry_window_valid(
                             candidate, order, ready_version=state.version,
                             event_ms=event_received_at_ms, now_ms=int(time.time() * 1000),
