@@ -11,7 +11,7 @@ import {
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
@@ -629,6 +629,10 @@ export function ReplayPage() {
       ? paperFacts.setup_context.decisions.filter(e => e.occurred_at_ms <= shown.lastTimeMs!)
       : [], [paperFacts, paperOverlay, shown.lastTimeMs]);
 
+  const paperCampaignVisible = useMemo(() =>
+    visiblePaperCampaignContext(paperFacts, paperOverlay, shown.candles, shown.lastTimeMs),
+    [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs]);
+
   // Do not mix actual PAPER executions or independent D2 observations
   // with virtual Scanner/Robot SIMULATION events. A factual fill becomes
   // visible only after its matching original M5 candle has closed.
@@ -650,7 +654,12 @@ export function ReplayPage() {
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
         summary: roleName[item.allocation_role] + " · " + item.order_side +
-          (item.allocation_role === "CLOSE" ? " · причина STOP/TAKE не подтверждена" : ""),
+          (item.allocation_role === "OPEN" && paperCampaignVisible.attemptIndex !== undefined
+            ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
+          (item.allocation_role === "CLOSE"
+            ? " · " + (paperCampaignVisible.exitReason
+              ? paperCampaignVisible.exitReason + " (подтверждено исполнением защиты)"
+              : "причина STOP/TAKE не подтверждена") : ""),
         details: "Цена " + item.execution_price + " · количество " + item.allocated_quantity +
           " · комиссия " + item.allocated_fee + " USDT",
         provenance: "Контроллер " + item.controller + " · order_id " + item.order_id +
@@ -674,9 +683,18 @@ export function ReplayPage() {
         " · " + (item.reason === "CONTROL_CONTACT" ? "контрольный анкер" : "внешняя граница"),
       provenance: "publicTrade " + item.source_trade_id + " · локально наблюдавшийся поток",
     }));
-    return [...executions, ...observations, ...revisions].sort((a, b) =>
+    const signal = paperCampaignVisible.signal;
+    const signalEvents = signal ? [{
+      id: "campaign-signal:" + signal.candidate_id,
+      timeMs: signal.signal_time_ms,
+      category: "PAPER · сохранённые метаданные сигнала Robot",
+      summary: signal.signal_pattern + " · " + signal.signal_timeframe,
+      details: "Связь с исполненной попыткой · не исходная геометрия и не решение Admission",
+      provenance: "candidate_id " + signal.candidate_id,
+    }] : [];
+    return [...signalEvents, ...executions, ...observations, ...revisions].sort((a, b) =>
       a.timeMs - b.timeMs || a.id.localeCompare(b.id));
-  }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations]);
+  }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
   const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),
     [paperFacts, paperOverlay, shown.candles]);
@@ -1331,7 +1349,17 @@ export function ReplayPage() {
           `${item.allocation_role} (${item.order_side}): ${item.allocated_fee} USDT`).join("; ")}
         {paperFacts.execution_allocations.length > 8
           ? `; ещё ${paperFacts.execution_allocations.length - 8} исполнений в исходном JSON` : ""}
-        {" · "}CLOSE не доказывает STOP или TAKE: причина закрытия отсутствует в экспорте.
+        {" · "}{paperCampaignVisible.exitReason
+          ? "Причина закрытия: " + paperCampaignVisible.exitReason + " (точное исполнение защиты)."
+          : paperFacts.campaign_context
+            ? "Причина закрытия будет показана при воспроизведении соответствующего исполнения."
+            : "CLOSE не доказывает STOP или TAKE: причина закрытия не подтверждена."}
+        {paperCampaignVisible.exitReason && paperFacts.campaign_context &&
+          (" · Состояние на момент выгрузки: " +
+            (paperFacts.campaign_context.campaign_terminal_state === "PROVEN"
+              ? "завершённость кампании подтверждена"
+              : "завершённость кампании не доказана") +
+            ". Остальные попытки не воспроизводятся в этой сделке; история решений Robot не предоставлена.")}
         {" · "}JSON без криптографической подписи; не виртуальные сделки и не решения Robot.
         {paperFacts.box_plan_geometry && (paperFacts.box_plan_geometry.original_geometry
           ? " · Fibonacci: проверенный оригинал Telegram; P1–P4 — сохранённый план Box, не исполнения"
