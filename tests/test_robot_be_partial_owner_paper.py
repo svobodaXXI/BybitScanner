@@ -943,6 +943,36 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.assertEqual(repeated.status, CommandResultStatus.COMPLETED)
             self.assertEqual(len(self.runtime.store.load_executions()), before + 1)
 
+        from tests.test_robot_paper_acceptance import _event_book
+        from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+        from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+
+        # The public receipt is deliberately ordinary +2R only; the journal
+        # must nevertheless preserve the actual applied fee-aware STOP.
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+        with patch("time.time", return_value=(clock_ms + 1000) / 1000):
+            crossing = _event_book(
+                self.symbol.value, bid=protected.stop_loss - Decimal("0.5"),
+                ask=protected.stop_loss,
+            )
+            result = self.runtime.evaluate_robot_protection_crossing(
+                self.symbol.value, crossing, event_id="fade-then-native-stop",
+                received_at_ms=crossing.received_at_ms,
+            )
+        self.assertEqual(result.status, "RESOLVED")
+        trade = self.runtime.store.get_robot_trade(self.trade_id)
+        self.assertEqual(trade.exit_reason, "STOP")
+        fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(fills), before + 2)
+        snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        proof = snapshot.robot_be_stops[fills[1].dedup_key]
+        self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
+        self.assertEqual(Decimal(proof["previous_stop"]), self.fixture_stop)
+        self.assertEqual(Decimal(proof["stop_price"]), protected.stop_loss)
+        self.assertLessEqual(fills[1].exchange_timestamp_ms, proof["occurred_at_ms"])
+        self.assertLessEqual(proof["occurred_at_ms"], trade.exit_time_ms)
+        self.assertEqual(read_wedge_breakeven_evidence(self.db), "UNKNOWN")
+
     def test_fade_partial_then_manual_close_all(self):
         from unittest.mock import patch
 

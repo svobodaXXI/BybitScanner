@@ -14,13 +14,13 @@ from terminal.persistence.sqlite_store import SQLiteStore
 _MAX_TRADES = 256
 
 
-def _confirmed(connection, store, trade, candidate, execution):
+def _confirmed(connection, store, trade, candidate, execution, *, ordinary_only=True):
     """Prove the applied non-no-op STOP, never a request or today's projection."""
     partial = execution["wedge_be_partial_intent"]
     stop = execution["wedge_be_stop_intent"]
     applied = stop["applied"]
     if (
-        "wedge_be_fade_source" in execution
+        (ordinary_only and "wedge_be_fade_source" in execution)
         or not isinstance(applied, Mapping)
         or set(applied) != {"version", "previous_stop", "position_version",
                             "protection_version", "evidence_at_ms"}
@@ -71,7 +71,12 @@ def _confirmed(connection, store, trade, candidate, execution):
 
 
 def load_confirmed_historical_wedge_breakeven_stop(connection, store, trade_id):
-    """Reuse the watcher proof on the caller's read-only snapshot, for one closed trade."""
+    """Prove an actual STOP amendment after either ordinary or fade partial.
+
+    The caller owns the read-only snapshot. The public watcher remains limited
+    to ordinary +2R; the Diary records actual protection changes regardless
+    of the partial trigger, without inferring the trigger or financial outcome.
+    """
     try:
         trade = store.get_robot_trade(trade_id)
         if (trade is None or trade.trading_account_id.value != "paper"
@@ -84,7 +89,10 @@ def load_confirmed_historical_wedge_breakeven_stop(connection, store, trade_id):
                 or candidate.symbol != trade.symbol
                 or candidate.signal_snapshot.get("pattern") != trade.pattern):
             return None
-        return _confirmed(connection, store, trade, candidate, candidate.robot_state["execution"]) or None
+        return _confirmed(
+            connection, store, trade, candidate, candidate.robot_state["execution"],
+            ordinary_only=False,
+        ) or None
     except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
         return None
 
