@@ -296,6 +296,87 @@ def _verified_archive_geometry(*, candidate_id, symbol, timeframe, pattern,
     }
 
 
+def resolve_standalone_mirror_original(candidate_snapshot, *, symbol, side,
+                                       entry_timeframe, opened_at_ms):
+    """Resolve the exact breakout card from already hash-verified Robot terms.
+
+    The breakout card may precede the later entry confirmation and have a
+    different timeframe. This helper proves the archive, not episode ownership;
+    its caller must separately establish the exact candidate/episode identity.
+    """
+    from mirror_levels.levels import level_identity, timeframe_ms
+    from mirror_scanner import mirror_source_token
+
+    try:
+        if (candidate_snapshot["pattern"] != "MIRROR"
+                or candidate_snapshot["symbol"] != symbol
+                or candidate_snapshot["timeframe"] != entry_timeframe
+                or type(opened_at_ms) is not int):
+            return None
+        terms = candidate_snapshot["mirror_entry"]
+        level_id, level_tf = terms["level_id"], terms["level_timeframe"]
+        source, pattern = terms["level_source"], terms["level_pattern"]
+        level_side = terms["level_side"]
+        confirmation = terms["confirmation"]
+        breakout_close = terms["level_breakout_close_ms"]
+        confirmation_open = confirmation["open_time_ms"]
+        confirmation_close = confirmation["close_time_ms"]
+        if (not isinstance(level_id, str)
+                or not isinstance(level_tf, str)
+                or level_side not in {"upper", "lower"}
+                or side != ("SHORT" if level_side == "upper" else "LONG")
+                or terms["direction"] != side
+                or terms["level_breakout_direction"] != (
+                    "UP" if level_side == "upper" else "DOWN")
+                or source not in {"swing_zone", "pattern_boundary"}
+                or (source == "swing_zone" and pattern is not None)
+                or (source == "pattern_boundary" and (
+                    not isinstance(pattern, str) or not pattern))
+                or terms["source_timeframe"] != entry_timeframe
+                or confirmation["timeframe"] != entry_timeframe
+                or any(type(t) is not int for t in
+                       (breakout_close, confirmation_open, confirmation_close))
+                or not 0 < breakout_close <= confirmation_open < confirmation_close <= opened_at_ms
+                or confirmation_close - confirmation_open != timeframe_ms(entry_timeframe)
+                or terms["breakout_time_ms"] != confirmation_open):
+            return None
+        breakout_open = breakout_close - timeframe_ms(level_tf)
+        if breakout_open < 0:
+            return None
+        archive_id = "mirror-origin:" + mirror_source_token(
+            symbol, level_tf, level_id, "breakout", breakout_open,
+        )
+        original = _verified_archive_geometry(
+            candidate_id=archive_id, symbol=symbol, timeframe=level_tf,
+            pattern=pattern or "MIRROR", opened_at_ms=opened_at_ms,
+            signal_time_ms=breakout_close,
+            linkage_basis="EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE",
+        )
+        if original is None:
+            return None
+        frozen = original["snapshot"]
+        if (frozen["bars"][-1]["open_time_ms"] != breakout_open
+                or frozen.get("mirror_origin") != {
+                    "level_id": level_id, "source": source, "pattern": pattern,
+                    "retest_confirmed": False,
+                }):
+            return None
+        boundaries = [line for line in frozen["boundaries"]
+                      if line["boundary_id"] == level_id]
+        if len(boundaries) != 1 or boundaries[0]["kind"] not in {"ray", "horizontal-ray"}:
+            return None
+        anchors = [(a["bar_open_time_ms"], a["price"])
+                   for a in boundaries[0]["anchors"]]
+        if (source == "swing_zone" and boundaries[0]["kind"] != "horizontal-ray"
+                or level_identity(symbol=symbol, timeframe=level_tf,
+                                  source=source, pattern=pattern, side=level_side,
+                                  anchors=anchors) != level_id):
+            return None
+        return original
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError, IndexError):
+        return None
+
+
 def _exact_candidate_proof(snapshot, projection, d2_context):
     """Independent observational archive proof, never a D2 setup or decisions.
 
