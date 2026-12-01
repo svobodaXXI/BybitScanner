@@ -171,7 +171,7 @@ describe("Autopilot compact first screen", () => {
   });
 
   it.each([
-    ["swing_zone", null, "Зеркальные уровни", "Смена роли не подтверждена"],
+    ["swing_zone", null, "Горизонтальный зеркальный уровень", "Смена роли не подтверждена"],
     ["pattern_boundary", "Rising Wedge", "Граница паттерна · Rising Wedge", null],
     ["swing_zone", null, null, null],
   ])("shows the backend MIRROR label without guessing from raw %s", async (source, pattern, label, role) => {
