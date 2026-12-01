@@ -1014,6 +1014,7 @@ def deploy_staged_editor_only(
     frontend_expected_index_sha256: str | None = None,
     frontend_publisher=None,
     confirmed_stop_only: bool = False,
+    require_paper_preset: bool = False,
 ) -> str:
     """Single bounded intent: preflight -> canonical STOP -> Gitless switch -> Editor.
 
@@ -1408,6 +1409,16 @@ def deploy_staged_editor_only(
                     target, stage=stage, root=root, manifest=manifest_path,
                     unit_dir=installed_units, uid=trusted_uid,
                 )
+                # A fresh full-PAPER update must not stop a working predecessor
+                # for a preset that the existing START gate will reject. Editor-only
+                # recovery and continuations retain their existing semantics.
+                if require_paper_preset:
+                    try:
+                        preset = _impulse_preset_configuration_blocker(_environment(env_file))
+                    except (OSError, ValueError):
+                        preset = "BLOCKED: PAPER_impulse_preset_configuration_unproven"
+                    if preset is not None:
+                        return preset + "; no STOP or deployment"
                 # Refuse a known old MAIN unit/state blocker before consuming
                 # a fresh canonical STOP intent. The actual quiesce still
                 # reattests after confirmed PAPER shutdown.
@@ -1670,6 +1681,14 @@ def _read_impulse_process_env(pid: int) -> dict[str, str]:
     return result
 
 
+def _impulse_preset_configuration_blocker(env) -> str | None:
+    """Validate the existing two saved opt-ins without reading any process."""
+    expected = tuple(env.get(key, "0") for key in _IMPULSE_PRESET_KEYS)
+    if any(value not in ("0", "1") for value in expected) or expected == ("0", "1"):
+        return "BLOCKED: PAPER_impulse_preset_invalid; no automatic override"
+    return None
+
+
 def _impulse_preset_blocker(env, target: str) -> str | None:
     """Attest the explicitly saved impulse settings on the exact PAPER owner.
 
@@ -1679,9 +1698,10 @@ def _impulse_preset_blocker(env, target: str) -> str | None:
     """
     if not any(key in env for key in _IMPULSE_PRESET_KEYS):
         return None
+    invalid = _impulse_preset_configuration_blocker(env)
+    if invalid is not None:
+        return invalid
     expected = tuple(env.get(key, "0") for key in _IMPULSE_PRESET_KEYS)
-    if any(value not in ("0", "1") for value in expected) or expected == ("0", "1"):
-        return "BLOCKED: PAPER_impulse_preset_invalid; no automatic override"
     from tools.flat_paper_recovery_transition import (
         FlatRecoveryBlocked, _service_pid, _process_start_token,
         _has_exact_local_listener,
@@ -3875,6 +3895,7 @@ def main(argv=None) -> int:
             frontend_bundle=args.frontend_bundle,
             frontend_expected_index_sha256=args.frontend_current_index_sha256,
             confirmed_stop_only=args.continue_confirmed_stop_only,
+            require_paper_preset=args.start_paper_after_editor,
         )
     elif args.resume_installed_editor_only:
         status = resume_installed_release(args.sha, root=REPO, env_file=args.env_file)
