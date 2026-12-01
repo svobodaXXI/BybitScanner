@@ -178,12 +178,15 @@ def _frozen_apex_index(signal_snapshot: Mapping[str, Any]) -> float:
 
 
 
-def wedge_monitoring_window(signal_snapshot: Mapping[str, Any]) -> tuple[int, Decimal]:
+def wedge_monitoring_window(
+    signal_snapshot: Mapping[str, Any], *, after_geometry_index: int | None = None,
+) -> tuple[int, Decimal]:
     """Frozen START + 2*(APEX-START), projected once into Robot M1.
 
     Derive both coordinates from the native Scanner geometry. Legacy
     robot_geometry may still contain START in native source units.
-    This is observation context, not entry permission.
+    This is observation context, not entry permission. An optional continuation
+    cursor must come from the caller's durable, snapshot-bound pending replay.
     """
     if not isinstance(signal_snapshot, Mapping) or signal_snapshot.get("pattern") not in (
         "Falling Wedge", "Rising Wedge",
@@ -226,7 +229,14 @@ def wedge_monitoring_window(signal_snapshot: Mapping[str, Any]) -> tuple[int, De
 
     native_x2 = 2 * Decimal(str(apex.get("index"))) - Decimal(str(start))
     anchor = Decimal(current)
-    return current + minutes - 1, anchor + (native_x2 - anchor) * minutes
+    source_end = current + minutes - 1
+    horizon = anchor + (native_x2 - anchor) * minutes
+    if after_geometry_index is not None:
+        if (type(after_geometry_index) is not int
+                or not source_end <= after_geometry_index <= horizon):
+            raise ScannerGeometryCursorError("X2 continuation cursor is invalid")
+        return after_geometry_index, horizon
+    return source_end, horizon
 
 
 def wedge_monitoring_x2_index(signal_snapshot: Mapping[str, Any]) -> Decimal:
@@ -393,6 +403,7 @@ def load_scanner_catchup_closed_candles(
     *,
     candle_loader=None,
     wedge_monitoring_only: bool = False,
+    after_geometry_index: int | None = None,
 ) -> tuple[dict[str, object], ...]:
     """Return authoritative closed M1 evidence for entry catch-up or observation.
 
@@ -422,11 +433,16 @@ def load_scanner_catchup_closed_candles(
     anchor_index, source_time = _anchor_values(signal_snapshot)
     apex_index = _frozen_apex_index(signal_snapshot)
     if wedge_monitoring_only:
-        source_end, horizon = wedge_monitoring_window(signal_snapshot)
+        replay_start, horizon = wedge_monitoring_window(
+            signal_snapshot, after_geometry_index=after_geometry_index,
+        )
         wedge_monitoring_target(signal_snapshot)
         # Native source timestamp is the first M1 constituent, not its close.
-        source_time += (source_end - anchor_index) * ONE_MINUTE_MS
-        anchor_index = source_end
+        # Resume at the last proven observation when supplied.
+        source_time += (replay_start - anchor_index) * ONE_MINUTE_MS
+        anchor_index = replay_start
+    elif after_geometry_index is not None:
+        raise ScannerGeometryCursorError("X2 continuation is observation-only")
 
     if candle_loader is None:
         from analyzer.candles import load_candles
@@ -455,9 +471,8 @@ def load_scanner_catchup_closed_candles(
     if wedge_monitoring_only:
         if latest_geometry_index < anchor_index:
             raise ScannerGeometryCursorError("X2 source candle is not proven closed")
-        if Decimal(latest_geometry_index) > horizon:
-            # Time expiry is proven, but an earlier potential touch is unknown.
-            return (latest_candle,)
+        # Preserve a complete suffix even beyond X2 to identify a preceding
+        # potential touch. A missing suffix can prove only time expiry.
     elif latest_geometry_index >= apex_index:
         return (latest_candle,)
     if latest_time == source_time:
@@ -475,8 +490,12 @@ def load_scanner_catchup_closed_candles(
             rows.append(row)
             times.append(time_ms)
 
-    expected_times = list(range(source_time + ONE_MINUTE_MS, latest_time + 1, ONE_MINUTE_MS))
-    if times != expected_times:
+    expected_count = (latest_time - source_time) // ONE_MINUTE_MS
+    if (len(times) != expected_count
+            or any(t != source_time + i * ONE_MINUTE_MS
+                   for i, t in enumerate(times, start=1))):
+        if wedge_monitoring_only and Decimal(latest_geometry_index) > horizon:
+            return (latest_candle,)
         raise ScannerGeometryCursorError(
             "catch-up closed candle range is incomplete or non-contiguous"
         )
