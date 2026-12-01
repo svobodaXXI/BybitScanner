@@ -45,6 +45,7 @@ from .evaluation import (
 )
 
 from .touches import _atr_series
+from .pair_metrics import _triangle_impulse_leg
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
@@ -313,6 +314,21 @@ def _uses_recovered_start(upper_line, lower_line, global_keys, local_keys):
     )
 
 
+def _recovered_impulse_valid(upper_line, lower_line, highs, lows):
+    # A recovered local pivot is not evidence of a significant terminal
+    # impulse by itself. Reuse the established TRI-START coarse-leg rule
+    # for newly admitted starts only; leave legacy wedge pairs unchanged.
+    upper, lower = _line_anchor_key(upper_line), _line_anchor_key(lower_line)
+    if upper is None or lower is None or upper[0] == lower[0]:
+        return False
+    if upper[0] < lower[0]:
+        side, a, b, same, opposite = "high", upper, lower, highs, lows
+    else:
+        side, a, b, same, opposite = "low", lower, upper, lows, highs
+    _, valid = _triangle_impulse_leg(side, a[0], a[1], b[1], same, opposite)
+    return valid
+
+
 def analyze_geometry(
     highs,
     lows,
@@ -492,6 +508,16 @@ def analyze_geometry(
                 continue
             pair_highs, pair_lows = (local_highs, local_lows) if uses_recovery else (highs, lows)
             if uses_recovery:
+                # The two-contact wedge-hull exception requires a regular
+                # counterpart and existing episode witness. Do not combine
+                # two independent recovery exceptions.
+                if any(c.get("wedge_hull_support")
+                       for c in (upper_candidate, lower_candidate)):
+                    continue
+                if not _recovered_impulse_valid(
+                    upper_candidate["line"], lower_candidate["line"], pair_highs, pair_lows
+                ):
+                    continue
                 us, ls = upper_candidate["line"]["slope"], lower_candidate["line"]["slope"]
                 if not ((us > 0 and ls > 0) or (us < 0 and ls < 0) or (us < 0 < ls)):
                     continue
@@ -542,6 +568,12 @@ def analyze_geometry(
 
             if geometry is None:
                 continue
+
+            # Carry the origin of the additional pair into cached/replayed
+            # evaluations, so recovery cannot be reclassified as stale
+            # legacy geometry merely because its generating lines are absent.
+            if uses_recovery:
+                geometry.pair_metrics["recovered_structural_start"] = True
 
             #
             # 3b. Triangle-only lines never form any other family.
@@ -649,7 +681,7 @@ def analyze_geometry(
             # A newly recovered two-contact edge is a fresh formation
             # alternative only. Do not introduce new stale diagnostics into
             # the legacy fallback pool (INJ frozen control).
-            if (uses_recovery or pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick")) and not _is_candidate_fresh(
+            if (pair_metrics.get("recovered_structural_start") or pair_metrics.get("wedge_hull_support") or pair_metrics.get("triangle_closed_wick")) and not _is_candidate_fresh(
                     geometry, freshness_predicate):
                 continue
 
