@@ -5930,6 +5930,23 @@ class SQLiteStore:
         ).fetchone()
         return int(row["attempt_index"]) if row is not None else None
 
+    def get_robot_reentry_attempt_risk(
+        self, account: TradingAccountId, candidate_id: str,
+    ) -> Decimal | None:
+        """Read the exact existing attempt reservation; never grant a new budget."""
+        self._assert_owner()
+        row = self._connection.execute(
+            "SELECT reserved_risk_usdt FROM robot_reentry_attempts "
+            "WHERE trading_account_id=? AND candidate_id=?",
+            (account.value, candidate_id),
+        ).fetchone()
+        if row is None:
+            return None
+        amount = Decimal(row["reserved_risk_usdt"])
+        if not amount.is_finite() or amount <= 0:
+            raise PersistenceError("invalid existing reentry risk reservation")
+        return amount
+
     def load_robot_reentry_campaign_trades(
         self, account: TradingAccountId, candidate_id: str,
     ) -> tuple[RobotTradeRecord, ...]:
