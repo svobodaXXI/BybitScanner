@@ -441,6 +441,12 @@ def scanner_candidate_admission_error(candidate: Mapping[str, Any]) -> str | Non
     # admit a *new* standalone double-extremum trade from that source.
     if str(snapshot.get("pattern", "")).strip() in robot_l_shape.DOUBLE_PATTERNS:
         return "Double Top/Bottom is auxiliary-only, not a Robot entry strategy"
+    if snapshot.get("pattern") == "Triangle Compression":
+        from pattern_robot_integration import is_robot_executable_signal
+        if (snapshot.get("symbol") != candidate.get("symbol")
+                or not is_robot_executable_signal(snapshot, timeframe=str(candidate.get("timeframe", "")))):
+            return "Scanner Triangle requires proven M5 Robot targeting handoff"
+        return None
     is_l_shape = robot_l_shape.is_l_shape_snapshot(snapshot)
     if not is_l_shape and not is_supported_pattern(snapshot.get("pattern")):
         return "Scanner candidate pattern is not supported by Robot"
@@ -546,6 +552,9 @@ def admit_robot_candidate(
             and snapshot_sha256 != expected_snapshot_sha256):
         raise RobotAdmissionRejected("Robot candidate immutable snapshot changed")
     is_l_shape = robot_l_shape.is_l_shape_snapshot(snapshot)
+    is_triangle = snapshot.get("pattern") == "Triangle Compression"
+    if is_triangle and reentry is not None:
+        raise RobotAdmissionRejected("Triangle direction and campaign require actual impulse")
 
     resolved_database_path = (
         Path(database_path) if database_path is not None else DEFAULT_DATABASE_PATH
@@ -601,6 +610,19 @@ def admit_robot_candidate(
                         "Robot symbol already has an active exposure owner: " + ",".join(owners)
                     )
 
+                triangle_state = None
+                if is_triangle:
+                    from robot_state_machine import initialize_triangle_from_m5, triangle_snapshot_live_at, RobotStateMachineError
+                    try:
+                        if not triangle_snapshot_live_at(snapshot, now):
+                            raise RobotAdmissionRejected("Triangle apex reached")
+                        triangle_state, _ = initialize_triangle_from_m5({
+                            "status": "APPROVED", "signal_snapshot": snapshot,
+                        })
+                    except RobotStateMachineError as error:
+                        raise RobotAdmissionRejected("Triangle targeting is unproven") from error
+                    if store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, symbol):
+                        raise RobotAdmissionRejected("Triangle symbol already has active candidate")
                 record, created = store.create_robot_candidate(
                     candidate_id=candidate_id,
                     trading_account_id=PAPER_ACCOUNT_ID,
@@ -610,6 +632,11 @@ def admit_robot_candidate(
                     approved_at_ms=now,
                     updated_at_ms=now,
                 )
+                if created and triangle_state is not None:
+                    record = store.save_robot_candidate_state(
+                        candidate_id, status="APPROVED", robot_state=triangle_state,
+                        expected_revision=record.state_revision, updated_at_ms=now,
+                    )
                 if created and is_l_shape:
                     state, _event = robot_l_shape.initialize_state({
                         "candidate_id": candidate_id,
