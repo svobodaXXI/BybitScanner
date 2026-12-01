@@ -227,3 +227,65 @@ def test_fresh_main_snapshot_allows_independent_manual_capability(setup):
     assert trader.can_trade(ACCOUNT) is True
     accounts.stored.environment = "TESTNET"
     assert trader.can_trade(ACCOUNT) is False
+
+
+def test_protected_main_policy_persists_across_loads_and_preserves_disable(tmp_path, monkeypatch):
+    import json
+    import os
+    from terminal.application.manual_main_policy import load_manual_main_policy
+
+    path = tmp_path / "manual-main-policy.json"
+    monkeypatch.setenv("BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED", "1")
+    monkeypatch.setenv("BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT", "100")
+    assert load_manual_main_policy(path, uid=os.geteuid()) == (False, Decimal("0"))
+    for enabled in (True, False):
+        path.write_text(json.dumps({"version": 1, "enabled": enabled, "max_order_usdt": "100.25"}))
+        path.chmod(0o644)
+        for _ in range(2):
+            assert load_manual_main_policy(path, uid=os.geteuid()) == (enabled, Decimal("100.25"))
+    path.unlink()
+    assert load_manual_main_policy(path, uid=os.geteuid()) == (False, Decimal("0"))
+
+
+@pytest.mark.parametrize("payload", [
+    '{"version":1,"enabled":true,"max_order_usdt":"0"}',
+    '{"version":1,"enabled":true,"max_order_usdt":"NaN"}',
+    '{"version":1,"enabled":true,"max_order_usdt":"Infinity"}',
+    '{"version":1,"enabled":true,"max_order_usdt":100}',
+    '{"version":1,"enabled":"true","max_order_usdt":"100"}',
+    '{"version":1,"enabled":false,"enabled":true,"max_order_usdt":"100"}',
+    '{"version":2,"enabled":true,"max_order_usdt":"100"}',
+    '{"version":1,"enabled":true,"max_order_usdt":"100","paper":true}',
+    '{',
+])
+def test_main_policy_rejects_malformed_authority(tmp_path, payload):
+    import os
+    from terminal.application.manual_main_policy import ManualMainPolicyError, load_manual_main_policy
+    path = tmp_path / "manual-main-policy.json"
+    path.write_text(payload)
+    path.chmod(0o644)
+    with pytest.raises(ManualMainPolicyError):
+        load_manual_main_policy(path, uid=os.geteuid())
+
+
+def test_main_policy_rejects_untrusted_file_and_directory(tmp_path):
+    import os
+    from terminal.application.manual_main_policy import ManualMainPolicyError, load_manual_main_policy
+    path = tmp_path / "manual-main-policy.json"
+    path.write_text('{"version":1,"enabled":true,"max_order_usdt":"100"}')
+    path.chmod(0o666)
+    with pytest.raises(ManualMainPolicyError, match="main_policy_file_untrusted"):
+        load_manual_main_policy(path, uid=os.geteuid())
+    path.chmod(0o644)
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    with pytest.raises(ManualMainPolicyError):
+        load_manual_main_policy(link, uid=os.geteuid())
+    with pytest.raises(ManualMainPolicyError):
+        load_manual_main_policy(path, uid=os.geteuid() + 1)
+    tmp_path.chmod(0o777)
+    try:
+        with pytest.raises(ManualMainPolicyError, match="main_policy_directory_untrusted"):
+            load_manual_main_policy(path, uid=os.geteuid())
+    finally:
+        tmp_path.chmod(0o700)
