@@ -289,3 +289,40 @@ def test_main_policy_rejects_untrusted_file_and_directory(tmp_path):
             load_manual_main_policy(path, uid=os.geteuid())
     finally:
         tmp_path.chmod(0o700)
+
+
+def test_main_worker_restarts_from_the_same_protected_policy_without_orders(tmp_path, monkeypatch):
+    import json
+    import os
+    from terminal.application.manual_main_policy import load_manual_main_policy, manual_main_policy_revision
+    from terminal.runtime import manual_main_read_server as server
+
+    path = tmp_path / "policy.json"
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("BYBITSCANNER_MAIN_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("BYBITSCANNER_PAPER_DB", raising=False)
+    monkeypatch.setattr(server, "load_manual_main_policy",
+                        lambda: load_manual_main_policy(path, uid=os.geteuid()))
+    monkeypatch.setattr(server, "create_main_credential_store", lambda *_args: None)
+    monkeypatch.setattr(server, "LiveAccountProjectionStore", lambda *_args, **_kw: None)
+    monkeypatch.setattr(server, "ModeAccountPreferenceStore", lambda *_args: None)
+    monkeypatch.setattr(server, "ManualMainAccounts",
+                        lambda *_args, **_kw: SimpleNamespace(close=lambda: None))
+    observed = []
+
+    def serve(_accounts, *, trader, policy_revision):
+        observed.append((bool(trader and trader.enabled), policy_revision))
+
+    monkeypatch.setattr(server, "serve", serve)
+    server.main()
+    assert observed[-1] == (False, manual_main_policy_revision((False, Decimal("0"))))
+    assert not (tmp_path / "main.actions.sqlite3").exists()
+    for enabled in (True, True, False):
+        path.write_text(json.dumps({"version": 1, "enabled": enabled, "max_order_usdt": "100"}))
+        path.chmod(0o644)
+        server.main()
+        assert observed[-1] == (enabled, manual_main_policy_revision((enabled, Decimal("100"))))
+    assert (tmp_path / "main.actions.sqlite3").exists()
+    path.write_text("invalid policy")
+    server.main()
+    assert observed[-1] == (False, None)
