@@ -114,7 +114,7 @@ type Gesture =
   | null;
 
 export function ChartPanel({
-  candles,
+  candles: baseCandles,
   tickSize,
   symbol = "BTCUSDT",
   timeframe = "5m",
@@ -171,6 +171,7 @@ export function ChartPanel({
   onSubmitOwnerSignal,
   retrospectiveContext = null,
   onExtendEditorHistory,
+  onLoadPrecedingHistory,
   onEditorNavigate,
   onShowCurrentEditorChart,
   ownerChartMode = false,
@@ -238,7 +239,8 @@ export function ChartPanel({
     Promise<{ reviewId: string; label: GeometryReviewDraft["label"] }>;
   onSubmitOwnerSignal?: (proposal: OwnerSignalDraft) => Promise<{ proposalId: string; decision: string; reason: string }>;
   retrospectiveContext?: { asOfMs: number; barsSha256: string } | null;
-  onExtendEditorHistory?: () => Promise<void>;
+  onExtendEditorHistory?: (precedingCount?: number) => Promise<void>;
+  onLoadPrecedingHistory?: (beforeMs?: number) => Promise<{ fromMs: number; barsSha256: string; candles: Candle[] }>;
   onEditorNavigate?: (mode: "TERMINAL" | "AUTOPILOT") => void;
   onShowCurrentEditorChart?: () => void;
   ownerChartMode?: boolean;
@@ -265,6 +267,7 @@ export function ChartPanel({
   const followLatestRef = useRef(true);
   const initialSourceFrameApplied = useRef(false);
   const previousEditorBars = useRef<number | null>(null);
+  const previousPrecedingCount = useRef(0);
   const panBatcherRef = useRef<ReturnType<typeof createFrameBatcher> | null>(null);
   const [renderTick, setRenderTick] = useState(0),
     [tool, setTool] = useState<DrawingTool>(ownerChartMode ? "crosshair" : "select"),
@@ -274,7 +277,15 @@ export function ChartPanel({
     [confirmAllPendingOpen, setConfirmAllPendingOpen] = useState(false),
     [dismissAllPendingOpen, setDismissAllPendingOpen] = useState(false);
   const [newSignalMode, setNewSignalMode] = useState(ownerChartMode);
-  const storageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}`;
+  // A separate expanded view for owner proposals, not a rewrite of the
+  // original review's candle indices, persisted evidence or drawing history.
+  const [preceding, setPreceding] = useState<{ fromMs: number; barsSha256: string; candles: Candle[] } | null>(null);
+  const precedingCount = newSignalMode ? preceding?.candles.length ?? 0 : 0;
+  const candles = useMemo(() => newSignalMode && preceding
+    ? [...preceding.candles, ...baseCandles] : baseCandles,
+    [newSignalMode, preceding, baseCandles]);
+  const [precedingStatus, setPrecedingStatus] = useState("");
+  const storageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}${newSignalMode && preceding ? `:preceding-${preceding.fromMs}-${preceding.barsSha256}` : ""}`;
   const historyRef = useRef(
     new DrawingHistory(
       (() => {
@@ -443,8 +454,37 @@ export function ChartPanel({
     chart.priceScale("right").setAutoScale(true);
   };
 
+  const loadPrecedingHistory = async () => {
+    if (!newSignalMode || !onLoadPrecedingHistory || extensionPending || reviewPending || proposalPending) return;
+    if (selectedId && !drawings.some((drawing) => drawing.id === selectedId)) {
+      setPrecedingStatus("Завершите текущую разметку перед загрузкой свечей");
+      return;
+    }
+    setExtensionPending(true);
+    setPrecedingStatus("Загружаются предшествующие свечи…");
+    try {
+      const next = await onLoadPrecedingHistory(preceding?.fromMs);
+      const old = preceding?.candles ?? [];
+      const added = next.candles.length - old.length;
+      if (added <= 0 || next.candles.length + baseCandles.length > 2000 ||
+          old.some((bar, i) => JSON.stringify(bar) !== JSON.stringify(next.candles[added + i])))
+        throw new Error("Предшествующая история изменилась; разметка сохранена");
+      setDrawings(proposalHistoryRef.current.prependCandles(added));
+      setSelectedId(null);
+      gesture.current = null;
+      panBatcherRef.current?.cancel();
+      setPreceding(next);
+      setPrecedingStatus("Предшествующие свечи добавлены: " + added);
+      setProposalStatus("");
+    } catch (error) {
+      setPrecedingStatus("Не удалось загрузить свечи: " + (error instanceof Error ? error.message : "ошибка"));
+    } finally {
+      setExtensionPending(false);
+    }
+  };
+
   const switchSignalDrawingMode = () => {
-    if (reviewPending || proposalPending) return;
+    if (reviewPending || proposalPending || extensionPending) return;
     if (newSignalMode) {
       proposalHistoryRef.current = historyRef.current;
       historyRef.current = correctionHistoryRef.current;
@@ -455,7 +495,7 @@ export function ChartPanel({
       correctionHistoryRef.current = historyRef.current;
       // Restore the owner's separate new-signal draft only from this exact
       // source signal, never from the original Scanner correction cache.
-      if (proposalHistoryRef.current.current.length === 0) {
+      if (proposalHistoryRef.current.current.length === 0 && !preceding) {
         try {
           const key = `bybitscanner:new-signal-drawings:v1:${symbol}:${timeframe}:${signalIdentity}`;
           const cached = deserializeDrawings(globalThis.localStorage?.getItem(key) ?? null);
@@ -482,12 +522,12 @@ export function ChartPanel({
     setClearConfirmationOpen(false);
   };
   const submitOwnerProposal = async () => {
-    if (!newSignalMode || proposalPending || reviewPending ||
+    if (!newSignalMode || proposalPending || reviewPending || extensionPending ||
         (onSubmitOwnerChart ? !proposalPattern || !proposalDirection || (proposalPattern === "Wedge" && !proposalWedgeSubtype)
           : !onSubmitOwnerSignal || !signalIdentity || !snapshotRevision || !barsSha256 || !proposalDirection || proposalPattern !== "Wedge"))
       return;
     try {
-      const content = JSON.stringify({ drawings, proposalPattern, proposalDirection, proposalWedgeSubtype, proposalNote, retrospectiveContext });
+      const content = JSON.stringify({ drawings, proposalPattern, proposalDirection, proposalWedgeSubtype, proposalNote, retrospectiveContext, preceding: preceding ? { fromMs: preceding.fromMs, barsSha256: preceding.barsSha256 } : null });
       if (proposalToken.current?.content !== content) {
         proposalToken.current = {
           content,
@@ -512,6 +552,7 @@ export function ChartPanel({
             note: proposalNote.trim(), idempotencyKey: proposalToken.current.key,
             contextAsOfMs: retrospectiveContext?.asOfMs,
             contextBarsSha256: retrospectiveContext?.barsSha256,
+            precedingContext: preceding,
           }));
       if (onSubmitOwnerChart) {
         setProposalStatus(
@@ -661,7 +702,9 @@ export function ChartPanel({
     );
     const previousCount = previousEditorBars.current;
     previousEditorBars.current = candles.length;
-    if (editorMode && signalIdentity && !initialSourceFrameApplied.current) {
+    const prefixChanged = previousPrecedingCount.current !== precedingCount;
+    previousPrecedingCount.current = precedingCount;
+    if (editorMode && signalIdentity && (!initialSourceFrameApplied.current || prefixChanged)) {
       const sourceRange = initialSourceGeometryRange(referenceDrawings, candles.length);
       if (sourceRange) {
         timeScale.setVisibleLogicalRange(sourceRange);
@@ -671,7 +714,7 @@ export function ChartPanel({
     }
     // An explicit "Add later candles" action should reveal the newly closed
     // market context instead of silently leaving it far right off-screen.
-    if (editorMode && previousCount !== null && candles.length > previousCount &&
+    if (editorMode && !prefixChanged && previousCount !== null && candles.length > previousCount &&
         initialSourceFrameApplied.current) {
       const range = timeScale.getVisibleLogicalRange();
       const span = range ? Math.max(25, range.to - range.from) : 70;
@@ -679,7 +722,7 @@ export function ChartPanel({
       timeScale.setVisibleLogicalRange({ from: to - span, to });
     }
     setRenderTick((v) => v + 1);
-  }, [candles, editorMode, signalIdentity, referenceDrawings]);
+  }, [candles, editorMode, signalIdentity, referenceDrawings, precedingCount]);
   useEffect(() => {
     const priceFormat = tickSize === null ? null : chartPriceFormat(tickSize);
     if (priceFormat) seriesRef.current?.applyOptions({ priceFormat });
@@ -1197,7 +1240,7 @@ export function ChartPanel({
                 <button type="button"
                   className={proposalStatus.startsWith("Не удалось сохранить:") ? "editor-owner-signal-save-error" :
                     proposalStatus.startsWith("Пример ") ? "editor-owner-signal-save-success" : undefined}
-                  disabled={proposalPending || (onSubmitOwnerChart
+                  disabled={proposalPending || extensionPending || (onSubmitOwnerChart
                     ? !proposalPattern || !proposalDirection || (proposalPattern === "Wedge" && !proposalWedgeSubtype)
                     : !onSubmitOwnerSignal || !proposalDirection || proposalPattern !== "Wedge")}
                   title={proposalStatus || undefined}
@@ -1213,7 +1256,7 @@ export function ChartPanel({
                   </output>
                 )}
                 {!ownerChartMode && <button type="button" className="editor-return-to-correction"
-                  disabled={proposalPending || reviewPending} onClick={switchSignalDrawingMode}>
+                  disabled={proposalPending || reviewPending || extensionPending} onClick={switchSignalDrawingMode}>
                   <span aria-hidden="true">←</span> Вернуться к исправлению
                 </button>}
               </>
@@ -1268,12 +1311,15 @@ export function ChartPanel({
               <div className="editor-bottom-actions">
                 <button type="button" disabled={candles.length < 2}
                   onClick={showFrozenHistory}>Вся сохранённая история</button>
+                {newSignalMode && onLoadPrecedingHistory && <button type="button"
+                  disabled={extensionPending || proposalPending || reviewPending}
+                  onClick={() => void loadPrecedingHistory()}>Показать предыдущие свечи</button>}
                 <button type="button" disabled={extensionPending || reviewPending || proposalPending || !onExtendEditorHistory}
                   onClick={() => {
                     if (!onExtendEditorHistory || extensionPending || reviewPending || proposalPending) return;
                     setExtensionPending(true);
                     setExtensionStatus("Загружаются следующие закрытые свечи…");
-                    void onExtendEditorHistory()
+                    void onExtendEditorHistory(preceding?.candles.length ?? 0)
                       .then(() => setExtensionStatus("Поздние свечи добавлены"))
                       .catch((error) => setExtensionStatus(
                         `Не удалось получить поздние свечи: ${error instanceof Error ? error.message : "ошибка"}`,
@@ -1287,6 +1333,7 @@ export function ChartPanel({
                   onClick={() => onShowCurrentEditorChart?.()}>
                   Актуальный график
                 </button>
+                {newSignalMode && precedingStatus && <output role="status" aria-live="polite">{precedingStatus}</output>}
                 {!newSignalMode && <button type="button" disabled={extensionPending || reviewPending || proposalPending}
                   aria-pressed={false} onClick={switchSignalDrawingMode}>
                   Создать новый сигнал
@@ -1404,6 +1451,7 @@ export function ChartPanel({
           </svg>
         ) : null}
         <DrawingOverlay
+          key={precedingCount}
           drawings={drawings}
           referenceDrawings={editorMode && newSignalMode ? [] : referenceDrawings}
           selectedId={selectedId}
