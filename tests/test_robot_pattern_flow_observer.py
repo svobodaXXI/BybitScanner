@@ -971,6 +971,59 @@ class ObserverTests(unittest.TestCase):
                     record, results[0], book, ready_version=2,
                     tick_size=Decimal("0.01"), now_ms=now)
                 self.assertEqual(frozen_quote, plan)
+                # Real canonical SQLite Admission: no candle-derived side,
+                # no standalone transaction, reservation only at valid impulse.
+                from terminal.application.robot_admission import (
+                    reserve_triangle_first_impulse, RobotAdmissionRejected,
+                )
+                from terminal.persistence.sqlite_store import SQLiteStore
+                from terminal.domain.models import TradingAccountId
+                account = TradingAccountId("paper")
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = SQLiteStore.open(Path(tmp) / "paper.sqlite3")
+                    try:
+                        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+                        runtime = store.update_robot_runtime_state(
+                            account, mode="ROBOT_RUNNING", recovery_status="READY",
+                            reason=None, expected_version=runtime.version, updated_at_ms=2)
+                        stored, _ = store.create_robot_candidate(
+                            candidate_id=record.candidate_id, trading_account_id=account,
+                            symbol=Symbol(record.symbol.value), status="APPROVED",
+                            signal_snapshot=record.signal_snapshot,
+                            approved_at_ms=record.approved_at_ms, updated_at_ms=record.updated_at_ms)
+                        stored = store.save_robot_candidate_state(
+                            stored.candidate_id, status="APPROVED", robot_state=record.robot_state,
+                            expected_revision=stored.state_revision, updated_at_ms=record.updated_at_ms)
+                        proof = replace(results[0], state_revision=stored.state_revision,
+                                        snapshot_sha256=stored.snapshot_sha256)
+                        def reserve(epoch=runtime.version, source=proof, coverage=True):
+                            return reserve_triangle_first_impulse(
+                                store, candidate_id=stored.candidate_id,
+                                expected_revision=stored.state_revision, expected_ready_version=epoch,
+                                get_pinned_receipt=lambda _: source, get_book=lambda _: book,
+                                coverage_ready=lambda _: coverage, tick_size=Decimal("0.01"),
+                                clock_ms=lambda: now)
+                        with self.assertRaises(RobotAdmissionRejected):
+                            reserve()
+                        with store.robot_admission_transaction():
+                            self.assertIsNone(reserve(epoch=runtime.version+1))
+                            self.assertIsNone(reserve(source=None))
+                            self.assertIsNone(reserve(coverage=False))
+                            self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                        # Force transaction rollback: no independent reservation
+                        # can survive a failed intent/order commit.
+                        with self.assertRaisesRegex(RuntimeError, "abort owner commit"):
+                            with store.robot_admission_transaction():
+                                selected = reserve()
+                                self.assertIsNotNone(selected)
+                                self.assertEqual(selected[2].direction, "LONG")
+                                self.assertEqual(store.get_robot_reentry_attempt_index(account, stored.candidate_id), 1)
+                                self.assertIsNotNone(store.get_robot_reentry_attempt_risk(account, stored.candidate_id))
+                                self.assertIsNone(reserve())
+                                raise RuntimeError("abort owner commit")
+                        self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                    finally:
+                        store.close()
                 committed = deepcopy(record)
                 committed.state_revision += 1
                 committed.updated_at_ms = now
