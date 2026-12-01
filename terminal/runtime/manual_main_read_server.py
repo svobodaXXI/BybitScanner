@@ -302,14 +302,14 @@ def main() -> None:
     )
     policy_revision = None
     try:
-        enabled, ceiling = load_manual_main_policy()
-        policy_revision = manual_main_policy_revision((enabled, ceiling))
+        enabled = load_manual_main_policy()
+        policy_revision = manual_main_policy_revision(enabled)
     except ManualMainPolicyError:
         # Keep account reads available, but never inherit trading authority.
         _LOG.error("MAIN_POLICY_INVALID: manual execution disabled")
-        enabled, ceiling = False, 0
-    ledger = ManualMainTradeLedger(state_dir / "main.actions.sqlite3") if enabled and ceiling > 0 else None
-    trader = ManualMainTrader(accounts, ledger, enabled=enabled, max_notional=ceiling) if ledger else None
+        enabled = False
+    ledger = ManualMainTradeLedger(state_dir / "main.actions.sqlite3") if enabled else None
+    trader = ManualMainTrader(accounts, ledger, enabled=enabled) if ledger else None
     try:
         serve(accounts, trader=trader, policy_revision=policy_revision)
     finally:

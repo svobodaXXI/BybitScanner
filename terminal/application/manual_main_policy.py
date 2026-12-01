@@ -9,14 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import stat
-from decimal import Decimal
 from pathlib import Path
 
 POLICY_PATH = Path("/etc/bybitscanner/manual-main-policy.json")
-_DISABLED = (False, Decimal("0"))
-_CAP = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
+_DISABLED = False
 
 
 class ManualMainPolicyError(ValueError):
@@ -32,7 +29,7 @@ def _unique_object(pairs):
     return result
 
 
-def load_manual_main_policy(path: Path | None = None, *, uid: int = 0) -> tuple[bool, Decimal]:
+def load_manual_main_policy(path: Path | None = None, *, uid: int = 0) -> bool:
     """Read one bounded, root-owned policy without following symbolic links.
 
     The canonical path is outside /opt/BybitScanner and the writable MAIN
@@ -68,7 +65,7 @@ def load_manual_main_policy(path: Path | None = None, *, uid: int = 0) -> tuple[
     return parse_manual_main_policy(raw)
 
 
-def parse_manual_main_policy(raw: bytes) -> tuple[bool, Decimal]:
+def parse_manual_main_policy(raw: bytes) -> bool:
     """The same strict schema for the protected writer and runtime loader."""
     if len(raw) > 4096:
         raise ManualMainPolicyError("main_policy_size_invalid")
@@ -76,22 +73,22 @@ def parse_manual_main_policy(raw: bytes) -> tuple[bool, Decimal]:
         policy = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ManualMainPolicyError("main_policy_unreadable") from exc
-    if (not isinstance(policy, dict)
-            or set(policy) != {"version", "enabled", "max_order_usdt"}
-            or type(policy["version"]) is not int or policy["version"] != 1
-            or type(policy["enabled"]) is not bool):
+    if (not isinstance(policy, dict) or type(policy.get("version")) is not int
+            or type(policy.get("enabled")) is not bool):
         raise ManualMainPolicyError("main_policy_schema_invalid")
-    cap = policy["max_order_usdt"]
-    if not isinstance(cap, str) or len(cap) > 32 or _CAP.fullmatch(cap) is None:
-        raise ManualMainPolicyError("main_policy_ceiling_invalid")
-    ceiling = Decimal(cap)
-    if policy["enabled"] and ceiling <= 0:
-        raise ManualMainPolicyError("main_policy_ceiling_required")
-    return policy["enabled"], ceiling
+    if policy["version"] == 2 and set(policy) == {"version", "enabled"}:
+        return policy["enabled"]
+    # The previously deployed disabled policy stays disabled on upgrade.
+    # A legacy enabled policy must never silently acquire broader authority.
+    if (policy["version"] == 1 and set(policy) == {"version", "enabled", "max_order_usdt"}
+            and policy["enabled"] is False and isinstance(policy["max_order_usdt"], str)):
+        return False
+    raise ManualMainPolicyError("main_policy_schema_invalid")
 
 
-def manual_main_policy_revision(policy: tuple[bool, Decimal]) -> str:
-    """Compare loaded settings without returning raw configuration in health."""
-    enabled, ceiling = policy
-    value = f"manual-main-policy-v1:{int(enabled)}:{ceiling}"
+def manual_main_policy_revision(policy: bool) -> str:
+    """Compare protected authorization intent, without an order-size setting."""
+    if type(policy) is not bool:
+        raise ManualMainPolicyError("main_policy_schema_invalid")
+    value = f"manual-main-policy-v2:{int(policy)}"
     return hashlib.sha256(value.encode("ascii")).hexdigest()
