@@ -273,6 +273,7 @@ class RobotBreakoutMonitor:
         impulse_fade_paper_enabled: bool = False,
         impulse_early_paper_enabled: bool = False,
         impulse_l_shape_paper_enabled: bool = False,
+        box_impulse_paper_enabled: bool = False,
         get_pattern_flow_evidence: Callable[
             [RobotCandidateRecord], CandidateBoundFlowEvidence | None
         ] | None = None,
@@ -294,6 +295,9 @@ class RobotBreakoutMonitor:
         if type(impulse_l_shape_paper_enabled) is not bool:
             raise ValueError("L-shape impulse PAPER gate must be explicit bool")
         self._impulse_l_shape_paper_enabled = impulse_l_shape_paper_enabled
+        if type(box_impulse_paper_enabled) is not bool:
+            raise ValueError("Box impulse PAPER gate must be explicit bool")
+        self._box_impulse_paper_enabled = box_impulse_paper_enabled
         self._get_pattern_flow_evidence = get_pattern_flow_evidence
         # Optional PRIVATE research audit; no active poll, subscription or order path.
         self._private_box_inspector: Callable[[str], object] | None = None
@@ -1465,6 +1469,33 @@ class RobotBreakoutMonitor:
         self._persist_execution(record, execution)
         return True
 
+    def on_box_impulse_observation(self, record, ready_epoch) -> bool:
+        """One source-triggered step on the existing monitor/owner path.
+
+        The observer calls off-owner; it has no store or order authority.
+        Never queue an expired opportunity behind the normal minute tick.
+        The same idle guard protects this arm-to-commit interval.
+        """
+        if (not self._box_impulse_paper_enabled or self._account_id.value != "paper"
+                or not self._started or self._stop.is_set()
+                or record.trading_account_id != self._account_id
+                or record.status != "APPROVED"
+                or record.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                or (record.robot_state or {}).get("phase") != "BOX_ENTRY_READY"
+                or (record.robot_state or {}).get("execution") not in (None, {})
+                or (record.robot_state or {}).get("mirror_parent_candidate_id") is not None
+                or type(ready_epoch) is not int):
+            return False
+        step = getattr(self._action_executor, "box_impulse_entry", None)
+        if not callable(step) or not self._tick_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._stop.is_set():
+                return False
+            return step(record, ready_epoch) is not None
+        finally:
+            self._tick_lock.release()
+
     def _advance_box_entry_ready(
         self, record: RobotCandidateRecord, *, match_resting_orders: bool = True,
     ) -> bool:
@@ -1524,6 +1555,20 @@ class RobotBreakoutMonitor:
             return self._advance_owned_box_impulse(record)
         source = self._box_source(record, execution)
         catchup = execution.get("box_catchup")
+        if (self._box_impulse_paper_enabled
+                and self._account_id.value == "paper"
+                and record.robot_state.get("mirror_parent_candidate_id") is None
+                and not isinstance(catchup, Mapping)
+                and not self._store().load_box_order_ownership(source.candidate_id)):
+            # An enabled standalone first attempt is exclusively source-
+            # triggered. Missing source never selects the old grid.
+            _, terminal_stop = self._read_admission_gate()
+            if terminal_stop:
+                self._invalidate_pre_entry_candidate(
+                    record, reason="ROBOT_STOPPED before Box impulse entry",
+                )
+                return True
+            return False
         if (
             record.robot_state.get("mirror_parent_candidate_id") is not None
             and self._linked_mirror_parent(record) is None
