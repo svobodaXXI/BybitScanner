@@ -353,6 +353,155 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             transport_generation_proven=True, transition=impact,
         )
 
+    def _catapult_case(self):
+        from dataclasses import replace
+        from robot_protection import WedgeCatapultObservation
+        receipt = self._fade_receipt()
+        receipt = replace(receipt, transition=replace(
+            receipt.transition, sell_wave_accelerating=True, buy_impact_fading=False,
+        ))
+        clock_ms = receipt.closed_at_ms + 5_000
+        candle = {"time_ms": receipt.closed_at_ms - 60_000,
+                  "high": Decimal("64200"), "low": Decimal("64100")}
+        self.runtime._impulse_fade_paper_enabled = True
+        self.runtime._wedge_be_auto_paper_enabled = True
+        # The existing helper's immutable snapshot intentionally contains no
+        # geometry. The pure observation tests cover real frozen boundaries;
+        # here inject only a typed decision, exercise actual owner/executor.
+        def decision(candidate, flow, bar, book, **facts):
+            self.assertEqual(candidate.candidate_id, self.candidate_id)
+            self.assertEqual(facts["remaining_quantity"], self.initial)
+            self.assertEqual(facts["active_stop"], Decimal("64000"))
+            self.assertEqual(facts["active_take"], Decimal("65300"))
+            self.assertEqual(flow, receipt)
+            self.assertEqual(bar, candle)
+            return WedgeCatapultObservation(
+                candidate.candidate_id, candidate.state_revision, flow.closed_at_ms,
+                book.received_at_ms, flow.print_facts_sha256,
+                self.initial, book.bids[0].price.value, Decimal("-1"),
+            )
+        return receipt, clock_ms, candle, decision
+
+    def test_catapult_v26_migration_preserves_historical_trade_and_protection(self):
+        import sqlite3
+        from terminal.persistence.schema import (
+            SCHEMA_STATEMENTS, SCHEMA_V27_MIGRATION_STATEMENTS,
+        )
+        from terminal.persistence.sqlite_store import SQLiteStore
+
+        # Isolated fixture only: construct the exact old schema, populate a
+        # historical closed trade and its dependent protection obligation.
+        with sqlite3.connect(":memory:", isolation_level=None) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            for statement in SCHEMA_STATEMENTS[:-len(SCHEMA_V27_MIGRATION_STATEMENTS)]:
+                conn.execute(statement)
+            conn.execute("PRAGMA user_version=26")
+            conn.execute(
+                "INSERT INTO robot_candidates VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("historical", "paper", "BTCUSDT", "CLOSED", "{}", "a"*64,
+                 "{}", 1, 1000, 4000),
+            )
+            conn.execute(
+                """INSERT INTO robot_trades (
+                    trade_id,trading_account_id,candidate_id,symbol,direction,pattern,
+                    source_timeframe,signal_time_ms,entry_time_ms,entry_path,actual_wv,
+                    average_entry,stop_price,take_price,exit_time_ms,exit_price,exit_reason,
+                    realized_pnl_usdt,realized_pnl_pct,fees_costs_usdt,version,created_at_ms,
+                    updated_at_ms,entry_quantity,entry_position_version
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("historical-trade","paper","historical","BTCUSDT","LONG","Falling Wedge",
+                 "1",1000,2000,"LIMIT","0.8","100","99","104",3000,"99","STOP",
+                 "-4","-1.1","0.4",2,2000,3000,"4",7),
+            )
+            conn.execute(
+                """INSERT INTO paper_protection_obligations (
+                    obligation_id,trade_id,trading_account_id,symbol,protection_version,
+                    winning_leg,trigger_price,observed_exit_price,observed_quantity,
+                    market_event_id,source_received_at_ms,latched_at_ms,order_id,exec_id,
+                    status,version,updated_at_ms
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("historical-obligation","historical-trade","paper","BTCUSDT",1,
+                 "STOP","99","99","4","event",3000,3000,"order","exec","RESOLVED",3,3000),
+            )
+            tables = ("robot_candidates", "robot_trades", "paper_protection_obligations")
+            before = {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables}
+            SQLiteStore._initialize_or_validate_schema(conn)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 27)
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
+            SQLiteStore._initialize_or_validate_schema(conn)
+            self.assertEqual(before, {name: conn.execute("SELECT * FROM " + name).fetchall() for name in tables})
+
+    def test_catapult_real_paper_full_close_exact_fees_and_reason(self):
+        from unittest.mock import patch
+        receipt, clock_ms, candle, decision = self._catapult_case()
+        with patch("time.time", return_value=clock_ms / 1000), patch(
+            "robot_protection.observe_wedge_catapult", side_effect=decision,
+        ):
+            book = _crossing_book(self.symbol.value, bid="64150", ask="64150.5")
+            result = self.runtime._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=candle,
+                book=book, fade_receipt=receipt,
+            )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        trade = self.runtime.store.get_robot_trade(self.trade_id)
+        self.assertEqual(trade.exit_reason, "CATAPULT_FULL")
+        self.assertEqual(self.runtime.store.get_position_projection(self.key).quantity.value, 0)
+        fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
+        self.assertEqual(len(fills), 2)
+        self.assertEqual(fills[-1].quantity.value, self.initial)
+        self.assertEqual(trade.fees_costs_usdt, sum(f.fee for f in fills))
+        self.assertEqual(trade.realized_pnl_usdt,
+                         (fills[-1].price.value - trade.average_entry) * self.initial)
+
+    def test_catapult_unknown_restart_does_not_repeat_and_preserves_stop(self):
+        from unittest.mock import patch
+        from terminal.api.models import CommandResult
+        receipt, clock_ms, candle, decision = self._catapult_case()
+        unknown = CommandResult("catapult-unknown", CommandResultStatus.UNKNOWN,
+                                "mutation_unknown", "unconfirmed", None, True)
+        with patch("time.time", return_value=clock_ms / 1000), patch(
+            "robot_protection.observe_wedge_catapult", side_effect=decision,
+        ), patch.object(self.runtime._robot_api, "full_close", return_value=unknown) as send:
+            book = _crossing_book(self.symbol.value, bid="64150", ask="64150.5")
+            result = self.runtime._robot_wedge_be_auto_step(
+                self.candidate_id, symbol=self.symbol.value, candle=candle,
+                book=book, fade_receipt=receipt,
+            )
+            self.assertEqual(result.status, CommandResultStatus.UNKNOWN)
+            self.assertEqual(send.call_count, 1)
+        intent = self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"]["wedge_catapult_intent"]
+        self.assertEqual(self.runtime.store.get_robot_runtime_state(self.account).recovery_status,
+                         "RECONCILIATION_REQUIRED")
+        self.runtime.close()
+        reopened = _runtime(self.db)
+        self.addCleanup(reopened.close)
+        reopened._wedge_be_auto_paper_enabled = True
+        with patch.object(reopened._robot_api, "full_close", side_effect=AssertionError("no repeat")) as send:
+            result = reopened._robot_catapult_recovery_without_book(self.candidate_id, self.symbol.value)
+            self.assertEqual(result.status, CommandResultStatus.UNKNOWN)
+            self.assertEqual(send.call_count, 0)
+        self.assertEqual(reopened.store.get_robot_candidate(self.candidate_id).robot_state["execution"]["wedge_catapult_intent"], intent)
+        self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
+        self.assertEqual(reopened.store.get_protection_projection(self.key).take_profit, self.fixture_take)
+        self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+        from terminal.api.models import ClientActionId, CloseAllCommandRequest
+        # Continue the simulated clock after the durable UNKNOWN fence.
+        # Returning to real wall time here can predate the synthetic close.
+        with patch("time.time", return_value=(clock_ms + 1000) / 1000), patch.object(
+            reopened._robot_api, "full_close",
+            side_effect=AssertionError("competing Market close"),
+        ) as send:
+            response = reopened.robot_close_all(CloseAllCommandRequest(
+                ClientActionId("catapult-unresolved-close-all"),
+            ))
+            self.assertEqual(send.call_count, 0)
+        self.assertEqual(len(response.results), 1)
+        self.assertEqual(response.results[0].reason_code, "robot_close_work_inflight")
+        self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
+        self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+
     def test_dynamic_fade_uses_same_reduce_only_owner_and_tightens_stop_after_fill(self):
         from unittest.mock import patch
 

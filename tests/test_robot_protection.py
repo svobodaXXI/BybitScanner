@@ -1070,5 +1070,145 @@ class WedgeImpulseFadePartialResearchTests(unittest.TestCase):
                 self.assertIsNone(self.evaluate(host, flow, **args))
 
 
+class WedgeCatapultObservationTests(unittest.TestCase):
+    def case(self, direction="LONG", source_tf="5"):
+        from dataclasses import replace
+        from robot_protection import observe_wedge_catapult
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+
+        host, receipt = WedgeImpulseFadePartialResearchTests.case(direction)
+        host.symbol = Symbol("BTCUSDT")
+        host.trading_account_id = TradingAccountId("paper")
+        receipt = replace(receipt, transition=replace(
+            receipt.transition, buy_wave_accelerating=(direction == "SHORT"),
+            sell_wave_accelerating=(direction == "LONG"),
+        ))
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -0.5, "intercept": 150.5},
+            "lower_line": {"slope": 0.5, "intercept": 49.5},
+            "apex": {"index": 101.5, "valid_intersection": True},
+        }
+        # The fixture has a 5m source, an already projected 1m cursor, and
+        # a frozen boundary near 100. No refit or native-slope reuse.
+        geometry["apex"]["index"] = 110
+        host.signal_snapshot.update({
+            "scanner_source_timeframe": source_tf, "geometry": geometry,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(
+                geometry, source_timeframe=source_tf),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=240_000, timeframe="1"),
+        })
+        def level(price, qty="4"):
+            return PriceLevel(Price(Decimal(price)), Quantity(Decimal(qty)))
+        book = NormalizedOrderBook(
+            symbol=host.symbol, health=BookHealth.READY, received_at_ms=360_150,
+            bids=(level("99.7" if direction == "LONG" else "100.2"),),
+            asks=(level("99.8" if direction == "LONG" else "100.3"),),
+            available_depth=1, source_generation=1, source_sequence=2, source_update_id=3,
+        )
+        candle = {"time_ms": 300_000,
+                  "high": "99.9" if direction == "LONG" else "100.5",
+                  "low": "99.5" if direction == "LONG" else "100.1"}
+        values = dict(first_entry_fill_ms=180_000, average_entry=Decimal("100"),
+                      original_quantity=Decimal("4"), remaining_quantity=Decimal("4"),
+                      total_entry_fees=Decimal("0.24"), exit_fee_rate=Decimal("0.0006"),
+                      active_stop=Decimal("99" if direction == "LONG" else "101"),
+                      active_take=Decimal("104" if direction == "LONG" else "96"),
+                      observed_at_ms=360_200, max_book_age_ms=1000)
+        return observe_wedge_catapult, host, receipt, candle, book, values
+
+    def test_full_adverse_rule_mirrored_and_projected(self):
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                choice = evaluate(host, receipt, candle, book, **values)
+                self.assertIsNotNone(choice)
+                self.assertEqual(choice.full_quantity, Decimal("4"))
+                self.assertLess(choice.projected_net_usdt, 0)
+                self.assertEqual(choice.state_revision, host.state_revision)
+
+    def test_missing_or_noncausal_evidence_never_requests_exit(self):
+        from dataclasses import replace
+        evaluate, host, receipt, candle, book, values = self.case()
+        cases = (
+            (replace(receipt, source_complete=False), candle, book, {}),
+            (replace(receipt, state_revision=5), candle, book, {}),
+            (replace(receipt, transition=replace(receipt.transition, sell_wave_accelerating=False)), candle, book, {}),
+            (receipt, dict(candle, time_ms=240_000), book, {}),
+            (receipt, dict(candle, high="100.3"), book, {}),
+            (receipt, candle, replace(book, received_at_ms=359_999), {}),
+            (receipt, candle, replace(book, bids=(replace(book.bids[0], quantity=Quantity(Decimal("1"))),)), {}),
+            (receipt, candle, book, {"remaining_quantity": Decimal("3")}),
+            (receipt, candle, book, {"first_entry_fill_ms": 240_000}),
+            (receipt, candle, book, {"active_stop": Decimal("99.8")}),
+        )
+        for flow, bar, evidence, changes in cases:
+            with self.subTest(changes=changes, flow=flow, bar=bar):
+                self.assertIsNone(evaluate(host, flow, bar, evidence, **(values | changes)))
+        host.signal_snapshot["robot_geometry"]["apex"]["index"] = 102
+        self.assertIsNone(evaluate(host, receipt, candle, book, **values))
+        del host.signal_snapshot["robot_geometry"]
+        self.assertIsNone(evaluate(host, receipt, candle, book, **values))
+
+
+class WedgeCatapultIdentityTests(unittest.TestCase):
+    def test_exact_filled_command_and_flat_only(self):
+        from types import SimpleNamespace as NS
+        from terminal.application.robot_manual_close_proof import (
+            build_catapult_intent, prove_robot_catapult_close, prove_robot_manual_close,
+        )
+        from terminal.domain.models import CommandId, Controller, Origin, PositionKey, PositionSide
+        from terminal.domain.states import CommandState
+
+        evaluate, candidate, receipt, candle, book, values = WedgeCatapultObservationTests().case()
+        choice = evaluate(candidate, receipt, candle, book, **values)
+        self.assertIsNotNone(choice)
+        account, symbol = candidate.trading_account_id, candidate.symbol
+        trade = NS(trading_account_id=account, symbol=symbol, pattern="Falling Wedge",
+                   trade_id="trade-1", candidate_id=candidate.candidate_id,
+                   direction="LONG", entry_quantity=Decimal("4"), entry_position_version=7,
+                   entry_time_ms=180_000, exit_time_ms=None, average_entry=Decimal("100"))
+        intent = build_catapult_intent(trade=trade, candidate=candidate, observation=choice)
+        self.assertEqual(intent, build_catapult_intent(trade=trade, candidate=candidate, observation=choice))
+        candidate.robot_state["execution"] = {"wedge_catapult_intent": intent}
+        candidate.state_revision += 1
+        link = intent["order_link_id"]
+        order_id = OrderId("paper-order-" + link)
+        fill = NS(dedup_key=ExecutionDedupKey(account, Category.LINEAR, ExecutionId("paper-exec-" + link)),
+                  order_id=order_id, symbol=symbol, side=OrderSide.SELL, quantity=Quantity(Decimal("4")),
+                  price=Price(choice.executable_vwap), fee=Decimal("0.24"), exchange_timestamp_ms=360_200)
+        position = NS(position_key=PositionKey(account, Category.LINEAR, symbol, 0),
+                      side=PositionSide.FLAT, quantity=NS(value=Decimal(0)), version=8,
+                      sync_state="synced", updated_at_ms=360_200)
+        command = NS(command_id=CommandId(intent["command_id"]), controller=Controller.MANUAL,
+                     origin=Origin.TERMINAL_MANUAL,
+                     current_state=CommandState.FILLED, trading_account_id=account, category=Category.LINEAR,
+                     position_idx=0, symbol=symbol, command_kind="create_market", side=OrderSide.SELL,
+                     order_link_id=link, normalized_quantity=Quantity(Decimal("4")), exchange_order_id=order_id)
+        def proof():
+            return prove_robot_catapult_close(trade=trade, candidate=candidate, position=position,
+                                              command=command, fill=fill, entry_fees=Decimal("0.24"))
+        result = proof()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.fees_costs_usdt, Decimal("0.48"))
+        self.assertIsNone(prove_robot_manual_close(trade=trade, candidate=candidate, position=position,
+                                                  fills=(fill,), entry_fees=Decimal("0.24")))
+        for obj, attr, bad in ((position, "version", 9),
+                               (position, "side", PositionSide.LONG),
+                               (command, "controller", Controller.ROBOT),
+                               (command, "order_link_id", "foreign"),
+                               (fill, "quantity", Quantity(Decimal("3")))):
+            old = getattr(obj, attr)
+            setattr(obj, attr, bad)
+            self.assertIsNone(proof())
+            setattr(obj, attr, old)
+        candidate.robot_state["execution"]["wedge_be_partial_intent"] = {}
+        self.assertIsNone(proof())
+
+
 if __name__ == "__main__":
     unittest.main()

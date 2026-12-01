@@ -21,10 +21,14 @@ the same proof, byte-identical in outcome to before this file changed.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Mapping, Sequence
 
-from terminal.domain.models import Category, Execution, OrderSide, PositionSide
+from terminal.domain.models import Category, Controller, Execution, OrderId, OrderSide, Origin, PositionSide
+from terminal.domain.states import CommandState
+from terminal.application.command_identity import CommandIdentityFactory
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +82,6 @@ def prove_robot_manual_close(
     """
     if trade is None or candidate is None or position is None or not fills:
         return None
-    if trade.exit_time_ms is not None or trade.pattern == "IKIGAI_BOX":
-        return None
     state = candidate.robot_state
     if not isinstance(state, Mapping):
         return None
@@ -88,6 +90,13 @@ def prove_robot_manual_close(
         return None
     intent = execution.get("robot_close_all_manual_intent")
     if not isinstance(intent, Mapping):
+        return None
+    return _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent)
+
+
+def _prove_owned_full_close(trade, candidate, position, fills, entry_fees, intent):
+    """Common exact fill, quantity, version and flat economics proof."""
+    if trade.exit_time_ms is not None or trade.pattern == "IKIGAI_BOX":
         return None
     links = manual_close_intent_links(intent)
     if links is None or len(links) != len(fills):
@@ -192,3 +201,104 @@ def prove_robot_manual_close(
         realized_pnl_pct=net_pct,
         fees_costs_usdt=fees,
     )
+
+
+def build_catapult_intent(*, trade, candidate, observation):
+    """One deterministic identity per PAPER Wedge lot; no execution authority."""
+    from robot_protection import WedgeCatapultObservation
+    if (not isinstance(observation, WedgeCatapultObservation)
+            or trade.trading_account_id.value != "paper"
+            or candidate.trading_account_id != trade.trading_account_id
+            or candidate.status != "OPEN" or trade.exit_time_ms is not None
+            or candidate.candidate_id != trade.candidate_id
+            or candidate.symbol != trade.symbol
+            or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+            or candidate.signal_snapshot.get("pattern") != trade.pattern
+            or trade.direction != ("LONG" if trade.pattern == "Falling Wedge" else "SHORT")
+            or observation.candidate_id != candidate.candidate_id
+            or observation.state_revision != candidate.state_revision
+            or trade.entry_position_version is None or trade.entry_position_version < 1
+            or trade.entry_quantity is None or trade.entry_quantity <= 0
+            or observation.full_quantity != trade.entry_quantity
+            or observation.projected_net_usdt > 0):
+        raise ValueError("unproven catapult lot or observation")
+    return _catapult_identity(trade, observation.state_revision,
+                              observation.closed_at_ms, observation.book_received_at_ms,
+                              observation.source_sha256, observation.executable_vwap,
+                              observation.projected_net_usdt)
+
+
+def _catapult_identity(trade, revision, closed_ms, book_ms, source, vwap, net):
+    ids = ("paper", trade.trade_id, trade.candidate_id, trade.symbol.value)
+    if (any(not isinstance(x, str) or not x or "\x00" in x for x in ids)
+            or type(revision) is not int or revision < 0
+            or type(closed_ms) is not int or closed_ms <= 0 or closed_ms % 60_000
+            or type(book_ms) is not int or book_ms < closed_ms
+            or not isinstance(source, str) or len(source) != 64
+            or any(ch not in "0123456789abcdef" for ch in source.lower())
+            or not vwap.is_finite() or vwap <= 0 or not net.is_finite() or net > 0):
+        raise ValueError("invalid catapult provenance")
+    digest = hashlib.sha256("\x00".join(("robot-wedge-catapult-v1", *ids)).encode()).hexdigest()[:32]
+    identity = CommandIdentityFactory(lambda: uuid.UUID(hex=digest)).create()
+    return {
+        "version": 1, "exit_reason": "CATAPULT_FULL", "account_id": "paper",
+        "trade_id": trade.trade_id, "candidate_id": trade.candidate_id,
+        "symbol": trade.symbol.value, "direction": trade.direction,
+        "entry_quantity": str(trade.entry_quantity),
+        "entry_position_version": trade.entry_position_version,
+        "source_revision": revision, "closed_at_ms": closed_ms,
+        "book_received_at_ms": book_ms, "source_sha256": source,
+        "executable_vwap": str(vwap), "projected_net_usdt": str(net),
+        "client_action_id": "robot-wedge-catapult-" + digest,
+        "command_id": identity.command_id.value, "order_link_id": identity.order_link_id,
+    }
+
+
+def prove_robot_catapult_close(*, trade, candidate, position, command, fill,
+                               entry_fees):
+    """No synthetic MANUAL attribution, no retry; prove the one exact filled command."""
+    try:
+        if (trade.trading_account_id.value != "paper"
+                or candidate.trading_account_id != trade.trading_account_id
+                or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+                or candidate.signal_snapshot.get("pattern") != trade.pattern
+                or trade.direction != ("LONG" if trade.pattern == "Falling Wedge" else "SHORT")):
+            return None
+        execution = candidate.robot_state["execution"]
+        intent = execution["wedge_catapult_intent"]
+        if ("robot_close_all_manual_intent" in execution
+                or "wedge_be_partial_intent" in execution):
+            return None
+        rebuilt = _catapult_identity(
+            trade, intent["source_revision"], intent["closed_at_ms"],
+            intent["book_received_at_ms"], intent["source_sha256"],
+            Decimal(intent["executable_vwap"]), Decimal(intent["projected_net_usdt"]),
+        )
+        if (dict(intent) != rebuilt
+                or candidate.state_revision < intent["source_revision"] + 1
+                or position.sync_state not in ("synced", "synchronized")):
+            return None
+        link = intent["order_link_id"]
+        side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
+        if (command.command_id.value != intent["command_id"]
+                or command.current_state is not CommandState.FILLED
+                # TradingApplication._create_record persists even Robot-owned
+                # PAPER Market commands as TERMINAL_MANUAL/MANUAL. Ownership
+                # comes from the independently rebuilt trade-specific intent
+                # and exact command/fill IDs, not this legacy transport label.
+                or command.controller is not Controller.MANUAL
+                or command.origin is not Origin.TERMINAL_MANUAL
+                or command.trading_account_id != trade.trading_account_id
+                or command.category is not Category.LINEAR or command.position_idx != 0
+                or command.symbol != trade.symbol or command.command_kind != "create_market"
+                or command.side is not side or command.order_link_id != link
+                or command.normalized_quantity.value != trade.entry_quantity
+                or command.exchange_order_id != OrderId("paper-order-" + link)
+                or fill.exchange_timestamp_ms < intent["book_received_at_ms"]
+                or fill.price.value != Decimal(intent["executable_vwap"])):
+            return None
+        return _prove_owned_full_close(
+            trade, candidate, position, (fill,), entry_fees, intent,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
