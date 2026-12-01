@@ -1040,6 +1040,54 @@ explicit unique ID and evidence plan.
 | H-017 | Hourly Trendline / 5m Reference-Slope Trades | `HYPOTHESIS` | Converging hourly lines and 5m slope entries | Distinct bounce, breakout, continuation and target-reversal modes can add after-cost value if built without hindsight. | Frozen hourly/5m lines, pivots, break/open, wave/potential, prior, event times, costs, MFE/MAE. | Mode-specific matched controls, no-look-ahead replay, holdout and walk-forward. | Stable after-cost improvement and implementable confirmed geometry with acceptable risk. | Hindsight dependency, unstable line rules, no incremental post-cost result. |
 | H-018 | Experimental-Robot DMI Crossings and 4h Impulse Context | `HYPOTHESIS` | Experimental trendline strategy (second local PAPER Robot) | Standard ADX/DMI crossings and 4h context may improve selection of experimental 5m signals; raw OHLC precursors and shared use across other robots are deferred research. | Time-causal 5m/1h/4h OHLC, Wilder DI/ADX, cross events, lead times, top-tail impulse labels, costs, setup identity. | Matched DMI-only/no-4h controls, crossover ablations, raw-input feature study, holdout/walk-forward. | Stable out-of-sample lead and incremental after-cost signal value without harmful missed opportunities. | Lag-only explanation, poor precision, leakage, nonrobust features or no improvement. |
 
+
+## 12.1 Research knowledge retention and reuse — owner 2026-12-01
+
+[Owner decision and initial evidence index](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7307187419):
+retain negative, inconclusive and positive findings from every research direction. A failed promotion gate
+rejects the tested variant under its documented conditions, not every possible use of its component features.
+
+Use existing owning issues/PRs and `DOCUMENTS/research/` for evidence and reusable artifacts. This registry links
+to those records rather than duplicating reports or introducing another database or execution engine.
+Record the exact hypothesis/rule version, source data and availability, experiment/code/config identity,
+population and period, causal decision clock, baseline/holdout, measured results and actual or missing cost
+assumptions, limitations, and potential reuse. Distinguish `NOT_SUPPORTED_IN_TESTED_CONDITIONS`,
+`INSUFFICIENT_EVIDENCE` and supported findings; these are research-result descriptors, not production permissions.
+Keep compact reproducible artifacts and verified dataset locations/checksums when available. Do not claim that
+unverified local archives are retained, commit bulky raw feeds to Git, or publish private account data/secrets.
+Preserve original findings when testing a different version or application.
+
+Before a new investigation, consult relevant earlier findings. Reuse causal feature definitions, validated data
+processing and appropriate evidence for new combinations, risk controls, entry or exit mechanisms, but do not
+promote an unsuccessful feature as a trading rule without fresh applicable validation. Reused data is not an
+untouched holdout. Repeat a parked experiment only for a materially new question, independent evidence or a
+changed mechanism; never retune a failed holdout and present it as independent proof.
+
+Initial pointers (full methods and limits in owning records):
+
+- Liquidation decay/counterflow: [minute experiment](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7305607472),
+  [frozen 10-second holdout](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7306617384).
+  No incremental net edge demonstrated; park the tested variants, retain data and protocol.
+- Forced-flow price-impact collapse / L2 replenishment: [exploratory event](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7306944522)
+  and [L2 inspection](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7307156680).
+  Insufficient independent evidence; possible future absorption context, not proof of participant intent.
+- [Box early exit](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7303245681):
+  tested aggregate exit result worsened; possible different use in pending-entry management remains unproven.
+- [Turnover decay](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304797418),
+  [relative strength](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304933503),
+  [hourly concentration](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305161259):
+  no reproducible incremental benefit demonstrated in tested cohorts.
+- H-018: [cascade result](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305680294)
+  and [causal calculation reuse](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305773935);
+  distinguish reusable computational correctness evidence from unproven trading edge.
+- [Risk research and integration proposals](https://github.com/svobodaXXI/BybitScanner/issues/1306#issuecomment-7303697019):
+  retain negative results alongside prospective changes.
+
+Owning tracks maintain their records; the shared index stays compact. No automatic reactivation, additional
+research gate, runtime authority, release, LIVE or reward follows from retention. Preserve existing approval
+and safety requirements and continue current delivery priorities.
+
+
 ---
 
 # 13. VALIDATION METHODOLOGY
