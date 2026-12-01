@@ -6036,6 +6036,26 @@ class SQLiteStore:
         )
         return tuple(_robot_candidate_from_row(row) for row in rows)
 
+    def next_pending_wedge_monitoring_candidate(
+        self, trading_account_id: TradingAccountId, *, after_candidate_id: str = "",
+    ) -> RobotCandidateRecord | None:
+        """One exact, newly marked observation-only candidate (never an order owner).
+
+        The background Robot monitor uses keyset rotation. Existing historical
+        EXPIRED rows without the explicit marker are not reopened or parsed.
+        No schema migration, new ledger or owner-thread query is required.
+        """
+        self._assert_owner()
+        row = self._connection.execute(
+            """SELECT * FROM robot_candidates
+               WHERE trading_account_id=? AND status='EXPIRED' AND candidate_id>?
+                 AND json_extract(robot_state_json, '$.wedge_monitoring.version')=1
+                 AND json_extract(robot_state_json, '$.wedge_monitoring.status')='PENDING'
+               ORDER BY candidate_id LIMIT 1""",
+            (trading_account_id.value, after_candidate_id),
+        ).fetchone()
+        return _robot_candidate_from_row(row) if row is not None else None
+
     def load_active_robot_candidate_states(
         self, trading_account_id: TradingAccountId,
     ) -> tuple[RobotCandidateStateRecord, ...]:
