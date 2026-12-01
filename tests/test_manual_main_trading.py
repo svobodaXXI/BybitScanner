@@ -167,6 +167,18 @@ def test_session_gate_precedes_exchange_and_manual_volume_has_no_ceiling(setup):
     assert Decimal(api.calls[0][1]["qty"]) == Decimal("10")
 
 
+def test_limit_and_price_amend_have_no_artificial_ceiling(setup):
+    trader, _, api, _ = setup
+    limit = {**MARKET, "volume": {"unit": "usdt", "amount": "1000"}, "limit_price": "120"}
+    assert trader.submit("limit", limit)["status"] == "accepted_pending"
+    assert Decimal(api.calls[0][1]["qty"]) == Decimal("10")
+    amend = {**BASE, "client_action_id": "test-action-0002",
+             "order_id": "order-exchange-1", "limit_price": "1000"}
+    assert trader.submit("limit/amend", amend)["status"] == "accepted_pending"
+    assert api.calls[1][1]["price"] == "1000"
+    assert "qty" not in api.calls[1][1]
+
+
 def test_full_close_uses_exchange_verified_reduce_only_order(setup):
     trader, _, api, _ = setup
     result = trader.submit("full-close", BASE)
