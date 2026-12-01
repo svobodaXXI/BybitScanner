@@ -375,9 +375,63 @@ class TriangleLifecycleTests(unittest.TestCase):
         self.assertEqual(event, EVENT_BREAKOUT)
         self.assertEqual(state["direction"], "LONG")
         self.assertEqual(snapshot, original)
+        corrupted = deepcopy(state)
+        corrupted["breakout_index"] = 101
+        with self.assertRaisesRegex(RobotStateMachineError, "direction proof"):
+            process_closed_candle(snapshot, corrupted,
+                _candle(106, high=101, low=94, close=100))
+        corrupted = deepcopy(state)
+        corrupted["geometry_cursor"] = 100
+        with self.assertRaisesRegex(RobotStateMachineError, "predates closed source"):
+            process_closed_candle(snapshot, corrupted,
+                _candle(106, high=101, low=94, close=100))
         snapshot["robot_geometry"]["upper_line"]["intercept"] += 1
         with self.assertRaisesRegex(RobotStateMachineError, "differs from source"):
             initialize_triangle_from_m5(candidate)
+
+    def test_optional_protection_preview_reuses_native_prices_and_costs(self):
+        from decimal import Decimal
+        from unittest.mock import patch
+        from robot_protection import (
+            preview_triangle_retest_protection, RobotProtectionError, post_fill_net_rr,
+        )
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                candidate = _candidate("Triangle Compression")
+                snapshot = candidate["signal_snapshot"]
+                snapshot["geometry"]["pair_metrics"] = {
+                    "reference_price": "96", "start_width": "10",
+                }
+                state, _ = initialize_state(candidate, triangle_enabled=True)
+                entry = Decimal("99" if direction == "LONG" else "93")
+                args = dict(proposed_entry=entry, quantity=Decimal("1"),
+                            tick_size=Decimal("0.01"), estimated_entry_fee=Decimal("0.06"))
+                with self.assertRaisesRegex(RobotProtectionError, "context is unavailable"):
+                    preview_triangle_retest_protection(snapshot, state, **args)
+                state, _ = process_closed_candle(snapshot, state,
+                    _candle(101, high=101, low=92, close=100 if direction == "LONG" else 93))
+                state, _ = process_closed_candle(snapshot, state,
+                    _candle(102, high=101, low=91, close=99 if direction == "LONG" else 93))
+                with patch.dict("os.environ", {"ROBOT_MIN_ENTRY_RR": "0"}):
+                    preview = preview_triangle_retest_protection(snapshot, state, **args)
+                self.assertEqual(preview.take_price, Decimal("105" if direction == "LONG" else "87"))
+                self.assertEqual(preview.stop_price, Decimal("97.515" if direction == "LONG" else "94.395"))
+                self.assertEqual(preview.min_net_rr, Decimal("1.5"))
+                self.assertEqual(preview.net_rr, post_fill_net_rr(
+                    direction, average_entry=entry, quantity=args["quantity"],
+                    entry_fee=args["estimated_entry_fee"], stop_price=preview.stop_price,
+                    take_price=preview.take_price,
+                ))
+                with patch.dict("os.environ", {"ROBOT_MIN_ENTRY_RR": "4"}):
+                    self.assertEqual(preview_triangle_retest_protection(snapshot, state, **args).min_net_rr,
+                                     Decimal("4"))
+                with self.assertRaisesRegex(RobotProtectionError, "protection geometry"):
+                    preview_triangle_retest_protection(snapshot, state,
+                        **{**args, "proposed_entry": preview.take_price})
+                snapshot["geometry"]["pair_metrics"]["start_width"] = "0"
+                with self.assertRaises(RobotProtectionError):
+                    preview_triangle_retest_protection(snapshot, state, **args)
 
     def test_legacy_triangle_initializer_remains_disabled(self):
         candidate = _candidate("Triangle Compression")

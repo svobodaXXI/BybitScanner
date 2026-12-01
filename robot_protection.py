@@ -1092,6 +1092,49 @@ def post_fill_net_rr(
     return reward / risk
 
 
+@dataclass(frozen=True)
+class TriangleProtectionPreview:
+    """Price/cost estimate only; contains no execution request or authority."""
+
+    stop_price: Decimal
+    take_price: Decimal
+    net_rr: Decimal
+    min_net_rr: Decimal
+
+
+def preview_triangle_retest_protection(
+    signal_snapshot: Mapping[str, Any], state: Mapping[str, Any], *,
+    proposed_entry: Decimal, quantity: Decimal, tick_size: Decimal,
+    estimated_entry_fee: Decimal,
+) -> TriangleProtectionPreview:
+    """Optional geometry preview when a confirmed retest is available.
+
+    Entry independently requires fresh L2/publicTrade evidence. This preview
+    neither imposes a mandatory retest nor replaces actual-fill risk checks.
+    """
+    from robot_state_machine import triangle_retest_context, RobotStateMachineError
+
+    try:
+        direction, extreme = triangle_retest_context(signal_snapshot, state)
+    except RobotStateMachineError as exc:
+        raise RobotProtectionError(str(exc)) from exc
+    reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
+    take = frozen_take_90(
+        direction, frozen_signal_reference_price=reference,
+        frozen_scanner_target_price=target,
+    )
+    stop = structural_stop(
+        direction, average_entry=proposed_entry,
+        structural_extreme=_decimal(extreme, "Triangle retest extreme"),
+        tick_size=tick_size,
+    )
+    rr = post_fill_net_rr(
+        direction, average_entry=proposed_entry, quantity=quantity,
+        entry_fee=estimated_entry_fee, stop_price=stop, take_price=take,
+    )
+    return TriangleProtectionPreview(stop, take, rr, max(MIN_ENTRY_RR, min_entry_rr()))
+
+
 @dataclass(frozen=True, slots=True)
 class BoxStopTerms:
     """Pure terms only; not an order, a fill proof, or execution approval."""

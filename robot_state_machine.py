@@ -246,6 +246,12 @@ def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]
         raise RobotStateMachineError("state pattern differs from frozen snapshot")
     if frozen["pattern"] == TRIANGLE_PATTERN:
         direction = state.get("direction")
+        source_end = frozen["current_index"]
+        if signal_snapshot.get("scanner_source_timeframe") == "5":
+            source_end += 4
+        cursor = _geometry_index(state.get("geometry_cursor"), "state.geometry_cursor")
+        if cursor < source_end:
+            raise RobotStateMachineError("Triangle cursor predates closed source candle")
         breakout = state.get("breakout_index")
         phase = state.get("phase")
         if direction is None:
@@ -259,7 +265,7 @@ def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]
             close = _finite_number(state.get("breakout_close"), "triangle.breakout_close")
             side = "upper" if direction == DIRECTION_LONG else "lower"
             level = boundary_price(signal_snapshot, side=side, geometry_index=index)
-            if not (frozen["current_index"] < index <= cursor and index < frozen["apex_index"]
+            if not (source_end < index <= cursor and index < frozen["apex_index"]
                     and close > 0 and (close > level if direction == DIRECTION_LONG else close < level)):
                 raise RobotStateMachineError("Triangle breakout direction proof is invalid")
             if phase == PHASE_RETEST_DETECTED:
@@ -287,6 +293,16 @@ def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]
 
     _geometry_index(state.get("geometry_cursor"), "state.geometry_cursor")
     return frozen
+
+
+def triangle_retest_context(
+    signal_snapshot: Mapping[str, Any], state: Mapping[str, Any],
+) -> tuple[str, float]:
+    """Read verified candle retest as context, never as entry authority."""
+    frozen = _validate_state(signal_snapshot, state)
+    if frozen["pattern"] != TRIANGLE_PATTERN or state["phase"] != PHASE_RETEST_DETECTED:
+        raise RobotStateMachineError("Triangle confirmed retest context is unavailable")
+    return frozen["direction"], _finite_number(state.get("retest_extreme"), "triangle.retest_extreme")
 
 
 def process_closed_candle(
