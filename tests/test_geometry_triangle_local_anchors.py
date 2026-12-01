@@ -357,7 +357,10 @@ class StructuralFirstWaveExtensionTest(unittest.TestCase):
                 self.assertFalse(rejected["valid"], rejected)
                 # The replacement boundary must itself enclose the episode.
                 changed = frame.copy()
-                changed.loc[57, "high"] += .1
+                if mirror:
+                    changed.loc[57, "low"] -= .1
+                else:
+                    changed.loc[57, "high"] += .1
                 self.assertFalse(sequence(changed)["valid"])
 
     def test_expressive_wave_without_contour_witness_is_not_skipped(self):
