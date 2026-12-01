@@ -4559,7 +4559,8 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     "schema_version", "signal_id", "snapshot_revision",
                     "bars_sha256", "pattern", "proposed_boundaries",
                     "idempotency_key",
-                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256"}))
+                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256",
+                              "context_from_ms", "context_prefix_sha256"}))
                 source = payload.get("signal_id")
                 import re
                 if (not isinstance(source, str) or
@@ -4569,6 +4570,24 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if snapshot is None:
                     self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
                     return
+                preceding = None
+                if "context_from_ms" in payload or "context_prefix_sha256" in payload:
+                    from geometry_feedback_store import bars_digest, source_revision
+                    from retrospective_signal_bars import RetrospectiveBarsError, fetch_closed_prefix
+                    if (payload["snapshot_revision"] != source_revision(snapshot)
+                            or payload["bars_sha256"] != bars_digest(snapshot)):
+                        raise OwnerSignalProposalConflict("source_snapshot_revision_conflict")
+                    if ("context_from_ms" not in payload or "context_prefix_sha256" not in payload
+                            or type(payload["context_from_ms"]) is not int
+                            or not isinstance(payload["context_prefix_sha256"], str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", payload["context_prefix_sha256"])):
+                        raise OwnerSignalProposalError("invalid_preceding_context")
+                    try:
+                        _, preceding = fetch_closed_prefix(
+                            snapshot, from_ms=payload["context_from_ms"],
+                        )
+                    except RetrospectiveBarsError as exc:
+                        raise OwnerSignalProposalError(str(exc)) from exc
                 extension = None
                 if "context_as_of_ms" in payload:
                     from retrospective_signal_bars import (
@@ -4581,7 +4600,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     except RetrospectiveBarsError as exc:
                         raise OwnerSignalProposalError(str(exc)) from exc
                 proposal = record_owner_signal_proposal(
-                    payload, snapshot, review_bars=extension,
+                    payload, snapshot, review_bars=extension, preceding_bars=preceding,
                 )
             except OwnerSignalProposalConflict as exc:
                 self._json_response(409, {"ok": False, "error": str(exc)})
