@@ -426,6 +426,35 @@ class ScannerGeometryCursorTests(unittest.TestCase):
             225, "WEDGE_X2_EXCEEDED",
         ))
 
+    def test_x2_resume_needs_only_proven_cursor_suffix_and_keeps_first_terminal(self):
+        snapshot = self._x2_snapshot()
+        calls = []
+        # Source history before cursor 220 is no longer needed. X2=224.
+        frame = _frame([1_800_000 + i * 60_000 for i in range(22, 28)])
+        frame.loc[1, "high"] = 120  # 222, before strict expiry at 225
+
+        def loader(symbol, timeframe, limit, minimum):
+            calls.append(limit)
+            return frame
+
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=loader,
+            wedge_monitoring_only=True, after_geometry_index=220,
+        )
+        self.assertEqual(calls, [6])
+        self.assertEqual([c["geometry_index"] for c in candles], list(range(221, 226)))
+        self.assertEqual(replay_wedge_monitoring(
+            snapshot, candles, after_geometry_index=220,
+        ), (222, "WEDGE_POTENTIAL_REACHED"))
+        with self.assertRaisesRegex(RobotStateMachineError, "range is incomplete"):
+            replay_wedge_monitoring(snapshot, candles[1:], after_geometry_index=220)
+        with self.assertRaisesRegex(ScannerGeometryCursorError, "continuation cursor"):
+            load_scanner_catchup_closed_candles(
+                "TESTUSDT", snapshot, candle_loader=loader,
+                wedge_monitoring_only=True, after_geometry_index=225,
+            )
+        self.assertEqual(calls, [6])
+
     def test_catchup_validates_snapshot_before_market_data_read(self):
         calls = []
 
