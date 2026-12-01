@@ -127,6 +127,26 @@ def _two_point_lines(points, side, current_index):
     ]
 
 
+def build_short_extension_lines(points, side, current_index):
+    """Confirmed outer contacts excluded solely by the normal line-span gate.
+
+    Only used for a proven first-wave extension, with an ordinary opposite
+    boundary spanning the existing minimum. This is not a new global
+    minimum line span or a relaxation of the complete pair's validation.
+    """
+    if current_index is None:
+        return []
+    result = []
+    for candidate in build_candidate_lines(points, min_confirmations=1, min_line_span=1):
+        if candidate["second_index"] - candidate["anchor_index"] >= DEFAULT_MIN_LINE_SPAN:
+            continue
+        if not _is_hull_edge(candidate, points, side, current_index):
+            continue
+        candidate["short_extension_contact"] = True
+        result.append(candidate)
+    return result
+
+
 def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     if not points:
         return []
