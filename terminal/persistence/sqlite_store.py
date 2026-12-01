@@ -5731,6 +5731,72 @@ class SQLiteStore:
             raise PersistenceError("reentry campaign slot or candidate already reserved") from exc
         return True
 
+    def _prove_closed_reentry_campaign_spend(
+        self, account: TradingAccountId, campaign, rows,
+    ) -> tuple[Decimal, int | None, str | None, bool]:
+        """Read settled attempt costs in the existing campaign transaction.
+
+        STOP and CATAPULT_FULL share actual loss-plus-fee accounting. The
+        returned history is neither a reservation nor current FLAT proof.
+        Only the existing STOP reservation path is executable for now.
+        """
+        self._require_reentry_admission_writer(account)
+        direction = campaign["direction"]
+        spent = Decimal("0")
+        previous_exit_ms: int | None = None
+        last_exec_id: str | None = None
+        contains_catapult = False
+        for row in rows:
+            parent = self.get_robot_candidate(row["candidate_id"])
+            trade = self._connection.execute(
+                """SELECT * FROM robot_trades WHERE trading_account_id=? AND candidate_id=?""",
+                (account.value, row["candidate_id"]),
+            ).fetchone()
+            if (parent is None or parent.status != "CLOSED" or trade is None
+                    or trade["exit_reason"] not in ("STOP", "CATAPULT_FULL")
+                    or trade["exit_time_ms"] is None
+                    or trade["realized_pnl_usdt"] is None or trade["fees_costs_usdt"] is None
+                    or trade["symbol"] != campaign["symbol"]
+                    or trade["direction"] != direction):
+                raise PersistenceError("prior attempt has no confirmed closed STOP or CATAPULT_FULL")
+            if trade["exit_reason"] == "CATAPULT_FULL":
+                from terminal.application.robot_manual_close_proof import (
+                    load_historical_robot_catapult_close,
+                )
+
+                proof = load_historical_robot_catapult_close(self, trade["trade_id"])
+                if proof is None:
+                    raise PersistenceError("authoritative CATAPULT_FULL closure missing")
+                # Only a verified historical close may contribute its costs.
+                # This is NOT a STOP execution identity.
+                contains_catapult = True
+                last_exec_id = None
+            else:
+                obligation = self._connection.execute(
+                    """SELECT * FROM paper_protection_obligations
+                       WHERE trading_account_id=? AND trade_id=? AND winning_leg='STOP'
+                         AND status='RESOLVED'""",
+                    (account.value, trade["trade_id"]),
+                ).fetchone()
+                if obligation is None:
+                    raise PersistenceError("authoritative STOP protection resolution missing")
+                execution = self._connection.execute(
+                    """SELECT 1 FROM executions WHERE trading_account_id=?
+                       AND category='linear' AND exec_id=? AND order_id=? AND symbol=?""",
+                    (account.value, obligation["exec_id"], obligation["order_id"],
+                     campaign["symbol"]),
+                ).fetchone()
+                if execution is None:
+                    raise PersistenceError("STOP execution was not durably reconciled")
+                last_exec_id = obligation["exec_id"]
+            realized = _load_decimal(trade["realized_pnl_usdt"])
+            fees = _load_decimal(trade["fees_costs_usdt"])
+            if not realized.is_finite() or not fees.is_finite() or fees < 0:
+                raise PersistenceError("closed attempt financial facts incomplete")
+            spent += max(Decimal("0"), fees - realized)
+            previous_exit_ms = int(trade["exit_time_ms"])
+        return spent, previous_exit_ms, last_exec_id, contains_catapult
+
     def reserve_robot_stop_reentry(
         self, *, account: TradingAccountId, campaign_id: str,
         candidate_id: str, frozen_thesis_sha256: str, direction: str,
@@ -5784,44 +5850,16 @@ class SQLiteStore:
             raise PersistenceError("maximum of two STOP retries reached")
         if not isinstance(previous_stop_exec_id, str) or not previous_stop_exec_id:
             raise PersistenceError("previous STOP execution id missing")
-        spent = Decimal("0")
-        previous_exit_ms: int | None = None
-        for row in rows:
-            parent = self.get_robot_candidate(row["candidate_id"])
-            trade = self._connection.execute(
-                """SELECT * FROM robot_trades WHERE trading_account_id=? AND candidate_id=?""",
-                (account.value, row["candidate_id"]),
-            ).fetchone()
-            if (parent is None or parent.status != "CLOSED" or trade is None
-                    or trade["exit_reason"] != "STOP" or trade["exit_time_ms"] is None
-                    or trade["realized_pnl_usdt"] is None or trade["fees_costs_usdt"] is None
-                    or trade["symbol"] != campaign["symbol"]
-                    or trade["direction"] != direction):
-                raise PersistenceError("prior attempt has no confirmed closed STOP")
-            obligation = self._connection.execute(
-                """SELECT * FROM paper_protection_obligations
-                   WHERE trading_account_id=? AND trade_id=? AND winning_leg='STOP'
-                     AND status='RESOLVED'""",
-                (account.value, trade["trade_id"]),
-            ).fetchone()
-            if obligation is None:
-                raise PersistenceError("authoritative STOP protection resolution missing")
-            execution = self._connection.execute(
-                """SELECT 1 FROM executions WHERE trading_account_id=?
-                   AND category='linear' AND exec_id=? AND order_id=? AND symbol=?""",
-                (account.value, obligation["exec_id"], obligation["order_id"],
-                 campaign["symbol"]),
-            ).fetchone()
-            if execution is None:
-                raise PersistenceError("STOP execution was not durably reconciled")
-            realized = _load_decimal(trade["realized_pnl_usdt"])
-            fees = _load_decimal(trade["fees_costs_usdt"])
-            if not realized.is_finite() or not fees.is_finite() or fees < 0:
-                raise PersistenceError("STOP financial facts incomplete")
-            spent += max(Decimal("0"), fees - realized)
-            previous_exit_ms = int(trade["exit_time_ms"])
-            if row is rows[-1] and obligation["exec_id"] != previous_stop_exec_id:
-                raise PersistenceError("previous STOP execution mismatches last attempt")
+        spent, previous_exit_ms, last_exec_id, contains_catapult = (
+            self._prove_closed_reentry_campaign_spend(account, campaign, rows)
+        )
+        # The legacy reservation schema stores a STOP execution id. Do not
+        # reinterpret that field or authorize CATAPULT_FULL reentry until the
+        # shared post-close impulse/admission contract is available.
+        if contains_catapult:
+            raise PersistenceError("CATAPULT_FULL reentry requires shared impulse admission")
+        if last_exec_id != previous_stop_exec_id:
+            raise PersistenceError("previous STOP execution mismatches last attempt")
         if previous_exit_ms is None or confirmed_at_ms <= previous_exit_ms:
             raise PersistenceError("no newly confirmed closed candle after STOP")
         budget = _load_decimal(campaign["original_risk_budget_usdt"])

@@ -80,7 +80,7 @@ from terminal.application.robot_admission import active_robot_owner_candidate_id
 from terminal.application.mirror_liquidity_observer import first_fill_receipt, prefill_classification
 from terminal.application.robot_manual_close_proof import (
     manual_close_intent_links, prove_robot_manual_close,
-    build_catapult_intent, prove_robot_catapult_close,
+    build_catapult_intent, prove_robot_catapult_close, robot_owned_entry_fees,
 )
 from terminal.application.paper_close_all_report import (
     paper_close_all_market_link, unproven, verified_manual_close,
@@ -3815,41 +3815,8 @@ class PaperRuntime:
         return self._finalize_paper_protection_obligation(obligation, trade, execution, now_ms=now_ms)
 
     def _robot_entry_fees(self, trade: RobotTradeRecord) -> Decimal | None:
-        """Fees of the trade's own Robot entry executions, or None if unproven.
-
-        CR-PAPER-PROTECTION-LIFECYCLE-001 sections 21.2/22.6: correlate only the
-        candidate's own entry order identities -- never symbol-wide executions,
-        which may include manual or unrelated fills -- and require them to sum
-        to the attested entry quantity.
-        """
-        candidate = self.store.get_robot_candidate(trade.candidate_id)
-        if (
-            candidate is None
-            or candidate.robot_state is None
-            or trade.entry_path not in {"LIMIT", "MARKET"}
-            or trade.entry_quantity is None
-        ):
-            return None
-        try:
-            order_ids = robot_entry_order_ids(
-                self.store, trade.trading_account_id, candidate,
-                candidate.robot_state.get("execution") or {}, entry_path=trade.entry_path,
-            )
-        except RobotBreakoutMonitorError:
-            return None
-        entry_side = OrderSide.BUY if trade.direction == "LONG" else OrderSide.SELL
-        fills = tuple(
-            fill
-            for order_id in order_ids
-            for fill in self.store.load_executions_for_order(trade.trading_account_id, order_id)
-        )
-        if (
-            not fills
-            or any(fill.symbol != trade.symbol or fill.side is not entry_side for fill in fills)
-            or sum((fill.quantity.value for fill in fills), Decimal("0")) != trade.entry_quantity
-        ):
-            return None
-        return sum((fill.fee for fill in fills), Decimal("0"))
+        """Reuse the canonical owned-entry fee proof for live and settled lots."""
+        return robot_owned_entry_fees(self.store, trade)
 
     def _attested_wedge_partial_for_protection(
         self, trade: RobotTradeRecord, *, remaining_quantity: Decimal,
