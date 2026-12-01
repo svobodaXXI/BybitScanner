@@ -3778,12 +3778,13 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             )
             params = parse_qs(parsed.query, keep_blank_values=True)
             if (not {"signal_id", "source_revision"}.issubset(params)
-                    or set(params) - {"signal_id", "source_revision", "before_ms"}
+                    or set(params) - {"signal_id", "source_revision", "before_ms", "from_ms"}
+                    or {"before_ms", "from_ms"}.issubset(params)
                     or any(len(v) != 1 for v in params.values())
                     or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", params["signal_id"][0])
                     or not re.fullmatch(r"[a-f0-9]{64}", params["source_revision"][0])
-                    or ("before_ms" in params and
-                        not re.fullmatch(r"[0-9]{1,16}", params["before_ms"][0]))):
+                    or any(not re.fullmatch(r"[0-9]{1,16}", params[name][0])
+                           for name in ("before_ms", "from_ms") if name in params)):
                 self._json_response(400, {"ok": False, "error": "invalid_preceding_request"})
                 return
             signal_id = params["signal_id"][0]
@@ -3797,7 +3798,8 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 return
             try:
                 from_ms, bars = fetch_closed_prefix(
-                    snapshot, before_ms=int(params["before_ms"][0]) if "before_ms" in params else None,
+                    snapshot, **({"from_ms": int(params["from_ms"][0])} if "from_ms" in params
+                                 else {"before_ms": int(params["before_ms"][0]) if "before_ms" in params else None}),
                 )
             except RetrospectiveBarsError as exc:
                 error = str(exc)
