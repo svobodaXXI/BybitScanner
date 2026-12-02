@@ -1223,6 +1223,175 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_triangle_native_paper_entry_fill_protection_and_take(self):
+        """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
+        from copy import deepcopy
+        from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from terminal.application.robot_control import start_robot
+        from terminal.domain.models import Category, PositionKey, Symbol, TradingAccountId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.domain.models import Price, Quantity
+        from terminal.runtime.paper_http_server import SerializedPaperRuntime, create_configured_paper_runtime
+        from tests.test_robot_paper_acceptance import _instrument
+        from tests.test_sustained_absorption import L200WindowTests
+
+        # Account predates Moscow midnight; the real daily-loss gate stays on.
+        offset = 20_000 * 86_400_000
+        raw, detached, _, recent, window, now = L200WindowTests().recent_fixture(day_offset=offset)
+        account, symbol = TradingAccountId("paper"), Symbol(raw.symbol.value)
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -1.0, "intercept": 202.0},
+            "lower_line": {"slope": 1.0, "intercept": -2.0},
+            "apex": {"index": 102, "price": 100.0, "valid_intersection": True},
+            "pair_metrics": {"reference_price": "100", "start_width": "10"},
+            "touches": {
+                "lower_touch_points": [{"index": 99, "price": "99", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
+            },
+        }
+        source_ms = offset + 1_500_000
+        snapshot = {
+            "pattern": "Triangle Compression", "symbol": symbol.value,
+            "geometry": geometry, "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+        }
+        state, _ = initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot})
+        frames = deepcopy(detached["book_frames"])
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        detached = {**detached, "book_frames": frames}
+        ctx = _Context(detached["tape"])
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            subscribe_flow_only=lambda _: ctx,
+            release_flow_only=lambda _: None,
+            promote_flow_research_book=lambda context, rolling=False: True,
+            private_passive_wedge_snapshot=lambda _: detached,
+            retain_box_flow_for_promotion=lambda context, expires_at_ms: True,
+            release_box_flow_handoff=lambda _: None,
+        )
+        clock = [offset - 4 * 3_600_000]
+        def book(bid, ask):
+            return NormalizedOrderBook(
+                symbol=symbol, health=BookHealth.READY, received_at_ms=clock[0],
+                bids=(PriceLevel(Price(Decimal(bid)), Quantity(Decimal("1000"))),),
+                asks=(PriceLevel(Price(Decimal(ask)), Quantity(Decimal("1000"))),),
+                available_depth=1, source_generation=1,
+                source_sequence=clock[0], source_update_id=clock[0],
+                source_event_at_ms=clock[0],
+            )
+        current_book = [None]
+        provider = SimpleNamespace(get_book=lambda _: current_book[0],
+                                   get_current_book_update=lambda _: None)
+        instrument = _instrument(symbol.value)
+        with tempfile.TemporaryDirectory() as temp, patch("time.time", side_effect=lambda: clock[0] / 1000 + 0.0001), patch.dict(
+                os.environ, {"BYBITSCANNER_PAPER_DAILY_LOSS_GATE": "ENABLED",
+                             "ROBOT_MIN_ENTRY_RR": "1.5"}):
+            db = Path(temp) / "paper.sqlite3"
+            runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
+                db, book_provider=provider, instrument_snapshot=instrument,
+                instrument_provider=lambda _: instrument,
+                robot_closed_candle_provider=lambda _: None,
+                robot_latest_geometry_index_provider=lambda *_: 105,
+            ))
+            observer = None
+            try:
+                clock[0] = raw.approved_at_ms
+                started = start_robot(database_path=db, clock_ms=lambda: clock[0])
+                self.assertEqual((started.mode, started.recovery_status), ("ROBOT_RUNNING", "READY"))
+                def stage(owner):
+                    row, created = owner.store.create_robot_candidate(
+                        candidate_id=raw.candidate_id, trading_account_id=account,
+                        symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
+                        approved_at_ms=clock[0], updated_at_ms=clock[0])
+                    self.assertTrue(created)
+                    return owner.store.save_robot_candidate_state(
+                        row.candidate_id, status="APPROVED", robot_state=state,
+                        expected_revision=row.state_revision, updated_at_ms=clock[0])
+                record = runtime.call(stage)
+                self.assertIsNone(record.robot_state["direction"])
+                clock[0] = now
+                current_book[0] = book("101.5", "102")
+                observer = PatternFlowObserver(hub, _REST(recent, None, None), db,
+                    clock_ms=lambda: clock[0], get_candidates=lambda: (record,))
+                def bind(owner):
+                    owner.bind_robot_pattern_flow_observer(
+                        observer.get, box_impulse_source_current=observer.box_impulse_source_current,
+                        box_impulse_observer=observer)
+                    owner.bind_robot_entry_coverage(lambda _: True, lambda _: None,
+                                                    box_impulse_ready=lambda _: True)
+                    owner.bind_autopilot_protection_health(lambda: True)
+                runtime.call(bind)
+                self.assertEqual(observer.once(), 0)
+                self.assertTrue(observer.recent_once())
+                self.assertEqual(len(observer.get_triangle_recent(record)), 1)
+                self.assertTrue(observer.pin_triangle_recent_for_entry(record))
+                self.assertEqual(triangle_flow_bounds(record, window[0]),
+                                 (Decimal("99"), Decimal("101")))
+                # Native PreTradeGuard and durable LIMIT creation; no mocked
+                # create_entry, account limit, risk reservation or fill finalizer.
+                committed = runtime.call(lambda owner: owner._robot_commit_triangle_impulse_entry(
+                    record, started.version, ({}, 5000), instrument))
+                self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                order_id = committed.robot_state["execution"]["limit_order_id"]
+                self.assertEqual(committed.robot_state["phase"], "TRIANGLE_IMPULSE_ENTRY")
+                self.assertIsNone(committed.robot_state["breakout_index"])
+                self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
+                                 {symbol.value: "ENTRY_PENDING"})
+                self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
+                    account, symbol)))
+                def event(event_id, bid, ask):
+                    clock[0] += 100
+                    current_book[0] = book(bid, ask)
+                    return runtime.call(lambda owner: owner.process_robot_market_event(
+                        symbol.value, current_book[0], event_id=event_id, received_at_ms=clock[0]))
+                # A marketable quote inside the Triangle must not fill.
+                event("triangle-inside", "99.9", "100")
+                order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
+                self.assertEqual(order.filled_quantity, 0)
+                event("triangle-fill", "101.5", "102")
+                trade = runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(account, symbol))
+                self.assertIsNotNone(trade, "native ordered event did not finalize the Triangle fill")
+                self.assertEqual(trade.candidate_id, record.candidate_id)
+                self.assertEqual(trade.direction, "LONG")
+                self.assertEqual(trade.entry_path, "LIMIT")
+                self.assertGreater(trade.entry_quantity, 0)
+                key = PositionKey(account, Category.LINEAR, symbol, 0)
+                protection = runtime.call(lambda owner: owner.store.get_protection_projection(key))
+                self.assertIsNotNone(protection)
+                self.assertEqual(protection.stop_loss, trade.stop_price)
+                self.assertEqual(protection.take_profit, trade.take_price)
+                self.assertLess(protection.stop_loss, trade.average_entry)
+                self.assertGreater(protection.take_profit, trade.average_entry)
+                self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
+                                 {symbol.value: "EXPOSURE"})
+                self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                    record.candidate_id)).status, "OPEN")
+                # The same ordered production protection path executes the TAKE.
+                take = protection.take_profit
+                event("triangle-take", str(take + instrument.tick_size),
+                      str(take + 2 * instrument.tick_size))
+                closed = runtime.call(lambda owner: owner.store.get_robot_trade(trade.trade_id))
+                self.assertEqual(closed.exit_reason, "TAKE")
+                self.assertIsNotNone(closed.exit_time_ms)
+                position = runtime.call(lambda owner: owner.store.get_position_projection(key))
+                self.assertEqual(position.side.value, "Flat")
+                self.assertEqual(position.quantity.value, Decimal("0"))
+                self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                    account, symbol)), ())
+                self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_runtime_state(
+                    account)).recovery_status, "READY")
+            finally:
+                if observer is not None:
+                    observer.close()
+                runtime.close()
+
     def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
         from tests.test_sustained_absorption import L200WindowTests
 

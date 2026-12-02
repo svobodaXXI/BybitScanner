@@ -304,12 +304,12 @@ class L200WindowTests(unittest.TestCase):
             closed_at_ms=close, decision_ms=close + 5000, cursor=cursor,
         ))
 
-    def recent_fixture(self):
+    def recent_fixture(self, *, day_offset=0):
         from terminal.market_data.impulse_observation import ObservedPrint
         record, _, _, _, _, _, _ = self.joined_fixture()
         args = self.fixture()
         # Entire 20s interval ends inside a still-open M1.
-        shift = 1_820_000
+        shift = 1_820_000 + day_offset
         record.approved_at_ms = record.updated_at_ms = args["known"] + shift
         frames = tuple((received + shift, {
             **frame, "cts": frame["cts"] + shift, "ts": frame["ts"] + shift,
