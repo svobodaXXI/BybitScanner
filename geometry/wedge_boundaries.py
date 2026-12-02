@@ -176,6 +176,103 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
     return result[0], result[1]
 
 
+def build_control_outer_lines(highs, lows, upper, lower, strict_upper,
+                              strict_lower, candles, current_index):
+    """Tight enclosing strict ray when a confirmed control ray is impossible.
+
+    Reuse a later-contact candidate's first anchor and the opposite
+    boundary's confirmed point 2. A closed wick is a geometric contact,
+    not a structural pivot. Independent real-pivot support is mandatory.
+    The existing same-episode selector still requires an admitted predecessor.
+    """
+    import math
+    from .candidate import DEFAULT_TOLERANCE_PERCENT, _error_percent, _calculate_absolute_errors
+    from .trendline import fit_anchor_trendline, calculate_price
+
+    if candles is None or current_index is None or not 0 <= current_index < len(candles):
+        return [], []
+    frame = candles.iloc[:current_index+1]
+    result = []
+    for side, col, sign, pivots, originals, opposite in (
+        ("upper", "high", 1, highs, upper+strict_upper, lower),
+        ("lower", "low", -1, lows, lower+strict_lower, upper),
+    ):
+        extra, seen = [], set()
+        for old in originals:
+            if not isinstance(old, dict) or old.get("strict_wedge_same_swing_contact") is not None:
+                continue
+            line = old["line"]
+            a, later = line["anchor_index"], line["second_index"]
+            if sign*line["slope"] >= 0 or old["points"][-1]["index"] != later:
+                continue
+            if a < 0 or later > current_index-PIVOT_RIGHT:
+                continue
+            price = float(line["anchor_price"])
+            if not math.isfinite(price) or price <= 0 or float(frame[col].iloc[a]) != price:
+                continue
+            for other in opposite:
+                if not isinstance(other, dict):
+                    continue
+                ol = other["line"]
+                b, end = ol["anchor_index"], ol["second_index"]
+                if not (a < b < end < later and end == other["points"][-1]["index"]):
+                    continue
+                if not (line["slope"] < ol["slope"] < 0 if sign==1 else 0 < ol["slope"] < line["slope"]):
+                    continue
+                prior = [p for p in pivots if a < p["index"] < end]
+                if len(prior) < 2:
+                    continue
+                control = max(prior,key=lambda p:p["index"])
+                k = control["index"]
+                if not any(p["index"] == k and p["price"] == control["price"] for p in old["points"]):
+                    continue
+                key = (a,b,end,k,float(ol["anchor_price"]),float(ol["second_price"]))
+                if key in seen:
+                    continue
+                direct = fit_anchor_trendline([{"index":a,"price":price},control])
+                breaches = evaluate_strict_wedge_wicks(direct,frame,side,end,current_index)
+                if not breaches or not any(p["index"] < k and p["index"] in breaches for p in prior):
+                    continue
+                values = frame[col].iloc[a+1:end+1].to_numpy(dtype=float)
+                if not all(math.isfinite(x) and x > 0 for x in values):
+                    continue
+                offset = max(range(1,len(values)+1),key=lambda j:sign*(values[j-1]-price)/j)
+                contact_index = a+offset
+                if not (k < contact_index < end and offset >= DEFAULT_MIN_LINE_SPAN
+                        and contact_index not in {p["index"] for p in pivots}):
+                    continue
+                anchor = {"index":a,"price":price,"type":col}
+                contact = {"index":contact_index,"price":float(values[offset-1]),
+                           "type":col,"contact_kind":"CLOSED_WICK_NOT_CONFIRMED_PIVOT"}
+                ray = fit_anchor_trendline([anchor,contact])
+                if ray is None or sign*ray["slope"] >= 0:
+                    continue
+                errors = [(p,_error_percent(float(p["price"]),calculate_price(ray,p["index"]))) for p in prior]
+                support = [p for p,e in errors if e is not None and e <= DEFAULT_TOLERANCE_PERCENT]
+                if (len(support)<2 or control not in support
+                        or not any(p["index"] in breaches and p["index"]<k for p in support)):
+                    continue
+                points = [anchor,*support,contact]
+                absolute = _calculate_absolute_errors(ray,points)
+                ray.update(points=len(points),confirmations=len(support),
+                           error_mean=sum(absolute)/len(absolute),error_max=max(absolute),
+                           structure_span=offset,support_ratio=len(support)/len(prior),
+                           confirmation_error_percent=sum(e for _,e in errors if e is not None)/len(errors),
+                           contact_kind=contact["contact_kind"])
+                candidate = dict(points=points,line=ray,anchor_index=a,second_index=contact_index,
+                    confirmations=len(support),support_ratio=len(support)/len(prior),structure_span=offset,
+                    strict_wedge_support=side,strict_wedge_control_contact=k,
+                    strict_wedge_control_outer={"price":float(control["price"]),
+                        "opposite":(b,float(ol["anchor_price"]),end,float(ol["second_price"])),
+                        "earlier_obstruction":tuple(p["index"] for p in support if p["index"]<k and p["index"] in breaches)})
+                pair = (candidate,other) if sign==1 else (other,candidate)
+                if control_anchor_pair_allowed(*pair,highs,lows,frame,current_index):
+                    seen.add(key)
+                    extra.append(candidate)
+        result.append(extra)
+    return result[0],result[1]
+
+
 def control_anchor_pair_allowed(upper, lower, highs, lows, candles, current_index):
     """The control contact must precede the actual opposite episode extreme."""
     up = upper.get("strict_wedge_control_contact") if isinstance(upper, dict) else None
@@ -198,9 +295,15 @@ def control_anchor_pair_allowed(upper, lower, highs, lows, candles, current_inde
         return False
     start = min(ul["anchor_index"], ll["anchor_index"])
     end = other["points"][-1]["index"]
+    outer = strict.get("strict_wedge_control_outer")
     if not (start <= strict["anchor_index"] < control < end <= current_index
             and end == other["second_index"]
-            and strict["points"][-1]["index"] == control):
+            and strict["points"][-1]["index"] == (strict["second_index"] if outer else control)):
+        return False
+    if outer and (tuple(outer["opposite"]) != (other["anchor_index"],other["line"]["anchor_price"],
+                                              other["second_index"],other["line"]["second_price"])
+                  or not control < strict["second_index"] < end
+                  or not outer.get("earlier_obstruction")):
         return False
     earlier = [p for p in pivots if start <= p["index"] < end]
     if not earlier or max(earlier, key=lambda p:p["index"])["index"] != control:
@@ -265,7 +368,9 @@ def prefer_mandatory_control_contacts(candidates):
                     or pm.get("countertrend_apex_recovery") or pm.get("short_extension_contact")):
                 continue
             side = "upper" if family == "falling" else "lower"
-            if not any(point["index"] == control and point["price"] == strict["second_price"]
+            outer = g.pair_metrics.get("strict_wedge_control_outer")
+            price = outer["price"] if outer else strict["second_price"]
+            if not any(point["index"] == control and point["price"] == price
                        for point in og.candidate_points.get(side, ())):
                 continue
             drop.discard(i)
