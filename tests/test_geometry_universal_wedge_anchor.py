@@ -469,9 +469,28 @@ class PlateauImpulseWitnessTest(unittest.TestCase):
         self.assertEqual(list(frame.low.iloc[163:165]),[170.48,170.48])
         self.assertNotIn(163,[p["index"] for p in ls])
         self.assertNotIn(164,[p["index"] for p in ls])
-        self.assertEqual(_confirmed_plateau_reversal("low",160,170,frame,198),(163,170.48))
+        # The owner's tie-break is the last equal extremum. Confirmation
+        # only becomes available three closed candles after that contact.
+        self.assertEqual(_confirmed_plateau_reversal("low",160,170,frame,198),(164,170.48))
         self.assertIsNone(_confirmed_plateau_reversal("low",160,170,frame,166))
+        self.assertEqual(_confirmed_plateau_reversal("low",160,170,frame,167),(164,170.48))
         self.assertIsNone(_confirmed_plateau_reversal("low",160,167,frame,198))
+        mirrored=pd.DataFrame({"high":300-frame.low})
+        self.assertEqual(_confirmed_plateau_reversal("high",160,170,mirrored,198),(164,float(mirrored.high.iloc[164])))
+        # In a rising lower ray the earlier equal low would leave the
+        # later wick outside. In a falling upper ray the inverse applies.
+        def ray(a,b,index):
+            return a[1]+(b[1]-a[1])*(index-a[0])/(b[0]-a[0])
+        origin=(155,float(frame.low.iloc[155]))
+        early=(163,float(frame.low.iloc[163]))
+        late=(164,float(frame.low.iloc[164]))
+        self.assertGreater(ray(origin,early,164),late[1])
+        self.assertLess(ray(origin,late,163),early[1])
+        upper_origin=(155,300-origin[1])
+        upper_early=(163,300-early[1])
+        upper_late=(164,300-late[1])
+        self.assertLess(ray(upper_origin,upper_early,164),upper_late[1])
+        self.assertGreater(ray(upper_origin,upper_late,163),upper_early[1])
         args=("high",140,172.06,155,169.98,hs,ls,frame,198)
         with patch("geometry.pair_metrics._confirmed_plateau_reversal",return_value=None):
             self.assertIsNone(_countertrend_start_witness(*args))
