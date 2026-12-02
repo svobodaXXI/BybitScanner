@@ -330,19 +330,16 @@ def _confirmed_plateau_reversal(side, first, stop, candles, current_index):
         return None
     if not 0 <= current_index < len(candles) or side not in candles.columns:
         return None
+    from pivots import confirmed_equal_extrema
     values = candles[side].iloc[:current_index+1].to_numpy(dtype=float)
-    sign = 1 if side == "high" else -1
-    i = max(first, PIVOT_LEFT)
-    while i < min(stop, len(values)):
-        j = i
-        while j+1 < len(values) and values[j+1] == values[i]:
-            j += 1
-        if (j > i and i > 0 and values[i-1] != values[i]
-                and j+PIVOT_RIGHT < min(stop, len(values))
-                and all(sign*(values[i]-v) > 0 for v in values[i-PIVOT_LEFT:i])
-                and all(sign*(values[i]-v) > 0 for v in values[j+1:j+1+PIVOT_RIGHT])):
-            return j, float(values[j])
-        i = j+1
+    # The complete plateau must begin inside the requested episode.
+    for p in confirmed_equal_extrema(values, side, PIVOT_LEFT, PIVOT_RIGHT):
+        j = p["index"]
+        i = j
+        while i > 0 and values[i-1] == values[j]:
+            i -= 1
+        if first <= i and j+PIVOT_RIGHT < stop:
+            return j, p["price"]
     return None
 
 
