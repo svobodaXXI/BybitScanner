@@ -607,10 +607,31 @@ class PythOwnerAnchorEvidenceTest(unittest.TestCase):
                         end=g.end_index,sequence=g.pair_metrics.get("anchor_sequence"),
                         validation=g.validation,boundary=_is_boundary_structurally_valid(g))
         full_h,full_l=find_pivots(frame.copy())
+        baseline=analyze_geometry(hs,ls,cut,prefix,_freshness_predicate)
+        full_baseline=analyze_geometry(full_h,full_l,198,frame,_freshness_predicate)
+        # Exact source: only wicks 90/91 exceed H77. No body does.
+        # This is not the existing sustained-body contour exception.
+        old_high=float(frame.high.iloc[77])
+        self.assertEqual([i for i in range(78,172) if frame.high.iloc[i]>old_high],[90,91])
+        self.assertFalse(any(max(frame.open.iloc[i],frame.close.iloc[i])>old_high
+                             for i in range(78,172)))
+        self.assertTrue(direct.validation["valid"])
+        self.assertFalse(direct.pair_metrics["anchor_sequence"]["valid"])
+        # Test-only counterfactual for this exact owner pair. Do not waive
+        # any other geometry gate or inject a candidate into the pool.
+        from unittest.mock import patch
+        def exact_pair_only(u,l,h,lows,candles,current_index):
+            if (u["line"]["anchor_index"],u["line"]["second_index"],
+                    l["line"]["anchor_index"],l["line"]["second_index"]) == (90,171,64,150):
+                return True
+            return _extension_has_outer_contour_evidence(u,l,h,lows,candles,current_index)
+        with patch("geometry.pair_metrics._extension_has_outer_contour_evidence",
+                   side_effect=exact_pair_only):
+            counterfactual=analyze_geometry(hs,ls,cut,prefix,_freshness_predicate)
+            full_counterfactual=analyze_geometry(full_h,full_l,198,frame,_freshness_predicate)
         print("PYTH_OWNER_NATIVE",json.dumps(dict(
-            prefix=identity(analyze_geometry(hs,ls,cut,prefix,_freshness_predicate)),
-            direct=identity(direct),
-            full=identity(analyze_geometry(full_h,full_l,198,frame,_freshness_predicate))),
+            prefix=identity(baseline), direct=identity(direct),full=identity(full_baseline),
+            counterfactual=identity(counterfactual),full_counterfactual=identity(full_counterfactual)),
             default=str,sort_keys=True))
 
 
