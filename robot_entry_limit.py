@@ -617,14 +617,35 @@ def build_triangle_impulse_limit_research(
     recheck its lease, READY epoch, directional admission, ownership, budget
     and protected order coverage. This pure quote is NOT an execution permit.
     """
+    return _build_boundary_impulse_limit_research(
+        record, flow_receipt, book, tick_size=tick_size, now_ms=now_ms,
+        max_book_age_ms=max_book_age_ms, wedge=False)
+
+
+def build_wedge_impulse_limit_research(
+    record, flow_receipt, book, *, tick_size: Decimal,
+    now_ms: int, max_book_age_ms: int = 1000,
+) -> PostBreakoutImpulseLimitResearch:
+    """Quote an unowned Wedge before a closed breakout; no execution authority."""
+    return _build_boundary_impulse_limit_research(
+        record, flow_receipt, book, tick_size=tick_size, now_ms=now_ms,
+        max_book_age_ms=max_book_age_ms, wedge=True)
+
+
+def _build_boundary_impulse_limit_research(
+    record, flow_receipt, book, *, tick_size, now_ms, max_book_age_ms, wedge,
+):
     import robot_protection
-    from robot_state_machine import triangle_flow_bounds
+    from robot_state_machine import triangle_flow_bounds, wedge_flow_bounds
     from retest_account_risk import position_worst_case_loss_usdt
     from terminal.market_data.models import BookHealth, NormalizedOrderBook
     from terminal.market_data.passive_box_replay import (
         BoundaryCrossingObservation, PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS,
-        RECENT_BOX_WINDOW_MS, triangle_recent_directions,
+        RECENT_BOX_WINDOW_MS, triangle_recent_directions, wedge_recent_directions,
     )
+    family = "Wedge" if wedge else "Triangle"
+    directions = wedge_recent_directions if wedge else triangle_recent_directions
+    bounds = wedge_flow_bounds if wedge else triangle_flow_bounds
 
     try:
         if (type(now_ms) is not int or now_ms <= 0
@@ -632,12 +653,14 @@ def build_triangle_impulse_limit_research(
                 or not isinstance(tick_size, Decimal)
                 or not tick_size.is_finite() or tick_size <= 0
                 or not isinstance(flow_receipt, PatternRecentPrintJoin)):
-            raise RobotEntryLimitError("Triangle impulse receipt or quote clock unavailable")
+            raise RobotEntryLimitError(f"{family} impulse receipt or quote clock unavailable")
         receipt = flow_receipt
         direction = receipt.absorption.direction
         crossing = receipt.boundary_crossing
-        if (direction not in triangle_recent_directions(record, decision_ms=now_ms)
-                or receipt.pattern != "Triangle Compression"
+        if (direction not in directions(record, decision_ms=now_ms)
+                or receipt.pattern != record.signal_snapshot.get("pattern")
+                or receipt.pattern not in (("Falling Wedge", "Rising Wedge") if wedge
+                                           else ("Triangle Compression",))
                 or receipt.candidate_id != record.candidate_id
                 or receipt.state_revision != record.state_revision
                 or receipt.snapshot_sha256 != record.snapshot_sha256
@@ -660,7 +683,7 @@ def build_triangle_impulse_limit_research(
                 or len(receipt.print_facts_sha256) != 64
                 or any(c not in "0123456789abcdef" for c in receipt.print_facts_sha256)
                 or not isinstance(crossing, BoundaryCrossingObservation)):
-            raise RobotEntryLimitError("Triangle exact fresh crossing receipt unavailable")
+            raise RobotEntryLimitError(f"{family} exact fresh crossing receipt unavailable")
         long = direction == DIRECTION_LONG
         if (crossing.wave_accelerating is not True
                 or (receipt.print_transition.buy_wave_accelerating if long
@@ -670,58 +693,79 @@ def build_triangle_impulse_limit_research(
                 or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
                        <= crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
                 or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
-            raise RobotEntryLimitError("Triangle directional impulse not confirmed")
-        at_end = triangle_flow_bounds(record, receipt.end_ms)
-        current = triangle_flow_bounds(record, now_ms)
+            raise RobotEntryLimitError(f"{family} directional impulse not confirmed")
+        at_end = bounds(record, receipt.end_ms)
+        current = bounds(record, now_ms)
         if at_end is None or current is None:
-            raise RobotEntryLimitError("Triangle frozen geometry expired or unavailable")
+            raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
         boundary_end = at_end[1] if long else at_end[0]
         if (crossing.boundary_at_end != boundary_end
                 or not 0 < crossing.best_bid < crossing.best_ask
                 or not (crossing.best_bid > boundary_end if long
                         else crossing.best_ask < boundary_end)):
-            raise RobotEntryLimitError("Triangle receipt geometry differs from frozen boundary")
+            raise RobotEntryLimitError(f"{family} receipt geometry differs from frozen boundary")
         if (not isinstance(book, NormalizedOrderBook)
                 or book.symbol.value != receipt.symbol or book.health is not BookHealth.READY
                 or type(book.received_at_ms) is not int
                 or not crossing.book_event_at_ms <= book.received_at_ms <= now_ms
                 or now_ms - book.received_at_ms > max_book_age_ms
                 or not book.bids or not book.asks):
-            raise RobotEntryLimitError("Triangle executable READY book unavailable")
+            raise RobotEntryLimitError(f"{family} executable READY book unavailable")
         for source_ms in (book.source_event_at_ms, book.source_matching_engine_cts_ms):
             if source_ms is not None and (type(source_ms) is not int
                     or not crossing.last_outside_print_at_ms <= source_ms <= now_ms):
-                raise RobotEntryLimitError("Triangle executable book source clock invalid")
+                raise RobotEntryLimitError(f"{family} executable book source clock invalid")
         bid, ask = book.bids[0].price.value, book.asks[0].price.value
         if not (0 < bid < ask and (bid > current[1] if long else ask < current[0])):
-            raise RobotEntryLimitError("Triangle executable book returned inside pattern")
+            raise RobotEntryLimitError(f"{family} executable book returned inside pattern")
         side = OrderSide.BUY if long else OrderSide.SELL
         price = ask if long else bid
         if normalize_limit_price(price, tick_size, side) != price:
-            raise RobotEntryLimitError("Triangle quote is not executable at tick")
+            raise RobotEntryLimitError(f"{family} quote is not executable at tick")
         fee = Decimal("0.0006")
         args = dict(proposed_entry=price, quantity=Decimal(1),
                     tick_size=tick_size, estimated_entry_fee=price*fee)
-        if record.robot_state["phase"] == PHASE_RETEST_DETECTED:
-            protection = robot_protection.preview_triangle_retest_protection(
-                record.signal_snapshot, record.robot_state, **args)
+        if wedge:
+            structural = robot_protection.wedge_structural_extreme(
+                record.signal_snapshot, direction)
+            reference, target = robot_protection.wedge_frozen_reference_target(
+                record.signal_snapshot, direction)
+            protection = robot_protection.build_protection_plan(
+                {"candidate_id": record.candidate_id, "status": "APPROVED",
+                 "timeframe": "1", "signal_snapshot": record.signal_snapshot},
+                record.robot_state, average_entry=price, structural_extreme=structural,
+                tick_size=tick_size, frozen_signal_reference_price=reference,
+                frozen_scanner_target_price=target,
+            )
+            net_rr = robot_protection.post_fill_net_rr(
+                direction, average_entry=price, quantity=Decimal(1),
+                entry_fee=price*fee, stop_price=protection.stop_price,
+                take_price=protection.take_price, exit_fee_rate=fee,
+            )
+            min_rr = max(Decimal("2"), robot_protection.wedge_min_entry_rr())
         else:
-            protection = robot_protection.preview_triangle_impulse_protection(
-                record.signal_snapshot, direction, **args)
-        if protection.net_rr < protection.min_net_rr:
-            raise RobotEntryLimitError("Triangle after-fee RR below native floor")
+            if record.robot_state["phase"] == PHASE_RETEST_DETECTED:
+                protection = robot_protection.preview_triangle_retest_protection(
+                    record.signal_snapshot, record.robot_state, **args)
+            else:
+                protection = robot_protection.preview_triangle_impulse_protection(
+                    record.signal_snapshot, direction, **args)
+            net_rr, min_rr = protection.net_rr, protection.min_net_rr
+        if net_rr < min_rr:
+            raise RobotEntryLimitError(f"{family} after-fee RR below native floor")
         risk = position_worst_case_loss_usdt(
             direction=direction, quantity=Decimal(1), entry_price=price,
             stop_price=protection.stop_price, fee_rate=fee,
         )
         if risk is None or risk <= 0:
-            raise RobotEntryLimitError("Triangle protective loss unavailable")
+            raise RobotEntryLimitError(f"{family} protective loss unavailable")
         # One initial attempt identity, even if a later quote changes direction.
+        tag = "wedge" if wedge else "triangle"
         digest = hashlib.sha256(
-            f"{record.candidate_id}\0triangle-impulse-limit".encode("utf-8")
+            f"{record.candidate_id}\0{tag}-impulse-limit".encode("utf-8")
         ).hexdigest()[:32]
         request = LimitCommandRequest(
-            client_action_id=ClientActionId(f"robot-impulse-triangle-{digest}"),
+            client_action_id=ClientActionId(f"robot-impulse-{tag}-{digest}"),
             symbol=receipt.symbol, side=side,
             volume=VolumeRequest(VolumeUnit.WORKING_VOLUME, Decimal("1")),
             sizing_reference_price=price, limit_price=price, time_in_force=TimeInForce.GTC,
@@ -730,13 +774,13 @@ def build_triangle_impulse_limit_research(
             candidate_id=record.candidate_id, state_revision=record.state_revision,
             breakout_known_at_ms=receipt.available_at_ms, decision_ms=now_ms,
             direction=direction, quoted_price=price, stop_price=protection.stop_price,
-            take_price=protection.take_price, planned_net_rr=protection.net_rr,
+            take_price=protection.take_price, planned_net_rr=net_rr,
             worst_loss_per_base_usdt=risk, request=request,
         )
     except RobotEntryLimitError:
         raise
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError) as error:
-        raise RobotEntryLimitError("Triangle impulse quote or protection unproven") from error
+        raise RobotEntryLimitError(f"{family} impulse quote or protection unproven") from error
 
 
 TRIANGLE_IMPULSE_LIMIT_MODE = "TRIANGLE_IMPULSE_LIMIT_V1"

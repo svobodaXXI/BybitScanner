@@ -472,6 +472,9 @@ class L200WindowTests(unittest.TestCase):
     def test_wedge_recent_crossing_uses_frozen_geometry_without_closed_breakout(self):
         from copy import deepcopy
         from robot_state_machine import initialize_state, wedge_flow_bounds
+        from robot_entry_limit import build_wedge_impulse_limit_research, RobotEntryLimitError
+        from terminal.domain.models import Symbol, Price, Quantity, OrderSide
+        from terminal.market_data.models import NormalizedOrderBook, BookHealth, PriceLevel
         from scanner_geometry_cursor import (
             build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
         )
@@ -497,6 +500,12 @@ class L200WindowTests(unittest.TestCase):
                                    "intercept": 200 if long else -101},
                     "apex": {"index": 103, "price": 97 if long else 105,
                              "valid_intersection": True},
+                    "pair_metrics": {"reference_price": "100" if long else "102",
+                                     "start_width": "10"},
+                    "touches": {
+                        "lower_touch_points": [{"index": 99, "price": "99", "counted": True}],
+                        "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+                    },
                 }
                 frozen = {
                     "pattern": pattern, "symbol": record.symbol.value,
@@ -542,6 +551,28 @@ class L200WindowTests(unittest.TestCase):
                 self.assertTrue(receipt.boundary_crossing.wave_accelerating)
                 self.assertFalse(receipt.trading_authorized)
                 self.assertIsNone(record.robot_state["breakout_index"])
+                book = NormalizedOrderBook(
+                    symbol=Symbol(record.symbol.value),
+                    bids=(PriceLevel(Price(D("101.5") if long else D("100")), Quantity(D("10"))),),
+                    asks=(PriceLevel(Price(D("102") if long else D("100.5")), Quantity(D("10"))),),
+                    health=BookHealth.READY, received_at_ms=now, available_depth=1,
+                )
+                quote = build_wedge_impulse_limit_research(
+                    record, receipt, book, tick_size=D("0.01"), now_ms=now)
+                self.assertEqual(quote.request.side, OrderSide.BUY if long else OrderSide.SELL)
+                self.assertEqual(quote.quoted_price, D("102") if long else D("100"))
+                self.assertEqual(quote.stop_price, D("100.47") if long else D("101.5"))
+                self.assertEqual(quote.take_price, D("109") if long else D("93"))
+                self.assertGreaterEqual(quote.planned_net_rr, D("2"))
+                self.assertFalse(quote.trading_authorized)
+                inside = replace(book, bids=(PriceLevel(Price(D("101")), Quantity(D("10"))),),
+                                 asks=(PriceLevel(Price(D("102")), Quantity(D("10"))),))
+                with self.assertRaises(RobotEntryLimitError):
+                    build_wedge_impulse_limit_research(
+                        record, receipt, inside, tick_size=D("0.01"), now_ms=now)
+                with self.assertRaises(RobotEntryLimitError):
+                    build_wedge_impulse_limit_research(
+                        record, receipt, book, tick_size=D("0.01"), now_ms=window[1]+5001)
                 self.assertIsNone(join_wedge_recent_prints(
                     record, {**data, "book_epoch": 2}, cursor, response,
                     window=window, decision_ms=now,

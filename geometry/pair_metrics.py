@@ -312,6 +312,37 @@ def _triangle_impulse_leg(
     )
 
 
+def _confirmed_plateau_reversal(side, first, stop, candles, current_index):
+    """Last contact of the first confirmed equal-price extremum plateau.
+
+    Owner rule: use the latest equal low (mirrored equal high) in a
+    contiguous plateau, not the earliest. This avoids leaving the later
+    equal low below a rising lower ray, or the later equal high above a
+    falling upper ray.
+
+    Local evidence only: never inserts a structural pivot or creates a
+    line anchor. The whole plateau and both strict neighborhoods must
+    be closed, and confirmation must precede the next same-side swing.
+    """
+    from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
+
+    if candles is None or current_index is None or side not in ("high", "low"):
+        return None
+    if not 0 <= current_index < len(candles) or side not in candles.columns:
+        return None
+    from pivots import confirmed_equal_extrema
+    values = candles[side].iloc[:current_index+1].to_numpy(dtype=float)
+    # The complete plateau must begin inside the requested episode.
+    for p in confirmed_equal_extrema(values, side, PIVOT_LEFT, PIVOT_RIGHT):
+        j = p["index"]
+        i = j
+        while i > 0 and values[i-1] == values[j]:
+            i -= 1
+        if first <= i and j+PIVOT_RIGHT < stop:
+            return j, p["price"]
+    return None
+
+
 def _countertrend_start_witness(side, a, pa, b, pb, same, opposite, candles, current_index):
     """A proved intermediate countertrend pivot, not a universal impulse-size gate.
 
@@ -346,8 +377,17 @@ def _countertrend_start_witness(side, a, pa, b, pb, same, opposite, candles, cur
     if c is None:
         return None
     d = next(((i,p) for i,p in op if i > c[0]), None)
-    if (d is None or not sign * (c[1]-pb) > 0
-            or not sign * (c[1]-d[1]) > 0
+    if not sign * (c[1]-pb) > 0:
+        return None
+    # The strict pivot detector deliberately excludes equal-price turns.
+    # Only when its next opposite point cannot even witness a reversal,
+    # use a closed, strictly bounded plateau before the next same-side
+    # swing. Do not substitute for a real but non-contracting reversal.
+    if d is None or not sign * (c[1]-d[1]) > 0:
+        next_same = next((i for i,_ in sp if i > c[0]), current_index+1)
+        stop = min(next_same, d[0] if d is not None else current_index+1)
+        d = _confirmed_plateau_reversal(other, c[0]+1, stop, candles, current_index)
+    if (d is None or not sign * (c[1]-d[1]) > 0
             or not abs(d[1]-c[1]) < abs(c[1]-pb)):
         return None
     _, dominates = _triangle_impulse_leg(other, b, pb, c[1], opposite, same)
