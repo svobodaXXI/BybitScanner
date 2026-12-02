@@ -402,7 +402,12 @@ class MandatoryControlOuterEnvelopeEvidence(unittest.TestCase):
         from unittest.mock import patch
         from geometry.envelope_metrics import evaluate_strict_wedge_wicks
         from geometry.trendline import fit_anchor_trendline
-        from geometry.wedge_boundaries import build_strict_wedge_support_lines, build_wedge_hull_support_lines
+        from geometry.wedge_boundaries import (
+            build_strict_wedge_support_lines, build_wedge_hull_support_lines,
+            build_control_outer_lines, control_anchor_pair_allowed,
+            prefer_mandatory_control_contacts,
+        )
+        from wedge.detector import detect_structure
         rows = [list(map(int, x.split(","))) for x in """4414,4414,4411,4411 4411,4412,4411,4412 4412,4413,4412,4412 4412,4420,4412,4418 4418,4427,4417,4426 4426,4426,4424,4425 4425,4425,4418,4423 4423,4423,4417,4417 4417,4422,4415,4422 4422,4424,4420,4423
 4423,4423,4421,4422 4422,4422,4420,4420 4420,4421,4418,4419 4419,4420,4418,4420 4420,4420,4419,4419 4419,4422,4419,4421 4421,4422,4421,4422 4422,4422,4419,4420 4420,4422,4420,4421 4421,4422,4421,4422
 4422,4424,4420,4423 4423,4425,4423,4425 4425,4428,4425,4428 4428,4429,4426,4427 4427,4428,4426,4426 4426,4429,4425,4429 4429,4429,4428,4428 4428,4428,4427,4428 4428,4428,4427,4427 4427,4427,4425,4426
@@ -447,6 +452,25 @@ class MandatoryControlOuterEnvelopeEvidence(unittest.TestCase):
         upper,lower = filter_candidates(build_candidate_lines(hs)),filter_candidates(build_candidate_lines(ls))
         wu,wl = build_strict_wedge_support_lines(hs,ls,upper,lower,frame,198)
         hu,hl = build_wedge_hull_support_lines(hs,ls,upper,lower,frame,198)
+        cu,cl = build_control_outer_lines(hs,ls,upper,lower,wu,wl,frame,198)
+        pick = lambda pool,a,b:next((c for c in pool if (c["anchor_index"],c["second_index"])==(a,b)),None)
+        recovered, other = pick(cu,147,185), pick(lower,152,192)
+        self.assertIsNotNone(recovered)
+        self.assertIsNotNone(other)
+        self.assertEqual(recovered["strict_wedge_control_contact"],183)
+        self.assertEqual(recovered["strict_wedge_control_outer"]["earlier_obstruction"],(170,))
+        self.assertEqual(recovered["confirmations"],2)
+        self.assertEqual(recovered["line"]["contact_kind"],"CLOSED_WICK_NOT_CONFIRMED_PIVOT")
+        self.assertTrue(control_anchor_pair_allowed(recovered,other,qh,ql,frame,198))
+        self.assertFalse(control_anchor_pair_allowed(recovered,other,qh,ql,None,198))
+        broken=frame.copy()
+        broken.loc[186,"high"]=45.
+        self.assertFalse(control_anchor_pair_allowed(recovered,other,qh,ql,broken,198))
+        without_point2=frame.copy()
+        without_point2.loc[190,"low"]=43.7
+        self.assertFalse(control_anchor_pair_allowed(recovered,other,qh,ql,without_point2,198))
+        with patch.object(engine,"build_control_outer_lines",return_value=([],[])):
+            baseline=engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate)
         traces=[]
         native=engine.evaluate_candidate_pair
         def observe(u,v,*args,**kwargs):
@@ -462,7 +486,13 @@ class MandatoryControlOuterEnvelopeEvidence(unittest.TestCase):
                     boundary=None if g is None else engine._is_boundary_structurally_valid(g),
                     fresh=None if g is None else engine._is_candidate_fresh(g,_freshness_predicate)))
             return g
-        with patch.object(engine,"evaluate_candidate_pair",side_effect=observe):
+        def prove(cs):
+            recovered_only=[c for c in cs if c["geometry"].pair_metrics.get("strict_wedge_control_outer")]
+            self.assertTrue(recovered_only)
+            self.assertEqual(prefer_mandatory_control_contacts(recovered_only),[])
+            return prefer_mandatory_control_contacts(cs)
+        with patch.object(engine,"evaluate_candidate_pair",side_effect=observe), \
+                patch.object(engine,"prefer_mandatory_control_contacts",side_effect=prove):
             winner=engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate)
         def identity(g):
             return None if g is None else [g.upper_line["anchor_index"],g.upper_line["second_index"],
@@ -474,8 +504,10 @@ class MandatoryControlOuterEnvelopeEvidence(unittest.TestCase):
             regular_upper=contacts(upper),regular_lower=contacts(lower),
             strict_upper=contacts(wu),strict_lower=contacts(wl),
             hull_upper=contacts(hu),hull_lower=contacts(hl),traces=traces),default=str,sort_keys=True))
-        # Diagnostic only: the native selection and earliest exclusion are
-        # recorded before proposing any change to the production generator.
+        self.assertEqual(identity(baseline),[147,195,152,192,195])
+        self.assertEqual(identity(winner),[147,185,152,192,192])
+        self.assertTrue(winner.pair_metrics["anchor_sequence"]["valid"])
+        self.assertTrue(detect_structure(winner,candles=frame)["detected"])
 
 
 if __name__=="__main__":
