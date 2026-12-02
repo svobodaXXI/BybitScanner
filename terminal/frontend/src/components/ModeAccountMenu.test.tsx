@@ -179,3 +179,56 @@ describe("Terminal positions during account projection recovery", () => {
     expect(screen.queryByRole("dialog", { name: "Открытые позиции" })).not.toBeInTheDocument();
   });
 });
+
+describe("Terminal Full Close confirmation scope", () => {
+  it("discards MAIN confirmation on symbol and session changes and only submits a fresh confirmation", async () => {
+    const fetchMock = vi.fn(async (_url: string, _options?: RequestInit) => ({
+      ok: true, json: async () => ({
+        status: "completed", reason_code: "completed", command_id: "cmd-close",
+        reconciliation_required: false,
+      }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const props = {
+      mode: "TERMINAL" as const, onModeChange: vi.fn(), paperState: null,
+      activeLimitOrders: [], refreshPaperState: async () => {}, refreshMain: async () => {},
+      sizingReferencePrice: "110", authoritativeTickSize: "0.5",
+      limitDraftState: EMPTY_LIMIT_DRAFT_STATE, dispatchLimitDraft: vi.fn(),
+      onLimitDraftConfirm: vi.fn(), onPositionSideChange: vi.fn(),
+      modeAccountId: main.id, mutationsAllowed: false, liveMarketAllowed: true,
+    };
+    const mainProjection = {
+      ...projection, account_id: main.id, provider: "BYBIT" as const,
+      environment: "MAINNET" as const, read_only: false,
+      capabilities: { market: true, limit: true, stop: true, take: true, full_close: true },
+      positions: ["BTCUSDT", "ETHUSDT"].map(symbol => ({
+        account_id: main.id, symbol, side: "Long", size: "1",
+        average_entry: "100", mark_price: "110", unrealized_pnl: "10",
+      })),
+    };
+    const { rerender } = render(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={mainProjection} />);
+    const openClose = () => fireEvent.click(screen.getByRole("button", { name: "Закрыть позицию" }));
+    const dialog = () => screen.queryByRole("dialog", { name: "Закрыть позицию?" });
+    const closeCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/manual-main/trade/full-close");
+    openClose();
+    expect(dialog()).toHaveTextContent("BTCUSDT");
+    rerender(<ModePanel {...props} symbol="ETHUSDT" accountWorkspaceProjection={mainProjection} />);
+    expect(dialog()).not.toBeInTheDocument();
+    rerender(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={mainProjection} />);
+    expect(dialog()).not.toBeInTheDocument();
+    openClose();
+    const nextSession = { ...mainProjection, session_generation: 2 };
+    rerender(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={nextSession} />);
+    expect(dialog()).not.toBeInTheDocument();
+    expect(closeCalls()).toHaveLength(0);
+    rerender(<ModePanel {...props} symbol="ETHUSDT" accountWorkspaceProjection={nextSession} />);
+    openClose();
+    expect(dialog()).toHaveTextContent("ETHUSDT");
+    fireEvent.click(screen.getByRole("button", { name: "ЗАКРЫТЬ ПОЗИЦИЮ" }));
+    await waitFor(() => expect(closeCalls()).toHaveLength(1));
+    expect(JSON.parse(String(closeCalls()[0]?.[1]?.body))).toMatchObject({
+      symbol: "ETHUSDT", account_id: main.id, session_generation: 2, confirmed: true,
+    });
+    await waitFor(() => expect(dialog()).not.toBeInTheDocument());
+  });
+});

@@ -223,6 +223,17 @@ without completion raises `ScannerProcessError`, the coordinator returns to
 `SCANNER_STOPPED`, and Robot protection is untouched. A finishing child exits by
 itself; only a child that does not is hard-stopped (exit code 1).
 
+2026-12-02 — proposed narrow P0 recovery exception (#1291): within an already
+confirmed owner START session, a typed requests ConnectionError wrapping an
+urllib3 ReadTimeoutError for api.bybit.com, received before first progress or
+any Box/candidate callback, may retry once in a new child after proven prior
+child exit. Reuse the normal inter-pass interval; STOP, PAUSE and backend
+shutdown retain precedence. A successful pass resets the consecutive retry
+budget; a second failure, unclassified exception, post-work timeout, or
+unproven teardown ends the session fail-closed. No new START authority, Robot
+state, admission, trading or protection change. This exception is not owner
+runtime acceptance; release and verification remain separate.
+
 The child never outlives its backend (no second Scanner owner, no Scanner
 Telegram/file effects without an owner): on Windows it runs in a Job Object with
 `KILL_ON_JOB_CLOSE` whose only handle the backend holds, so the OS ends it the

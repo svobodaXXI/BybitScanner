@@ -32,6 +32,8 @@ Validated Geometry Model
 - С‚РѕСЂРіРѕРІС‹С… СЂРµС€РµРЅРёР№.
 """
 
+from .validation.apex_quality import evaluate_apex_quality
+
 from .candidate import (
     build_candidate_lines
 )
@@ -49,7 +51,8 @@ from .pair_metrics import _triangle_impulse_leg, first_wave_extension_valid
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
-    restrict_recovered_strict_contacts,
+    restrict_recovered_strict_contacts, control_anchor_pair_allowed,
+    prefer_mandatory_control_contacts,
 )
 
 from .ranking import (
@@ -330,6 +333,68 @@ def _recovered_impulse_valid(upper_line, lower_line, highs, lows):
     return valid
 
 
+def _recover_countertrend_apex(deferred, comparisons):
+    """Admit a distant-apex replacement only with exact same-episode proof.
+
+    The rejected regular pair attests A->B->C; the replacement starts at
+    B, then C, preserves the strict boundary and both later contacts/END.
+    All original gates except apex distance must already hold. No other
+    candidate is relaxed and the rejected comparison never enters ranking.
+    """
+    def contact(line, second=False):
+        key = "second" if second else "anchor"
+        return (line.get(key + "_index"), line.get(key + "_price"))
+
+    def boundaries(g, family):
+        return ((g.lower_line, g.upper_line) if family == "rising"
+                else (g.upper_line, g.lower_line))
+
+    recovered = []
+    for candidate in deferred:
+        g = candidate["geometry"]
+        seq = g.pair_metrics["anchor_sequence"]
+        family = seq["family"]
+        strict, other = boundaries(g, family)
+        for previous in comparisons:
+            old = previous["geometry"]
+            os = old.pair_metrics["anchor_sequence"]
+            if (not previous["fresh"] or previous["mode_priority"] != 1
+                    or previous["strict_wick_exception"]
+                    or previous.get("same_swing_contact") is not None
+                    or os.get("family") != family
+                    or not old.validation.get("valid")
+                    or old.end_index != g.end_index):
+                continue
+            old_strict, old_other = boundaries(old, family)
+            if (contact(strict) != contact(old_strict)
+                    or contact(strict, True) != contact(old_strict, True)
+                    or contact(other, True) != contact(old_other, True)
+                    or os.get("primary_anchor") != old_other.get("anchor_index")
+                    or os.get("primary_anchor") != seq.get("impulse_origin_index")
+                    or os.get("secondary_anchor") != strict.get("anchor_index")
+                    or os.get("countertrend_start_witness") != seq.get("primary_anchor")
+                    or os.get("third_pivot_index") != seq.get("secondary_anchor")
+                    or seq.get("primary_anchor") != strict.get("anchor_index")
+                    or seq.get("secondary_anchor") != other.get("anchor_index")):
+                continue
+            quality = evaluate_apex_quality(g.upper_line, g.lower_line, g.apex,
+                g.start_index, g.end_index, max_ratio=float("inf"))
+            if not quality["valid"]:
+                continue
+            # Explicitly retain the former failed distance check as evidence.
+            g.pair_metrics["countertrend_apex_recovery"] = {
+                "rejected_start": os["primary_anchor"],
+                "replacement_start": seq["primary_anchor"],
+                "original_apex_quality": g.validation["checks"]["apex_quality"],
+            }
+            quality["reason"] = "Distant apex accepted for proven same-episode anchor correction"
+            g.validation = dict(g.validation, valid=True, failed_checks=[],
+                checks=dict(g.validation["checks"], apex_quality=quality))
+            recovered.append(dict(candidate, score=rank_geometry(g)))
+            break
+    return recovered
+
+
 def analyze_geometry(
     highs,
     lows,
@@ -481,6 +546,8 @@ def analyze_geometry(
     #
 
     ranked_candidates = []
+    countertrend_comparisons = []
+    distant_apex_candidates = []
 
     # ATR(14) depends on the CLOSED candle window, not on the candidate
     # lines. Compute it once, then reuse its exact pandas values across
@@ -550,6 +617,13 @@ def analyze_geometry(
 
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
+            control_contact = next((c.get("strict_wedge_control_contact")
+                                    for c in (upper_candidate, lower_candidate)
+                                    if isinstance(c, dict) and c.get("strict_wedge_control_contact") is not None), None)
+            if control_contact is not None and (uses_recovery or not control_anchor_pair_allowed(
+                    upper_candidate, lower_candidate, local_highs or pair_highs,
+                    local_lows or pair_lows, candles, current_index)):
+                continue
             if not wedge_hull_pair_allowed(upper_candidate, lower_candidate,
                                            pair_highs, pair_lows, candles, current_index):
                 continue
@@ -591,6 +665,8 @@ def analyze_geometry(
 
             if geometry is None:
                 continue
+            if control_contact is not None:
+                geometry.pair_metrics["strict_wedge_control_contact"] = control_contact
 
             # Carry the origin of the additional pair into cached/replayed
             # evaluations, so recovery cannot be reclassified as stale
@@ -635,11 +711,27 @@ def analyze_geometry(
                 {}
             )
 
-            if not validation.get(
-                "valid",
-                False
-            ):
-                continue
+            distant_apex = False
+            if not validation.get("valid", False):
+                pm = getattr(geometry, "pair_metrics", {}) or {}
+                seq = pm.get("anchor_sequence") or {}
+                distant_apex = (
+                    candles is not None
+                    and validation.get("failed_checks") == ["apex_quality"]
+                    and validation.get("checks", {}).get("apex_quality", {}).get("reason") == "Apex extension too large"
+                    and seq.get("family") in ("rising", "falling")
+                    and seq.get("valid")
+                    and pm.get("geometry_mode") == "CANONICAL"
+                    and pm.get("strict_wick_exception_index") is None
+                    and not seq.get("extended_first_wave")
+                    and not pm.get("wedge_hull_support")
+                    and not pm.get("recovered_structural_start")
+                    and not pm.get("short_extension_contact")
+                    and not any(is_strict_wedge_support(c) for c in (upper_candidate, lower_candidate))
+                    and _is_candidate_fresh(geometry, freshness_predicate)
+                )
+                if not distant_apex:
+                    continue
 
             #
             # 4b. Locality admission
@@ -677,10 +769,20 @@ def analyze_geometry(
             # pool, and there is no fallback rescue through ranking/score.
             #
 
-            if not _is_anchor_sequence_valid(
-                geometry
-            ):
-                continue
+            comparison_only = False
+            if not _is_anchor_sequence_valid(geometry):
+                pm = getattr(geometry, "pair_metrics", {}) or {}
+                seq = pm.get("anchor_sequence") or {}
+                comparison_only = (
+                    seq.get("countertrend_start_witness") is not None
+                    and pm.get("countertrend_comparison_mode") in ("CANONICAL", "EXPLORATORY")
+                    and not pm.get("wedge_hull_support")
+                    and not pm.get("recovered_structural_start")
+                    and not pm.get("short_extension_contact")
+                    and _is_candidate_fresh(geometry, freshness_predicate)
+                )
+                if not comparison_only:
+                    continue
 
             #
             # 5. Geometry Ranking
@@ -704,6 +806,8 @@ def analyze_geometry(
                 "EXPLORATORY"
             )
 
+            if comparison_only:
+                geometry_mode = pair_metrics["countertrend_comparison_mode"]
             mode_priority = (
                 1
                 if geometry_mode == "CANONICAL"
@@ -717,7 +821,12 @@ def analyze_geometry(
                     geometry, freshness_predicate):
                 continue
 
-            ranked_candidates.append(
+            if control_contact is not None and (comparison_only or distant_apex
+                    or not _is_candidate_fresh(geometry, freshness_predicate)):
+                continue
+
+            (countertrend_comparisons if comparison_only else distant_apex_candidates
+             if distant_apex else ranked_candidates).append(
                 {
                     "geometry":
                         geometry,
@@ -762,7 +871,9 @@ def analyze_geometry(
     # then the existing geometry_score. Scores are not recalculated.
     #
 
+    ranked_candidates.extend(_recover_countertrend_apex(distant_apex_candidates, countertrend_comparisons))
     ranked_candidates = restrict_recovered_strict_contacts(ranked_candidates)
+    ranked_candidates = prefer_mandatory_control_contacts(ranked_candidates)
     eligible_candidates = [
         candidate
         for candidate in ranked_candidates
@@ -774,7 +885,9 @@ def analyze_geometry(
     else:
         # Resolve proven same-episode ownership before comparing fit quality.
         eligible_candidates = _preserve_corrective_episode(eligible_candidates, candles)
-        eligible_candidates = prefer_recovered_wedge_hulls(eligible_candidates, candles)
+        eligible_candidates = prefer_recovered_wedge_hulls(
+            eligible_candidates, candles, comparison_only=countertrend_comparisons
+        )
 
     best_geometry = None
 

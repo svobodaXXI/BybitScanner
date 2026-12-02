@@ -10,6 +10,8 @@ import { timeToDrawingLogical } from "./replayDrawingCoordinates";
 import { projectArchivedBoundary } from "../chart/archivedBoundaryDrawings";
 import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
 
+export type RobotExitAction = "WEDGE_PARTIAL" | "CATAPULT_FULL" | "CATAPULT_REMAINDER";
+
 export type PaperAllocation = {
   execution_id: string;
   order_id: string;
@@ -20,6 +22,7 @@ export type PaperAllocation = {
   occurred_at_ms: number;
   allocation_role: "OPEN" | "REVERSAL_OPEN" | "INCREASE" | "REDUCE" | "CLOSE";
   controller: "ROBOT" | "MANUAL";
+  robot_exit_action?: RobotExitAction;
 };
 
 export type D2DecisionObservation = {
@@ -110,6 +113,14 @@ export type PaperCampaignContext = {
   campaign_terminal_state: "PROVEN" | "UNPROVEN";
 };
 
+export type PaperBreakevenStop = {
+  action_id: string;
+  partial_execution_id: string;
+  occurred_at_ms: number;
+  previous_stop: string;
+  stop_price: string;
+};
+
 export type PaperEpisodeFacts = {
   schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1";
   namespace: "PAPER_READ_ONLY";
@@ -131,6 +142,7 @@ export type PaperEpisodeFacts = {
   box_plan_geometry?: PaperBoxPlanGeometry;
   geometry_revisions?: GeometryRevisionObservation[];
   campaign_context?: PaperCampaignContext;
+  robot_breakeven_stop?: PaperBreakevenStop;
 };
 
 export type PaperMarker = {
@@ -676,7 +688,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     throw new Error("Нет ограниченного набора исходных исполнений");
   const openingSide = f.side === "LONG" ? "Buy" : "Sell";
   let previous = opened;
-  const allocations = f.execution_allocations.map((raw, i) => {
+  const allocations: PaperAllocation[] = f.execution_allocations.map((raw, i) => {
     const item = object(raw);
     const role = item.allocation_role;
     if (!["OPEN", "REVERSAL_OPEN", "INCREASE", "REDUCE", "CLOSE"].includes(role as string)
@@ -723,6 +735,49 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
       || (f.cohort === "JOINT_MANAGEMENT" && !joint))
     throw new Error("Источник управления противоречит исполнениям");
 
+  // Optional labels identify the same validated fills, never new decisions.
+  // Discard the whole optional set on ambiguity; retain the immutable facts.
+  if (f.owner === "ROBOT" && Array.isArray(f.robot_exit_actions)
+      && f.robot_exit_actions.length <= allocations.length) {
+    const labels = new Map<PaperAllocation, RobotExitAction>();
+    let valid = true;
+    for (const raw of f.robot_exit_actions) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
+      const row = raw as Record<string, unknown>;
+      const matches = allocations.filter(a => a.execution_id === row.execution_id);
+      const item = matches[0];
+      const action = row.action;
+      if (matches.length !== 1 || item.order_id !== row.order_id || item.controller !== "ROBOT"
+          || labels.has(item)
+          || !((action === "WEDGE_PARTIAL" && item.allocation_role === "REDUCE")
+               || ((action === "CATAPULT_FULL" || action === "CATAPULT_REMAINDER")
+                   && item.allocation_role === "CLOSE"))) { valid = false; break; }
+      labels.set(item, action as RobotExitAction);
+    }
+    if (valid) for (const [item, label] of labels) item.robot_exit_action = label;
+  }
+
+  let breakeven: PaperBreakevenStop | undefined;
+  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop !== undefined) {
+    try {
+      const row = object(f.robot_breakeven_stop);
+      const actionId = id(row.action_id, "action_id");
+      const partialId = id(row.partial_execution_id, "partial_execution_id");
+      const stamp = time(row.occurred_at_ms, "occurred_at_ms");
+      const previousStop = decimal(row.previous_stop, "previous_stop", true);
+      const stopPrice = decimal(row.stop_price, "stop_price", true);
+      const partials = allocations.filter(a => a.execution_id === partialId &&
+        a.robot_exit_action === "WEDGE_PARTIAL");
+      if (/^robot-be-stop-[a-f0-9]{32}$/.test(actionId) && partials.length === 1
+          && stamp >= partials[0].occurred_at_ms && stamp <= closed
+          && (f.side === "LONG" ? Number(stopPrice) > Number(previousStop)
+                               : Number(stopPrice) < Number(previousStop))) {
+        breakeven = { action_id: actionId, partial_execution_id: partialId,
+          occurred_at_ms: stamp, previous_stop: previousStop, stop_price: stopPrice };
+      }
+    } catch { /* Missing or malformed optional proof never hides factual executions. */ }
+  }
+
   const d2 = f.setup_context !== undefined
     ? parseD2Context(f.setup_context, f.symbol, f.side, first.controller, opened) : undefined;
   let candidate = f.candidate_geometry !== undefined
@@ -761,6 +816,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     ...(boxPlan ? { box_plan_geometry: boxPlan } : {}),
     ...(revisions ? { geometry_revisions: revisions } : {}),
     ...(campaign ? { campaign_context: campaign } : {}),
+    ...(breakeven ? { robot_breakeven_stop: breakeven } : {}),
   };
 }
 

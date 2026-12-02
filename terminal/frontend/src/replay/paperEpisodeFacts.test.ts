@@ -732,3 +732,46 @@ describe("Exact MIRROR breakout archive with a different entry timeframe", () =>
     }
   });
 });
+
+
+it("labels only the exact autonomous partial and final catapult fills", () => {
+  const allocations = [
+    source.execution_allocations[0],
+    { ...source.execution_allocations[1], execution_id: "partial", order_id: "partial-order",
+      allocation_role: "REDUCE", allocated_quantity: "1", allocated_fee: "0.02",
+      occurred_at_ms: t + 5 * 300000 + 2000 },
+    { ...source.execution_allocations[1], allocated_quantity: "1", allocated_fee: "0.03" },
+  ];
+  const labels = [
+    { execution_id: "partial", order_id: "partial-order", action: "WEDGE_PARTIAL" },
+    { execution_id: "exec-2", order_id: "order-2", action: "CATAPULT_REMAINDER" },
+  ];
+  const doc = { ...source, execution_allocations: allocations, robot_exit_actions: labels };
+  expect(parsePaperEpisodeFacts(doc).execution_allocations.map(a => a.robot_exit_action))
+    .toEqual([undefined, "WEDGE_PARTIAL", "CATAPULT_REMAINDER"]);
+  const stop = {action_id: "robot-be-stop-" + "a".repeat(32),
+    partial_execution_id: "partial", occurred_at_ms: t + 6 * 300000,
+    previous_stop: "98", stop_price: "100"};
+  expect(parsePaperEpisodeFacts({...doc, robot_breakeven_stop: stop}).robot_breakeven_stop).toEqual(stop);
+  for (const bad of [
+    {...stop, partial_execution_id: "exec-2"},
+    {...stop, occurred_at_ms: source.closed_at_ms + 1},
+    {...stop, occurred_at_ms: source.opened_at_ms},
+    {...stop, stop_price: "97"},
+  ]) {
+    const parsed = parsePaperEpisodeFacts({...doc, robot_breakeven_stop: bad});
+    expect(parsed.robot_breakeven_stop).toBeUndefined();
+    expect(parsed.execution_allocations).toHaveLength(3);
+  }
+  for (const bad of [
+    [...labels, labels[0]],
+    [labels[0], { ...labels[1], order_id: "foreign" }],
+    [{ ...labels[0], action: "CATAPULT_FULL" }],
+    [{ ...labels[0], execution_id: "exec-1", order_id: "order-1" }],
+  ]) {
+    const parsed = parsePaperEpisodeFacts({ ...doc, robot_exit_actions: bad });
+    expect(parsed.execution_allocations).toHaveLength(3);
+    expect(parsed.execution_allocations.every(a => a.robot_exit_action === undefined)).toBe(true);
+    expect(parsed.pnl_usdt).toBe(source.pnl_usdt);
+  }
+});

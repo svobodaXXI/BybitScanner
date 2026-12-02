@@ -639,3 +639,24 @@ def test_signed_start_postcheck_cannot_escape_action_and_lifecycle(action, state
     raw = dict(identity, state=state, result=result, exit_code=code, postcheck=postcheck)
     with pytest.raises(ValueError, match="owner postcheck inconsistent"):
         protocol._safe_owner_snapshot(raw, identity)
+
+
+def test_owner_blocker_roundtrip(context):
+    payload, _, kw, _, issuer, responder, _, _ = context
+    identity = dict(owner_request_id="c" * 32, owner_action="update-and-start",
+                    target_sha="d" * 40)
+    request = dict(payload, operation="owner_status", **identity)
+    wire = protocol.sign_request(request, issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    old = dict(identity, state="FAILED", result="exit-code", exit_code=2,
+               postcheck="NOT_RUN")
+    expected = dict(old, blocker_code="NATURAL_DRAIN_INCOMPLETE")
+    reply = protocol.process_request(wire, **kw, owner_status=lambda *_: expected)
+    assert protocol.verify_response(
+        reply, expected_request=wire, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW
+    ) == expected
+    assert protocol._safe_owner_snapshot(old, request) == old
+    for changes in (dict(blocker_code="UNKNOWN"), dict(blocker_code=None),
+                    dict(exit_code=1), dict(state="RUNNING", exit_code=None)):
+        with pytest.raises(ValueError):
+            protocol._safe_owner_snapshot(dict(expected, **changes), request)

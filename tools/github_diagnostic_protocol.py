@@ -121,7 +121,8 @@ def _request(payload: dict, audience: str, now: int) -> None:
 
 def _safe_owner_snapshot(raw, request):
     fields = OWNER_STATUS_FIELDS | {"state", "result", "exit_code", "postcheck"}
-    if (type(raw) is not dict or set(raw) != fields or not _owner_identity(raw)
+    if (type(raw) is not dict or set(raw) not in (fields, fields | {"blocker_code"})
+            or not _owner_identity(raw)
             or any(raw[k] != request[k] for k in OWNER_STATUS_FIELDS)
             or type(raw["state"]) is not str or raw["state"] not in OWNER_STATES
             or type(raw["result"]) is not str or raw["result"] not in OWNER_RESULTS
@@ -130,6 +131,11 @@ def _safe_owner_snapshot(raw, request):
             or type(raw["postcheck"]) is not str):
         raise ValueError("unsafe owner outcome")
     state, result, code, postcheck = (raw[k] for k in ("state", "result", "exit_code", "postcheck"))
+    if "blocker_code" in raw and not (
+            raw["blocker_code"] == "NATURAL_DRAIN_INCOMPLETE"
+            and state == "FAILED" and result == "exit-code" and code == 2
+            and raw["owner_action"] in ("update", "update-and-start")):
+        raise ValueError("owner blocker inconsistent")
     if state == "UNPROVEN" and (result != "UNKNOWN" or code is not None):
         raise ValueError("unproven owner outcome")
     if state == "RUNNING" and code is not None:

@@ -13,7 +13,7 @@ def mirror_origin_label(source: str | None, pattern: str | None) -> str:
     from mirror_levels.levels import SOURCE_PATTERN_BOUNDARY, SOURCE_SWING_ZONE
 
     if source == SOURCE_SWING_ZONE:
-        return "Зеркальные уровни"
+        return "Горизонтальный зеркальный уровень"
     if source == SOURCE_PATTERN_BOUNDARY:
         return "Граница паттерна · " + (
             pattern.strip() if isinstance(pattern, str) and pattern.strip() else "тип не установлен"

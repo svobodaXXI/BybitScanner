@@ -149,7 +149,7 @@ def test_editor_continuation_uses_last_revealed_candle(monkeypatch, source):
 
 @pytest.mark.parametrize(("origin", "label", "role"), (
     ({"level_id": "upper", "source": "swing_zone", "pattern": None,
-      "retest_confirmed": False}, "Зеркальные уровни", "Смена роли не подтверждена"),
+      "retest_confirmed": False}, "Горизонтальный зеркальный уровень", "Смена роли не подтверждена"),
     ({"level_id": "upper", "source": "pattern_boundary", "pattern": "Rising Wedge",
       "retest_confirmed": False}, "Граница паттерна · Rising Wedge", None),
     (None, "Источник не подтверждён", None),

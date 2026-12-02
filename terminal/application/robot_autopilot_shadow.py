@@ -24,7 +24,7 @@ source is reported as such (WAIT with an exact reason), never assumed:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 import sqlite3
@@ -44,7 +44,9 @@ from terminal.application.robot_admission import (
     linked_mirror_parent_candidate,
     scanner_candidate_admission_error,
 )
-from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
+from terminal.application.robot_reentry_adapter import (
+    ReentryProposalRejected, automatic_reentry_proposal,
+)
 from terminal.application.robot_autopilot import (
     OUTCOME_ALLOW,
     OUTCOME_WAIT,
@@ -583,7 +585,7 @@ def _auto_reentry_proposal_for_candidate(
     if os.environ.get("BYBITSCANNER_STOP_REENTRY_AUTO", "").strip() != "1":
         return None
     if source not in {SOURCE_SCANNER, SOURCE_BOX_PLAN} or not candidate.valid:
-        raise PersistenceError("unverified source cannot bypass reentry campaign")
+        raise ReentryProposalRejected("SOURCE_UNVERIFIED", "unverified source cannot bypass reentry campaign")
     proposal = automatic_reentry_proposal(
         store, account, candidate_id=candidate.ref, symbol=candidate.symbol,
         snapshot=candidate.snapshot, now_ms=now_ms,
@@ -592,7 +594,7 @@ def _auto_reentry_proposal_for_candidate(
         # Never silently continue normal PAPER_AUTO admission while the
         # universal campaign risk fence is explicitly enabled. Unsupported
         # or ambiguous candidates wait, not become untracked first trades.
-        raise PersistenceError("candidate has no verified reentry strategy proof")
+        raise ReentryProposalRejected("CANDIDATE_PROOF_UNAVAILABLE", "candidate has no verified reentry strategy proof")
     return proposal
 
 
@@ -682,7 +684,11 @@ def admit_paper_auto_candidate(
                         store, account, source=source, candidate=candidate,
                         now_ms=now,
                     )
-                except PersistenceError:
+                except PersistenceError as error:
+                    facts = replace(facts, reentry_blocker=(
+                        error.reason_code if isinstance(error, ReentryProposalRejected)
+                        else "UNCLASSIFIED"
+                    ))
                     # No candidate was admitted or reserved; keep the audit
                     # observation and let the next fresh signal retry.
                     result = RobotAutoAdmissionResult(
@@ -803,7 +809,11 @@ def admit_arrived_auto_candidate(
                     store, account, source=source, candidate=candidate,
                     now_ms=now,
                 )
-            except PersistenceError:
+            except PersistenceError as error:
+                facts = replace(facts, reentry_blocker=(
+                    error.reason_code if isinstance(error, ReentryProposalRejected)
+                    else "UNCLASSIFIED"
+                ))
                 # No candidate was admitted or reserved; keep the audit
                 # observation and let the next fresh signal retry.
                 result = RobotAutoAdmissionResult(

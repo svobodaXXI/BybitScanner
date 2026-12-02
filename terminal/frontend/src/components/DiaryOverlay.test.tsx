@@ -311,12 +311,12 @@ describe("DiaryOverlay", () => {
     const base = mirrorResponse.levels[0];
     vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => ({
       ok: true, json: async () => ({ ...mirrorResponse, levels: [
-        { ...base, mirror_origin_label: "Зеркальные уровни", mirror_role_label: "Смена роли не подтверждена" },
+        { ...base, mirror_origin_label: "Горизонтальный зеркальный уровень", mirror_role_label: "Смена роли не подтверждена" },
         { ...base, level_id: "legacy", mirror_origin_label: undefined, mirror_role_label: undefined },
       ] }),
     })));
     render(<DiaryOverlay accountKey="paper:mirror-origins" initialSection="MIRROR" onClose={() => {}} />);
-    expect(await screen.findByText("Зеркальные уровни")).toBeTruthy();
+    expect(await screen.findByText("Горизонтальный зеркальный уровень")).toBeTruthy();
     expect(screen.getByText("Смена роли не подтверждена")).toBeTruthy();
     expect(screen.getByText("Источник не подтверждён")).toBeTruthy();
     expect(screen.queryByText("Граница паттерна · Broadening")).not.toBeInTheDocument();
@@ -1187,10 +1187,10 @@ describe("Finrez first-screen UI", () => {
 
   it("splits exact MIRROR origins once, keeps unknown separate, and drills into matching episodes", async () => {
     const episodes = [
-      ["a", "2", "Зеркальные уровни"],
+      ["a", "2", "Горизонтальный зеркальный уровень"],
       ["b", "-1", "Граница паттерна · Rising Wedge"],
       ["c", "3", undefined],
-      ["d", "4", "Зеркальные уровни"],
+      ["d", "4", "Горизонтальный зеркальный уровень"],
     ].map(([id, pnl_usdt, label]) => {
       const eid = "te_" + id!.repeat(24);
       return {
@@ -1215,13 +1215,13 @@ describe("Finrez first-screen UI", () => {
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
     expect(region.querySelectorAll(".diary-pattern-card")).toHaveLength(3);
     expect(region).toHaveTextContent("Подтверждено: 4 из 4");
-    const horizontal = screen.getByRole("button", { name: "Показать все сделки по паттерну Зеркальные уровни" });
+    const horizontal = screen.getByRole("button", { name: "Показать все сделки по паттерну Горизонтальный зеркальный уровень" });
     expect(horizontal).toHaveTextContent("сделок: 2");
     expect(horizontal).toHaveTextContent("+6,00 USDT");
     expect(screen.getByRole("button", { name: "Показать все сделки по паттерну Граница паттерна · Rising Wedge" })).toHaveTextContent("-1,00 USDT");
     expect(screen.getByRole("button", { name: "Показать все сделки по паттерну Источник не подтверждён" })).toHaveTextContent("+3,00 USDT");
     fireEvent.click(horizontal);
-    expect(await screen.findByRole("combobox", { name: "Выбор паттерна" })).toHaveValue("MIRROR:Зеркальные уровни");
+    expect(await screen.findByRole("combobox", { name: "Выбор паттерна" })).toHaveValue("MIRROR:Горизонтальный зеркальный уровень");
     expect(screen.getByRole("group", { name: "Распределение результатов сделок" })).toHaveTextContent("Всего: 2");
     expect(screen.getAllByRole("button", { name: /BTCUSDT/ })).toHaveLength(2);
   });
@@ -2134,7 +2134,7 @@ describe("Verified Wedge lineage in Statistics", () => {
   });
 
   it.each([
-    ["Зеркальные уровни", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Горизонтальный зеркальный уровень", "Горизонтальная граница", "Горизонтальная граница"],
     ["Граница паттерна · Rising Wedge", "Наклонная граница", "Наклонная граница"],
     ["Граница паттерна · L-shape", "Горизонтальная граница", "Горизонтальная граница"],
     ["Граница паттерна · Rising Wedge", undefined, "Тип не подтверждён"],

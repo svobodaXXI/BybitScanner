@@ -59,7 +59,7 @@ def test_labels_all_persisted_host_patterns_with_exact_entry_proof(pattern):
 
 @pytest.mark.parametrize(("mirror", "label", "role", "boundary_type"), (
     ({"decision": "ATTACHED", "mirror_level_source": "swing_zone",
-      "retest_confirmed": True}, "Зеркальные уровни", "Смена роли подтверждена", "Горизонтальная граница"),
+      "retest_confirmed": True}, "Горизонтальный зеркальный уровень", "Смена роли подтверждена", "Горизонтальная граница"),
     ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
       "mirror_pattern": "Rising Wedge", "boundary": {"slope_per_ms": 0.001}},
      "Граница паттерна · Rising Wedge", None, "Наклонная граница"),
@@ -69,7 +69,7 @@ def test_labels_all_persisted_host_patterns_with_exact_entry_proof(pattern):
     ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
       "mirror_pattern": "Rising Wedge"}, "Граница паттерна · Rising Wedge", None, "Тип не подтверждён"),
     ({"decision": "ATTACHED", "mirror_level_source": "swing_zone",
-      "boundary": {"slope_per_ms": 1}}, "Зеркальные уровни", "Смена роли не подтверждена", "Тип не подтверждён"),
+      "boundary": {"slope_per_ms": 1}}, "Горизонтальный зеркальный уровень", "Смена роли не подтверждена", "Тип не подтверждён"),
     ({"decision": "ATTACHED", "mirror_level_source": "pattern_boundary",
       "mirror_pattern": "Rising Wedge", "boundary": {"slope_per_ms": True}},
      "Граница паттерна · Rising Wedge", None, "Тип не подтверждён"),

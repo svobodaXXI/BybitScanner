@@ -424,7 +424,7 @@ class RobotRecoveryCoordinator:
             )
             execution = (candidate.robot_state or {}).get("execution") or {}
             catapult = execution.get("wedge_catapult_intent") if isinstance(execution, Mapping) else None
-            if isinstance(catapult, Mapping) and catapult.get("version") == 2:
+            if isinstance(catapult, Mapping) and catapult.get("version") in (2, 3):
                 raise RobotRecoveryError(
                     f"Robot remainder catapult requires reconciliation for {candidate.symbol.value}"
                 )
