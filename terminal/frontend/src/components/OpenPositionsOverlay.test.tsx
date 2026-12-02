@@ -131,6 +131,16 @@ describe("Autopilot Robot positions use the existing inventory view safely", () 
 });
 
 describe("account-wide PAPER Full Close reconciliation", () => {
+  it("shows a complete manual account working-volume total and marks 20 red", async () => {
+    const eth = { ...position, symbol: "ETHUSDT", engaged_wv: "19.0" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(inventory([position, eth])));
+    renderOverlay();
+    await screen.findByRole("button", { name: "Открыть позицию ETHUSDT в терминале" });
+    const total = screen.getByLabelText("Всего рабочих объёмов");
+    expect(total).toHaveTextContent("⚔ 20.0");
+    expect(total).toHaveClass("is-high");
+  });
+
   it("renders the active symbol first and highlighted without reordering other positions", async () => {
     const eth = { ...position, symbol: "ETHUSDT", tick_size: "0.01" };
     const sol = { ...position, symbol: "SOLUSDT", tick_size: "0.001" };
