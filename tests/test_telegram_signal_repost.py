@@ -466,6 +466,60 @@ class SignalRepostTests(unittest.TestCase):
         self.assertIn("не сохранён", text.call_args.args[1])
 
     @patch("telegram_monitoring._send_text")
+    @patch("telegram_monitoring.telegram_bot.send_photo")
+    def test_standalone_mirror_trade_reposts_exact_first_card_and_editor(self, send, text):
+        from urllib.parse import parse_qs, urlsplit
+        from mirror_scanner import mirror_first_card_archive_id
+
+        level = "lvl-ffeeaf1dbd10939e4665ec44"
+        first = mirror_first_card_archive_id("WUSDT", "5", level)
+        frozen = {
+            "schema_version": 1, "signal_id": first, "symbol": "WUSDT", "timeframe": "5",
+            "bars": [
+                {"open_time_ms": 300_000, "open": 0.23, "high": 0.24,
+                 "low": 0.22, "close": 0.23},
+                {"open_time_ms": 600_000, "open": 0.23, "high": 0.24,
+                 "low": 0.22, "close": 0.23},
+            ],
+            "boundaries": [{"boundary_id": level, "kind": "horizontal-ray",
+                            "anchors": [{"bar_open_time_ms": 300_000, "price": 0.23}]}],
+            "mirror_origin": {"level_id": level, "source": "swing_zone",
+                              "pattern": None, "retest_confirmed": False},
+        }
+        self.assertTrue(signal_archive.record_original_signal(
+            first, symbol="WUSDT", timeframe="5", pattern="MIRROR",
+            text="FIRST MIRROR", image_bytes=PNG, sent_at_ms=SENT_AT_MS,
+            geometry_snapshot=frozen))
+        self.assertEqual(signal_archive.load_frozen_signal_geometry(first), frozen)
+        terms = {"level_id": level, "level_timeframe": "5",
+                 "level_source": "swing_zone", "level_pattern": None}
+        snapshot = {"symbol": "WUSDT", "pattern": "MIRROR", "timeframe": "1",
+                    "mirror_entry": terms}
+        record = _record("missing-copy", symbol="WUSDT", status="OPEN", snapshot=snapshot)
+        send.return_value = {"ok": True}
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://terminal.example.com",
+        }), patch("telegram_monitoring._load_candidate_candles") as candles:
+            self._press([record])
+        send.assert_called_once()
+        text.assert_not_called()
+        candles.assert_not_called()
+        self.assertEqual(Path(send.call_args.args[2]).read_bytes(), PNG)
+        self.assertIn("FIRST MIRROR", send.call_args.kwargs["caption"])
+        buttons = [b for row in send.call_args.kwargs["reply_markup"]["inline_keyboard"] for b in row]
+        editor = next(b for b in buttons if b["text"] == "✏️ Редактор")
+        self.assertEqual(parse_qs(urlsplit(editor["web_app"]["url"]).query)["signal_id"], [first])
+
+        # No same-ticker substitution and no contradictory selected-level evidence.
+        for change in ({"level_id": "lvl-other"}, {"level_timeframe": "1"},
+                       {"level_source": "pattern_boundary", "level_pattern": "Rising Wedge"}):
+            wrong = _record("missing-copy", symbol="WUSDT",
+                            snapshot={**snapshot, "mirror_entry": {**terms, **change}})
+            self.assertIsNone(monitoring._load_archived_candidate_source(wrong))
+        self._archive("missing-copy", symbol="WUSDT", text="EXACT CANDIDATE")
+        self.assertEqual(monitoring._load_archived_candidate_source(record)["text"], "EXACT CANDIDATE")
+
+    @patch("telegram_monitoring._send_text")
     @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
     def test_candidate_archive_keeps_priority_over_origin(self, by_id, text):
         self._archive("cand-ena", text="CANDIDATE source", file_id="CAND-PHOTO")
