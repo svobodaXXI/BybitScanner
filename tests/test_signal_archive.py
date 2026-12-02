@@ -272,5 +272,36 @@ class SignalArchiveTests(unittest.TestCase):
                     signal_archive.load_original_signal(["cand-legacy"])["text"], "original",
                 )
 
+    def test_legacy_source_over_budget_rejects_before_reading_any_metadata(self):
+        second = self.dir / "legacy"
+        second.mkdir()
+        (self.dir / "one.json").write_text("{}", encoding="utf-8")
+        (second / "two.json").write_text("{}", encoding="utf-8")
+        (second / "three.json").write_text("{}", encoding="utf-8")
+        original = {
+            "symbol": "ENAUSDT", "timeframe": "5", "pattern": "Ikigai Box",
+            "text": "source", "image_sha256": "a" * 64, "sent_at_ms": 1000,
+        }
+        with patch.object(signal_archive, "_read_roots", return_value=(self.dir, second)), \
+                patch.object(signal_archive, "LEGACY_SOURCE_MAX_RECORDS", 2), \
+                patch.object(Path, "read_text", side_effect=AssertionError("metadata read")):
+            self.assertIsNone(signal_archive.find_unique_legacy_frozen_source_id(original))
+
+    def test_legacy_source_at_budget_still_checks_metadata_and_excludes_geometry(self):
+        source_id = "source-original:" + "a" * 24
+        original = {
+            "symbol": "ENAUSDT", "timeframe": "5", "pattern": "Ikigai Box",
+            "text": "source", "image_sha256": "a" * 64, "sent_at_ms": 1000,
+        }
+        path = self.dir / (signal_archive._key(source_id) + ".json")
+        path.write_text(json.dumps({**original, "candidate_id": source_id}), encoding="utf-8")
+        (self.dir / "ignored.geometry.json").write_text("{}", encoding="utf-8")
+        frozen = {"signal_id": source_id, "symbol": "ENAUSDT", "timeframe": "5"}
+        with patch.object(signal_archive, "_read_roots", return_value=(self.dir,)), \
+                patch.object(signal_archive, "LEGACY_SOURCE_MAX_RECORDS", 1), \
+                patch.object(signal_archive, "load_original_signal", return_value=original), \
+                patch.object(signal_archive, "load_frozen_signal_geometry", return_value=frozen):
+            self.assertEqual(signal_archive.find_unique_legacy_frozen_source_id(original), source_id)
+
 if __name__ == "__main__":
     unittest.main()
