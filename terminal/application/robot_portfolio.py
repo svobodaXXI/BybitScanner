@@ -396,6 +396,7 @@ def collect_portfolio_facts(
         ]
         if targeting_ideas:
             facts["targeting_ideas"] = targeting_ideas
+        targeting_ids = {row["candidate_id"] for row in targeting_ideas}
         physical = set(reservations)
         physical_symbols = set(symbols)
         terminal_identities, facts["source_terminal_events"] = _source_terminal_identities(store, account)
@@ -426,6 +427,9 @@ def collect_portfolio_facts(
                 key = "robot:" + canonical_owner(c.candidate_id)
                 if key in physical:
                     continue  # virtual selection became this same physical idea
+                if (c.candidate_id in targeting_ids
+                        and c.snapshot_sha256 == decision.snapshot_sha256):
+                    continue  # exact converted Triangle is inert, not a second virtual RO
                 if c.status in {"CLOSED", "EXPIRED", "INVALIDATED"}:
                     if c.symbol.value in symbols:
                         raise Unavailable("terminal SHADOW handoff has unproven position overlap")
