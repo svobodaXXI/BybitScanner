@@ -29,6 +29,43 @@ def _same_swing_outer_contacts(raw, local, opposite_raw, side):
             yield point
 
 
+def _extend_plateau_support(candidate, points, raw, side):
+    """Recover one filtered real support of an already confirmed plateau ray.
+
+    Only the existing minimum full support span may be missing. Neither
+    anchor moves, and the added point must be on the contained side of
+    the immutable ray. No change to global pivots or normal confirmation
+    tolerances. The engine still evaluates the entire pair through END.
+    """
+    from .trendline import calculate_price
+    from .candidate import DEFAULT_TOLERANCE_PERCENT, _error_percent
+
+    a, b = candidate["anchor_index"], candidate["second_index"]
+    last = candidate["points"][-1]["index"]
+    if candidate["structure_span"] >= DEFAULT_MIN_LINE_SPAN:
+        return None
+    local_indices = {p["index"] for p in points}
+    original_support = {p["index"] for p in candidate["points"]}
+    for p in raw:
+        i = p["index"]
+        if i in local_indices or i <= last or i-a < DEFAULT_MIN_LINE_SPAN:
+            continue
+        price = calculate_price(candidate["line"], i)
+        if price is None or (p["price"] > price if side=="upper" else p["price"] < price):
+            continue
+        error = _error_percent(p["price"], price)
+        if error is None or error > DEFAULT_TOLERANCE_PERCENT:
+            continue
+        augmented = sorted([*points,p], key=lambda q:q["index"])
+        for c in build_candidate_lines(augmented,min_line_span=1):
+            if ((c["anchor_index"],c["second_index"]) == (a,b)
+                    and {q["index"] for q in c["points"]} == original_support | {i}
+                    and c["structure_span"] >= DEFAULT_MIN_LINE_SPAN):
+                c["strict_wedge_plateau_span_support"] = i
+                return c
+    return None
+
+
 def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current_index):
     if candles is None or current_index is None:
         return [], []
@@ -73,12 +110,15 @@ def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current
             points = sorted([*local, point], key=lambda p:p["index"])
             for c in build_candidate_lines(points, min_line_span=1):
                 key = (c["anchor_index"], c["second_index"])
-                if (key in seen or key[0] not in structural or key[1] != point["index"]
-                        or c["structure_span"] < DEFAULT_MIN_LINE_SPAN):
+                if key in seen or key[0] not in structural or key[1] != point["index"]:
                     continue
                 slope = c["line"]["slope"]
                 if not (slope < 0 if side == "upper" else slope > 0):
                     continue
+                if c["structure_span"] < DEFAULT_MIN_LINE_SPAN:
+                    c = _extend_plateau_support(c, points, raw, side)
+                    if c is None:
+                        continue
                 c["strict_wedge_support"] = side
                 seen.add(key)
                 extra.append(c)
