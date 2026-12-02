@@ -625,7 +625,8 @@ class RobotBreakoutMonitor:
         has_partial = "wedge_be_partial_intent" in execution
         remainder_observation = (
             has_partial and self._wedge_remainder_catapult_paper_enabled
-            and "wedge_be_stop_intent" in execution
+            and ("wedge_be_stop_intent" in execution
+                 or "wedge_be_stop_sufficient" in execution)
             and "robot_close_all_manual_intent" not in execution
         )
         if ((not has_partial or remainder_observation)
