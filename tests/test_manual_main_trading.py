@@ -184,6 +184,62 @@ def test_main_summary_reports_scoped_reconciliation_without_mutation(setup):
     assert api.calls == []
 
 
+@pytest.mark.parametrize("match", ["exact", "empty", "wrong_link"])
+def test_main_unknown_evidence_is_read_only_and_exact(setup, match):
+    from terminal.runtime.manual_main_read_server import MainReadHandler, PREFIX
+
+    trader, accounts, api, ledger = setup
+    action = MARKET["client_action_id"]
+    ledger.reserve(ACCOUNT, action, "fp", "limit")
+    ledger.finish(ACCOUNT, action, "UNKNOWN", None)
+    ledger.reserve("bybit-other", "other-action", "fp2", "market")
+    reads = []
+
+    def read(**kwargs):
+        reads.append(kwargs)
+        row = {"orderLinkId": action if match == "exact" else "unrelated",
+               "orderId": "exchange-1", "symbol": "BTCUSDT", "orderType": "Limit",
+               "orderStatus": "Filled", "cumExecQty": "0.1"}
+        return {"retCode": 0, "result": {"category": "linear",
+                 "list": [] if match == "empty" else [row]}}
+
+    api.get_open_orders = read
+    api.get_order_history = read
+    handler = object.__new__(MainReadHandler)
+    handler.path = f"{PREFIX}/accounts/{ACCOUNT}/reconciliation-evidence"
+    handler.accounts = accounts
+    handler.trader = trader
+    responses = []
+    handler._json = lambda status, body: responses.append((status, body))
+    handler.do_GET()
+    status, body = responses[-1]
+    assert status == 200
+    evidence = body["evidence"]
+    assert evidence["action_id"] == action
+    assert evidence["operation"] == "limit"
+    assert evidence["state"] == "UNKNOWN"
+    expected = {"exact": "MATCHED", "empty": "NOT_FOUND_INCONCLUSIVE",
+                "wrong_link": "AMBIGUOUS"}[match]
+    assert {row["status"] for row in evidence["sources"].values()} == {expected}
+    assert reads == [{"category": "linear", "settleCoin": "USDT",
+                      "orderLinkId": action, "limit": 50}] * 2
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    with pytest.raises(ManualMainTradeBlocked, match="main_reconciliation_required"):
+        trader.submit("market", {**MARKET, "client_action_id": "test-action-next"})
+    assert api.calls == []
+
+
+def test_pending_and_non_create_operations_do_not_query_by_client_id(setup):
+    trader, _, api, ledger = setup
+    action = MARKET["client_action_id"]
+    ledger.reserve(ACCOUNT, action, "fp", "stop")
+    assert trader.reconciliation_evidence(ACCOUNT)["status"] == "EXACT_ORDER_LINK_UNAVAILABLE"
+    ledger.finish(ACCOUNT, action, "UNKNOWN", None)
+    assert trader.reconciliation_evidence(ACCOUNT)["status"] == "EXACT_ORDER_LINK_UNAVAILABLE"
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    assert api.calls == []
+
+
 def test_reconciliation_read_failure_is_not_zero(tmp_path):
     ledger = ManualMainTradeLedger(tmp_path / "actions.sqlite3")
     ledger.close()
