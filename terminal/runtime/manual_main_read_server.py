@@ -231,7 +231,21 @@ class MainReadHandler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(self.rfile.read(size))
             result = self.trader.submit(operation, payload)
-        except (ManualMainTradeBlocked, ValueError, TypeError) as exc:
+        except ManualMainTradeBlocked as exc:
+            # The journal fence rejected this new action before exchange dispatch.
+            # Keep the existing error field, and use the command result contract
+            # so the client can show the actual blocker rather than undefined.
+            reason = str(exc)
+            if reason == "main_reconciliation_required":
+                self._json(409, {
+                    "ok": False, "error": reason, "status": "blocked",
+                    "reason_code": reason, "command_id": None, "order_link_id": None,
+                    "reconciliation_required": False,
+                })
+            else:
+                self._json(409, {"ok": False, "error": reason[:80]})
+            return
+        except (ValueError, TypeError) as exc:
             self._json(409, {"ok": False, "error": str(exc)[:80]})
             return
         except Exception:

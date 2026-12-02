@@ -650,7 +650,9 @@ export function ModePanel({
     if (result.status === "accepted_pending") {
       try { await refreshMain(); } catch { /* exchange ACK is not fill proof */ }
     }
-    setExecutionStatus(result.status === "unknown"
+    setExecutionStatus(result.status === "blocked" && result.reason_code === "main_reconciliation_required"
+      ? "MAIN: предыдущая команда требует сверки. Новый ордер не отправлен."
+      : result.status === "unknown"
       ? "LIVE result ambiguous — reconciling; do not retry"
       : result.status === "accepted_pending" ? "LIVE accepted — awaiting REST evidence"
       : `LIVE ${result.status}: ${result.reason_code}`);
