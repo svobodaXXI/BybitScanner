@@ -553,7 +553,9 @@ class PlateauImpulseWitnessTest(unittest.TestCase):
         lower_pool=filter_candidates(build_candidate_lines(pl))
         _,strict_pool=build_strict_wedge_support_lines(ph,pl,upper_pool,lower_pool,prefix_frame,decision)
         pick=lambda pool,a,b:next((c for c in pool if (c["anchor_index"],c["second_index"])==(a,b)),None)
-        self.assertIsNone(pick(strict_pool,155,164))
+        actual=pick(strict_pool,155,164)
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual["strict_wedge_plateau_span_support"],187)
         target_upper=pick(upper_pool,159,189)
         self.assertIsNotNone(target_upper)
         plateau=next(p for p in ql if p["index"]==164)
@@ -571,15 +573,26 @@ class PlateauImpulseWitnessTest(unittest.TestCase):
         self.assertTrue(anchor_order_possible(target_upper["line"],target_lower["line"],ph,pl))
         evaluated=engine.evaluate_candidate_pair(target_upper,target_lower,highs=ph,lows=pl,
                                                  current_index=decision,candles=prefix_frame)
-        # Observe all existing gates unchanged; this test is diagnostic,
-        # not authorization to publish a weakly supported signal.
-        original=engine.build_strict_wedge_support_lines
-        def supply(*args,**kwargs):
-            u,l=original(*args,**kwargs)
-            return u,l+[target_lower]
-        prefix_baseline=engine.analyze_geometry(ph,pl,decision,prefix_frame,_freshness_predicate)
-        with patch.object(engine,"build_strict_wedge_support_lines",side_effect=supply):
-            prefix_variant=engine.analyze_geometry(ph,pl,decision,prefix_frame,_freshness_predicate)
+        # No injected candidate: compare the production path with the
+        # single new support recovery disabled, then with it enabled.
+        with patch("geometry.wedge_boundaries._extend_plateau_support",return_value=None):
+            prefix_baseline=engine.analyze_geometry(ph,pl,decision,prefix_frame,_freshness_predicate)
+        prefix_variant=engine.analyze_geometry(ph,pl,decision,prefix_frame,_freshness_predicate)
+        self.assertIsNone(prefix_baseline)
+        self.assertIsNotNone(prefix_variant)
+        self.assertEqual(identity(prefix_variant)["anchors"],[159,189,155,164])
+        self.assertEqual(prefix_variant.end_index,189)
+        self.assertEqual(prefix_variant.pair_metrics["strict_wedge_plateau_span_support"],187)
+        self.assertTrue(detect_structure(prefix_variant,candles=prefix_frame)["detected"])
+        self.assertEqual(prefix_variant.pair_metrics["strict_wick_exception_index"],156)
+        # A later confirmation cannot retroactively enter a shorter window.
+        early=prefix_frame.iloc[:190].copy()
+        eh,el=find_pivots(early.copy())
+        _,early_strict=build_strict_wedge_support_lines(eh,el,
+            filter_candidates(build_candidate_lines(eh)),filter_candidates(build_candidate_lines(el)),early,189)
+        self.assertIsNone(pick(early_strict,155,164))
+        self.assertEqual([p["index"] for p in actual["points"]],[155,164,181,187])
+        self.assertIsNone(engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate))
         details=None if evaluated is None else dict(
             identity=identity(evaluated),validation=evaluated.validation,
             wick=evaluated.pair_metrics.get("strict_wick_exception_index"),
