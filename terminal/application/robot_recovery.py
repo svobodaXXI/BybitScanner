@@ -233,7 +233,16 @@ class RobotRecoveryCoordinator:
                         canonical, _ = initialize_triangle_from_m5(self._candidate_payload(candidate))
                         current = dict(candidate.robot_state)
                         current.pop("revision", None)
-                        if current != canonical or candidate.signal_snapshot.get("symbol") != candidate.symbol.value:
+                        # Validate the new admission-owned capital marker
+                        # independently, then compare the entire geometry state.
+                        comparable = dict(current)
+                        if "entry_capital_stage" in comparable:
+                            from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                            marker = comparable.pop("entry_capital_stage")
+                            if marker != {"stage": TARGETING_CAPITAL_STAGE,
+                                          "snapshot_sha256": candidate.snapshot_sha256}:
+                                raise RobotRecoveryError("Triangle targeting capital marker is invalid")
+                        if comparable != canonical or candidate.signal_snapshot.get("symbol") != candidate.symbol.value:
                             raise RobotRecoveryError("Triangle staged targeting state is not canonical")
                         # A directionless targeting host never consumes missed
                         # candles. The next entry still requires fresh native flow.
