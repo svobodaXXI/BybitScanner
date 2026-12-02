@@ -192,6 +192,23 @@ def build_control_outer_lines(highs, lows, upper, lower, strict_upper,
     if candles is None or current_index is None or not 0 <= current_index < len(candles):
         return [], []
     frame = candles.iloc[:current_index+1]
+
+    def complete_line(candidate):
+        # Legacy evaluators may supply slope/intercept-only candidates.
+        # They retain their normal evaluation path, but cannot attest
+        # this source-dependent recovery without explicit anchor evidence.
+        if not isinstance(candidate, dict):
+            return False
+        line = candidate.get("line")
+        points = candidate.get("points")
+        return (isinstance(line, dict) and bool(points)
+                and all(line.get(k) is not None for k in (
+                    "anchor_index", "second_index", "anchor_price",
+                    "second_price", "slope"))
+                and type(line["anchor_index"]) is int
+                and type(line["second_index"]) is int
+                and 0 <= line["anchor_index"] < line["second_index"] <= current_index-PIVOT_RIGHT)
+
     result = []
     for side, col, sign, pivots, originals, opposite in (
         ("upper", "high", 1, highs, upper+strict_upper, lower),
@@ -199,7 +216,7 @@ def build_control_outer_lines(highs, lows, upper, lower, strict_upper,
     ):
         extra, seen = [], set()
         for old in originals:
-            if not isinstance(old, dict) or old.get("strict_wedge_same_swing_contact") is not None:
+            if not complete_line(old) or old.get("strict_wedge_same_swing_contact") is not None:
                 continue
             line = old["line"]
             a, later = line["anchor_index"], line["second_index"]
@@ -211,7 +228,7 @@ def build_control_outer_lines(highs, lows, upper, lower, strict_upper,
             if not math.isfinite(price) or price <= 0 or float(frame[col].iloc[a]) != price:
                 continue
             for other in opposite:
-                if not isinstance(other, dict):
+                if not complete_line(other):
                     continue
                 ol = other["line"]
                 b, end = ol["anchor_index"], ol["second_index"]
