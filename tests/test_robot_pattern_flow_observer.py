@@ -1423,10 +1423,20 @@ class ObserverTests(unittest.TestCase):
                         symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
                         approved_at_ms=clock[0], updated_at_ms=clock[0])
                     self.assertTrue(created)
+                    if not wedge:
+                        from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                        state["entry_capital_stage"] = {
+                            "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": row.snapshot_sha256}
                     return owner.store.save_robot_candidate_state(
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
                 record = runtime.call(stage)
+                from terminal.application.robot_portfolio import collect_portfolio_facts
+                def occupied(owner):
+                    facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
+                    self.assertTrue(facts["available"])
+                    return facts["occupied_ro"]
+                self.assertEqual(runtime.call(occupied), 1 if wedge else 0)
                 self.assertEqual(record.robot_state["direction"], "LONG" if wedge else None)
                 clock[0] = now
                 current_book[0] = book("101.5", "102")
@@ -1502,6 +1512,7 @@ class ObserverTests(unittest.TestCase):
                         record, started.version, ({}, 5000), instrument))
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                 order_id = committed.robot_state["execution"]["limit_order_id"]
+                self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
                                  "WEDGE_IMPULSE_ENTRY" if wedge else "TRIANGLE_IMPULSE_ENTRY")
                 self.assertIsNone(committed.robot_state["breakout_index"])
