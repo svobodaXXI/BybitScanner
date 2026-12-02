@@ -87,7 +87,7 @@ class DeadlandsWarning:
         image_data = sound = None
         try:
             with zipfile.ZipFile(ASSETS) as archive:
-                image_data = archive.read("deadlands_warning.png")
+                image_data = archive.read("deadlands_warning.jpg")
                 sound = archive.read("deadlands_drums.wav")
         except (OSError, KeyError, zipfile.BadZipFile):
             pass

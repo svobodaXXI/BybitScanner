@@ -283,8 +283,8 @@ class DeadlandsWarningTests(unittest.TestCase):
         from tools.SwordCounter.deadlands_warning import ASSETS
         with zipfile.ZipFile(ASSETS) as archive:
             self.assertIsNone(archive.testzip())
-            with Image.open(io.BytesIO(archive.read("deadlands_warning.png"))) as image:
-                self.assertEqual(image.format, "PNG")
+            with Image.open(io.BytesIO(archive.read("deadlands_warning.jpg"))) as image:
+                self.assertEqual(image.format, "JPEG")
                 self.assertEqual(image.size, (1448, 1086))
                 image.verify()
             with wave.open(io.BytesIO(archive.read("deadlands_drums.wav"))) as sound:
