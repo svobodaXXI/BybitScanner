@@ -130,6 +130,92 @@ def test_uninitialized_or_unprotected_ledger_fails_closed(setup):
     assert not calls
 
 
+@pytest.mark.parametrize("operation", ["update", "update-and-start"])
+def test_default_grant_route_stages_and_dispatches_exact_target_once(setup, monkeypatch, operation):
+    from pathlib import Path
+    payload, sign, kw, calls, path, _ = setup
+    wire = sign(dict(payload, operation=operation))
+    stage = Path("/var/lib/bybitscanner-stage-git-" + TARGET)
+    monkeypatch.setattr(grant.os, "geteuid", lambda: path.stat().st_uid)
+    # GrantLedger uses the real directory owner's UID in offline CI.
+    real_uid = path.stat().st_uid
+    if real_uid != 0:
+        # Simulate root only at the production route, not ledger ownership.
+        original_reserve = kw["ledger"].reserve
+        def reserve(*args):
+            assert grant.os.geteuid() == real_uid
+            result = original_reserve(*args)
+            if result:
+                monkeypatch.setattr(grant.os, "geteuid", lambda: 0)
+            return result
+        monkeypatch.setattr(kw["ledger"], "reserve", reserve)
+    def prepare(target):
+        assert (path / (RID + ".used")).is_file()
+        calls.append(("stage", target))
+        return stage
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(maintenance, "_prepare_approved_editor_stage", prepare)
+    monkeypatch.setattr(grant.subprocess, "run", run)
+    assert grant.submit_granted_update(wire, **dict(kw, submit=None)) == 0
+    digest = hashlib.sha256(wire).hexdigest()
+    assert calls == [
+        ("stage", TARGET),
+        ([control.PYTHON, "-E", "-B", "-m", "tools.vps_owner_control", "submit",
+          operation, TARGET, "--request-id", RID, "--origin", "owner-grant-" + digest[:48],
+          "--staged-coordinator-from", PREVIOUS],
+         {"cwd": stage, "timeout": 120, "check": False}),
+    ]
+    monkeypatch.setattr(grant.os, "geteuid", lambda: real_uid)
+    with pytest.raises(ValueError, match="consumed"):
+        grant.submit_granted_update(wire, **dict(kw, submit=None))
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failure", ["wrong_stage", "expired", "predecessor_changed", "prepare_failed", "lost_submit"])
+def test_staged_grant_fails_closed_without_replay(setup, monkeypatch, failure):
+    from pathlib import Path
+    _, sign, kw, calls, path, _ = setup
+    wire = sign()
+    real_uid = path.stat().st_uid
+    original_reserve = kw["ledger"].reserve
+    def reserve(*args):
+        result = original_reserve(*args)
+        if result:
+            monkeypatch.setattr(grant.os, "geteuid", lambda: 0)
+        return result
+    monkeypatch.setattr(kw["ledger"], "reserve", reserve)
+    state = {"now": NOW, "installed": PREVIOUS}
+    def prepare(target):
+        assert target == TARGET
+        assert (path / (RID + ".used")).exists()
+        if failure == "prepare_failed":
+            raise ValueError("stage unavailable")
+        if failure == "expired":
+            state["now"] = NOW + 120
+        if failure == "predecessor_changed":
+            state["installed"] = "e" * 40
+        return Path("/var/lib/bybitscanner-stage-git-" +
+                    (PREVIOUS if failure == "wrong_stage" else TARGET))
+    def run(command, **kwargs):
+        calls.append(command)
+        raise subprocess.TimeoutExpired(command, 120)
+    monkeypatch.setattr(maintenance, "_prepare_approved_editor_stage", prepare)
+    monkeypatch.setattr(grant.subprocess, "run", run)
+    args = dict(kw, submit=None, clock=lambda: state["now"],
+                installed_sha=lambda: state["installed"])
+    with pytest.raises((ValueError, subprocess.TimeoutExpired)):
+        grant.submit_granted_update(wire, **args)
+    assert len(calls) == (1 if failure == "lost_submit" else 0)
+    assert (path / (RID + ".used")).is_file()
+    monkeypatch.setattr(grant.os, "geteuid", lambda: real_uid)
+    state.update(now=NOW, installed=PREVIOUS)
+    with pytest.raises(ValueError, match="consumed"):
+        grant.submit_granted_update(wire, **args)
+    assert len(calls) == (1 if failure == "lost_submit" else 0)
+
+
 def test_detached_command_carries_approved_predecessor(monkeypatch, tmp_path):
     import os
     original = control._owner_request_path

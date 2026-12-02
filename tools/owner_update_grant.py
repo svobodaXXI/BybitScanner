@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import time
 
 from Crypto.PublicKey.ECC import EccKey
@@ -160,9 +161,10 @@ def submit_granted_update(wire, *, enabled, approval_public, diagnostic_issuer_p
     """Root-host integration boundary, intentionally not wired to any transport.
 
     Only the trusted host supplies pins, ledger and release reader. The test
-    seam substitutes canonical submit; production must use vps_owner_control.
-    A claimed UUID is never submitted again, including on uncertain submission.
-    Return code is submission evidence only, not final installation proof.
+    seam substitutes canonical submit; production uses the existing verified
+    staged coordinator, never the older installed maintenance implementation.
+    A claimed UUID is never submitted again, including after staging failure
+    or uncertain submission. Return code is submission evidence only.
     """
     if enabled is not True:
         raise ValueError("owner update transport disabled")
@@ -179,8 +181,35 @@ def submit_granted_update(wire, *, enabled, approval_public, diagnostic_issuer_p
     if installed_sha() != grant["expected_installed_sha"]:
         raise ValueError("installed release changed after claim")
     verify_grant(wire, now=clock(), **pins)
-    if submit is None:
-        from tools.vps_owner_control import submit
-    return submit(grant["operation"], grant["target_sha"], grant["owner_request_id"],
-                  "owner-grant-" + digest[:48],
-                  expected_installed_sha=grant["expected_installed_sha"])
+    origin = "owner-grant-" + digest[:48]
+    if submit is not None:
+        return submit(grant["operation"], grant["target_sha"], grant["owner_request_id"],
+                      origin, expected_installed_sha=grant["expected_installed_sha"])
+
+    # This is the same protected Gitless preparation and target-module route
+    # used by an explicitly authorized owner PowerShell release. It does not
+    # STOP or switch the running release. The target module independently
+    # checks its exact stage and seals the canonical owner request intent.
+    from tools.paper_maintenance import _prepare_approved_editor_stage
+    from tools.vps_owner_control import PYTHON
+
+    if os.geteuid() != 0:
+        raise ValueError("root required for staged owner grant")
+    stage = _prepare_approved_editor_stage(grant["target_sha"])
+    expected_stage = Path("/var/lib") / ("bybitscanner-stage-git-" + grant["target_sha"])
+    if stage != expected_stage:
+        raise ValueError("approved target stage unproven")
+
+    # Staging can take time. Revalidate the original signature/TTL and the
+    # predecessor, not a refreshed grant or the moving stable branch tip.
+    if installed_sha() != grant["expected_installed_sha"]:
+        raise ValueError("installed release changed during staging")
+    verify_grant(wire, now=clock(), **pins)
+    result = subprocess.run(
+        [PYTHON, "-E", "-B", "-m", "tools.vps_owner_control", "submit",
+         grant["operation"], grant["target_sha"],
+         "--request-id", grant["owner_request_id"], "--origin", origin,
+         "--staged-coordinator-from", grant["expected_installed_sha"]],
+        cwd=stage, timeout=120, check=False,
+    )
+    return result.returncode
