@@ -480,6 +480,14 @@ export function parseEpisodeMarketContext(raw: unknown, props: OriginalSignalCha
   return { frame: payload.interval, bars, complete: last >= exitOpen };
 }
 
+function episodeMarketUrl(scope: EpisodeMarketScope): string {
+  const params = new URLSearchParams({
+    account_id: scope.accountId, owner: scope.owner,
+    trade_episode_id: scope.episodeId, source_revision: String(scope.revision),
+  });
+  return "/api/diary/episode-candles?" + params.toString();
+}
+
 function EpisodeMarketFallback(props: OriginalSignalChartProps) {
   const { marketScope, symbol, side, openedAtMs, closedAtMs, executions } = props;
   const [result, setResult] = useState<MarketEvidence | null>(null);
@@ -490,13 +498,9 @@ function EpisodeMarketFallback(props: OriginalSignalChartProps) {
     let active = true;
     setResult(null);
     setMessage("Загружаю свечи сделки…");
-    const params = new URLSearchParams({
-      account_id: marketScope.accountId, owner: marketScope.owner,
-      trade_episode_id: marketScope.episodeId, source_revision: String(marketScope.revision),
-    });
     void (async () => {
       try {
-        const response = await fetch("/api/diary/episode-candles?" + params.toString(),
+        const response = await fetch(episodeMarketUrl(marketScope),
           { cache: "no-store", signal: controller.signal });
         if (response.status === 409) {
           if (active) setMessage("История обновилась — откройте Статистику заново.");
@@ -656,7 +660,25 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
     const afterMs = Math.max(firstAllowed,
       Math.floor(openedAtMs / period) * period - 8 * period);
     try {
-      const loaded = await loadThroughClose(original, next, [], afterMs);
+      // A long alternate-frame episode can already be returned as one
+      // bounded, exact-scope market window. Use it only at the selected
+      // timeframe; never substitute coarser OHLC or weaken the archive proof.
+      let loaded: { bars: Bar[]; complete: boolean } | null = null;
+      if (props.marketScope && Math.floor(closedAtMs / period) * period - afterMs > 100 * period) {
+        const controller = new AbortController();
+        activeRequest.current = controller;
+        try {
+          const response = await fetch(episodeMarketUrl(props.marketScope),
+            { cache: "no-store", signal: controller.signal });
+          if (response.ok) {
+            const market = parseEpisodeMarketContext(await response.json(), props);
+            if (market?.frame === next && market.complete)
+              loaded = { bars: market.bars, complete: true };
+          }
+        } catch { /* Preserve the existing bounded verified-page fallback. */ }
+        if (controller.signal.aborted) return;
+      }
+      loaded ??= await loadThroughClose(original, next, [], afterMs);
       if (!loaded.bars.length) throw new Error("verified_candles_unavailable");
       setBarsByFrame(prior => ({ ...prior, [next]: loaded.bars }));
       setMessage(loaded.complete

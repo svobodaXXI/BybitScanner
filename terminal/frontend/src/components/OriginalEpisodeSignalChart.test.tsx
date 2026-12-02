@@ -477,6 +477,58 @@ describe("original signal on a closed deal", () => {
     expect(fetchMock).toHaveBeenCalledTimes(6); // archive, source continuation, four M1 pages
   });
 
+  it.each([true, false])("loads a 190-minute deal in one exact M1 window (matching revision: %s)", async (valid) => {
+    const minute = 60_000;
+    const lateClose = t + 200 * minute + 2000;
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper",
+      owner: "ROBOT" as const, revision: 8 };
+    const first = t + 2 * minute;
+    const rows = Array.from({ length: 207 }, (_, i) => ({
+      ...snapshot.bars[0], open_time_ms: first + i * minute,
+    }));
+    const market = {
+      ok: true, schema: "BYBITSCANNER_CLOSED_EPISODE_MARKET_V1",
+      market_source: "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC",
+      account_id: "paper", owner: "ROBOT", trade_episode_id: scope.episodeId,
+      source_revision: valid ? 8 : 9, symbol: "BTCUSDT", side: "LONG",
+      opened_at_ms: props.openedAtMs, closed_at_ms: lateClose,
+      interval: "1", last_open_ms: rows[rows.length - 1].open_time_ms,
+      complete_through_close: true, bars: rows,
+    };
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/api/diary/episode-candles?"))
+        return new Response(JSON.stringify(market), { status: 200 });
+      if (url.includes("/signal-geometry/candles?")) {
+        const after = Number(url.split("after_ms=")[1]);
+        const bars = Array.from({ length: 20 }, (_, i) => ({
+          ...snapshot.bars[0], open_time_ms: after + (i + 1) * minute,
+        }));
+        return new Response(JSON.stringify({ ok: true, signal_id: "candidate-42",
+          source_revision: "a".repeat(64), interval: "1", as_of_ms: bars[19].open_time_ms, bars,
+        }), { status: 200 });
+      }
+      const payload = url.includes("/continuation?")
+        ? (url.endsWith(String(t + interval)) ? extension : secondPage) : archived;
+      return new Response(JSON.stringify(payload), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...props} marketScope={scope} closedAtMs={lateClose}
+      executions={[props.executions[0], { at: lateClose, price: 100.5, orderSide: "Sell" }]} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "M1" }));
+    const view = await screen.findByRole("region", { name: "Рыночный контекст M1" });
+    await waitFor(() => expect(within(view).getByText(
+      valid ? /Исполнения: 2\/2/ : /Исполнения: 1\/2/,
+    )).toBeInTheDocument());
+    const windows = fetchMock.mock.calls.filter(([url]) => url.includes("/api/diary/episode-candles?"));
+    expect(windows).toHaveLength(1);
+    expect(windows[0][0]).toContain("trade_episode_id=" + scope.episodeId);
+    expect(windows[0][0]).toContain("source_revision=8");
+    expect(fetchMock.mock.calls.filter(([url]) => url.includes("/signal-geometry/candles?")))
+      .toHaveLength(valid ? 0 : 5);
+    if (!valid) expect(screen.getByText(/только часть проверенных свечей/)).toBeInTheDocument();
+  });
+
   it("keeps partial verified candles when a later page is inconsistent", async () => {
     const minute = 60_000;
     const fetchMock = vi.fn(async (request: string) => {
