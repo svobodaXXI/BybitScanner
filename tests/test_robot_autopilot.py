@@ -265,6 +265,8 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
                 (2100, "L-shape", "FROZEN_LINEAGE_UNPROVEN"),
                 (2200, "MIRROR", None),
                 (2250, "MIRROR", "unexpected error text"),
+                (2260, "MIRROR", "LAST_ATTEMPT_TRADE_UNPROVEN"),
+                (2270, "L-shape", "LAST_TRADE_UNCLOSED"),
                 (2300, "MIRROR", "STOP_EXECUTION_UNPROVEN"),
             )):
                 record_auto_decision(
@@ -276,7 +278,7 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
                     result=RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_REENTRY_THESIS_UNPROVEN),
                     evaluated_at_ms=at_ms,
                 )
-            args = dict(since_ms=2000, until_ms=2300, limit=3)
+            args = dict(since_ms=2000, until_ms=2300, limit=5)
             baseline = store.summarize_recent_robot_auto_decisions(ACCOUNT, **args)
             self.assertNotIn("reentry_breakdown", baseline)
             with patch(
@@ -288,6 +290,8 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
                 )
             self.assertEqual(detail.pop("reentry_breakdown"), [
                 {"pattern": "L-shape", "blocker": "FROZEN_LINEAGE_UNPROVEN", "count": 1},
+                {"pattern": "L-shape", "blocker": "LAST_TRADE_UNCLOSED", "count": 1},
+                {"pattern": "MIRROR", "blocker": "LAST_ATTEMPT_TRADE_UNPROVEN", "count": 1},
                 {"pattern": "MIRROR", "blocker": "UNKNOWN", "count": 2},
             ])
             self.assertEqual(detail, baseline)
@@ -301,7 +305,7 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
             )
             self.assertIs(full["truncated"], False)
             self.assertEqual(full["reentry_breakdown"][0]["count"], 2)
-            self.assertEqual(sum(r["count"] for r in full["reentry_breakdown"]), 4)
+            self.assertEqual(sum(r["count"] for r in full["reentry_breakdown"]), 6)
 
     def test_bounded_admission_summary_rejects_invalid_scope(self):
         with self._open() as store:

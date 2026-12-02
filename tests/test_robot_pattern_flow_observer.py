@@ -876,6 +876,7 @@ class ObserverTests(unittest.TestCase):
             triangle_flow_bounds, runtime._robot_breakout_monitor.on_triangle_impulse_observation)
         observer.bind_wedge_flow.assert_called_once_with(
             runtime._robot_breakout_monitor.on_wedge_impulse_observation)
+        runtime._robot_breakout_monitor.bind_wedge_native_first_entry.assert_called_once_with()
         observer.bind_box_entry_callback.assert_not_called()
         self.assertIs(runtime._triangle_impulse_observer, observer)
         runtime.store = SimpleNamespace(is_owned_by_current_thread=lambda: False)
@@ -1459,6 +1460,14 @@ class ObserverTests(unittest.TestCase):
                                 direction="LONG", original_risk_budget_usdt=risk,
                                 reserved_risk_usdt=risk, reserved_at_ms=raw.approved_at_ms)
                     runtime.call(lambda owner: reserve(owner, Decimal("10")))
+                    def verify_no_candle_entry(owner):
+                        monitor = owner._robot_breakout_monitor
+                        with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
+                                "first Wedge must not read a candle for entry")):
+                            self.assertFalse(monitor._advance_one(record))
+                        self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
+                        self.assertEqual(owner.store.load_active_paper_limits(account, symbol), ())
+                    runtime.call(verify_no_candle_entry)
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native Wedge first-reservation entry refused")
                     intent = committed.robot_state["execution"]["wedge_impulse_intent"]

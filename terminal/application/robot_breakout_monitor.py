@@ -338,6 +338,7 @@ class RobotBreakoutMonitor:
             target=self._run, name="robot-breakout-monitor", daemon=True,
         )
         self._started = False
+        self._wedge_native_first_entry = False
         self._tick_lock = threading.Lock()
 
     def _store(self) -> SQLiteStore:
@@ -357,6 +358,64 @@ class RobotBreakoutMonitor:
         if not callable(observer):
             raise TypeError("pattern flow observer must be callable")
         self._get_pattern_flow_evidence = observer
+
+    def bind_wedge_native_first_entry(self) -> None:
+        """Cut over unowned first attempts with the existing PAPER source binding."""
+        if self._started or self._account_id.value != "paper" or self._wedge_native_first_entry:
+            raise RuntimeError("Wedge first entry must bind before PAPER Robot start")
+        self._wedge_native_first_entry = True
+
+    def _wedge_first_targeting(self, record):
+        if (not self._wedge_native_first_entry
+                or self._account_id.value != "paper"
+                or record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")):
+            return False
+        # Existing separately admitted STOP-reentries keep their current owner
+        # policy. Missing first reservation never permits a legacy fallback.
+        attempt = self._store().get_robot_reentry_attempt_index(self._account_id, record.candidate_id)
+        return attempt is None or attempt == 1
+
+    def _advance_wedge_first_targeting(self, record) -> bool:
+        """No closed candle may authorize a new first-attempt Wedge order."""
+        state = record.robot_state
+        execution = state.get("execution") or {}
+        if not isinstance(execution, Mapping):
+            self._escalate_reconciliation("ROBOT_WEDGE_ENTRY_LINEAGE_UNPROVEN")
+            return False
+        # Previously committed/uncertain execution must stay with its old
+        # owner. The caller routes these separately, never creates a new intent.
+        if any(execution.get(key) for key in ("limit_order_id", "impulse_entry_intent", "late_market_intent")):
+            return False
+        phase = state.get("phase")
+        if phase == robot_state_machine.PHASE_EXPIRED_AT_APEX:
+            return False
+        _, stopped = self._read_admission_gate()
+        reason = "ROBOT_STOPPED before Wedge impulse" if stopped else None
+        if phase != robot_state_machine.PHASE_WAITING_BREAKOUT:
+            # Do not recreate an old breakout/retest as a fresh first wave.
+            reason = reason or "WEDGE_LEGACY_UNOWNED_ENTRY_RETIRED"
+        else:
+            now = self._now_ms()
+            try:
+                # The forming slot is geometry only, not a closed OHLC trigger.
+                index = project_latest_geometry_index(
+                    record.signal_snapshot, latest_closed_candle_time_ms=now // 60_000 * 60_000)
+                anchor = record.signal_snapshot["scanner_geometry_cursor"]["source_candle_time_ms"]
+                coordinate = Decimal(index) + Decimal((now-anchor) % 60_000) / Decimal(60_000)
+                if coordinate >= _frozen_robot_apex_index(record.signal_snapshot):
+                    reason = reason or "WEDGE_IMPULSE_APEX_REACHED"
+            except (KeyError, TypeError, ValueError, ScannerGeometryCursorError):
+                return False
+        if reason is None:
+            return False
+        store = self._store()
+        if (not store.prove_approved_candidate_never_traded(record)
+                or store.get_protection_projection(PositionKey(
+                    self._account_id, Category.LINEAR, record.symbol, 0)) is not None):
+            self._escalate_reconciliation("ROBOT_WEDGE_ENTRY_LINEAGE_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(record, reason=reason)
+        return True
 
     def bind_private_box_inspector(self, inspector: Callable[[str], object]) -> None:
         """Attach an on-demand read-only audit to this Robot's lifecycle."""
@@ -1279,6 +1338,7 @@ class RobotBreakoutMonitor:
         if robot_l_shape.is_l_shape_snapshot(record.signal_snapshot):
             return self._advance_l_shape(record)
 
+        wedge_first = self._wedge_first_targeting(record)
         if record.robot_state is None:
             try:
                 state, _event = robot_state_machine.initialize_state(
@@ -1316,6 +1376,7 @@ class RobotBreakoutMonitor:
                 return True
             if (
                 state.get("phase") != robot_state_machine.PHASE_EXPIRED_AT_APEX
+                and not wedge_first
                 and self._get_admission_catchup_candles is not None
             ):
                 candles = self._get_admission_catchup_candles(
@@ -1332,6 +1393,9 @@ class RobotBreakoutMonitor:
 
         phase = record.robot_state.get("phase")
         execution = record.robot_state.get("execution") or {}
+        if wedge_first and (not isinstance(execution, Mapping) or not any(
+                execution.get(key) for key in ("limit_order_id", "impulse_entry_intent", "late_market_intent"))):
+            return self._advance_wedge_first_targeting(record)
         if (isinstance(execution, Mapping)
                 and execution.get("entry_mode") == IMPULSE_EARLY_LIMIT_ENTRY_MODE):
             return self._advance_impulse_early_limit(record)

@@ -4985,6 +4985,7 @@ class SQLiteStore:
             # detail is UNKNOWN, never an inferred cause or raw error text.
             known = {
                 "CAMPAIGN_ORIGIN_MISSING", "CONFIRMATION_NOT_POST_CLOSE",
+                "LAST_ATTEMPT_TRADE_UNPROVEN", "LAST_TRADE_UNCLOSED",
                 "STOP_EXECUTION_UNPROVEN", "FROZEN_LINEAGE_UNPROVEN",
                 "CAMPAIGN_ATTEMPTS_EXHAUSTED", "PRIOR_EXIT_NOT_ELIGIBLE",
                 "PRIOR_TRADE_UNRESOLVED", "UNLINKED_TRADE_AFTER_CAMPAIGN",

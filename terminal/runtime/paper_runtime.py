@@ -1318,6 +1318,7 @@ class PaperRuntime:
             )
             box_impulse_observer.bind_wedge_flow(
                 self._robot_breakout_monitor.on_wedge_impulse_observation)
+            self._robot_breakout_monitor.bind_wedge_native_first_entry()
             self._triangle_impulse_observer = box_impulse_observer
 
     def start_robot_monitor(
