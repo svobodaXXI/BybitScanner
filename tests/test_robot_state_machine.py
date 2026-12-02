@@ -286,5 +286,180 @@ class RobotStateMachineTests(unittest.TestCase):
             self.assertEqual(reloaded["robot_state"]["revision"], 1)
 
 
+class TriangleLifecycleTests(unittest.TestCase):
+    def test_both_directions_require_closed_breakout_then_confirmed_retest(self):
+        from robot_state_machine import is_supported_pattern
+        self.assertFalse(is_supported_pattern("Triangle Compression"))
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                candidate = _candidate("Triangle Compression")
+                snapshot = candidate["signal_snapshot"]
+                original = deepcopy(snapshot)
+                state, _ = initialize_state(candidate, triangle_enabled=True)
+                self.assertIsNone(state["direction"])
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(101, high=101, low=93, close=96))
+                self.assertEqual(event, EVENT_NO_TRANSITION)
+                self.assertIsNone(state["direction"])
+                close = 99 if direction == "LONG" else 93
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(102, high=100, low=92, close=close))
+                self.assertEqual(event, EVENT_BREAKOUT)
+                self.assertEqual(state["direction"], direction)
+                self.assertIsNone(state["retest_index"])
+                opposite = 90 if direction == "LONG" else 100
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(103, high=101, low=89, close=opposite))
+                self.assertEqual(event, EVENT_NO_TRANSITION)
+                self.assertEqual(state["direction"], direction)
+                confirm = 97 if direction == "LONG" else 92
+                state, event = process_closed_candle(snapshot, state,
+                    _candle(104, high=98, low=91, close=confirm))
+                self.assertEqual(event, EVENT_RETEST)
+                self.assertEqual(state["retest_extreme"], 91 if direction == "LONG" else 98)
+                self.assertEqual(state["retest_close"], confirm)
+                self.assertEqual(snapshot, original)
+                repeated, _ = process_closed_candle(snapshot, state,
+                    _candle(105, high=100, low=89, close=95))
+                self.assertEqual(repeated, state)
+
+    def test_triangle_rejects_gaps_bad_ohlc_and_inconsistent_geometry(self):
+        candidate = _candidate("Triangle Compression")
+        snapshot = candidate["signal_snapshot"]
+        state, _ = initialize_state(candidate, triangle_enabled=True)
+        with self.assertRaisesRegex(RobotStateMachineError, "contiguous"):
+            process_closed_candle(snapshot, state, _candle(102, high=101, low=93, close=99))
+        with self.assertRaisesRegex(RobotStateMachineError, "OHLC"):
+            process_closed_candle(snapshot, state, _candle(101, high=101, low=93, close=102))
+        with self.assertRaisesRegex(RobotStateMachineError, "replay"):
+            resume_without_replay(snapshot, state, latest_geometry_index=102)
+        expired, event = resume_without_replay(snapshot, state, latest_geometry_index=110)
+        self.assertEqual(event, EVENT_EXPIRED_AT_APEX)
+        self.assertIsNone(expired["direction"])
+        candidate["signal_snapshot"]["geometry"]["apex"]["index"] = 111
+        with self.assertRaisesRegex(RobotStateMachineError, "apex differs"):
+            initialize_state(candidate, triangle_enabled=True)
+
+    def test_m5_handoff_skips_source_candle_constituents_and_rejects_tampering(self):
+        from robot_state_machine import initialize_triangle_from_m5
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+            project_latest_geometry_index,
+        )
+        candidate = _candidate("Triangle Compression")
+        candidate["timeframe"] = "5"
+        snapshot = candidate["signal_snapshot"]
+        source_ms = 1_800_000
+        snapshot["scanner_source_timeframe"] = "5"
+        snapshot["scanner_source_candle_time_ms"] = source_ms
+        snapshot["robot_handoff_ready"] = True
+        snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe="5",
+        )
+        snapshot["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
+            geometry_index=100, source_candle_time_ms=source_ms, timeframe="1",
+        )
+        original = deepcopy(snapshot)
+        from robot_state_machine import triangle_targeting_context
+        context = triangle_targeting_context(snapshot, geometry_index=104)
+        self.assertEqual(context.closed_at_ms, source_ms + 300_000)
+        self.assertAlmostEqual(context.upper_boundary, 99.2)
+        self.assertAlmostEqual(context.lower_boundary, 94.6)
+        self.assertEqual(context.apex_index, 150)
+        for invalid_index in (103, 150, 151):
+            with self.assertRaisesRegex(RobotStateMachineError, "targeting cursor outside"):
+                triangle_targeting_context(snapshot, geometry_index=invalid_index)
+        state, _ = initialize_triangle_from_m5(candidate)
+        self.assertEqual(state["geometry_cursor"], 104)
+        self.assertIsNone(state["direction"])
+        state, event = process_closed_candle(snapshot, state,
+            _candle(104, high=105, low=95, close=104))
+        self.assertEqual(event, EVENT_IGNORED_STALE)
+        index = project_latest_geometry_index(
+            snapshot, latest_closed_candle_time_ms=source_ms + 300_000,
+        )
+        self.assertEqual(index, 105)
+        state, event = process_closed_candle(snapshot, state,
+            _candle(index, high=101, low=94, close=100))
+        self.assertEqual(event, EVENT_BREAKOUT)
+        self.assertEqual(state["direction"], "LONG")
+        self.assertEqual(snapshot, original)
+        corrupted = deepcopy(state)
+        corrupted["breakout_index"] = 101
+        with self.assertRaisesRegex(RobotStateMachineError, "direction proof"):
+            process_closed_candle(snapshot, corrupted,
+                _candle(106, high=101, low=94, close=100))
+        corrupted = deepcopy(state)
+        corrupted["geometry_cursor"] = 100
+        with self.assertRaisesRegex(RobotStateMachineError, "predates closed source"):
+            process_closed_candle(snapshot, corrupted,
+                _candle(106, high=101, low=94, close=100))
+        snapshot["robot_geometry"]["upper_line"]["intercept"] += 1
+        with self.assertRaisesRegex(RobotStateMachineError, "differs from source"):
+            initialize_triangle_from_m5(candidate)
+        with self.assertRaisesRegex(RobotStateMachineError, "differs from source"):
+            triangle_targeting_context(snapshot, geometry_index=104)
+
+    def test_optional_protection_preview_reuses_native_prices_and_costs(self):
+        from decimal import Decimal
+        from unittest.mock import patch
+        from robot_protection import (
+            preview_triangle_retest_protection, RobotProtectionError, post_fill_net_rr,
+        )
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                candidate = _candidate("Triangle Compression")
+                snapshot = candidate["signal_snapshot"]
+                snapshot["geometry"]["pair_metrics"] = {
+                    "reference_price": "96", "start_width": "10",
+                }
+                state, _ = initialize_state(candidate, triangle_enabled=True)
+                entry = Decimal("99" if direction == "LONG" else "93")
+                args = dict(proposed_entry=entry, quantity=Decimal("1"),
+                            tick_size=Decimal("0.01"), estimated_entry_fee=Decimal("0.06"))
+                with self.assertRaisesRegex(RobotProtectionError, "context is unavailable"):
+                    preview_triangle_retest_protection(snapshot, state, **args)
+                state, _ = process_closed_candle(snapshot, state,
+                    _candle(101, high=101, low=92, close=100 if direction == "LONG" else 93))
+                state, _ = process_closed_candle(snapshot, state,
+                    _candle(102, high=101, low=91, close=99 if direction == "LONG" else 93))
+                with patch.dict("os.environ", {"ROBOT_MIN_ENTRY_RR": "0"}):
+                    preview = preview_triangle_retest_protection(snapshot, state, **args)
+                self.assertEqual(preview.take_price, Decimal("105" if direction == "LONG" else "87"))
+                self.assertEqual(preview.stop_price, Decimal("97.515" if direction == "LONG" else "94.395"))
+                self.assertEqual(preview.min_net_rr, Decimal("1.5"))
+                self.assertEqual(preview.net_rr, post_fill_net_rr(
+                    direction, average_entry=entry, quantity=args["quantity"],
+                    entry_fee=args["estimated_entry_fee"], stop_price=preview.stop_price,
+                    take_price=preview.take_price,
+                ))
+                with patch.dict("os.environ", {"ROBOT_MIN_ENTRY_RR": "4"}):
+                    self.assertEqual(preview_triangle_retest_protection(snapshot, state, **args).min_net_rr,
+                                     Decimal("4"))
+                with self.assertRaisesRegex(RobotProtectionError, "protection geometry"):
+                    preview_triangle_retest_protection(snapshot, state,
+                        **{**args, "proposed_entry": preview.take_price})
+                snapshot["geometry"]["pair_metrics"]["start_width"] = "0"
+                with self.assertRaises(RobotProtectionError):
+                    preview_triangle_retest_protection(snapshot, state, **args)
+
+    def test_legacy_triangle_initializer_remains_disabled(self):
+        candidate = _candidate("Triangle Compression")
+        with self.assertRaisesRegex(RobotStateMachineError, "unsupported Robot v0.1 pattern"):
+            initialize_state(candidate)
+
+    def test_triangle_direction_proof_cannot_be_flipped(self):
+        candidate = _candidate("Triangle Compression")
+        snapshot = candidate["signal_snapshot"]
+        state, _ = initialize_state(candidate, triangle_enabled=True)
+        state, event = process_closed_candle(snapshot, state,
+            _candle(101, high=101, low=95, close=100))
+        self.assertEqual(event, EVENT_BREAKOUT)
+        state["direction"] = "SHORT"
+        with self.assertRaisesRegex(RobotStateMachineError, "direction proof"):
+            process_closed_candle(snapshot, state, _candle(102, high=100, low=92, close=93))
+
+
 if __name__ == "__main__":
     unittest.main()
