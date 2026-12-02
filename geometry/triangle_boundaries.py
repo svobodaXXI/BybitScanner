@@ -193,7 +193,7 @@ def local_alternation_pivots(candles, current_index):
         frame,
         left=PIVOT_LEFT,
         right=PIVOT_RIGHT,
-        min_change=0
+        min_change=0, include_equal=True
     )
 
     return (
