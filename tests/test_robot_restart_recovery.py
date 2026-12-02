@@ -234,6 +234,48 @@ class RobotRestartRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(RobotRestartError, "ownership is unproven"):
                     recover()
 
+    def test_l_shape_pending_entry_restart_preserves_exact_order_and_epoch(self):
+        from robot_restart_recovery import RobotRestartError
+        from robot_l_shape import initialize_state as initialize_l_shape
+        candidate = _candidate_with_state()
+        candidate["signal_snapshot"] = {
+            "pattern": "L-shape", "symbol": "TESTUSDT",
+            "l_shape": {
+                "direction": "LONG", "source_timeframe": "1",
+                "breakout_time_ms": 60000,
+                "reference": "101", "stop": "99", "structural_stop": "99",
+                "target": "109", "stop_kind": "STRUCTURAL",
+                "potential_percent": "7", "reward_risk": "4",
+            },
+        }
+        state, _ = initialize_l_shape(candidate)
+        candidate["robot_state"] = {
+            **state, "phase": "L_SHAPE_IMPULSE_ENTRY", "execution": {
+                "entry_mode": "L_SHAPE_IMPULSE_LIMIT_V1",
+                "entry_admission_version": 7, "limit_order_id": "paper-entry",
+                "l_shape_impulse_intent": {
+                    "version": "L_SHAPE_IMPULSE_LIMIT_V1", "candidate_id": "candidate-1",
+                    "direction": "LONG", "order_id": "paper-entry",
+                    "client_action_id": "first-action", "entry_admission_version": 7,
+                },
+            },
+        }
+        def recover():
+            return reconcile_restart(
+                durable_mode=ROBOT_RUNNING, open_robot_positions=(),
+                approved_candidates=(candidate,), latest_geometry_index_by_candidate={})
+        status, decisions = recover()
+        self.assertEqual(status, ROBOT_RUNNING)
+        self.assertEqual(decisions[0].status, RESUME_WAITING)
+        self.assertEqual(decisions[0].state, candidate["robot_state"])
+        candidate["robot_state"]["execution"]["entry_admission_version"] = 8
+        with self.assertRaisesRegex(RobotRestartError, "ownership is unproven"):
+            recover()
+        candidate["robot_state"]["execution"]["entry_admission_version"] = 7
+        candidate["robot_state"]["direction"] = "SHORT"
+        with self.assertRaisesRegex(RobotRestartError, "ownership is unproven"):
+            recover()
+
     def test_same_symbol_candidates_use_independent_cursor_spaces(self):
         first = _candidate_with_state("candidate-1")
         second = _candidate_with_state("candidate-2")
