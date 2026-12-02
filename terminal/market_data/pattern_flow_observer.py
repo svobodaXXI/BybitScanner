@@ -1822,6 +1822,7 @@ class PatternFlowObserver:
             self._flow_probe_symbol = None
         # Never close a requests.Session while the observer is still using it.
         if not self._thread.is_alive():
+            self.release_triangle_entry_pin()
             self._rest.close()
 
     def early_preview(self, record) -> EarlyPatternFlowPreview | None:
@@ -2015,6 +2016,13 @@ class PatternFlowObserver:
         now = self._clock()
         if type(now) is not int or now < 180_000:
             return 0
+        # A committed handoff is never renewed. After its original expiry,
+        # release only the passive retained source; protected coverage owns
+        # cancellation/fill/STOP/TAKE independently.
+        with self._lock:
+            pin = self._triangle_entry_pin
+        if pin is not None and now > pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS:
+            self.release_triangle_entry_pin()
         if self._capture_only:
             # Diagnostic topic/files only: no REST reads, certification,
             # cached entry evidence or Robot binding.
