@@ -24,8 +24,8 @@ from terminal.persistence.source_terminal_events import (
 RO_USDT = 250
 CAP_RO = 19
 DEFERRED = ("per_asset_2_ro", "correlation", "cluster", "direction", "daily_loss")
-# Only canonical admission may mint this snapshot-bound marker. No legacy
-# APPROVED candidate acquires it by inference or by absence of an order.
+# Mint only in canonical Admission or the bound native Wedge monitor.
+# No legacy candidate acquires it by phase alone or by absence of an order.
 TARGETING_CAPITAL_STAGE = "TARGETING_ONLY_V1"
 
 
