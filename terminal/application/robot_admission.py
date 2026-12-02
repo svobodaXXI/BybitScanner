@@ -246,6 +246,11 @@ def read_wedge_impulse_reservation(
                 or coverage_ready(record.symbol.value) is not True
                 or clock_ms() > intent["expires_at_ms"]):
             return None
+        if "entry_capital_stage" in record.robot_state:
+            from terminal.application.robot_portfolio import entry_capital_available
+            if not entry_capital_available(store, PAPER_ACCOUNT_ID,
+                    candidate_id=record.candidate_id, expected_revision=record.state_revision):
+                return None
         return quote, intent, risk
     except (RobotEntryLimitError, PersistenceError):
         return None
