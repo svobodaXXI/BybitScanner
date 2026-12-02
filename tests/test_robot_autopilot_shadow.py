@@ -286,6 +286,34 @@ class ShadowObserverTests(unittest.TestCase):
                 self.assertIsNone(db.store.get_robot_reentry_attempt_index(ACCOUNT, "tri-stage"))
                 self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, Symbol("ONGUSDT")), ())
                 self.assertEqual(collect_portfolio_facts(db.store, ACCOUNT)["occupied_ro"], 1)
+
+                # Ordinary durable recovery must not request or replay candles
+                # for this directionless, never-executed targeting host.
+                from terminal.application.robot_recovery import RobotRecoveryCoordinator
+                def unavailable_candle(*_):
+                    self.fail("Triangle staged recovery requested closed M1")
+                clock = [1_860_001]
+                recovery = RobotRecoveryCoordinator(
+                    db.store, ACCOUNT, clock_ms=lambda: clock[0],
+                    latest_geometry_index_provider=unavailable_candle,
+                )
+                self.assertEqual(recovery.symbols_needing_geometry_evidence(), ())
+                before = db.store.get_robot_candidate("tri-stage")
+                recovered = recovery.recover()
+                self.assertTrue(recovered.admission_ready, recovered.runtime_state.reason)
+                self.assertEqual(recovered.decisions[0].reason, "TRIANGLE_TARGETING_NO_REPLAY")
+                self.assertEqual(db.store.get_robot_candidate("tri-stage"), before)
+                self.assertIsNone(db.store.get_robot_reentry_attempt_index(ACCOUNT, "tri-stage"))
+                self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, Symbol("ONGUSDT")), ())
+                # Original fractional apex expires the inert idea without an
+                # order or a campaign; no extension on restart.
+                clock[0] = 2_100_000
+                expired = recovery.recover()
+                self.assertTrue(expired.admission_ready, expired.runtime_state.reason)
+                self.assertEqual(expired.decisions[0].status, "EXPIRED_AT_APEX")
+                self.assertEqual(db.store.get_robot_candidate("tri-stage").status, "EXPIRED")
+                self.assertIsNone(db.store.get_robot_reentry_attempt_index(ACCOUNT, "tri-stage"))
+                self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, Symbol("ONGUSDT")), ())
             finally:
                 db.store.close()
 
