@@ -450,6 +450,70 @@ class L200WindowTests(unittest.TestCase):
                 record.signal_snapshot["pattern"] = "MIRROR"
                 self.assertIsNone(join())
 
+    def test_l_shape_recent_quote_freezes_native_protection_without_retest(self):
+        from dataclasses import replace
+        from robot_entry_limit import (
+            freeze_l_shape_impulse_intent, L_SHAPE_IMPULSE_LIMIT_MODE,
+            RobotEntryLimitError,
+        )
+        from robot_l_shape import initialize_state
+        from terminal.market_data.passive_box_replay import join_l_shape_recent_prints
+        from terminal.market_data.models import NormalizedOrderBook, BookHealth, PriceLevel
+        from terminal.domain.models import Symbol, Price, Quantity, OrderSide
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        record.signal_snapshot = {
+            "pattern": "L-shape", "symbol": record.symbol.value,
+            "l_shape": {
+                "direction": "LONG", "source_timeframe": "1",
+                "breakout_time_ms": (record.approved_at_ms // 60_000 - 1) * 60_000,
+                "reference": "101", "stop": "99", "structural_stop": "99",
+                "target": "109", "stop_kind": "STRUCTURAL",
+                "potential_percent": "7", "reward_risk": "4",
+            },
+        }
+        record.robot_state, _ = initialize_state({
+            "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+        })
+        receipt = join_l_shape_recent_prints(
+            record, snapshot, cursor, recent, window=window, decision_ms=now)
+        self.assertIsNotNone(receipt)
+        book = NormalizedOrderBook(
+            symbol=Symbol(record.symbol.value),
+            bids=(PriceLevel(Price(D("101.5")), Quantity(D("10"))),),
+            asks=(PriceLevel(Price(D("102")), Quantity(D("10"))),),
+            health=BookHealth.READY, received_at_ms=now, available_depth=1,
+        )
+        def freeze(source=receipt, current=book, stamp=now):
+            return freeze_l_shape_impulse_intent(
+                record, source, current, ready_version=2, tick_size=D("0.01"),
+                now_ms=stamp)
+        quote, intent = freeze()
+        self.assertEqual(quote.request.side, OrderSide.BUY)
+        self.assertEqual(quote.quoted_price, D("102"))
+        self.assertEqual(quote.stop_price, D("100.47"))
+        self.assertEqual(quote.take_price, D("109"))
+        self.assertGreaterEqual(quote.planned_net_rr, D("2"))
+        self.assertFalse(quote.trading_authorized)
+        self.assertEqual(intent["version"], L_SHAPE_IMPULSE_LIMIT_MODE)
+        self.assertEqual(intent["entry_admission_version"], 2)
+        self.assertEqual(intent["expires_at_ms"], window[1] + 5000)
+        self.assertEqual(freeze(), (quote, intent))
+        self.assertIsNone(record.robot_state["retest_time_ms"])
+        for bad_book in (
+            replace(book, received_at_ms=window[1]-1),
+            replace(book, bids=(PriceLevel(Price(D("101")), Quantity(D("10"))),)),
+            replace(book, asks=(PriceLevel(Price(D("109")), Quantity(D("10"))),)),
+        ):
+            with self.assertRaises(RobotEntryLimitError):
+                freeze(current=bad_book)
+        with self.assertRaises(RobotEntryLimitError):
+            freeze(source=replace(receipt, state_revision=receipt.state_revision+1))
+        with self.assertRaises(RobotEntryLimitError):
+            freeze(stamp=window[1]+5001)
+        record.robot_state["execution"] = {"limit_order_id": "already-owned"}
+        with self.assertRaises(RobotEntryLimitError):
+            freeze()
+
     def test_triangle_boundary_crossing_needs_directional_print_and_later_book(self):
         from robot_state_machine import STATE_VERSION
         from terminal.market_data.passive_box_replay import join_triangle_recent_prints
