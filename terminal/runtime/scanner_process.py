@@ -95,6 +95,8 @@ def run_scan_pass_in_child_process(
     if not _active_lock.acquire(blocking=False):
         raise ScannerProcessBusy("a Scanner pass process is already active")
     try:
+        if _active_process is not None and _active_process.exitcode is None:
+            raise ScannerProcessBusy("previous Scanner child teardown is unproven")
         context = multiprocessing.get_context("spawn")
         parent_end, child_end = context.Pipe()
         enabled = (
@@ -129,14 +131,17 @@ def run_scan_pass_in_child_process(
                 first_progress_timeout_s=(first_progress_timeout_s if require_progress else None),
             )
         finally:
-            _end_child(process)
+            try:
+                _end_child(process)
+            finally:
+                parent_end.close()
+                if job is not None:
+                    job.close()
             # Never grant a retry if termination could not be established.
+            # Retain the process handle so even a new owner START is fenced.
             if process.exitcode is None:
                 raise ScannerProcessError("scanner_child_teardown_unproven")
             _active_process = None
-            parent_end.close()
-            if job is not None:
-                job.close()
     finally:
         _active_lock.release()
 
