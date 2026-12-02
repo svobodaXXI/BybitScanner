@@ -1441,8 +1441,9 @@ class ObserverTests(unittest.TestCase):
                     return facts["occupied_ro"]
                 self.assertEqual(runtime.call(occupied), 1 if wedge else 0)
                 self.assertEqual(record.robot_state["direction"], "LONG" if wedge else None)
-                clock[0] = now
-                current_book[0] = book("101.5", "102")
+                if not defer_wedge:
+                    clock[0] = now
+                    current_book[0] = book("101.5", "102")
                 observer = PatternFlowObserver(hub, _REST(recent, None, None), db,
                     clock_ms=lambda: clock[0], get_candidates=lambda: (record,))
                 def bind(owner):
@@ -1471,6 +1472,10 @@ class ObserverTests(unittest.TestCase):
                     record = runtime.call(stage_wedge)
                     self.assertIn("entry_capital_stage", record.robot_state)
                     self.assertEqual(runtime.call(occupied), 0)
+                    # Market proof must occur strictly after the new revision.
+                    self.assertLess(record.updated_at_ms, window[0])
+                    clock[0] = now
+                    current_book[0] = book("101.5", "102")
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
                 if wedge:
