@@ -1011,6 +1011,79 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_l_shape_uses_same_selected_recent_lease_without_retest(self):
+        from robot_l_shape import initialize_state
+        from tests.test_sustained_absorption import L200WindowTests
+        from terminal.domain.models import Symbol, TradingAccountId
+        record, detached, _, recent, window, now = L200WindowTests().recent_fixture()
+        record.symbol = Symbol(record.symbol.value)
+        record.trading_account_id = TradingAccountId("paper")
+        record.signal_snapshot = {
+            "pattern": "L-shape", "symbol": record.symbol.value,
+            "l_shape": {
+                "direction": "LONG", "source_timeframe": "1",
+                "breakout_time_ms": (record.approved_at_ms // 60_000 - 1) * 60_000,
+                "reference": "101", "stop": "99", "structural_stop": "99",
+                "target": "109", "stop_kind": "STRUCTURAL",
+                "potential_percent": "7", "reward_risk": "4",
+            },
+        }
+        record.robot_state, _ = initialize_state({
+            "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+        })
+        snapshots = [detached]
+        ctx = _Context(detached["tape"])
+        calls, notifications, pins = [], [], []
+        rest = _REST(recent, None, None)
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            subscribe_flow_only=lambda symbol: calls.append(("subscribe", symbol)) or ctx,
+            release_flow_only=lambda symbol: calls.append(("release", symbol)),
+            promote_flow_research_book=lambda context, rolling=False:
+                calls.append(("promote", context, rolling)) or True,
+            private_passive_wedge_snapshot=lambda context: snapshots[0],
+            retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                pins.append((context, expires_at_ms)) or True,
+            release_box_flow_handoff=lambda context: pins.clear(),
+        )
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
+                                       get_candidates=lambda: (record,))
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_l_shape_flow_hosts",
+                       return_value=((record, 2),)):
+                observer.bind_l_shape_flow(
+                    lambda host, epoch: notifications.append((host.candidate_id, epoch)))
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
+                self.assertTrue(observer.recent_once())
+                results = observer.get_l_shape_recent(record)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].pattern, "L-shape")
+                self.assertTrue(results[0].print_transition.buy_wave_accelerating)
+                self.assertIsNone(results[0].boundary_crossing)
+                self.assertIsNone(record.robot_state["retest_time_ms"])
+                self.assertFalse(results[0].trading_authorized)
+                self.assertEqual(notifications, [(record.candidate_id, 2)])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertEqual(observer.get_wedge_recent(record), ())
+                self.assertFalse(observer.pin_triangle_recent_for_entry(record))
+                self.assertTrue(observer.pin_l_shape_recent_for_entry(record))
+                self.assertIs(observer.get_pinned_l_shape_recent(record), results[0])
+                self.assertFalse(observer.pin_l_shape_recent_for_entry(record))
+                observer.release_wedge_entry_pin()
+                self.assertEqual(pins, [(ctx, window[1]+5000)])
+                from dataclasses import replace
+                tape = detached["tape"]
+                snapshots[0] = {**detached, "tape": {**tape, "prints":
+                    tape["prints"][:-1] + (replace(tape["prints"][-1],
+                                                price=Decimal("101")),)}}
+                self.assertEqual(observer.get_l_shape_recent(record), ())
+                self.assertIsNone(observer.get_pinned_l_shape_recent(record))
+                observer.release_l_shape_entry_pin()
+                self.assertEqual(pins, [])
+        finally:
+            observer.close()
+
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
         from copy import deepcopy
         from dataclasses import replace
