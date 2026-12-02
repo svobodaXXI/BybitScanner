@@ -47,6 +47,34 @@ class ScannerProcessError(RuntimeError):
     """The Scanner pass process ended without a proven completion."""
 
 
+class ScannerReadTimeout(ScannerProcessError):
+    """Proven pre-progress Bybit HTTP read timeout, after child teardown."""
+
+
+def _is_bybit_read_timeout(error: BaseException) -> bool:
+    # requests can wrap urllib3's read timeout as a ConnectionError.
+    # Inspect typed causes/arguments, never classify arbitrary message text.
+    from requests.exceptions import ConnectionError
+    from urllib3.exceptions import ReadTimeoutError
+
+    if not isinstance(error, ConnectionError):
+        return False
+    pending = [error]
+    seen = set()
+    while pending and len(seen) < 16:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if (isinstance(item, ReadTimeoutError)
+                and getattr(item.pool, "host", None) == "api.bybit.com"):
+            return True
+        if isinstance(item, BaseException):
+            pending.extend(x for x in (*item.args, item.__cause__, item.__context__)
+                           if isinstance(x, BaseException))
+    return False
+
+
 class ScannerProcessBusy(ScannerProcessError):
     """Another Scanner pass process is already active in this backend."""
 
@@ -102,6 +130,9 @@ def run_scan_pass_in_child_process(
             )
         finally:
             _end_child(process)
+            # Never grant a retry if termination could not be established.
+            if process.exitcode is None:
+                raise ScannerProcessError("scanner_child_teardown_unproven")
             _active_process = None
             parent_end.close()
             if job is not None:
@@ -215,6 +246,7 @@ def _serve(
 ) -> None:
     started = False
     first_progress = False
+    effect_requested = False
     progress_deadline = None
     while True:
         if stop_requested is not None and stop_requested():
@@ -236,6 +268,10 @@ def _serve(
             break
         if kind == "done":
             return
+        if kind == "bybit_read_timeout":
+            if started and not first_progress and not effect_requested:
+                raise ScannerReadTimeout("Bybit read timeout before Scanner progress")
+            raise ScannerProcessError("Bybit read timeout after Scanner work began")
         if kind == "error":
             raise ScannerProcessError(f"Scanner pass process failed: {payload}")
         if kind == "started":
@@ -259,6 +295,8 @@ def _serve(
             except (EOFError, OSError):
                 break
             continue
+        if kind in ("box_plan", "candidate"):
+            effect_requested = True
         try:
             connection.send(_answer(kind, payload, box_plan_preparer, control_checkpoint, observer))
         except (EOFError, OSError):
@@ -359,7 +397,10 @@ def _child_main(connection, target: str, enabled: tuple[bool, bool, bool, bool])
         scan_pass(**callbacks)
     except BaseException as error:
         try:
-            connection.send(("error", f"{type(error).__name__}: {error}"))
+            if _is_bybit_read_timeout(error):
+                connection.send(("bybit_read_timeout", None))
+            else:
+                connection.send(("error", f"{type(error).__name__}: {error}"))
         except (EOFError, OSError):
             pass
         raise
