@@ -687,9 +687,10 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
 ))
 def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
     """Only never-submitted terminal initial reservations release a fresh entry."""
-    from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
+    from terminal.application.robot_reentry_adapter import (
+        automatic_reentry_proposal, ReentryProposalRejected,
+    )
     from terminal.domain.models import TradingAccountId, OrderId, OrderSide
-    from terminal.persistence.sqlite_store import PersistenceError
     from tests.test_stop_reentry_adapter import lshape
 
     account = TradingAccountId("paper")
@@ -771,13 +772,12 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
         snapshot = lshape(breakout_ms=240_000 if case == "stale_confirmation" else 360_000)
         if case not in {"pristine", "missing_flat", "missing_flat_no_execution_key"}:
-            with pytest.raises(
-                PersistenceError, match="new pattern was not confirmed after previous close",
-            ), store.robot_admission_transaction():
+            with pytest.raises(ReentryProposalRejected) as error, store.robot_admission_transaction():
                 automatic_reentry_proposal(
                     store, account, candidate_id="second", symbol=symbol,
                     snapshot=snapshot, now_ms=420_000,
                 )
+            assert error.value.reason_code == "LAST_ATTEMPT_TRADE_UNPROVEN"
             assert store.get_robot_candidate("second") is None
         else:
             with store.robot_admission_transaction():
