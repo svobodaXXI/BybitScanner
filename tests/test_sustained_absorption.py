@@ -399,6 +399,57 @@ class L200WindowTests(unittest.TestCase):
                     self.assertEqual(result.absorption, box.absorption.observation)
         self.assertIsNone(record.robot_state["direction"])
 
+    def test_l_shape_recent_join_reuses_exact_source_without_retest_candle(self):
+        from robot_l_shape import initialize_state
+        from terminal.market_data.passive_box_replay import (
+            l_shape_recent_directions, recent_l_shape_window, join_l_shape_recent_prints,
+        )
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        breakout = (record.approved_at_ms // 60_000 - 1) * 60_000
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                long = direction == "LONG"
+                record.signal_snapshot = {
+                    "pattern": "L-shape", "symbol": record.symbol.value,
+                    "l_shape": {
+                        "direction": direction, "source_timeframe": "1",
+                        "breakout_time_ms": breakout, "reference": "101",
+                        "stop": "99" if long else "103",
+                        "structural_stop": "99" if long else "103",
+                        "target": "109" if long else "93",
+                        "stop_kind": "STRUCTURAL", "potential_percent": "7",
+                        "reward_risk": "4",
+                    },
+                }
+                record.robot_state, _ = initialize_state({
+                    "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+                })
+                self.assertIsNone(record.robot_state["retest_time_ms"])
+                self.assertEqual(l_shape_recent_directions(record, decision_ms=now), (direction,))
+                self.assertEqual(recent_l_shape_window(
+                    record, snapshot, cursor, decision_ms=now), window)
+                def join(stamp=now):
+                    return join_l_shape_recent_prints(
+                        record, snapshot, cursor, recent, window=window, decision_ms=stamp)
+                result = join()
+                self.assertIsNotNone(result)
+                self.assertEqual(result.pattern, "L-shape")
+                self.assertEqual(result.candidate_id, record.candidate_id)
+                self.assertEqual(result.state_revision, record.state_revision)
+                self.assertEqual(result.snapshot_sha256, record.snapshot_sha256)
+                self.assertEqual(result.absorption.direction, direction)
+                self.assertEqual(result.book_epoch, cursor.epoch)
+                self.assertFalse(result.trading_authorized)
+                self.assertIsNone(join(window[1] + 5001))
+                record.robot_state["direction"] = "SHORT" if long else "LONG"
+                self.assertIsNone(join())
+                record.robot_state["direction"] = direction
+                record.robot_state["execution"] = {"limit_order_id": "owned"}
+                self.assertIsNone(join())
+                record.robot_state.pop("execution")
+                record.signal_snapshot["pattern"] = "MIRROR"
+                self.assertIsNone(join())
+
     def test_triangle_boundary_crossing_needs_directional_print_and_later_book(self):
         from robot_state_machine import STATE_VERSION
         from terminal.market_data.passive_box_replay import join_triangle_recent_prints
