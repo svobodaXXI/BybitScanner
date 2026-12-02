@@ -230,6 +230,33 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
                 c["wedge_hull_support"] = side
             seen.add(key)
             extra.append(c)
+        # Restore the missing ordinary confirmation of a non-strict
+        # two-contact hull, without introducing new structural anchors.
+        # The existing hull pair gate still requires two clean boundaries.
+        raw_highs, raw_lows = find_pivots(
+            candles.iloc[:current_index+1].reset_index(drop=True).copy(),
+            left=PIVOT_LEFT, right=PIVOT_RIGHT, min_change=0)
+        raw, opposite_raw = ((raw_highs, raw_lows) if side == "upper"
+                             else (raw_lows, raw_highs))
+        local = _alternation_filter(raw, opposite_raw)
+        global_indices = {p["index"] for p in points}
+        for c in extra:
+            if c.get("wedge_hull_support") != side:
+                continue
+            key = (c["anchor_index"], c["second_index"])
+            base_points = {p["index"] for p in c["points"]}
+            for recovered in build_candidate_lines(local):
+                if (recovered["anchor_index"], recovered["second_index"]) != key:
+                    continue
+                support = {p["index"] for p in recovered["points"]}
+                omitted = support - base_points
+                if len(omitted) != 1 or omitted & global_indices or not base_points <= support:
+                    continue
+                if not key[0] < next(iter(omitted)) < key[1]:
+                    continue
+                c.update(recovered)
+                c["wedge_hull_local_confirmation"] = next(iter(omitted))
+                break
         result.append(extra)
     return result[0], result[1]
 
@@ -534,6 +561,42 @@ def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
         if d is None or not candidate["fresh"] or candidate["strict_wick_exception"]:
             continue
         g, pm, seq, strict, other, key = d
+        # A recovered ordinary local confirmation can also replace a
+        # malformed triangle with the same first anchors, unchanged strict
+        # ray and END. Require actual confirmed outer contact obstructing
+        # its old ray, not just better score or another pattern family.
+        recovered = pm.get("wedge_hull_local_confirmation")
+        if recovered is not None and candidate["mode_priority"] == 1:
+            side = pm["wedge_hull_support"]
+            col = "high" if side == "upper" else "low"
+            other_key = (other["anchor_index"], other["anchor_price"])
+            strict_key = tuple(strict[k] for k in (
+                "anchor_index", "anchor_price", "second_index", "second_price"))
+            for j, old in enumerate(candidates):
+                og = old["geometry"]
+                opm = og.pair_metrics
+                os = opm.get("anchor_sequence") or {}
+                if (j == i or not old["fresh"] or os.get("family") != "triangle"
+                        or not os.get("valid") or og.end_index != g.end_index
+                        or og.start_index != g.start_index
+                        or candidate["body_breaches"] > old["body_breaches"]
+                        or opm.get("recovered_structural_start")
+                        or opm.get("triangle_closed_wick") or os.get("extended_first_wave")):
+                    continue
+                old_other = getattr(og, side + "_line")
+                old_strict = og.lower_line if side == "upper" else og.upper_line
+                if ((old_other["anchor_index"],old_other["anchor_price"]) != other_key
+                        or tuple(old_strict[k] for k in (
+                            "anchor_index", "anchor_price", "second_index", "second_price")) != strict_key
+                        or not old_other["second_index"] < other["second_index"] <= g.end_index):
+                    continue
+                breaches = evaluate_strict_wedge_wicks(old_other, candles, side,
+                                                        g.end_index, g.current_index)
+                if (breaches is not None and recovered in breaches
+                        and other["second_index"] in breaches
+                        and float(candles[col].iloc[other["second_index"]]) == other["second_price"]):
+                    drop.discard(i)
+                    drop.add(j)
         if (seq.get("primary_anchor") != strict.get("anchor_index")
                 or seq.get("secondary_anchor") != other.get("anchor_index")):
             continue
