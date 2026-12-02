@@ -161,6 +161,8 @@ class PortfolioTests(unittest.TestCase):
         self.assertNotIn(second.candidate_id,
                          {r["candidate_id"] for r in facts.get("targeting_ideas", ())})
         self.assertEqual(facts["occupied_ro"], 21)
+        with self.store.robot_admission_transaction():
+            self.assertFalse(allows(second))
 
     def test_two_small_manual_limits_reserve_two_ro(self):
         self.limit("a"); self.limit("b")
