@@ -545,8 +545,12 @@ class ScannerControlRuntime:
                 failure_reason = None
                 try:
                     # One owner START retains RUNNING across successful passes.
-                    # Child isolation remains one process per pass. A failed
-                    # child ends the session rather than retrying blindly.
+                    # A narrowly typed, pre-progress Bybit read timeout may
+                    # consume one retry under the already confirmed owner START.
+                    # Every other failed child still ends the session.
+                    from terminal.runtime.scanner_process import ScannerReadTimeout
+
+                    retry_available = True
                     while not self._stop.is_set():
                         current = self._store().get_scanner_runtime_state(
                             self._account_id
@@ -566,11 +570,24 @@ class ScannerControlRuntime:
                                 continue
                             if current.mode != SCANNER_RUNNING:
                                 raise ScannerControlRuntimeError("unknown_scanner_mode")
-                        self._scan_pass(
-                            control_checkpoint=self._control_checkpoint,
-                            child_started=self._child_started,
-                            stop_requested=self._child_stop_requested,
-                        )
+                        try:
+                            self._scan_pass(
+                                control_checkpoint=self._control_checkpoint,
+                                child_started=self._child_started,
+                                stop_requested=self._child_stop_requested,
+                            )
+                        except ScannerReadTimeout:
+                            if (not retry_available or self._start_state is None
+                                    or self._start_error is not None):
+                                raise
+                            retry_available = False
+                            print("[SCANNER CONTROL RUNTIME] bounded Bybit read timeout retry",
+                                  flush=True)
+                            # Recheck durable STOP/PAUSE at the top of the loop.
+                            if self._stop.wait(self._scan_interval_s):
+                                break
+                            continue
+                        retry_available = True
                         # Respect the configured interval between *completed*
                         # passes without starting another child during PAUSE.
                         if self._stop.wait(self._scan_interval_s):
@@ -700,9 +717,12 @@ class ScannerControlRuntime:
         The proof is a non-blocking Event read: never wait for the worker on
         the serialized PAPER owner thread (the child may need that owner).
         """
+        from terminal.runtime.scanner_process import scanner_child_quiescent
+
         return (
             not self._start_inflight.is_set()
             and not self._start_requested.is_set()
+            and scanner_child_quiescent()
         )
 
     def status(self) -> ScannerRuntimeStateRecord:
