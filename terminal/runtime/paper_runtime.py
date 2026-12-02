@@ -3790,9 +3790,10 @@ class PaperRuntime:
                 continue
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
-            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
-                if (phase != "TRIANGLE_IMPULSE_ENTRY"
-                        or execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1"):
+            # This lightweight projection deliberately has no signal_snapshot.
+            # Keep coverage for the durable Triangle entry phase and mode.
+            if phase == "TRIANGLE_IMPULSE_ENTRY":
+                if execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1":
                     continue
                 order_ids = (execution.get("limit_order_id"),)
             elif phase == "RETEST_DETECTED" or (
