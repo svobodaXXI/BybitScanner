@@ -284,6 +284,19 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         replay = result.replay_document
         self.assertEqual(replay["market_data_source"],
                          "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M")
+        geometry, = [item for item in replay["events"] if item["kind"] == "BOX_ACCEPTED"]
+        self.assertEqual(geometry["time_ms"], 32 * 60_000)
+        self.assertEqual(geometry["box_geometry"], {
+            "formation_id": "1m:LONG:60000:120000",
+            "timeframe": "1m", "a_time_ms": 60000, "b_time_ms": 120000,
+            "a_price": formation().anchor_start_price,
+            "b_price": formation().anchor_end_price,
+            "f1": formation().fibonacci_1_0,
+            "f1618": formation().fibonacci_1_618,
+            "f2618": formation().fibonacci_2_618,
+        })
+        self.assertEqual({item["trade_id"] for item in replay["events"]
+                          if item["kind"] != "CANDLE_CLOSED"}, {geometry["trade_id"]})
         self.assertEqual(sum(item["kind"] == "ENTRY_FILLED"
                              for item in replay["events"]), 4)
         self.assertEqual(sum(item["kind"] == "EXIT_FILLED"

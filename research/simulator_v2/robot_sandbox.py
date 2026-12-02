@@ -318,6 +318,11 @@ class ConnectedSimulationRobot:
             and self.session.exchange.robot_stop is None
         )
 
+    @property
+    def current_candidate_id(self) -> str | None:
+        """Read-only identity for the committed local replay journal."""
+        return self._source_candidate_id
+
     @staticmethod
     def _virtual_stop_order_id(candidate_id: str) -> str:
         return "boxstop_" + hashlib.sha256(candidate_id.encode()).hexdigest()[:32]

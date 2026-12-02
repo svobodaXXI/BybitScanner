@@ -93,6 +93,8 @@ def run_verified_box_chunks(
                 )
             robot.admit(observation)
             admitted += 1
+            if visual_recorder is not None:
+                visual_recorder.record_admitted_box(robot, observation)
         if visual_recorder is not None:
             visual_recorder.record(active, robot, candle)
 
