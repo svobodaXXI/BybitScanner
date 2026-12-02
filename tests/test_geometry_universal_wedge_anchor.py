@@ -427,5 +427,114 @@ class CountertrendStartOwnerTest(unittest.TestCase):
         self.assertEqual(actual, expected)
 
 
+class PlateauImpulseWitnessTest(unittest.TestCase):
+    def test_qcom_equal_low_witness_is_causal_and_local(self):
+        # QCOMUSDT M5 editor source-original:6c0dfeb1a57ea8a6dcdf0407.
+        # Original bars digest 1b301b19ef7c4f1ea2e02fdbb1fc97de9bb29394c9ebcc952e7bf192eb93dc8b.
+        # Owner drew low156, but actual preceding terminal low is 155.
+        # Do not silently promote the drawn contact to a structural pivot.
+        import hashlib
+        from unittest.mock import patch
+        from geometry.pair_metrics import _countertrend_start_witness, _confirmed_plateau_reversal
+        from geometry.triangle_boundaries import local_alternation_pivots
+        import geometry.engine as engine
+        rows=[list(map(int,x.split(","))) for x in """17642,17674,17637,17656 17656,17745,17656,17738 17738,17774,17726,17763 17763,17763,17709,17709 17709,17709,17667,17672 17672,17684,17642,17664 17664,17733,17664,17733 17733,17741,17718,17735 17735,17755,17735,17752 17752,17752,17667,17671
+17671,17732,17659,17719 17719,17729,17719,17720 17720,17720,17686,17686 17686,17729,17686,17729 17729,17733,17606,17606 17606,17662,17606,17651 17651,17669,17645,17645 17645,17662,17643,17643 17643,17653,17623,17623 17623,17623,17597,17604
+17604,17632,17603,17623 17623,17662,17623,17643 17643,17650,17617,17617 17617,17629,17615,17620 17620,17634,17608,17608 17608,17650,17608,17650 17650,17653,17589,17589 17589,17596,17571,17571 17571,17571,17526,17528 17528,17546,17511,17524
+17524,17524,17513,17513 17513,17513,17487,17487 17487,17488,17438,17439 17439,17477,17439,17477 17477,17479,17477,17479 17479,17487,17479,17480 17480,17524,17468,17468 17468,17476,17313,17363 17363,17363,17077,17095 17095,17143,16975,17069
+17069,17104,17069,17080 17080,17103,17079,17083 17083,17107,17075,17096 17096,17106,17089,17099 17099,17106,17085,17086 17086,17092,17070,17070 17070,17126,17063,17073 17073,17073,17043,17048 17048,17078,17044,17064 17064,17070,17063,17070
+17070,17076,17059,17076 17076,17101,17061,17101 17101,17101,17087,17098 17098,17119,17098,17117 17117,17156,17117,17156 17156,17156,17099,17099 17099,17110,17077,17110 17110,17129,17095,17129 17129,17129,17129,17129 17129,17129,17078,17080
+17080,17080,17072,17072 17072,17072,17072,17072 17072,17072,17072,17072 17072,17156,17072,17156 17156,17254,17156,17211 17211,17219,17211,17219 17219,17222,17208,17222 17222,17222,17197,17209 17209,17209,17145,17145 17145,17150,17133,17135
+17135,17166,17135,17146 17146,17146,17146,17146 17146,17152,17140,17144 17144,17169,17144,17169 17169,17169,17169,17169 17169,17178,17169,17169 17169,17177,17160,17161 17161,17161,17152,17152 17152,17152,17109,17109 17109,17110,17106,17110
+17110,17110,17079,17079 17079,17096,17055,17088 17088,17099,17088,17099 17099,17099,17088,17088 17088,17100,17085,17100 17100,17134,17100,17134 17134,17138,17119,17132 17132,17160,17117,17160 17160,17176,17151,17172 17172,17180,17150,17175
+17175,17175,17113,17120 17120,17127,17112,17127 17127,17127,17080,17080 17080,17080,17054,17058 17058,17101,17058,17101 17101,17101,17094,17094 17094,17094,17094,17094 17094,17094,17089,17089 17089,17108,17089,17108 17108,17167,17105,17167
+17167,17167,17167,17167 17167,17176,17167,17174 17174,17187,17155,17187 17187,17273,17187,17246 17246,17262,17243,17260 17260,17260,17240,17245 17245,17302,17245,17302 17302,17302,17264,17274 17274,17300,17274,17300 17300,17326,17300,17324
+17324,17324,17289,17289 17289,17336,17289,17336 17336,17371,17336,17371 17371,17371,17334,17334 17334,17334,17324,17327 17327,17327,17293,17293 17293,17334,17293,17328 17328,17328,17301,17301 17301,17301,17227,17227 17227,17227,17217,17217
+17217,17263,17214,17214 17214,17231,17214,17231 17231,17261,17231,17253 17253,17271,17236,17244 17244,17246,17229,17237 17237,17250,17237,17250 17250,17250,17206,17206 17206,17216,17194,17194 17194,17232,17194,17232 17232,17242,17225,17242
+17242,17257,17223,17223 17223,17253,17223,17244 17244,17244,17226,17226 17226,17230,17203,17214 17214,17217,17214,17217 17217,17217,17207,17217 17217,17217,17193,17194 17194,17194,17163,17189 17189,17195,17180,17195 17195,17195,17186,17192
+17192,17206,17189,17196 17196,17196,17174,17177 17177,17181,17165,17172 17172,17180,17154,17180 17180,17183,17180,17180 17180,17180,17176,17180 17180,17180,17147,17147 17147,17147,17123,17123 17123,17157,17123,17157 17157,17157,17112,17112
+17112,17123,17112,17112 17112,17112,17065,17065 17065,17082,17047,17047 17047,17080,17039,17080 17080,17081,17020,17027 17027,17027,16998,17012 17012,17077,17002,17077 17077,17104,17077,17092 17092,17119,17092,17119 17119,17126,17100,17109
+17109,17109,17084,17086 17086,17114,17086,17091 17091,17091,17079,17079 17079,17079,17048,17048 17048,17072,17048,17070 17070,17070,17067,17067 17067,17067,17067,17067 17067,17112,17067,17106 17106,17110,17106,17110 17110,17110,17110,17110
+17110,17178,17110,17170 17170,17172,17135,17135 17135,17135,17135,17135 17135,17135,17127,17127 17127,17127,17127,17127 17127,17142,17127,17142 17142,17145,17142,17145 17145,17168,17145,17168 17168,17168,17158,17167 17167,17193,17163,17193
+17193,17193,17152,17164 17164,17177,17146,17175 17175,17175,17160,17160 17160,17200,17158,17200 17200,17222,17194,17222 17222,17222,17207,17217 17217,17229,17217,17229 17229,17229,17193,17197 17197,17234,17197,17231 17231,17245,17222,17237
+17237,17237,17224,17224 17224,17224,17224,17224 17224,17224,17193,17193 17193,17193,17172,17172 17172,17177,17153,17173 17173,17232,17172,17232 17232,17264,17217,17217 17217,17231,17217,17221 17221,17223,17218,17222""".split()]
+        self.assertEqual(hashlib.sha256(json.dumps(rows,separators=(",",":")).encode()).hexdigest(),
+                         "be53f9ce9db9668cd6bd3929cc56bdc0086b22f2d0cd5af7b833168bd49e027e")
+        frame=pd.DataFrame(rows,columns=["open","high","low","close"])/100
+        frame["time"]=[1796060700000+i*300000 for i in range(len(frame))]
+        frame["volume"]=0.
+        hs,ls=find_pivots(frame.copy())
+        self.assertEqual(float(frame.low.iloc[155]),169.98)
+        self.assertEqual(float(frame.low.iloc[156]),170.02)
+        self.assertEqual(list(frame.low.iloc[163:165]),[170.48,170.48])
+        self.assertNotIn(163,[p["index"] for p in ls])
+        self.assertNotIn(164,[p["index"] for p in ls])
+        # The geometry-local raw pivot stream now exposes the later
+        # plateau contact; the ordinary global stream stays unchanged.
+        from geometry.candidate import build_candidate_lines
+        from geometry.filter import filter_candidates
+        from geometry.wedge_boundaries import build_strict_wedge_support_lines
+        raw_h,raw_l=find_pivots(frame.copy(),min_change=0,include_equal=True)
+        self.assertNotIn(163,[p["index"] for p in raw_l])
+        self.assertIn(164,[p["index"] for p in raw_l])
+        qh,ql=local_alternation_pivots(frame,198,include_equal=True)
+        self.assertIn(164,[p["index"] for p in ql])
+        self.assertNotIn(163,[p["index"] for p in ql])
+        self.assertNotIn(164,[p["index"] for p in local_alternation_pivots(frame,198)[1]])
+        self.assertNotIn(164,[p["index"] for p in local_alternation_pivots(frame,166,include_equal=True)[1]])
+        upper=filter_candidates(build_candidate_lines(hs))
+        lower=filter_candidates(build_candidate_lines(ls))
+        _,extra=build_strict_wedge_support_lines(hs,ls,upper,lower,frame,198)
+        self.assertTrue(any(c["anchor_index"]==155 and c["second_index"]==164
+                            for c in extra))
+        self.assertFalse(any(c["second_index"]==163 for c in extra))
+        # A generated contact still has to pass the complete pair gates.
+        # The owner's tie-break is the last equal extremum. Confirmation
+        # only becomes available three closed candles after that contact.
+        self.assertEqual(_confirmed_plateau_reversal("low",160,170,frame,198),(164,170.48))
+        self.assertIsNone(_confirmed_plateau_reversal("low",160,170,frame,166))
+        self.assertEqual(_confirmed_plateau_reversal("low",160,170,frame,167),(164,170.48))
+        self.assertIsNone(_confirmed_plateau_reversal("low",160,167,frame,198))
+        mirrored=pd.DataFrame({"high":300-frame.low})
+        self.assertEqual(_confirmed_plateau_reversal("high",160,170,mirrored,198),(164,float(mirrored.high.iloc[164])))
+        # In a rising lower ray the earlier equal low would leave the
+        # later wick outside. In a falling upper ray the inverse applies.
+        def ray(a,b,index):
+            return a[1]+(b[1]-a[1])*(index-a[0])/(b[0]-a[0])
+        origin=(155,float(frame.low.iloc[155]))
+        early=(163,float(frame.low.iloc[163]))
+        late=(164,float(frame.low.iloc[164]))
+        self.assertGreater(ray(origin,early,164),late[1])
+        self.assertLess(ray(origin,late,163),early[1])
+        upper_origin=(155,300-origin[1])
+        upper_early=(163,300-early[1])
+        upper_late=(164,300-late[1])
+        self.assertLess(ray(upper_origin,upper_early,164),upper_late[1])
+        self.assertGreater(ray(upper_origin,upper_late,163),upper_early[1])
+        args=("high",140,172.06,155,169.98,hs,ls,frame,198)
+        with patch("geometry.pair_metrics._confirmed_plateau_reversal",return_value=None):
+            self.assertIsNone(_countertrend_start_witness(*args))
+        self.assertEqual(_countertrend_start_witness(*args),155)
+        # A regular strict pivot remains the ordinary path; no fabricated
+        # plateau evidence if the equal-price contact is broken.
+        broken=frame.copy()
+        broken.loc[164,"low"]=170.49
+        self.assertIsNone(_confirmed_plateau_reversal("low",160,170,broken,198))
+        def identity(g):
+            if g is None:
+                return None
+            return dict(anchors=[g.upper_line["anchor_index"],g.upper_line["second_index"],
+                        g.lower_line["anchor_index"],g.lower_line["second_index"]],
+                        sequence=g.pair_metrics.get("anchor_sequence"),end=g.end_index)
+        with patch("geometry.pair_metrics._confirmed_plateau_reversal",return_value=None):
+            baseline=engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate)
+        variant=engine.analyze_geometry(hs,ls,198,frame,_freshness_predicate)
+        print("QCOM_PLATEAU_NATIVE",json.dumps(dict(baseline=identity(baseline),variant=identity(variant)),
+                                               default=str,sort_keys=True))
+        self.assertEqual(find_pivots(frame.copy()),(hs,ls))
+        if variant is not None:
+            self.assertNotEqual((variant.upper_line["anchor_index"],variant.lower_line["anchor_index"]),(140,155))
+
+
 if __name__ == "__main__":
     unittest.main()
