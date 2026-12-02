@@ -874,6 +874,8 @@ class ObserverTests(unittest.TestCase):
         )
         observer.bind_triangle_flow.assert_called_once_with(
             triangle_flow_bounds, runtime._robot_breakout_monitor.on_triangle_impulse_observation)
+        observer.bind_wedge_flow.assert_called_once_with(
+            runtime._robot_breakout_monitor.on_wedge_impulse_observation)
         observer.bind_box_entry_callback.assert_not_called()
         self.assertIs(runtime._triangle_impulse_observer, observer)
         runtime.store = SimpleNamespace(is_owned_by_current_thread=lambda: False)
@@ -911,6 +913,17 @@ class ObserverTests(unittest.TestCase):
             observer.pin_triangle_recent_for_entry.return_value = False
             self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
+            observer.pin_wedge_recent_for_entry.return_value = True
+            observer.get_pinned_wedge_recent.return_value = SimpleNamespace(end_ms=1000)
+            runtime._robot_command_dispatcher.return_value = None
+            self.assertIsNone(runtime._dispatch_wedge_impulse_entry(record, 7))
+            observer.release_wedge_entry_pin.assert_called_once_with()
+            observer.release_triangle_entry_pin.assert_not_called()
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, 4)
+            runtime._robot_command_dispatcher.return_value = committed
+            self.assertIs(runtime._dispatch_wedge_impulse_entry(record, 7), committed)
+            observer.release_wedge_entry_pin.assert_called_once_with()
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, 5)
 
     def test_wedge_uses_same_selected_recent_lease_without_triangle_authority(self):
         from copy import deepcopy
@@ -1426,29 +1439,16 @@ class ObserverTests(unittest.TestCase):
                                                     box_impulse_ready=lambda _: True)
                     owner.bind_autopilot_protection_health(lambda: True)
                 runtime.call(bind)
-                if wedge:
-                    observer.bind_wedge_flow(lambda *_: None)
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
                 if wedge:
-                    from terminal.application.triangle_impulse_entry import commit_wedge_impulse_entry
-                    from terminal.runtime.paper_runtime import PaperCommandContextProvider
                     from terminal.application.robot_admission import candidate_snapshot_sha256
                     self.assertTrue(observer.pin_wedge_recent_for_entry(record))
                     self.assertEqual(wedge_flow_bounds(record, window[0]),
                                      (Decimal("99"), Decimal("101")))
                     def commit(owner):
-                        context = PaperCommandContextProvider(
-                            store=owner.store, account_id=account, instrument=instrument)
-                        return commit_wedge_impulse_entry(
-                            owner.store, candidate_id=record.candidate_id,
-                            expected_revision=record.state_revision,
-                            expected_ready_version=started.version,
-                            get_pinned_receipt=observer.get_pinned_wedge_recent,
-                            get_book=lambda _: current_book[0], coverage_ready=lambda _: True,
-                            tick_size=instrument.tick_size, daily_marks=lambda: ({}, 5000),
-                            clock_ms=lambda: clock[0], create_entry=lambda request: owner._create_limit(
-                                request, context, robot_entry=True, admission_transaction=True))
+                        return owner._robot_commit_wedge_impulse_entry(
+                            record, started.version, ({}, 5000), instrument)
                     self.assertIsNone(runtime.call(commit))
                     def reserve(owner, risk):
                         with owner.store.robot_admission_transaction():

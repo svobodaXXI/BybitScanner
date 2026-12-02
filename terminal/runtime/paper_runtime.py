@@ -304,6 +304,9 @@ class RobotPaperActionExecutor:
     def triangle_impulse_entry(self, record, ready_epoch):
         return self._runtime._dispatch_triangle_impulse_entry(record, ready_epoch)
 
+    def wedge_impulse_entry(self, record, ready_epoch):
+        return self._runtime._dispatch_wedge_impulse_entry(record, ready_epoch)
+
     def create_limit(self, request):
         return self._runtime._dispatch_robot_command(lambda runtime: runtime._robot_create_limit(request))
 
@@ -1313,6 +1316,8 @@ class PaperRuntime:
             box_impulse_observer.bind_triangle_flow(
                 triangle_flow_bounds, self._robot_breakout_monitor.on_triangle_impulse_observation,
             )
+            box_impulse_observer.bind_wedge_flow(
+                self._robot_breakout_monitor.on_wedge_impulse_observation)
             self._triangle_impulse_observer = box_impulse_observer
 
     def start_robot_monitor(
@@ -1812,6 +1817,12 @@ class PaperRuntime:
         )
 
     def _dispatch_triangle_impulse_entry(self, record, ready_epoch):
+        return self._dispatch_boundary_impulse_entry(record, ready_epoch, wedge=False)
+
+    def _dispatch_wedge_impulse_entry(self, record, ready_epoch):
+        return self._dispatch_boundary_impulse_entry(record, ready_epoch, wedge=True)
+
+    def _dispatch_boundary_impulse_entry(self, record, ready_epoch, *, wedge):
         """Same bounded off-owner promotion, marks and serialized entry as Box."""
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         observer = self._triangle_impulse_observer
@@ -1820,25 +1831,28 @@ class PaperRuntime:
                 or self._robot_command_dispatcher is None
                 or record.trading_account_id != self._paper_account_id):
             return None
-        if not observer.pin_triangle_recent_for_entry(record):
+        pin = observer.pin_wedge_recent_for_entry if wedge else observer.pin_triangle_recent_for_entry
+        get_receipt = observer.get_pinned_wedge_recent if wedge else observer.get_pinned_triangle_recent
+        release_pin = observer.release_wedge_entry_pin if wedge else observer.release_triangle_entry_pin
+        if not pin(record):
             return None
         symbol = record.symbol.value
         armed = dispatch_started = False
         result = None
         try:
-            receipt = observer.get_pinned_triangle_recent(record)
+            receipt = get_receipt(record)
             if receipt is None:
                 return None
             deadline = receipt.end_ms + RECENT_BOX_MAX_AGE_MS
             marks = self._prepare_autopilot_daily_marks()
             instrument = self._instrument_provider(symbol)
-            if observer.get_pinned_triangle_recent(record) is None:
+            if get_receipt(record) is None:
                 return None
             if not self._arm_robot_entry_coverage(symbol):
                 return None
             armed = True
             while int(time.time() * 1000) <= deadline:
-                if observer.get_pinned_triangle_recent(record) is None:
+                if get_receipt(record) is None:
                     return None
                 if self._box_impulse_coverage_ready(symbol) is True:
                     book = self._streamed_book(record.symbol)
@@ -1848,26 +1862,35 @@ class PaperRuntime:
             else:
                 return None
             dispatch_started = True
-            result = self._dispatch_robot_command(lambda owner: owner._robot_commit_triangle_impulse_entry(
-                record, ready_epoch, marks, instrument,
-            ))
+            result = self._dispatch_robot_command(
+                lambda owner: (owner._robot_commit_wedge_impulse_entry if wedge
+                               else owner._robot_commit_triangle_impulse_entry)(
+                    record, ready_epoch, marks, instrument))
             dispatch_started = False
             return result
         finally:
             if result is None and not dispatch_started:
-                observer.release_triangle_entry_pin()
+                release_pin()
                 if armed:
                     self._release_robot_entry_coverage(symbol)
             # Keep committed/uncertain ownership and its original deadline.
             # Coverage resync adopts the durable order or retires an orphan arm.
 
     def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument):
+        return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=False)
+
+    def _robot_commit_wedge_impulse_entry(self, record, ready_epoch, marks, instrument):
+        return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=True)
+
+    def _robot_commit_boundary_impulse_entry(self, record, ready_epoch, marks, instrument, *, wedge):
         """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
 
         Instrument and marks must already be prepared off-owner. No REST,
         subscription mutation, or direct exchange transport in Admission.
         """
-        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+        from terminal.application.triangle_impulse_entry import (
+            commit_triangle_impulse_entry, commit_wedge_impulse_entry,
+        )
 
         observer = getattr(self, "_triangle_impulse_observer", None)
         coverage = self._box_impulse_coverage_ready
@@ -1879,10 +1902,12 @@ class PaperRuntime:
         context = PaperCommandContextProvider(
             store=self.store, account_id=self._paper_account_id, instrument=instrument,
         )
-        return commit_triangle_impulse_entry(
+        commit = commit_wedge_impulse_entry if wedge else commit_triangle_impulse_entry
+        return commit(
             self.store, candidate_id=record.candidate_id,
             expected_revision=record.state_revision, expected_ready_version=ready_epoch,
-            get_pinned_receipt=observer.get_pinned_triangle_recent,
+            get_pinned_receipt=(observer.get_pinned_wedge_recent if wedge
+                                else observer.get_pinned_triangle_recent),
             get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
             coverage_ready=lambda symbol: (coverage(symbol) is True
                                            and self._shadow_protection_health() is True),

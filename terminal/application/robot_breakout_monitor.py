@@ -1548,14 +1548,22 @@ class RobotBreakoutMonitor:
             self._tick_lock.release()
 
     def on_triangle_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(record, ready_epoch, wedge=False)
+
+    def on_wedge_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(record, ready_epoch, wedge=True)
+
+    def _on_boundary_impulse_observation(self, record, ready_epoch, *, wedge) -> bool:
         """One intrabar owner attempt, under the same idle guard as Box."""
-        from terminal.market_data.passive_box_replay import triangle_recent_directions
+        from terminal.market_data.passive_box_replay import triangle_recent_directions, wedge_recent_directions
+        directions = wedge_recent_directions if wedge else triangle_recent_directions
         if (self._account_id.value != "paper" or not self._started or self._stop.is_set()
                 or record.trading_account_id != self._account_id
                 or type(ready_epoch) is not int
-                or not triangle_recent_directions(record, decision_ms=self._now_ms())):
+                or not directions(record, decision_ms=self._now_ms())):
             return False
-        step = getattr(self._action_executor, "triangle_impulse_entry", None)
+        step = getattr(self._action_executor,
+                       "wedge_impulse_entry" if wedge else "triangle_impulse_entry", None)
         if not callable(step) or not self._tick_lock.acquire(blocking=False):
             return False
         try:
