@@ -313,7 +313,12 @@ def _triangle_impulse_leg(
 
 
 def _confirmed_plateau_reversal(side, first, stop, candles, current_index):
-    """First equal-price extremum confirmed by the native 3/3 neighborhood.
+    """Last contact of the first confirmed equal-price extremum plateau.
+
+    Owner rule: use the latest equal low (mirrored equal high) in a
+    contiguous plateau, not the earliest. This avoids leaving the later
+    equal low below a rising lower ray, or the later equal high above a
+    falling upper ray.
 
     Local evidence only: never inserts a structural pivot or creates a
     line anchor. The whole plateau and both strict neighborhoods must
@@ -336,7 +341,7 @@ def _confirmed_plateau_reversal(side, first, stop, candles, current_index):
                 and j+PIVOT_RIGHT < min(stop, len(values))
                 and all(sign*(values[i]-v) > 0 for v in values[i-PIVOT_LEFT:i])
                 and all(sign*(values[i]-v) > 0 for v in values[j+1:j+1+PIVOT_RIGHT])):
-            return i, float(values[i])
+            return j, float(values[j])
         i = j+1
     return None
 
