@@ -13,7 +13,7 @@ from decimal import Decimal, ROUND_CEILING
 import sqlite3
 from typing import Iterable
 
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import Category, PositionKey, TradingAccountId
 from terminal.persistence.sqlite_store import (
     PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord, SQLiteStore,
 )
@@ -52,7 +52,8 @@ def _unreserved_targeting(store, account, candidate):
             or marker != {"stage": TARGETING_CAPITAL_STAGE,
                           "snapshot_sha256": candidate.snapshot_sha256}
             or state.get("pattern") != "Triangle Compression"
-            or state.get("phase") not in {"WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"}
+            or state.get("phase") != "WAITING_BREAKOUT"
+            or state.get("direction") is not None
             or state.get("execution") not in (None, {})):
         return False
     full = store.get_robot_candidate(candidate.candidate_id)
@@ -63,6 +64,8 @@ def _unreserved_targeting(store, account, candidate):
         and full.signal_snapshot.get("pattern") == "Triangle Compression"
         and store.get_robot_reentry_attempt_index(account, candidate.candidate_id) is None
         and store.prove_approved_candidate_never_traded(full)
+        and store.get_protection_projection(PositionKey(
+            account, Category.LINEAR, full.symbol, 0)) is None
     )
 
 
@@ -89,7 +92,10 @@ def entry_capital_available(store, account, *, candidate_id, expected_revision):
     reservations = facts["reservations"]
     own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
     if own:
-        return (len(own) == 1 and own[0]["symbol"] == record.symbol.value
+        # A marked candidate that lost its pristine proof must not turn a
+        # conservative accounting fallback into execution permission.
+        return ("entry_capital_stage" not in (record.robot_state or {})
+                and len(own) == 1 and own[0]["symbol"] == record.symbol.value
                 and own[0]["ro"] == 1)
     if not any(r["candidate_id"] == candidate_id for r in facts.get("targeting_ideas", ())):
         return False
