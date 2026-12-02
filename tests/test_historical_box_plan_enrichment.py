@@ -306,6 +306,45 @@ class RobotExitActionEnrichmentTests(unittest.TestCase):
                               trusted_exit_action_enrichment=True)
             self.assertEqual(recover_release_episode(here, eid), stop_raw)
 
+    def test_partial_reason_enrichment_preserves_stop_in_either_order(self):
+        old, _ = _box_documents()
+        old["execution_allocations"] = [
+            {"execution_id": "entry", "order_id": "entry-order",
+             "controller": "ROBOT", "allocation_role": "OPEN"},
+            {"execution_id": "partial", "order_id": "partial-order",
+             "controller": "ROBOT", "allocation_role": "REDUCE", "occurred_at_ms": 1500},
+            {"execution_id": "exit", "order_id": "exit-order",
+             "controller": "ROBOT", "allocation_role": "CLOSE"},
+        ]
+        new = dict(old, source_revision=6, robot_exit_actions=[
+            {"execution_id": "partial", "order_id": "partial-order", "action": "WEDGE_PARTIAL"},
+        ])
+        stop = {"kind": "NO_CHANGE", "partial_execution_id": "partial",
+                "occurred_at_ms": 1600, "stop_price": "100"}
+        reason = [dict(new["robot_exit_actions"][0], partial_reason="IMPULSE_FADE")]
+        for reason_first in (True, False):
+            with self.subTest(reason_first=reason_first), tempfile.TemporaryDirectory() as tmp:
+                here = Path(tmp)
+                archive = release_archive_root(here)
+                eid = old["trade_episode_id"]
+                raw = json.dumps(old).encode()
+                store_episode(archive, raw)
+                store_episode(archive, json.dumps(new).encode(), trusted_exit_action_enrichment=True)
+                first = (dict(new, source_revision=7, robot_exit_actions=reason)
+                         if reason_first else
+                         dict(new, source_revision=7, robot_breakeven_stop_unchanged=stop))
+                final = dict(new, source_revision=8, robot_exit_actions=reason,
+                             robot_breakeven_stop_unchanged=stop)
+                store_episode(archive, json.dumps(first).encode(), trusted_exit_action_enrichment=True)
+                final_raw = json.dumps(final).encode()
+                store_episode(archive, final_raw, trusted_exit_action_enrichment=True)
+                self.assertEqual(recover_release_episode(here, eid), final_raw)
+                self.assertEqual((archive / (eid + ".json")).read_bytes(), raw)
+                changed = deepcopy(final)
+                changed["robot_exit_actions"][0]["partial_reason"] = "PLUS_TWO_R"
+                with self.assertRaises(LocalEpisodeConflict):
+                    store_episode(archive, json.dumps(changed).encode(), trusted_exit_action_enrichment=True)
+
     def test_sufficient_stop_enrichment_is_distinct_and_append_only(self):
         old, _ = _box_documents()
         old["execution_allocations"] = [

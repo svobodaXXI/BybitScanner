@@ -749,6 +749,16 @@ it("labels only the exact autonomous partial and final catapult fills", () => {
   const doc = { ...source, execution_allocations: allocations, robot_exit_actions: labels };
   expect(parsePaperEpisodeFacts(doc).execution_allocations.map(a => a.robot_exit_action))
     .toEqual([undefined, "WEDGE_PARTIAL", "CATAPULT_REMAINDER"]);
+  expect(parsePaperEpisodeFacts(doc).execution_allocations[1].robot_partial_reason).toBeUndefined();
+  for (const reason of ["PLUS_TWO_R", "IMPULSE_FADE", "UNKNOWN", "invalid"]) {
+    const parsed = parsePaperEpisodeFacts({...doc, robot_exit_actions: [
+      {...labels[0], partial_reason: reason}, {...labels[1], partial_reason: reason},
+    ]});
+    expect(parsed.execution_allocations[1].robot_partial_reason)
+      .toBe(reason === "PLUS_TWO_R" || reason === "IMPULSE_FADE" ? reason : undefined);
+    expect(parsed.execution_allocations[2].robot_partial_reason).toBeUndefined();
+    expect(parsed.execution_allocations[1].robot_exit_action).toBe("WEDGE_PARTIAL");
+  }
   const stop = {action_id: "robot-be-stop-" + "a".repeat(32),
     partial_execution_id: "partial", occurred_at_ms: t + 6 * 300000,
     previous_stop: "98", stop_price: "100"};

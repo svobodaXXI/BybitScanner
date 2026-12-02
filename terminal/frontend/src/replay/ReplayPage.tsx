@@ -695,7 +695,11 @@ export function ReplayPage() {
         executionId: item.execution_id,
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
-        summary: (item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
+        summary: (item.robot_exit_action === "WEDGE_PARTIAL"
+          ? item.robot_partial_reason === "PLUS_TWO_R" ? "Частичная фиксация по +2R"
+            : item.robot_partial_reason === "IMPULSE_FADE" ? "Частичная фиксация при затухании импульса"
+              : "Автоматическая частичная фиксация · причина неизвестна"
+          : item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
           (item.allocation_role === "OPEN" && paperCampaignVisible.attemptIndex !== undefined
             ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
           (item.allocation_role === "CLOSE" && !item.robot_exit_action

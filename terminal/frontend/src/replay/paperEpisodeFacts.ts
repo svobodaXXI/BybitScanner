@@ -23,6 +23,7 @@ export type PaperAllocation = {
   allocation_role: "OPEN" | "REVERSAL_OPEN" | "INCREASE" | "REDUCE" | "CLOSE";
   controller: "ROBOT" | "MANUAL";
   robot_exit_action?: RobotExitAction;
+  robot_partial_reason?: "PLUS_TWO_R" | "IMPULSE_FADE";
 };
 
 export type D2DecisionObservation = {
@@ -776,6 +777,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
   if (f.owner === "ROBOT" && Array.isArray(f.robot_exit_actions)
       && f.robot_exit_actions.length <= allocations.length) {
     const labels = new Map<PaperAllocation, RobotExitAction>();
+    const reasons = new Map<PaperAllocation, "PLUS_TWO_R" | "IMPULSE_FADE">();
     let valid = true;
     for (const raw of f.robot_exit_actions) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
@@ -789,8 +791,15 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
                || ((action === "CATAPULT_FULL" || action === "CATAPULT_REMAINDER")
                    && item.allocation_role === "CLOSE"))) { valid = false; break; }
       labels.set(item, action as RobotExitAction);
+      if (action === "WEDGE_PARTIAL" &&
+          (row.partial_reason === "PLUS_TWO_R" || row.partial_reason === "IMPULSE_FADE"))
+        reasons.set(item, row.partial_reason);
     }
-    if (valid) for (const [item, label] of labels) item.robot_exit_action = label;
+    if (valid) for (const [item, label] of labels) {
+      item.robot_exit_action = label;
+      const reason = reasons.get(item);
+      if (reason) item.robot_partial_reason = reason;
+    }
   }
 
   let breakeven: PaperBreakevenStop | undefined;
