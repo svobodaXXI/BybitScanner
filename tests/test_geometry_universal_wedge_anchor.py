@@ -674,19 +674,44 @@ class PlaysoutOwnerAnchorEvidenceTest(unittest.TestCase):
                         local=engine._is_candidate_local(g,198),
                         fresh=engine._is_candidate_fresh(g,_freshness_predicate),
                         detected=detect_structure(g,candles=f)["detected"])
-        direct=None
-        if upper is not None and lower is not None:
-            self.assertEqual(evaluate_strict_wedge_wicks(upper["line"],f,"upper",194,198),[])
-            self.assertEqual(evaluate_strict_wedge_wicks(lower["line"],f,"lower",194,198),[])
-            direct=engine.evaluate_candidate_pair(upper,lower,highs=hs,lows=ls,current_index=198,candles=f)
-        print("PLAYSOUT_OWNER_TRACE",json.dumps(dict(
-            local_high164=164 in [p["index"] for p in qh],
-            global_upper=pick(u,133,182) is not None,
-            local_upper=[p["index"] for p in upper["points"]] if upper else None,
-            global_lower=[p["index"] for p in lower["points"]] if lower else None,
-            hull_upper=pick(hu,133,182) is not None,
-            direct=identity(direct),
-            native=identity(engine.analyze_geometry(hs,ls,198,f,_freshness_predicate))),
+        self.assertIsNotNone(upper)
+        self.assertIsNotNone(lower)
+        self.assertIsNone(pick(u,133,182))
+        self.assertEqual([p["index"] for p in upper["points"]],[133,164,182])
+        self.assertEqual(evaluate_strict_wedge_wicks(upper["line"],f,"upper",194,198),[])
+        self.assertEqual(evaluate_strict_wedge_wicks(lower["line"],f,"lower",194,198),[])
+        restored=next(c for c in hu if (c["anchor_index"],c["second_index"])==(133,182)
+                      and c.get("wedge_hull_local_confirmation")==164)
+        self.assertEqual([p["index"] for p in restored["points"]],[133,164,182])
+        self.assertTrue(wedge_hull_pair_allowed(restored,lower,hs,ls,f,198))
+        from unittest.mock import patch
+        from geometry.wedge_boundaries import prefer_recovered_wedge_hulls
+        original=engine.build_wedge_hull_support_lines
+        def legacy_only(*args,**kwargs):
+            a,b=original(*args,**kwargs)
+            return tuple([c for c in pool if c.get("wedge_hull_local_confirmation") is None]
+                         for pool in (a,b))
+        with patch.object(engine,"build_wedge_hull_support_lines",side_effect=legacy_only):
+            baseline=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
+        self.assertEqual(identity(baseline)["anchors"],[133,172,142,194])
+        winner=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
+        self.assertEqual(identity(winner)["anchors"],[133,182,142,194])
+        self.assertEqual(winner.pair_metrics["wedge_hull_local_confirmation"],164)
+        self.assertEqual(winner.end_index,194)
+        self.assertEqual(winner.pair_metrics["anchor_sequence"]["family"],"rising")
+        self.assertTrue(identity(winner)["detected"])
+        self.assertTrue(identity(winner)["fresh"])
+        self.assertTrue(identity(winner)["validation"])
+        self.assertTrue(identity(winner)["local"])
+        self.assertEqual(identity(winner)["mode"],"CANONICAL")
+        # No predecessor and no candles: this alternative cannot create
+        # a new episode merely because its geometry looks better.
+        candidate=dict(geometry=winner,fresh=True,strict_wick_exception=False,
+                       mode_priority=1,body_breaches=0,score=0)
+        self.assertEqual(prefer_recovered_wedge_hulls([candidate],f),[])
+        self.assertEqual(prefer_recovered_wedge_hulls([candidate],None),[])
+        print("PLAYSOUT_NATIVE_RESTORATION",json.dumps(
+            dict(baseline=identity(baseline),winner=identity(winner)),
             default=str,sort_keys=True))
 
 
