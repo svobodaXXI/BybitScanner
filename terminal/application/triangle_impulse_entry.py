@@ -252,7 +252,7 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False)
             and order.quantity == Decimal(intent["quantity"]) > 0
             and 0 <= order.filled_quantity <= order.quantity
         )
-    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
         return False
 
 
