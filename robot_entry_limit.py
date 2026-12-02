@@ -923,7 +923,12 @@ def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_v
         intent, original, receipt, ready_version=ready_version, wedge=False)
 
 
-def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_version, wedge):
+def l_shape_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
+    return _boundary_impulse_intent_matches_source(
+        intent, original, receipt, ready_version=ready_version, wedge=False, l_shape=True)
+
+
+def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_version, wedge, l_shape=False):
     """Verify persisted identity and economics against the original live pin.
 
     Reconstruct the approved native protection at the original executable
@@ -936,31 +941,51 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
     from retest_account_risk import position_worst_case_loss_usdt
     from terminal.market_data.passive_box_replay import (
         PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS, triangle_recent_directions, wedge_recent_directions,
+        l_shape_recent_directions, RECENT_BOX_WINDOW_MS,
     )
+    import robot_l_shape
+    mode = L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+        WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
+    directions = (l_shape_recent_directions if l_shape else
+                  wedge_recent_directions if wedge else triangle_recent_directions)
+    patterns = ("L-shape",) if l_shape else (
+        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
 
     try:
         if not isinstance(intent, Mapping) or not isinstance(receipt, PatternRecentPrintJoin):
             return False
         direction = receipt.absorption.direction
         decision = intent["decision_ms"]
-        if (intent["version"] != (WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
+        if (intent["version"] != mode
                 or intent["candidate_id"] != original.candidate_id
                 or intent["candidate_revision"] != original.state_revision
                 or intent["candidate_updated_at_ms"] != original.updated_at_ms
                 or intent["snapshot_sha256"] != original.snapshot_sha256
                 or intent["symbol"] != original.symbol.value
                 or intent["direction"] != direction
-                or direction not in (wedge_recent_directions if wedge else triangle_recent_directions)(
-                    original, decision_ms=decision)
+                or direction not in directions(original, decision_ms=decision)
                 or intent["source_phase"] != original.robot_state["phase"]
                 or receipt.candidate_id != original.candidate_id
                 or receipt.state_revision != original.state_revision
                 or receipt.snapshot_sha256 != original.snapshot_sha256
                 or receipt.symbol != original.symbol.value
                 or receipt.pattern != original.signal_snapshot.get("pattern")
-                or receipt.pattern not in (("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
-                or receipt.boundary_crossing is None
-                or receipt.boundary_crossing.wave_accelerating is not True
+                or receipt.pattern not in patterns
+                or (not l_shape and (receipt.boundary_crossing is None
+                    or receipt.boundary_crossing.wave_accelerating is not True))
+                or (l_shape and (
+                    receipt.boundary_crossing is not None
+                    or receipt.trading_authorized is not False
+                    or receipt.source_complete is not False
+                    or receipt.absorption.symbol != receipt.symbol
+                    or receipt.absorption.generation != receipt.generation
+                    or receipt.matched_prints <= 0
+                    or receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS
+                    or not original.updated_at_ms < receipt.start_ms < receipt.end_ms <= receipt.available_at_ms
+                    or receipt.print_transition.known_at_ms != receipt.available_at_ms
+                    or receipt.absorption.decision_ms != receipt.available_at_ms
+                    or (receipt.print_transition.buy_wave_accelerating if direction == DIRECTION_LONG
+                        else receipt.print_transition.sell_wave_accelerating) is not True))
                 or intent["generation"] != receipt.generation
                 or intent["book_epoch"] != receipt.book_epoch
                 or intent["flow_start_ms"] != receipt.start_ms
@@ -976,24 +1001,31 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
                     "entry_admission_version"))
                 or intent["expires_at_ms"] != receipt.end_ms + RECENT_BOX_MAX_AGE_MS
                 or not receipt.available_at_ms <= decision <= intent["expires_at_ms"]
-                or not receipt.boundary_crossing.book_event_at_ms
+                or not (receipt.end_ms if l_shape else receipt.boundary_crossing.book_event_at_ms)
                        <= intent["book_received_at_ms"] <= decision):
             return False
         price = _positive_decimal(intent["price"], "Triangle entry")
         tick = _positive_decimal(intent["tick_size"], "Triangle tick")
         side = OrderSide.BUY if direction == DIRECTION_LONG else OrderSide.SELL
-        bounds = (wedge_flow_bounds if wedge else triangle_flow_bounds)(original, decision)
-        if (bounds is None or intent["side"] != side.value
-                or normalize_limit_price(price, tick, side) != price
-                or not (price > bounds[1] if direction == DIRECTION_LONG else price < bounds[0])):
+        if l_shape:
+            terms = robot_l_shape.frozen_terms(original.signal_snapshot)
+            price_valid = (terms.direction == direction and (
+                terms.reference < price < terms.target if direction == DIRECTION_LONG
+                else terms.target < price < terms.reference))
+        else:
+            bounds = (wedge_flow_bounds if wedge else triangle_flow_bounds)(original, decision)
+            price_valid = bounds is not None and (
+                price > bounds[1] if direction == DIRECTION_LONG else price < bounds[0])
+        if (not price_valid or intent["side"] != side.value
+                or normalize_limit_price(price, tick, side) != price):
             return False
         fee = Decimal("0.0006")
         protection, net_rr, min_rr = _boundary_impulse_protection(
-            original, direction, price, tick, wedge=wedge)
+            original, direction, price, tick, wedge=wedge, l_shape=l_shape)
         risk = position_worst_case_loss_usdt(
             direction=direction, quantity=Decimal(1), entry_price=price,
             stop_price=protection.stop_price, fee_rate=fee)
-        tag = "wedge" if wedge else "triangle"
+        tag = "lshape" if l_shape else "wedge" if wedge else "triangle"
         digest = hashlib.sha256(
             f"{original.candidate_id}\0{tag}-impulse-limit".encode("utf-8")
         ).hexdigest()[:32]
