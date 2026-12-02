@@ -983,7 +983,7 @@ class ObserverTests(unittest.TestCase):
                     detached["book_frames"] + ((received, gap),)}
                 self.assertEqual(observer.get_wedge_recent(record), ())
         finally:
-            observer.stop()
+            observer.close()
 
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
         from copy import deepcopy
