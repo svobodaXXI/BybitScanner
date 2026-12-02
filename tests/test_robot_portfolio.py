@@ -102,7 +102,7 @@ class PortfolioTests(unittest.TestCase):
         def target(ref, symbol, *, marker=True):
             record, _ = self.store.create_robot_candidate(
                 candidate_id=ref, trading_account_id=ACCOUNT, symbol=Symbol(symbol),
-                status="APPROVED", signal_snapshot={"pattern": "Triangle Compression"},
+                status="APPROVED", signal_snapshot={"pattern": "Triangle Compression", "symbol": symbol},
                 approved_at_ms=10, updated_at_ms=10)
             state = {"pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT"}
             if marker:
