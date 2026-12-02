@@ -52,7 +52,7 @@ from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
     restrict_recovered_strict_contacts, control_anchor_pair_allowed,
-    prefer_mandatory_control_contacts,
+    prefer_mandatory_control_contacts, build_control_outer_lines,
 )
 
 from .ranking import (
@@ -501,6 +501,10 @@ def analyze_geometry(
     strict_upper, strict_lower = build_strict_wedge_support_lines(
         highs, lows, upper_candidates, lower_candidates, candles, current_index
     )
+    control_upper, control_lower = build_control_outer_lines(
+        highs, lows, upper_candidates, lower_candidates, strict_upper, strict_lower,
+        candles, current_index
+    )
     hull_upper, hull_lower = build_wedge_hull_support_lines(
         highs, lows, upper_candidates, lower_candidates, candles, current_index
     )
@@ -530,9 +534,9 @@ def analyze_geometry(
     if candles is not None:
         short_upper = build_short_extension_lines(highs, "high", current_index, candles)
         short_lower = build_short_extension_lines(lows, "low", current_index, candles)
-    upper_candidates = upper_candidates + short_upper + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
+    upper_candidates = upper_candidates + short_upper + triangle_upper + strict_upper + control_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
 
-    lower_candidates = lower_candidates + short_lower + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
+    lower_candidates = lower_candidates + short_lower + triangle_lower + strict_lower + control_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
 
     if (
         not upper_candidates
@@ -667,6 +671,10 @@ def analyze_geometry(
                 continue
             if control_contact is not None:
                 geometry.pair_metrics["strict_wedge_control_contact"] = control_contact
+                outer = next((c.get("strict_wedge_control_outer") for c in
+                              (upper_candidate, lower_candidate) if c.get("strict_wedge_control_outer")), None)
+                if outer:
+                    geometry.pair_metrics["strict_wedge_control_outer"] = outer
 
             # Carry the origin of the additional pair into cached/replayed
             # evaluations, so recovery cannot be reclassified as stale
