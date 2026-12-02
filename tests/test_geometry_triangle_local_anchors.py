@@ -611,8 +611,12 @@ class PythOwnerAnchorEvidenceTest(unittest.TestCase):
         self.assertTrue(evaluate_structure_freshness(64,171,220.07235421166232,177)["fresh"])
         self.assertFalse(evaluate_structure_freshness(64,171,220.07235421166232,198)["fresh"])
         skipped=[p for p in hs if 64<p["index"]<90]
-        self.assertEqual([p["index"] for p in skipped],[77])
+        self.assertEqual([p["index"] for p in skipped],[77,84])
+        self.assertLess(skipped[1]["price"],skipped[0]["price"])
         self.assertTrue(_confirmed_triangle_wick_extension("upper",skipped,90,hs,prefix,171,cut))
+        # A new intervening outer high is not a nested turn.
+        non_nested=[skipped[0],dict(skipped[1],price=skipped[0]["price"])]
+        self.assertFalse(_confirmed_triangle_wick_extension("upper",non_nested,90,hs,prefix,171,cut))
         # One spike alone is not evidence; nor can unconfirmed B qualify.
         single=prefix.copy()
         single.loc[91,"high"]=float(prefix.high.iloc[77])
