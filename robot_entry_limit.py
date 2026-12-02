@@ -784,6 +784,7 @@ def _build_boundary_impulse_limit_research(
 
 
 TRIANGLE_IMPULSE_LIMIT_MODE = "TRIANGLE_IMPULSE_LIMIT_V1"
+WEDGE_IMPULSE_LIMIT_MODE = "WEDGE_IMPULSE_LIMIT_V1"
 
 
 def freeze_triangle_impulse_intent(record, receipt, book, *, ready_version,
@@ -794,15 +795,30 @@ def freeze_triangle_impulse_intent(record, receipt, book, *, ready_version,
     proposal in its admission transaction, reserve actual normalized risk,
     persist the intent before dispatch, and prove the resulting owned order.
     """
+    return _freeze_boundary_impulse_intent(
+        record, receipt, book, ready_version=ready_version, tick_size=tick_size,
+        now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=False)
+
+
+def freeze_wedge_impulse_intent(record, receipt, book, *, ready_version,
+                                tick_size, now_ms, max_book_age_ms=1000):
+    """Freeze first Wedge wave economics; no new campaign or execution permit."""
+    return _freeze_boundary_impulse_intent(
+        record, receipt, book, ready_version=ready_version, tick_size=tick_size,
+        now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=True)
+
+
+def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
+                                    tick_size, now_ms, max_book_age_ms, wedge):
     from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
 
     if type(ready_version) is not int or ready_version < 0:
-        raise RobotEntryLimitError("Triangle READY epoch unavailable")
-    quote = build_triangle_impulse_limit_research(
-        record, receipt, book, tick_size=tick_size, now_ms=now_ms,
-        max_book_age_ms=max_book_age_ms)
+        raise RobotEntryLimitError("Boundary READY epoch unavailable")
+    builder = build_wedge_impulse_limit_research if wedge else build_triangle_impulse_limit_research
+    quote = builder(record, receipt, book, tick_size=tick_size, now_ms=now_ms,
+                    max_book_age_ms=max_book_age_ms)
     intent = {
-        "version": TRIANGLE_IMPULSE_LIMIT_MODE,
+        "version": WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE,
         "candidate_id": quote.candidate_id,
         "candidate_revision": quote.state_revision,
         "candidate_updated_at_ms": record.updated_at_ms,

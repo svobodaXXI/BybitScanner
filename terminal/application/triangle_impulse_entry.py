@@ -9,15 +9,19 @@ from __future__ import annotations
 from decimal import Decimal
 
 from robot_entry_limit import (
-    TRIANGLE_IMPULSE_LIMIT_MODE, triangle_impulse_intent_matches_source,
+    TRIANGLE_IMPULSE_LIMIT_MODE, WEDGE_IMPULSE_LIMIT_MODE,
+    triangle_impulse_intent_matches_source, freeze_wedge_impulse_intent,
 )
 from terminal.api.models import CommandResultStatus
 from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
-from terminal.application.robot_admission import PAPER_ACCOUNT_ID, reserve_triangle_first_impulse
+from terminal.application.robot_admission import (
+    PAPER_ACCOUNT_ID, reserve_triangle_first_impulse, read_wedge_impulse_reservation,
+)
 from terminal.application.robot_reentry_adapter import REENTRY_ADVERSE_SLIPPAGE_FRACTION
 from terminal.persistence.sqlite_store import PersistenceError
 
 TRIANGLE_IMPULSE_ENTRY_PHASE = "TRIANGLE_IMPULSE_ENTRY"
+WEDGE_IMPULSE_ENTRY_PHASE = "WEDGE_IMPULSE_ENTRY"
 
 
 class _RollbackEntry(PersistenceError):
@@ -36,15 +40,47 @@ def commit_triangle_impulse_entry(
     mode remains fenced until its specific live-source matcher is wired.
     An unproven account commitment is never silently omitted from headroom.
     """
+    return _commit_boundary_impulse_entry(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
+        max_book_age_ms=max_book_age_ms, wedge=False)
+
+
+def commit_wedge_impulse_entry(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size,
+    daily_marks, clock_ms, create_entry, max_book_age_ms=1000,
+):
+    """Reuse the atomic native owner transaction and existing first-attempt risk.
+
+    Not a runtime binding: the Wedge matcher/finalizer/restart must be wired
+    before production can call this primitive.
+    """
+    return _commit_boundary_impulse_entry(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
+        max_book_age_ms=max_book_age_ms, wedge=True)
+
+
+def _commit_boundary_impulse_entry(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, daily_marks,
+    clock_ms, create_entry, max_book_age_ms, wedge,
+):
     if store.in_robot_admission_transaction():
-        raise ValueError("Triangle impulse entry owns its Admission transaction")
+        raise ValueError("Boundary impulse entry owns its Admission transaction")
     account = PAPER_ACCOUNT_ID
     try:
         with store.robot_admission_transaction():
             record = store.get_robot_candidate(candidate_id)
             if (record is None or record.trading_account_id != account
                     or record.status != "APPROVED" or record.state_revision != expected_revision
-                    or record.signal_snapshot.get("pattern") != "Triangle Compression"):
+                    or record.signal_snapshot.get("pattern") not in (
+                        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))):
                 return None
             # Reuse the current conservative account-risk collector. It
             # refuses unknown/unbounded pending obligations (including
@@ -54,7 +90,8 @@ def commit_triangle_impulse_entry(
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return None
             book = get_book(record.symbol.value)
-            reserved = reserve_triangle_first_impulse(
+            reserve = read_wedge_impulse_reservation if wedge else reserve_triangle_first_impulse
+            reserved = reserve(
                 store, candidate_id=candidate_id, expected_revision=expected_revision,
                 expected_ready_version=expected_ready_version,
                 get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
@@ -66,12 +103,26 @@ def commit_triangle_impulse_entry(
             quote, intent, proposal = reserved
             receipt = get_pinned_receipt(record)
             def source_current():
-                return (clock_ms() <= intent["expires_at_ms"]
+                if not (clock_ms() <= intent["expires_at_ms"]
                         and coverage_ready(record.symbol.value) is True
                         and get_book(record.symbol.value) == book
-                        and get_pinned_receipt(record) == receipt
-                        and triangle_impulse_intent_matches_source(
-                            intent, record, receipt, ready_version=expected_ready_version))
+                        and get_pinned_receipt(record) == receipt):
+                    return False
+                if wedge:
+                    # Reconstruct the identical original quote from retained facts.
+                    # Never move its original decision clock or deadline.
+                    from robot_entry_limit import RobotEntryLimitError
+                    try:
+                        return (freeze_wedge_impulse_intent(
+                            record, receipt, book, ready_version=expected_ready_version,
+                            tick_size=tick_size, now_ms=intent["decision_ms"],
+                            max_book_age_ms=max_book_age_ms) == (quote, intent)
+                            and store.get_robot_reentry_attempt_index(account, candidate_id) == 1
+                            and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)
+                    except (RobotEntryLimitError, PersistenceError):
+                        return False
+                return triangle_impulse_intent_matches_source(
+                    intent, record, receipt, ready_version=expected_ready_version)
             if (not source_current()
                     or store.get_robot_paper_limit_by_create_action(
                         account, record.symbol, intent["client_action_id"]) is not None):
@@ -98,15 +149,15 @@ def commit_triangle_impulse_entry(
             risk = order.quantity * (
                 quote.worst_loss_per_base_usdt
                 + quote.quoted_price * REENTRY_ADVERSE_SLIPPAGE_FRACTION)
-            maximum = min(maximum, proposal.reserved_risk_usdt)
+            maximum = min(maximum, proposal if wedge else proposal.reserved_risk_usdt)
             if not risk.is_finite() or not 0 < risk <= maximum or not source_current():
                 raise _RollbackEntry("Triangle normalized risk or source no longer admissible")
             intent.update(order_id=order.order_id.value, quantity=str(order.quantity),
                           reserved_loss=str(risk), maximum_allowed_loss=str(maximum))
             execution = {
-                "entry_mode": TRIANGLE_IMPULSE_LIMIT_MODE,
+                "entry_mode": WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE,
                 "entry_admission_version": expected_ready_version,
-                "triangle_impulse_intent": intent,
+                ("wedge_impulse_intent" if wedge else "triangle_impulse_intent"): intent,
                 "limit_order_id": order.order_id.value,
             }
             # No invented candle breakout/retest; the direction is bound by
@@ -114,7 +165,8 @@ def commit_triangle_impulse_entry(
             return store.save_robot_candidate_state(
                 record.candidate_id, status="APPROVED", expected_revision=record.state_revision,
                 updated_at_ms=clock_ms(), robot_state={
-                    **record.robot_state, "phase": TRIANGLE_IMPULSE_ENTRY_PHASE,
+                    **record.robot_state,
+                    "phase": WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE,
                     "direction": quote.direction, "execution": execution,
                 },
             )
