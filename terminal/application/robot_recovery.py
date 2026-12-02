@@ -506,17 +506,21 @@ class RobotRecoveryCoordinator:
 
     def _validate_pending_boundary_entry(self, candidate, *, hold_reconciling):
         phase = (candidate.robot_state or {}).get("phase")
-        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY"):
+        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY"):
             return
         from terminal.application.triangle_impulse_entry import (
             triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
+            l_shape_owned_order_identity_valid,
         )
 
         wedge = phase == "WEDGE_IMPULSE_ENTRY"
-        identity_valid = wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid
-        family = "Wedge" if wedge else "Triangle"
+        l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
+        identity_valid = (l_shape_owned_order_identity_valid if l_shape else
+                          wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
+        family = "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
         try:
-            intent = candidate.robot_state["execution"]["wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+            intent = candidate.robot_state["execution"]["l_shape_impulse_intent" if l_shape else
+                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             order = self._store.get_robot_paper_limit_by_create_action(
                 self._account_id, candidate.symbol, intent["client_action_id"])
             if order is None or not identity_valid(candidate, order):
@@ -558,7 +562,7 @@ class RobotRecoveryCoordinator:
             or robot_l_shape.is_l_shape_snapshot(candidate.signal_snapshot)
             or RobotRecoveryCoordinator._is_staged_triangle(candidate)
             or (candidate.robot_state or {}).get("phase") in (
-                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY")
+                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY")
         )
 
     def symbols_needing_geometry_evidence(self) -> tuple[str, ...]:

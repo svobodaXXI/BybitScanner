@@ -699,6 +699,68 @@ def join_wedge_recent_prints(record, snapshot, cursor, recent_response, *,
     ))
 
 
+def _l_shape_recent_scope(record, decision_ms):
+    """Fixed-direction L-shape targeting, independent of candle entry authority."""
+    from robot_entry_flow_evidence import canonical_host_breakout_known_at_ms
+    from robot_l_shape import PHASE_WAITING_RETEST
+    try:
+        frozen, state = record.signal_snapshot, record.robot_state
+        symbol, digest = record.symbol.value, record.snapshot_sha256
+        if (type(decision_ms) is not int
+                or record.status != "APPROVED"
+                or record.trading_account_id.value != "paper"
+                or frozen.get("pattern") != "L-shape"
+                or frozen.get("symbol") != symbol
+                or state.get("phase") != PHASE_WAITING_RETEST
+                or state.get("execution") not in (None, {})
+                or state.get("retest_time_ms") is not None
+                or not isinstance(symbol, str) or not symbol.isalnum()
+                or not symbol.endswith("USDT")
+                or not isinstance(record.candidate_id, str) or not record.candidate_id
+                or type(record.state_revision) is not int or record.state_revision < 0
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int):
+            return None
+        known = canonical_host_breakout_known_at_ms(record)
+        if known is None or not 0 < known <= record.approved_at_ms <= record.updated_at_ms <= decision_ms:
+            return None
+        return symbol, state["direction"]
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def l_shape_recent_directions(record, *, decision_ms):
+    scope = _l_shape_recent_scope(record, decision_ms)
+    return (scope[1],) if scope is not None else ()
+
+
+def recent_l_shape_window(record, snapshot, cursor, *, decision_ms):
+    scope = _l_shape_recent_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+    )
+
+
+def join_l_shape_recent_prints(record, snapshot, cursor, recent_response, *,
+                               window, decision_ms):
+    """Reuse exact recent L200/print overlap after the original Scanner setup.
+
+    The known breakout is provenance only. No synthetic second breakout,
+    retest candle, direction override or trading authority is introduced.
+    """
+    scope = _l_shape_recent_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=scope[0],
+        direction=scope[1], window=window, decision_ms=decision_ms,
+    )
+
+
 def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
     """Use only the already joined exact source; never infer a candle breakout.
 

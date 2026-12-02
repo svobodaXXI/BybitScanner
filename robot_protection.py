@@ -1622,6 +1622,7 @@ def build_l_shape_protection_plan(
     *,
     average_entry: Decimal,
     tick_size: Decimal | None = None,
+    existing_stop: Decimal | None = None,
 ) -> ProtectionPlan:
     """Build shared protection requests from immutable L-shape STOP/target terms.
 
@@ -1652,6 +1653,8 @@ def build_l_shape_protection_plan(
     except robot_l_shape.RobotLShapeError as exc:
         raise RobotProtectionError(str(exc)) from exc
     stop = limited_stop(direction, entry_price=entry, preferred_stop=preferred)
+    if existing_stop is not None:
+        stop = tighten_stop(direction, existing_stop=existing_stop, proposed_stop=stop)
     take = terms.target
     if direction == DIRECTION_LONG and not (stop < entry < take):
         raise RobotProtectionError("LONG L-shape protection geometry is invalid")

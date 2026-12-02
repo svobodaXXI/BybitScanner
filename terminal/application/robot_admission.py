@@ -208,7 +208,37 @@ def read_wedge_impulse_reservation(
     max_book_age_ms=1000,
 ):
     """Use the exact existing first-attempt Wedge reservation, never reserve again."""
-    from robot_entry_limit import freeze_wedge_impulse_intent, RobotEntryLimitError
+    return _read_fixed_direction_impulse_reservation(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=False)
+
+
+def read_l_shape_impulse_reservation(
+    store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
+    max_book_age_ms=1000,
+):
+    """Reuse the original L-shape first-attempt risk, never create a new campaign."""
+    return _read_fixed_direction_impulse_reservation(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=True)
+
+
+def _read_fixed_direction_impulse_reservation(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
+    max_book_age_ms, l_shape,
+):
+    from robot_entry_limit import (
+        freeze_wedge_impulse_intent, freeze_l_shape_impulse_intent, RobotEntryLimitError,
+    )
+    patterns = ("L-shape",) if l_shape else ("Falling Wedge", "Rising Wedge")
+    phase = robot_l_shape.PHASE_WAITING_RETEST if l_shape else "WAITING_BREAKOUT"
+    freeze = freeze_l_shape_impulse_intent if l_shape else freeze_wedge_impulse_intent
 
     if not store.in_robot_admission_transaction():
         raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
@@ -220,9 +250,9 @@ def read_wedge_impulse_reservation(
             or runtime.version != expected_ready_version
             or record is None or record.trading_account_id != PAPER_ACCOUNT_ID
             or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")
+            or record.signal_snapshot.get("pattern") not in patterns
             or not isinstance(record.robot_state, Mapping)
-            or record.robot_state.get("phase") != "WAITING_BREAKOUT"
+            or record.robot_state.get("phase") != phase
             or record.robot_state.get("execution") not in (None, {})
             or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
             or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id) != 1
@@ -233,12 +263,23 @@ def read_wedge_impulse_reservation(
             or store.get_protection_projection(key) is not None
             or store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id)):
         return None
+    if l_shape:
+        if any(other.candidate_id != candidate_id for other in
+               store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
+            return None
+        position = store.get_position_projection(key)
+        if (position is not None and (position.side is not PositionSide.FLAT
+                                     or position.quantity.value != 0)):
+            return None
+        if any(item.symbol == record.symbol for item in
+               store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID)):
+            return None
     try:
         risk = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, candidate_id)
         if risk is None or coverage_ready(record.symbol.value) is not True:
             return None
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
-        quote, intent = freeze_wedge_impulse_intent(
+        quote, intent = freeze(
             record, receipt, book, ready_version=runtime.version,
             tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
         if (get_pinned_receipt(record) != receipt
