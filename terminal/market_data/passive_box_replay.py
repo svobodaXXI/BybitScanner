@@ -645,6 +645,60 @@ def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
     )
 
 
+def _wedge_recent_scope(record, decision_ms):
+    """Only unowned pre-breakout Wedges, with their original fixed direction."""
+    from robot_state_machine import wedge_flow_bounds
+    try:
+        direction = {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}.get(
+            record.signal_snapshot.get("pattern"))
+        symbol = record.symbol.value
+        digest = record.snapshot_sha256
+        if (direction is None or record.robot_state.get("direction") != direction
+                or not isinstance(symbol, str) or not symbol.isalnum()
+                or not symbol.endswith("USDT")
+                or not isinstance(record.candidate_id, str) or not record.candidate_id
+                or type(record.state_revision) is not int or record.state_revision < 0
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or wedge_flow_bounds(record, decision_ms) is None):
+            return None
+        return symbol, direction
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def wedge_recent_directions(record, *, decision_ms):
+    scope = _wedge_recent_scope(record, decision_ms)
+    return (scope[1],) if scope is not None else ()
+
+
+def recent_wedge_window(record, snapshot, cursor, *, decision_ms):
+    scope = _wedge_recent_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+    )
+
+
+def join_wedge_recent_prints(record, snapshot, cursor, recent_response, *,
+                             window, decision_ms):
+    """Reuse the native recent overlap and crossing proof, not candle breakout."""
+    from robot_state_machine import wedge_flow_bounds
+    scope = _wedge_recent_scope(record, decision_ms)
+    if scope is None:
+        return None
+    joined = _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=scope[0],
+        direction=scope[1], window=window, decision_ms=decision_ms,
+    )
+    if joined is None:
+        return None
+    return replace(joined, boundary_crossing=_observe_boundary_crossing(
+        joined, snapshot, cursor, bounds_at_ms=lambda stamp: wedge_flow_bounds(record, stamp),
+    ))
+
+
 def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
     """Use only the already joined exact source; never infer a candle breakout.
 

@@ -202,6 +202,55 @@ def reserve_triangle_first_impulse(
     return quote, intent, proposal
 
 
+def read_wedge_impulse_reservation(
+    store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
+    max_book_age_ms=1000,
+):
+    """Use the exact existing first-attempt Wedge reservation, never reserve again."""
+    from robot_entry_limit import freeze_wedge_impulse_intent, RobotEntryLimitError
+
+    if not store.in_robot_admission_transaction():
+        raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
+    runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
+    record = store.get_robot_candidate(candidate_id)
+    if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+            or runtime.recovery_status != "READY"
+            or type(expected_ready_version) is not int
+            or runtime.version != expected_ready_version
+            or record is None or record.trading_account_id != PAPER_ACCOUNT_ID
+            or record.status != "APPROVED" or record.state_revision != expected_revision
+            or record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")
+            or not isinstance(record.robot_state, Mapping)
+            or record.robot_state.get("phase") != "WAITING_BREAKOUT"
+            or record.robot_state.get("execution") not in (None, {})
+            or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
+            or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id) != 1
+            or not store.prove_approved_candidate_never_traded(record)):
+        return None
+    key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
+    if (store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol)
+            or store.get_protection_projection(key) is not None
+            or store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id)):
+        return None
+    try:
+        risk = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, candidate_id)
+        if risk is None or coverage_ready(record.symbol.value) is not True:
+            return None
+        receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
+        quote, intent = freeze_wedge_impulse_intent(
+            record, receipt, book, ready_version=runtime.version,
+            tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
+        if (get_pinned_receipt(record) != receipt
+                or get_book(record.symbol.value) != book
+                or coverage_ready(record.symbol.value) is not True
+                or clock_ms() > intent["expires_at_ms"]):
+            return None
+        return quote, intent, risk
+    except (RobotEntryLimitError, PersistenceError):
+        return None
+
+
 def _admit_box_plan_candidate(
     handle: str, *, database_path: Path | str | None, clock_ms,
     transaction_store: SQLiteStore | None = None,

@@ -3411,6 +3411,9 @@ button {
 .live-positions-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.35rem; margin-bottom: 0.7rem; }
 .live-positions-summary span { display: grid; gap: 0.15rem; padding: 0.5rem; border: 1px solid #303c47; border-radius: 0.4rem; color: #91a0ad; font-size: 0.68rem; }
 .live-positions-summary strong { overflow-wrap: anywhere; color: #e0e6eb; font-size: 0.78rem; }
+.working-volume-total { color: #91a0ad; }
+.working-volume-total.is-normal { color: #fff; }
+.working-volume-total.is-high { color: var(--trade-sell); }
 .live-positions-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .live-positions-scroll > p { color: #91a0ad; text-align: center; }
 .live-position-row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; gap: 0.25rem 0.6rem; margin-bottom: 0.45rem; padding: 0.7rem; border: 1px solid #303c47; border-radius: 0.45rem; background: #151d24; color: #d8e0e7; text-align: left; }

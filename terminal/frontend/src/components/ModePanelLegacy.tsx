@@ -15,6 +15,7 @@ import {
   positionPnlPercentFromEntryNotional,
 } from "../marketData/positionPnl";
 import { baseAssetFromSymbol } from "../marketData/symbol";
+import { mainPositionWorkingVolume, formatWorkingVolume } from "../marketData/positionWorkingVolume";
 import { TradingControlButton } from "../interactions/useTradingControlActivation";
 import { useTradingNumericInputFocusPolicy } from "../interactions/tradingNumericInput";
 import {
@@ -329,7 +330,7 @@ export function ModePanel({
           ? quantity * reference
           : 0;
         const liveOneWv = accountWorkspaceProjection?.one_wv_usdt ?? "0";
-        const liveOneWvNumber = Number(liveOneWv);
+        const liveEngagedWv = livePosition ? mainPositionWorkingVolume(livePosition, liveOneWv) : null;
         setPositionSide(liveSide);
         setPositionSymbol(livePosition ? symbol : "");
         onPositionSideChange(liveSide);
@@ -338,11 +339,7 @@ export function ModePanel({
         setPositionQuantity(liveQuantity);
         setEngagedNotionalUsdt(String(Math.round(notional)));
         setOneWvUsdt(liveOneWv);
-        setEngagedWorkingVolume(
-          liveSide !== "Flat" && Number.isFinite(liveOneWvNumber) && liveOneWvNumber > 0
-            ? (notional / liveOneWvNumber).toFixed(1)
-            : null,
-        );
+        setEngagedWorkingVolume(liveEngagedWv === null ? null : formatWorkingVolume(liveEngagedWv));
       }
   }, [
     accountWorkspaceProjection,
