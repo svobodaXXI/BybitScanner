@@ -110,6 +110,19 @@ class MainReadHandler(BaseHTTPRequestHandler):
                 self._json(503, {"ok": False, "error": "main_execution_history_unavailable"})
                 return
             self._json(200, {"ok": True, **history})
+        elif (account_id := self._account_path(path, "/reconciliation-evidence")) is not None:
+            if self.trader is None or not self.trader.enabled:
+                self._json(403, {"ok": False, "error": "main_evidence_unavailable"})
+                return
+            try:
+                evidence = self.trader.reconciliation_evidence(account_id)
+            except LookupError:
+                self._json(404, {"ok": False, "error": "account_not_found"})
+                return
+            except Exception:
+                self._json(503, {"ok": False, "error": "main_evidence_unavailable"})
+                return
+            self._json(200, {"ok": True, "evidence": evidence})
         elif (account_id := self._account_path(path, "/summary")) is not None:
             try:
                 summary = self.accounts.summary(account_id)

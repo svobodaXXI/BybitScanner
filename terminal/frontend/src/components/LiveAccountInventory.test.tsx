@@ -27,7 +27,8 @@ describe("LiveAccountInventory", () => {
     const home = screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")!;
     expect(home.querySelector(".live-position-pnl strong")).toHaveTextContent("-150.35 USDT");
     expect(home.querySelector(".live-position-pnl small")).toHaveTextContent("−41.07%");
-    expect(home).toHaveTextContent("Объём 35300 HOME · 215.63 USDT");
+    expect(home).toHaveTextContent("Объём 35300 HOME · 215.63 USDT · ⚔ 1.2");
+    expect(screen.getByLabelText("Всего рабочих объёмов")).toHaveClass("is-normal");
     expect(home).toHaveTextContent("Цена 0.0103691Mark 0.0061085");
     expect(home).not.toHaveTextContent(/\bSize\b|\bEntry\b/);
     expect(screen.getByRole("button", { name: /^Открыть ETHUSDT/ }).closest("article")).toHaveTextContent("ETHUSDTSHORT");
@@ -61,14 +62,33 @@ describe("LiveAccountInventory", () => {
     expect(summary).not.toHaveTextContent("⚔ 22.0");
   });
 
-  it("renders numeric total from valid authoritative engaged WV payload fields", () => {
+  it("does not present a partial working-volume sum as the account total", () => {
     render(<LiveAccountInventory projection={{ ...projection, positions: [
       { symbol: "BTCUSDT", size: "1", mark_price: "100", engaged_wv: 2.4 },
       { symbol: "ETHUSDT", size: "1", mark_price: "26.35", engaged_wv: "5.0" },
       { symbol: "SOLUSDT", size: "1", mark_price: "0", engaged_wv: null },
     ] }} {...props} />);
 
-    expect(screen.getByLabelText("Сводка активного счёта")).toHaveTextContent(/⚔ 7\.4.*126\.35 USDT/);
+    expect(screen.getByLabelText("Сводка активного счёта")).toHaveTextContent(/⚔ —.*126\.35 USDT/);
+    expect(screen.getByLabelText("Всего рабочих объёмов")).not.toHaveClass("is-normal", "is-high");
+  });
+
+  it("derives MAIN volumes from current account unit and marks the exact threshold", () => {
+    const positions = [
+      { symbol: "HOMEUSDT", side: "Long", size: "5", mark_price: "100", average_entry: "90" },
+      { symbol: "ETHUSDT", side: "Short", size: "5", mark_price: "100", average_entry: "110" },
+    ];
+    const { rerender } = render(<LiveAccountInventory projection={{ ...projection, positions }} {...props} />);
+    const total = screen.getByLabelText("Всего рабочих объёмов");
+    expect(total).toHaveTextContent("⚔ 20.0");
+    expect(total).toHaveClass("is-high");
+    expect(screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")).toHaveTextContent("500.00 USDT · ⚔ 10.0");
+    rerender(<LiveAccountInventory projection={{ ...projection, one_wv_usdt: "100", positions }} {...props} />);
+    expect(total).toHaveTextContent("⚔ 10.0");
+    expect(total).toHaveClass("is-normal");
+    rerender(<LiveAccountInventory projection={{ ...projection, one_wv_usdt: null, positions }} {...props} />);
+    expect(total).toHaveTextContent("⚔ —");
+    expect(total).not.toHaveClass("is-normal", "is-high");
   });
 
   it("pins the active symbol then sorts a derived view by absolute current value", () => {

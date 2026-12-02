@@ -610,5 +610,110 @@ class PlateauImpulseWitnessTest(unittest.TestCase):
             self.assertNotEqual((variant.upper_line["anchor_index"],variant.lower_line["anchor_index"]),(140,155))
 
 
+class PlaysoutOwnerAnchorEvidenceTest(unittest.TestCase):
+    def test_owner_playsout_rising_wedge_native_boundary(self):
+        # source-original:0322c59f26967bac0305b7e7
+        # Original archive bars SHA 4870b90b8c3ca9a1683788546655c6d5dd9f888dc5635b2be97ec7f9d2d8544b
+        import hashlib
+        import json
+        import pandas as pd
+        from pivots import find_pivots
+        from geometry import engine
+        from geometry.candidate import build_candidate_lines
+        from geometry.filter import filter_candidates
+        from geometry.triangle_boundaries import local_alternation_pivots
+        from geometry.wedge_boundaries import build_wedge_hull_support_lines, wedge_hull_pair_allowed
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        from wedge.analyzer import _freshness_predicate
+        from wedge.detector import detect_structure
+        rows=[list(map(int,x.split(","))) for x in """6661,6661,6617,6655 6655,6655,6655,6655 6655,6655,6622,6636 6636,6636,6617,6617 6617,6646,6617,6646 6646,6646,6588,6603 6603,6630,6603,6606 6606,6606,6585,6605 6605,6616,6594,6596 6596,6596,6587,6587
+6587,6588,6573,6574 6574,6581,6572,6572 6572,6581,6560,6560 6560,6563,6560,6562 6562,6577,6555,6577 6577,6577,6570,6570 6570,6578,6567,6567 6567,6581,6563,6581 6581,6581,6552,6552 6552,6554,6552,6554
+6554,6579,6553,6579 6579,6579,6562,6567 6567,6590,6567,6576 6576,6576,6576,6576 6576,6576,6565,6570 6570,6573,6556,6556 6556,6622,6556,6612 6612,6620,6606,6620 6620,6620,6609,6609 6609,6609,6609,6609
+6609,6609,6600,6600 6600,6622,6600,6614 6614,6642,6614,6619 6619,6634,6615,6615 6615,6644,6615,6617 6617,6646,6617,6622 6622,6622,6622,6622 6622,6635,6622,6635 6635,6698,6635,6679 6679,6710,6679,6710
+6710,6710,6667,6667 6667,6712,6667,6712 6712,6723,6645,6645 6645,6663,6645,6659 6659,6659,6627,6627 6627,6627,6627,6627 6627,6690,6627,6690 6690,6695,6615,6632 6632,6650,6623,6628 6628,6659,6623,6646
+6646,6666,6621,6662 6662,6690,6662,6690 6690,6698,6671,6671 6671,6698,6671,6676 6676,6708,6665,6665 6665,6702,6665,6665 6665,6712,6665,6675 6675,6705,6675,6685 6685,6699,6682,6696 6696,6710,6673,6678
+6678,6696,6673,6696 6696,6705,6680,6680 6680,6685,6676,6676 6676,6676,6646,6647 6647,6657,6647,6656 6656,6656,6620,6620 6620,6640,6620,6640 6640,6641,6640,6641 6641,6676,6641,6676 6676,6690,6640,6651
+6651,6668,6637,6668 6668,6668,6637,6642 6642,6676,6642,6676 6676,6676,6659,6664 6664,6664,6600,6608 6608,6638,6608,6638 6638,6671,6628,6646 6646,6646,6626,6626 6626,6626,6606,6606 6606,6660,6606,6660
+6660,6660,6630,6643 6643,6661,6615,6661 6661,6661,6628,6628 6628,6676,6628,6676 6676,6676,6660,6660 6660,6660,6660,6660 6660,6682,6660,6662 6662,6702,6662,6670 6670,6712,6670,6682 6682,6790,6682,6790
+6790,6824,6776,6781 6781,6805,6769,6796 6796,6809,6736,6754 6754,6817,6754,6802 6802,6802,6773,6780 6780,6780,6780,6780 6780,6841,6769,6793 6793,6793,6735,6743 6743,6769,6717,6717 6717,6735,6643,6643
+6643,6686,6643,6681 6681,6681,6643,6643 6643,6675,6589,6592 6592,6655,6592,6626 6626,6669,6614,6652 6652,6674,6617,6629 6629,6664,6629,6664 6664,6664,6664,6664 6664,6673,6649,6673 6673,6682,6627,6655
+6655,6659,6632,6654 6654,6658,6605,6605 6605,6634,6584,6634 6634,6634,6584,6584 6584,6606,6583,6606 6606,6634,6590,6632 6632,6632,6611,6623 6623,6629,6601,6605 6605,6609,6605,6608 6608,6623,6597,6623
+6623,6623,6593,6613 6613,6632,6613,6632 6632,6657,6631,6656 6656,6656,6616,6646 6646,6659,6622,6659 6659,6659,6641,6643 6643,6666,6607,6666 6666,6711,6647,6697 6697,6746,6697,6741 6741,6741,6715,6716
+6716,6746,6716,6745 6745,6745,6683,6744 6744,6746,6703,6746 6746,6931,6744,6871 6871,6917,6820,6834 6834,6848,6828,6828 6828,6844,6781,6781 6781,6827,6777,6810 6810,6810,6753,6761 6761,6786,6748,6762
+6762,6767,6760,6767 6767,6790,6760,6760 6760,6760,6722,6740 6740,6759,6740,6759 6759,6759,6759,6759 6759,6759,6759,6759 6759,6825,6759,6825 6825,6825,6825,6825 6825,6825,6785,6785 6785,6807,6767,6767
+6767,6791,6766,6766 6766,6766,6764,6764 6764,6837,6764,6837 6837,6837,6790,6835 6835,6835,6775,6832 6832,6850,6803,6803 6803,6807,6792,6792 6792,6878,6792,6878 6878,6878,6824,6852 6852,6852,6822,6822
+6822,6822,6814,6814 6814,6814,6795,6795 6795,6795,6795,6795 6795,6876,6795,6842 6842,6938,6826,6857 6857,6879,6803,6852 6852,6852,6794,6795 6795,6795,6781,6781 6781,6821,6781,6821 6821,6840,6792,6840
+6840,6841,6840,6841 6841,6879,6841,6853 6853,6907,6842,6847 6847,6879,6847,6866 6866,6866,6853,6853 6853,6853,6853,6853 6853,6865,6826,6826 6826,6830,6826,6829 6829,6875,6829,6841 6841,6913,6841,6877
+6877,6877,6872,6872 6872,6880,6872,6880 6880,6967,6880,6945 6945,6957,6911,6911 6911,6911,6911,6911 6911,6911,6900,6900 6900,6900,6900,6900 6900,6900,6886,6886 6886,6909,6858,6892 6892,6892,6852,6860
+6860,6860,6860,6860 6860,6860,6860,6860 6860,6860,6860,6860 6860,6860,6845,6845 6845,6853,6822,6853 6853,6853,6851,6851 6851,6866,6851,6866 6866,6866,6866,6866 6866,6870,6842,6870""".split()]
+        self.assertEqual(len(rows),199)
+        self.assertEqual(hashlib.sha256(json.dumps(rows,separators=(",",":")).encode()).hexdigest(),
+                         "d7cf586baa0bd38c9fd94bfaab94170ccabf7c8bc3957077cffa8b221f60db94")
+        f=pd.DataFrame(rows,columns=["open","high","low","close"])/1000000
+        f["time"]=[1796064600000+i*300000 for i in range(len(f))]
+        f["volume"]=0.
+        hs,ls=find_pivots(f.copy())
+        rh,rl=find_pivots(f.copy(),min_change=0)
+        qh,ql=local_alternation_pivots(f,198)
+        self.assertIn(164,[p["index"] for p in rh])
+        self.assertNotIn(164,[p["index"] for p in hs])
+        def pick(pool,a,b):
+            return next((c for c in pool if (c["anchor_index"],c["second_index"])==(a,b)),None)
+        u=filter_candidates(build_candidate_lines(hs))
+        l=filter_candidates(build_candidate_lines(ls))
+        hu,hl=build_wedge_hull_support_lines(hs,ls,u,l,f,198)
+        upper=pick(build_candidate_lines(qh),133,182)
+        lower=pick(l,142,194)
+        def identity(g):
+            if g is None:
+                return None
+            return dict(anchors=[g.upper_line["anchor_index"],g.upper_line["second_index"],
+                        g.lower_line["anchor_index"],g.lower_line["second_index"]],
+                        end=g.end_index,sequence=g.pair_metrics.get("anchor_sequence"),
+                        mode=g.pair_metrics.get("geometry_mode"),validation=g.validation["valid"],
+                        local=engine._is_candidate_local(g,198),
+                        fresh=engine._is_candidate_fresh(g,_freshness_predicate),
+                        detected=detect_structure(g,candles=f)["detected"])
+        self.assertIsNotNone(upper)
+        self.assertIsNotNone(lower)
+        self.assertIsNone(pick(u,133,182))
+        self.assertEqual([p["index"] for p in upper["points"]],[133,164,182])
+        self.assertEqual(evaluate_strict_wedge_wicks(upper["line"],f,"upper",194,198),[])
+        self.assertEqual(evaluate_strict_wedge_wicks(lower["line"],f,"lower",194,198),[])
+        restored=next(c for c in hu if (c["anchor_index"],c["second_index"])==(133,182)
+                      and c.get("wedge_hull_local_confirmation")==164)
+        self.assertEqual([p["index"] for p in restored["points"]],[133,164,182])
+        self.assertTrue(wedge_hull_pair_allowed(restored,lower,hs,ls,f,198))
+        from unittest.mock import patch
+        from geometry.wedge_boundaries import prefer_recovered_wedge_hulls
+        original=engine.build_wedge_hull_support_lines
+        def legacy_only(*args,**kwargs):
+            a,b=original(*args,**kwargs)
+            return tuple([c for c in pool if c.get("wedge_hull_local_confirmation") is None]
+                         for pool in (a,b))
+        with patch.object(engine,"build_wedge_hull_support_lines",side_effect=legacy_only):
+            baseline=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
+        self.assertEqual(identity(baseline)["anchors"],[133,172,142,194])
+        winner=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
+        self.assertEqual(identity(winner)["anchors"],[133,182,142,194])
+        self.assertEqual(winner.pair_metrics["wedge_hull_local_confirmation"],164)
+        self.assertEqual(winner.end_index,194)
+        self.assertEqual(winner.pair_metrics["anchor_sequence"]["family"],"rising")
+        self.assertTrue(identity(winner)["detected"])
+        self.assertTrue(identity(winner)["fresh"])
+        self.assertTrue(identity(winner)["validation"])
+        self.assertTrue(identity(winner)["local"])
+        self.assertEqual(identity(winner)["mode"],"CANONICAL")
+        # No predecessor and no candles: this alternative cannot create
+        # a new episode merely because its geometry looks better.
+        candidate=dict(geometry=winner,fresh=True,strict_wick_exception=False,
+                       mode_priority=1,body_breaches=0,score=0)
+        self.assertEqual(prefer_recovered_wedge_hulls([candidate],f),[])
+        self.assertEqual(prefer_recovered_wedge_hulls([candidate],None),[])
+        print("PLAYSOUT_NATIVE_RESTORATION",json.dumps(
+            dict(baseline=identity(baseline),winner=identity(winner)),
+            default=str,sort_keys=True))
+
+
 if __name__ == "__main__":
     unittest.main()

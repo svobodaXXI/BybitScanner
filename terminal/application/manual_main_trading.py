@@ -15,7 +15,8 @@ import time
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
 
-from terminal.exchange.bybit_v5_adapter import BybitCredentials
+from terminal.exchange.bybit_v5_adapter import BybitCredentials, BybitV5ReadAdapter
+from terminal.domain.models import TradingAccountId
 
 _ACTION = re.compile(r"[A-Za-z0-9_-]{8,36}\Z")
 _SYMBOL = re.compile(r"[A-Z0-9]{2,22}\Z")
@@ -135,6 +136,14 @@ class ManualMainTradeLedger:
             counts[state.lower()] = count
         return counts
 
+    def unresolved_actions(self, account_id: str) -> list[tuple[str, str, str]]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT action_id, operation, state FROM manual_main_actions "
+                "WHERE account_id=? AND state IN ('PENDING','UNKNOWN') LIMIT 2",
+                (account_id,),
+            ).fetchall()
+
     def close(self) -> None:
         self._conn.close()
 
@@ -155,6 +164,28 @@ class ManualMainTrader:
 
     def reconciliation_counts(self, account_id: str) -> dict[str, int] | None:
         return self._ledger.reconciliation_counts(account_id)
+
+    def reconciliation_evidence(self, account_id: str) -> dict:
+        """Observe the unresolved identity without changing its durable state."""
+        with self._lock:
+            stored = self._accounts._lookup(account_id)
+            _require(stored.environment == "MAINNET", "main_environment_required")
+            rows = self._ledger.unresolved_actions(account_id)
+            if not rows:
+                return {"status": "NO_UNRESOLVED_ACTION"}
+            if len(rows) != 1:
+                return {"status": "AMBIGUOUS_LEDGER"}
+            action_id, operation, state = rows[0]
+            evidence = {"action_id": action_id, "operation": operation, "state": state}
+            if state != "UNKNOWN" or operation not in {"market", "limit", "full-close"}:
+                return {**evidence, "status": "EXACT_ORDER_LINK_UNAVAILABLE"}
+            _require(_ACTION.fullmatch(action_id), "invalid_client_action")
+            adapter = BybitV5ReadAdapter(
+                TradingAccountId(account_id), BybitCredentials(stored.api_key, stored.api_secret),
+                testnet=False, http_factory=self._http_factory,
+            )
+            return {**evidence, "status": "OBSERVATION_ONLY",
+                    "sources": adapter.order_link_evidence(action_id)}
 
     def can_trade(self, account_id: str) -> bool:
         if not self.enabled:
