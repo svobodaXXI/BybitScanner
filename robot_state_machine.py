@@ -373,7 +373,7 @@ def wedge_flow_bounds(record, event_ms: int):
         return None
 
 
-def initialize_triangle_from_m5(candidate: Mapping[str, Any>) -> tuple[dict[str, Any], str]:
+def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     """Stage the candle context; skip all M1 constituents of the closed M5 bar."""
     if not isinstance(candidate, Mapping) or candidate.get("status") != "APPROVED":
         raise RobotStateMachineError("Triangle candidate is not approved")
