@@ -17,7 +17,8 @@ from terminal.persistence.sqlite_store import SQLiteStore
 from terminal.runtime import paper_runtime, scanner_process
 from terminal.runtime.paper_runtime import SCANNER_RUNNING, SCANNER_STOPPED, ScannerControlRuntime
 from terminal.runtime.scanner_process import (
-    ScannerProcessBusy, ScannerProcessError, _child_main, run_scan_pass_in_child_process,
+    ScannerProcessBusy, ScannerProcessError, ScannerReadTimeout, _child_main,
+    run_scan_pass_in_child_process,
 )
 
 ME = "tests.test_scanner_process_isolation"
@@ -79,6 +80,45 @@ def _pass_crashes(**_callbacks):
 
 def _pass_raises(**_callbacks):
     raise ValueError("analysis failed")
+
+
+def _raise_read_timeout(host="api.bybit.com"):
+    from requests.exceptions import ConnectionError
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.exceptions import ReadTimeoutError
+
+    raise ConnectionError(ReadTimeoutError(
+        HTTPSConnectionPool(host), "/v5/market/instruments-info", "Read timed out."
+    ))
+
+
+def _pass_bybit_timeout(**_callbacks):
+    _raise_read_timeout()
+
+
+def _pass_foreign_timeout(**_callbacks):
+    _raise_read_timeout("example.org")
+
+
+def _pass_timeout_after_progress(*, progress_observer, **_callbacks):
+    progress_observer({"symbols_done": 1})
+    _raise_read_timeout()
+
+
+def _pass_timeout_after_candidate(*, robot_candidate_observer, **_callbacks):
+    robot_candidate_observer("candidate-before-timeout")
+    _raise_read_timeout()
+
+
+def _pass_timeout_once(*, progress_observer, control_checkpoint, **_callbacks):
+    marker = Path(os.environ["SCANNER_TIMEOUT_ONCE_FILE"])
+    with marker.open("a") as out:
+        out.write(f"{os.getpid()}\n")
+    if len(marker.read_text().splitlines()) == 1:
+        _raise_read_timeout()
+    progress_observer({"symbols_done": 1})
+    while control_checkpoint():
+        time.sleep(0.05)
 
 
 def _pass_slow(*, box_plan_preparer, control_checkpoint, robot_candidate_observer):
@@ -165,6 +205,25 @@ class ChildProcessBoundaryTests(unittest.TestCase):
     def test_child_exception_is_reported_to_the_backend(self):
         with self.assertRaisesRegex(ScannerProcessError, "ValueError: analysis failed"):
             _Parent().run("_pass_raises")
+
+    def test_typed_bybit_timeout_is_distinct_and_child_reaped(self):
+        with self.assertRaises(ScannerReadTimeout):
+            _Parent().run("_pass_bybit_timeout")
+        self.assertTrue(scanner_process.scanner_child_quiescent())
+        self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_foreign_timeout_and_post_work_timeout_are_not_retryable(self):
+        with self.assertRaises(ScannerProcessError) as foreign:
+            _Parent().run("_pass_foreign_timeout")
+        self.assertNotIsInstance(foreign.exception, ScannerReadTimeout)
+        with self.assertRaises(ScannerProcessError) as late:
+            run_scan_pass_in_child_process(
+                require_progress=True, target=f"{ME}:_pass_timeout_after_progress",
+            )
+        self.assertNotIsInstance(late.exception, ScannerReadTimeout)
+        with self.assertRaises(ScannerProcessError) as effect:
+            _Parent().run("_pass_timeout_after_candidate")
+        self.assertNotIsInstance(effect.exception, ScannerReadTimeout)
 
     def test_a_second_concurrent_pass_is_refused(self):
         release = threading.Event()
@@ -299,6 +358,29 @@ class CoordinatorIntegrationTests(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(f"Scanner never reached {mode}")
+
+    def test_transient_timeout_recovers_with_one_fresh_child(self):
+        marker = Path(self.temp_dir.name) / "timeout-once.pid"
+        with patch.dict(os.environ, {"SCANNER_TIMEOUT_ONCE_FILE": str(marker)}):
+            runtime = self.coordinator("_pass_timeout_once", require_progress=True)
+            runtime.start()
+            self.assertEqual(runtime.start_scanner().mode, SCANNER_RUNNING)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if marker.exists() and len(marker.read_text().splitlines()) >= 2:
+                    break
+                time.sleep(0.02)
+            pids = marker.read_text().splitlines()
+            self.assertEqual(len(pids), 2)
+            self.assertNotEqual(pids[0], pids[1])
+            self.assertEqual(runtime.status().mode, SCANNER_RUNNING)
+            self.assertEqual([p.pid for p in multiprocessing.active_children()], [int(pids[1])])
+            runtime.stop_scanner()
+            deadline = time.monotonic() + 20
+            while not runtime.worker_quiescent() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(runtime.worker_quiescent())
+            self.assertEqual(multiprocessing.active_children(), [])
 
     def test_owner_stop_ends_the_child_and_the_durable_state_is_stopped(self):
         runtime = self.coordinator("_pass_slow")
