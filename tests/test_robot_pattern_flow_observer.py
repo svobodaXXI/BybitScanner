@@ -1365,8 +1365,16 @@ class ObserverTests(unittest.TestCase):
                 key = PositionKey(account, Category.LINEAR, symbol, 0)
                 protection = runtime.call(lambda owner: owner.store.get_protection_projection(key))
                 self.assertIsNotNone(protection)
-                self.assertEqual(protection.stop_loss, trade.stop_price)
-                self.assertEqual(protection.take_profit, trade.take_price)
+                # The durable trade preserves raw strategy geometry; protection
+                # must equal the exact executable ticks, as in Robot reconciliation.
+                from terminal.application.normalization import normalize_limit_price
+                from terminal.domain.models import OrderSide
+                self.assertEqual(protection.status, "confirmed_active")
+                self.assertIsNone(protection.pending_command_id)
+                self.assertEqual(protection.stop_loss, normalize_limit_price(
+                    trade.stop_price, instrument.tick_size, OrderSide.SELL))
+                self.assertEqual(protection.take_profit, normalize_limit_price(
+                    trade.take_price, instrument.tick_size, OrderSide.SELL))
                 self.assertLess(protection.stop_loss, trade.average_entry)
                 self.assertGreater(protection.take_profit, trade.average_entry)
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
