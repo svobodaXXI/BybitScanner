@@ -126,14 +126,31 @@ class PortfolioTests(unittest.TestCase):
             return entry_capital_available(self.store, ACCOUNT,
                 candidate_id=record.candidate_id, expected_revision=record.state_revision)
         self.assertFalse(allows(first))  # never outside owner transaction
-        with self.store.robot_admission_transaction():
+        def commit_first():
             self.assertTrue(allows(first))
-            # The existing entry transaction must persist the owned execution.
-            first = self.store.save_robot_candidate_state(
+            order, created = self.store.create_paper_limit(
+                client_action_id="owned", request_fingerprint="owned",
+                order_id=OrderId("owned"), order_link_id="owned",
+                trading_account_id=ACCOUNT, symbol=first.symbol,
+                side=OrderSide.BUY, price=Decimal(1), quantity=Decimal(1),
+                created_at_ms=11, robot_entry=True, admission_transaction=True)
+            self.assertTrue(created)
+            self.store.save_robot_candidate_state(
                 first.candidate_id, status="APPROVED",
-                robot_state={**first.robot_state, "execution": {"limit_order_id": "owned"}},
+                robot_state={**first.robot_state,
+                             "execution": {"limit_order_id": order.order_id.value}},
                 expected_revision=first.state_revision, updated_at_ms=11)
             self.assertFalse(allows(second))
+
+        with self.assertRaisesRegex(RuntimeError, "abort entry"):
+            with self.store.robot_admission_transaction():
+                commit_first()
+                raise RuntimeError("abort entry")
+        self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
+        self.assertEqual(self.store.load_active_paper_limits(ACCOUNT, first.symbol), ())
+        self.assertEqual(self.facts()["occupied_ro"], 18)
+        with self.store.robot_admission_transaction():
+            commit_first()
         self.assertEqual(self.facts()["occupied_ro"], 19)
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
