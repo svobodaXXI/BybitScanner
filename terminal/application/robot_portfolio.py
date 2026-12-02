@@ -40,33 +40,69 @@ def _number(value):
     return number
 
 
-def _unreserved_targeting(store, account, candidate):
-    """First supported path: native Triangle targeting, never execution.
-
-    The optimized portfolio view can omit the frozen snapshot. Re-read only
-    explicitly marked candidates and keep every ambiguous legacy reservation.
-    """
+def _targeting_pristine(store, account, candidate):
+    """Only native unsubmitted Triangle or first Wedge, never a STOP retry."""
     state = candidate.robot_state or {}
-    marker = state.get("entry_capital_stage")
-    if (candidate.status != "APPROVED" or candidate.trading_account_id != account
-            or marker != {"stage": TARGETING_CAPITAL_STAGE,
-                          "snapshot_sha256": candidate.snapshot_sha256}
-            or state.get("pattern") != "Triangle Compression"
+    pattern = candidate.signal_snapshot.get("pattern")
+    direction = {"Triangle Compression": None, "Falling Wedge": "LONG",
+                 "Rising Wedge": "SHORT"}
+    if (account.value != "paper" or candidate.status != "APPROVED"
+            or candidate.trading_account_id != account or pattern not in direction
+            or state.get("pattern") != pattern or state.get("direction") != direction[pattern]
             or state.get("phase") != "WAITING_BREAKOUT"
-            or state.get("direction") is not None
             or state.get("execution") not in (None, {})):
         return False
+    attempt = store.get_robot_reentry_attempt_index(account, candidate.candidate_id)
+    if pattern == "Triangle Compression":
+        if attempt is not None:
+            return False
+    else:
+        risk = store.get_robot_reentry_attempt_risk(account, candidate.candidate_id)
+        if (attempt != 1 or risk is None or not risk.is_finite() or risk <= 0
+                or store.load_robot_reentry_campaign_trades(account, candidate.candidate_id)):
+            return False
+    return (store.prove_approved_candidate_never_traded(candidate)
+            and store.get_protection_projection(PositionKey(
+                account, Category.LINEAR, candidate.symbol, 0)) is None)
+
+
+def _unreserved_targeting(store, account, candidate):
+    """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
+    state = candidate.robot_state or {}
+    if state.get("entry_capital_stage") != {
+            "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": candidate.snapshot_sha256}:
+        return False
     full = store.get_robot_candidate(candidate.candidate_id)
-    return (
-        full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
-        and full.state_revision == candidate.state_revision
-        and full.robot_state == candidate.robot_state
-        and full.signal_snapshot.get("pattern") == "Triangle Compression"
-        and store.get_robot_reentry_attempt_index(account, candidate.candidate_id) is None
-        and store.prove_approved_candidate_never_traded(full)
-        and store.get_protection_projection(PositionKey(
-            account, Category.LINEAR, full.symbol, 0)) is None
-    )
+    return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
+            and full.state_revision == candidate.state_revision
+            and full.robot_state == candidate.robot_state
+            and _targeting_pristine(store, account, full))
+
+
+def stage_native_wedge_targeting(store, account, record, *, now_ms):
+    """Called only by the bound native Wedge monitor, before any entry work.
+
+    Keep the already-created first campaign risk budget. Adopt only proven
+    never-traded waiting candidates, under the same SQLite serialization as
+    Admission. A failed proof leaves the prior RO intact.
+    """
+    with store.robot_admission_transaction():
+        current = store.get_robot_candidate(record.candidate_id)
+        runtime = store.get_robot_runtime_state(account)
+        if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                or runtime.recovery_status != "READY" or current != record
+                or current is None
+                or current.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")
+                or "entry_capital_stage" in (current.robot_state or {})
+                or not _targeting_pristine(store, account, current)
+                or store.robot_symbol_quarantine_candidate_ids(account, current.symbol)):
+            return None
+        return store.save_robot_candidate_state(
+            current.candidate_id, status="APPROVED", expected_revision=current.state_revision,
+            updated_at_ms=now_ms, robot_state={
+                **current.robot_state, "entry_capital_stage": {
+                    "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": current.snapshot_sha256},
+            })
 
 
 def entry_capital_available(store, account, *, candidate_id, expected_revision):
