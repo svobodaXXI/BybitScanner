@@ -188,6 +188,13 @@ def reserve_triangle_first_impulse(
             return None
     except (RobotEntryLimitError, PersistenceError):
         return None
+    # Explicitly deferred Triangle capital is checked in this same owner
+    # transaction, after fresh source proof and before the campaign write.
+    if "entry_capital_stage" in record.robot_state:
+        from terminal.application.robot_portfolio import entry_capital_available
+        if not entry_capital_available(store, PAPER_ACCOUNT_ID,
+                candidate_id=record.candidate_id, expected_revision=record.state_revision):
+            return None
     # Mutations begin only here. Errors MUST propagate to the caller's
     # transaction so the reservation and order intent cannot diverge.
     _reserve_reentry_with_canonical_candidate(
@@ -239,6 +246,11 @@ def read_wedge_impulse_reservation(
                 or coverage_ready(record.symbol.value) is not True
                 or clock_ms() > intent["expires_at_ms"]):
             return None
+        if "entry_capital_stage" in record.robot_state:
+            from terminal.application.robot_portfolio import entry_capital_available
+            if not entry_capital_available(store, PAPER_ACCOUNT_ID,
+                    candidate_id=record.candidate_id, expected_revision=record.state_revision):
+                return None
         return quote, intent, risk
     except (RobotEntryLimitError, PersistenceError):
         return None
@@ -684,6 +696,10 @@ def admit_robot_candidate(
                     updated_at_ms=now,
                 )
                 if created and triangle_state is not None:
+                    from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                    triangle_state["entry_capital_stage"] = {
+                        "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": record.snapshot_sha256,
+                    }
                     record = store.save_robot_candidate_state(
                         candidate_id, status="APPROVED", robot_state=triangle_state,
                         expected_revision=record.state_revision, updated_at_ms=now,

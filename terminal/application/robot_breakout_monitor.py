@@ -366,9 +366,14 @@ class RobotBreakoutMonitor:
         self._wedge_native_first_entry = True
 
     def _wedge_first_targeting(self, record):
-        if (not self._wedge_native_first_entry
-                or self._account_id.value != "paper"
+        if (self._account_id.value != "paper"
                 or record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")):
+            return False
+        # Once the RO was deferred, absence of the observer after restart
+        # must never restore the legacy candle/order route.
+        if "entry_capital_stage" in (record.robot_state or {}):
+            return True
+        if not self._wedge_native_first_entry:
             return False
         # Existing separately admitted STOP-reentries keep their current owner
         # policy. Missing first reservation never permits a legacy fallback.
@@ -648,6 +653,16 @@ class RobotBreakoutMonitor:
                     ):
                         advanced.append(record.candidate_id)
                     continue
+                if (self._wedge_native_first_entry
+                        and record.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")
+                        and (record.robot_state or {}).get("phase") == "WAITING_BREAKOUT"
+                        and (record.robot_state or {}).get("execution") in (None, {})
+                        and "entry_capital_stage" not in (record.robot_state or {})):
+                    from terminal.application.robot_portfolio import stage_native_wedge_targeting
+                    if stage_native_wedge_targeting(
+                            self._store(), self._account_id, record, now_ms=self._now_ms()) is not None:
+                        advanced.append(record.candidate_id)
+                        continue  # receipt must bind the new revision
                 if self._advance_one(record):
                     advanced.append(record.candidate_id)
             except Exception as error:
