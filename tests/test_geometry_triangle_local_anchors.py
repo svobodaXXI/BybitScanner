@@ -597,76 +597,60 @@ class PythOwnerAnchorEvidenceTest(unittest.TestCase):
         self.assertEqual(evaluate_strict_wedge_wicks(upper["line"],prefix,"upper",171,cut),[])
         self.assertEqual(evaluate_strict_wedge_wicks(lower["line"],prefix,"lower",171,cut),[])
         self.assertTrue(first_wave_extension_valid(upper["line"],lower["line"],hs,ls))
-        self.assertFalse(_extension_has_outer_contour_evidence(upper,lower,hs,ls,prefix,cut))
-        direct=evaluate_candidate_pair(upper,lower,hs,ls,cut,prefix)
-        def identity(g):
-            if g is None:
-                return None
-            return dict(anchors=[g.upper_line["anchor_index"],g.upper_line["second_index"],
-                        g.lower_line["anchor_index"],g.lower_line["second_index"]],
-                        end=g.end_index,sequence=g.pair_metrics.get("anchor_sequence"),
-                        validation=g.validation,boundary=_is_boundary_structurally_valid(g))
-        full_h,full_l=find_pivots(frame.copy())
-        baseline=analyze_geometry(hs,ls,cut,prefix,_freshness_predicate)
-        full_baseline=analyze_geometry(full_h,full_l,198,frame,_freshness_predicate)
-        # Exact source: only wicks 90/91 exceed H77. No body does.
-        # This is not the existing sustained-body contour exception.
-        old_high=float(frame.high.iloc[77])
-        self.assertEqual([i for i in range(78,172) if frame.high.iloc[i]>old_high],[90,91])
-        self.assertFalse(any(max(frame.open.iloc[i],frame.close.iloc[i])>old_high
-                             for i in range(78,172)))
-        self.assertTrue(direct.validation["valid"])
-        self.assertFalse(direct.pair_metrics["anchor_sequence"]["valid"])
-        # Test-only counterfactual for this exact owner pair. Do not waive
-        # any other geometry gate or inject a candidate into the pool.
-        from unittest.mock import patch
-        def exact_pair_only(u,l,h,lows,candles,current_index):
-            if (u["line"]["anchor_index"],u["line"]["second_index"],
-                    l["line"]["anchor_index"],l["line"]["second_index"]) == (90,171,64,150):
-                return True
-            return _extension_has_outer_contour_evidence(u,l,h,lows,candles,current_index)
-        with patch("geometry.pair_metrics._extension_has_outer_contour_evidence",
-                   side_effect=exact_pair_only):
-            counterfactual=analyze_geometry(hs,ls,cut,prefix,_freshness_predicate)
-            full_counterfactual=analyze_geometry(full_h,full_l,198,frame,_freshness_predicate)
+        from geometry.pair_metrics import _confirmed_triangle_wick_extension
         from geometry import engine
         from wedge.detector import evaluate_structure_freshness
+        from unittest.mock import patch
+        self.assertTrue(_extension_has_outer_contour_evidence(upper,lower,hs,ls,prefix,cut))
+        direct=evaluate_candidate_pair(upper,lower,hs,ls,cut,prefix)
+        self.assertTrue(direct.validation["valid"])
+        self.assertTrue(direct.pair_metrics["anchor_sequence"]["valid"])
+        self.assertTrue(_is_boundary_structurally_valid(direct))
         self.assertFalse(engine._is_candidate_local(direct,cut))
         self.assertTrue(engine._is_candidate_local(direct,177))
         self.assertTrue(evaluate_structure_freshness(64,171,220.07235421166232,177)["fresh"])
         self.assertFalse(evaluate_structure_freshness(64,171,220.07235421166232,198)["fresh"])
-        # The first prefix was too short for the unchanged locality gate;
-        # the full source window was stale. Trace the actual generated pair
-        # at admissible intermediate decisions, without injecting lines or
-        # changing locality, freshness, sequence (other than the exact
-        # counterfactual contour proof), mode or ranking.
-        intermediate=[]
-        target=(90,171,64,150)
-        for k in (177,185,192):
+        skipped=[p for p in hs if 64<p["index"]<90]
+        self.assertEqual([p["index"] for p in skipped],[77])
+        self.assertTrue(_confirmed_triangle_wick_extension("upper",skipped,90,hs,prefix,171,cut))
+        # One spike alone is not evidence; nor can unconfirmed B qualify.
+        single=prefix.copy()
+        single.loc[91,"high"]=float(prefix.high.iloc[77])
+        self.assertFalse(_confirmed_triangle_wick_extension("upper",skipped,90,hs,single,171,cut))
+        self.assertFalse(_confirmed_triangle_wick_extension("upper",skipped,90,hs,prefix,171,92))
+        # Reflection proves the low-side rule without a separate threshold.
+        reflected=prefix.copy()
+        reflected["high"]=.1-prefix["low"]
+        reflected["low"]=.1-prefix["high"]
+        reflected["open"]=.1-prefix["open"]
+        reflected["close"]=.1-prefix["close"]
+        mirror=lambda ps:[dict(p,price=.1-p["price"]) for p in ps]
+        self.assertTrue(_confirmed_triangle_wick_extension("lower",mirror(skipped),90,mirror(hs),
+                                                           reflected,171,cut))
+        def identity(g):
+            if g is None:
+                return None
+            return [g.upper_line["anchor_index"],g.upper_line["second_index"],
+                    g.lower_line["anchor_index"],g.lower_line["second_index"]]
+        target=[90,171,64,150]
+        observed=[]
+        for k,expected_end in ((174,None),(177,171),(185,None),(192,180),(198,None)):
             f=frame.iloc[:k+1].copy()
             h,l=find_pivots(f.copy())
-            trace=[]
-            real_eval=engine.evaluate_candidate_pair
-            def observe(u,v,*args,**kwargs):
-                g=real_eval(u,v,*args,**kwargs)
-                if (u.get("anchor_index"),u.get("second_index"),
-                        v.get("anchor_index"),v.get("second_index"))==target:
-                    trace.append(dict(geometry=identity(g),
-                        local=engine._is_candidate_local(g,k) if g else None,
-                        fresh=engine._is_candidate_fresh(g,_freshness_predicate) if g else None,
-                        mode=g.pair_metrics.get("geometry_mode") if g else None,
-                        score=engine.rank_geometry(g) if g else None))
-                return g
-            with patch("geometry.pair_metrics._extension_has_outer_contour_evidence",
-                       side_effect=exact_pair_only), patch.object(engine,"evaluate_candidate_pair",
-                       side_effect=observe):
-                winner=engine.analyze_geometry(h,l,k,f,_freshness_predicate)
-            intermediate.append(dict(decision=k,target_evaluations=trace,winner=identity(winner)))
-        print("PYTH_OWNER_NATIVE",json.dumps(dict(
-            prefix=identity(baseline), direct=identity(direct),full=identity(full_baseline),
-            counterfactual=identity(counterfactual),full_counterfactual=identity(full_counterfactual)),
-            default=str,sort_keys=True))
-        print("PYTH_INTERMEDIATE_TRACE",json.dumps(intermediate,default=str,sort_keys=True))
+            with patch("geometry.pair_metrics._confirmed_triangle_wick_extension",return_value=False):
+                baseline=analyze_geometry(h,l,k,f,_freshness_predicate)
+            winner=analyze_geometry(h,l,k,f,_freshness_predicate)
+            self.assertNotEqual(identity(baseline),target)
+            if expected_end is None:
+                self.assertNotEqual(identity(winner),target)
+            else:
+                self.assertEqual(identity(winner),target)
+                self.assertEqual(winner.end_index,expected_end)
+                self.assertTrue(winner.pair_metrics["anchor_sequence"]["valid"])
+                self.assertTrue(engine._is_candidate_fresh(winner,_freshness_predicate))
+            observed.append(dict(decision=k,baseline=identity(baseline),winner=identity(winner),
+                                 end=winner.end_index if winner else None))
+        print("PYTH_NATIVE_WICK_EXTENSION",json.dumps(observed,sort_keys=True))
 
 
 if __name__ == "__main__":
