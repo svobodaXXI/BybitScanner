@@ -36,7 +36,7 @@ def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current
     # Compute once; neither structural nor triangle pivot lists are changed.
     frame = candles.iloc[:current_index + 1].reset_index(drop=True).copy()
     raw_highs, raw_lows = find_pivots(frame, left=PIVOT_LEFT, right=PIVOT_RIGHT,
-                                     min_change=0)
+                                     min_change=0, include_equal=True)
     local_highs = _alternation_filter(raw_highs, raw_lows)
     local_lows = _alternation_filter(raw_lows, raw_highs)
     result = []
