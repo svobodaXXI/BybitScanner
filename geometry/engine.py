@@ -621,6 +621,21 @@ def analyze_geometry(
 
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
+            plateau_support = next((c.get("strict_wedge_plateau_span_support")
+                                    for c in (upper_candidate, lower_candidate)
+                                    if isinstance(c, dict) and c.get("strict_wedge_plateau_span_support") is not None), None)
+            if plateau_support is not None:
+                # A missing raw support is not permission to combine
+                # unrelated recovery paths or waive the impulse gate.
+                if uses_recovery or short_up or short_low or any(
+                    c.get("triangle_only") or c.get("wedge_hull_support")
+                    or c.get("strict_wedge_control_contact") is not None
+                    or c.get("strict_wedge_same_swing_contact") is not None
+                    for c in (upper_candidate, lower_candidate)
+                ) or not _recovered_impulse_valid(
+                    upper_candidate["line"], lower_candidate["line"], pair_highs, pair_lows
+                ):
+                    continue
             control_contact = next((c.get("strict_wedge_control_contact")
                                     for c in (upper_candidate, lower_candidate)
                                     if isinstance(c, dict) and c.get("strict_wedge_control_contact") is not None), None)
@@ -832,6 +847,12 @@ def analyze_geometry(
             if control_contact is not None and (comparison_only or distant_apex
                     or not _is_candidate_fresh(geometry, freshness_predicate)):
                 continue
+
+            if plateau_support is not None:
+                if (comparison_only or distant_apex or mode_priority != 1
+                        or not _is_candidate_fresh(geometry, freshness_predicate)):
+                    continue
+                pair_metrics["strict_wedge_plateau_span_support"] = plateau_support
 
             (countertrend_comparisons if comparison_only else distant_apex_candidates
              if distant_apex else ranked_candidates).append(
