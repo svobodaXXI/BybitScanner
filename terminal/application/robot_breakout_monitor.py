@@ -693,6 +693,7 @@ class RobotBreakoutMonitor:
             store.save_robot_candidate_state(
                 record.candidate_id, status=record.status, robot_state=state,
                 expected_revision=record.state_revision, updated_at_ms=self._now_ms(),
+                expected_running_runtime_version=runtime.version,
             )
         except ConcurrentUpdate:
             return False

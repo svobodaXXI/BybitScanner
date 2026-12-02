@@ -3175,6 +3175,29 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(self.store.get_robot_candidate(record.candidate_id), record)
         self.assertFalse(self.monitor._wedge_observation_thread.is_alive())
 
+    def test_x2_runtime_revision_change_between_final_read_and_commit_blocks_write(self):
+        record = self._expire_x2_observation_candidate()
+        self.monitor._get_wedge_observation_candles = Mock(
+            return_value=(self._x2_observation_bar(101),),
+        )
+        observation_store = self.monitor._store()
+        real_save = observation_store.save_robot_candidate_state
+
+        def stop_before_commit(*args, **kwargs):
+            # A different SQLite connection changes the durable runtime
+            # after the observer's final read, before its writer transaction.
+            self._set_admission_state("ROBOT_RUNNING", "RECONCILIATION_REQUIRED")
+            return real_save(*args, **kwargs)
+
+        with patch.object(observation_store, "save_robot_candidate_state",
+                          side_effect=stop_before_commit) as save:
+            self.assertFalse(self.monitor._observe_one_expired_wedge())
+        save.assert_called_once()
+        self.assertEqual(self.store.get_robot_candidate(record.candidate_id), record)
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.executor.market_calls, [])
+        self.assertEqual(self.executor.protection_calls, [])
+
     def test_x2_observes_new_expiry_without_order_owner_and_recovers_after_restart(self):
         # A historical/legacy expiry is not retroactively made an observation.
         self._create_candidate("old-candidate", apex_index=100, current_index=100)

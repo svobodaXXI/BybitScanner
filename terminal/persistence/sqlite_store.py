@@ -6659,6 +6659,7 @@ class SQLiteStore:
     def save_robot_candidate_state(
         self, candidate_id: str, *, status: str, robot_state: dict[str, object],
         expected_revision: int, updated_at_ms: int,
+        expected_running_runtime_version: int | None = None,
     ) -> RobotCandidateRecord:
         self._assert_owner()
         if status not in ROBOT_CANDIDATE_STATUSES or expected_revision < 0 or updated_at_ms < 0:
@@ -6668,10 +6669,20 @@ class SQLiteStore:
                    else self._transaction())
         with context:
             current = self._connection.execute(
-                "SELECT status FROM robot_candidates WHERE candidate_id=?", (candidate_id,),
+                "SELECT status, trading_account_id FROM robot_candidates WHERE candidate_id=?", (candidate_id,),
             ).fetchone()
             if current is None:
                 raise PersistenceError("Robot candidate does not exist")
+            if expected_running_runtime_version is not None:
+                # The X2 observation read its source outside the writer
+                # transaction. Fence the observation commit against STOP,
+                # PAUSE, recovery or a new runtime revision atomically.
+                runtime = self.get_robot_runtime_state(
+                    TradingAccountId(current["trading_account_id"]),
+                )
+                if (runtime is None or runtime.version != expected_running_runtime_version
+                        or (runtime.mode, runtime.recovery_status) != ("ROBOT_RUNNING", "READY")):
+                    raise ConcurrentUpdate("Robot runtime changed during observation")
             if status not in ROBOT_CANDIDATE_TRANSITIONS[current["status"]]:
                 raise PersistenceError("Robot candidate lifecycle cannot move backwards")
             cursor = self._connection.execute(
