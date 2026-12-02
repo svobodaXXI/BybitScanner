@@ -117,7 +117,14 @@ class MainReadHandler(BaseHTTPRequestHandler):
                 self._json(404, {"ok": False, "error": "account_not_found"})
                 return
             if summary is not None:
-                summary = {**summary, "trading_enabled": bool(self.trader and self.trader.can_trade(account_id))}
+                summary = {
+                    **summary,
+                    "trading_enabled": bool(self.trader and self.trader.can_trade(account_id)),
+                    "action_reconciliation": (
+                        self.trader.reconciliation_counts(account_id)
+                        if self.trader and self.trader.enabled else None
+                    ),
+                }
             self._json(200, {"ok": True, "summary": summary})
         else:
             self._json(404, {"ok": False, "error": "not_found"})
