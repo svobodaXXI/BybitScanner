@@ -667,6 +667,11 @@ def _wedge_recent_scope(record, decision_ms):
         return None
 
 
+def wedge_recent_directions(record, *, decision_ms):
+    scope = _wedge_recent_scope(record, decision_ms)
+    return (scope[1],) if scope is not None else ()
+
+
 def recent_wedge_window(record, snapshot, cursor, *, decision_ms):
     scope = _wedge_recent_scope(record, decision_ms)
     if scope is None:

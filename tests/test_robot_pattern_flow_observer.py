@@ -912,6 +912,79 @@ class ObserverTests(unittest.TestCase):
             self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
 
+    def test_wedge_uses_same_selected_recent_lease_without_triangle_authority(self):
+        from copy import deepcopy
+        from robot_state_machine import initialize_state
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from tests.test_sustained_absorption import L200WindowTests
+        from terminal.domain.models import Symbol, TradingAccountId
+        record, original, _, recent, window, now = L200WindowTests().recent_fixture()
+        record.symbol = Symbol(record.symbol.value)
+        record.trading_account_id = TradingAccountId("paper")
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -2, "intercept": 303},
+            "lower_line": {"slope": -1, "intercept": 200},
+            "apex": {"index": 103, "price": 97, "valid_intersection": True},
+        }
+        source_ms = 1_500_000
+        record.signal_snapshot = {
+            "pattern": "Falling Wedge", "symbol": record.symbol.value,
+            "geometry": geometry, "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+        }
+        record.robot_state, _ = initialize_state({
+            "status": "APPROVED", "timeframe": "1", "signal_snapshot": record.signal_snapshot,
+        })
+        frames = deepcopy(original["book_frames"])
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        detached = {**original, "book_frames": frames}
+        snapshots = [detached]
+        ctx = _Context(detached["tape"])
+        calls, notifications = [], []
+        rest = _REST(recent, None, None)
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            subscribe_flow_only=lambda symbol: calls.append(("subscribe", symbol)) or ctx,
+            release_flow_only=lambda symbol: calls.append(("release", symbol)),
+            promote_flow_research_book=lambda context, rolling=False:
+                calls.append(("promote", context, rolling)) or True,
+            private_passive_wedge_snapshot=lambda context: snapshots[0],
+        )
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
+                                       get_candidates=lambda: (record,))
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_wedge_flow_hosts",
+                       return_value=((record, 2),)):
+                observer.bind_wedge_flow(lambda host, epoch: notifications.append((host.candidate_id, epoch)))
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
+                self.assertTrue(observer.recent_once())
+                results = observer.get_wedge_recent(record)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].pattern, "Falling Wedge")
+                self.assertEqual(results[0].absorption.direction, "LONG")
+                self.assertFalse(results[0].trading_authorized)
+                self.assertEqual(notifications, [(record.candidate_id, 2)])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                self.assertFalse(observer.pin_triangle_recent_for_entry(record))
+                self.assertIsNone(record.robot_state["breakout_index"])
+                received, last = detached["book_frames"][-1]
+                gap = {**last, "type": "delta",
+                       "data": {**last["data"], "u": last["data"]["u"] + 2,
+                                "seq": last["data"]["seq"] + 2}}
+                snapshots[0] = {**detached, "book_frames":
+                    detached["book_frames"] + ((received, gap),)}
+                self.assertEqual(observer.get_wedge_recent(record), ())
+        finally:
+            observer.stop()
+
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
         from copy import deepcopy
         from dataclasses import replace

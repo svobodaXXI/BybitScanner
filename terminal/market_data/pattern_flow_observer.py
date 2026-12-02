@@ -39,6 +39,7 @@ from terminal.market_data.passive_box_replay import (
     RECENT_BOX_MAX_AGE_MS, join_box_l200_certified_prints,
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
+    recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
 )
 from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -220,6 +221,16 @@ def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: st
 
 
 def read_triangle_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=triangle_recent_directions)
+
+
+def read_wedge_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=wedge_recent_directions)
+
+
+def _read_boundary_flow_hosts(database_path, now_ms, *, candidate_id, directions):
     """Exact approved PAPER host and READY epoch from a query-only snapshot."""
     path = Path(database_path)
     connection = sqlite3.connect(
@@ -236,7 +247,7 @@ def read_triangle_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: 
                     or runtime.recovery_status != "READY"):
                 return ()
             record = store.get_robot_candidate(candidate_id)
-            if record is None or not triangle_recent_directions(record, decision_ms=now_ms):
+            if record is None or not directions(record, decision_ms=now_ms):
                 return ()
             return ((record, runtime.version),)
     finally:
@@ -393,8 +404,9 @@ class PatternFlowObserver:
         # subscription worker or an independent trading policy.
         self._triangle_bounds = None
         self._triangle_callback = None
-        self._triangle_selected: tuple | None = None
-        self._triangle_recent: tuple | None = None
+        self._wedge_callback = None
+        self._boundary_selected: tuple | None = None
+        self._boundary_recent: tuple | None = None
         self._triangle_entry_pin: tuple | None = None
         self._last_recent_request_ms: int | None = None
 
@@ -420,9 +432,17 @@ class PatternFlowObserver:
         self._triangle_bounds = bounds_at_ms
         self._triangle_callback = callback
 
+    def bind_wedge_flow(self, callback) -> None:
+        """Bind the owner notification only; no order authority in the source."""
+        if self._started or self._capture_only or self._wedge_callback is not None:
+            raise RuntimeError("Wedge flow cannot be bound")
+        if not callable(callback):
+            raise TypeError("Wedge owner callback required")
+        self._wedge_callback = callback
+
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
-        self._triangle_selected = None
+        self._boundary_selected = None
         self._clear_box_cursor()
         self._stop_box_liquidations()
         if self._capture_only:
@@ -443,7 +463,7 @@ class PatternFlowObserver:
         release = getattr(self._hub, "release_flow_only", None)
         if subscribe is None or release is None:
             return
-        self._triangle_selected = None
+        self._boundary_selected = None
         allowed = {
             "Falling Wedge", "Rising Wedge", "L-shape", "MIRROR",
             "IKIGAI_BOX",
@@ -576,10 +596,10 @@ class PatternFlowObserver:
                             # Optional L2 failure must not block trading flow.
                             pass
                 if not self._capture_only:
-                    if chosen.signal_snapshot.get("pattern") == "Triangle Compression":
+                    if self._boundary_scope(chosen, self._clock()):
                         self._stop_box_liquidations()
-                        self._triangle_selected = self._observe_selected_triangle(chosen, context)
-                        return self._triangle_selected
+                        self._boundary_selected = self._observe_selected_boundary(chosen, context)
+                        return self._boundary_selected
                     selected = self._observe_selected_box(chosen, context)
                     if selected is None:
                         self._stop_box_liquidations()
@@ -721,37 +741,56 @@ class PatternFlowObserver:
         return (record.candidate_id, record.state_revision, record.snapshot_sha256,
                 record.updated_at_ms) == key[:4]
 
-    def _observe_selected_triangle(self, chosen, context):
-        if not self._triangle_scope(chosen, self._clock()):
+    def _boundary_scope(self, record, now):
+        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            return self._triangle_scope(record, now)
+        if self._wedge_callback is not None:
+            return wedge_recent_directions(record, decision_ms=now)
+        return ()
+
+    def _boundary_bounds(self, record, stamp):
+        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            return self._triangle_bounds(record, stamp)
+        from robot_state_machine import wedge_flow_bounds
+        return wedge_flow_bounds(record, stamp)
+
+    @staticmethod
+    def _boundary_reader(record):
+        return (read_triangle_flow_hosts if record.signal_snapshot.get("pattern")
+                == "Triangle Compression" else read_wedge_flow_hosts)
+
+    def _observe_selected_boundary(self, chosen, context):
+        if not self._boundary_scope(chosen, self._clock()):
             return None
         try:
-            for host, epoch in read_triangle_flow_hosts(
+            for host, epoch in self._boundary_reader(chosen)(
                     self._db_path, self._clock(), candidate_id=chosen.candidate_id):
                 key = (chosen.candidate_id, chosen.state_revision,
                        chosen.snapshot_sha256, chosen.updated_at_ms)
                 if (host.symbol == chosen.symbol and self._same_recent_host(host, key)
-                        and self._triangle_scope(host, self._clock())
+                        and self._boundary_scope(host, self._clock())
                         and self._hub.promote_flow_research_book(context, rolling=True)):
                     return host, epoch, context
         except Exception:
             return None
         return None
 
-    def _current_triangle_host(self, key):
-        for host, epoch in read_triangle_flow_hosts(
+    def _current_boundary_host(self, key, selected):
+        for host, epoch in self._boundary_reader(selected)(
                 self._db_path, self._clock(), candidate_id=key[0]):
-            if (self._same_recent_host(host, key) and epoch == key[4]
-                    and self._triangle_scope(host, self._clock())):
+            if (host.signal_snapshot.get("pattern") == selected.signal_snapshot.get("pattern")
+                    and self._same_recent_host(host, key) and epoch == key[4]
+                    and self._boundary_scope(host, self._clock())):
                 return host, epoch
         return None
 
     def _clear_box_cursor(self) -> None:
-        # A single cursor follows the chosen Box OR Triangle lease.
+        # A single cursor follows the chosen Box or boundary-flow lease.
         self._box_cursor = None
         with self._lock:
             self._box_l200 = None
             self._box_recent = None
-            self._triangle_recent = None
+            self._boundary_recent = None
 
     def _advance_box_cursor(self, selected, detached, *, decision: int) -> L200BookCursor | None:
         """Observer-thread checkpoint; raw ingress remains a bounded deque."""
@@ -915,11 +954,16 @@ class PatternFlowObserver:
                 and any(row is witness for row in snapshot["book_frames"])
                 and PatternFlowObserver._window_prints(snapshot, start, end) == prints)
 
-    def _recent_triangle_once(self) -> bool:
-        """One exact overlap request for the already selected Triangle lease."""
+    def _recent_boundary_once(self) -> bool:
+        """One exact overlap request for the already selected boundary lease."""
         cached = self._box_cursor
-        if (cached is None or self._triangle_selected is None
-                or self._triangle_callback is None or self._stop.is_set()):
+        selected = self._boundary_selected
+        if cached is None or selected is None or self._stop.is_set():
+            return False
+        chosen, _, _ = selected
+        triangle = chosen.signal_snapshot.get("pattern") == "Triangle Compression"
+        callback = self._triangle_callback if triangle else self._wedge_callback
+        if callback is None:
             return False
         key, context, _ = cached
         try:
@@ -927,7 +971,7 @@ class PatternFlowObserver:
             if (self._last_recent_request_ms is not None
                     and now - self._last_recent_request_ms < 8_000):
                 return False
-            host_and_epoch = self._current_triangle_host(key)
+            host_and_epoch = self._current_boundary_host(key, chosen)
             if host_and_epoch is None:
                 self._clear_box_cursor()
                 return False
@@ -937,11 +981,15 @@ class PatternFlowObserver:
             cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
             if cursor is None:
                 return False
-            directions = self._triangle_scope(host, self._clock())
+            directions = self._boundary_scope(host, self._clock())
             if not directions:
                 return False
-            window = recent_triangle_window(
-                host, detached, cursor, direction=directions[0], decision_ms=self._clock())
+            window = (
+                recent_triangle_window(host, detached, cursor, direction=directions[0],
+                                       decision_ms=self._clock())
+                if triangle else recent_wedge_window(
+                    host, detached, cursor, decision_ms=self._clock())
+            )
             if window is None:
                 return False
             start, end = window
@@ -952,15 +1000,20 @@ class PatternFlowObserver:
                 "category": "linear", "symbol": host.symbol.value, "limit": 1000,
             })
             decision = self._clock()
-            results = tuple(result for direction in directions
-                            if (result := join_triangle_recent_prints(
-                                host, detached, cursor, recent, direction=direction,
-                                window=window, decision_ms=decision,
-                                bounds_at_ms=lambda stamp: self._triangle_bounds(host, stamp),
-                            )) is not None and result.boundary_crossing is not None)
+            if triangle:
+                joined = tuple(join_triangle_recent_prints(
+                    host, detached, cursor, recent, direction=direction,
+                    window=window, decision_ms=decision,
+                    bounds_at_ms=lambda stamp: self._triangle_bounds(host, stamp),
+                ) for direction in directions)
+            else:
+                joined = (join_wedge_recent_prints(
+                    host, detached, cursor, recent, window=window, decision_ms=decision),)
+            results = tuple(result for result in joined
+                            if result is not None and result.boundary_crossing is not None)
             if not results or self._stop.is_set():
                 return False
-            if (self._current_triangle_host(key) is None
+            if (self._current_boundary_host(key, chosen) is None
                     or not self._recent_source_matches(
                         self._hub.private_passive_wedge_snapshot(context),
                         generation=cursor.generation, epoch=epoch, acks=acks, witness=witness,
@@ -972,27 +1025,27 @@ class PatternFlowObserver:
             with self._lock:
                 if self._stop.is_set():
                     return False
-                self._triangle_recent = (results, context, key[:5], epoch, acks, witness, prints)
+                self._boundary_recent = (results, context, key[:5], epoch, acks, witness, prints)
             # Notify only while the same exact receipt is still usable.
-            if not self.get_triangle_recent(host):
+            if not self._get_boundary_recent(host):
                 return False
             try:
-                self._triangle_callback(host, ready_epoch)
+                callback(host, ready_epoch)
             except Exception as error:
-                LOGGER.warning("Triangle flow owner unavailable: %s", type(error).__name__)
+                LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)
             return True
         except Exception as error:
-            LOGGER.debug("Triangle recent source unavailable: %s", type(error).__name__)
+            LOGGER.debug("Boundary recent source unavailable: %s", type(error).__name__)
             return False
 
-    def _triangle_receipts_current(self, record, cached) -> tuple:
+    def _boundary_receipts_current(self, record, cached) -> tuple:
         """Check original host and native live tail on one retained lease."""
         if cached is None or self._stop.is_set():
             return ()
         results, context, key, epoch, acks, witness, prints = cached
         try:
             now = self._clock()
-            directions = self._triangle_scope(record, now)
+            directions = self._boundary_scope(record, now)
             if not directions or not self._same_recent_host(record, key):
                 return ()
             current = self._hub.private_passive_wedge_snapshot(context)
@@ -1001,6 +1054,7 @@ class PatternFlowObserver:
                 direction = result.absorption.direction
                 if (result.candidate_id != record.candidate_id
                         or result.symbol != record.symbol.value
+                        or result.pattern != record.signal_snapshot.get("pattern")
                         or direction not in directions
                         or not result.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS
                         or not self._recent_source_matches(
@@ -1015,7 +1069,7 @@ class PatternFlowObserver:
                 for p in current["tape"]["prints"]:
                     if p.timestamp_ms < result.end_ms:
                         continue
-                    lower, upper = self._triangle_bounds(record, p.timestamp_ms)
+                    lower, upper = self._boundary_bounds(record, p.timestamp_ms)
                     if (not p.timestamp_ms <= p.received_at_ms <= now
                             or not isinstance(lower, Decimal) or not isinstance(upper, Decimal)
                             or not lower.is_finite() or not upper.is_finite()
@@ -1029,11 +1083,28 @@ class PatternFlowObserver:
         except Exception:
             return ()
 
-    def get_triangle_recent(self, record) -> tuple:
-        """Live exact-host receipt, with no REST, DB writes or order authority."""
+    def _get_boundary_recent(self, record) -> tuple:
         with self._lock:
-            cached = self._triangle_recent
-        return self._triangle_receipts_current(record, cached)
+            cached = self._boundary_recent
+        return self._boundary_receipts_current(record, cached)
+
+    def get_wedge_recent(self, record) -> tuple:
+        """Live Wedge receipt; no REST, DB writes or order authority."""
+        if record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge"):
+            return ()
+        return self._get_boundary_recent(record)
+
+    def _triangle_receipts_current(self, record, cached) -> tuple:
+        # Keep the existing Triangle execution pin family-specific.
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return ()
+        return self._boundary_receipts_current(record, cached)
+
+    def get_triangle_recent(self, record) -> tuple:
+        """Live exact-host Triangle receipt, with no REST, DB writes or order authority."""
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return ()
+        return self._get_boundary_recent(record)
 
     def pin_triangle_recent_for_entry(self, record) -> bool:
         """Retain one original directional wave through protected promotion.
@@ -1042,7 +1113,7 @@ class PatternFlowObserver:
         existing pin cannot create another order or extend the wave deadline.
         """
         with self._lock:
-            cached = self._triangle_recent
+            cached = self._boundary_recent
             if self._triangle_entry_pin is not None or self._box_entry_pin is not None:
                 return False
         results = self._triangle_receipts_current(record, cached)
@@ -1161,8 +1232,8 @@ class PatternFlowObserver:
         The existing eight-second observer loop is the only caller. Reuse the
         existing recent-trade request cadence fence; never queue catch-up reads.
         """
-        if self._triangle_selected is not None:
-            return self._recent_triangle_once()
+        if self._boundary_selected is not None:
+            return self._recent_boundary_once()
         if self._capture_only or self._box_capture_path is None or self._stop.is_set():
             return False
         cached = self._box_cursor
@@ -2042,7 +2113,7 @@ class PatternFlowObserver:
 
         candidates = tuple(self._get_candidates())
         selected = self._sync_flow_probe(candidates)
-        selected_box = selected if self._triangle_selected is None else None
+        selected_box = selected if self._boundary_selected is None else None
         # Keep the cursor warm even when the once-per-M1 REST attempt has
         # already happened. No added REST requests or owner-thread work.
         if selected is not None:
