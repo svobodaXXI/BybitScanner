@@ -285,7 +285,12 @@ class ShadowObserverTests(unittest.TestCase):
                 self.assertIsNone(result.candidate.robot_state.get("execution"))
                 self.assertIsNone(db.store.get_robot_reentry_attempt_index(ACCOUNT, "tri-stage"))
                 self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, Symbol("ONGUSDT")), ())
-                self.assertEqual(collect_portfolio_facts(db.store, ACCOUNT)["occupied_ro"], 1)
+                facts = collect_portfolio_facts(db.store, ACCOUNT)
+                self.assertTrue(facts["available"])
+                self.assertEqual(facts["occupied_ro"], 0)
+                self.assertEqual(facts["targeting_ideas"][0]["candidate_id"], "tri-stage")
+                self.assertIn("ONGUSDT", facts["owned_symbols"])
+                self.assertEqual(result.facts.portfolio_facts["new_reserve_ro"], 0)
 
                 # Ordinary durable recovery must not request or replay candles
                 # for this directionless, never-executed targeting host.
