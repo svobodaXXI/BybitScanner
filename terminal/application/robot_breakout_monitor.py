@@ -725,8 +725,9 @@ class RobotBreakoutMonitor:
             phase = record.robot_state.get("phase")
             execution = record.robot_state.get("execution") or {}
 
-            if record.signal_snapshot.get("pattern") == "Triangle Compression":
-                if phase == "TRIANGLE_IMPULSE_ENTRY":
+            if (record.signal_snapshot.get("pattern") == "Triangle Compression"
+                    or phase == "WEDGE_IMPULSE_ENTRY"):
+                if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY"):
                     try:
                         if self._advance_owned_triangle_impulse(record, fill_only=True):
                             advanced.append(record.candidate_id)
@@ -1238,6 +1239,8 @@ class RobotBreakoutMonitor:
         return True
 
     def _advance_one(self, record: RobotCandidateRecord) -> bool:
+        if (record.robot_state or {}).get("phase") == "WEDGE_IMPULSE_ENTRY":
+            return self._advance_owned_triangle_impulse(record)
         if record.signal_snapshot.get("pattern") == "Triangle Compression":
             if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
                 return self._advance_owned_triangle_impulse(record)
@@ -1914,19 +1917,23 @@ class RobotBreakoutMonitor:
         Do not reprice, resend, refresh Admission or require a closed candle.
         The ordered matcher independently checks the original wave.
         """
-        from terminal.application.triangle_impulse_entry import triangle_owned_order_identity_valid
+        from terminal.application.triangle_impulse_entry import (
+            triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
+        )
 
+        wedge = (record.robot_state or {}).get("phase") == "WEDGE_IMPULSE_ENTRY"
+        identity_valid = wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid
         execution = dict((record.robot_state or {}).get("execution") or {})
         if self._hold_unproven_emergency_close(record, execution):
             return False
         store = self._store()
         try:
-            intent = execution["triangle_impulse_intent"]
+            intent = execution["wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             order = store.get_robot_paper_limit_by_create_action(
                 self._account_id, record.symbol, intent["client_action_id"])
         except (AttributeError, KeyError, TypeError, ValueError):
             order = None
-        if order is None or not triangle_owned_order_identity_valid(record, order):
+        if order is None or not identity_valid(record, order):
             self._escalate_reconciliation("ROBOT_TRIANGLE_ENTRY_OWNERSHIP_UNPROVEN")
             return False
         if fill_only and order.filled_quantity == 0:
@@ -1948,7 +1955,7 @@ class RobotBreakoutMonitor:
                 self._account_id, record.symbol, intent["client_action_id"])
             if (getattr(result, "status", None) != CommandResultStatus.COMPLETED
                     or order is None or order.status not in INACTIVE_LIMIT_STATUSES
-                    or not triangle_owned_order_identity_valid(record, order)):
+                    or not identity_valid(record, order)):
                 self._escalate_reconciliation("ROBOT_TRIANGLE_ENTRY_CANCEL_UNPROVEN")
                 return False
         fresh = store.get_robot_candidate(record.candidate_id)
@@ -1962,7 +1969,7 @@ class RobotBreakoutMonitor:
                 or self._pre_entry_block_reason(fresh, allowed_limit_order_id=order.order_id.value) is not None):
             self._escalate_reconciliation("ROBOT_TRIANGLE_UNFILLED_FLAT_UNPROVEN")
             return False
-        self._invalidate_pre_entry_candidate(fresh, reason="TRIANGLE_IMPULSE_ENTRY_TERMINAL_UNFILLED")
+        self._invalidate_pre_entry_candidate(fresh, reason=("WEDGE_IMPULSE_ENTRY_TERMINAL_UNFILLED" if wedge else "TRIANGLE_IMPULSE_ENTRY_TERMINAL_UNFILLED"))
         return True
 
     def _advance_owned_box_impulse(self, record: RobotCandidateRecord) -> bool:
@@ -3280,12 +3287,22 @@ class RobotBreakoutMonitor:
                     if execution.get("stop_price")
                     else None
                 )
+                wedge_intent = None
+                if execution.get("entry_mode") == robot_entry_limit.WEDGE_IMPULSE_LIMIT_MODE:
+                    wedge_intent = execution["wedge_impulse_intent"]
+                    if tick_size != Decimal(wedge_intent["tick_size"]):
+                        raise robot_protection.RobotProtectionError("Wedge instrument tick changed")
+                    existing_stop = robot_protection.tighten_stop(
+                        direction, existing_stop=existing_stop,
+                        proposed_stop=Decimal(wedge_intent["stop_price"]))
                 plan = robot_protection.build_protection_plan(
                     payload, record.robot_state,
                     average_entry=average_entry, structural_extreme=structural_extreme,
                     tick_size=tick_size, frozen_signal_reference_price=reference_price,
                     frozen_scanner_target_price=target_price, existing_stop=existing_stop,
                 )
+                if wedge_intent is not None and plan.take_price != Decimal(wedge_intent["take_price"]):
+                    raise robot_protection.RobotProtectionError("Wedge frozen TAKE changed")
         except Exception as error:
             self._fail_closed_unprotected_fill(
                 record, error, entry_path=entry_path, entry_evidence=entry_evidence,
@@ -3909,7 +3926,8 @@ class RobotBreakoutMonitor:
         if fresh is None or fresh.status not in {"APPROVED", "OPEN"} or fresh.robot_state is None:
             return record
         current = dict(fresh.robot_state.get("execution") or {})
-        if current.get("entry_mode") == robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
+        if current.get("entry_mode") in (
+                robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE, robot_entry_limit.WEDGE_IMPULSE_LIMIT_MODE):
             return fresh  # A new READY epoch cannot renew the original impulse.
         if execution is not None:
             execution["entry_admission_version"] = state.version

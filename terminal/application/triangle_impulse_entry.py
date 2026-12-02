@@ -174,20 +174,32 @@ def _commit_boundary_impulse_entry(
         return None
 
 
+def wedge_owned_order_identity_valid(record, order) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=True)
+
+
 def triangle_owned_order_identity_valid(record, order) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=False)
+
+
+def _boundary_owned_order_identity_valid(record, order, *, wedge) -> bool:
     """Durable identity, independent of whether the source is still live.
 
     Required for cancellation and protection even after restart/expiry.
     """
     try:
         execution = record.robot_state["execution"]
-        intent = execution["triangle_impulse_intent"]
+        intent = execution["wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+        mode = WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
-            and record.signal_snapshot["pattern"] == "Triangle Compression"
-            and record.robot_state["phase"] == TRIANGLE_IMPULSE_ENTRY_PHASE
-            and execution["entry_mode"] == TRIANGLE_IMPULSE_LIMIT_MODE
-            and intent["version"] == TRIANGLE_IMPULSE_LIMIT_MODE
+            and record.signal_snapshot["pattern"] in (
+                ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+            and (not wedge or record.robot_state["direction"] ==
+                 {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
+            and record.robot_state["phase"] == (WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE)
+            and execution["entry_mode"] == mode
+            and intent["version"] == mode
             and intent["candidate_id"] == record.candidate_id
             and intent["snapshot_sha256"] == record.snapshot_sha256
             and intent["symbol"] == record.symbol.value
@@ -206,13 +218,23 @@ def triangle_owned_order_identity_valid(record, order) -> bool:
         return False
 
 
+def wedge_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    return _boundary_impulse_entry_window_valid(
+        record, order, ready_version=ready_version, event_ms=event_ms, now_ms=now_ms, wedge=True)
+
+
 def triangle_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    return _boundary_impulse_entry_window_valid(
+        record, order, ready_version=ready_version, event_ms=event_ms, now_ms=now_ms, wedge=False)
+
+
+def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge):
     """No new epoch, partial fill or expired wave may authorize another fill."""
     try:
-        if not triangle_owned_order_identity_valid(record, order):
+        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge):
             return False
         execution = record.robot_state["execution"]
-        intent = execution["triangle_impulse_intent"]
+        intent = execution["wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         decision, expires = intent["decision_ms"], intent["expires_at_ms"]
         return (

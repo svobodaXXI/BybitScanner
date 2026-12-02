@@ -2681,9 +2681,11 @@ class PaperRuntime:
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
             stamp = execution.get("entry_admission_version")
-            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
-                if (candidate.status == "APPROVED" and phase == "TRIANGLE_IMPULSE_ENTRY"
-                        and execution.get("entry_mode") == "TRIANGLE_IMPULSE_LIMIT_V1"):
+            if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
+                    or phase == "WEDGE_IMPULSE_ENTRY"):
+                if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
+                        ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
+                        ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"))):
                     order_id = execution.get("limit_order_id")
                     if isinstance(order_id, str) and order_id:
                         linked[order_id] = stamp
@@ -2785,8 +2787,14 @@ class PaperRuntime:
             execution = candidate_state.get("execution") or {}
             if not isinstance(execution, Mapping):
                 continue
-            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
-                from terminal.application.triangle_impulse_entry import triangle_impulse_entry_window_valid
+            if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
+                    or candidate_state.get("phase") == "WEDGE_IMPULSE_ENTRY"
+                    or execution.get("entry_mode") == "WEDGE_IMPULSE_LIMIT_V1"):
+                from terminal.application.triangle_impulse_entry import (
+                    triangle_impulse_entry_window_valid, wedge_impulse_entry_window_valid,
+                )
+                wedge = execution.get("entry_mode") == "WEDGE_IMPULSE_LIMIT_V1"
+                window_valid = wedge_impulse_entry_window_valid if wedge else triangle_impulse_entry_window_valid
                 order_id = execution.get("limit_order_id")
                 order = active_by_id.get(order_id)
                 if order is not None:
@@ -2794,19 +2802,19 @@ class PaperRuntime:
                     coverage = getattr(self, "_box_impulse_coverage_ready", None)
                     now = int(time.time() * 1000)
                     try:
-                        intent = execution["triangle_impulse_intent"]
+                        intent = execution["wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
                         owned = self.store.get_robot_paper_limit_by_create_action(
                             self._paper_account_id, symbol, intent["client_action_id"])
                         valid = (
                             ready and owned == order
                             and robot_entries.get(order_id) == (symbol, state.version)
-                            and triangle_impulse_entry_window_valid(
+                            and window_valid(
                                 candidate, order, ready_version=state.version,
                                 event_ms=event_received_at_ms, now_ms=now)
                             and callable(coverage) and coverage(symbol.value) is True
                             and self._shadow_protection_health() is True
                             and observer is not None
-                            and observer.triangle_impulse_event_valid(
+                            and (observer.wedge_impulse_event_valid if wedge else observer.triangle_impulse_event_valid)(
                                 candidate, event_book, ready_version=state.version, now_ms=now)
                         )
                     except Exception:
@@ -2924,9 +2932,11 @@ class PaperRuntime:
                     continue
                 execution = candidate.robot_state.get("execution") or {}
                 phase = candidate.robot_state.get("phase")
-                if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
-                    if (candidate.status == "APPROVED" and phase == "TRIANGLE_IMPULSE_ENTRY"
-                            and execution.get("entry_mode") == "TRIANGLE_IMPULSE_LIMIT_V1"):
+                if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
+                        or phase == "WEDGE_IMPULSE_ENTRY"):
+                    if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
+                            ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
+                            ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"))):
                         order_id = execution.get("limit_order_id")
                         if isinstance(order_id, str) and order_id:
                             owned_limit_ids.add(order_id)
@@ -3565,9 +3575,8 @@ class PaperRuntime:
         match_event_id: str,
         context_provider: "PaperCommandContextProvider",
     ) -> int:
-        if any(c.signal_snapshot.get("pattern") == "Triangle Compression"
-               and c.status in {"APPROVED", "OPEN"}
-               and (c.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY"
+        if any(c.status in {"APPROVED", "OPEN"}
+               and (c.robot_state or {}).get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY")
                for c in self.store.load_active_robot_candidates_for_symbol(self._paper_account_id, symbol)):
             # Use only the ordered Robot event pipeline, never the older
             # generic matcher/protection close for an owned Triangle.
@@ -3792,8 +3801,10 @@ class PaperRuntime:
             execution = candidate.robot_state.get("execution") or {}
             # This lightweight projection deliberately has no signal_snapshot.
             # Keep coverage for the durable Triangle entry phase and mode.
-            if phase == "TRIANGLE_IMPULSE_ENTRY":
-                if execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1":
+            if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY"):
+                if (phase, execution.get("entry_mode")) not in (
+                        ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
+                        ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1")):
                     continue
                 order_ids = (execution.get("limit_order_id"),)
             elif phase == "RETEST_DETECTED" or (

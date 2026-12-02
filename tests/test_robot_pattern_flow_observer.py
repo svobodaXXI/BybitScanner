@@ -1315,7 +1315,7 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=True)
 
     def _native_boundary_entry(self, *, wedge):
-        """Actual owner, SQLite risk/guard and LIMIT; Triangle also fills/closes."""
+        """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
         from scanner_geometry_cursor import (
@@ -1484,18 +1484,17 @@ class ObserverTests(unittest.TestCase):
                     tampered.robot_state["execution"]["wedge_impulse_intent"]["stop_price"] = "99"
                     self.assertFalse(observer.wedge_impulse_source_current(
                         tampered, ready_version=started.version))
-                    return
-                self.assertEqual(len(observer.get_triangle_recent(record)), 1)
-                self.assertTrue(observer.pin_triangle_recent_for_entry(record))
-                self.assertEqual(triangle_flow_bounds(record, window[0]),
-                                 (Decimal("99"), Decimal("101")))
-                # Native PreTradeGuard and durable LIMIT creation; no mocked
-                # create_entry, account limit, risk reservation or fill finalizer.
-                committed = runtime.call(lambda owner: owner._robot_commit_triangle_impulse_entry(
-                    record, started.version, ({}, 5000), instrument))
-                self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                else:
+                    self.assertEqual(len(observer.get_triangle_recent(record)), 1)
+                    self.assertTrue(observer.pin_triangle_recent_for_entry(record))
+                    self.assertEqual(triangle_flow_bounds(record, window[0]),
+                                     (Decimal("99"), Decimal("101")))
+                    committed = runtime.call(lambda owner: owner._robot_commit_triangle_impulse_entry(
+                        record, started.version, ({}, 5000), instrument))
+                    self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                 order_id = committed.robot_state["execution"]["limit_order_id"]
-                self.assertEqual(committed.robot_state["phase"], "TRIANGLE_IMPULSE_ENTRY")
+                self.assertEqual(committed.robot_state["phase"],
+                                 "WEDGE_IMPULSE_ENTRY" if wedge else "TRIANGLE_IMPULSE_ENTRY")
                 self.assertIsNone(committed.robot_state["breakout_index"])
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
                                  {symbol.value: "ENTRY_PENDING"})
