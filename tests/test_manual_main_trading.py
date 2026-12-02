@@ -123,6 +123,38 @@ def test_market_ack_uses_real_symbol_lot_and_no_duplicate_execution(setup):
         trader.submit("market", {**MARKET, "side": "Sell"})
 
 
+@pytest.mark.parametrize("operation", ["market", "limit"])
+def test_main_transport_allows_first_attempt_but_no_retry(tmp_path, operation):
+    # Pybit 5.17.0 _submit_request initializes its attempt budget from
+    # max_retries, then sends only inside while retries_attempted > 0.
+    # A fake that ignores this option would hide the zero-attempt regression.
+    ledger = ManualMainTradeLedger(tmp_path / "actions.sqlite3")
+    api = FakeBybit()
+    options = []
+
+    def factory(**kwargs):
+        options.append(kwargs)
+        if kwargs["max_retries"] != 1 or kwargs["force_retry"] is not False:
+            raise ValueError("invalid_single_attempt_budget")
+        return api
+
+    try:
+        trader = ManualMainTrader(FakeAccounts(), ledger, enabled=True,
+                                  http_factory=factory)
+        payload = MARKET if operation == "market" else {
+            **MARKET, "limit_price": "99",
+        }
+        result = trader.submit(operation, payload)
+        assert result["status"] == "accepted_pending"
+        assert len(options) == 1
+        assert len(api.calls) == 1
+        assert trader.submit(operation, payload) == result
+        assert len(options) == 1
+        assert len(api.calls) == 1
+    finally:
+        ledger.close()
+
+
 def test_exchange_timeout_is_fenced_without_retry_across_restart(tmp_path):
     path = tmp_path / "actions.sqlite3"
     accounts = FakeAccounts()
