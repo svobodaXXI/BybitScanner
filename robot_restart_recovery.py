@@ -109,6 +109,32 @@ def reconcile_restart(
                 )
             )
             continue
+        if (snapshot.get("pattern") == "Triangle Compression"
+                and state.get("phase") == "TRIANGLE_IMPULSE_ENTRY"):
+            # Preserve ownership even beyond apex. Live flow cannot survive a
+            # process restart; the native matcher rejects the old READY epoch,
+            # and the owner cancels or finalizes the exact existing order.
+            execution = state.get("execution") or {}
+            intent = execution.get("triangle_impulse_intent") if isinstance(execution, Mapping) else None
+            if (not isinstance(intent, Mapping)
+                    or execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1"
+                    or intent.get("version") != "TRIANGLE_IMPULSE_LIMIT_V1"
+                    or intent.get("candidate_id") != candidate_id
+                    or intent.get("direction") not in {"LONG", "SHORT"}
+                    or intent.get("direction") != state.get("direction")
+                    or not isinstance(intent.get("order_id"), str)
+                    or not intent["order_id"]
+                    or intent["order_id"] != execution.get("limit_order_id")
+                    or not isinstance(intent.get("client_action_id"), str)
+                    or not intent["client_action_id"]
+                    or type(intent.get("entry_admission_version")) is not int
+                    or intent["entry_admission_version"] != execution.get("entry_admission_version")):
+                raise RobotRestartError("Triangle pending entry ownership is unproven")
+            decisions.append(RestartDecision(
+                RESUME_WAITING, candidate_id=candidate_id,
+                reason="TRIANGLE_IMPULSE_ENTRY_RETAINED_FOR_OWNER", state=state,
+            ))
+            continue
         if robot_l_shape.is_l_shape_snapshot(snapshot):
             robot_l_shape.frozen_terms(snapshot)
             if state.get("phase") not in {

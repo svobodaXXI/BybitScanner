@@ -304,12 +304,12 @@ class L200WindowTests(unittest.TestCase):
             closed_at_ms=close, decision_ms=close + 5000, cursor=cursor,
         ))
 
-    def recent_fixture(self):
+    def recent_fixture(self, *, day_offset=0):
         from terminal.market_data.impulse_observation import ObservedPrint
         record, _, _, _, _, _, _ = self.joined_fixture()
         args = self.fixture()
         # Entire 20s interval ends inside a still-open M1.
-        shift = 1_820_000
+        shift = 1_820_000 + day_offset
         record.approved_at_ms = record.updated_at_ms = args["known"] + shift
         frames = tuple((received + shift, {
             **frame, "cts": frame["cts"] + shift, "ts": frame["ts"] + shift,
@@ -359,6 +359,143 @@ class L200WindowTests(unittest.TestCase):
         self.assertTrue(result.print_transition.buy_wave_accelerating)
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
+
+    def test_triangle_recent_join_uses_same_source_before_m1_breakout(self):
+        from robot_state_machine import STATE_VERSION
+        from terminal.market_data.passive_box_replay import (
+            recent_triangle_window, join_triangle_recent_prints,
+        )
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        box = join_box_recent_prints(record, snapshot, cursor, recent,
+                                     window=window, decision_ms=now)
+        self.assertIsNotNone(box)
+        record.signal_snapshot = {"pattern": "Triangle Compression",
+                                  "symbol": record.symbol.value}
+        record.robot_state = {"pattern": "Triangle Compression",
+                              "phase": "WAITING_BREAKOUT", "direction": None,
+                              "state_version": STATE_VERSION}
+        self.assertNotEqual(window[1] % 60_000, 0)
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                self.assertEqual(recent_triangle_window(
+                    record, snapshot, cursor, direction=direction, decision_ms=now,
+                ), window)
+                result = join_triangle_recent_prints(
+                    record, snapshot, cursor, recent, direction=direction,
+                    window=window, decision_ms=now,
+                )
+                self.assertIsNotNone(result)
+                self.assertEqual(result.candidate_id, record.candidate_id)
+                self.assertEqual(result.state_revision, record.state_revision)
+                self.assertEqual(result.snapshot_sha256, record.snapshot_sha256)
+                self.assertEqual(result.pattern, "Triangle Compression")
+                self.assertEqual(result.absorption.direction, direction)
+                self.assertEqual(result.book_epoch, cursor.epoch)
+                self.assertEqual(result.print_facts_sha256, box.print_facts_sha256)
+                self.assertEqual(result.print_transition, box.print_transition)
+                self.assertFalse(result.source_complete)
+                self.assertFalse(result.trading_authorized)
+                if direction == "LONG":
+                    self.assertEqual(result.absorption, box.absorption.observation)
+        self.assertIsNone(record.robot_state["direction"])
+
+    def test_triangle_boundary_crossing_needs_directional_print_and_later_book(self):
+        from robot_state_machine import STATE_VERSION
+        from terminal.market_data.passive_box_replay import join_triangle_recent_prints
+        from copy import deepcopy
+        record, snapshot, _, recent, window, now = self.recent_fixture()
+        record.signal_snapshot = {"pattern": "Triangle Compression",
+                                  "symbol": record.symbol.value}
+        record.robot_state = {"pattern": "Triangle Compression",
+                              "phase": "WAITING_BREAKOUT", "direction": None,
+                              "state_version": STATE_VERSION}
+
+        def join(source, response, direction, bounds):
+            cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+            self.assertTrue(cursor.advance(source["book_frames"], decision=now))
+            result = join_triangle_recent_prints(
+                record, source, cursor, response, direction=direction,
+                window=window, decision_ms=now, bounds_at_ms=bounds,
+            )
+            self.assertIsNotNone(result)
+            return result.boundary_crossing
+
+        bounds = lambda _: (D("99"), D("101"))
+        self.assertIsNone(join(snapshot, recent, "LONG", bounds))
+        frames = deepcopy(snapshot["book_frames"])
+        # First new bid above 101 follows the directional buy print at 18.5s.
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        source = {**snapshot, "book_frames": frames}
+        crossing = join(source, recent, "LONG", bounds)
+        self.assertIsNotNone(crossing)
+        self.assertEqual(crossing.boundary_at_end, D("101"))
+        self.assertEqual(crossing.best_bid, D("101.5"))
+        self.assertTrue(crossing.wave_accelerating)
+        self.assertEqual(crossing.directional_outside_prints, 1)
+        self.assertLess(crossing.inside_print_at_ms, crossing.outside_print_at_ms)
+        self.assertLess(crossing.last_outside_print_at_ms, crossing.book_event_at_ms)
+        self.assertIsNone(join(source, recent, "LONG", lambda _: None))
+        self.assertIsNone(join(source, recent, "LONG",
+                               lambda _: (D("90"), D("99"))))
+        self.assertIsNone(join(source, recent, "LONG",
+                               lambda stamp: bounds(stamp) if stamp < window[1]
+                               else (D("99"), D("101.75"))))
+
+        # Mirror every actual source fact; no alternate short-side logic.
+        def mirror_price(price):
+            return str(D("202") - D(price))
+
+        mirrored_frames = []
+        for stamp, frame in frames:
+            data = frame["data"]
+            mirrored_frames.append((stamp, {**frame, "data": {
+                **data,
+                "b": [[mirror_price(price), qty] for price, qty in data["a"]],
+                "a": [[mirror_price(price), qty] for price, qty in data["b"]],
+            }}))
+        prints = tuple(replace(p, price=D(mirror_price(p.price)),
+                               side="Sell" if p.side == "Buy" else "Buy")
+                       for p in snapshot["tape"]["prints"])
+        mirrored = {**snapshot, "book_frames": tuple(mirrored_frames),
+                    "tape": {**snapshot["tape"], "prints": prints}}
+        mirrored_response = deepcopy(recent)
+        for row in mirrored_response["result"]["list"]:
+            row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
+            row["price"] = mirror_price(row["price"])
+        short = join(mirrored, mirrored_response, "SHORT",
+                     lambda _: (D("101"), D("103")))
+        self.assertIsNotNone(short)
+        self.assertEqual(short.best_ask, D("100.5"))
+        self.assertEqual(short.outside_print_at_ms, crossing.outside_print_at_ms)
+        self.assertTrue(short.wave_accelerating)
+
+    def test_triangle_recent_join_rejects_unproven_scope_or_source(self):
+        from robot_state_machine import STATE_VERSION
+        from terminal.market_data.passive_box_replay import join_triangle_recent_prints
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        record.signal_snapshot = {"pattern": "Triangle Compression",
+                                  "symbol": record.symbol.value}
+        record.robot_state = {"pattern": "Triangle Compression",
+                              "phase": "WAITING_BREAKOUT", "direction": None,
+                              "state_version": STATE_VERSION}
+
+        def join(source=snapshot, decision=now):
+            return join_triangle_recent_prints(
+                record, source, cursor, recent, direction="LONG",
+                window=window, decision_ms=decision,
+            )
+
+        self.assertIsNotNone(join())
+        self.assertIsNone(join({**snapshot, "book_epoch": cursor.epoch + 1}))
+        self.assertIsNone(join(decision=window[1] + 5001))
+        record.robot_state["execution"] = {"limit_order_id": "already-owned"}
+        self.assertIsNone(join())
+        record.robot_state.pop("execution")
+        record.robot_state.update(phase="WAITING_RETEST", direction="SHORT")
+        self.assertIsNone(join())
+        record.robot_state.update(phase="WAITING_BREAKOUT", direction=None)
+        record.updated_at_ms += 1
+        self.assertIsNone(join())
 
     def test_recent_join_rejects_mismatch_missing_bracket_future_stale_and_epoch(self):
         from copy import deepcopy

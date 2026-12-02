@@ -6,7 +6,7 @@ No file writer, network or trading side effect.
 """
 import hashlib
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 
 from robot_entry_flow_evidence import (
@@ -409,22 +409,69 @@ class BoxRecentPrintJoin:
     trading_authorized: bool = field(default=False, init=False)
 
 
-def recent_box_window(record, snapshot, cursor, *, decision_ms):
+@dataclass(frozen=True, slots=True)
+class BoundaryCrossingObservation:
+    """Observed directional print crossing followed by a two-sided L200 quote.
+
+    Not a claim of sustained breakout, complete exchange coverage, passive
+    execution or order authority. The owning adapter supplies its canonical
+    frozen, pre-apex geometry at each native event time.
+    """
+    inside_print_at_ms: int
+    outside_print_at_ms: int
+    last_outside_print_at_ms: int
+    directional_outside_prints: int
+    book_event_at_ms: int
+    book_available_at_ms: int
+    boundary_at_end: Decimal
+    best_bid: Decimal
+    best_ask: Decimal
+    wave_accelerating: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PatternRecentPrintJoin:
+    """Candidate-bound L200/print observation, never admission or a fill proof.
+
+    The caller owns frozen geometry, the current host/lease recheck after REST,
+    and independent READY book, risk and protected execution. Direction of the
+    observation is not a Robot state transition.
+    """
+    candidate_id: str
+    state_revision: int
+    snapshot_sha256: str
+    symbol: str
+    pattern: str
+    generation: int
+    book_epoch: int
+    available_at_ms: int
+    absorption: AbsorptionObservation
+    print_transition: FlowTransition
+    print_facts_sha256: str
+    start_ms: int
+    end_ms: int
+    matched_prints: int
+    boundary_crossing: BoundaryCrossingObservation | None = None
+    source_kind: str = field(default="BYBIT_RECENT_TRADE_EXACT_OVERLAP", init=False)
+    source_complete: bool = field(default=False, init=False)
+    trading_authorized: bool = field(default=False, init=False)
+
+
+def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
     """Select the latest bracketed past interval, without price selection or IO."""
     try:
-        scope = _box_scope(record, decision_ms)
-        if scope is None or not isinstance(cursor, L200BookCursor):
+        if not isinstance(cursor, L200BookCursor):
             return None
         tape, frames = snapshot["tape"], snapshot["book_frames"]
-        if (cursor.symbol != scope.symbol or cursor.known != record.updated_at_ms
-                or tape["symbol"] != scope.symbol or tape["generation"] != cursor.generation
+        if (cursor.symbol != symbol or cursor.known != record.updated_at_ms
+                or tape["symbol"] != symbol or tape["generation"] != cursor.generation
                 or tape["invalid_frames"] != 0 or tape["order_authority"] is not False
                 or tape["continuity"] != "UNPROVEN"
                 or type(cursor.epoch) is not int or cursor.epoch != snapshot["book_epoch"]
                 or cursor.anchor is None or not frames or cursor.last is not frames[-1]
                 or not isinstance(tape["prints"], tuple) or not tape["prints"]):
             return None
-        for topic in (f"orderbook.200.{scope.symbol}", f"publicTrade.{scope.symbol}"):
+        for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
             ack = snapshot["subscription_acks"][topic]
             if (ack["generation"] != cursor.generation
                     or type(ack["received_at_ms"]) is not int
@@ -451,8 +498,8 @@ def recent_box_window(record, snapshot, cursor, *, decision_ms):
         return None
 
 
-def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
-                           window, decision_ms):
+def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
+                                symbol, direction, window, decision_ms):
     """REST-bracketed exact print overlap + causal L200, no M1 dependency.
 
     The caller must fence the detached source across REST and reject late
@@ -460,9 +507,8 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
     claim; no entry or risk authority is provided.
     """
     try:
-        scope = _box_scope(record, decision_ms)
-        if scope is None or recent_box_window(record, snapshot, cursor,
-                                              decision_ms=decision_ms) != window:
+        if _recent_pattern_window(record, snapshot, cursor, symbol=symbol,
+                                  decision_ms=decision_ms) != window or window is None:
             return None
         start, end = window
         if (type(recent_response.get("time")) is not int
@@ -484,15 +530,15 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         selected = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
         midpoint = start + RECENT_BOX_WINDOW_MS // 2
         windows = tuple(aggregate_taker_prints(
-            tuple(TakerPrint(scope.symbol, p.trade_id, p.timestamp_ms,
+            tuple(TakerPrint(symbol, p.trade_id, p.timestamp_ms,
                              p.side, p.price, p.quantity)
                   for p in selected if left <= p.timestamp_ms < right),
-            symbol=scope.symbol, start_ms=left, end_ms=right,
+            symbol=symbol, start_ms=left, end_ms=right,
         ) for left, right in ((start, midpoint), (midpoint, end)))
         if any(w is None for w in windows):
             return None
         result = _measure_l200_window(
-            cursor, direction=scope.direction, start=start, end=end,
+            cursor, direction=direction, start=start, end=end,
             decision=decision_ms, raw_prints=tuple(asdict(p) for p in selected),
             bracketed=True,
         )
@@ -501,12 +547,199 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         digest = hashlib.sha256("\n".join(
             f"{p.trade_id}|{p.timestamp_ms}|{p.sequence}|{p.side}|{p.price}|{p.quantity}"
             for p in selected).encode("utf-8")).hexdigest()
-        return BoxRecentPrintJoin(
-            BoxBoundAbsorption(scope.candidate_id, scope.state_revision,
-                               record.snapshot_sha256, scope.symbol,
-                               cursor.generation, decision_ms, result.observation),
-            compare_flow_windows(*windows, decision_ms=decision_ms),
-            digest, start, end, audit.matched_count,
+        return PatternRecentPrintJoin(
+            candidate_id=record.candidate_id, state_revision=record.state_revision,
+            snapshot_sha256=record.snapshot_sha256, symbol=symbol,
+            pattern=record.signal_snapshot["pattern"], generation=cursor.generation,
+            book_epoch=cursor.epoch, available_at_ms=decision_ms,
+            absorption=result.observation,
+            print_transition=compare_flow_windows(*windows, decision_ms=decision_ms),
+            print_facts_sha256=digest, start_ms=start, end_ms=end,
+            matched_prints=audit.matched_count,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
         return None
+
+
+
+def recent_box_window(record, snapshot, cursor, *, decision_ms):
+    scope = _box_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=scope.symbol, decision_ms=decision_ms,
+    )
+
+
+def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
+                           window, decision_ms):
+    scope = _box_scope(record, decision_ms)
+    if scope is None:
+        return None
+    joined = _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=scope.symbol,
+        direction=scope.direction, window=window, decision_ms=decision_ms,
+    )
+    if joined is None:
+        return None
+    return BoxRecentPrintJoin(
+        BoxBoundAbsorption(joined.candidate_id, joined.state_revision,
+                           joined.snapshot_sha256, joined.symbol, joined.generation,
+                           joined.available_at_ms, joined.absorption),
+        joined.print_transition, joined.print_facts_sha256,
+        joined.start_ms, joined.end_ms, joined.matched_prints,
+    )
+
+
+def _triangle_recent_symbol(record, direction, decision_ms):
+    """Observation scope only; the Triangle adapter owns geometry validation.
+
+    Before the candle-derived breakout, both directions can be evaluated from
+    the same detached source. An already bound opposite direction is rejected.
+    """
+    try:
+        from robot_state_machine import STATE_VERSION
+        snapshot, state = record.signal_snapshot, record.robot_state
+        symbol = record.symbol.value
+        phase = state["phase"]
+        if (type(decision_ms) is not int or direction not in ("LONG", "SHORT")
+                or record.status != "APPROVED"
+                or record.trading_account_id.value != "paper"
+                or snapshot["pattern"] != "Triangle Compression"
+                or snapshot.get("symbol", symbol) != symbol
+                or state["pattern"] != snapshot["pattern"]
+                or state["state_version"] != STATE_VERSION
+                or phase not in ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED")
+                or (state.get("direction") is not None if phase == "WAITING_BREAKOUT"
+                    else state.get("direction") != direction)
+                or state.get("execution") not in (None, {})
+                or not isinstance(symbol, str) or not symbol.isalnum()
+                or not symbol.endswith("USDT")
+                or not isinstance(record.candidate_id, str) or not record.candidate_id
+                or type(record.state_revision) is not int or record.state_revision < 0
+                or not isinstance(record.snapshot_sha256, str)
+                or len(record.snapshot_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in record.snapshot_sha256)
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int
+                or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
+            return None
+        return symbol
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def triangle_recent_directions(record, *, decision_ms):
+    """Eligible observation directions only, not a directional entry permit."""
+    return tuple(direction for direction in ("LONG", "SHORT")
+                 if _triangle_recent_symbol(record, direction, decision_ms) is not None)
+
+
+def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
+    """Select an exact short past interval without requiring an M1 close."""
+    symbol = _triangle_recent_symbol(record, direction, decision_ms)
+    if symbol is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=symbol, decision_ms=decision_ms,
+    )
+
+
+def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
+    """Use only the already joined exact source; never infer a candle breakout.
+
+    bounds_at_ms is the owning adapter's frozen geometry query: (lower, upper)
+    as Decimals, or None outside the valid pre-apex geometry. This helper is
+    deliberately descriptive until that adapter and the canonical owner recheck
+    geometry identity, live lease, READY executable book and risk.
+    """
+    try:
+        if not callable(bounds_at_ms):
+            return None
+
+        def bounds(stamp):
+            lower, upper = bounds_at_ms(stamp)
+            if (not isinstance(lower, Decimal) or not isinstance(upper, Decimal)
+                    or not lower.is_finite() or not upper.is_finite()
+                    or not 0 < lower < upper):
+                raise ValueError("unproven frozen bounds")
+            return lower, upper
+
+        direction = joined.absorption.direction
+        long = direction == "LONG"
+        side = "Buy" if long else "Sell"
+        inside_at = first_outside = last_outside = None
+        directional_count = 0
+        for p in snapshot["tape"]["prints"]:
+            if not joined.start_ms <= p.timestamp_ms < joined.end_ms:
+                continue
+            lower, upper = bounds(p.timestamp_ms)
+            if lower <= p.price <= upper:
+                # A return into the pattern invalidates the earlier crossing.
+                inside_at = p.timestamp_ms
+                first_outside = last_outside = None
+                directional_count = 0
+                continue
+            if not (p.price > upper if long else p.price < lower):
+                inside_at = first_outside = last_outside = None
+                directional_count = 0
+                continue
+            if inside_at is None or inside_at >= p.timestamp_ms:
+                continue
+            if first_outside is None:
+                if p.side != side:
+                    # Do not infer the crossing from a later same-side trade.
+                    inside_at = None
+                    continue
+                first_outside = p.timestamp_ms
+            last_outside = p.timestamp_ms
+            directional_count += int(p.side == side)
+
+        if first_outside is None or last_outside is None:
+            return None
+        _, states = cursor.window(start=joined.start_ms, end=joined.end_ms,
+                                  decision=joined.available_at_ms)
+        if not states:
+            return None
+        book = states[-1]
+        # An outside print alone is not enough: a strictly later complete
+        # two-sided book must also have cleared the same frozen boundary.
+        if (book.event_ms <= last_outside
+                or joined.end_ms - book.event_ms > 2000):
+            return None
+        bid, ask = book.bids[0][0], book.asks[0][0]
+        lower_book, upper_book = bounds(book.event_ms)
+        lower_end, upper_end = bounds(joined.end_ms)
+        if not (bid > max(upper_book, upper_end) if long
+                else ask < min(lower_book, lower_end)):
+            return None
+        transition = joined.print_transition
+        return BoundaryCrossingObservation(
+            inside_at, first_outside, last_outside, directional_count,
+            book.event_ms, book.available_at_ms, upper_end if long else lower_end,
+            bid, ask, transition.buy_wave_accelerating if long
+            else transition.sell_wave_accelerating,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
+def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,
+                                direction, window, decision_ms, bounds_at_ms=None):
+    """Measure the same source as Box, without Box levels or entry predicates.
+
+    An optional canonical geometry query adds observed print/book crossing
+    facts to the SAME receipt. Missing geometry or crossing stays None.
+    """
+    symbol = _triangle_recent_symbol(record, direction, decision_ms)
+    if symbol is None:
+        return None
+    joined = _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=symbol,
+        direction=direction, window=window, decision_ms=decision_ms,
+    )
+    if joined is None or bounds_at_ms is None:
+        return joined
+    return replace(joined, boundary_crossing=_observe_boundary_crossing(
+        joined, snapshot, cursor, bounds_at_ms=bounds_at_ms,
+    ))

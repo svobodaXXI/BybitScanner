@@ -586,6 +586,10 @@ def _auto_reentry_proposal_for_candidate(
         return None
     if source not in {SOURCE_SCANNER, SOURCE_BOX_PLAN} or not candidate.valid:
         raise ReentryProposalRejected("SOURCE_UNVERIFIED", "unverified source cannot bypass reentry campaign")
+    if source == SOURCE_SCANNER and candidate.pattern == "Triangle Compression":
+        # Inert directionless targeting reservation, never an order permit.
+        # The canonical entry transaction requires actual directional proof.
+        return None
     proposal = automatic_reentry_proposal(
         store, account, candidate_id=candidate.ref, symbol=candidate.symbol,
         snapshot=candidate.snapshot, now_ms=now_ms,

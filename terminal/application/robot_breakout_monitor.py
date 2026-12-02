@@ -725,6 +725,15 @@ class RobotBreakoutMonitor:
             phase = record.robot_state.get("phase")
             execution = record.robot_state.get("execution") or {}
 
+            if record.signal_snapshot.get("pattern") == "Triangle Compression":
+                if phase == "TRIANGLE_IMPULSE_ENTRY":
+                    try:
+                        if self._advance_owned_triangle_impulse(record, fill_only=True):
+                            advanced.append(record.candidate_id)
+                    except Exception as error:
+                        self._record_execution_error(record, error)
+                continue
+
             if phase == "BOX_ENTRY_READY":
                 try:
                     # The authoritative-fill shortcut must use the same frozen
@@ -1229,6 +1238,34 @@ class RobotBreakoutMonitor:
         return True
 
     def _advance_one(self, record: RobotCandidateRecord) -> bool:
+        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
+                return self._advance_owned_triangle_impulse(record)
+            # Unbound legacy runtime still rejects unsupported, unstaged
+            # candidates. No candle-derived entry fallback for staged ones.
+            if record.robot_state is None:
+                self._invalidate_unsupported_pattern(
+                    record, robot_state_machine.RobotStateMachineError(
+                        "unsupported Robot v0.1 pattern: Triangle Compression"))
+                return True
+            # Do not bind direction from candles or churn source revisions.
+            # Release the inert slot only at the original apex or durable STOP.
+            if (record.robot_state.get("execution") in (None, {})
+                    and record.robot_state.get("phase") in (
+                        robot_state_machine.PHASE_WAITING_BREAKOUT,
+                        robot_state_machine.PHASE_WAITING_RETEST,
+                        robot_state_machine.PHASE_RETEST_DETECTED)):
+                runtime = self._store().get_robot_runtime_state(self._account_id)
+                if runtime is not None and runtime.mode == "ROBOT_STOPPED":
+                    self._invalidate_pre_entry_candidate(record, reason="ROBOT_STOPPED before Triangle impulse")
+                    return True
+                if not robot_state_machine.triangle_snapshot_live_at(record.signal_snapshot, self._now_ms()):
+                    self._persist_state(record, {
+                        **record.robot_state, "phase": robot_state_machine.PHASE_EXPIRED_AT_APEX,
+                        "last_event": robot_state_machine.EVENT_EXPIRED_AT_APEX,
+                    })
+                    return True
+            return False
         if (
             record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
             and record.robot_state is not None
@@ -1498,6 +1535,24 @@ class RobotBreakoutMonitor:
                 or type(ready_epoch) is not int):
             return False
         step = getattr(self._action_executor, "box_impulse_entry", None)
+        if not callable(step) or not self._tick_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._stop.is_set():
+                return False
+            return step(record, ready_epoch) is not None
+        finally:
+            self._tick_lock.release()
+
+    def on_triangle_impulse_observation(self, record, ready_epoch) -> bool:
+        """One intrabar owner attempt, under the same idle guard as Box."""
+        from terminal.market_data.passive_box_replay import triangle_recent_directions
+        if (self._account_id.value != "paper" or not self._started or self._stop.is_set()
+                or record.trading_account_id != self._account_id
+                or type(ready_epoch) is not int
+                or not triangle_recent_directions(record, decision_ms=self._now_ms())):
+            return False
+        step = getattr(self._action_executor, "triangle_impulse_entry", None)
         if not callable(step) or not self._tick_lock.acquire(blocking=False):
             return False
         try:
@@ -1852,6 +1907,63 @@ class RobotBreakoutMonitor:
         # this epoch, so the resting ENTRY grid is confirmed for matching.
         record = self._confirm_entry_admission(record, execution)
         return self._sync_box_trade(record, execution, create_trade=True)
+
+    def _advance_owned_triangle_impulse(self, record, *, fill_only=False) -> bool:
+        """Retire the single entry remainder, protect only actual owned fills.
+
+        Do not reprice, resend, refresh Admission or require a closed candle.
+        The ordered matcher independently checks the original wave.
+        """
+        from terminal.application.triangle_impulse_entry import triangle_owned_order_identity_valid
+
+        execution = dict((record.robot_state or {}).get("execution") or {})
+        if self._hold_unproven_emergency_close(record, execution):
+            return False
+        store = self._store()
+        try:
+            intent = execution["triangle_impulse_intent"]
+            order = store.get_robot_paper_limit_by_create_action(
+                self._account_id, record.symbol, intent["client_action_id"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            order = None
+        if order is None or not triangle_owned_order_identity_valid(record, order):
+            self._escalate_reconciliation("ROBOT_TRIANGLE_ENTRY_OWNERSHIP_UNPROVEN")
+            return False
+        if fill_only and order.filled_quantity == 0:
+            return False
+        if order.filled_quantity == 0 and order.status not in INACTIVE_LIMIT_STATUSES:
+            runtime = store.get_robot_runtime_state(self._account_id)
+            if (runtime is not None and runtime.mode == "ROBOT_RUNNING"
+                    and runtime.recovery_status == "READY"
+                    and runtime.version == intent.get("entry_admission_version")
+                    and type(intent.get("expires_at_ms")) is int
+                    and self._now_ms() <= intent["expires_at_ms"]
+                    and self._pre_entry_block_reason(record, allowed_limit_order_id=order.order_id.value) is None):
+                return False
+        if order.status not in INACTIVE_LIMIT_STATUSES:
+            result = self._action_executor.cancel_limit(PaperLimitCancelRequest(
+                _cancel_partial_remainder_action_id(record.candidate_id),
+                record.symbol.value, order.order_id.value))
+            order = store.get_robot_paper_limit_by_create_action(
+                self._account_id, record.symbol, intent["client_action_id"])
+            if (getattr(result, "status", None) != CommandResultStatus.COMPLETED
+                    or order is None or order.status not in INACTIVE_LIMIT_STATUSES
+                    or not triangle_owned_order_identity_valid(record, order)):
+                self._escalate_reconciliation("ROBOT_TRIANGLE_ENTRY_CANCEL_UNPROVEN")
+                return False
+        fresh = store.get_robot_candidate(record.candidate_id)
+        if fresh is None or fresh.status != "APPROVED":
+            return False
+        if order.filled_quantity > 0:
+            return self._finalize_trade(
+                fresh, fresh.robot_state["execution"], entry_path="LIMIT",
+                actual_wv=min(order.filled_quantity / order.quantity, Decimal(1)))
+        if (store.load_executions_for_order(self._account_id, order.order_id)
+                or self._pre_entry_block_reason(fresh, allowed_limit_order_id=order.order_id.value) is not None):
+            self._escalate_reconciliation("ROBOT_TRIANGLE_UNFILLED_FLAT_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(fresh, reason="TRIANGLE_IMPULSE_ENTRY_TERMINAL_UNFILLED")
+        return True
 
     def _advance_owned_box_impulse(self, record: RobotCandidateRecord) -> bool:
         """Continue only the committed single ENTRY, never fall back to a grid.
@@ -3122,7 +3234,33 @@ class RobotBreakoutMonitor:
         average_entry = entry_evidence.average_entry
         try:
             payload = self._candidate_payload(record)
-            if robot_l_shape.is_l_shape_snapshot(record.signal_snapshot):
+            if record.signal_snapshot.get("pattern") == "Triangle Compression":
+                intent = execution["triangle_impulse_intent"]
+                if execution.get("entry_mode") != robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
+                    raise robot_protection.RobotProtectionError("Triangle owned intent missing")
+                tick = self._tick_size_provider(record.symbol.value)
+                if tick != Decimal(intent["tick_size"]):
+                    raise robot_protection.RobotProtectionError("Triangle instrument tick changed")
+                if intent["source_phase"] == robot_state_machine.PHASE_RETEST_DETECTED:
+                    context = {**record.robot_state, "phase": robot_state_machine.PHASE_RETEST_DETECTED}
+                    proven_direction, extreme = robot_state_machine.triangle_retest_context(
+                        record.signal_snapshot, context)
+                    if proven_direction != direction:
+                        raise robot_protection.RobotProtectionError("Triangle retest direction changed")
+                    extreme = Decimal(str(extreme))
+                else:
+                    extreme = robot_protection.triangle_latest_opposite_extreme(
+                        record.signal_snapshot, direction)
+                reference, target = robot_protection.wedge_frozen_reference_target(
+                    record.signal_snapshot, direction)
+                plan = robot_protection.build_protection_plan(
+                    payload, record.robot_state, average_entry=average_entry,
+                    structural_extreme=extreme, tick_size=tick,
+                    frozen_signal_reference_price=reference, frozen_scanner_target_price=target,
+                    existing_stop=Decimal(intent["stop_price"]))
+                if plan.take_price != Decimal(intent["take_price"]):
+                    raise robot_protection.RobotProtectionError("Triangle frozen TAKE changed")
+            elif robot_l_shape.is_l_shape_snapshot(record.signal_snapshot):
                 plan = robot_protection.build_l_shape_protection_plan(
                     payload,
                     record.robot_state,
@@ -3771,6 +3909,8 @@ class RobotBreakoutMonitor:
         if fresh is None or fresh.status not in {"APPROVED", "OPEN"} or fresh.robot_state is None:
             return record
         current = dict(fresh.robot_state.get("execution") or {})
+        if current.get("entry_mode") == robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
+            return fresh  # A new READY epoch cannot renew the original impulse.
         if execution is not None:
             execution["entry_admission_version"] = state.version
         if current.get("entry_admission_version") == state.version:

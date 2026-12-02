@@ -607,6 +607,277 @@ def build_post_breakout_l_shape_impulse_limit_research(
     )
 
 
+def build_triangle_impulse_limit_research(
+    record, flow_receipt, book, *, tick_size: Decimal,
+    now_ms: int, max_book_age_ms: int = 1000,
+) -> PostBreakoutImpulseLimitResearch:
+    """Quote one price-bounded Triangle entry with native protection and costs.
+
+    Caller must obtain the receipt from the live observer, then atomically
+    recheck its lease, READY epoch, directional admission, ownership, budget
+    and protected order coverage. This pure quote is NOT an execution permit.
+    """
+    import robot_protection
+    from robot_state_machine import triangle_flow_bounds
+    from retest_account_risk import position_worst_case_loss_usdt
+    from terminal.market_data.models import BookHealth, NormalizedOrderBook
+    from terminal.market_data.passive_box_replay import (
+        BoundaryCrossingObservation, PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS,
+        RECENT_BOX_WINDOW_MS, triangle_recent_directions,
+    )
+
+    try:
+        if (type(now_ms) is not int or now_ms <= 0
+                or type(max_book_age_ms) is not int or max_book_age_ms <= 0
+                or not isinstance(tick_size, Decimal)
+                or not tick_size.is_finite() or tick_size <= 0
+                or not isinstance(flow_receipt, PatternRecentPrintJoin)):
+            raise RobotEntryLimitError("Triangle impulse receipt or quote clock unavailable")
+        receipt = flow_receipt
+        direction = receipt.absorption.direction
+        crossing = receipt.boundary_crossing
+        if (direction not in triangle_recent_directions(record, decision_ms=now_ms)
+                or receipt.pattern != "Triangle Compression"
+                or receipt.candidate_id != record.candidate_id
+                or receipt.state_revision != record.state_revision
+                or receipt.snapshot_sha256 != record.snapshot_sha256
+                or receipt.symbol != record.symbol.value
+                or receipt.absorption.symbol != receipt.symbol
+                or receipt.source_complete is not False
+                or receipt.trading_authorized is not False
+                or type(receipt.generation) is not int or receipt.generation < 0
+                or type(receipt.book_epoch) is not int or receipt.book_epoch < 0
+                or receipt.absorption.generation != receipt.generation
+                or any(type(v) is not int for v in (
+                    receipt.start_ms, receipt.end_ms, receipt.available_at_ms, receipt.matched_prints))
+                or receipt.matched_prints <= 0
+                or receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS
+                or not record.updated_at_ms < receipt.start_ms < receipt.end_ms
+                       <= receipt.available_at_ms <= now_ms <= receipt.end_ms + RECENT_BOX_MAX_AGE_MS
+                or receipt.print_transition.known_at_ms != receipt.available_at_ms
+                or receipt.absorption.decision_ms != receipt.available_at_ms
+                or not isinstance(receipt.print_facts_sha256, str)
+                or len(receipt.print_facts_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in receipt.print_facts_sha256)
+                or not isinstance(crossing, BoundaryCrossingObservation)):
+            raise RobotEntryLimitError("Triangle exact fresh crossing receipt unavailable")
+        long = direction == DIRECTION_LONG
+        if (crossing.wave_accelerating is not True
+                or (receipt.print_transition.buy_wave_accelerating if long
+                    else receipt.print_transition.sell_wave_accelerating) is not True
+                or type(crossing.directional_outside_prints) is not int
+                or not 1 <= crossing.directional_outside_prints <= receipt.matched_prints
+                or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
+                       <= crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
+                or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
+            raise RobotEntryLimitError("Triangle directional impulse not confirmed")
+        at_end = triangle_flow_bounds(record, receipt.end_ms)
+        current = triangle_flow_bounds(record, now_ms)
+        if at_end is None or current is None:
+            raise RobotEntryLimitError("Triangle frozen geometry expired or unavailable")
+        boundary_end = at_end[1] if long else at_end[0]
+        if (crossing.boundary_at_end != boundary_end
+                or not 0 < crossing.best_bid < crossing.best_ask
+                or not (crossing.best_bid > boundary_end if long
+                        else crossing.best_ask < boundary_end)):
+            raise RobotEntryLimitError("Triangle receipt geometry differs from frozen boundary")
+        if (not isinstance(book, NormalizedOrderBook)
+                or book.symbol.value != receipt.symbol or book.health is not BookHealth.READY
+                or type(book.received_at_ms) is not int
+                or not crossing.book_event_at_ms <= book.received_at_ms <= now_ms
+                or now_ms - book.received_at_ms > max_book_age_ms
+                or not book.bids or not book.asks):
+            raise RobotEntryLimitError("Triangle executable READY book unavailable")
+        for source_ms in (book.source_event_at_ms, book.source_matching_engine_cts_ms):
+            if source_ms is not None and (type(source_ms) is not int
+                    or not crossing.last_outside_print_at_ms <= source_ms <= now_ms):
+                raise RobotEntryLimitError("Triangle executable book source clock invalid")
+        bid, ask = book.bids[0].price.value, book.asks[0].price.value
+        if not (0 < bid < ask and (bid > current[1] if long else ask < current[0])):
+            raise RobotEntryLimitError("Triangle executable book returned inside pattern")
+        side = OrderSide.BUY if long else OrderSide.SELL
+        price = ask if long else bid
+        if normalize_limit_price(price, tick_size, side) != price:
+            raise RobotEntryLimitError("Triangle quote is not executable at tick")
+        fee = Decimal("0.0006")
+        args = dict(proposed_entry=price, quantity=Decimal(1),
+                    tick_size=tick_size, estimated_entry_fee=price*fee)
+        if record.robot_state["phase"] == PHASE_RETEST_DETECTED:
+            protection = robot_protection.preview_triangle_retest_protection(
+                record.signal_snapshot, record.robot_state, **args)
+        else:
+            protection = robot_protection.preview_triangle_impulse_protection(
+                record.signal_snapshot, direction, **args)
+        if protection.net_rr < protection.min_net_rr:
+            raise RobotEntryLimitError("Triangle after-fee RR below native floor")
+        risk = position_worst_case_loss_usdt(
+            direction=direction, quantity=Decimal(1), entry_price=price,
+            stop_price=protection.stop_price, fee_rate=fee,
+        )
+        if risk is None or risk <= 0:
+            raise RobotEntryLimitError("Triangle protective loss unavailable")
+        # One initial attempt identity, even if a later quote changes direction.
+        digest = hashlib.sha256(
+            f"{record.candidate_id}\0triangle-impulse-limit".encode("utf-8")
+        ).hexdigest()[:32]
+        request = LimitCommandRequest(
+            client_action_id=ClientActionId(f"robot-impulse-triangle-{digest}"),
+            symbol=receipt.symbol, side=side,
+            volume=VolumeRequest(VolumeUnit.WORKING_VOLUME, Decimal("1")),
+            sizing_reference_price=price, limit_price=price, time_in_force=TimeInForce.GTC,
+        )
+        return PostBreakoutImpulseLimitResearch(
+            candidate_id=record.candidate_id, state_revision=record.state_revision,
+            breakout_known_at_ms=receipt.available_at_ms, decision_ms=now_ms,
+            direction=direction, quoted_price=price, stop_price=protection.stop_price,
+            take_price=protection.take_price, planned_net_rr=protection.net_rr,
+            worst_loss_per_base_usdt=risk, request=request,
+        )
+    except RobotEntryLimitError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError) as error:
+        raise RobotEntryLimitError("Triangle impulse quote or protection unproven") from error
+
+
+TRIANGLE_IMPULSE_LIMIT_MODE = "TRIANGLE_IMPULSE_LIMIT_V1"
+
+
+def freeze_triangle_impulse_intent(record, receipt, book, *, ready_version,
+                                   tick_size, now_ms, max_book_age_ms=1000):
+    """Freeze a single exact entry proposal for the canonical PAPER owner.
+
+    No persistence or submission here. The owner must use the same validated
+    proposal in its admission transaction, reserve actual normalized risk,
+    persist the intent before dispatch, and prove the resulting owned order.
+    """
+    from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+
+    if type(ready_version) is not int or ready_version < 0:
+        raise RobotEntryLimitError("Triangle READY epoch unavailable")
+    quote = build_triangle_impulse_limit_research(
+        record, receipt, book, tick_size=tick_size, now_ms=now_ms,
+        max_book_age_ms=max_book_age_ms)
+    intent = {
+        "version": TRIANGLE_IMPULSE_LIMIT_MODE,
+        "candidate_id": quote.candidate_id,
+        "candidate_revision": quote.state_revision,
+        "candidate_updated_at_ms": record.updated_at_ms,
+        "snapshot_sha256": record.snapshot_sha256,
+        "symbol": receipt.symbol,
+        "direction": quote.direction,
+        "source_phase": record.robot_state["phase"],
+        "generation": receipt.generation,
+        "book_epoch": receipt.book_epoch,
+        "flow_start_ms": receipt.start_ms,
+        "flow_end_ms": receipt.end_ms,
+        "flow_available_at_ms": receipt.available_at_ms,
+        "print_facts_sha256": receipt.print_facts_sha256,
+        "book_received_at_ms": book.received_at_ms,
+        "decision_ms": quote.decision_ms,
+        "expires_at_ms": receipt.end_ms + RECENT_BOX_MAX_AGE_MS,
+        "entry_admission_version": ready_version,
+        "client_action_id": quote.request.client_action_id.value,
+        "side": quote.request.side.value,
+        "price": str(quote.quoted_price),
+        "tick_size": str(tick_size),
+        "stop_price": str(quote.stop_price),
+        "take_price": str(quote.take_price),
+        "net_rr": str(quote.planned_net_rr),
+        "worst_loss_per_base_usdt": str(quote.worst_loss_per_base_usdt),
+    }
+    return quote, intent
+
+
+def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
+    """Verify persisted identity and economics against the original live pin.
+
+    Reconstruct the approved native protection at the original executable
+    price, not a future price and not the current candle. This cannot renew
+    a deadline or grant order authority; current source/epoch/coverage and
+    actual order ownership are separate mandatory fences.
+    """
+    import robot_protection
+    from robot_state_machine import triangle_flow_bounds
+    from retest_account_risk import position_worst_case_loss_usdt
+    from terminal.market_data.passive_box_replay import (
+        PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS, triangle_recent_directions,
+    )
+
+    try:
+        if not isinstance(intent, Mapping) or not isinstance(receipt, PatternRecentPrintJoin):
+            return False
+        direction = receipt.absorption.direction
+        decision = intent["decision_ms"]
+        if (intent["version"] != TRIANGLE_IMPULSE_LIMIT_MODE
+                or intent["candidate_id"] != original.candidate_id
+                or intent["candidate_revision"] != original.state_revision
+                or intent["candidate_updated_at_ms"] != original.updated_at_ms
+                or intent["snapshot_sha256"] != original.snapshot_sha256
+                or intent["symbol"] != original.symbol.value
+                or intent["direction"] != direction
+                or direction not in triangle_recent_directions(original, decision_ms=decision)
+                or intent["source_phase"] != original.robot_state["phase"]
+                or receipt.candidate_id != original.candidate_id
+                or receipt.state_revision != original.state_revision
+                or receipt.snapshot_sha256 != original.snapshot_sha256
+                or receipt.symbol != original.symbol.value
+                or receipt.pattern != "Triangle Compression"
+                or receipt.boundary_crossing is None
+                or receipt.boundary_crossing.wave_accelerating is not True
+                or intent["generation"] != receipt.generation
+                or intent["book_epoch"] != receipt.book_epoch
+                or intent["flow_start_ms"] != receipt.start_ms
+                or intent["flow_end_ms"] != receipt.end_ms
+                or intent["flow_available_at_ms"] != receipt.available_at_ms
+                or intent["print_facts_sha256"] != receipt.print_facts_sha256
+                or type(ready_version) is not int or ready_version < 0
+                or intent["entry_admission_version"] != ready_version
+                or any(type(intent[k]) is not int for k in (
+                    "candidate_revision", "candidate_updated_at_ms", "generation",
+                    "book_epoch", "flow_start_ms", "flow_end_ms", "flow_available_at_ms",
+                    "book_received_at_ms", "decision_ms", "expires_at_ms",
+                    "entry_admission_version"))
+                or intent["expires_at_ms"] != receipt.end_ms + RECENT_BOX_MAX_AGE_MS
+                or not receipt.available_at_ms <= decision <= intent["expires_at_ms"]
+                or not receipt.boundary_crossing.book_event_at_ms
+                       <= intent["book_received_at_ms"] <= decision):
+            return False
+        price = _positive_decimal(intent["price"], "Triangle entry")
+        tick = _positive_decimal(intent["tick_size"], "Triangle tick")
+        side = OrderSide.BUY if direction == DIRECTION_LONG else OrderSide.SELL
+        bounds = triangle_flow_bounds(original, decision)
+        if (bounds is None or intent["side"] != side.value
+                or normalize_limit_price(price, tick, side) != price
+                or not (price > bounds[1] if direction == DIRECTION_LONG else price < bounds[0])):
+            return False
+        fee = Decimal("0.0006")
+        args = dict(proposed_entry=price, quantity=Decimal(1),
+                    tick_size=tick, estimated_entry_fee=price*fee)
+        if original.robot_state["phase"] == PHASE_RETEST_DETECTED:
+            protection = robot_protection.preview_triangle_retest_protection(
+                original.signal_snapshot, original.robot_state, **args)
+        else:
+            protection = robot_protection.preview_triangle_impulse_protection(
+                original.signal_snapshot, direction, **args)
+        risk = position_worst_case_loss_usdt(
+            direction=direction, quantity=Decimal(1), entry_price=price,
+            stop_price=protection.stop_price, fee_rate=fee)
+        digest = hashlib.sha256(
+            f"{original.candidate_id}\0triangle-impulse-limit".encode("utf-8")
+        ).hexdigest()[:32]
+        return (
+            intent["client_action_id"] == f"robot-impulse-triangle-{digest}"
+            and _positive_decimal(intent["stop_price"], "Triangle STOP") == protection.stop_price
+            and _positive_decimal(intent["take_price"], "Triangle TAKE") == protection.take_price
+            and _positive_decimal(intent["net_rr"], "Triangle RR") == protection.net_rr
+            and protection.net_rr >= protection.min_net_rr
+            and risk is not None
+            and _positive_decimal(intent["worst_loss_per_base_usdt"], "Triangle loss") == risk
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return False
+
+
 # A source-bound research quote remains NON-EXECUTABLE even after persistence.
 # In particular, no caller may reconstruct an order request from this record
 # and dispatch it without the dedicated protected owner/rollback lifecycle.

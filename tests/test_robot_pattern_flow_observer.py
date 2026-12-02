@@ -850,6 +850,556 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_triangle_normal_paper_flow_binding_and_dispatch_cleanup(self):
+        from unittest.mock import Mock, patch
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from terminal.domain.models import Symbol, TradingAccountId
+        from terminal.market_data.models import BookHealth
+        from robot_state_machine import triangle_flow_bounds
+
+        runtime = object.__new__(PaperRuntime)
+        runtime._paper_account_id = TradingAccountId("paper")
+        runtime._robot_command_dispatcher = None
+        runtime._box_impulse_paper_enabled = False
+        runtime._box_impulse_observer = None
+        runtime._triangle_impulse_observer = None
+        runtime._robot_breakout_monitor = Mock()
+        observer = Mock()
+        # This is the exact binding invoked by ordinary paper_http_server
+        # composition when the existing shared flow is enabled, independent
+        # of Box's separate strategy switch.
+        runtime.bind_robot_pattern_flow_observer(
+            observer.get, box_impulse_source_current=observer.box_impulse_source_current,
+            box_impulse_observer=observer,
+        )
+        observer.bind_triangle_flow.assert_called_once_with(
+            triangle_flow_bounds, runtime._robot_breakout_monitor.on_triangle_impulse_observation)
+        observer.bind_box_entry_callback.assert_not_called()
+        self.assertIs(runtime._triangle_impulse_observer, observer)
+        runtime.store = SimpleNamespace(is_owned_by_current_thread=lambda: False)
+        runtime._robot_command_dispatcher = Mock()
+        runtime._box_impulse_coverage_ready = Mock(return_value=True)
+        runtime._prepare_autopilot_daily_marks = Mock(return_value={})
+        runtime._instrument_provider = Mock(return_value=object())
+        runtime._arm_robot_entry_coverage = Mock(return_value=True)
+        runtime._release_robot_entry_coverage = Mock()
+        runtime._streamed_book = Mock(return_value=SimpleNamespace(health=BookHealth.READY))
+        observer.pin_triangle_recent_for_entry.return_value = True
+        observer.get_pinned_triangle_recent.return_value = SimpleNamespace(end_ms=1000)
+        record = SimpleNamespace(symbol=Symbol("BTCUSDT"), trading_account_id=runtime._paper_account_id)
+        with patch("terminal.runtime.paper_runtime.time.time", return_value=2):
+            runtime._robot_command_dispatcher.return_value = None
+            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            observer.release_triangle_entry_pin.assert_called_once_with()
+            runtime._release_robot_entry_coverage.assert_called_once_with("BTCUSDT")
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, 1)
+            observer.release_triangle_entry_pin.reset_mock()
+            runtime._release_robot_entry_coverage.reset_mock()
+            committed = object()
+            runtime._robot_command_dispatcher.return_value = committed
+            self.assertIs(runtime._dispatch_triangle_impulse_entry(record, 7), committed)
+            observer.release_triangle_entry_pin.assert_not_called()
+            runtime._release_robot_entry_coverage.assert_not_called()
+            # An ambiguous serialized-owner failure must not disarm a
+            # potentially committed ENTRY or claim it was never created.
+            runtime._robot_command_dispatcher.side_effect = RuntimeError("owner response lost")
+            with self.assertRaisesRegex(RuntimeError, "owner response lost"):
+                runtime._dispatch_triangle_impulse_entry(record, 7)
+            observer.release_triangle_entry_pin.assert_not_called()
+            runtime._release_robot_entry_coverage.assert_not_called()
+            runtime._robot_command_dispatcher.side_effect = None
+            observer.pin_triangle_recent_for_entry.return_value = False
+            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
+
+    def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, original, _, recent, window, now = L200WindowTests().recent_fixture()
+        from terminal.domain.models import Symbol, TradingAccountId
+        record.symbol = Symbol(record.symbol.value)
+        record.trading_account_id = TradingAccountId("paper")
+        # Real frozen M5→M1 handoff: the source M5 closes at 1,800,000,
+        # and the entire short-window observation occurs inside the first
+        # subsequent still-open M1 (index 105). Bounds there are 99/101.
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -1.0, "intercept": 202.0},
+            "lower_line": {"slope": 1.0, "intercept": -2.0},
+            "apex": {"index": 102, "price": 100.0, "valid_intersection": True},
+            "pair_metrics": {"reference_price": "100", "start_width": "10"},
+            "touches": {
+                "lower_touch_points": [{"index": 99, "price": "99", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
+            },
+        }
+        source_ms = 1_500_000
+        record.signal_snapshot = {
+            "pattern": "Triangle Compression", "symbol": record.symbol.value,
+            "geometry": geometry, "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+        }
+        record.robot_state, _ = initialize_triangle_from_m5({
+            "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+        })
+        self.assertIsNone(record.robot_state["direction"])
+        self.assertEqual(triangle_flow_bounds(record, window[0]),
+                         (Decimal("99"), Decimal("101")))
+        frames = deepcopy(original["book_frames"])
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        detached = {**original, "book_frames": frames}
+        snapshots = [detached]
+        ctx = _Context(detached["tape"])
+        calls, notifications, pins = [], [], []
+        rest = _REST(recent, None, None)
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            subscribe_flow_only=lambda symbol: calls.append(("subscribe", symbol)) or ctx,
+            release_flow_only=lambda symbol: calls.append(("release", symbol)),
+            promote_flow_research_book=lambda context, rolling=False:
+                calls.append(("promote", context, rolling)) or True,
+            private_passive_wedge_snapshot=lambda context: snapshots[0],
+            retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                pins.append((context, expires_at_ms)) or True,
+            release_box_flow_handoff=lambda context: pins.clear(),
+        )
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
+                                       get_candidates=lambda: (record,))
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_triangle_flow_hosts",
+                       return_value=((record, 2),)) as hosts:
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(calls, [])
+                self.assertEqual(rest.requests, [])
+                observer.bind_triangle_flow(triangle_flow_bounds,
+                                            lambda host, epoch: notifications.append((host.candidate_id, epoch)))
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
+                self.assertTrue(observer.recent_once())
+                results = observer.get_triangle_recent(record)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(results[0].absorption.direction, "LONG")
+                self.assertFalse(results[0].trading_authorized)
+                self.assertEqual(notifications, [(record.candidate_id, 2)])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertTrue(observer.pin_triangle_recent_for_entry(record))
+                self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
+                self.assertFalse(observer.pin_triangle_recent_for_entry(record))
+                self.assertEqual(pins, [(ctx, window[1]+5000)])
+                # A later native gap, even if original window remains present,
+                # must withdraw the same pinned impulse.
+                received, last = detached["book_frames"][-1]
+                gap = {**last, "type": "delta",
+                       "data": {**last["data"], "u": last["data"]["u"] + 2,
+                                "seq": last["data"]["seq"] + 2}}
+                snapshots[0] = {**detached, "book_frames":
+                    detached["book_frames"] + ((received, gap),)}
+                self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                snapshots[0] = detached
+                # Same real geometry + exact observed flow + independent
+                # executable READY book, no candle-derived direction.
+                from robot_entry_limit import (
+                    build_triangle_impulse_limit_research, RobotEntryLimitError,
+                )
+                from terminal.domain.models import Price, Quantity, Symbol, OrderSide
+                from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+                book = NormalizedOrderBook(
+                    symbol=Symbol(record.symbol.value),
+                    bids=(PriceLevel(Price(Decimal("101.5")), Quantity(Decimal("10"))),),
+                    asks=(PriceLevel(Price(Decimal("102")), Quantity(Decimal("10"))),),
+                    health=BookHealth.READY, received_at_ms=now, available_depth=1,
+                )
+                def quote(receipt=results[0], executable=book, clock=now):
+                    return build_triangle_impulse_limit_research(
+                        record, receipt, executable, tick_size=Decimal("0.01"), now_ms=clock)
+                plan = quote()
+                self.assertEqual(plan.request.side, OrderSide.BUY)
+                self.assertEqual(plan.quoted_price, Decimal("102"))
+                self.assertEqual(plan.stop_price, Decimal("100.47"))
+                self.assertEqual(plan.take_price, Decimal("109"))
+                self.assertFalse(plan.trading_authorized)
+                self.assertIsNone(record.robot_state["direction"])
+                self.assertEqual(plan.request.client_action_id, quote().request.client_action_id)
+                from robot_entry_limit import (
+                    freeze_triangle_impulse_intent, TRIANGLE_IMPULSE_LIMIT_MODE,
+                )
+                frozen_quote, intent = freeze_triangle_impulse_intent(
+                    record, results[0], book, ready_version=2,
+                    tick_size=Decimal("0.01"), now_ms=now)
+                self.assertEqual(frozen_quote, plan)
+                # Real canonical SQLite Admission: no candle-derived side,
+                # no standalone transaction, reservation only at valid impulse.
+                from terminal.application.robot_admission import (
+                    reserve_triangle_first_impulse, RobotAdmissionRejected,
+                )
+                from terminal.persistence.sqlite_store import SQLiteStore
+                from terminal.domain.models import TradingAccountId
+                account = TradingAccountId("paper")
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = SQLiteStore.open(Path(tmp) / "paper.sqlite3")
+                    try:
+                        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+                        runtime = store.update_robot_runtime_state(
+                            account, mode="ROBOT_RUNNING", recovery_status="READY",
+                            reason=None, expected_version=runtime.version, updated_at_ms=2)
+                        stored, _ = store.create_robot_candidate(
+                            candidate_id=record.candidate_id, trading_account_id=account,
+                            symbol=Symbol(record.symbol.value), status="APPROVED",
+                            signal_snapshot=record.signal_snapshot,
+                            approved_at_ms=record.approved_at_ms, updated_at_ms=record.updated_at_ms)
+                        stored = store.save_robot_candidate_state(
+                            stored.candidate_id, status="APPROVED", robot_state=record.robot_state,
+                            expected_revision=stored.state_revision, updated_at_ms=record.updated_at_ms)
+                        proof = replace(results[0], state_revision=stored.state_revision,
+                                        snapshot_sha256=stored.snapshot_sha256)
+                        def reserve(epoch=runtime.version, source=proof, coverage=True):
+                            return reserve_triangle_first_impulse(
+                                store, candidate_id=stored.candidate_id,
+                                expected_revision=stored.state_revision, expected_ready_version=epoch,
+                                get_pinned_receipt=lambda _: source, get_book=lambda _: book,
+                                coverage_ready=lambda _: coverage, tick_size=Decimal("0.01"),
+                                clock_ms=lambda: now)
+                        with self.assertRaises(RobotAdmissionRejected):
+                            reserve()
+                        with store.robot_admission_transaction():
+                            self.assertIsNone(reserve(epoch=runtime.version+1))
+                            self.assertIsNone(reserve(source=None))
+                            self.assertIsNone(reserve(coverage=False))
+                            self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                        # Force transaction rollback: no independent reservation
+                        # can survive a failed intent/order commit.
+                        with self.assertRaisesRegex(RuntimeError, "abort owner commit"):
+                            with store.robot_admission_transaction():
+                                selected = reserve()
+                                self.assertIsNotNone(selected)
+                                self.assertEqual(selected[2].direction, "LONG")
+                                self.assertEqual(store.get_robot_reentry_attempt_index(account, stored.candidate_id), 1)
+                                self.assertIsNotNone(store.get_robot_reentry_attempt_risk(account, stored.candidate_id))
+                                self.assertIsNone(reserve())
+                                raise RuntimeError("abort owner commit")
+                        self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+                        from terminal.api.models import CommandResultStatus
+                        from terminal.domain.models import OrderId
+                        from terminal.persistence.sqlite_store import PersistenceError
+                        with self.assertRaises(PersistenceError):
+                            store.create_paper_limit(
+                                client_action_id="wrong", request_fingerprint="wrong",
+                                order_id=OrderId("wrong"), order_link_id="wrong",
+                                trading_account_id=account, symbol=stored.symbol,
+                                side=OrderSide.BUY, price=Decimal("102"), quantity=Decimal("1"),
+                                created_at_ms=now, robot_entry=True, admission_transaction=True)
+                        calls = []
+                        def commit(quantity=Decimal("1")):
+                            def native_create(request):
+                                calls.append(request)
+                                order, created = store.create_paper_limit(
+                                    client_action_id=request.client_action_id.value,
+                                    request_fingerprint="normalized-test-intent",
+                                    order_id=OrderId("triangle-native-entry"),
+                                    order_link_id="triangle-native-entry",
+                                    trading_account_id=account, symbol=stored.symbol,
+                                    side=request.side, price=request.limit_price, quantity=quantity,
+                                    created_at_ms=now, robot_entry=True, admission_transaction=True)
+                                self.assertTrue(created)
+                                return SimpleNamespace(status=CommandResultStatus.COMPLETED,
+                                                       order_id=order.order_id.value)
+                            return commit_triangle_impulse_entry(
+                                store, candidate_id=stored.candidate_id,
+                                expected_revision=stored.state_revision,
+                                expected_ready_version=runtime.version,
+                                get_pinned_receipt=lambda _: proof, get_book=lambda _: book,
+                                coverage_ready=lambda _: True, tick_size=Decimal("0.01"),
+                                daily_marks=lambda: {}, clock_ms=lambda: now, create_entry=native_create)
+                        # A normalized size exceeding the real campaign budget
+                        # rolls back both the native order and reservation.
+                        with patch("terminal.application.triangle_impulse_entry._box_impulse_account_limit",
+                                   return_value=Decimal("100")):
+                            self.assertIsNone(commit(Decimal("100")))
+                            self.assertIsNone(store.get_robot_reentry_attempt_index(account, stored.candidate_id))
+                            self.assertEqual(store.load_active_paper_limits(account, stored.symbol), ())
+                            self.assertEqual(store.get_robot_candidate(stored.candidate_id).state_revision,
+                                             stored.state_revision)
+                            committed_entry = commit()
+                            self.assertIsNotNone(committed_entry)
+                            execution = committed_entry.robot_state["execution"]
+                            self.assertEqual(execution["limit_order_id"], "triangle-native-entry")
+                            self.assertEqual(execution["entry_mode"], TRIANGLE_IMPULSE_LIMIT_MODE)
+                            self.assertEqual(committed_entry.robot_state["direction"], "LONG")
+                            self.assertIsNone(committed_entry.robot_state["breakout_index"])
+                            self.assertEqual(store.get_robot_reentry_attempt_index(account, stored.candidate_id), 1)
+                            self.assertEqual(len(store.load_active_paper_limits(account, stored.symbol)), 1)
+                            from terminal.application.triangle_impulse_entry import (
+                                triangle_owned_order_identity_valid, triangle_impulse_entry_window_valid,
+                            )
+                            native_order, = store.load_active_paper_limits(account, stored.symbol)
+                            self.assertTrue(triangle_owned_order_identity_valid(committed_entry, native_order))
+                            def eligible(event=now, clock=now, version=runtime.version, order=native_order):
+                                return triangle_impulse_entry_window_valid(
+                                    committed_entry, order, ready_version=version, event_ms=event, now_ms=clock)
+                            self.assertTrue(eligible())
+                            self.assertFalse(eligible(version=runtime.version+1))
+                            self.assertFalse(eligible(event=now-1))
+                            self.assertFalse(eligible(clock=window[1]+5001))
+                            self.assertFalse(eligible(order=replace(native_order, filled_quantity=Decimal("0.5"))))
+                            self.assertFalse(eligible(order=replace(native_order, quantity=Decimal("2"))))
+                            self.assertIsNone(commit())
+                            self.assertEqual(len(calls), 2)
+                    finally:
+                        store.close()
+                committed = deepcopy(record)
+                committed.state_revision += 1
+                committed.updated_at_ms = now
+                committed.robot_state["direction"] = "LONG"
+                committed.robot_state["execution"] = {
+                    "entry_mode": TRIANGLE_IMPULSE_LIMIT_MODE,
+                    "entry_admission_version": 2, "triangle_impulse_intent": intent,
+                }
+                self.assertTrue(observer.triangle_impulse_source_current(committed, ready_version=2))
+                self.assertTrue(observer.triangle_impulse_event_valid(committed, book, ready_version=2, now_ms=now))
+                self.assertFalse(observer.triangle_impulse_event_valid(
+                    committed, replace(book, bids=(PriceLevel(Price(Decimal("100")), Quantity(Decimal("10"))),)),
+                    ready_version=2, now_ms=now))
+                self.assertFalse(observer.triangle_impulse_event_valid(
+                    committed, book, ready_version=3, now_ms=now))
+                self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=3))
+                for key, bad in (
+                    ("stop_price", "99"), ("take_price", "110"), ("net_rr", "99"),
+                    ("worst_loss_per_base_usdt", "0.01"), ("price", "103"),
+                    ("generation", intent["generation"]+1),
+                    ("expires_at_ms", intent["expires_at_ms"]+1),
+                    ("client_action_id", "other-order"),
+                ):
+                    with self.subTest(key=key):
+                        changed = deepcopy(committed)
+                        changed.robot_state["execution"]["triangle_impulse_intent"][key] = bad
+                        self.assertFalse(observer.triangle_impulse_source_current(changed, ready_version=2))
+                self.assertFalse(observer.triangle_impulse_source_current(record, ready_version=2))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(replace(results[0], boundary_crossing=None))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(replace(results[0], state_revision=record.state_revision+1))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(executable=replace(book, bids=(
+                        PriceLevel(Price(Decimal("100")), Quantity(Decimal("10"))),)))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(executable=replace(book, health=BookHealth.STALE))
+                with self.assertRaises(RobotEntryLimitError):
+                    quote(clock=window[1]+5001)
+                with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "10"}):
+                    with self.assertRaises(RobotEntryLimitError):
+                        quote()
+                self.assertFalse(observer.recent_once())
+                self.assertEqual(len(rest.requests), 1)
+                snapshots[0] = {**detached, "book_epoch": 2}
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                snapshots[0] = detached
+                record.state_revision += 1
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                record.state_revision -= 1
+                late = replace(detached["tape"]["prints"][-1], trade_id="return",
+                               timestamp_ms=window[1] + 1, received_at_ms=window[1] + 1,
+                               price=Decimal("100"))
+                snapshots[0] = {**detached, "tape": {**detached["tape"],
+                    "prints": detached["tape"]["prints"] + (late,)}}
+                self.assertEqual(observer.get_triangle_recent(record), ())
+                self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=2))
+                observer.release_triangle_entry_pin()
+                self.assertEqual(pins, [])
+                self.assertFalse(observer.triangle_impulse_source_current(committed, ready_version=2))
+                hosts.return_value = ()
+                self.assertEqual(observer.once(), 0)
+                self.assertEqual(observer.get_triangle_recent(record), ())
+        finally:
+            observer.close()
+
+    def test_triangle_native_paper_entry_fill_protection_and_take(self):
+        """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
+        from copy import deepcopy
+        from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from terminal.application.robot_control import start_robot
+        from terminal.domain.models import Category, PositionKey, Symbol, TradingAccountId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.domain.models import Price, Quantity
+        from terminal.runtime.paper_http_server import SerializedPaperRuntime, create_configured_paper_runtime
+        from tests.test_robot_paper_acceptance import _instrument
+        from tests.test_sustained_absorption import L200WindowTests
+
+        # Account predates Moscow midnight; the real daily-loss gate stays on.
+        offset = 20_000 * 86_400_000
+        raw, detached, _, recent, window, now = L200WindowTests().recent_fixture(day_offset=offset)
+        account, symbol = TradingAccountId("paper"), Symbol(raw.symbol.value)
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -1.0, "intercept": 202.0},
+            "lower_line": {"slope": 1.0, "intercept": -2.0},
+            "apex": {"index": 102, "price": 100.0, "valid_intersection": True},
+            "pair_metrics": {"reference_price": "100", "start_width": "10"},
+            "touches": {
+                "lower_touch_points": [{"index": 99, "price": "99", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
+            },
+        }
+        source_ms = offset + 1_500_000
+        snapshot = {
+            "pattern": "Triangle Compression", "symbol": symbol.value,
+            "geometry": geometry, "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+        }
+        state, _ = initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot})
+        frames = deepcopy(detached["book_frames"])
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        detached = {**detached, "book_frames": frames}
+        ctx = _Context(detached["tape"])
+        hub = SimpleNamespace(
+            list_contexts=lambda: (ctx,),
+            subscribe_flow_only=lambda _: ctx,
+            release_flow_only=lambda _: None,
+            promote_flow_research_book=lambda context, rolling=False: True,
+            private_passive_wedge_snapshot=lambda _: detached,
+            retain_box_flow_for_promotion=lambda context, expires_at_ms: True,
+            release_box_flow_handoff=lambda _: None,
+        )
+        clock = [offset - 4 * 3_600_000]
+        def book(bid, ask):
+            return NormalizedOrderBook(
+                symbol=symbol, health=BookHealth.READY, received_at_ms=clock[0],
+                bids=(PriceLevel(Price(Decimal(bid)), Quantity(Decimal("1000"))),),
+                asks=(PriceLevel(Price(Decimal(ask)), Quantity(Decimal("1000"))),),
+                available_depth=1, source_generation=1,
+                source_sequence=clock[0], source_update_id=clock[0],
+                source_event_at_ms=clock[0],
+            )
+        current_book = [None]
+        provider = SimpleNamespace(get_book=lambda _: current_book[0],
+                                   get_current_book_update=lambda _: None)
+        instrument = _instrument(symbol.value)
+        with tempfile.TemporaryDirectory() as temp, patch("time.time", side_effect=lambda: clock[0] / 1000 + 0.0001), patch.dict(
+                os.environ, {"BYBITSCANNER_PAPER_DAILY_LOSS_GATE": "ENABLED",
+                             "ROBOT_MIN_ENTRY_RR": "1.5"}):
+            db = Path(temp) / "paper.sqlite3"
+            runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
+                db, book_provider=provider, instrument_snapshot=instrument,
+                instrument_provider=lambda _: instrument,
+                robot_closed_candle_provider=lambda _: None,
+                robot_latest_geometry_index_provider=lambda *_: 105,
+            ))
+            observer = None
+            try:
+                clock[0] = raw.approved_at_ms
+                started = start_robot(database_path=db, clock_ms=lambda: clock[0])
+                self.assertEqual((started.mode, started.recovery_status), ("ROBOT_RUNNING", "READY"))
+                def stage(owner):
+                    row, created = owner.store.create_robot_candidate(
+                        candidate_id=raw.candidate_id, trading_account_id=account,
+                        symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
+                        approved_at_ms=clock[0], updated_at_ms=clock[0])
+                    self.assertTrue(created)
+                    return owner.store.save_robot_candidate_state(
+                        row.candidate_id, status="APPROVED", robot_state=state,
+                        expected_revision=row.state_revision, updated_at_ms=clock[0])
+                record = runtime.call(stage)
+                self.assertIsNone(record.robot_state["direction"])
+                clock[0] = now
+                current_book[0] = book("101.5", "102")
+                observer = PatternFlowObserver(hub, _REST(recent, None, None), db,
+                    clock_ms=lambda: clock[0], get_candidates=lambda: (record,))
+                def bind(owner):
+                    owner.bind_robot_pattern_flow_observer(
+                        observer.get, box_impulse_source_current=observer.box_impulse_source_current,
+                        box_impulse_observer=observer)
+                    owner.bind_robot_entry_coverage(lambda _: True, lambda _: None,
+                                                    box_impulse_ready=lambda _: True)
+                    owner.bind_autopilot_protection_health(lambda: True)
+                runtime.call(bind)
+                self.assertEqual(observer.once(), 0)
+                self.assertTrue(observer.recent_once())
+                self.assertEqual(len(observer.get_triangle_recent(record)), 1)
+                self.assertTrue(observer.pin_triangle_recent_for_entry(record))
+                self.assertEqual(triangle_flow_bounds(record, window[0]),
+                                 (Decimal("99"), Decimal("101")))
+                # Native PreTradeGuard and durable LIMIT creation; no mocked
+                # create_entry, account limit, risk reservation or fill finalizer.
+                committed = runtime.call(lambda owner: owner._robot_commit_triangle_impulse_entry(
+                    record, started.version, ({}, 5000), instrument))
+                self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                order_id = committed.robot_state["execution"]["limit_order_id"]
+                self.assertEqual(committed.robot_state["phase"], "TRIANGLE_IMPULSE_ENTRY")
+                self.assertIsNone(committed.robot_state["breakout_index"])
+                self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
+                                 {symbol.value: "ENTRY_PENDING"})
+                self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
+                    account, symbol)))
+                def event(event_id, bid, ask):
+                    clock[0] += 100
+                    current_book[0] = book(bid, ask)
+                    return runtime.call(lambda owner: owner.process_robot_market_event(
+                        symbol.value, current_book[0], event_id=event_id, received_at_ms=clock[0]))
+                # A marketable quote inside the Triangle must not fill.
+                event("triangle-inside", "99.9", "100")
+                order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
+                self.assertEqual(order.filled_quantity, 0)
+                event("triangle-fill", "101.5", "102")
+                trade = runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(account, symbol))
+                self.assertIsNotNone(trade, "native ordered event did not finalize the Triangle fill")
+                self.assertEqual(trade.candidate_id, record.candidate_id)
+                self.assertEqual(trade.direction, "LONG")
+                self.assertEqual(trade.entry_path, "LIMIT")
+                self.assertGreater(trade.entry_quantity, 0)
+                key = PositionKey(account, Category.LINEAR, symbol, 0)
+                protection = runtime.call(lambda owner: owner.store.get_protection_projection(key))
+                self.assertIsNotNone(protection)
+                # The durable trade preserves raw strategy geometry; protection
+                # must equal the exact executable ticks, as in Robot reconciliation.
+                from terminal.application.normalization import normalize_limit_price
+                from terminal.domain.models import OrderSide
+                self.assertEqual(protection.status, "confirmed_active")
+                self.assertIsNone(protection.pending_command_id)
+                self.assertEqual(protection.stop_loss, normalize_limit_price(
+                    trade.stop_price, instrument.tick_size, OrderSide.SELL))
+                self.assertEqual(protection.take_profit, normalize_limit_price(
+                    trade.take_price, instrument.tick_size, OrderSide.SELL))
+                self.assertLess(protection.stop_loss, trade.average_entry)
+                self.assertGreater(protection.take_profit, trade.average_entry)
+                self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
+                                 {symbol.value: "EXPOSURE"})
+                self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                    record.candidate_id)).status, "OPEN")
+                # The same ordered production protection path executes the TAKE.
+                take = protection.take_profit
+                event("triangle-take", str(take + instrument.tick_size),
+                      str(take + 2 * instrument.tick_size))
+                closed = runtime.call(lambda owner: owner.store.get_robot_trade(trade.trade_id))
+                self.assertEqual(closed.exit_reason, "TAKE")
+                self.assertIsNotNone(closed.exit_time_ms)
+                position = runtime.call(lambda owner: owner.store.get_position_projection(key))
+                self.assertEqual(position.side.value, "Flat")
+                self.assertEqual(position.quantity.value, Decimal("0"))
+                self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                    account, symbol)), ())
+                self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_runtime_state(
+                    account)).recovery_status, "READY")
+            finally:
+                if observer is not None:
+                    observer.close()
+                runtime.close()
+
     def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
         from tests.test_sustained_absorption import L200WindowTests
 

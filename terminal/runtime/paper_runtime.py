@@ -301,6 +301,9 @@ class RobotPaperActionExecutor:
     def box_impulse_entry(self, record, ready_epoch):
         return self._runtime._dispatch_box_impulse_entry(record, ready_epoch)
 
+    def triangle_impulse_entry(self, record, ready_epoch):
+        return self._runtime._dispatch_triangle_impulse_entry(record, ready_epoch)
+
     def create_limit(self, request):
         return self._runtime._dispatch_robot_command(lambda runtime: runtime._robot_create_limit(request))
 
@@ -857,6 +860,7 @@ class PaperRuntime:
             raise ValueError("Box impulse PAPER gate must be explicit bool")
         self._box_impulse_paper_enabled = box_impulse_paper_enabled
         self._box_impulse_observer = None
+        self._triangle_impulse_observer = None
         self._box_impulse_coverage_ready = None
         # (arm, release) of RobotProtectionCoverageManager, bound by the composition
         # root before the monitor may create a resting entry LIMIT.
@@ -1302,6 +1306,14 @@ class PaperRuntime:
                 self._robot_breakout_monitor.on_box_impulse_observation,
             )
             self._box_impulse_observer = box_impulse_observer
+        if box_impulse_observer is not None:
+            # The existing PAPER flow binding is the composition boundary.
+            # No new feature switch or separate activation for Triangle.
+            from robot_state_machine import triangle_flow_bounds
+            box_impulse_observer.bind_triangle_flow(
+                triangle_flow_bounds, self._robot_breakout_monitor.on_triangle_impulse_observation,
+            )
+            self._triangle_impulse_observer = box_impulse_observer
 
     def start_robot_monitor(
         self, dispatcher: Callable[[Callable[["PaperRuntime"], object]], object],
@@ -1547,6 +1559,16 @@ class PaperRuntime:
         """
         import robot_state_machine
 
+        if isinstance(signal_snapshot, Mapping) and signal_snapshot.get("pattern") == "Triangle Compression":
+            # Geometry is a time-bounded aiming context only. Source M5 is
+            # proven by the canonical handoff; actual L200/prints remain mandatory.
+            try:
+                if signal_snapshot.get("symbol") != symbol:
+                    return None
+                return robot_state_machine.triangle_snapshot_live_at(
+                    signal_snapshot, int(time.time() * 1000))
+            except Exception:
+                return None
         evidence = self.robot_catchup_evidence
         if evidence is None or not isinstance(signal_snapshot, Mapping):
             return None
@@ -1786,6 +1808,88 @@ class PaperRuntime:
             get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
             instrument=instrument, coverage_ready=coverage_ready,
             daily_marks=lambda: marks, clock_ms=lambda: int(time.time() * 1000),
+            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+        )
+
+    def _dispatch_triangle_impulse_entry(self, record, ready_epoch):
+        """Same bounded off-owner promotion, marks and serialized entry as Box."""
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        observer = self._triangle_impulse_observer
+        if (observer is None or self._box_impulse_coverage_ready is None
+                or self.store.is_owned_by_current_thread()
+                or self._robot_command_dispatcher is None
+                or record.trading_account_id != self._paper_account_id):
+            return None
+        if not observer.pin_triangle_recent_for_entry(record):
+            return None
+        symbol = record.symbol.value
+        armed = dispatch_started = False
+        result = None
+        try:
+            receipt = observer.get_pinned_triangle_recent(record)
+            if receipt is None:
+                return None
+            deadline = receipt.end_ms + RECENT_BOX_MAX_AGE_MS
+            marks = self._prepare_autopilot_daily_marks()
+            instrument = self._instrument_provider(symbol)
+            if observer.get_pinned_triangle_recent(record) is None:
+                return None
+            if not self._arm_robot_entry_coverage(symbol):
+                return None
+            armed = True
+            while int(time.time() * 1000) <= deadline:
+                if observer.get_pinned_triangle_recent(record) is None:
+                    return None
+                if self._box_impulse_coverage_ready(symbol) is True:
+                    book = self._streamed_book(record.symbol)
+                    if book is not None and book.health is BookHealth.READY:
+                        break
+                time.sleep(0.02)
+            else:
+                return None
+            dispatch_started = True
+            result = self._dispatch_robot_command(lambda owner: owner._robot_commit_triangle_impulse_entry(
+                record, ready_epoch, marks, instrument,
+            ))
+            dispatch_started = False
+            return result
+        finally:
+            if result is None and not dispatch_started:
+                observer.release_triangle_entry_pin()
+                if armed:
+                    self._release_robot_entry_coverage(symbol)
+            # Keep committed/uncertain ownership and its original deadline.
+            # Coverage resync adopts the durable order or retires an orphan arm.
+
+    def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument):
+        """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
+
+        Instrument and marks must already be prepared off-owner. No REST,
+        subscription mutation, or direct exchange transport in Admission.
+        """
+        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+
+        observer = getattr(self, "_triangle_impulse_observer", None)
+        coverage = self._box_impulse_coverage_ready
+        if (self._account_id != self._paper_account_id or observer is None
+                or coverage is None or self._shadow_protection_health() is not True
+                or instrument.symbol != record.symbol.value
+                or instrument.category is not Category.LINEAR or instrument.status != "Trading"):
+            return None
+        context = PaperCommandContextProvider(
+            store=self.store, account_id=self._paper_account_id, instrument=instrument,
+        )
+        return commit_triangle_impulse_entry(
+            self.store, candidate_id=record.candidate_id,
+            expected_revision=record.state_revision, expected_ready_version=ready_epoch,
+            get_pinned_receipt=observer.get_pinned_triangle_recent,
+            get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
+            coverage_ready=lambda symbol: (coverage(symbol) is True
+                                           and self._shadow_protection_health() is True),
+            tick_size=instrument.tick_size, daily_marks=lambda: marks,
+            clock_ms=lambda: int(time.time() * 1000),
+            create_entry=lambda request: self._create_limit(
+                request, context, robot_entry=True, admission_transaction=True),
             max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
         )
 
@@ -2577,6 +2681,14 @@ class PaperRuntime:
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
             stamp = execution.get("entry_admission_version")
+            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
+                if (candidate.status == "APPROVED" and phase == "TRIANGLE_IMPULSE_ENTRY"
+                        and execution.get("entry_mode") == "TRIANGLE_IMPULSE_LIMIT_V1"):
+                    order_id = execution.get("limit_order_id")
+                    if isinstance(order_id, str) and order_id:
+                        linked[order_id] = stamp
+                        note_owner(order_id, candidate)
+                continue
             if candidate.status == "APPROVED" and (
                 phase == "RETEST_DETECTED"
                 or (phase in ("WAITING_RETEST", "L_SHAPE_WAITING_RETEST")
@@ -2672,6 +2784,35 @@ class PaperRuntime:
             candidate_state = candidate.robot_state or {}
             execution = candidate_state.get("execution") or {}
             if not isinstance(execution, Mapping):
+                continue
+            if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
+                from terminal.application.triangle_impulse_entry import triangle_impulse_entry_window_valid
+                order_id = execution.get("limit_order_id")
+                order = active_by_id.get(order_id)
+                if order is not None:
+                    observer = getattr(self, "_triangle_impulse_observer", None)
+                    coverage = getattr(self, "_box_impulse_coverage_ready", None)
+                    now = int(time.time() * 1000)
+                    try:
+                        intent = execution["triangle_impulse_intent"]
+                        owned = self.store.get_robot_paper_limit_by_create_action(
+                            self._paper_account_id, symbol, intent["client_action_id"])
+                        valid = (
+                            ready and owned == order
+                            and robot_entries.get(order_id) == (symbol, state.version)
+                            and triangle_impulse_entry_window_valid(
+                                candidate, order, ready_version=state.version,
+                                event_ms=event_received_at_ms, now_ms=now)
+                            and callable(coverage) and coverage(symbol.value) is True
+                            and self._shadow_protection_health() is True
+                            and observer is not None
+                            and observer.triangle_impulse_event_valid(
+                                candidate, event_book, ready_version=state.version, now_ms=now)
+                        )
+                    except Exception:
+                        valid = False
+                    if not valid:
+                        stale_impulse_ids.add(order_id)
                 continue
             if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
                 # The real owned ENTRY identities, not arbitrary fields in
@@ -2783,6 +2924,13 @@ class PaperRuntime:
                     continue
                 execution = candidate.robot_state.get("execution") or {}
                 phase = candidate.robot_state.get("phase")
+                if (getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression":
+                    if (candidate.status == "APPROVED" and phase == "TRIANGLE_IMPULSE_ENTRY"
+                            and execution.get("entry_mode") == "TRIANGLE_IMPULSE_LIMIT_V1"):
+                        order_id = execution.get("limit_order_id")
+                        if isinstance(order_id, str) and order_id:
+                            owned_limit_ids.add(order_id)
+                    continue
                 if candidate.status == "APPROVED" and (
                     phase == "RETEST_DETECTED"
                     or (phase in ("WAITING_RETEST", "L_SHAPE_WAITING_RETEST")
@@ -3417,6 +3565,15 @@ class PaperRuntime:
         match_event_id: str,
         context_provider: "PaperCommandContextProvider",
     ) -> int:
+        if any(c.signal_snapshot.get("pattern") == "Triangle Compression"
+               and c.status in {"APPROVED", "OPEN"}
+               and (c.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY"
+               for c in self.store.load_active_robot_candidates_for_symbol(self._paper_account_id, symbol)):
+            # Use only the ordered Robot event pipeline, never the older
+            # generic matcher/protection close for an owned Triangle.
+            finalized, obligation = self.process_robot_market_event(
+                symbol.value, book, event_id=match_event_id, received_at_ms=book.received_at_ms)
+            return len(finalized) + int(obligation is not None)
         box_candidates = tuple(
             candidate
             for candidate in self.store.load_robot_candidates_for_symbol(
@@ -3633,7 +3790,13 @@ class PaperRuntime:
                 continue
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
-            if phase == "RETEST_DETECTED" or (
+            # This lightweight projection deliberately has no signal_snapshot.
+            # Keep coverage for the durable Triangle entry phase and mode.
+            if phase == "TRIANGLE_IMPULSE_ENTRY":
+                if execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1":
+                    continue
+                order_ids = (execution.get("limit_order_id"),)
+            elif phase == "RETEST_DETECTED" or (
                 phase in ("WAITING_RETEST", "L_SHAPE_WAITING_RETEST")
                 and execution.get("entry_mode") == "IMPULSE_EARLY_LIMIT"
             ):
@@ -7336,7 +7499,7 @@ class PaperRuntime:
 
     def _create_limit(
         self, request: LimitCommandRequest, context_provider: PaperCommandContextProvider,
-        *, robot_entry: bool = False,
+        *, robot_entry: bool = False, admission_transaction: bool = False,
     ) -> PaperLimitMutationResult:
         symbol = request.symbol.strip().upper()
         if request.time_in_force is not TimeInForce.GTC:
@@ -7384,6 +7547,7 @@ class PaperRuntime:
             quantity=admitted.final_quantity,
             created_at_ms=int(time.time() * 1000),
             robot_entry=robot_entry,
+            **({"admission_transaction": True} if admission_transaction else {}),
         )
         return PaperLimitMutationResult(
             request.client_action_id.value, CommandResultStatus.COMPLETED,

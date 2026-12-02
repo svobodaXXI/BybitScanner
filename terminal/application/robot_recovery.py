@@ -215,7 +215,41 @@ class RobotRecoveryCoordinator:
                 raise RobotRecoveryError(f"unexpected restart status: {status}")
             decisions = list(position_decisions)
             for candidate in approved:
+                staged_triangle = self._is_staged_triangle(candidate)
+                if staged_triangle and (
+                    not self._store.prove_approved_candidate_never_traded(candidate)
+                    or self._store.get_robot_reentry_attempt_index(
+                        self._account_id, candidate.candidate_id) is not None
+                    or self._store.get_protection_projection(PositionKey(
+                        self._account_id, Category.LINEAR, candidate.symbol, 0)) is not None
+                ):
+                    raise RobotRecoveryError("Triangle targeting has unproven execution lineage")
                 try:
+                    if staged_triangle:
+                        from robot_state_machine import (
+                            initialize_triangle_from_m5, triangle_snapshot_live_at,
+                            PHASE_EXPIRED_AT_APEX, EVENT_EXPIRED_AT_APEX,
+                        )
+                        canonical, _ = initialize_triangle_from_m5(self._candidate_payload(candidate))
+                        current = dict(candidate.robot_state)
+                        current.pop("revision", None)
+                        if current != canonical or candidate.signal_snapshot.get("symbol") != candidate.symbol.value:
+                            raise RobotRecoveryError("Triangle staged targeting state is not canonical")
+                        # A directionless targeting host never consumes missed
+                        # candles. The next entry still requires fresh native flow.
+                        live = triangle_snapshot_live_at(candidate.signal_snapshot, self._now_ms())
+                        state = current if live else {
+                            **current, "phase": PHASE_EXPIRED_AT_APEX,
+                            "last_event": EVENT_EXPIRED_AT_APEX,
+                        }
+                        decisions.append(RestartDecision(
+                            RESUME_WAITING if live else EXPIRED_AT_APEX,
+                            candidate_id=candidate.candidate_id,
+                            reason="TRIANGLE_TARGETING_NO_REPLAY" if live else EVENT_EXPIRED_AT_APEX,
+                            state=state,
+                        ))
+                        continue
+                    self._validate_pending_triangle_entry(candidate, hold_reconciling=hold_reconciling)
                     indices = self._latest_geometry_indices((candidate,))
                     candidate_status, candidate_decisions = reconcile_restart(
                         durable_mode=ROBOT_RUNNING,
@@ -461,6 +495,43 @@ class RobotRecoveryCoordinator:
                     f"Robot protection is incomplete for {candidate.symbol.value}"
                 )
 
+    def _validate_pending_triangle_entry(self, candidate, *, hold_reconciling):
+        if (candidate.signal_snapshot.get("pattern") != "Triangle Compression"
+                or (candidate.robot_state or {}).get("phase") != "TRIANGLE_IMPULSE_ENTRY"):
+            return
+        from terminal.application.triangle_impulse_entry import triangle_owned_order_identity_valid
+
+        try:
+            intent = candidate.robot_state["execution"]["triangle_impulse_intent"]
+            order = self._store.get_robot_paper_limit_by_create_action(
+                self._account_id, candidate.symbol, intent["client_action_id"])
+            if order is None or not triangle_owned_order_identity_valid(candidate, order):
+                raise RobotRecoveryError("Triangle pending entry ownership is unproven")
+            if order.filled_quantity > 0:
+                # A crash between fill and protection must never be treated
+                # as a flat candidate or a new entry. Explicit reconciliation
+                # runs the canonical pending-entry protection path.
+                if not hold_reconciling:
+                    raise RobotRecoveryError("Triangle pending fill requires protection reconciliation")
+                return
+            position = self._store.get_position_projection(
+                PositionKey(self._account_id, Category.LINEAR, candidate.symbol, 0))
+            if (self._store.load_executions_for_order(self._account_id, order.order_id)
+                    or (position is not None and
+                        (position.side is not PositionSide.FLAT or position.quantity.value != 0))):
+                raise RobotRecoveryError("Triangle unfilled entry flat evidence is unproven")
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            raise RobotRecoveryError("Triangle pending entry ownership is unproven") from exc
+
+    @staticmethod
+    def _is_staged_triangle(candidate) -> bool:
+        state = candidate.robot_state or {}
+        return (
+            candidate.signal_snapshot.get("pattern") == "Triangle Compression"
+            and state.get("phase") == "WAITING_BREAKOUT"
+            and state.get("execution") in (None, {})
+        )
+
     @staticmethod
     def _needs_geometry_evidence(candidate) -> bool:
         """True if recovery asks the geometry-index provider about this candidate."""
@@ -471,6 +542,9 @@ class RobotRecoveryCoordinator:
                 and candidate.robot_state.get("phase") == "BOX_ENTRY_READY"
             )
             or robot_l_shape.is_l_shape_snapshot(candidate.signal_snapshot)
+            or RobotRecoveryCoordinator._is_staged_triangle(candidate)
+            or (candidate.signal_snapshot.get("pattern") == "Triangle Compression"
+                and (candidate.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY")
         )
 
     def symbols_needing_geometry_evidence(self) -> tuple[str, ...]:
