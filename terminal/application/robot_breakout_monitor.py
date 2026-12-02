@@ -1543,6 +1543,24 @@ class RobotBreakoutMonitor:
         finally:
             self._tick_lock.release()
 
+    def on_triangle_impulse_observation(self, record, ready_epoch) -> bool:
+        """One intrabar owner attempt, under the same idle guard as Box."""
+        from terminal.market_data.passive_box_replay import triangle_recent_directions
+        if (self._account_id.value != "paper" or not self._started or self._stop.is_set()
+                or record.trading_account_id != self._account_id
+                or type(ready_epoch) is not int
+                or not triangle_recent_directions(record, decision_ms=self._now_ms())):
+            return False
+        step = getattr(self._action_executor, "triangle_impulse_entry", None)
+        if not callable(step) or not self._tick_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._stop.is_set():
+                return False
+            return step(record, ready_epoch) is not None
+        finally:
+            self._tick_lock.release()
+
     def _advance_box_entry_ready(
         self, record: RobotCandidateRecord, *, match_resting_orders: bool = True,
     ) -> bool:
