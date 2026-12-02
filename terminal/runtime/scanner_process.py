@@ -67,10 +67,10 @@ def _is_bybit_read_timeout(error: BaseException) -> bool:
             continue
         seen.add(id(item))
         if (isinstance(item, ReadTimeoutError)
-                and getattr(item.pool, "host", None) == "api.bybit.com"):
+                and getattr(getattr(item, "pool", None), "host", None) == "api.bybit.com"):
             return True
         if isinstance(item, BaseException):
-            pending.extend(x for x in (*item.args, item.__cause__, item.__context__)
+            pending.extend(x for x in (*item.args, item.__cause__)
                            if isinstance(x, BaseException))
     return False
 
@@ -211,6 +211,12 @@ def _stop_active_child_at_exit() -> None:
     process = _active_process
     if process is not None and process.exitcode is None:
         _hard_stop(process)
+
+
+def scanner_child_quiescent() -> bool:
+    """No unreaped Scanner child, including a failed hard-stop."""
+    process = _active_process
+    return process is None or process.exitcode is not None
 
 
 def _end_child(process) -> None:
