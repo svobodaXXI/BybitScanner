@@ -946,7 +946,7 @@ class ObserverTests(unittest.TestCase):
         detached = {**original, "book_frames": frames}
         snapshots = [detached]
         ctx = _Context(detached["tape"])
-        calls, notifications = [], []
+        calls, notifications, pins = [], [], []
         rest = _REST(recent, None, None)
         hub = SimpleNamespace(
             list_contexts=lambda: (ctx,),
@@ -955,6 +955,9 @@ class ObserverTests(unittest.TestCase):
             promote_flow_research_book=lambda context, rolling=False:
                 calls.append(("promote", context, rolling)) or True,
             private_passive_wedge_snapshot=lambda context: snapshots[0],
+            retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                pins.append((context, expires_at_ms)) or True,
+            release_box_flow_handoff=lambda context: pins.clear(),
         )
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
                                        get_candidates=lambda: (record,))
@@ -974,6 +977,12 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(len(rest.requests), 1)
                 self.assertEqual(observer.get_triangle_recent(record), ())
                 self.assertFalse(observer.pin_triangle_recent_for_entry(record))
+                self.assertTrue(observer.pin_wedge_recent_for_entry(record))
+                self.assertIs(observer.get_pinned_wedge_recent(record), results[0])
+                self.assertFalse(observer.pin_wedge_recent_for_entry(record))
+                self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                observer.release_triangle_entry_pin()
+                self.assertEqual(pins, [(ctx, window[1]+5000)])
                 self.assertIsNone(record.robot_state["breakout_index"])
                 received, last = detached["book_frames"][-1]
                 gap = {**last, "type": "delta",
@@ -982,6 +991,9 @@ class ObserverTests(unittest.TestCase):
                 snapshots[0] = {**detached, "book_frames":
                     detached["book_frames"] + ((received, gap),)}
                 self.assertEqual(observer.get_wedge_recent(record), ())
+                self.assertIsNone(observer.get_pinned_wedge_recent(record))
+                observer.release_wedge_entry_pin()
+                self.assertEqual(pins, [])
         finally:
             observer.close()
 

@@ -407,7 +407,7 @@ class PatternFlowObserver:
         self._wedge_callback = None
         self._boundary_selected: tuple | None = None
         self._boundary_recent: tuple | None = None
-        self._triangle_entry_pin: tuple | None = None
+        self._boundary_entry_pin: tuple | None = None
         self._last_recent_request_ms: int | None = None
 
     def bind_box_entry_callback(self, callback) -> None:
@@ -1107,6 +1107,16 @@ class PatternFlowObserver:
         return self._get_boundary_recent(record)
 
     def pin_triangle_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def pin_wedge_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge"):
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def _pin_boundary_recent_for_entry(self, record) -> bool:
         """Retain one original directional wave through protected promotion.
 
         Reuse the same hub lease as Box. Ambiguous direction, stale tail or an
@@ -1114,9 +1124,9 @@ class PatternFlowObserver:
         """
         with self._lock:
             cached = self._boundary_recent
-            if self._triangle_entry_pin is not None or self._box_entry_pin is not None:
+            if self._boundary_entry_pin is not None or self._box_entry_pin is not None:
                 return False
-        results = self._triangle_receipts_current(record, cached)
+        results = self._boundary_receipts_current(record, cached)
         if len(results) != 1 or results[0].boundary_crossing.wave_accelerating is not True:
             return False
         result, = results
@@ -1125,7 +1135,7 @@ class PatternFlowObserver:
         if not self._hub.retain_box_flow_for_promotion(
                 context, expires_at_ms=result.end_ms + RECENT_BOX_MAX_AGE_MS):
             return False
-        if self._triangle_receipts_current(record, pinned) != (result,):
+        if self._boundary_receipts_current(record, pinned) != (result,):
             self._hub.release_box_flow_handoff(context)
             return False
         # Freeze the original host too: after the canonical owner persists an
@@ -1133,19 +1143,31 @@ class PatternFlowObserver:
         from copy import deepcopy
         original = deepcopy(record)
         with self._lock:
-            self._triangle_entry_pin = (original, pinned)
+            self._boundary_entry_pin = (original, pinned)
         return True
 
     def get_pinned_triangle_recent(self, record):
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return None
+        return self._get_pinned_boundary_recent(record)
+
+    def get_pinned_wedge_recent(self, record):
+        if record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge"):
+            return None
+        return self._get_pinned_boundary_recent(record)
+
+    def _get_pinned_boundary_recent(self, record):
         """One original pre-commit receipt, including after planned promotion."""
         with self._lock:
-            pin = self._triangle_entry_pin
+            pin = self._boundary_entry_pin
         if pin is None:
             return None
         original, cached = pin
-        if not self._same_recent_host(record, cached[2]):
+        if (record.signal_snapshot != original.signal_snapshot
+                or record.symbol != original.symbol
+                or not self._same_recent_host(record, cached[2])):
             return None
-        results = self._triangle_receipts_current(original, cached)
+        results = self._boundary_receipts_current(original, cached)
         return results[0] if len(results) == 1 else None
 
     def triangle_impulse_source_current(self, record, *, ready_version) -> bool:
@@ -1154,14 +1176,15 @@ class PatternFlowObserver:
             TRIANGLE_IMPULSE_LIMIT_MODE, triangle_impulse_intent_matches_source,
         )
         with self._lock:
-            pin = self._triangle_entry_pin
+            pin = self._boundary_entry_pin
         if pin is None:
             return False
         original, cached = pin
         try:
             execution = record.robot_state["execution"]
             intent = execution["triangle_impulse_intent"]
-            if (record.status not in {"APPROVED", "OPEN"}
+            if (original.signal_snapshot.get("pattern") != "Triangle Compression"
+                    or record.status not in {"APPROVED", "OPEN"}
                     or record.trading_account_id.value != "paper"
                     or record.candidate_id != original.candidate_id
                     or record.snapshot_sha256 != original.snapshot_sha256
@@ -1187,7 +1210,7 @@ class PatternFlowObserver:
             if not self.triangle_impulse_source_current(record, ready_version=ready_version):
                 return False
             with self._lock:
-                pin = self._triangle_entry_pin
+                pin = self._boundary_entry_pin
             if pin is None:
                 return False
             original, _ = pin
@@ -1218,10 +1241,19 @@ class PatternFlowObserver:
             return False
 
     def release_triangle_entry_pin(self) -> None:
-        """Release only this passive handoff, never the protected subscription."""
+        self._release_boundary_entry_pin(("Triangle Compression",))
+
+    def release_wedge_entry_pin(self) -> None:
+        self._release_boundary_entry_pin(("Falling Wedge", "Rising Wedge"))
+
+    def _release_boundary_entry_pin(self, patterns=None) -> None:
+        """Release only the selected passive handoff, never protected coverage."""
         with self._lock:
-            pin = self._triangle_entry_pin
-            self._triangle_entry_pin = None
+            pin = self._boundary_entry_pin
+            if (pin is not None and patterns is not None
+                    and pin[0].signal_snapshot.get("pattern") not in patterns):
+                return
+            self._boundary_entry_pin = None
         if pin is not None:
             self._hub.release_box_flow_handoff(pin[1][1])
 
@@ -1508,7 +1540,7 @@ class PatternFlowObserver:
         result = self.get_box_recent(record)
         with self._lock:
             cached = self._box_recent
-            if self._triangle_entry_pin is not None:
+            if self._boundary_entry_pin is not None:
                 return False
         if result is None or cached is None or cached[0] is not result:
             return False
@@ -1893,7 +1925,7 @@ class PatternFlowObserver:
             self._flow_probe_symbol = None
         # Never close a requests.Session while the observer is still using it.
         if not self._thread.is_alive():
-            self.release_triangle_entry_pin()
+            self._release_boundary_entry_pin()
             self._rest.close()
 
     def early_preview(self, record) -> EarlyPatternFlowPreview | None:
@@ -2091,9 +2123,9 @@ class PatternFlowObserver:
         # release only the passive retained source; protected coverage owns
         # cancellation/fill/STOP/TAKE independently.
         with self._lock:
-            pin = self._triangle_entry_pin
+            pin = self._boundary_entry_pin
         if pin is not None and now > pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS:
-            self.release_triangle_entry_pin()
+            self._release_boundary_entry_pin()
         if self._capture_only:
             # Diagnostic topic/files only: no REST reads, certification,
             # cached entry evidence or Robot binding.

@@ -119,6 +119,22 @@ class ManualMainTradeLedger:
                 (status, order_id, account, action_id),
             )
 
+    def reconciliation_counts(self, account_id: str) -> dict[str, int] | None:
+        """Read only: unavailable evidence is never reported as zero."""
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT state, COUNT(*) FROM manual_main_actions "
+                    "WHERE account_id=? AND state IN ('PENDING','UNKNOWN') GROUP BY state",
+                    (account_id,),
+                ).fetchall()
+        except sqlite3.Error:
+            return None
+        counts = {"pending": 0, "unknown": 0}
+        for state, count in rows:
+            counts[state.lower()] = count
+        return counts
+
     def close(self) -> None:
         self._conn.close()
 
@@ -136,6 +152,9 @@ class ManualMainTrader:
     @property
     def enabled(self) -> bool:
         return self._enabled is True
+
+    def reconciliation_counts(self, account_id: str) -> dict[str, int] | None:
+        return self._ledger.reconciliation_counts(account_id)
 
     def can_trade(self, account_id: str) -> bool:
         if not self.enabled:

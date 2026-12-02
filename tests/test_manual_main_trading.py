@@ -155,6 +155,41 @@ def test_main_transport_allows_first_attempt_but_no_retry(tmp_path, operation):
         ledger.close()
 
 
+def test_main_summary_reports_scoped_reconciliation_without_mutation(setup):
+    from terminal.runtime.manual_main_read_server import MainReadHandler, PREFIX
+
+    trader, accounts, api, ledger = setup
+    other = "bybit-other"
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 0}
+    ledger.reserve(ACCOUNT, "pending-test", "fp1", "limit")
+    ledger.reserve(other, "unknown-test", "fp2", "limit")
+    ledger.finish(other, "unknown-test", "UNKNOWN", None)
+    assert ledger.reconciliation_counts(other) == {"pending": 0, "unknown": 1}
+
+    handler = object.__new__(MainReadHandler)
+    handler.path = f"{PREFIX}/accounts/{ACCOUNT}/summary"
+    handler.accounts = accounts
+    handler.trader = trader
+    responses = []
+    handler._json = lambda status, body: responses.append((status, body))
+    handler.do_GET()
+    status, body = responses[-1]
+    assert status == 200
+    assert body["summary"]["action_reconciliation"] == {"pending": 1, "unknown": 0}
+    ledger.finish(ACCOUNT, "pending-test", "UNKNOWN", None)
+    handler.do_GET()
+    assert responses[-1][1]["summary"]["action_reconciliation"] == {"pending": 0, "unknown": 1}
+    with pytest.raises(ManualMainTradeBlocked, match="main_reconciliation_required"):
+        trader.submit("market", MARKET)
+    assert api.calls == []
+
+
+def test_reconciliation_read_failure_is_not_zero(tmp_path):
+    ledger = ManualMainTradeLedger(tmp_path / "actions.sqlite3")
+    ledger.close()
+    assert ledger.reconciliation_counts(ACCOUNT) is None
+
+
 def test_exchange_timeout_is_fenced_without_retry_across_restart(tmp_path):
     path = tmp_path / "actions.sqlite3"
     accounts = FakeAccounts()
