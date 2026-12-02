@@ -532,6 +532,67 @@ class PlateauImpulseWitnessTest(unittest.TestCase):
         print("QCOM_PLATEAU_NATIVE",json.dumps(dict(baseline=identity(baseline),variant=identity(variant)),
                                                default=str,sort_keys=True))
         self.assertEqual(find_pivots(frame.copy()),(hs,ls))
+        # Separate the missing as-of support from post-formation price action.
+        # H189 only becomes confirmed at decision 192 (three closed bars).
+        # L187 is a raw confirmed support but is omitted by the 0.3% local
+        # alternation filter; L194 is not yet confirmed.
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        from geometry.wedge_boundaries import build_strict_wedge_support_lines
+        from geometry.triangle_boundaries import anchor_order_possible
+        from wedge.detector import detect_structure
+        decision=192
+        prefix_frame=frame.iloc[:decision+1].copy()
+        ph,pl=find_pivots(prefix_frame.copy())
+        _,raw_lows=find_pivots(prefix_frame.copy(),min_change=0)
+        _,local_lows=local_alternation_pivots(prefix_frame,decision)
+        self.assertIn(187,[p["index"] for p in raw_lows])
+        self.assertNotIn(187,[p["index"] for p in local_lows])
+        self.assertNotIn(194,[p["index"] for p in raw_lows])
+        self.assertIn(189,[p["index"] for p in ph])
+        upper_pool=filter_candidates(build_candidate_lines(ph))
+        lower_pool=filter_candidates(build_candidate_lines(pl))
+        _,strict_pool=build_strict_wedge_support_lines(ph,pl,upper_pool,lower_pool,prefix_frame,decision)
+        pick=lambda pool,a,b:next((c for c in pool if (c["anchor_index"],c["second_index"])==(a,b)),None)
+        self.assertIsNone(pick(strict_pool,155,164))
+        target_upper=pick(upper_pool,159,189)
+        self.assertIsNotNone(target_upper)
+        plateau=next(p for p in ql if p["index"]==164)
+        support=next(p for p in raw_lows if p["index"]==187)
+        augmented=sorted([*local_lows,plateau,support],key=lambda p:p["index"])
+        target_lower=pick(build_candidate_lines(augmented,min_line_span=1),155,164)
+        self.assertIsNotNone(target_lower)
+        self.assertEqual(target_lower["structure_span"],32)
+        self.assertEqual([p["index"] for p in target_lower["points"]],[155,164,181,187])
+        self.assertEqual(evaluate_strict_wedge_wicks(target_lower["line"],prefix_frame,
+                         "lower",189,decision),[156])
+        self.assertEqual(evaluate_strict_wedge_wicks(target_lower["line"],frame,
+                         "lower",194,198),[156,192,193,194])
+        target_lower["strict_wedge_support"]="lower"
+        self.assertTrue(anchor_order_possible(target_upper["line"],target_lower["line"],ph,pl))
+        evaluated=engine.evaluate_candidate_pair(target_upper,target_lower,highs=ph,lows=pl,
+                                                 current_index=decision,candles=prefix_frame)
+        # Observe all existing gates unchanged; this test is diagnostic,
+        # not authorization to publish a weakly supported signal.
+        original=engine.build_strict_wedge_support_lines
+        def supply(*args,**kwargs):
+            u,l=original(*args,**kwargs)
+            return u,l+[target_lower]
+        prefix_baseline=engine.analyze_geometry(ph,pl,decision,prefix_frame,_freshness_predicate)
+        with patch.object(engine,"build_strict_wedge_support_lines",side_effect=supply):
+            prefix_variant=engine.analyze_geometry(ph,pl,decision,prefix_frame,_freshness_predicate)
+        details=None if evaluated is None else dict(
+            identity=identity(evaluated),validation=evaluated.validation,
+            wick=evaluated.pair_metrics.get("strict_wick_exception_index"),
+            boundary=engine._is_boundary_structurally_valid(evaluated),
+            local=engine._is_candidate_local(evaluated,decision),
+            fresh=engine._is_candidate_fresh(evaluated,_freshness_predicate),
+            detected=detect_structure(evaluated,candles=prefix_frame).get("detected"))
+        print("QCOM_PREFIX_SUPPORT",json.dumps(dict(decision=decision,
+            upper_points=[p["index"] for p in target_upper["points"]],
+            lower_points=[p["index"] for p in target_lower["points"]],
+            direct=details,baseline=identity(prefix_baseline),
+            with_raw_support=identity(prefix_variant)),default=str,sort_keys=True))
+
         if variant is not None:
             self.assertNotEqual((variant.upper_line["anchor_index"],variant.lower_line["anchor_index"]),(140,155))
 
