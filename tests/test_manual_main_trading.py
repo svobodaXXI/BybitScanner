@@ -240,6 +240,36 @@ def test_pending_and_non_create_operations_do_not_query_by_client_id(setup):
     assert api.calls == []
 
 
+@pytest.mark.parametrize("operation", ["market", "limit"])
+def test_http_journal_fence_reports_blocked_new_action_without_dispatch(setup, operation):
+    import io
+    import json
+    from terminal.runtime.manual_main_read_server import MainReadHandler
+
+    trader, _, api, ledger = setup
+    ledger.reserve(ACCOUNT, "previous-action", "fp", "limit")
+    ledger.finish(ACCOUNT, "previous-action", "UNKNOWN", None)
+    request = MARKET if operation == "market" else {**MARKET, "limit_price": "99"}
+    raw = json.dumps(request).encode()
+    handler = object.__new__(MainReadHandler)
+    handler.trader = trader
+    handler.headers = {
+        "Host": "terminal.example", "Origin": "https://terminal.example",
+        "Content-Type": "application/json", "Content-Length": str(len(raw)),
+    }
+    handler.rfile = io.BytesIO(raw)
+    responses = []
+    handler._json = lambda status, body: responses.append((status, body))
+    handler._trade(operation)
+    assert responses == [(409, {
+        "ok": False, "error": "main_reconciliation_required", "status": "blocked",
+        "reason_code": "main_reconciliation_required", "command_id": None,
+        "order_link_id": None, "reconciliation_required": False,
+    })]
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    assert api.calls == []
+
+
 def test_reconciliation_read_failure_is_not_zero(tmp_path):
     ledger = ManualMainTradeLedger(tmp_path / "actions.sqlite3")
     ledger.close()
