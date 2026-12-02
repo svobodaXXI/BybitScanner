@@ -449,6 +449,55 @@ def first_wave_extension_valid(upper_line, lower_line, highs, lows):
     return valid
 
 
+def _confirmed_triangle_wick_extension(side, skipped, b, points, candles, end, current_index):
+    """One skipped contact, replaced by a confirmed two-candle outer extreme.
+
+    A triangle ray from the earlier contact cannot contain either wick,
+    even at the horizontal limiting slope. Both bodies must stay inside
+    that limit, and the new confirmed B must be the outer extreme.
+    Not a general waiver for an isolated spike or a later unrelated swing.
+    The caller has already established clean enclosing candidate rays.
+    """
+    from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
+    import math
+
+    if len(skipped) != 1 or not 0 <= b-PIVOT_LEFT < b < b+PIVOT_RIGHT <= end <= current_index:
+        return False
+    col, sign = ("high", 1) if side == "upper" else ("low", -1)
+    old = skipped[0]
+    new = next((p for p in points if p["index"] == b), None)
+    if new is None:
+        return False
+    try:
+        i, price = old["index"], float(old["price"])
+        new_price = float(new["price"])
+        if not (0 <= i < b and math.isfinite(price) and math.isfinite(new_price)
+                and price > 0 and sign*(new_price-price)>0):
+            return False
+        if float(candles[col].iloc[i]) != price or float(candles[col].iloc[b]) != new_price:
+            return False
+        # Independently verify the real closed 3/3 extreme, not merely a
+        # candidate point. The neighboring excess is not a second pivot.
+        neighborhood = candles[col].iloc[b-PIVOT_LEFT:b+PIVOT_RIGHT+1]
+        if len(neighborhood) != PIVOT_LEFT+PIVOT_RIGHT+1 or any(
+                not math.isfinite(float(v)) or sign*(new_price-float(v)) <= 0
+                for j,v in enumerate(neighborhood,b-PIVOT_LEFT) if j != b):
+            return False
+        excess = []
+        for j in range(i+1,end+1):
+            row = candles.iloc[j]
+            wick, o, c = float(row[col]), float(row.open), float(row.close)
+            if not all(math.isfinite(v) and v>0 for v in (wick,o,c)):
+                return False
+            if sign*(o-price)>0 or sign*(c-price)>0:
+                return False
+            if sign*(wick-price)>0:
+                excess.append(j)
+        return excess == [b,b+1]
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
+
+
 def _extension_has_outer_contour_evidence(upper_candidate, lower_candidate,
                                           highs, lows, candles, current_index):
     """Prove the earlier B cannot enclose this episode, not merely a worse fit.
@@ -460,6 +509,8 @@ def _extension_has_outer_contour_evidence(upper_candidate, lower_candidate,
     possible ray through the skipped pivot, NOT a published boundary.
     A later structural contact within a multi-body breach run beyond that
     limit proves every admissible ray through the skipped pivot fails.
+    For triangles, a confirmed replacement extreme with two adjacent
+    excess wicks and no excess body can also disprove that limiting ray.
     Require the proposed two real rays to enclose all candles to their
     actual supporting END. No candle evidence, no exception to A/B.
     """
@@ -502,7 +553,14 @@ def _extension_has_outer_contour_evidence(upper_candidate, lower_candidate,
                 last >= max(first, b+1)+1
                 and any(max(first, b+1) <= k <= last for k in later)
                 for first, last in fit[side]["breach_runs"]):
-            return False
+            # Only triangles: the horizontal limiting ray also fails
+            # when a confirmed replacement extreme and its adjacent
+            # closed wick both exceed it. Keep the existing sustained-body
+            # route unchanged, including its wedge behavior.
+            return (us < 0 < ls
+                    and first_wave_extension_valid(upper, lower, highs, lows)
+                    and _confirmed_triangle_wick_extension(
+                        side, skipped, b, points, candles, end, current_index))
     return True
 
 
