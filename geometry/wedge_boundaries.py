@@ -200,6 +200,7 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
     if candles is None or current_index is None:
         return [], []
     result = []
+    raw_pivots = None
     for side, points, existing in (("upper", highs, upper), ("lower", lows, lower)):
         seen = {(c["anchor_index"], c["second_index"]) for c in existing
                 if isinstance(c, dict) and "second_index" in c}
@@ -233,9 +234,14 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
         # A local alternating swing may restore exactly one missing
         # ordinary confirmation of an existing two-contact hull. Keep
         # legacy hulls intact: the new alternative needs its own proof.
-        raw_highs, raw_lows = find_pivots(
-            candles.iloc[:current_index+1].reset_index(drop=True).copy(),
-            left=PIVOT_LEFT, right=PIVOT_RIGHT, min_change=0)
+        if not any(c.get("wedge_hull_support") == side for c in extra):
+            result.append(extra)
+            continue
+        if raw_pivots is None:
+            raw_pivots = find_pivots(
+                candles.iloc[:current_index+1].reset_index(drop=True).copy(),
+                left=PIVOT_LEFT, right=PIVOT_RIGHT, min_change=0)
+        raw_highs, raw_lows = raw_pivots
         raw, opposite_raw = ((raw_highs, raw_lows) if side == "upper"
                              else (raw_lows, raw_highs))
         local = _alternation_filter(raw, opposite_raw)
@@ -570,7 +576,10 @@ def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
         # ray and END. Require actual confirmed outer contact obstructing
         # its old ray, not just better score or another pattern family.
         recovered = pm.get("wedge_hull_local_confirmation")
-        if recovered is not None and candidate["mode_priority"] == 1:
+        if (recovered is not None and candidate["mode_priority"] == 1
+                and all(evaluate_strict_wedge_wicks(getattr(g, side + "_line"),
+                            candles, side, g.end_index, g.current_index) == []
+                        for side in ("upper", "lower"))):
             side = pm["wedge_hull_support"]
             col = "high" if side == "upper" else "low"
             other_key = (other["anchor_index"], other["anchor_price"])
