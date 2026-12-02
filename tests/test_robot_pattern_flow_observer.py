@@ -1472,6 +1472,18 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(len(runtime.call(lambda owner: owner.store.load_active_paper_limits(
                         account, symbol))), 1)
                     self.assertIsNone(runtime.call(commit))
+                    self.assertTrue(observer.wedge_impulse_source_current(
+                        committed, ready_version=started.version))
+                    self.assertFalse(observer.wedge_impulse_source_current(
+                        committed, ready_version=started.version+1))
+                    self.assertTrue(observer.wedge_impulse_event_valid(
+                        committed, current_book[0], ready_version=started.version, now_ms=clock[0]))
+                    self.assertFalse(observer.wedge_impulse_event_valid(
+                        committed, book("99.9", "100"), ready_version=started.version, now_ms=clock[0]))
+                    tampered = deepcopy(committed)
+                    tampered.robot_state["execution"]["wedge_impulse_intent"]["stop_price"] = "99"
+                    self.assertFalse(observer.wedge_impulse_source_current(
+                        tampered, ready_version=started.version))
                     return
                 self.assertEqual(len(observer.get_triangle_recent(record)), 1)
                 self.assertTrue(observer.pin_triangle_recent_for_entry(record))

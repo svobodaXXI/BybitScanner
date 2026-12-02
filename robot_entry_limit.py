@@ -725,32 +725,8 @@ def _build_boundary_impulse_limit_research(
         fee = Decimal("0.0006")
         args = dict(proposed_entry=price, quantity=Decimal(1),
                     tick_size=tick_size, estimated_entry_fee=price*fee)
-        if wedge:
-            structural = robot_protection.wedge_structural_extreme(
-                record.signal_snapshot, direction)
-            reference, target = robot_protection.wedge_frozen_reference_target(
-                record.signal_snapshot, direction)
-            protection = robot_protection.build_protection_plan(
-                {"candidate_id": record.candidate_id, "status": "APPROVED",
-                 "timeframe": "1", "signal_snapshot": record.signal_snapshot},
-                record.robot_state, average_entry=price, structural_extreme=structural,
-                tick_size=tick_size, frozen_signal_reference_price=reference,
-                frozen_scanner_target_price=target,
-            )
-            net_rr = robot_protection.post_fill_net_rr(
-                direction, average_entry=price, quantity=Decimal(1),
-                entry_fee=price*fee, stop_price=protection.stop_price,
-                take_price=protection.take_price, exit_fee_rate=fee,
-            )
-            min_rr = max(Decimal("2"), robot_protection.wedge_min_entry_rr())
-        else:
-            if record.robot_state["phase"] == PHASE_RETEST_DETECTED:
-                protection = robot_protection.preview_triangle_retest_protection(
-                    record.signal_snapshot, record.robot_state, **args)
-            else:
-                protection = robot_protection.preview_triangle_impulse_protection(
-                    record.signal_snapshot, direction, **args)
-            net_rr, min_rr = protection.net_rr, protection.min_net_rr
+        protection, net_rr, min_rr = _boundary_impulse_protection(
+            record, direction, price, tick_size, wedge=wedge)
         if net_rr < min_rr:
             raise RobotEntryLimitError(f"{family} after-fee RR below native floor")
         risk = position_worst_case_loss_usdt(
@@ -848,7 +824,51 @@ def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
     return quote, intent
 
 
+def _boundary_impulse_protection(original, direction, price, tick, *, wedge):
+    import robot_protection
+    fee = Decimal("0.0006")
+    args = dict(proposed_entry=price, quantity=Decimal(1),
+                tick_size=tick, estimated_entry_fee=price*fee)
+    if wedge:
+        structural = robot_protection.wedge_structural_extreme(
+            original.signal_snapshot, direction)
+        reference, target = robot_protection.wedge_frozen_reference_target(
+            original.signal_snapshot, direction)
+        protection = robot_protection.build_protection_plan(
+            {"candidate_id": original.candidate_id, "status": "APPROVED",
+             "timeframe": "1", "signal_snapshot": original.signal_snapshot},
+            original.robot_state, average_entry=price, structural_extreme=structural,
+            tick_size=tick, frozen_signal_reference_price=reference,
+            frozen_scanner_target_price=target,
+        )
+        net_rr = robot_protection.post_fill_net_rr(
+            direction, average_entry=price, quantity=Decimal(1),
+            entry_fee=price*fee, stop_price=protection.stop_price,
+            take_price=protection.take_price, exit_fee_rate=fee,
+        )
+        min_rr = max(Decimal("2"), robot_protection.wedge_min_entry_rr())
+    else:
+        if original.robot_state["phase"] == PHASE_RETEST_DETECTED:
+            protection = robot_protection.preview_triangle_retest_protection(
+                original.signal_snapshot, original.robot_state, **args)
+        else:
+            protection = robot_protection.preview_triangle_impulse_protection(
+                original.signal_snapshot, direction, **args)
+        net_rr, min_rr = protection.net_rr, protection.min_net_rr
+    return protection, net_rr, min_rr
+
+
+def wedge_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
+    return _boundary_impulse_intent_matches_source(
+        intent, original, receipt, ready_version=ready_version, wedge=True)
+
+
 def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
+    return _boundary_impulse_intent_matches_source(
+        intent, original, receipt, ready_version=ready_version, wedge=False)
+
+
+def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_version, wedge):
     """Verify persisted identity and economics against the original live pin.
 
     Reconstruct the approved native protection at the original executable
@@ -857,10 +877,10 @@ def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_v
     actual order ownership are separate mandatory fences.
     """
     import robot_protection
-    from robot_state_machine import triangle_flow_bounds
+    from robot_state_machine import triangle_flow_bounds, wedge_flow_bounds
     from retest_account_risk import position_worst_case_loss_usdt
     from terminal.market_data.passive_box_replay import (
-        PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS, triangle_recent_directions,
+        PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS, triangle_recent_directions, wedge_recent_directions,
     )
 
     try:
@@ -868,20 +888,22 @@ def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_v
             return False
         direction = receipt.absorption.direction
         decision = intent["decision_ms"]
-        if (intent["version"] != TRIANGLE_IMPULSE_LIMIT_MODE
+        if (intent["version"] != (WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
                 or intent["candidate_id"] != original.candidate_id
                 or intent["candidate_revision"] != original.state_revision
                 or intent["candidate_updated_at_ms"] != original.updated_at_ms
                 or intent["snapshot_sha256"] != original.snapshot_sha256
                 or intent["symbol"] != original.symbol.value
                 or intent["direction"] != direction
-                or direction not in triangle_recent_directions(original, decision_ms=decision)
+                or direction not in (wedge_recent_directions if wedge else triangle_recent_directions)(
+                    original, decision_ms=decision)
                 or intent["source_phase"] != original.robot_state["phase"]
                 or receipt.candidate_id != original.candidate_id
                 or receipt.state_revision != original.state_revision
                 or receipt.snapshot_sha256 != original.snapshot_sha256
                 or receipt.symbol != original.symbol.value
-                or receipt.pattern != "Triangle Compression"
+                or receipt.pattern != original.signal_snapshot.get("pattern")
+                or receipt.pattern not in (("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
                 or receipt.boundary_crossing is None
                 or receipt.boundary_crossing.wave_accelerating is not True
                 or intent["generation"] != receipt.generation
@@ -905,32 +927,27 @@ def triangle_impulse_intent_matches_source(intent, original, receipt, *, ready_v
         price = _positive_decimal(intent["price"], "Triangle entry")
         tick = _positive_decimal(intent["tick_size"], "Triangle tick")
         side = OrderSide.BUY if direction == DIRECTION_LONG else OrderSide.SELL
-        bounds = triangle_flow_bounds(original, decision)
+        bounds = (wedge_flow_bounds if wedge else triangle_flow_bounds)(original, decision)
         if (bounds is None or intent["side"] != side.value
                 or normalize_limit_price(price, tick, side) != price
                 or not (price > bounds[1] if direction == DIRECTION_LONG else price < bounds[0])):
             return False
         fee = Decimal("0.0006")
-        args = dict(proposed_entry=price, quantity=Decimal(1),
-                    tick_size=tick, estimated_entry_fee=price*fee)
-        if original.robot_state["phase"] == PHASE_RETEST_DETECTED:
-            protection = robot_protection.preview_triangle_retest_protection(
-                original.signal_snapshot, original.robot_state, **args)
-        else:
-            protection = robot_protection.preview_triangle_impulse_protection(
-                original.signal_snapshot, direction, **args)
+        protection, net_rr, min_rr = _boundary_impulse_protection(
+            original, direction, price, tick, wedge=wedge)
         risk = position_worst_case_loss_usdt(
             direction=direction, quantity=Decimal(1), entry_price=price,
             stop_price=protection.stop_price, fee_rate=fee)
+        tag = "wedge" if wedge else "triangle"
         digest = hashlib.sha256(
-            f"{original.candidate_id}\0triangle-impulse-limit".encode("utf-8")
+            f"{original.candidate_id}\0{tag}-impulse-limit".encode("utf-8")
         ).hexdigest()[:32]
         return (
-            intent["client_action_id"] == f"robot-impulse-triangle-{digest}"
+            intent["client_action_id"] == f"robot-impulse-{tag}-{digest}"
             and _positive_decimal(intent["stop_price"], "Triangle STOP") == protection.stop_price
             and _positive_decimal(intent["take_price"], "Triangle TAKE") == protection.take_price
-            and _positive_decimal(intent["net_rr"], "Triangle RR") == protection.net_rr
-            and protection.net_rr >= protection.min_net_rr
+            and _positive_decimal(intent["net_rr"], "Triangle RR") == net_rr
+            and net_rr >= min_rr
             and risk is not None
             and _positive_decimal(intent["worst_loss_per_base_usdt"], "Triangle loss") == risk
         )
