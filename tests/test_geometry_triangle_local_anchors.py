@@ -629,10 +629,44 @@ class PythOwnerAnchorEvidenceTest(unittest.TestCase):
                    side_effect=exact_pair_only):
             counterfactual=analyze_geometry(hs,ls,cut,prefix,_freshness_predicate)
             full_counterfactual=analyze_geometry(full_h,full_l,198,frame,_freshness_predicate)
+        from geometry import engine
+        from wedge.detector import evaluate_structure_freshness
+        self.assertFalse(engine._is_candidate_local(direct,cut))
+        self.assertTrue(engine._is_candidate_local(direct,177))
+        self.assertTrue(evaluate_structure_freshness(64,171,220.07235421166232,177)["fresh"])
+        self.assertFalse(evaluate_structure_freshness(64,171,220.07235421166232,198)["fresh"])
+        # The first prefix was too short for the unchanged locality gate;
+        # the full source window was stale. Trace the actual generated pair
+        # at admissible intermediate decisions, without injecting lines or
+        # changing locality, freshness, sequence (other than the exact
+        # counterfactual contour proof), mode or ranking.
+        intermediate=[]
+        target=(90,171,64,150)
+        for k in (177,185,192):
+            f=frame.iloc[:k+1].copy()
+            h,l=find_pivots(f.copy())
+            trace=[]
+            real_eval=engine.evaluate_candidate_pair
+            def observe(u,v,*args,**kwargs):
+                g=real_eval(u,v,*args,**kwargs)
+                if (u.get("anchor_index"),u.get("second_index"),
+                        v.get("anchor_index"),v.get("second_index"))==target:
+                    trace.append(dict(geometry=identity(g),
+                        local=engine._is_candidate_local(g,k) if g else None,
+                        fresh=engine._is_candidate_fresh(g,_freshness_predicate) if g else None,
+                        mode=g.pair_metrics.get("geometry_mode") if g else None,
+                        score=engine.rank_geometry(g) if g else None))
+                return g
+            with patch("geometry.pair_metrics._extension_has_outer_contour_evidence",
+                       side_effect=exact_pair_only), patch.object(engine,"evaluate_candidate_pair",
+                       side_effect=observe):
+                winner=engine.analyze_geometry(h,l,k,f,_freshness_predicate)
+            intermediate.append(dict(decision=k,target_evaluations=trace,winner=identity(winner)))
         print("PYTH_OWNER_NATIVE",json.dumps(dict(
             prefix=identity(baseline), direct=identity(direct),full=identity(full_baseline),
             counterfactual=identity(counterfactual),full_counterfactual=identity(full_counterfactual)),
             default=str,sort_keys=True))
+        print("PYTH_INTERMEDIATE_TRACE",json.dumps(intermediate,default=str,sort_keys=True))
 
 
 if __name__ == "__main__":
