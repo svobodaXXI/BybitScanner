@@ -192,7 +192,8 @@ class ManualMainTrader:
                     factory = self._http_factory
                 api = factory(
                     testnet=False, api_key=stored.api_key, api_secret=stored.api_secret,
-                    timeout=10, force_retry=False, max_retries=0, log_requests=False,
+                    # Pybit 5.17 counts total attempts, including the first.
+                    timeout=10, force_retry=False, max_retries=1, log_requests=False,
                 )
                 if operation in ("market", "limit"):
                     params["qty"] = self._exchange_quantity(api, symbol, params)
