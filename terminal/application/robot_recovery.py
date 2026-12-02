@@ -249,7 +249,7 @@ class RobotRecoveryCoordinator:
                             state=state,
                         ))
                         continue
-                    self._validate_pending_triangle_entry(candidate, hold_reconciling=hold_reconciling)
+                    self._validate_pending_boundary_entry(candidate, hold_reconciling=hold_reconciling)
                     indices = self._latest_geometry_indices((candidate,))
                     candidate_status, candidate_decisions = reconcile_restart(
                         durable_mode=ROBOT_RUNNING,
@@ -495,33 +495,38 @@ class RobotRecoveryCoordinator:
                     f"Robot protection is incomplete for {candidate.symbol.value}"
                 )
 
-    def _validate_pending_triangle_entry(self, candidate, *, hold_reconciling):
-        if (candidate.signal_snapshot.get("pattern") != "Triangle Compression"
-                or (candidate.robot_state or {}).get("phase") != "TRIANGLE_IMPULSE_ENTRY"):
+    def _validate_pending_boundary_entry(self, candidate, *, hold_reconciling):
+        phase = (candidate.robot_state or {}).get("phase")
+        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY"):
             return
-        from terminal.application.triangle_impulse_entry import triangle_owned_order_identity_valid
+        from terminal.application.triangle_impulse_entry import (
+            triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
+        )
 
+        wedge = phase == "WEDGE_IMPULSE_ENTRY"
+        identity_valid = wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid
+        family = "Wedge" if wedge else "Triangle"
         try:
-            intent = candidate.robot_state["execution"]["triangle_impulse_intent"]
+            intent = candidate.robot_state["execution"]["wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             order = self._store.get_robot_paper_limit_by_create_action(
                 self._account_id, candidate.symbol, intent["client_action_id"])
-            if order is None or not triangle_owned_order_identity_valid(candidate, order):
-                raise RobotRecoveryError("Triangle pending entry ownership is unproven")
+            if order is None or not identity_valid(candidate, order):
+                raise RobotRecoveryError(f"{family} pending entry ownership is unproven")
             if order.filled_quantity > 0:
                 # A crash between fill and protection must never be treated
                 # as a flat candidate or a new entry. Explicit reconciliation
                 # runs the canonical pending-entry protection path.
                 if not hold_reconciling:
-                    raise RobotRecoveryError("Triangle pending fill requires protection reconciliation")
+                    raise RobotRecoveryError(f"{family} pending fill requires protection reconciliation")
                 return
             position = self._store.get_position_projection(
                 PositionKey(self._account_id, Category.LINEAR, candidate.symbol, 0))
             if (self._store.load_executions_for_order(self._account_id, order.order_id)
                     or (position is not None and
                         (position.side is not PositionSide.FLAT or position.quantity.value != 0))):
-                raise RobotRecoveryError("Triangle unfilled entry flat evidence is unproven")
+                raise RobotRecoveryError(f"{family} unfilled entry flat evidence is unproven")
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
-            raise RobotRecoveryError("Triangle pending entry ownership is unproven") from exc
+            raise RobotRecoveryError(f"{family} pending entry ownership is unproven") from exc
 
     @staticmethod
     def _is_staged_triangle(candidate) -> bool:
@@ -543,8 +548,8 @@ class RobotRecoveryCoordinator:
             )
             or robot_l_shape.is_l_shape_snapshot(candidate.signal_snapshot)
             or RobotRecoveryCoordinator._is_staged_triangle(candidate)
-            or (candidate.signal_snapshot.get("pattern") == "Triangle Compression"
-                and (candidate.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY")
+            or (candidate.robot_state or {}).get("phase") in (
+                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY")
         )
 
     def symbols_needing_geometry_evidence(self) -> tuple[str, ...]:

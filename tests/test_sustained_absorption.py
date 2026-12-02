@@ -469,6 +469,121 @@ class L200WindowTests(unittest.TestCase):
         self.assertEqual(short.outside_print_at_ms, crossing.outside_print_at_ms)
         self.assertTrue(short.wave_accelerating)
 
+    def test_wedge_recent_crossing_uses_frozen_geometry_without_closed_breakout(self):
+        from copy import deepcopy
+        from robot_state_machine import initialize_state, wedge_flow_bounds
+        from robot_entry_limit import build_wedge_impulse_limit_research, RobotEntryLimitError
+        from terminal.domain.models import Symbol, Price, Quantity, OrderSide
+        from terminal.market_data.models import NormalizedOrderBook, BookHealth, PriceLevel
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from terminal.market_data.passive_box_replay import (
+            recent_wedge_window, join_wedge_recent_prints,
+        )
+        record, snapshot, _, recent, window, now = self.recent_fixture()
+        frames = deepcopy(snapshot["book_frames"])
+        frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+        source = {**snapshot, "book_frames": frames}
+        source_ms = 1_500_000
+
+        for pattern, direction in (("Falling Wedge", "LONG"), ("Rising Wedge", "SHORT")):
+            with self.subTest(pattern=pattern):
+                long = direction == "LONG"
+                # At the forming M1 index 105 (source M5 index 100),
+                # the lines are 99/101 for LONG, 101/103 for SHORT.
+                geometry = {
+                    "current_index": 100,
+                    "upper_line": {"slope": -2 if long else 1,
+                                   "intercept": 303 if long else 2},
+                    "lower_line": {"slope": -1 if long else 2,
+                                   "intercept": 200 if long else -101},
+                    "apex": {"index": 103, "price": 97 if long else 105,
+                             "valid_intersection": True},
+                    "pair_metrics": {"reference_price": "100" if long else "102",
+                                     "start_width": "10"},
+                    "touches": {
+                        "lower_touch_points": [{"index": 99, "price": "99", "counted": True}],
+                        "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+                    },
+                }
+                frozen = {
+                    "pattern": pattern, "symbol": record.symbol.value,
+                    "geometry": geometry, "scanner_source_timeframe": "5",
+                    "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
+                    "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
+                    "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                        geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
+                }
+                record.signal_snapshot = frozen
+                record.robot_state, _ = initialize_state({
+                    "status": "APPROVED", "timeframe": "1", "signal_snapshot": frozen,
+                })
+                data, response = source, recent
+                if not long:
+                    def mirror(price):
+                        return str(D("202") - D(price))
+                    data = {**source, "book_frames": tuple(
+                        (stamp, {**frame, "data": {**frame["data"],
+                         "b": [[mirror(price), qty] for price, qty in frame["data"]["a"]],
+                         "a": [[mirror(price), qty] for price, qty in frame["data"]["b"]]}})
+                        for stamp, frame in frames
+                    ), "tape": {**source["tape"], "prints": tuple(
+                        replace(p, price=D(mirror(p.price)), side="Sell" if p.side == "Buy" else "Buy")
+                        for p in source["tape"]["prints"]
+                    )}}
+                    response = deepcopy(recent)
+                    for row in response["result"]["list"]:
+                        row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
+                        row["price"] = mirror(row["price"])
+                cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+                self.assertTrue(cursor.advance(data["book_frames"], decision=now))
+                self.assertEqual(wedge_flow_bounds(record, now),
+                                 (D("99"), D("101")) if long else (D("101"), D("103")))
+                self.assertEqual(recent_wedge_window(record, data, cursor, decision_ms=now), window)
+                receipt = join_wedge_recent_prints(
+                    record, data, cursor, response, window=window, decision_ms=now,
+                )
+                self.assertIsNotNone(receipt)
+                self.assertEqual(receipt.absorption.direction, direction)
+                self.assertEqual(receipt.pattern, pattern)
+                self.assertIsNotNone(receipt.boundary_crossing)
+                self.assertTrue(receipt.boundary_crossing.wave_accelerating)
+                self.assertFalse(receipt.trading_authorized)
+                self.assertIsNone(record.robot_state["breakout_index"])
+                book = NormalizedOrderBook(
+                    symbol=Symbol(record.symbol.value),
+                    bids=(PriceLevel(Price(D("101.5") if long else D("100")), Quantity(D("10"))),),
+                    asks=(PriceLevel(Price(D("102") if long else D("100.5")), Quantity(D("10"))),),
+                    health=BookHealth.READY, received_at_ms=now, available_depth=1,
+                )
+                quote = build_wedge_impulse_limit_research(
+                    record, receipt, book, tick_size=D("0.01"), now_ms=now)
+                self.assertEqual(quote.request.side, OrderSide.BUY if long else OrderSide.SELL)
+                self.assertEqual(quote.quoted_price, D("102") if long else D("100"))
+                self.assertEqual(quote.stop_price, D("100.47") if long else D("101.5"))
+                self.assertEqual(quote.take_price, D("109") if long else D("93"))
+                self.assertGreaterEqual(quote.planned_net_rr, D("2"))
+                self.assertFalse(quote.trading_authorized)
+                inside = replace(book, bids=(PriceLevel(Price(D("101")), Quantity(D("10"))),),
+                                 asks=(PriceLevel(Price(D("102")), Quantity(D("10"))),))
+                with self.assertRaises(RobotEntryLimitError):
+                    build_wedge_impulse_limit_research(
+                        record, receipt, inside, tick_size=D("0.01"), now_ms=now)
+                with self.assertRaises(RobotEntryLimitError):
+                    build_wedge_impulse_limit_research(
+                        record, receipt, book, tick_size=D("0.01"), now_ms=window[1]+5001)
+                self.assertIsNone(join_wedge_recent_prints(
+                    record, {**data, "book_epoch": 2}, cursor, response,
+                    window=window, decision_ms=now,
+                ))
+                self.assertIsNone(wedge_flow_bounds(record, source_ms + 15 * 60_000))
+                record.robot_state["execution"] = {"limit_order_id": "already-owned"}
+                self.assertIsNone(recent_wedge_window(record, data, cursor, decision_ms=now))
+                record.robot_state.pop("execution")
+                record.robot_state["direction"] = "SHORT" if long else "LONG"
+                self.assertIsNone(recent_wedge_window(record, data, cursor, decision_ms=now))
+
     def test_triangle_recent_join_rejects_unproven_scope_or_source(self):
         from robot_state_machine import STATE_VERSION
         from terminal.market_data.passive_box_replay import join_triangle_recent_prints

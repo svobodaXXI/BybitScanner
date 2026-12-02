@@ -109,16 +109,23 @@ def reconcile_restart(
                 )
             )
             continue
-        if (snapshot.get("pattern") == "Triangle Compression"
-                and state.get("phase") == "TRIANGLE_IMPULSE_ENTRY"):
+        if state.get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY"):
+            wedge = state.get("phase") == "WEDGE_IMPULSE_ENTRY"
+            pattern = snapshot.get("pattern")
+            mode = "WEDGE_IMPULSE_LIMIT_V1" if wedge else "TRIANGLE_IMPULSE_LIMIT_V1"
+            if (pattern not in (("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+                    or state.get("pattern") != pattern
+                    or (wedge and state.get("direction") !=
+                        {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[pattern])):
+                raise RobotRestartError("Boundary pending entry ownership is unproven")
             # Preserve ownership even beyond apex. Live flow cannot survive a
             # process restart; the native matcher rejects the old READY epoch,
             # and the owner cancels or finalizes the exact existing order.
             execution = state.get("execution") or {}
-            intent = execution.get("triangle_impulse_intent") if isinstance(execution, Mapping) else None
+            intent = execution.get("wedge_impulse_intent" if wedge else "triangle_impulse_intent") if isinstance(execution, Mapping) else None
             if (not isinstance(intent, Mapping)
-                    or execution.get("entry_mode") != "TRIANGLE_IMPULSE_LIMIT_V1"
-                    or intent.get("version") != "TRIANGLE_IMPULSE_LIMIT_V1"
+                    or execution.get("entry_mode") != mode
+                    or intent.get("version") != mode
                     or intent.get("candidate_id") != candidate_id
                     or intent.get("direction") not in {"LONG", "SHORT"}
                     or intent.get("direction") != state.get("direction")
@@ -132,7 +139,8 @@ def reconcile_restart(
                 raise RobotRestartError("Triangle pending entry ownership is unproven")
             decisions.append(RestartDecision(
                 RESUME_WAITING, candidate_id=candidate_id,
-                reason="TRIANGLE_IMPULSE_ENTRY_RETAINED_FOR_OWNER", state=state,
+                reason=("WEDGE_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if wedge else
+                        "TRIANGLE_IMPULSE_ENTRY_RETAINED_FOR_OWNER"), state=state,
             ))
             continue
         if robot_l_shape.is_l_shape_snapshot(snapshot):
