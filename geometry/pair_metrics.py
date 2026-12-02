@@ -450,7 +450,7 @@ def first_wave_extension_valid(upper_line, lower_line, highs, lows):
 
 
 def _confirmed_triangle_wick_extension(side, skipped, b, points, candles, end, current_index):
-    """One skipped contact, replaced by a confirmed two-candle outer extreme.
+    """A dominant skipped outer contact and nested turns, replaced by a confirmed extreme.
 
     A triangle ray from the earlier contact cannot contain either wick,
     even at the horizontal limiting slope. Both bodies must stay inside
@@ -461,10 +461,16 @@ def _confirmed_triangle_wick_extension(side, skipped, b, points, candles, end, c
     from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
     import math
 
-    if len(skipped) != 1 or not 0 <= b-PIVOT_LEFT < b < b+PIVOT_RIGHT <= end <= current_index:
+    if not skipped or not 0 <= b-PIVOT_LEFT < b < b+PIVOT_RIGHT <= end <= current_index:
         return False
     col, sign = ("high", 1) if side == "upper" else ("low", -1)
-    old = skipped[0]
+    # The first outer contact must dominate all intermediate same-side
+    # pivots. A smaller nested turn does not create a new outer boundary.
+    # Prove impossibility against the most permissive horizontal limit.
+    old = min(skipped, key=lambda p:p["index"])
+    if any(p["index"] != old["index"] and sign*(float(p["price"])-float(old["price"])) >= 0
+           for p in skipped):
+        return False
     new = next((p for p in points if p["index"] == b), None)
     if new is None:
         return False
