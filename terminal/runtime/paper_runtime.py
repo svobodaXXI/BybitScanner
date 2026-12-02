@@ -301,6 +301,9 @@ class RobotPaperActionExecutor:
     def box_impulse_entry(self, record, ready_epoch):
         return self._runtime._dispatch_box_impulse_entry(record, ready_epoch)
 
+    def triangle_impulse_entry(self, record, ready_epoch):
+        return self._runtime._dispatch_triangle_impulse_entry(record, ready_epoch)
+
     def create_limit(self, request):
         return self._runtime._dispatch_robot_command(lambda runtime: runtime._robot_create_limit(request))
 
@@ -837,6 +840,7 @@ class PaperRuntime:
             raise ValueError("Box impulse PAPER gate must be explicit bool")
         self._box_impulse_paper_enabled = box_impulse_paper_enabled
         self._box_impulse_observer = None
+        self._triangle_impulse_observer = None
         self._box_impulse_coverage_ready = None
         # (arm, release) of RobotProtectionCoverageManager, bound by the composition
         # root before the monitor may create a resting entry LIMIT.
@@ -1282,6 +1286,14 @@ class PaperRuntime:
                 self._robot_breakout_monitor.on_box_impulse_observation,
             )
             self._box_impulse_observer = box_impulse_observer
+        if box_impulse_observer is not None:
+            # The existing PAPER flow binding is the composition boundary.
+            # No new feature switch or separate activation for Triangle.
+            from robot_state_machine import triangle_flow_bounds
+            box_impulse_observer.bind_triangle_flow(
+                triangle_flow_bounds, self._robot_breakout_monitor.on_triangle_impulse_observation,
+            )
+            self._triangle_impulse_observer = box_impulse_observer
 
     def start_robot_monitor(
         self, dispatcher: Callable[[Callable[["PaperRuntime"], object]], object],
@@ -1778,6 +1790,56 @@ class PaperRuntime:
             daily_marks=lambda: marks, clock_ms=lambda: int(time.time() * 1000),
             max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
         )
+
+    def _dispatch_triangle_impulse_entry(self, record, ready_epoch):
+        """Same bounded off-owner promotion, marks and serialized entry as Box."""
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        observer = self._triangle_impulse_observer
+        if (observer is None or self._box_impulse_coverage_ready is None
+                or self.store.is_owned_by_current_thread()
+                or self._robot_command_dispatcher is None
+                or record.trading_account_id != self._paper_account_id):
+            return None
+        if not observer.pin_triangle_recent_for_entry(record):
+            return None
+        symbol = record.symbol.value
+        armed = dispatch_started = False
+        result = None
+        try:
+            receipt = observer.get_pinned_triangle_recent(record)
+            if receipt is None:
+                return None
+            deadline = receipt.end_ms + RECENT_BOX_MAX_AGE_MS
+            marks = self._prepare_autopilot_daily_marks()
+            instrument = self._instrument_provider(symbol)
+            if observer.get_pinned_triangle_recent(record) is None:
+                return None
+            if not self._arm_robot_entry_coverage(symbol):
+                return None
+            armed = True
+            while int(time.time() * 1000) <= deadline:
+                if observer.get_pinned_triangle_recent(record) is None:
+                    return None
+                if self._box_impulse_coverage_ready(symbol) is True:
+                    book = self._streamed_book(record.symbol)
+                    if book is not None and book.health is BookHealth.READY:
+                        break
+                time.sleep(0.02)
+            else:
+                return None
+            dispatch_started = True
+            result = self._dispatch_robot_command(lambda owner: owner._robot_commit_triangle_impulse_entry(
+                record, ready_epoch, marks, instrument,
+            ))
+            dispatch_started = False
+            return result
+        finally:
+            if result is None and not dispatch_started:
+                observer.release_triangle_entry_pin()
+                if armed:
+                    self._release_robot_entry_coverage(symbol)
+            # Keep committed/uncertain ownership and its original deadline.
+            # Coverage resync adopts the durable order or retires an orphan arm.
 
     def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument):
         """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
