@@ -31,7 +31,8 @@ import { appendRetrospectiveCandles, verifiedPrecedingCandles, projectVerifiedSi
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
 import type { Candle } from "../contracts/marketData";
-import type { PaperOpenPosition } from "../contracts/trading";
+import type { LiveMarketCommandRequest, PaperOpenPosition } from "../contracts/trading";
+import { createLiveMarketAction } from "../orders/liveMarketCommand";
 import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
 import { editorEpisodeTradeMarkers } from "../replay/paperEpisodeFacts";
 import { useMainExecutionHistory } from "../accountWorkspace/manualMainReadProjection";
@@ -356,6 +357,7 @@ export function App() {
   const [limitSubmissionFeedback, setLimitSubmissionFeedback] = useState<string | null>(null);
   const selectedVolumeWorkspaceKey = useRef<string | null>(null);
   const [fastLimitIntent, setFastLimitIntent] = useState<(LimitInteractionIntent & { authorityKey: string }) | null>(null);
+  const [liveMarketGesture, setLiveMarketGesture] = useState<LiveMarketCommandRequest | null>(null);
   const [limitDraftState, rawDispatchLimitDraft] = useReducer(
     limitDraftReducer,
     EMPTY_LIMIT_DRAFT_STATE,
@@ -526,6 +528,7 @@ export function App() {
   }, [draftAuthorityKey, tradingSymbol]);
   useEffect(() => {
     setFastLimitIntent(null);
+    setLiveMarketGesture(null);
     rawDispatchLimitDraft({ type: "dismiss-all" });
   }, [draftAuthorityKey]);
   const fastLimitActive = !!draftAuthorityKey
@@ -953,6 +956,29 @@ export function App() {
         return;
       }
 
+      if (liveLimitAllowed && !mutationsAllowed) {
+        // Use the same crossing-price classification as PAPER, but only
+        // open the existing explicit MAIN Market confirmation.
+        if (market.book.symbol !== tradingSymbol || !accountProjection ||
+            bestBid === undefined || bestAsk === undefined ||
+            !Number.isFinite(bestBid) || !Number.isFinite(bestAsk) ||
+            bestBid <= 0 || bestAsk < bestBid) return;
+        const normalizedPrice = normalizeLimitDraftPrice(
+          price, String(market.tickSize), fastLimitIntent.side,
+        );
+        if (normalizedPrice === null) return;
+        if (domSelectionRequiresMarket(fastLimitIntent.side, normalizedPrice, bestBid, bestAsk)) {
+          if (!liveMarketAllowed) return;
+          setLiveMarketGesture(createLiveMarketAction({
+            accountId: accountProjection.account_id,
+            sessionGeneration: accountProjection.session_generation,
+            symbol: tradingSymbol, side: fastLimitIntent.side,
+            amount: fastLimitIntent.volumeUsdt, sizingReferencePrice,
+          }));
+          return;
+        }
+      }
+
       dispatchLimitDraft({
         type: "begin",
         draft: createLimitDraft({
@@ -968,13 +994,18 @@ export function App() {
       });
     },
     [
+      accountProjection,
+      bestAsk,
+      bestBid,
       dispatchLimitDraft,
       draftAuthorityKey,
       fastLimitIntent,
       market.book.health,
+      market.book.symbol,
       market.tickSize,
       mutationsAllowed,
       liveLimitAllowed,
+      liveMarketAllowed,
       sizingReferencePrice,
       tradingSymbol,
     ],
@@ -1041,8 +1072,7 @@ export function App() {
     if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
         || fastLimitIntent?.authorityKey !== draftAuthorityKey) return;
     if (liveLimitAllowed) {
-      // MAIN always creates the existing explicit-confirmation Limit draft.
-      // Never reuse PAPER's immediate market conversion on a crossing price.
+      // MAIN uses the shared explicit-confirmation gesture path.
       createFastLimitDraft(price, "dom-fast");
       return;
     }
@@ -2246,6 +2276,7 @@ export function App() {
           modeAccountError={modeAccountSelection.error}
           mutationsAllowed={mutationsAllowed}
           liveMarketAllowed={liveMarketAllowed}
+          liveMarketGesture={liveMarketGesture}
           liveLimitAllowed={liveLimitAllowed}
           liveProtectionAllowed={liveProtectionAllowed}
         />
