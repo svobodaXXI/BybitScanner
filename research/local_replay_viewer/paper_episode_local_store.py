@@ -294,13 +294,19 @@ def _exit_actions_update(previous: bytes, incoming: bytes) -> bool:
         actions = new.pop("robot_exit_actions")
         old_stop = old.pop("robot_breakeven_stop", None)
         stop = new.pop("robot_breakeven_stop", None)
+        old_unchanged = old.pop("robot_breakeven_stop_unchanged", None)
+        unchanged = new.pop("robot_breakeven_stop_unchanged", None)
+        if (stop is not None and unchanged is not None
+                or old_stop is not None and old_unchanged is not None):
+            return False
         if (type(old_revision) is not int or type(revision) is not int
                 or not 0 < old_revision <= revision or old != new
                 or new.get("owner") != "ROBOT" or not isinstance(actions, list)
                 or not 0 < len(actions) <= len(new["execution_allocations"])):
             return False
         if (old_actions is not None and old_actions != actions
-                or old_stop is not None and old_stop != stop):
+                or old_stop is not None and old_stop != stop
+                or old_unchanged is not None and old_unchanged != unchanged):
             return False
         seen = set()
         for row in actions:
@@ -335,6 +341,23 @@ def _exit_actions_update(previous: bytes, incoming: bytes) -> bool:
                     or not previous.is_finite() or not target.is_finite() or min(previous, target) <= 0
                     or not (target > previous if new["side"] == "LONG" else target < previous)):
                 return False
+        if unchanged is not None:
+            if (new.get("cohort") != "ROBOT" or new.get("side") not in ("LONG", "SHORT")
+                    or not isinstance(unchanged, dict)
+                    or set(unchanged) != {"kind", "partial_execution_id", "occurred_at_ms", "stop_price"}
+                    or unchanged["kind"] != "NO_CHANGE"):
+                return False
+            matches = [a for a in actions if a["execution_id"] == unchanged["partial_execution_id"]
+                       and a["action"] == "WEDGE_PARTIAL"]
+            if len(matches) != 1:
+                return False
+            allocation = next(a for a in new["execution_allocations"]
+                              if a["execution_id"] == unchanged["partial_execution_id"])
+            stamp = unchanged["occurred_at_ms"]
+            price = Decimal(unchanged["stop_price"])
+            if (type(stamp) is not int or not allocation["occurred_at_ms"] <= stamp <= new["closed_at_ms"]
+                    or not price.is_finite() or price <= 0):
+                return False
         return True
     except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError, StopIteration):
         return False
@@ -349,7 +372,8 @@ def _with_exit_actions(directory: Path, episode_id: str, base: bytes | None) -> 
             raise LocalEpisodeConflict("episode_exit_actions_conflict")
         if suffix == ".be-stop.json" and (
                 "robot_exit_actions" not in json.loads(base)
-                or "robot_breakeven_stop" not in json.loads(supplement)):
+                or not any(key in json.loads(supplement) for key in
+                           ("robot_breakeven_stop", "robot_breakeven_stop_unchanged"))):
             raise LocalEpisodeConflict("episode_be_stop_conflict")
         base = supplement
     return base
@@ -378,7 +402,8 @@ def store_episode(directory: Path, raw: bytes, *, trusted_box_enrichment: bool =
             new = json.loads(exact)
             suffix = ".exit-actions.json"
             if "robot_exit_actions" in old:
-                if "robot_breakeven_stop" in old or "robot_breakeven_stop" not in new:
+                stop_fields = ("robot_breakeven_stop", "robot_breakeven_stop_unchanged")
+                if any(key in old for key in stop_fields) or not any(key in new for key in stop_fields):
                     return episode_id
                 suffix = ".be-stop.json"
             if not _publish_exclusive(directory, directory / (episode_id + suffix), exact):

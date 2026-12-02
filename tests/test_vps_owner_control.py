@@ -822,3 +822,40 @@ def test_fsync_failure_preserves_fence_and_prevents_dispatch(monkeypatch, tmp_pa
     assert control._owner_request_path(R).is_file()
     assert control.submit("update", SHA, R, "win-pc", run=run, uid=0) == 2
     assert calls == ["systemctl", "systemctl"]
+
+
+def test_diagnostic_failed_release_exports_only_exact_invocation_blocker():
+    invocation = "d" * 32
+    line = ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: Robot PAUSED with OPEN trade: "
+            "natural drain incomplete; backend retained for STOP/TAKE protection; no retry, no deployment")
+    calls = []
+
+    def read(output, journal_exit=0, invocation_id=invocation):
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            assert kwargs["timeout"] == 12
+            if cmd[:2] == ["systemctl", "show"]:
+                return completed(cmd, out=(
+                    "LoadState=loaded\nActiveState=failed\nSubState=failed\n"
+                    "Result=exit-code\nExecMainStatus=2\n"
+                    f"Description=BybitScanner update-and-start {SHA} origin=owner-powershell\n"
+                    f"InvocationID={invocation_id}\n"))
+            assert cmd[0] == "journalctl"
+            assert "_SYSTEMD_UNIT=" + control.unit_name(R) in cmd
+            assert "_SYSTEMD_INVOCATION_ID=" + invocation in cmd
+            assert "--lines=2" in cmd
+            assert "--grep=^" + line + "$" in cmd
+            return completed(cmd, code=journal_exit, out=output)
+
+        return control.read_diagnostic_outcome(R, "update-and-start", SHA, run=run)
+
+    assert read(line + "\n")["blocker_code"] == "NATURAL_DRAIN_INCOMPLETE"
+    for output, code in (("", 0), (line + "\n" + line + "\n", 0),
+                         ("PRIVATE_LOG_CONTENT\n", 0), (line + "\n", 1)):
+        result = read(output, code)
+        assert result["state"] == "FAILED"
+        assert "blocker_code" not in result
+        assert "PRIVATE_LOG_CONTENT" not in str(result)
+    before = len(calls)
+    assert "blocker_code" not in read(line, invocation_id="0" * 32)
+    assert len(calls) == before + 1

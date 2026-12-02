@@ -547,7 +547,10 @@ def project_paper_closed_episode_facts(
         "replay_evidence": "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
         "execution_allocations": allocations,
         **({"robot_exit_actions": exit_actions} if exit_actions else {}),
-        **({"robot_breakeven_stop": be_stops[0]} if len(be_stops) == 1 else {}),
+        **({
+            ("robot_breakeven_stop_unchanged" if be_stops[0].get("kind") == "NO_CHANGE"
+             else "robot_breakeven_stop"): be_stops[0],
+        } if len(be_stops) == 1 else {}),
     }
 
 

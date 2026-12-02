@@ -753,6 +753,21 @@ it("labels only the exact autonomous partial and final catapult fills", () => {
     partial_execution_id: "partial", occurred_at_ms: t + 6 * 300000,
     previous_stop: "98", stop_price: "100"};
   expect(parsePaperEpisodeFacts({...doc, robot_breakeven_stop: stop}).robot_breakeven_stop).toEqual(stop);
+  const unchanged = {kind: "NO_CHANGE", partial_execution_id: "partial",
+    occurred_at_ms: stop.occurred_at_ms, stop_price: "100"};
+  expect(parsePaperEpisodeFacts({...doc, robot_breakeven_stop_unchanged: unchanged})
+    .robot_breakeven_stop_unchanged).toEqual(unchanged);
+  for (const bad of [{...unchanged, partial_execution_id: "exec-2"},
+    {...unchanged, occurred_at_ms: source.closed_at_ms + 1},
+    {...unchanged, stop_price: "0"}, {...unchanged, action_id: stop.action_id}]) {
+    const parsed = parsePaperEpisodeFacts({...doc, robot_breakeven_stop_unchanged: bad});
+    expect(parsed.robot_breakeven_stop_unchanged).toBeUndefined();
+    expect(parsed.execution_allocations).toHaveLength(3);
+  }
+  const conflicting = parsePaperEpisodeFacts({...doc, robot_breakeven_stop: stop,
+    robot_breakeven_stop_unchanged: unchanged});
+  expect(conflicting.robot_breakeven_stop).toBeUndefined();
+  expect(conflicting.robot_breakeven_stop_unchanged).toBeUndefined();
   for (const bad of [
     {...stop, partial_execution_id: "exec-2"},
     {...stop, occurred_at_ms: source.closed_at_ms + 1},

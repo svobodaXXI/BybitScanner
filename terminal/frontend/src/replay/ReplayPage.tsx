@@ -747,7 +747,17 @@ export function ReplayPage() {
         details: "Уровень " + stop.previous_stop + " → " + stop.stop_price,
         provenance: "action_id " + stop.action_id + " · partial execution_id " + stop.partial_execution_id,
       }] : [];
-    return orderPaperTimeline([...signalEvents, ...executions, ...stopEvents, ...observations, ...revisions], paperFacts);
+    const sufficient = paperFacts.robot_breakeven_stop_unchanged;
+    const sufficientEvents = sufficient && sufficient.occurred_at_ms <= shown.lastTimeMs &&
+      visibleExecutionIds.has(sufficient.partial_execution_id) ? [{
+        id: "stop:unchanged:" + sufficient.partial_execution_id,
+        timeMs: sufficient.occurred_at_ms,
+        category: "PAPER · подтверждённое решение по защите",
+        summary: "STOP уже достаточен для безубытка — перенос не потребовался",
+        details: "Уровень " + sufficient.stop_price + " · не факт итогового безубыточного выхода",
+        provenance: "NO_CHANGE · partial execution_id " + sufficient.partial_execution_id,
+      }] : [];
+    return orderPaperTimeline([...signalEvents, ...executions, ...stopEvents, ...sufficientEvents, ...observations, ...revisions], paperFacts);
   }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
   const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),

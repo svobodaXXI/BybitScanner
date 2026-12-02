@@ -131,12 +131,13 @@ def strict_support_pair_allowed(upper, lower):
 
 
 def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_index):
-    """Recover a clean non-strict wedge edge with two global confirmed pivots.
+    """Recover clean two-contact wedge edges from global confirmed pivots.
 
-    Keep the normal 30-bar contact span. Unlike the local strict-support
-    generator, this path adds only a single forward confirmation (the
-    second contact), and requires clean candle containment of both paired
-    boundaries before evaluation. No new structural pivots or tolerances.
+    Non-strict hulls keep their existing proof. A strict edge can also
+    recover a mandatory control contact omitted by the two-confirmation
+    generator, but only from an existing later-contact line's own support.
+    Both paths require pair-level and same-episode selection proof.
+    No new structural pivots or tolerances.
     """
     if candles is None or current_index is None:
         return [], []
@@ -150,16 +151,126 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
             if key in seen or c["confirmations"] != 1:
                 continue
             slope = c["line"]["slope"]
-            if not (slope > 0 if side == "upper" else slope < 0):
+            strict = slope < 0 if side == "upper" else slope > 0
+            if slope == 0:
+                continue
+            if strict and not any(
+                isinstance(old, dict)
+                and old.get("anchor_index") == key[0]
+                and old.get("second_index", -1) > key[1]
+                and any(p["index"] == key[1] for p in old.get("points", ()))
+                for old in existing
+            ):
                 continue
             if evaluate_strict_wedge_wicks(c["line"], candles, side,
                                            c["second_index"], current_index) != []:
                 continue
-            c["wedge_hull_support"] = side
+            if strict:
+                c["strict_wedge_support"] = side
+                c["strict_wedge_control_contact"] = key[1]
+            else:
+                c["wedge_hull_support"] = side
             seen.add(key)
             extra.append(c)
         result.append(extra)
     return result[0], result[1]
+
+
+def control_anchor_pair_allowed(upper, lower, highs, lows, candles, current_index):
+    """The control contact must precede the actual opposite episode extreme."""
+    up = upper.get("strict_wedge_control_contact") if isinstance(upper, dict) else None
+    low = lower.get("strict_wedge_control_contact") if isinstance(lower, dict) else None
+    if up is None and low is None:
+        return True
+    if (up is not None and low is not None) or candles is None or current_index is None:
+        return False
+    strict, other = (upper, lower) if up is not None else (lower, upper)
+    side, other_side, pivots, control = (
+        ("upper", "low", highs, up) if up is not None else ("lower", "high", lows, low)
+    )
+    if (not isinstance(other, dict) or other.get("triangle_only")
+            or is_strict_wedge_support(other) or other.get("wedge_hull_support")
+            or other.get("short_extension_contact") or other.get("recovered_structural_start")):
+        return False
+    ul, ll = upper["line"], lower["line"]
+    us, ls = ul["slope"], ll["slope"]
+    if not (us < ls < 0 if side == "upper" else 0 < us < ls):
+        return False
+    start = min(ul["anchor_index"], ll["anchor_index"])
+    end = other["points"][-1]["index"]
+    if not (start <= strict["anchor_index"] < control < end <= current_index
+            and end == other["second_index"]
+            and strict["points"][-1]["index"] == control):
+        return False
+    earlier = [p for p in pivots if start <= p["index"] < end]
+    if not earlier or max(earlier, key=lambda p:p["index"])["index"] != control:
+        return False
+    try:
+        values = candles[other_side].iloc[start:end+1]
+        extreme = min(values) if side == "upper" else max(values)
+        if float(extreme) != float(other["line"]["second_price"]):
+            return False
+        # The first occurrence owns point 2; equal later extremes do not transfer it.
+        if next(i for i,v in enumerate(values, start) if v == extreme) != end:
+            return False
+    except (KeyError, TypeError, IndexError, ValueError, StopIteration):
+        return False
+    return evaluate_strict_wedge_wicks(strict["line"], candles, side, end, current_index) == []
+
+
+def prefer_mandatory_control_contacts(candidates):
+    """Replace only an already admitted later contact of the same episode."""
+    def contacts(g):
+        return tuple((line.get("anchor_index"), line.get("anchor_price"))
+                     for line in (g.upper_line, g.lower_line))
+
+    def pair(candidate):
+        g = candidate["geometry"]
+        seq = g.pair_metrics.get("anchor_sequence") or {}
+        family = seq.get("family")
+        if family not in ("rising", "falling") or not seq.get("valid"):
+            return None
+        strict, other = ((g.upper_line, g.lower_line) if family == "falling"
+                         else (g.lower_line, g.upper_line))
+        return g, family, strict, other
+
+    additions = [i for i,c in enumerate(candidates)
+                 if c["geometry"].pair_metrics.get("strict_wedge_control_contact") is not None]
+    drop = set(additions)
+    for i in additions:
+        c = candidates[i]
+        p = pair(c)
+        if p is None or not c["fresh"] or c["strict_wick_exception"] or c["mode_priority"] != 1:
+            continue
+        g, family, strict, other = p
+        control = g.pair_metrics["strict_wedge_control_contact"]
+        for j,old in enumerate(candidates):
+            if (j in additions or not old["fresh"] or old["strict_wick_exception"]
+                    or old["mode_priority"] != c["mode_priority"]
+                    or c["body_breaches"] > old["body_breaches"]):
+                continue
+            op = pair(old)
+            if op is None:
+                continue
+            og, ofamily, os, oo = op
+            if (ofamily != family or contacts(og) != contacts(g)
+                    or og.start_index != g.start_index
+                    or (oo.get("second_index"), oo.get("second_price")) !=
+                       (other.get("second_index"), other.get("second_price"))
+                    or not control < g.end_index < os.get("second_index", -1)
+                    or og.end_index != os.get("second_index")):
+                continue
+            pm = og.pair_metrics
+            if (pm.get("wedge_hull_support") or pm.get("recovered_structural_start")
+                    or pm.get("countertrend_apex_recovery") or pm.get("short_extension_contact")):
+                continue
+            side = "upper" if family == "falling" else "lower"
+            if not any(point["index"] == control and point["price"] == strict["second_price"]
+                       for point in og.candidate_points.get(side, ())):
+                continue
+            drop.discard(i)
+            drop.add(j)
+    return [c for i,c in enumerate(candidates) if i not in drop]
 
 
 def wedge_hull_pair_allowed(upper, lower, highs, lows, candles, current_index):

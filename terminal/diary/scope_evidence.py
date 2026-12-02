@@ -219,10 +219,13 @@ def load_order_origins_from_connection(
                         if action == "WEDGE_PARTIAL" and verified_be_stops is not None:
                             from terminal.application.robot_breakeven_evidence import (
                                 load_confirmed_historical_wedge_breakeven_stop,
+                                load_confirmed_historical_wedge_sufficient_stop,
                             )
                             stop = load_confirmed_historical_wedge_breakeven_stop(
                                 connection, reader, trade["trade_id"],
                             )
+                            if stop is None:
+                                stop = load_confirmed_historical_wedge_sufficient_stop(reader, trade["trade_id"])
                             if stop is not None and stop["partial_execution_id"] == key.exec_id.value:
                                 verified_be_stops[key] = stop
                 for key in claims:
