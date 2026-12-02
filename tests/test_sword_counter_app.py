@@ -280,15 +280,19 @@ class DeadlandsWarningTests(unittest.TestCase):
         import wave
         import zipfile
         from PIL import Image
-        from tools.SwordCounter.deadlands_warning import ASSETS
+        from tools.SwordCounter.deadlands_warning import ASSETS, GREED_ARTWORK
+        with Image.open(GREED_ARTWORK) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(image.size, (1672, 941))
+            image.verify()
         with zipfile.ZipFile(ASSETS) as archive:
             self.assertIsNone(archive.testzip())
             with Image.open(io.BytesIO(archive.read("deadlands_warning.jpg"))) as image:
                 self.assertEqual(image.format, "JPEG")
                 self.assertEqual(image.size, (1448, 1086))
                 image.verify()
-            with wave.open(io.BytesIO(archive.read("deadlands_drums.wav"))) as sound:
-                self.assertAlmostEqual(sound.getnframes() / sound.getframerate(), 2.35, places=2)
+            with wave.open(io.BytesIO(archive.read("deadlands_bell_raven.wav"))) as sound:
+                self.assertAlmostEqual(sound.getnframes() / sound.getframerate(), 7.5, places=2)
 
     def test_primary_close_opens_secondary_once(self):
         import tkinter
@@ -300,8 +304,9 @@ class DeadlandsWarningTests(unittest.TestCase):
         root.withdraw()
         self.addCleanup(root.destroy)
         warning = DeadlandsWarning(root)
-        with mock.patch("tools.SwordCounter.deadlands_warning.threading.Thread"):
+        with mock.patch("tools.SwordCounter.deadlands_warning.threading.Thread") as sound_thread:
             warning.observe(21)
+            self.assertEqual(sound_thread.call_count, 1)
             primary = warning.window
             self.assertIsNotNone(primary)
             self.assertTrue(bool(primary.attributes("-topmost")))
@@ -311,9 +316,17 @@ class DeadlandsWarningTests(unittest.TestCase):
             secondary = warning.window
             self.assertIsNot(secondary, primary)
             self.assertFalse(primary.winfo_exists())
-            self.assertIn("Жадность порождает бедность",
-                          [child.cget("text") for child in secondary.winfo_children()
-                           if isinstance(child, tkinter.Label)])
+            self.assertEqual(secondary.title(), "Жадность порождает бедность")
+            self.assertTrue(bool(secondary.attributes("-topmost")))
+            self.assertEqual(sound_thread.call_count, 1)
+            secondary.update_idletasks()
+            self.assertEqual(secondary.winfo_width(), int(root.winfo_screenwidth() * 0.9))
+            self.assertEqual(secondary.winfo_height(), int(root.winfo_screenheight() * 0.9))
+            frame = secondary.winfo_children()[0]
+            self.assertTrue(any(isinstance(child, tkinter.Label) and child.cget("image")
+                                for child in frame.winfo_children()))
+            self.assertTrue(any(isinstance(child, tkinter.Button) and child.cget("text") == "×"
+                                for child in frame.winfo_children()))
             warning._dismiss_primary(primary)
             self.assertIs(warning.window, secondary)
             warning._remove_window()
