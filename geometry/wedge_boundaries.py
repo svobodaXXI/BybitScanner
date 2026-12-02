@@ -6,7 +6,7 @@ generator. Global structural pivots and first-anchor selection stay intact.
 These alternatives are not usable for triangles or the non-strict side.
 """
 from .candidate import DEFAULT_MIN_LINE_SPAN, build_candidate_lines
-from pivots import find_pivots
+from pivots import find_pivots, confirmed_equal_extrema
 from .triangle_boundaries import (
     anchor_order_possible, _alternation_filter, PIVOT_LEFT, PIVOT_RIGHT,
 )
@@ -36,7 +36,7 @@ def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current
     # Compute once; neither structural nor triangle pivot lists are changed.
     frame = candles.iloc[:current_index + 1].reset_index(drop=True).copy()
     raw_highs, raw_lows = find_pivots(frame, left=PIVOT_LEFT, right=PIVOT_RIGHT,
-                                     min_change=0, include_equal=True)
+                                     min_change=0)
     local_highs = _alternation_filter(raw_highs, raw_lows)
     local_lows = _alternation_filter(raw_lows, raw_highs)
     result = []
@@ -64,6 +64,24 @@ def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current
             c["strict_wedge_support"] = side
             seen.add(key)
             extra.append(c)
+        # Equal-price turns supply the actual second contact only.
+        # Do not let a new plateau silently extend the support of an
+        # unrelated existing ray (AEVO historical negative control).
+        col = "high" if side == "upper" else "low"
+        for point in confirmed_equal_extrema(frame[col].to_numpy(dtype=float), col,
+                                             PIVOT_LEFT, PIVOT_RIGHT):
+            points = sorted([*local, point], key=lambda p:p["index"])
+            for c in build_candidate_lines(points, min_line_span=1):
+                key = (c["anchor_index"], c["second_index"])
+                if (key in seen or key[0] not in structural or key[1] != point["index"]
+                        or c["structure_span"] < DEFAULT_MIN_LINE_SPAN):
+                    continue
+                slope = c["line"]["slope"]
+                if not (slope < 0 if side == "upper" else slope > 0):
+                    continue
+                c["strict_wedge_support"] = side
+                seen.add(key)
+                extra.append(c)
         # Recover only a missing secondary contact. Each candidate receives
         # one omitted point; other pivots and all normal support gates stay.
         for point in _same_swing_outer_contacts(raw, local, opposite_raw, side):
