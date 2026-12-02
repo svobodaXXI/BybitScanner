@@ -469,6 +469,25 @@ class PlateauImpulseWitnessTest(unittest.TestCase):
         self.assertEqual(list(frame.low.iloc[163:165]),[170.48,170.48])
         self.assertNotIn(163,[p["index"] for p in ls])
         self.assertNotIn(164,[p["index"] for p in ls])
+        # The geometry-local raw pivot stream now exposes the later
+        # plateau contact; the ordinary global stream stays unchanged.
+        from geometry.candidate import build_candidate_lines
+        from geometry.filter import filter_candidates
+        from geometry.wedge_boundaries import build_strict_wedge_support_lines
+        raw_h,raw_l=find_pivots(frame.copy(),min_change=0,include_equal=True)
+        self.assertNotIn(163,[p["index"] for p in raw_l])
+        self.assertIn(164,[p["index"] for p in raw_l])
+        qh,ql=local_alternation_pivots(frame,198)
+        self.assertIn(164,[p["index"] for p in ql])
+        self.assertNotIn(163,[p["index"] for p in ql])
+        self.assertNotIn(164,[p["index"] for p in local_alternation_pivots(frame,166)[1]])
+        upper=filter_candidates(build_candidate_lines(hs))
+        lower=filter_candidates(build_candidate_lines(ls))
+        _,extra=build_strict_wedge_support_lines(hs,ls,upper,lower,frame,198)
+        self.assertTrue(any(c["anchor_index"]==155 and c["second_index"]==164
+                            for c in extra))
+        self.assertFalse(any(c["second_index"]==163 for c in extra))
+        # A generated contact still has to pass the complete pair gates.
         # The owner's tie-break is the last equal extremum. Confirmation
         # only becomes available three closed candles after that contact.
         self.assertEqual(_confirmed_plateau_reversal("low",160,170,frame,198),(164,170.48))
