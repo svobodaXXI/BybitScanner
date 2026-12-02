@@ -632,9 +632,21 @@ def build_wedge_impulse_limit_research(
         max_book_age_ms=max_book_age_ms, wedge=True)
 
 
+def build_l_shape_impulse_limit_research(
+    record, flow_receipt, book, *, tick_size: Decimal,
+    now_ms: int, max_book_age_ms: int = 1000,
+) -> PostBreakoutImpulseLimitResearch:
+    """Quote one native L-shape first entry from the shared recent flow."""
+    return _build_boundary_impulse_limit_research(
+        record, flow_receipt, book, tick_size=tick_size, now_ms=now_ms,
+        max_book_age_ms=max_book_age_ms, wedge=False, l_shape=True)
+
+
 def _build_boundary_impulse_limit_research(
     record, flow_receipt, book, *, tick_size, now_ms, max_book_age_ms, wedge,
+    l_shape=False,
 ):
+    import robot_l_shape
     import robot_protection
     from robot_state_machine import triangle_flow_bounds, wedge_flow_bounds
     from retest_account_risk import position_worst_case_loss_usdt
@@ -642,9 +654,13 @@ def _build_boundary_impulse_limit_research(
     from terminal.market_data.passive_box_replay import (
         BoundaryCrossingObservation, PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS,
         RECENT_BOX_WINDOW_MS, triangle_recent_directions, wedge_recent_directions,
+        l_shape_recent_directions,
     )
-    family = "Wedge" if wedge else "Triangle"
-    directions = wedge_recent_directions if wedge else triangle_recent_directions
+    family = "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
+    patterns = ("L-shape",) if l_shape else (
+        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+    directions = (l_shape_recent_directions if l_shape else
+                  wedge_recent_directions if wedge else triangle_recent_directions)
     bounds = wedge_flow_bounds if wedge else triangle_flow_bounds
 
     try:
@@ -659,8 +675,7 @@ def _build_boundary_impulse_limit_research(
         crossing = receipt.boundary_crossing
         if (direction not in directions(record, decision_ms=now_ms)
                 or receipt.pattern != record.signal_snapshot.get("pattern")
-                or receipt.pattern not in (("Falling Wedge", "Rising Wedge") if wedge
-                                           else ("Triangle Compression",))
+                or receipt.pattern not in patterns
                 or receipt.candidate_id != record.candidate_id
                 or receipt.state_revision != record.state_revision
                 or receipt.snapshot_sha256 != record.snapshot_sha256
@@ -682,42 +697,58 @@ def _build_boundary_impulse_limit_research(
                 or not isinstance(receipt.print_facts_sha256, str)
                 or len(receipt.print_facts_sha256) != 64
                 or any(c not in "0123456789abcdef" for c in receipt.print_facts_sha256)
-                or not isinstance(crossing, BoundaryCrossingObservation)):
-            raise RobotEntryLimitError(f"{family} exact fresh crossing receipt unavailable")
+                or (crossing is not None if l_shape else
+                    not isinstance(crossing, BoundaryCrossingObservation))):
+            raise RobotEntryLimitError(f"{family} exact fresh impulse receipt unavailable")
         long = direction == DIRECTION_LONG
-        if (crossing.wave_accelerating is not True
-                or (receipt.print_transition.buy_wave_accelerating if long
-                    else receipt.print_transition.sell_wave_accelerating) is not True
-                or type(crossing.directional_outside_prints) is not int
-                or not 1 <= crossing.directional_outside_prints <= receipt.matched_prints
-                or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
-                       <= crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
-                or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
-            raise RobotEntryLimitError(f"{family} directional impulse not confirmed")
-        at_end = bounds(record, receipt.end_ms)
-        current = bounds(record, now_ms)
-        if at_end is None or current is None:
-            raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
-        boundary_end = at_end[1] if long else at_end[0]
-        if (crossing.boundary_at_end != boundary_end
-                or not 0 < crossing.best_bid < crossing.best_ask
-                or not (crossing.best_bid > boundary_end if long
-                        else crossing.best_ask < boundary_end)):
-            raise RobotEntryLimitError(f"{family} receipt geometry differs from frozen boundary")
+        if l_shape:
+            terms = robot_l_shape.frozen_terms(record.signal_snapshot)
+            if (terms.direction != direction
+                    or (receipt.print_transition.buy_wave_accelerating if long
+                        else receipt.print_transition.sell_wave_accelerating) is not True):
+                raise RobotEntryLimitError("L-shape native direction or impulse unproven")
+            earliest_book_ms = earliest_source_ms = receipt.end_ms
+        else:
+            if (crossing.wave_accelerating is not True
+                    or (receipt.print_transition.buy_wave_accelerating if long
+                        else receipt.print_transition.sell_wave_accelerating) is not True
+                    or type(crossing.directional_outside_prints) is not int
+                    or not 1 <= crossing.directional_outside_prints <= receipt.matched_prints
+                    or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
+                           <= crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
+                    or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
+                raise RobotEntryLimitError(f"{family} directional impulse not confirmed")
+            at_end = bounds(record, receipt.end_ms)
+            current = bounds(record, now_ms)
+            if at_end is None or current is None:
+                raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
+            boundary_end = at_end[1] if long else at_end[0]
+            if (crossing.boundary_at_end != boundary_end
+                    or not 0 < crossing.best_bid < crossing.best_ask
+                    or not (crossing.best_bid > boundary_end if long
+                            else crossing.best_ask < boundary_end)):
+                raise RobotEntryLimitError(f"{family} receipt geometry differs from frozen boundary")
+            earliest_book_ms = crossing.book_event_at_ms
+            earliest_source_ms = crossing.last_outside_print_at_ms
         if (not isinstance(book, NormalizedOrderBook)
                 or book.symbol.value != receipt.symbol or book.health is not BookHealth.READY
                 or type(book.received_at_ms) is not int
-                or not crossing.book_event_at_ms <= book.received_at_ms <= now_ms
+                or not earliest_book_ms <= book.received_at_ms <= now_ms
                 or now_ms - book.received_at_ms > max_book_age_ms
                 or not book.bids or not book.asks):
             raise RobotEntryLimitError(f"{family} executable READY book unavailable")
         for source_ms in (book.source_event_at_ms, book.source_matching_engine_cts_ms):
             if source_ms is not None and (type(source_ms) is not int
-                    or not crossing.last_outside_print_at_ms <= source_ms <= now_ms):
+                    or not earliest_source_ms <= source_ms <= now_ms):
                 raise RobotEntryLimitError(f"{family} executable book source clock invalid")
         bid, ask = book.bids[0].price.value, book.asks[0].price.value
-        if not (0 < bid < ask and (bid > current[1] if long else ask < current[0])):
-            raise RobotEntryLimitError(f"{family} executable book returned inside pattern")
+        if l_shape:
+            valid_price = (terms.reference < bid < ask < terms.target if long
+                           else terms.target < bid < ask < terms.reference)
+        else:
+            valid_price = bid > current[1] if long else ask < current[0]
+        if not (0 < bid < ask and valid_price):
+            raise RobotEntryLimitError(f"{family} executable book returned inside pattern or reached target")
         side = OrderSide.BUY if long else OrderSide.SELL
         price = ask if long else bid
         if normalize_limit_price(price, tick_size, side) != price:
@@ -726,7 +757,7 @@ def _build_boundary_impulse_limit_research(
         args = dict(proposed_entry=price, quantity=Decimal(1),
                     tick_size=tick_size, estimated_entry_fee=price*fee)
         protection, net_rr, min_rr = _boundary_impulse_protection(
-            record, direction, price, tick_size, wedge=wedge)
+            record, direction, price, tick_size, wedge=wedge, l_shape=l_shape)
         if net_rr < min_rr:
             raise RobotEntryLimitError(f"{family} after-fee RR below native floor")
         risk = position_worst_case_loss_usdt(
@@ -736,7 +767,7 @@ def _build_boundary_impulse_limit_research(
         if risk is None or risk <= 0:
             raise RobotEntryLimitError(f"{family} protective loss unavailable")
         # One initial attempt identity, even if a later quote changes direction.
-        tag = "wedge" if wedge else "triangle"
+        tag = "lshape" if l_shape else "wedge" if wedge else "triangle"
         digest = hashlib.sha256(
             f"{record.candidate_id}\0{tag}-impulse-limit".encode("utf-8")
         ).hexdigest()[:32]
@@ -761,6 +792,7 @@ def _build_boundary_impulse_limit_research(
 
 TRIANGLE_IMPULSE_LIMIT_MODE = "TRIANGLE_IMPULSE_LIMIT_V1"
 WEDGE_IMPULSE_LIMIT_MODE = "WEDGE_IMPULSE_LIMIT_V1"
+L_SHAPE_IMPULSE_LIMIT_MODE = "L_SHAPE_IMPULSE_LIMIT_V1"
 
 
 def freeze_triangle_impulse_intent(record, receipt, book, *, ready_version,
@@ -784,17 +816,28 @@ def freeze_wedge_impulse_intent(record, receipt, book, *, ready_version,
         now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=True)
 
 
+def freeze_l_shape_impulse_intent(record, receipt, book, *, ready_version,
+                                  tick_size, now_ms, max_book_age_ms=1000):
+    """Freeze the original L-shape wave, price and native protection."""
+    return _freeze_boundary_impulse_intent(
+        record, receipt, book, ready_version=ready_version, tick_size=tick_size,
+        now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=False, l_shape=True)
+
+
 def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
-                                    tick_size, now_ms, max_book_age_ms, wedge):
+                                    tick_size, now_ms, max_book_age_ms, wedge,
+                                    l_shape=False):
     from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
 
     if type(ready_version) is not int or ready_version < 0:
         raise RobotEntryLimitError("Boundary READY epoch unavailable")
-    builder = build_wedge_impulse_limit_research if wedge else build_triangle_impulse_limit_research
+    builder = (build_l_shape_impulse_limit_research if l_shape else
+               build_wedge_impulse_limit_research if wedge else build_triangle_impulse_limit_research)
     quote = builder(record, receipt, book, tick_size=tick_size, now_ms=now_ms,
                     max_book_age_ms=max_book_age_ms)
     intent = {
-        "version": WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE,
+        "version": L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE),
         "candidate_id": quote.candidate_id,
         "candidate_revision": quote.state_revision,
         "candidate_updated_at_ms": record.updated_at_ms,
@@ -824,12 +867,24 @@ def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
     return quote, intent
 
 
-def _boundary_impulse_protection(original, direction, price, tick, *, wedge):
+def _boundary_impulse_protection(original, direction, price, tick, *, wedge, l_shape=False):
+    import robot_l_shape
     import robot_protection
     fee = Decimal("0.0006")
     args = dict(proposed_entry=price, quantity=Decimal(1),
                 tick_size=tick, estimated_entry_fee=price*fee)
-    if wedge:
+    if l_shape:
+        protection = robot_protection.build_l_shape_protection_plan(
+            {"candidate_id": original.candidate_id, "status": "APPROVED",
+             "timeframe": "1", "signal_snapshot": original.signal_snapshot},
+            original.robot_state, average_entry=price, tick_size=tick,
+        )
+        net_rr = robot_l_shape.net_reward_risk(
+            direction, entry_price=price, stop_price=protection.stop_price,
+            target_price=protection.take_price,
+        )
+        min_rr = robot_l_shape.MIN_REWARD_RISK
+    elif wedge:
         structural = robot_protection.wedge_structural_extreme(
             original.signal_snapshot, direction)
         reference, target = robot_protection.wedge_frozen_reference_target(
