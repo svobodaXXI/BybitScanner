@@ -24,6 +24,9 @@ from terminal.persistence.source_terminal_events import (
 RO_USDT = 250
 CAP_RO = 19
 DEFERRED = ("per_asset_2_ro", "correlation", "cluster", "direction", "daily_loss")
+# Only canonical admission may mint this snapshot-bound marker. No legacy
+# APPROVED candidate acquires it by inference or by absence of an order.
+TARGETING_CAPITAL_STAGE = "TARGETING_ONLY_V1"
 
 
 class Unavailable(ValueError):
@@ -35,6 +38,63 @@ def _number(value):
     if not number.is_finite() or number < 0:
         raise Unavailable("invalid monetary/quantity fact")
     return number
+
+
+def _unreserved_targeting(store, account, candidate):
+    """First supported path: native Triangle targeting, never execution.
+
+    The optimized portfolio view can omit the frozen snapshot. Re-read only
+    explicitly marked candidates and keep every ambiguous legacy reservation.
+    """
+    state = candidate.robot_state or {}
+    marker = state.get("entry_capital_stage")
+    if (candidate.status != "APPROVED" or candidate.trading_account_id != account
+            or marker != {"stage": TARGETING_CAPITAL_STAGE,
+                          "snapshot_sha256": candidate.snapshot_sha256}
+            or state.get("pattern") != "Triangle Compression"
+            or state.get("phase") not in {"WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"}
+            or state.get("execution") not in (None, {})):
+        return False
+    full = store.get_robot_candidate(candidate.candidate_id)
+    return (
+        full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
+        and full.state_revision == candidate.state_revision
+        and full.robot_state == candidate.robot_state
+        and full.signal_snapshot.get("pattern") == "Triangle Compression"
+        and store.get_robot_reentry_attempt_index(account, candidate.candidate_id) is None
+        and store.prove_approved_candidate_never_traded(full)
+    )
+
+
+def entry_capital_available(store, account, *, candidate_id, expected_revision):
+    """Recheck the existing RO ceiling inside the canonical entry transaction.
+
+    A read alone is NOT an order permit. The caller must commit its existing
+    campaign, owned entry intent and order in this same transaction; never
+    dispatch externally on the strength of this result. No new ledger.
+    """
+    if account.value != "paper" or not store.in_robot_admission_transaction():
+        return False
+    record = store.get_robot_candidate(candidate_id)
+    if (record is None or record.trading_account_id != account
+            or record.status != "APPROVED" or record.state_revision != expected_revision):
+        return False
+    facts = collect_portfolio_facts(store, account, auto_decisions=(),
+        robot_candidates=store.load_robot_candidates_for_portfolio(
+            account, plan_only_status="BOX_PLAN_ONLY"))
+    occupied = facts.get("occupied_ro")
+    if (facts.get("available") is not True or type(occupied) is not int
+            or not 0 <= occupied <= CAP_RO):
+        return False
+    reservations = facts["reservations"]
+    own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
+    if own:
+        return (len(own) == 1 and own[0]["symbol"] == record.symbol.value
+                and own[0]["ro"] == 1)
+    if not any(r["candidate_id"] == candidate_id for r in facts.get("targeting_ideas", ())):
+        return False
+    return (occupied + 1 <= CAP_RO
+            and not any(r["symbol"] == record.symbol.value for r in reservations))
 
 
 def collect_portfolio_facts(
@@ -209,9 +269,16 @@ def collect_portfolio_facts(
                 raise Unavailable("order ownership crosses symbols")
             owners[order_id] = candidate_id
 
+        targeting_ideas = []
         for c in candidates.values():
             if c.status in {"APPROVED", "OPEN"}:
-                reserve("robot:" + canonical_owner(c.candidate_id), c.symbol.value)
+                if _unreserved_targeting(store, account, c):
+                    # Symbol ownership survives; only the monetary RO is deferred.
+                    symbols.add(c.symbol.value)
+                    targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,
+                                            "status": c.status, "revision": c.state_revision})
+                else:
+                    reserve("robot:" + canonical_owner(c.candidate_id), c.symbol.value)
             execution = (c.robot_state or {}).get("execution") or {}
             ids = list(execution.get("limit_order_ids") or []) + list(execution.get("market_order_ids") or [])
             if execution.get("limit_order_id"):
@@ -327,6 +394,8 @@ def collect_portfolio_facts(
              "status": c.status, "revision": c.state_revision}
             for c in candidates.values() if "robot:" + c.candidate_id in reservations
         ]
+        if targeting_ideas:
+            facts["targeting_ideas"] = targeting_ideas
         physical = set(reservations)
         physical_symbols = set(symbols)
         terminal_identities, facts["source_terminal_events"] = _source_terminal_identities(store, account)
