@@ -371,7 +371,7 @@ def _campaign_proposal_from_proven_entry(
         parent = matches[0]
         rows = store._connection.execute(
             """SELECT a.candidate_id, a.attempt_index,
-                      t.exit_reason, t.exit_time_ms, o.exec_id
+                      t.trade_id, t.exit_reason, t.exit_time_ms, o.exec_id
                FROM robot_reentry_attempts a
                LEFT JOIN robot_trades t ON t.candidate_id=a.candidate_id
                                       AND t.trading_account_id=a.trading_account_id
@@ -383,7 +383,13 @@ def _campaign_proposal_from_proven_entry(
         if not rows:
             raise ReentryProposalRejected("CAMPAIGN_ORIGIN_MISSING", "campaign has no original attempt")
         last = rows[-1]
-        if last["exit_time_ms"] is None or evidence.confirmed_at_ms <= int(last["exit_time_ms"]):
+        # Audit-only split of the existing refusal. Missing trade history
+        # is not evidence that a reservation never submitted or filled.
+        if last["trade_id"] is None:
+            raise ReentryProposalRejected("LAST_ATTEMPT_TRADE_UNPROVEN", "last attempt has no durable trade")
+        if last["exit_time_ms"] is None:
+            raise ReentryProposalRejected("LAST_TRADE_UNCLOSED", "last durable trade has no proven close")
+        if evidence.confirmed_at_ms <= int(last["exit_time_ms"]):
             raise ReentryProposalRejected("CONFIRMATION_NOT_POST_CLOSE", "new pattern was not confirmed after previous close")
         if last["exit_reason"] == "STOP":
             if last["exec_id"] is None:

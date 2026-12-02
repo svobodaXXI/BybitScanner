@@ -1056,7 +1056,7 @@ def observe_mirror_levels(symbol, candles, *, timeframe, wedge_result=None, horn
     save_state(state, root)                      # durable before anything leaves the process
     for item in journal:
         append_event(item, root)
-    handed = _hand_off_standalone_entries(symbol, state, root, now_ms=now_ms)
+    handed = _hand_off_standalone_entries(symbol, state, root, now_ms=now_ms, source_frames=frames)
     for item in journal:
         if item["event"] in ("mirror_breakout", "mirror_first_retest") and item.get("candidate"):
             print(f"{symbol:<15} {timeframe}m MIRROR {item['event']} level={item['level_id']} "
@@ -1154,9 +1154,43 @@ def _standalone_multisource_breakout_unresolved(
     return False
 
 
+def _standalone_completed_before_handoff(snapshot, source_frames, now_ms: int) -> bool:
+    """Reuse Admission's terminal proof on already-loaded same-pass closed candles.
+
+    A gap or unavailable proof is not a new veto; canonical Admission still
+    owns freshness. No additional candle request, age threshold or entry rule.
+    """
+    from pattern_freshness import PatternFreshnessError, pattern_candidate_fresh
+
+    try:
+        terms = snapshot["mirror_entry"]
+        timeframe = terms["source_timeframe"]
+        step = timeframe_ms(timeframe)
+        first = terms["confirmation"]["close_time_ms"]
+        if first != terms["breakout_time_ms"] + step:
+            return False
+        evidence = []
+        for row in source_frames.get(timeframe, ()):
+            if row.get("closed") is not True:
+                continue
+            start, end = row["open_time_ms"], row["close_time_ms"]
+            if start < first or end > now_ms:
+                continue
+            if end != start + step:
+                return False
+            evidence.append({
+                "closed": True, "timeframe": timeframe, "time_ms": start,
+                "high": row["high"], "low": row["low"],
+            })
+        return bool(evidence) and not pattern_candidate_fresh(snapshot, tuple(evidence))
+    except (PatternFreshnessError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _hand_off_standalone_entries(
     symbol: str, state: dict[str, Any], root=None, *,
     now_ms: int | None = None, reversal_by_tf: Mapping[str, Any] | None = None,
+    source_frames: Mapping[str, Sequence] | None = None,
 ) -> list[str]:
     """Hand each new standalone entry to the common Robot handoff at most once.
 
@@ -1195,10 +1229,21 @@ def _hand_off_standalone_entries(
                 or type(confirmation.get("close_time_ms")) is not int
                 or auxiliary.get("confirmed_at_ms") != confirmation["close_time_ms"]):
             auxiliary = None
+        observed_at = int(time.time() * 1000) if now_ms is None else now_ms
         snapshot = _standalone_snapshot(
-            symbol, entry["terms"], auxiliary=auxiliary,
-            now_ms=int(time.time() * 1000) if now_ms is None else now_ms,
+            symbol, entry["terms"], auxiliary=auxiliary, now_ms=observed_at,
         )
+        if source_frames is not None and _standalone_completed_before_handoff(
+                snapshot, source_frames, observed_at):
+            entry["handoff"] = "OFF"
+            entry["block_reason"] = "mirror_entry_completed_before_handoff"
+            save_state(state, root)
+            append_event({
+                "event": "mirror_entry_handoff_blocked",
+                "symbol": symbol, "entry_id": entry["entry_id"],
+                "reason": entry["block_reason"],
+            }, root)
+            continue
         timeframe = entry["terms"]["source_timeframe"]
         if not is_robot_executable_signal(snapshot, timeframe=timeframe):
             entry["handoff"] = "OFF"
