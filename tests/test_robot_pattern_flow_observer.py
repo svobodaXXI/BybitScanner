@@ -1328,7 +1328,10 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
         self._native_boundary_entry(wedge=True)
 
-    def _native_boundary_entry(self, *, wedge):
+    def test_wedge_native_paper_entry_defers_ro_but_keeps_campaign(self):
+        self._native_boundary_entry(wedge=True, defer_wedge=True)
+
+    def _native_boundary_entry(self, *, wedge, defer_wedge=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1450,6 +1453,22 @@ class ObserverTests(unittest.TestCase):
                                                     box_impulse_ready=lambda _: True)
                     owner.bind_autopilot_protection_health(lambda: True)
                 runtime.call(bind)
+                if defer_wedge:
+                    from terminal.application.robot_admission import candidate_snapshot_sha256
+                    def stage_wedge(owner):
+                        with owner.store.robot_admission_transaction():
+                            owner.store.create_robot_reentry_campaign(
+                                account=account, campaign_id="wedge-first-campaign",
+                                first_candidate_id=record.candidate_id,
+                                frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
+                                direction="LONG", original_risk_budget_usdt=Decimal("10"),
+                                reserved_risk_usdt=Decimal("10"), reserved_at_ms=raw.approved_at_ms)
+                        from terminal.application.robot_portfolio import stage_native_wedge_targeting
+                        return stage_native_wedge_targeting(
+                            owner.store, account, record, now_ms=clock[0])
+                    record = runtime.call(stage_wedge)
+                    self.assertIsNotNone(record)
+                    self.assertEqual(runtime.call(occupied), 0)
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
                 if wedge:
@@ -1460,7 +1479,8 @@ class ObserverTests(unittest.TestCase):
                     def commit(owner):
                         return owner._robot_commit_wedge_impulse_entry(
                             record, started.version, ({}, 5000), instrument)
-                    self.assertIsNone(runtime.call(commit))
+                    if not defer_wedge:
+                        self.assertIsNone(runtime.call(commit))
                     def reserve(owner, risk):
                         with owner.store.robot_admission_transaction():
                             owner.store.create_robot_reentry_campaign(
@@ -1469,7 +1489,8 @@ class ObserverTests(unittest.TestCase):
                                 frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
                                 direction="LONG", original_risk_budget_usdt=risk,
                                 reserved_risk_usdt=risk, reserved_at_ms=raw.approved_at_ms)
-                    runtime.call(lambda owner: reserve(owner, Decimal("10")))
+                    if not defer_wedge:
+                        runtime.call(lambda owner: reserve(owner, Decimal("10")))
                     def verify_no_candle_entry(owner):
                         monitor = owner._robot_breakout_monitor
                         with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
