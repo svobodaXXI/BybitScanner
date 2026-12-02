@@ -109,6 +109,8 @@ on:
       - "geometry_feedback_store.py"
       - "tests/test_geometry_feedback_store.py"
       - "tests/test_scanner_control_runtime.py"
+      - "terminal/runtime/scanner_process.py"
+      - "tests/test_scanner_process_isolation.py"
       - "tests/test_dual_timeframe_scanner.py"
       - "stop_robot_runtime.bat"
       - "tools/stop_robot_runtime.py"
@@ -354,6 +356,9 @@ jobs:
         run: >-
           python -m unittest -v
           tests.test_scanner_control_runtime
+          tests.test_scanner_process_isolation.ChildProcessBoundaryTests
+          tests.test_scanner_process_isolation.CoordinatorIntegrationTests.test_transient_timeout_recovers_with_one_fresh_child
+          tests.test_scanner_process_isolation.CoordinatorIntegrationTests.test_child_crash_returns_the_scanner_to_stopped_without_raising
           tests.test_dual_timeframe_scanner
           tests.test_stop_robot_runtime
           tests.test_runtime_launcher
