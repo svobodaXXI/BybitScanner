@@ -1463,11 +1463,13 @@ class ObserverTests(unittest.TestCase):
                                 frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
                                 direction="LONG", original_risk_budget_usdt=Decimal("10"),
                                 reserved_risk_usdt=Decimal("10"), reserved_at_ms=raw.approved_at_ms)
-                        from terminal.application.robot_portfolio import stage_native_wedge_targeting
-                        return stage_native_wedge_targeting(
-                            owner.store, account, record, now_ms=clock[0])
+                        monitor = owner._robot_breakout_monitor
+                        with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
+                                "native targeting must not read candles")):
+                            self.assertIn(record.candidate_id, monitor.tick())
+                        return owner.store.get_robot_candidate(record.candidate_id)
                     record = runtime.call(stage_wedge)
-                    self.assertIsNotNone(record)
+                    self.assertIn("entry_capital_stage", record.robot_state)
                     self.assertEqual(runtime.call(occupied), 0)
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
@@ -1496,6 +1498,10 @@ class ObserverTests(unittest.TestCase):
                         with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
                                 "first Wedge must not read a candle for entry")):
                             self.assertFalse(monitor._advance_one(record))
+                            if defer_wedge:
+                                with patch.object(monitor, "_wedge_native_first_entry", False):
+                                    self.assertTrue(monitor._wedge_first_targeting(record))
+                                    self.assertFalse(monitor._advance_one(record))
                         self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
                         self.assertEqual(owner.store.load_active_paper_limits(account, symbol), ())
                     runtime.call(verify_no_candle_entry)
