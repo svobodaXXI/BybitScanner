@@ -442,6 +442,8 @@ def scanner_candidate_admission_error(candidate: Mapping[str, Any]) -> str | Non
     if str(snapshot.get("pattern", "")).strip() in robot_l_shape.DOUBLE_PATTERNS:
         return "Double Top/Bottom is auxiliary-only, not a Robot entry strategy"
     if snapshot.get("pattern") == "Triangle Compression":
+        if str(candidate.get("timeframe", "")).strip() != "5":
+            return "Scanner candidate pattern is not supported by Robot"
         from pattern_robot_integration import is_robot_executable_signal
         if (snapshot.get("symbol") != candidate.get("symbol")
                 or not is_robot_executable_signal(snapshot, timeframe=str(candidate.get("timeframe", "")))):
