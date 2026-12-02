@@ -850,6 +850,68 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_triangle_normal_paper_flow_binding_and_dispatch_cleanup(self):
+        from unittest.mock import Mock, patch
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from terminal.domain.models import Symbol, TradingAccountId
+        from terminal.market_data.models import BookHealth
+        from robot_state_machine import triangle_flow_bounds
+
+        runtime = object.__new__(PaperRuntime)
+        runtime._paper_account_id = TradingAccountId("paper")
+        runtime._robot_command_dispatcher = None
+        runtime._box_impulse_paper_enabled = False
+        runtime._box_impulse_observer = None
+        runtime._triangle_impulse_observer = None
+        runtime._robot_breakout_monitor = Mock()
+        observer = Mock()
+        # This is the exact binding invoked by ordinary paper_http_server
+        # composition when the existing shared flow is enabled, independent
+        # of Box's separate strategy switch.
+        runtime.bind_robot_pattern_flow_observer(
+            observer.get, box_impulse_source_current=observer.box_impulse_source_current,
+            box_impulse_observer=observer,
+        )
+        observer.bind_triangle_flow.assert_called_once_with(
+            triangle_flow_bounds, runtime._robot_breakout_monitor.on_triangle_impulse_observation)
+        observer.bind_box_entry_callback.assert_not_called()
+        self.assertIs(runtime._triangle_impulse_observer, observer)
+        runtime.store = SimpleNamespace(is_owned_by_current_thread=lambda: False)
+        runtime._robot_command_dispatcher = Mock()
+        runtime._box_impulse_coverage_ready = Mock(return_value=True)
+        runtime._prepare_autopilot_daily_marks = Mock(return_value={})
+        runtime._instrument_provider = Mock(return_value=object())
+        runtime._arm_robot_entry_coverage = Mock(return_value=True)
+        runtime._release_robot_entry_coverage = Mock()
+        runtime._streamed_book = Mock(return_value=SimpleNamespace(health=BookHealth.READY))
+        observer.pin_triangle_recent_for_entry.return_value = True
+        observer.get_pinned_triangle_recent.return_value = SimpleNamespace(end_ms=1000)
+        record = SimpleNamespace(symbol=Symbol("BTCUSDT"), trading_account_id=runtime._paper_account_id)
+        with patch("terminal.runtime.paper_runtime.time.time", return_value=2):
+            runtime._robot_command_dispatcher.return_value = None
+            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            observer.release_triangle_entry_pin.assert_called_once_with()
+            runtime._release_robot_entry_coverage.assert_called_once_with("BTCUSDT")
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, 1)
+            observer.release_triangle_entry_pin.reset_mock()
+            runtime._release_robot_entry_coverage.reset_mock()
+            committed = object()
+            runtime._robot_command_dispatcher.return_value = committed
+            self.assertIs(runtime._dispatch_triangle_impulse_entry(record, 7), committed)
+            observer.release_triangle_entry_pin.assert_not_called()
+            runtime._release_robot_entry_coverage.assert_not_called()
+            # An ambiguous serialized-owner failure must not disarm a
+            # potentially committed ENTRY or claim it was never created.
+            runtime._robot_command_dispatcher.side_effect = RuntimeError("owner response lost")
+            with self.assertRaisesRegex(RuntimeError, "owner response lost"):
+                runtime._dispatch_triangle_impulse_entry(record, 7)
+            observer.release_triangle_entry_pin.assert_not_called()
+            runtime._release_robot_entry_coverage.assert_not_called()
+            runtime._robot_command_dispatcher.side_effect = None
+            observer.pin_triangle_recent_for_entry.return_value = False
+            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
+
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
         from copy import deepcopy
         from dataclasses import replace
