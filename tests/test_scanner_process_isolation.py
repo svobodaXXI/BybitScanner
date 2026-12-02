@@ -225,6 +225,15 @@ class ChildProcessBoundaryTests(unittest.TestCase):
             _Parent().run("_pass_timeout_after_candidate")
         self.assertNotIsInstance(effect.exception, ScannerReadTimeout)
 
+    def test_unreaped_child_fences_new_spawn_and_quiescence(self):
+        class Unreaped:
+            exitcode = None
+
+        with patch.object(scanner_process, "_active_process", Unreaped()):
+            self.assertFalse(scanner_process.scanner_child_quiescent())
+            with self.assertRaises(ScannerProcessBusy):
+                _Parent().run("_pass_bybit_timeout")
+
     def test_a_second_concurrent_pass_is_refused(self):
         release = threading.Event()
         slow = _Parent(checkpoints=())
