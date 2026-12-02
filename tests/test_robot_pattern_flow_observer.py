@@ -877,6 +877,9 @@ class ObserverTests(unittest.TestCase):
         observer.bind_wedge_flow.assert_called_once_with(
             runtime._robot_breakout_monitor.on_wedge_impulse_observation)
         runtime._robot_breakout_monitor.bind_wedge_native_first_entry.assert_called_once_with()
+        observer.bind_l_shape_flow.assert_called_once_with(
+            runtime._robot_breakout_monitor.on_l_shape_impulse_observation)
+        runtime._robot_breakout_monitor.bind_l_shape_native_first_entry.assert_called_once_with()
         observer.bind_box_entry_callback.assert_not_called()
         self.assertIs(runtime._triangle_impulse_observer, observer)
         runtime.store = SimpleNamespace(is_owned_by_current_thread=lambda: False)
@@ -1401,7 +1404,10 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
         self._native_boundary_entry(wedge=True)
 
-    def _native_boundary_entry(self, *, wedge):
+    def test_l_shape_native_paper_entry_reuses_first_reservation(self):
+        self._native_boundary_entry(wedge=False, l_shape=True)
+
+    def _native_boundary_entry(self, *, wedge, l_shape=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1448,6 +1454,20 @@ class ObserverTests(unittest.TestCase):
         state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
                                       "signal_snapshot": snapshot}) if wedge else
                     initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot}))
+        if l_shape:
+            from robot_l_shape import initialize_state as initialize_l_shape
+            snapshot = {
+                "pattern": "L-shape", "symbol": symbol.value,
+                "robot_handoff_ready": True, "scanner_source_timeframe": "1",
+                "l_shape": {
+                    "direction": "LONG", "source_timeframe": "1",
+                    "breakout_time_ms": (raw.approved_at_ms // 60_000 - 1) * 60_000,
+                    "reference": "101", "stop": "99", "structural_stop": "99",
+                    "target": "109", "stop_kind": "STRUCTURAL",
+                    "potential_percent": "7", "reward_risk": "4",
+                },
+            }
+            state, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot})
         frames = deepcopy(detached["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**detached, "book_frames": frames}
@@ -1500,7 +1520,7 @@ class ObserverTests(unittest.TestCase):
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
                 record = runtime.call(stage)
-                self.assertEqual(record.robot_state["direction"], "LONG" if wedge else None)
+                self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape else None)
                 clock[0] = now
                 current_book[0] = book("101.5", "102")
                 observer = PatternFlowObserver(hub, _REST(recent, None, None), db,
@@ -1515,19 +1535,27 @@ class ObserverTests(unittest.TestCase):
                 runtime.call(bind)
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
-                if wedge:
+                if wedge or l_shape:
                     from terminal.application.robot_admission import candidate_snapshot_sha256
-                    self.assertTrue(observer.pin_wedge_recent_for_entry(record))
-                    self.assertEqual(wedge_flow_bounds(record, window[0]),
-                                     (Decimal("99"), Decimal("101")))
+                    pin = observer.pin_l_shape_recent_for_entry if l_shape else observer.pin_wedge_recent_for_entry
+                    source_current = (observer.l_shape_impulse_source_current if l_shape
+                                      else observer.wedge_impulse_source_current)
+                    event_valid = (observer.l_shape_impulse_event_valid if l_shape
+                                   else observer.wedge_impulse_event_valid)
+                    intent_key = "l_shape_impulse_intent" if l_shape else "wedge_impulse_intent"
+                    self.assertTrue(pin(record))
+                    if not l_shape:
+                        self.assertEqual(wedge_flow_bounds(record, window[0]),
+                                         (Decimal("99"), Decimal("101")))
                     def commit(owner):
-                        return owner._robot_commit_wedge_impulse_entry(
-                            record, started.version, ({}, 5000), instrument)
+                        call = (owner._robot_commit_l_shape_impulse_entry if l_shape
+                                else owner._robot_commit_wedge_impulse_entry)
+                        return call(record, started.version, ({}, 5000), instrument)
                     self.assertIsNone(runtime.call(commit))
                     def reserve(owner, risk):
                         with owner.store.robot_admission_transaction():
                             owner.store.create_robot_reentry_campaign(
-                                account=account, campaign_id="wedge-first-campaign",
+                                account=account, campaign_id="native-first-campaign",
                                 first_candidate_id=record.candidate_id,
                                 frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
                                 direction="LONG", original_risk_budget_usdt=risk,
@@ -1535,17 +1563,25 @@ class ObserverTests(unittest.TestCase):
                     runtime.call(lambda owner: reserve(owner, Decimal("10")))
                     def verify_no_candle_entry(owner):
                         monitor = owner._robot_breakout_monitor
-                        with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
-                                "first Wedge must not read a candle for entry")):
-                            self.assertFalse(monitor._advance_one(record))
+                        if l_shape:
+                            # A real retest would previously have permitted a candle entry.
+                            # The native path must not advance or revise the candidate.
+                            candle = {"time_ms": clock[0], "low": "101", "high": "103"}
+                            with patch.object(monitor, "_get_closed_candle", return_value=candle):
+                                self.assertFalse(monitor._advance_one(record))
+                        else:
+                            with patch.object(monitor, "_get_closed_candle", side_effect=AssertionError(
+                                    "first Wedge must not read a candle for entry")):
+                                self.assertFalse(monitor._advance_one(record))
                         self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
                         self.assertEqual(owner.store.load_active_paper_limits(account, symbol), ())
                     runtime.call(verify_no_candle_entry)
                     committed = runtime.call(commit)
-                    self.assertIsNotNone(committed, "native Wedge first-reservation entry refused")
-                    intent = committed.robot_state["execution"]["wedge_impulse_intent"]
-                    self.assertEqual(committed.robot_state["phase"], "WEDGE_IMPULSE_ENTRY")
-                    self.assertIsNone(committed.robot_state["breakout_index"])
+                    self.assertIsNotNone(committed, "native fixed-direction first-reservation entry refused")
+                    intent = committed.robot_state["execution"][intent_key]
+                    self.assertEqual(committed.robot_state["phase"],
+                                     "L_SHAPE_IMPULSE_ENTRY" if l_shape else "WEDGE_IMPULSE_ENTRY")
+                    self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                         account, record.candidate_id)), 1)
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
@@ -1554,18 +1590,15 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(len(runtime.call(lambda owner: owner.store.load_active_paper_limits(
                         account, symbol))), 1)
                     self.assertIsNone(runtime.call(commit))
-                    self.assertTrue(observer.wedge_impulse_source_current(
-                        committed, ready_version=started.version))
-                    self.assertFalse(observer.wedge_impulse_source_current(
-                        committed, ready_version=started.version+1))
-                    self.assertTrue(observer.wedge_impulse_event_valid(
+                    self.assertTrue(source_current(committed, ready_version=started.version))
+                    self.assertFalse(source_current(committed, ready_version=started.version+1))
+                    self.assertTrue(event_valid(
                         committed, current_book[0], ready_version=started.version, now_ms=clock[0]))
-                    self.assertFalse(observer.wedge_impulse_event_valid(
+                    self.assertFalse(event_valid(
                         committed, book("99.9", "100"), ready_version=started.version, now_ms=clock[0]))
                     tampered = deepcopy(committed)
-                    tampered.robot_state["execution"]["wedge_impulse_intent"]["stop_price"] = "99"
-                    self.assertFalse(observer.wedge_impulse_source_current(
-                        tampered, ready_version=started.version))
+                    tampered.robot_state["execution"][intent_key]["stop_price"] = "99"
+                    self.assertFalse(source_current(tampered, ready_version=started.version))
                 else:
                     self.assertEqual(len(observer.get_triangle_recent(record)), 1)
                     self.assertTrue(observer.pin_triangle_recent_for_entry(record))
@@ -1576,8 +1609,9 @@ class ObserverTests(unittest.TestCase):
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                 order_id = committed.robot_state["execution"]["limit_order_id"]
                 self.assertEqual(committed.robot_state["phase"],
+                                 "L_SHAPE_IMPULSE_ENTRY" if l_shape else
                                  "WEDGE_IMPULSE_ENTRY" if wedge else "TRIANGLE_IMPULSE_ENTRY")
-                self.assertIsNone(committed.robot_state["breakout_index"])
+                self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
                                  {symbol.value: "ENTRY_PENDING"})
                 self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
