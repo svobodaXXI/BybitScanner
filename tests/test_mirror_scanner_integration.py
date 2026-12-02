@@ -1693,3 +1693,85 @@ def test_forbidden_persisted_mirror_level_is_revoked_without_paper_or_telegram(r
     assert after["pending_notifications"] == []
     assert after["standalone_entries"][0]["handoff"] == "OFF"
     assert forbidden.level_id in ms.LevelRegistry.from_dict(after["registry"]).levels
+
+
+@pytest.mark.parametrize("source_tf", ["1", "5"])
+@pytest.mark.parametrize("case", ["stop", "target", "live", "gap", "future", "open", "other_tf"])
+def test_standalone_handoff_skips_only_proven_completed_entry(
+        root, monkeypatch, source_tf, case):
+    from types import SimpleNamespace
+    from mirror_levels.levels import LevelRegistry
+    from mirror_levels.tracker import new_record
+    import pattern_robot_integration as bridge
+
+    level = horizontal_level(
+        symbol="TESTUSDT", timeframe="5", source=SOURCE_SWING_ZONE,
+        pattern=None, side="upper", price=100.0,
+        anchor_time_ms=5*M, confirmed_at_ms=10*M,
+    )
+    registry = LevelRegistry()
+    registry.add(level)
+    record = new_record(level)
+    record.update(candidate=True, rejection=None, lifecycle=ms.LIFECYCLE_TRACKING,
+                  status=STATUS_UNTESTED)
+    record["naked_retest"]["breakout"] = {
+        "direction": "UP", "campaign_direction": "SHORT",
+        "open_time_ms": 30*M, "close_time_ms": 35*M,
+    }
+    step = int(source_tf)*M
+    first = 40*M
+    terms = {
+        "level_id": level.level_id, "level_timeframe": "5",
+        "level_source": SOURCE_SWING_ZONE, "level_pattern": None,
+        "level_side": "upper", "level_breakout_direction": "UP",
+        "level_breakout_close_ms": 35*M, "source_timeframe": source_tf,
+        "direction": "SHORT", "breakout_time_ms": first-step,
+        "reference": "110", "target": "100", "stop": "113",
+        "structural_stop": "113", "stop_kind": "formation",
+        "potential_percent": "9", "reward_risk": "3",
+        "confirmation": {"close_time_ms": first},
+    }
+    state = ms.empty_state("TESTUSDT", "5")
+    entry = {
+        "entry_id": f"{level.level_id}@{source_tf}@{first}", "terms": terms,
+        "handoff": "PENDING", "candidate_id": None,
+    }
+    state.update(registry=registry.to_dict(), records={level.level_id: record},
+                 standalone_entries=[entry],
+                 pending_notifications=[{"level_id": level.level_id, "kind": "breakout"}])
+    monkeypatch.setattr(bridge, "is_robot_executable_signal", lambda *a, **kw: True)
+    calls = []
+    def handoff(snapshot, **kwargs):
+        calls.append(snapshot)
+        return SimpleNamespace(candidate_id="existing-bridge")
+    monkeypatch.setattr(bridge, "prepare_robot_handoff", handoff)
+    row = {
+        "closed": case != "open", "open_time_ms": first,
+        "close_time_ms": first+step, "high": 113 if case != "live" else 112,
+        "low": 100 if case == "target" else 109,
+    }
+    if case == "target":
+        row["high"] = 112
+    if case in ("gap", "future"):
+        row["open_time_ms"] += step
+        row["close_time_ms"] += step
+    frames = {("5" if source_tf == "1" else "1") if case == "other_tf" else source_tf: [row]}
+    now = first + (step if case == "future" else 2*step)
+    result = ms._hand_off_standalone_entries(
+        "TESTUSDT", state, root, now_ms=now, source_frames=frames,
+    )
+    completed = case in ("stop", "target")
+    assert result == ([] if completed else ["existing-bridge"])
+    assert len(calls) == (0 if completed else 1)
+    reloaded = ms.load_state("TESTUSDT", "5", root)
+    saved = reloaded["standalone_entries"][0]
+    assert saved["handoff"] == ("OFF" if completed else "HANDED")
+    assert saved["terms"] == terms
+    assert reloaded["pending_notifications"] == state["pending_notifications"]
+    if completed:
+        assert saved["block_reason"] == "mirror_entry_completed_before_handoff"
+        assert saved["candidate_id"] is None
+        assert ms._hand_off_standalone_entries(
+            "TESTUSDT", reloaded, root, now_ms=now, source_frames=frames,
+        ) == []
+        assert not calls
