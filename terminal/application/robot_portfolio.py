@@ -13,7 +13,7 @@ from decimal import Decimal, ROUND_CEILING
 import sqlite3
 from typing import Iterable
 
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import Category, PositionKey, TradingAccountId
 from terminal.persistence.sqlite_store import (
     PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord, SQLiteStore,
 )
@@ -24,6 +24,9 @@ from terminal.persistence.source_terminal_events import (
 RO_USDT = 250
 CAP_RO = 19
 DEFERRED = ("per_asset_2_ro", "correlation", "cluster", "direction", "daily_loss")
+# Mint only in canonical Admission or the bound native Wedge monitor.
+# No legacy candidate acquires it by phase alone or by absence of an order.
+TARGETING_CAPITAL_STAGE = "TARGETING_ONLY_V1"
 
 
 class Unavailable(ValueError):
@@ -35,6 +38,105 @@ def _number(value):
     if not number.is_finite() or number < 0:
         raise Unavailable("invalid monetary/quantity fact")
     return number
+
+
+def _targeting_pristine(store, account, candidate):
+    """Only native unsubmitted Triangle or first Wedge, never a STOP retry."""
+    state = candidate.robot_state or {}
+    pattern = candidate.signal_snapshot.get("pattern")
+    direction = {"Triangle Compression": None, "Falling Wedge": "LONG",
+                 "Rising Wedge": "SHORT"}
+    if (account.value != "paper" or candidate.status != "APPROVED"
+            or candidate.trading_account_id != account or pattern not in direction
+            or state.get("pattern") != pattern or state.get("direction") != direction[pattern]
+            or state.get("phase") != "WAITING_BREAKOUT"
+            or state.get("execution") not in (None, {})):
+        return False
+    attempt = store.get_robot_reentry_attempt_index(account, candidate.candidate_id)
+    if pattern == "Triangle Compression":
+        if attempt is not None:
+            return False
+    else:
+        risk = store.get_robot_reentry_attempt_risk(account, candidate.candidate_id)
+        if (attempt != 1 or risk is None or not risk.is_finite() or risk <= 0
+                or store.load_robot_reentry_campaign_trades(account, candidate.candidate_id)):
+            return False
+    return (store.prove_approved_candidate_never_traded(candidate)
+            and store.get_protection_projection(PositionKey(
+                account, Category.LINEAR, candidate.symbol, 0)) is None)
+
+
+def _unreserved_targeting(store, account, candidate):
+    """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
+    state = candidate.robot_state or {}
+    if state.get("entry_capital_stage") != {
+            "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": candidate.snapshot_sha256}:
+        return False
+    full = store.get_robot_candidate(candidate.candidate_id)
+    return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
+            and full.state_revision == candidate.state_revision
+            and full.robot_state == candidate.robot_state
+            and _targeting_pristine(store, account, full))
+
+
+def stage_native_wedge_targeting(store, account, record, *, now_ms):
+    """Called only by the bound native Wedge monitor, before any entry work.
+
+    Keep the already-created first campaign risk budget. Adopt only proven
+    never-traded waiting candidates, under the same SQLite serialization as
+    Admission. A failed proof leaves the prior RO intact.
+    """
+    with store.robot_admission_transaction():
+        current = store.get_robot_candidate(record.candidate_id)
+        runtime = store.get_robot_runtime_state(account)
+        if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                or runtime.recovery_status != "READY" or current != record
+                or current is None
+                or current.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")
+                or "entry_capital_stage" in (current.robot_state or {})
+                or not _targeting_pristine(store, account, current)
+                or store.robot_symbol_quarantine_candidate_ids(account, current.symbol)):
+            return None
+        return store.save_robot_candidate_state(
+            current.candidate_id, status="APPROVED", expected_revision=current.state_revision,
+            updated_at_ms=now_ms, robot_state={
+                **current.robot_state, "entry_capital_stage": {
+                    "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": current.snapshot_sha256},
+            })
+
+
+def entry_capital_available(store, account, *, candidate_id, expected_revision):
+    """Recheck the existing RO ceiling inside the canonical entry transaction.
+
+    A read alone is NOT an order permit. The caller must commit its existing
+    campaign, owned entry intent and order in this same transaction; never
+    dispatch externally on the strength of this result. No new ledger.
+    """
+    if account.value != "paper" or not store.in_robot_admission_transaction():
+        return False
+    record = store.get_robot_candidate(candidate_id)
+    if (record is None or record.trading_account_id != account
+            or record.status != "APPROVED" or record.state_revision != expected_revision):
+        return False
+    facts = collect_portfolio_facts(store, account, auto_decisions=(),
+        robot_candidates=store.load_robot_candidates_for_portfolio(
+            account, plan_only_status="BOX_PLAN_ONLY"))
+    occupied = facts.get("occupied_ro")
+    if (facts.get("available") is not True or type(occupied) is not int
+            or not 0 <= occupied <= CAP_RO):
+        return False
+    reservations = facts["reservations"]
+    own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
+    if own:
+        # A marked candidate that lost its pristine proof must not turn a
+        # conservative accounting fallback into execution permission.
+        return ("entry_capital_stage" not in (record.robot_state or {})
+                and len(own) == 1 and own[0]["symbol"] == record.symbol.value
+                and own[0]["ro"] == 1)
+    if not any(r["candidate_id"] == candidate_id for r in facts.get("targeting_ideas", ())):
+        return False
+    return (occupied + 1 <= CAP_RO
+            and not any(r["symbol"] == record.symbol.value for r in reservations))
 
 
 def collect_portfolio_facts(
@@ -209,9 +311,16 @@ def collect_portfolio_facts(
                 raise Unavailable("order ownership crosses symbols")
             owners[order_id] = candidate_id
 
+        targeting_ideas = []
         for c in candidates.values():
             if c.status in {"APPROVED", "OPEN"}:
-                reserve("robot:" + canonical_owner(c.candidate_id), c.symbol.value)
+                if _unreserved_targeting(store, account, c):
+                    # Symbol ownership survives; only the monetary RO is deferred.
+                    symbols.add(c.symbol.value)
+                    targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,
+                                            "status": c.status, "revision": c.state_revision})
+                else:
+                    reserve("robot:" + canonical_owner(c.candidate_id), c.symbol.value)
             execution = (c.robot_state or {}).get("execution") or {}
             ids = list(execution.get("limit_order_ids") or []) + list(execution.get("market_order_ids") or [])
             if execution.get("limit_order_id"):
@@ -327,6 +436,9 @@ def collect_portfolio_facts(
              "status": c.status, "revision": c.state_revision}
             for c in candidates.values() if "robot:" + c.candidate_id in reservations
         ]
+        if targeting_ideas:
+            facts["targeting_ideas"] = targeting_ideas
+        targeting_ids = {row["candidate_id"] for row in targeting_ideas}
         physical = set(reservations)
         physical_symbols = set(symbols)
         terminal_identities, facts["source_terminal_events"] = _source_terminal_identities(store, account)
@@ -357,6 +469,9 @@ def collect_portfolio_facts(
                 key = "robot:" + canonical_owner(c.candidate_id)
                 if key in physical:
                     continue  # virtual selection became this same physical idea
+                if (c.candidate_id in targeting_ids
+                        and c.snapshot_sha256 == decision.snapshot_sha256):
+                    continue  # exact converted Triangle is inert, not a second virtual RO
                 if c.status in {"CLOSED", "EXPIRED", "INVALIDATED"}:
                     if c.symbol.value in symbols:
                         raise Unavailable("terminal SHADOW handoff has unproven position overlap")

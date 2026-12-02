@@ -307,7 +307,8 @@ def _without_own_shadow_reservation(
         reservations=kept,
         occupied_ro=occupied_ro,
         occupied_usdt=occupied_ro * adjusted["ro_usdt"],
-        owned_symbols=sorted({row["symbol"] for row in kept}),
+        owned_symbols=sorted({row["symbol"] for row in kept}
+                             | {row["symbol"] for row in portfolio.get("targeting_ideas", ())}),
     )
     return adjusted
 
@@ -332,7 +333,8 @@ def _physical_capital_only(portfolio: dict) -> dict:
         reservations=physical,
         occupied_ro=occupied_ro,
         occupied_usdt=occupied_ro * adjusted["ro_usdt"],
-        owned_symbols=sorted({row["symbol"] for row in physical}),
+        owned_symbols=sorted({row["symbol"] for row in physical}
+                             | {row["symbol"] for row in portfolio.get("targeting_ideas", ())}),
         isolated_shadow_ro=isolated_ro,
     )
     return adjusted
@@ -445,6 +447,10 @@ def _fresh_facts(
     portfolio = _without_own_shadow_reservation(portfolio, candidate, prior_shadow_allow)
     if mode == PAPER_AUTO_MODE:
         portfolio = _physical_capital_only(portfolio)
+        if candidate.pattern == "Triangle Compression":
+            # Canonical Triangle staging cannot submit; its atomic impulse
+            # transaction checks the next physical RO before reservation.
+            portfolio["new_reserve_ro"] = 0
     # A batch holds a reduced decision read set; its count is the real audit size.
     count = (len(decisions) if decision_count is None else decision_count)
     portfolio["audit_sequence"] = (count if batch is None else batch.decision_count) + 1

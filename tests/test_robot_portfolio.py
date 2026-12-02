@@ -11,7 +11,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from terminal.application.robot_autopilot_shadow import observe_shadow_candidate, SOURCE_SCANNER
-from terminal.application.robot_portfolio import collect_portfolio_facts
+from terminal.application.robot_portfolio import (
+    collect_portfolio_facts, entry_capital_available, TARGETING_CAPITAL_STAGE,
+)
 from terminal.domain.models import OrderId, OrderSide, Symbol
 from terminal.persistence.sqlite_store import SQLiteStore
 from terminal.persistence.schema import (
@@ -95,6 +97,72 @@ class PortfolioTests(unittest.TestCase):
                         print("A3 proof: 18 RO + SHADOW ALLOW = 19 RO / 4750 USDT; reason=ELIGIBLE")
                 finally:
                     db.store.close()
+
+    def test_explicit_targeting_capital_and_atomic_headroom(self):
+        def target(ref, symbol, *, marker=True):
+            record, _ = self.store.create_robot_candidate(
+                candidate_id=ref, trading_account_id=ACCOUNT, symbol=Symbol(symbol),
+                status="APPROVED", signal_snapshot={"pattern": "Triangle Compression", "symbol": symbol},
+                approved_at_ms=10, updated_at_ms=10)
+            state = {"pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT"}
+            if marker:
+                state["entry_capital_stage"] = {
+                    "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": record.snapshot_sha256}
+            return self.store.save_robot_candidate_state(
+                ref, status="APPROVED", robot_state=state,
+                expected_revision=record.state_revision, updated_at_ms=10)
+
+        first = target("target-first", "FIRSTUSDT")
+        second = target("target-second", "SECONDUSDT")
+        target("legacy", "LEGACYUSDT", marker=False)
+        for i in range(17):
+            self.candidate(f"old-{i}", f"OLD{i}USDT")
+        facts = self.facts()
+        self.assertEqual(facts["occupied_ro"], 18)
+        self.assertEqual({r["candidate_id"] for r in facts["targeting_ideas"]},
+                         {first.candidate_id, second.candidate_id})
+        self.assertIn("FIRSTUSDT", facts["owned_symbols"])
+        def allows(record):
+            return entry_capital_available(self.store, ACCOUNT,
+                candidate_id=record.candidate_id, expected_revision=record.state_revision)
+        self.assertFalse(allows(first))  # never outside owner transaction
+        def commit_first():
+            self.assertTrue(allows(first))
+            order, created = self.store.create_paper_limit(
+                client_action_id="owned", request_fingerprint="owned",
+                order_id=OrderId("owned"), order_link_id="owned",
+                trading_account_id=ACCOUNT, symbol=first.symbol,
+                side=OrderSide.BUY, price=Decimal(1), quantity=Decimal(1),
+                created_at_ms=11, robot_entry=True, admission_transaction=True)
+            self.assertTrue(created)
+            self.store.save_robot_candidate_state(
+                first.candidate_id, status="APPROVED",
+                robot_state={**first.robot_state,
+                             "execution": {"limit_order_id": order.order_id.value}},
+                expected_revision=first.state_revision, updated_at_ms=11)
+            self.assertFalse(allows(second))
+
+        with self.assertRaisesRegex(RuntimeError, "abort entry"):
+            with self.store.robot_admission_transaction():
+                commit_first()
+                raise RuntimeError("abort entry")
+        self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
+        self.assertEqual(self.store.load_active_paper_limits(ACCOUNT, first.symbol), ())
+        self.assertEqual(self.facts()["occupied_ro"], 18)
+        with self.store.robot_admission_transaction():
+            commit_first()
+        self.assertEqual(self.facts()["occupied_ro"], 19)
+        with self.store.robot_admission_transaction():
+            self.assertFalse(allows(second))
+        # A foreign working order is not erased by a targeting marker.
+        self.limit("foreign", "SECONDUSDT")
+        facts = self.facts()
+        self.assertTrue(facts["available"])
+        self.assertNotIn(second.candidate_id,
+                         {r["candidate_id"] for r in facts.get("targeting_ideas", ())})
+        self.assertEqual(facts["occupied_ro"], 21)
+        with self.store.robot_admission_transaction():
+            self.assertFalse(allows(second))
 
     def test_two_small_manual_limits_reserve_two_ro(self):
         self.limit("a"); self.limit("b")
