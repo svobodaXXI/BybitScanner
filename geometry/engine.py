@@ -518,7 +518,8 @@ def analyze_geometry(
     # price filter. Its candidate pair must use the SAME structural pivot
     # context in both the early chronology gate and the full evaluator.
     # Do not replace the global pivots or change ordinary pairs.
-    local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    local_highs, local_lows, triangle_raw_pivots = local_alternation_pivots(
+        candles, current_index, return_raw=True)
     local_keys = (_pivot_keys(local_highs), _pivot_keys(local_lows))
     global_keys = (set(), set())
     recovered_upper, recovered_lower = [], []
@@ -689,6 +690,7 @@ def analyze_geometry(
                 lows=pair_lows,
                 current_index=current_index,
                 candles=candles,
+                triangle_raw_pivots=triangle_raw_pivots,
                 **atr_kwargs
             )
 
