@@ -814,18 +814,41 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
         f=self._frame(
             "eNpNVNtuElEU3TMMMANlLmU6QLG11kuaNF7ig/oP/qhfYox3Y9RqJbZCaUuB0pbGxJftOmv2gy8szuzrWmfvE/db8lkDEfHki9aAicw0Ae7KK30KXJF9XQMGMtBVYEWOFCBV+Hvuj7zXBn5j+akd4C3gBjCTc82AN+Ub/Xfhvwts4nvEOhPiXeS/ze+H9MtkrCvAugy1yXwD3QLW5FQrwB6+56z7hvVTfA+BDeT12dcV43fkLfvqym/2E8qS/KqyYJ2mnNFeRR/u3JGRxc+0xbwlNgy3wKvFuifsq4I67uTLsfG5oL2Hc491h7QL8vvUb2n+f7XK/BMt+H2udeZbaEz7FfsqwGuN+i8Y74NfyHxnrFfgHmL2d0EdPNMrkmue16Gji2+DV8l3wvMm9OgDc/AojJ+z34Bfj/wPNKX+p9SxY9g0nXzUd3WeyEt9SP85+xPEJ/Q/5hwEyJ8z7oRxOfKk7OeIfOvIU6XfJfkEdi8h8kWmY5fxl/Rz81XqOeU9un5C8r1kf6HF15A/pX1GfQLo4VudmDpNGZdCnx7z7Vv+BfuvoE+x+yjvZWT6L9mXB/sq7+WcOtTAz/X5SD7oDvNMtQ1cRR8B7VPG5cDM5qvKuqXu7p47xAl5VcC7RvuccxDIH9uLGeMjzIeL7yN/l35Lq3NtczllnNu/ku8h+3f7tWn6lbzGvH+3jwn9lrbPY/o3wL9Jnc5s3wa0d+1eU5vzB+B9h/qc0u70iulf6p2AR/Yf3z7sXfpdk4eH9yGi/Yq8I/TTIJ+F6XFu/RxwfiObW7H3oI15Luf0K/UvYE9Zd0x8Li/0Gf0+Mt89+a7b9p6V8zbSdWAL8TXWLfe1sHlPoHPEfdpjXM/23cO75/G+P+l91h/wHctgD+we28w/5rsQ2vvWwhw3bf6cDtvI85j1fvCdi8FzgzxfM08hv8hzB3WEczfiucC+19jXkP4d5AvJc8j9Tmw+2vieM36Pc+vLO96/4N3wbZ9XeF7Yvsx5L3Wrk0GH3N6Tts2ByD+kJI0f",
             "cd01f53a54979cea34bcfdafe47f6374631d28526f0cc0b37441b14bba9f344d",1796002200000)
-        from geometry import engine
-        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        from geometry import engine, evaluation
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks, outside_percent, line_value
+        from unittest.mock import patch
         h,l=find_pivots(f.copy())
-        winner=engine.analyze_geometry(h,l,198,f,_freshness_predicate)
         # Historical owner-negative original geometry, not a claim that
         # every possible later pattern on this ticker is invalid.
         slope=(.06914-.0692)/(142-107)
-        old_upper=dict(anchor_index=107,anchor_price=.0692,slope=slope,intercept=.0692-slope*107)
+        old_upper=dict(anchor_index=107,anchor_price=.0692,second_index=142,
+                       slope=slope,intercept=.0692-slope*107)
         breaches=evaluate_strict_wedge_wicks(old_upper,f,"upper",183,198)
         self.assertIn(156,breaches)
+        p=next(x for x in h if x["index"]==156)
+        self.assertEqual(p["price"],.06957)
+        gate=evaluation._triangle_outer_extreme_crossed
+        self.assertTrue(gate(old_upper,h,"upper",f,183,198))
+        self.assertFalse(gate(old_upper,h,"upper",f,155,198))
+        self.assertFalse(gate(old_upper,h,"upper",f,156,158))
+        self.assertTrue(gate(old_upper,h,"upper",f,156,159))
+        self.assertFalse(gate(old_upper,[dict(p,price=.06956)],"upper",f,183,198))
+        self.assertFalse(gate(old_upper,h,"upper",None,183,198))
+        mirrored=f.copy()
+        mirrored["low"]=.14-f["high"]
+        lower=dict(old_upper,anchor_price=.14-old_upper["anchor_price"],
+                   slope=-slope,intercept=.14-old_upper["intercept"])
+        reflected=[dict(x,price=.14-x["price"]) for x in h]
+        self.assertTrue(gate(lower,reflected,"lower",mirrored,183,198))
+        with patch.object(evaluation,"_triangle_outer_extreme_crossed",return_value=False):
+            baseline=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
+        self.assertEqual(baseline["anchors"],[107,142,102,183])
+        winner=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
+        self.assertTrue(winner is None or winner["anchors"]!=baseline["anchors"]
+                        or not winner["detected"])
         print("OP_FALSE_POSITIVE_TRACE",json.dumps(dict(old_upper_breaches=breaches,
-              native=self._identity(winner,f)),default=str,sort_keys=True))
+              outer_pivot=p,excess_percent=outside_percent(p["price"],line_value(old_upper,156),"upper"),
+              baseline=baseline,native=winner),default=str,sort_keys=True))
 
 
 if __name__ == "__main__":
