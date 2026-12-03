@@ -5662,9 +5662,25 @@ class SQLiteStore:
                     or candidate.state_revision < 1
                     or not candidate.approved_at_ms <= row["reserved_at_ms"]
                        <= candidate.updated_at_ms < confirmed_at_ms
-                    or not isinstance(candidate.robot_state, dict)
-                    or candidate.robot_state.get("execution", {}) != {}):
+                    or not isinstance(candidate.robot_state, dict)):
                 return False
+            execution = candidate.robot_state.get("execution", {})
+            if execution != {}:
+                # Native Wedge APEX retirement records an audit-only receipt
+                # inside execution. It does not submit an order. Recognize
+                # exactly that producer's two fields; the historical journal,
+                # ownership, projection and chronology vetoes below still apply.
+                if (candidate.signal_snapshot.get("pattern") not in
+                        ("Falling Wedge", "Rising Wedge")
+                        or (candidate.status, candidate.robot_state.get("phase")) not in
+                        (("INVALIDATED", "WAITING_BREAKOUT"), ("EXPIRED", "EXPIRED_AT_APEX"))
+                        or not isinstance(execution, dict)
+                        or set(execution) != {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
+                        or execution["stopped_without_entry_reason"] != "WEDGE_IMPULSE_APEX_REACHED"
+                        or type(execution["stopped_without_entry_at_ms"]) is not int
+                        or not row["reserved_at_ms"] <= execution["stopped_without_entry_at_ms"]
+                           <= candidate.updated_at_ms):
+                    return False
             last_terminal = max(last_terminal, candidate.updated_at_ms)
 
         positions = self._connection.execute(

@@ -684,6 +684,10 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
     "pristine", "stale_confirmation", "missing_flat", "missing_flat_revision",
     "missing_flat_no_execution_key", "execution_intent", "null_execution",
     "cancelled_limit", "active_limit", "other_approved",
+    "missing_flat_native_apex", "native_apex", "native_apex_expired",
+    "native_apex_unknown_reason", "native_apex_order_intent",
+    "native_apex_bad_time", "native_apex_wrong_pattern", "native_apex_wrong_phase",
+    "native_apex_cancelled_limit", "native_apex_stale_confirmation",
 ))
 def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
     """Only never-submitted terminal initial reservations release a fresh entry."""
@@ -691,7 +695,7 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
         automatic_reentry_proposal, ReentryProposalRejected,
     )
     from terminal.domain.models import TradingAccountId, OrderId, OrderSide
-    from tests.test_stop_reentry_adapter import lshape
+    from tests.test_stop_reentry_adapter import lshape, wedge
 
     account = TradingAccountId("paper")
     symbol = Symbol("LABUSDT")
@@ -702,7 +706,11 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
             account, mode="ROBOT_RUNNING", recovery_status="READY",
             reason=None, expected_version=runtime.version, updated_at_ms=3,
         )
+        native_apex = "native_apex" in case
         old_snapshot = lshape(breakout_ms=120_000)
+        if native_apex and case != "native_apex_wrong_pattern":
+            old_snapshot = wedge(close_open_ms=120_000)
+            old_snapshot["geometry"]["apex"]["index"] = 13
         first = store.create_robot_candidate(
             candidate_id="first", trading_account_id=account,
             symbol=symbol, status="APPROVED", signal_snapshot=old_snapshot,
@@ -729,18 +737,38 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
                 {"limit_order_id": "unresolved-intent"} if case == "execution_intent"
                 else None if case == "null_execution" else {}
             )
+        terminal_status = "INVALIDATED"
+        if native_apex:
+            terminal_state = {
+                "phase": "WAITING_BREAKOUT",
+                "execution": {
+                    "stopped_without_entry_at_ms": 300_000,
+                    "stopped_without_entry_reason": "WEDGE_IMPULSE_APEX_REACHED",
+                },
+            }
+            if case == "native_apex_expired":
+                terminal_status = "EXPIRED"
+                terminal_state["phase"] = "EXPIRED_AT_APEX"
+            elif case == "native_apex_unknown_reason":
+                terminal_state["execution"]["stopped_without_entry_reason"] = "UNKNOWN"
+            elif case == "native_apex_order_intent":
+                terminal_state["execution"]["limit_order_id"] = "unresolved-intent"
+            elif case == "native_apex_bad_time":
+                terminal_state["execution"]["stopped_without_entry_at_ms"] = 199_999
+            elif case == "native_apex_wrong_phase":
+                terminal_state["phase"] = "RETEST_DETECTED"
         store.save_robot_candidate_state(
-            "first", status="INVALIDATED", robot_state=terminal_state,
+            "first", status=terminal_status, robot_state=terminal_state,
             expected_revision=current.state_revision, updated_at_ms=300_000,
         )
-        if case in {"cancelled_limit", "active_limit"}:
+        if case in {"cancelled_limit", "active_limit", "native_apex_cancelled_limit"}:
             store.create_paper_limit(
                 client_action_id="old-create", request_fingerprint="create",
                 order_id=OrderId("old-limit"), order_link_id="old-link",
                 trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
                 price=Decimal("100"), quantity=Decimal("1"), created_at_ms=250_000,
             )
-            if case == "cancelled_limit":
+            if case in {"cancelled_limit", "native_apex_cancelled_limit"}:
                 store.cancel_paper_limit(
                     client_action_id="old-cancel", request_fingerprint="cancel",
                     order_id=OrderId("old-limit"), trading_account_id=account,
@@ -765,13 +793,16 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
                    VALUES ('paper','linear','LABUSDT',0,'Flat','0',NULL,
                            '0','0','0','synced',1,300000)"""
             )
-        assert store.get_robot_candidate("first").status == "INVALIDATED"
+        terminal = store.get_robot_candidate("first")
+        assert terminal.status == terminal_status
         assert not store.load_executions_for_symbol(account, symbol)
         assert not store.load_commands_for_symbol_since(account, symbol, 0)
         assert not store.load_robot_reentry_campaign_trades(account, "first")
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
-        snapshot = lshape(breakout_ms=240_000 if case == "stale_confirmation" else 360_000)
-        if case not in {"pristine", "missing_flat", "missing_flat_no_execution_key"}:
+        snapshot = lshape(breakout_ms=240_000 if case in
+                          {"stale_confirmation", "native_apex_stale_confirmation"} else 360_000)
+        if case not in {"pristine", "missing_flat", "missing_flat_no_execution_key",
+                        "missing_flat_native_apex", "native_apex", "native_apex_expired"}:
             with pytest.raises(ReentryProposalRejected) as error, store.robot_admission_transaction():
                 automatic_reentry_proposal(
                     store, account, candidate_id="second", symbol=symbol,
@@ -802,7 +833,7 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
                     reserved_at_ms=420_000,
                 )
             assert store.get_robot_reentry_attempt_index(account, "second") == 1
-            assert store.get_robot_candidate("first").status == "INVALIDATED"
+            assert store.get_robot_candidate("first") == terminal
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
 
 
