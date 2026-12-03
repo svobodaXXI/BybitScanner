@@ -35,7 +35,7 @@ from .pre_pattern import detect_pre_pattern_impulse
 def _triangle_outer_extreme_crossed(line, points, side, candles, end_index, current_index):
     """A later confirmed outer swing may not escape the initial triangle.
 
-    Only an actual same-side structural pivot after the second contact,
+    Only an actual same-side structural pivot after the first anchor,
     beyond the first anchor AND outside the existing pivot tolerance,
     within the supported formation, is a construction disqualifier.
     Small excursions, post-END breakouts and candle-free replay are not
@@ -44,8 +44,8 @@ def _triangle_outer_extreme_crossed(line, points, side, candles, end_index, curr
     if candles is None or current_index is None or end_index is None:
         return False
     first = line.get("anchor_price")
-    second = line.get("second_index")
-    if first is None or second is None:
+    anchor = line.get("anchor_index")
+    if first is None or anchor is None:
         return False
     from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
 
@@ -54,7 +54,7 @@ def _triangle_outer_extreme_crossed(line, points, side, candles, end_index, curr
         return False
     for p in points or ():
         i, price = p.get("index"), p.get("price")
-        if (i is None or price is None or not second < i <= end_index
+        if (i is None or price is None or not anchor < i <= end_index
                 or i < PIVOT_LEFT
                 or i + PIVOT_RIGHT > min(current_index, len(candles)-1)
                 or sign*(float(price)-float(first)) <= 0):
@@ -154,12 +154,11 @@ def evaluate_candidate_pair(
     elif upper_slope < 0 and lower_slope < 0:
         strict_side = "upper"
 
-    if upper_slope < 0 < lower_slope and (
+    triangle_outer_crossed = upper_slope < 0 < lower_slope and (
             _triangle_outer_extreme_crossed(
                 upper_line, highs, "upper", candles, end_index, current_index)
             or _triangle_outer_extreme_crossed(
-                lower_line, lows, "lower", candles, end_index, current_index)):
-        return None
+                lower_line, lows, "lower", candles, end_index, current_index))
 
     if strict_side is not None and candles is not None:
         strict_line = upper_line if strict_side == "upper" else lower_line
@@ -240,6 +239,11 @@ def evaluate_candidate_pair(
 
     if pair_metrics is None:
         return None
+
+    # Preserve geometry only as evidence for an independently valid
+    # replacement. The engine routes this pair out of admission.
+    if triangle_outer_crossed:
+        pair_metrics["triangle_outer_extreme_crossed"] = True
 
     if upper_candidate.get("triangle_closed_wick") and lower_candidate.get("triangle_closed_wick"):
         pair_metrics["triangle_closed_wick"] = True
