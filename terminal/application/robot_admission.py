@@ -276,7 +276,7 @@ def _read_fixed_direction_impulse_reservation(
             or not store.prove_approved_candidate_never_traded(record)):
         return None
     attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
-    retry = not mirror and attempt in (2, 3)
+    retry = attempt in (2, 3)
     if attempt != 1 and not retry:
         return None
     key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
