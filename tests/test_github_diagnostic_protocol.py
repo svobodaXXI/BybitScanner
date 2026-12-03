@@ -490,7 +490,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         for candidate in (prior, "a" * 40) if defect == "retargeted_duplicate" else (prior,):
             prior_intent = transactions / (".stop-invoked-" + candidate)
             if defect != "retargeted_missing_intent":
-                prior_intent.write_bytes(b"STOP_INVOKED; not install authorization\n")
+                prior_intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
                 prior_intent.chmod(0o600)
             if defect != "retargeted_missing_deferred":
                 deferred = transactions / (".known-natural-drain-deferred-" + candidate)
@@ -510,7 +510,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
             (transaction / "units.json").write_text("{}")
             (transaction / "units.json").chmod(0o600)
         if defect == "retargeted_conflicting":
-            intent.write_bytes(b"STOP_INVOKED; not install authorization\n")
+            intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
             intent.chmod(0o600)
         if defect == "retargeted_prior_confirmed":
             receipt = transactions / (".stop-confirmed-" + prior)
