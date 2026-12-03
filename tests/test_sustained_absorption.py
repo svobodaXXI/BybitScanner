@@ -450,6 +450,72 @@ class L200WindowTests(unittest.TestCase):
                 record.signal_snapshot["pattern"] = "MIRROR"
                 self.assertIsNone(join())
 
+    def test_mirror_recent_join_binds_original_confirmation_without_order_authority(self):
+        from robot_l_shape import initialize_state
+        from terminal.market_data.passive_box_replay import (
+            mirror_recent_directions, recent_mirror_window, join_mirror_recent_prints,
+            l_shape_recent_directions,
+        )
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        breakout = (record.approved_at_ms // 60_000 - 1) * 60_000
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                long = direction == "LONG"
+                record.signal_snapshot = {
+                    "pattern": "MIRROR", "symbol": record.symbol.value,
+                    "mirror_entry": {
+                        "direction": direction, "source_timeframe": "1",
+                        "breakout_time_ms": breakout, "reference": "101",
+                        "stop": "99" if long else "103",
+                        "structural_stop": "99" if long else "103",
+                        "target": "109" if long else "93",
+                        "stop_kind": "STRUCTURAL", "potential_percent": "7",
+                        "reward_risk": "4", "level_id": "lvl-test",
+                        "level_source": "swing_zone", "level_pattern": None,
+                        "level_side": "lower" if long else "upper",
+                        "level_breakout_direction": "DOWN" if long else "UP",
+                        "confirmation": {"kind": "ENGULFING", "timeframe": "1",
+                                         "close_time_ms": breakout + 60_000},
+                    },
+                }
+                record.robot_state, _ = initialize_state({
+                    "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+                })
+                self.assertEqual(mirror_recent_directions(record, decision_ms=now), (direction,))
+                self.assertEqual(l_shape_recent_directions(record, decision_ms=now), ())
+                self.assertEqual(recent_mirror_window(
+                    record, snapshot, cursor, decision_ms=now), window)
+
+                def join(stamp=now):
+                    return join_mirror_recent_prints(
+                        record, snapshot, cursor, recent, window=window, decision_ms=stamp)
+
+                result = join()
+                self.assertIsNotNone(result)
+                self.assertEqual((result.pattern, result.candidate_id, result.state_revision,
+                                  result.snapshot_sha256, result.book_epoch),
+                                 ("MIRROR", record.candidate_id, record.state_revision,
+                                  record.snapshot_sha256, cursor.epoch))
+                self.assertEqual(result.absorption.direction, direction)
+                self.assertFalse(result.trading_authorized)
+                self.assertIsNone(join(window[1] + 5001))
+                state = record.robot_state
+                for field, value in (
+                    ("direction", "SHORT" if long else "LONG"),
+                    ("retest_time_ms", breakout + 120_000),
+                    ("execution", {"limit_order_id": "owned"}),
+                ):
+                    with self.subTest(field=field):
+                        record.robot_state = {**state, field: value}
+                        self.assertIsNone(join())
+                record.robot_state = state
+                terms = record.signal_snapshot["mirror_entry"]
+                terms["level_side"] = "upper" if long else "lower"
+                self.assertIsNone(join())
+                terms["level_side"] = "lower" if long else "upper"
+                terms["confirmation"]["kind"] = "UNKNOWN"
+                self.assertIsNone(join())
+
     def test_l_shape_recent_quote_freezes_native_protection_without_retest(self):
         from dataclasses import replace
         from robot_entry_limit import (
