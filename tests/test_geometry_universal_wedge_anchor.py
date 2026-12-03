@@ -691,9 +691,13 @@ class PlaysoutOwnerAnchorEvidenceTest(unittest.TestCase):
             a,b=original(*args,**kwargs)
             return tuple([c for c in pool if c.get("wedge_hull_local_confirmation") is None]
                          for pool in (a,b))
+        from geometry import evaluation
         with patch.object(engine,"build_wedge_hull_support_lines",side_effect=legacy_only):
-            baseline=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
+            with patch.object(evaluation,"_triangle_outer_extreme_crossed",return_value=False):
+                baseline=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
+            rejected=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
         self.assertEqual(identity(baseline)["anchors"],[133,172,142,194])
+        self.assertTrue(rejected is None or identity(rejected)["anchors"] != [133,172,142,194])
         winner=engine.analyze_geometry(hs,ls,198,f,_freshness_predicate)
         self.assertEqual(identity(winner)["anchors"],[133,182,142,194])
         self.assertEqual(winner.pair_metrics["wedge_hull_local_confirmation"],164)
@@ -844,8 +848,15 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
             baseline=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
         self.assertEqual(baseline["anchors"],[107,142,102,183])
         winner=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
-        self.assertTrue(winner is None or winner["anchors"]!=baseline["anchors"]
-                        or not winner["detected"])
+        # Moving the second contact cannot rescue the same invalid episode.
+        self.assertTrue(winner is None or not winner["detected"]
+                        or winner["sequence"]["family"]!="triangle"
+                        or (winner["anchors"][0],winner["anchors"][2])!=(107,102))
+        later=next(x for x in h if x["index"]==170)
+        later_slope=(later["price"]-.0692)/(170-107)
+        later_line=dict(old_upper,second_index=170,slope=later_slope,
+                        intercept=.0692-later_slope*107)
+        self.assertTrue(gate(later_line,h,"upper",f,183,198))
         print("OP_FALSE_POSITIVE_TRACE",json.dumps(dict(old_upper_breaches=breaches,
               outer_pivot=p,excess_percent=outside_percent(p["price"],line_value(old_upper,156),"upper"),
               baseline=baseline,native=winner),default=str,sort_keys=True))
