@@ -16,7 +16,7 @@ export function parseSignalWorkspaceLink(search: string): SignalWorkspaceLink | 
   if (mode !== "EDITOR" && mode !== "TERMINAL" && mode !== "AUTOPILOT") return null;
   const symbol = params.get("symbol");
   const timeframe = params.get("timeframe");
-  if (!symbol || !/^[A-Z0-9]{2,32}USDT$/.test(symbol)) return null;
+  if (!symbol || !/^[A-Z0-9]{1,32}USDT$/.test(symbol)) return null;
   if (!timeframe || !CHART_TIMEFRAMES.includes(timeframe as ChartTimeframe)) return null;
   const signalId = params.get("signal_id");
   if (signalId !== null && (!/^[A-Za-z0-9_.:-]{1,128}$/.test(signalId))) return null;
