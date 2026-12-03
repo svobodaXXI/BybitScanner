@@ -171,7 +171,7 @@ class HistoricalBoxMarketTests(TestCase):
         for recovery in (False, True):
             with self.subTest(recovery=recovery):
                 frames = []
-                for i, offset in enumerate(range(-2000, 20_000, 1000)):
+                for i, offset in enumerate(range(-5000, 20_000, 1000)):
                     asks = [[str(p), "10"] for p in range(101, 106)] if i == 0 else []
                     bids = [["99", "10"]] if i == 0 else []
                     if offset == 2000:
