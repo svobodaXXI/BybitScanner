@@ -1523,8 +1523,13 @@ class ObserverTests(unittest.TestCase):
     def test_mirror_native_stop_retry_preserves_both_campaign_budgets(self):
         self._native_boundary_entry(wedge=False, mirror=True, stop_retry=True)
 
+    def test_mirror_native_stop_retry_denies_loss_above_reserved_risk(self):
+        self._native_boundary_entry(wedge=False, mirror=True, stop_retry=True,
+                                    retry_over_budget=True)
+
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
-                               mirror=False, target_before_fill=False, stop_retry=False):
+                               mirror=False, target_before_fill=False, stop_retry=False,
+                               retry_over_budget=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1931,6 +1936,12 @@ class ObserverTests(unittest.TestCase):
                         terms2["breakout_time_ms"] = (raw2.approved_at_ms // 60_000 - 1) * 60_000
                         if mirror:
                             terms2["confirmation"]["close_time_ms"] = terms2["breakout_time_ms"] + 60_000
+                            # Independent new formation with a tighter structural
+                            # stop, not a change to the original closed trade or
+                            # the existing risk policy. The wider original stop
+                            # is separately exercised by the denial case.
+                            if not retry_over_budget:
+                                terms2.update(stop="100.9", structural_stop="100.9")
                         state2, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot2})
                     clock[0] = raw2.approved_at_ms
                     from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
@@ -1981,6 +1992,42 @@ class ObserverTests(unittest.TestCase):
                             Decimal(prepared.attachment["worst_case_usdt"]) +
                             max(Decimal(0), stopped.fees_costs_usdt - stopped.realized_pnl_usdt),
                             Decimal(prepared.attachment["budget_cap_usdt"]))
+                        # Confirm the existing owner risk boundary explicitly.
+                        # Use current 1 WV and the actual instrument step; a
+                        # MIRROR R0 ALLOW is not an increase to reserved retry risk.
+                        from terminal.application.normalization import floor_to_step
+                        from terminal.application.robot_admission import read_mirror_impulse_reservation
+                        def retry_quote(owner):
+                            with owner.store.robot_admission_transaction():
+                                return read_mirror_impulse_reservation(
+                                    owner.store, candidate_id=record.candidate_id,
+                                    expected_revision=record.state_revision,
+                                    expected_ready_version=started.version,
+                                    get_pinned_receipt=observer.get_pinned_mirror_recent,
+                                    get_book=lambda _: current_book[0], coverage_ready=lambda _: True,
+                                    tick_size=instrument.tick_size, clock_ms=lambda: clock[0])
+                        exact = runtime.call(retry_quote)
+                        self.assertIsNotNone(exact, "existing retry proof or quote refused")
+                        quote, _, reserved = exact
+                        self.assertEqual(reserved, retry_risk)
+                        quantity = floor_to_step(
+                            Decimal(prepared.attachment["one_wv_usdt"]) / quote.quoted_price,
+                            instrument.quantity_step)
+                        normalized_loss = quantity * (
+                            quote.worst_loss_per_base_usdt + quote.stop_price * policy.STOP_SLIPPAGE_FRACTION)
+                        if retry_over_budget:
+                            self.assertGreater(normalized_loss, retry_risk)
+                            self.assertIsNone(runtime.call(commit))
+                            self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                                account, symbol)), ())
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                                record.candidate_id)), record)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                                account, record.candidate_id)), 2)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
+                                account, record.candidate_id)), retry_risk)
+                            return
+                        self.assertLessEqual(normalized_loss, retry_risk)
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native STOP retry refused after verified wave")
                     self.assertEqual(committed.robot_state["phase"],
