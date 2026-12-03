@@ -202,7 +202,7 @@ def _parse_workspace_callback(data):
     _, mode, symbol, timeframe = parts
     if mode not in ("EDITOR", "TERMINAL", "AUTOPILOT"):
         return None
-    if not re.fullmatch(r"[A-Z0-9]{2,32}USDT", symbol):
+    if not re.fullmatch(r"[A-Z0-9]{1,32}USDT", symbol):
         return None
     if timeframe not in ("15s", "1m", "5m", "15m", "1h", "1d"):
         return None
@@ -226,7 +226,7 @@ def _run_workspace_callback(callback_query, parsed):
         }.get(str((source or {}).get("timeframe")))
         symbol = (source or {}).get("symbol")
         if (not isinstance(symbol, str)
-                or not re.fullmatch(r"[A-Z0-9]{2,32}USDT", symbol)
+                or not re.fullmatch(r"[A-Z0-9]{1,32}USDT", symbol)
                 or timeframe is None
                 or (source or {}).get("signal_id") != source_id):
             _answer_callback(callback_id, "Исходная геометрия сигнала недоступна")

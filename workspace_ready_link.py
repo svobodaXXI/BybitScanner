@@ -25,7 +25,7 @@ def workspace_link(base_url: str, mode: str, symbol: str, timeframe: str, signal
             raise
     if mode not in ("EDITOR", "TERMINAL", "AUTOPILOT"):
         raise ValueError("Unsupported workspace mode")
-    if not re.fullmatch(r"[A-Z0-9]{2,32}USDT", symbol):
+    if not re.fullmatch(r"[A-Z0-9]{1,32}USDT", symbol):
         raise ValueError("Invalid trading symbol")
     if timeframe not in ("15s", "1m", "5m", "15m", "1h", "1d"):
         raise ValueError("Invalid timeframe")

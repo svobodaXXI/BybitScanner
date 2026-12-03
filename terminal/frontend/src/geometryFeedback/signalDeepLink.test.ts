@@ -10,6 +10,13 @@ describe("GFL editor and terminal deep link", () => {
       mode: "TERMINAL", symbol: "SOLUSDT", timeframe: "1m", signalId: null,
     });
   });
+  it("retains the exact frozen source for a single-character base asset", () => {
+    const sourceId = "source-original:6f901d718136681f03aa8414";
+    expect(parseSignalWorkspaceLink("?mode=EDITOR&symbol=MUSDT&timeframe=5m&signal_id=" + sourceId)).toEqual({
+      mode: "EDITOR", symbol: "MUSDT", timeframe: "5m", signalId: sourceId,
+    });
+    expect(parseSignalWorkspaceLink("?mode=EDITOR&symbol=USDT&timeframe=5m")).toBeNull();
+  });
   it("opens the owner Autopilot tab directly without inventing signal identity", () => {
     expect(parseSignalWorkspaceLink("?mode=AUTOPILOT&symbol=BTCUSDT&timeframe=5m")).toEqual({
       mode: "AUTOPILOT", symbol: "BTCUSDT", timeframe: "5m", signalId: null,
