@@ -113,7 +113,7 @@ describe("AutopilotDiaryControls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Статистика" }));
 
     await screen.findByText("BTCUSDT");
-    expect(screen.getByText("+12.5 USDT")).toBeInTheDocument();
+    expect(screen.getByText("+12,50 USDT")).toHaveAttribute("title", "12.5 USDT");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith("/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=DAY");
   });
