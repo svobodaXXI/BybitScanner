@@ -7,12 +7,19 @@ const statisticsResponse = {
   ok: true,
   account_id: "paper",
   owner: "ROBOT",
-  period: "TODAY",
+  period: "DAY",
   period_start_ms: 1_793_000_000_000,
   as_of_ms: 1_793_050_000_000,
   source_revision: 2,
   source: "PAPER_EXECUTIONS_ATTRIBUTED",
   pnl_basis: "REALIZED_PRICE_MINUS_EXECUTION_FEES",
+  attribution_coverage: {
+    status: "COMPLETE",
+    excluded_unattributed_episode_count: 0,
+    excluded_unattributed_execution_count: 0,
+  },
+  manual_interventions: [],
+  joint_management: [],
   tickers: [{ symbol: "BTCUSDT", pnl_usdt: "12.5", trade_count: 1 }],
 };
 
@@ -108,7 +115,7 @@ describe("AutopilotDiaryControls", () => {
     await screen.findByText("BTCUSDT");
     expect(screen.getByText("+12.5 USDT")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith("/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=TODAY");
+    expect(fetchMock).toHaveBeenCalledWith("/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=DAY");
   });
 
   it("opens only the explicitly linked trade episode", async () => {
