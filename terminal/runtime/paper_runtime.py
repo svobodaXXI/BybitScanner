@@ -2912,10 +2912,10 @@ class PaperRuntime:
                     if not valid:
                         stale_impulse_ids.add(order_id)
                 continue
-            if (self._account_id == self._paper_account_id
-                    and candidate.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+            if (execution.get("entry_mode") == "BOX_CATCHUP"
+                    and self._account_id == self._paper_account_id
                     and candidate_state.get("phase") == "BOX_ENTRY_READY"
-                    and execution.get("entry_mode") == "BOX_CATCHUP"):
+                    and candidate.signal_snapshot.get("pattern") == "IKIGAI_BOX"):
                 # Legacy catch-up LIMITs can improve across the intended STOP
                 # on a price gap. Do not acquire exposure that cannot be
                 # protected. Only the exact owned ENTRY orders are fenced;
