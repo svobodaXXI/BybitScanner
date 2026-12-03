@@ -136,21 +136,60 @@ def observe_pinned_box_impulse_cut(
     explicitly optimistic simulation assumption. Missing prints stay UNKNOWN.
     No derived M1, invented exchange order, candidate or fill is needed.
     """
-    from robot_entry_flow_evidence import aggregate_taker_prints, compare_flow_windows
     from research.simulator_v2.taker_flow_archive import pinned_taker_window
     from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
     from terminal.market_data.sustained_absorption import (
-        AvailablePrint, ReconstructedBook, observe_sustained_absorption,
+        ReconstructedBook,
     )
 
     if direction not in ("LONG", "SHORT") or type(cut_ms) is not int:
         raise ValueError("fixed direction and exact historical cut required")
     start = cut_ms - RECENT_BOX_WINDOW_MS
-    midpoint = start + RECENT_BOX_WINDOW_MS // 2
     prints = pinned_taker_window(
         trade_path, symbol=symbol, sha256=trade_sha256,
         start_ms=start, end_ms=cut_ms,
     )
+    result = _archived_cut_flow(
+        prints, symbol=symbol, direction=direction, cut_ms=cut_ms,
+        trade_sha256=trade_sha256, book_sha256=book_sha256,
+    )
+    if result["directional_wave"] is not True:
+        return result
+
+    # Same quote-age budget and fixed levels as the shared L200 measurement.
+    # This zero is a local archive grouping, not a certified live generation.
+    quote_age_ms = 2000
+    warmup = start - quote_age_ms
+    if warmup < 0 or warmup // DAY_MS != start // DAY_MS:
+        return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
+    states = []
+    iterator = iter_pinned_orderbook(
+        book_path, symbol=symbol, depth=200, sha256=book_sha256,
+        start_ms=warmup, end_exclusive_ms=cut_ms,
+    )
+    try:
+        for state in iterator:
+            item = ReconstructedBook(
+                symbol, 0, state.update_id, state.engine_at_ms,
+                state.available_at_ms, state.bids, state.asks,
+            )
+            if item.event_ms < start and item.available_at_ms <= start:
+                states = [item]
+            else:
+                states.append(item)
+            if len(states) > 1024:
+                return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
+    finally:
+        iterator.close()
+    return _archived_cut_absorption(result, tuple(states), prints)
+
+
+def _archived_cut_flow(prints, *, symbol, direction, cut_ms, trade_sha256, book_sha256):
+    from robot_entry_flow_evidence import aggregate_taker_prints, compare_flow_windows
+    from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
+
+    start = cut_ms - RECENT_BOX_WINDOW_MS
+    midpoint = start + RECENT_BOX_WINDOW_MS // 2
     first = tuple(p for p in prints if p.event_ms < midpoint)
     second = tuple(p for p in prints if p.event_ms >= midpoint)
     result = {
@@ -182,32 +221,17 @@ def observe_pinned_box_impulse_cut(
     result["directional_wave"] = wave
     if not wave:
         return {**result, "status": "ARCHIVE_DIRECTION_NOT_CONFIRMED"}
+    return result
 
-    # Same quote-age budget and fixed levels as the shared L200 measurement.
-    # This zero is a local archive grouping, not a certified live generation.
+
+
+def _archived_cut_absorption(result, states, prints):
+    from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
+    from terminal.market_data.sustained_absorption import AvailablePrint, observe_sustained_absorption
+
+    symbol, direction = result["symbol"], result["direction"]
+    start, cut_ms = result["start_ms"], result["end_exclusive_ms"]
     quote_age_ms = 2000
-    warmup = start - quote_age_ms
-    if warmup < 0 or warmup // DAY_MS != start // DAY_MS:
-        return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
-    states = []
-    iterator = iter_pinned_orderbook(
-        book_path, symbol=symbol, depth=200, sha256=book_sha256,
-        start_ms=warmup, end_exclusive_ms=cut_ms,
-    )
-    try:
-        for state in iterator:
-            item = ReconstructedBook(
-                symbol, 0, state.update_id, state.engine_at_ms,
-                state.available_at_ms, state.bids, state.asks,
-            )
-            if item.event_ms < start and item.available_at_ms <= start:
-                states = [item]
-            else:
-                states.append(item)
-            if len(states) > 1024:
-                return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
-    finally:
-        iterator.close()
     result["book_evaluated"] = True
     obs = observe_sustained_absorption(
         tuple(states), tuple(AvailablePrint(p, 0, p.event_ms) for p in prints),
@@ -226,4 +250,132 @@ def observe_pinned_box_impulse_cut(
         **result,
         "status": ("ARCHIVE_FEATURES_MATCH" if confirmed
                    else "ARCHIVE_ABSORPTION_NOT_CONFIRMED"),
+    }
+
+
+def sweep_pinned_box_impulse(
+    *, trade_path: Path, trade_sha256: str, book_path: Path, book_sha256: str,
+    symbol: str, direction: str, known_after_ms: int, end_exclusive_ms: int,
+    p1, p4,
+) -> dict[str, object]:
+    """Sample every distinct archive print/publication timestamp in one day.
+
+    One millisecond after each event timestamp all events at that timestamp
+    are available under the declared archive policy. Within-timestamp cross
+    channel ordering is not invented. This is a market feature sweep at
+    event cuts, not an exhaustive simulation of the live observer's clock,
+    REST bracket, candidate lifetime, risk, order queue or executions.
+    """
+    from bisect import bisect_left
+    from collections import Counter, deque
+    from decimal import Decimal
+    from heapq import merge
+    from itertools import groupby
+    from research.simulator_v2.taker_flow_archive import pinned_taker_window
+    from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
+    from terminal.market_data.sustained_absorption import ReconstructedBook
+
+    if (direction not in ("LONG", "SHORT")
+            or type(known_after_ms) is not int or type(end_exclusive_ms) is not int
+            or not 0 <= known_after_ms < end_exclusive_ms
+            or known_after_ms // DAY_MS != (end_exclusive_ms - 1) // DAY_MS
+            or any(not isinstance(p, Decimal) or not p.is_finite() or p <= 0
+                   for p in (p1, p4))
+            or not (p4 < p1 if direction == "LONG" else p1 < p4)):
+        raise ValueError("one UTC-day sweep and frozen directional P1/P4 required")
+
+    prints = pinned_taker_window(
+        trade_path, symbol=symbol, sha256=trade_sha256,
+        start_ms=known_after_ms, end_ms=end_exclusive_ms,
+    )
+    times = tuple(p.event_ms for p in prints)
+    stream = iter_pinned_orderbook(
+        book_path, symbol=symbol, depth=200, sha256=book_sha256,
+        start_ms=known_after_ms, end_exclusive_ms=end_exclusive_ms,
+    )
+    # Retain one extra state so overflow cannot silently look complete.
+    recent = deque(maxlen=1025)
+    counts, matches = Counter(), []
+    candidate_count = book_count = cut_count = 0
+    try:
+        events = merge(
+            ((b.available_at_ms, b) for b in stream),
+            ((p.event_ms, None) for p in prints),
+            key=lambda event: event[0],
+        )
+        for stamp, group in groupby(events, key=lambda event: event[0]):
+            for _, state in group:
+                if state is not None:
+                    book_count += 1
+                    recent.append(ReconstructedBook(
+                        symbol, 0, state.update_id, state.engine_at_ms,
+                        state.available_at_ms, state.bids, state.asks,
+                    ))
+            cut = stamp + 1
+            start = cut - RECENT_BOX_WINDOW_MS
+            if cut >= end_exclusive_ms or start <= known_after_ms:
+                continue
+            cut_count += 1
+            if cut_count > 1_000_000:
+                raise ValueError("historical Box sweep decision budget exceeded")
+            warmup = start - 2000
+            while recent and recent[0].available_at_ms < warmup:
+                recent.popleft()
+            left, right = bisect_left(times, start), bisect_left(times, cut)
+            if right - left > 1000:
+                counts["ARCHIVE_FLOW_BUDGET_EXCEEDED"] += 1
+                continue
+            selected = prints[left:right]
+            result = _archived_cut_flow(
+                selected, symbol=symbol, direction=direction, cut_ms=cut,
+                trade_sha256=trade_sha256, book_sha256=book_sha256,
+            )
+            if result["directional_wave"] is not True:
+                counts[result["status"]] += 1
+                continue
+            if len(recent) > 1024 or not recent:
+                counts["ARCHIVE_BOOK_UNPROVEN"] += 1
+                continue
+            states = []
+            for item in recent:
+                if item.event_ms < start and item.available_at_ms <= start:
+                    states = [item]
+                else:
+                    states.append(item)
+            result = _archived_cut_absorption(result, tuple(states), selected)
+            status = result["status"]
+            if status != "ARCHIVE_FEATURES_MATCH":
+                counts[status] += 1
+                continue
+            latest = recent[-1]
+            # Do not infer the live max-book-age parameter; 2s is the
+            # existing research quote-age bound, not a runtime assertion.
+            price = latest.asks[0][0] if direction == "LONG" else latest.bids[0][0]
+            inside = p4 < price <= p1 if direction == "LONG" else p1 <= price < p4
+            if not 0 < cut - latest.available_at_ms <= 2000:
+                counts["ARCHIVE_QUOTE_STALE"] += 1
+            elif not inside:
+                counts["ARCHIVE_OUTSIDE_FROZEN_ENVELOPE"] += 1
+            else:
+                counts["ARCHIVE_FEATURES_AND_ENVELOPE_MATCH"] += 1
+                candidate_count += 1
+                if len(matches) < 100:
+                    matches.append({**result, "quote_price": str(price),
+                                    "quote_available_at_ms": latest.available_at_ms})
+    finally:
+        stream.close()
+    return {
+        "symbol": symbol, "direction": direction,
+        "known_after_ms": known_after_ms, "end_exclusive_ms": end_exclusive_ms,
+        "p1": str(p1), "p4": str(p4),
+        "raw_trade_archive_sha256": trade_sha256, "orderbook_sha256": book_sha256,
+        "print_count": len(prints), "book_frames": book_count,
+        "sampled_cuts": cut_count, "status_counts": dict(sorted(counts.items())),
+        "matching_cuts": candidate_count, "first_matching_cuts": matches,
+        "matching_cuts_truncated": candidate_count > len(matches),
+        "sampling": "EACH_DISTINCT_ARCHIVE_EVENT_TIMESTAMP_PLUS_ONE_MS",
+        "clock": "ARCHIVE_BOOK_PUBLICATION_PRINT_EVENT_TIME_ASSUMED_AVAILABLE",
+        "receive_time_proven": False, "capture_completeness_proven": False,
+        "live_entry_evidence": False, "trading_authorized": False,
+        "execution_effect": "NONE",
     }
