@@ -209,7 +209,7 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
                 # Use real STOP resolution, actual Scanner→Admission lineage,
                 # and the existing risk ledger. The following clocks test
                 # chronology only, not a fabricated market-source certificate.
-                from terminal.application.robot_reentry_adapter import read_reserved_l_shape_stop_retry
+                from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
                 def prove_retry(owner):
                     store = owner.store
                     with store.robot_admission_transaction():
@@ -217,16 +217,16 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
                         risk = store.get_robot_reentry_attempt_risk(ACCOUNT, new_id)
                         start = record.updated_at_ms + 1
                         end = start + 20_000
-                        self.assertEqual(read_reserved_l_shape_stop_retry(
+                        self.assertEqual(read_reserved_native_stop_retry(
                             store, ACCOUNT, record=record, flow_start_ms=start,
                             flow_end_ms=end, now_ms=end), risk)
-                        self.assertIsNone(read_reserved_l_shape_stop_retry(
+                        self.assertIsNone(read_reserved_native_stop_retry(
                             store, ACCOUNT, record=record, flow_start_ms=stopped.exit_time_ms,
                             flow_end_ms=end, now_ms=end))
-                        self.assertIsNone(read_reserved_l_shape_stop_retry(
+                        self.assertIsNone(read_reserved_native_stop_retry(
                             store, ACCOUNT, record=record, flow_start_ms=record.updated_at_ms,
                             flow_end_ms=end, now_ms=end))
-                        self.assertIsNone(read_reserved_l_shape_stop_retry(
+                        self.assertIsNone(read_reserved_native_stop_retry(
                             store, ACCOUNT, record=record, flow_start_ms=start,
                             flow_end_ms=end, now_ms=end-1))
                         self.assertEqual(store.get_robot_reentry_attempt_index(ACCOUNT, new_id), 2)
