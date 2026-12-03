@@ -2912,6 +2912,80 @@ class PaperRuntime:
                     if not valid:
                         stale_impulse_ids.add(order_id)
                 continue
+            if (self._account_id == self._paper_account_id
+                    and candidate.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                    and candidate_state.get("phase") == "BOX_ENTRY_READY"
+                    and execution.get("entry_mode") == "BOX_CATCHUP"):
+                # Legacy catch-up LIMITs can improve across the intended STOP
+                # on a price gap. Do not acquire exposure that cannot be
+                # protected. Only the exact owned ENTRY orders are fenced;
+                # the ordinary admission and protective exit paths still run.
+                source_id = execution.get("source_box_candidate_id")
+                if not isinstance(source_id, str) or not source_id.strip():
+                    source_id = candidate_state.get("source_box_candidate_id")
+                owners = (self.store.load_box_order_ownership(source_id.strip())
+                          if isinstance(source_id, str) and source_id.strip() else ())
+                entry_ids = {o.order_id.value for o in owners if o.role == "ENTRY"}
+                if not owners:
+                    # The older link fallback is not positive ownership proof.
+                    declared = execution.get("limit_order_ids")
+                    if isinstance(declared, (list, tuple)):
+                        fenced.update(item for item in declared
+                                      if isinstance(item, str) and item in linked
+                                      and item in active_by_id)
+                    continue
+                entries = [active_by_id[item] for item in entry_ids
+                           if item in active_by_id]
+                if not entries or not ready:
+                    continue
+                try:
+                    plan = candidate.signal_snapshot["plan"]
+                    direction = plan["direction"]
+                    stop = Decimal(str(plan["stop_price"]))
+                    if (direction not in ("LONG", "SHORT")
+                            or direction != candidate_state.get("direction")
+                            or not stop.is_finite() or stop <= 0):
+                        raise ValueError("invalid Box STOP")
+                    long = direction == "LONG"
+                    side = OrderSide.BUY if long else OrderSide.SELL
+                    key = PositionKey(self._paper_account_id, Category.LINEAR, symbol, 0)
+                    position = self.store.get_position_projection(key)
+                    if position is not None and position.side is not PositionSide.FLAT:
+                        protection = self.store.get_protection_projection(key)
+                        trade = self.store.get_open_robot_trade_for_symbol(
+                            self._paper_account_id, symbol)
+                        if (position.side is not (PositionSide.LONG if long else PositionSide.SHORT)
+                                or protection is None or protection.status != "confirmed_active"
+                                or protection.pending_command_id is not None
+                                or protection.stop_loss is None):
+                            raise ValueError("existing Box STOP unproven")
+                        armed = protection.stop_loss
+                        if not armed.is_finite() or armed <= 0:
+                            raise ValueError("invalid armed Box STOP")
+                        stop = max(stop, armed) if long else min(stop, armed)
+                        if trade is not None:
+                            if (trade.candidate_id != candidate.candidate_id
+                                    or trade.direction != direction
+                                    or not trade.stop_price.is_finite() or trade.stop_price <= 0):
+                                raise ValueError("existing Box trade STOP unproven")
+                            stop = (max(stop, trade.stop_price) if long
+                                    else min(stop, trade.stop_price))
+                    if (not isinstance(event_book, NormalizedOrderBook)
+                            or event_book.symbol != symbol or event_book.health is not BookHealth.READY):
+                        raise ValueError("Box match book unproven")
+                    levels = event_book.asks if long else event_book.bids
+                    # Every executable ask/bid is bounded by the most favorable
+                    # quote on its side. That quote must remain strictly inside
+                    # the STOP, including when a gap makes P4 marketable.
+                    price_valid = bool(levels) and all(
+                        level.price.value > stop if long else level.price.value < stop
+                        for level in levels
+                    )
+                    fenced.update(order.order_id.value for order in entries
+                                  if order.side is not side or not price_valid)
+                except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+                    fenced.update(order.order_id.value for order in entries)
+                continue
             if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
                 # The real owned ENTRY identities, not arbitrary fields in
                 # intent, define what this mode may fill. An old epoch or an
