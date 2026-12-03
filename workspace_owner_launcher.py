@@ -13,7 +13,7 @@ def request_owner_workspace_open(mode: str, symbol: str, timeframe: str,
     import re
     if mode not in ("EDITOR", "TERMINAL", "AUTOPILOT") or timeframe not in ALLOWED_TF:
         raise ValueError("Invalid workspace target")
-    if not re.fullmatch(r"[A-Z0-9]{2,32}USDT", symbol):
+    if not re.fullmatch(r"[A-Z0-9]{1,32}USDT", symbol):
         raise ValueError("Invalid workspace symbol")
     if signal_id is not None and not (
         (mode == "EDITOR" and re.fullmatch(r"source-original:[0-9a-f]{24}", signal_id))
