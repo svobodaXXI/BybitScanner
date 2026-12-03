@@ -310,6 +310,9 @@ class RobotPaperActionExecutor:
     def l_shape_impulse_entry(self, record, ready_epoch):
         return self._runtime._dispatch_l_shape_impulse_entry(record, ready_epoch)
 
+    def mirror_impulse_entry(self, record, ready_epoch):
+        return self._runtime._dispatch_mirror_impulse_entry(record, ready_epoch)
+
     def create_limit(self, request):
         return self._runtime._dispatch_robot_command(lambda runtime: runtime._robot_create_limit(request))
 
@@ -1325,6 +1328,9 @@ class PaperRuntime:
             box_impulse_observer.bind_l_shape_flow(
                 self._robot_breakout_monitor.on_l_shape_impulse_observation)
             self._robot_breakout_monitor.bind_l_shape_native_first_entry()
+            box_impulse_observer.bind_mirror_flow(
+                self._robot_breakout_monitor.on_mirror_impulse_observation)
+            self._robot_breakout_monitor.bind_mirror_native_first_entry()
             self._triangle_impulse_observer = box_impulse_observer
 
     def start_robot_monitor(
@@ -1832,7 +1838,10 @@ class PaperRuntime:
     def _dispatch_l_shape_impulse_entry(self, record, ready_epoch):
         return self._dispatch_boundary_impulse_entry(record, ready_epoch, wedge=False, l_shape=True)
 
-    def _dispatch_boundary_impulse_entry(self, record, ready_epoch, *, wedge, l_shape=False):
+    def _dispatch_mirror_impulse_entry(self, record, ready_epoch):
+        return self._dispatch_boundary_impulse_entry(record, ready_epoch, wedge=False, mirror=True)
+
+    def _dispatch_boundary_impulse_entry(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False):
         """Same bounded off-owner promotion, marks and serialized entry as Box."""
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         observer = self._triangle_impulse_observer
@@ -1841,11 +1850,11 @@ class PaperRuntime:
                 or self._robot_command_dispatcher is None
                 or record.trading_account_id != self._paper_account_id):
             return None
-        pin = (observer.pin_l_shape_recent_for_entry if l_shape else
+        pin = (observer.pin_mirror_recent_for_entry if mirror else observer.pin_l_shape_recent_for_entry if l_shape else
                observer.pin_wedge_recent_for_entry if wedge else observer.pin_triangle_recent_for_entry)
-        get_receipt = (observer.get_pinned_l_shape_recent if l_shape else
+        get_receipt = (observer.get_pinned_mirror_recent if mirror else observer.get_pinned_l_shape_recent if l_shape else
                        observer.get_pinned_wedge_recent if wedge else observer.get_pinned_triangle_recent)
-        release_pin = (observer.release_l_shape_entry_pin if l_shape else
+        release_pin = (observer.release_mirror_entry_pin if mirror else observer.release_l_shape_entry_pin if l_shape else
                        observer.release_wedge_entry_pin if wedge else observer.release_triangle_entry_pin)
         if not pin(record):
             return None
@@ -1874,12 +1883,33 @@ class PaperRuntime:
                 time.sleep(0.02)
             else:
                 return None
+            prepared = None
+            if mirror:
+                # The established MIRROR campaign replay may read candles;
+                # prepare off-owner before the bounded atomic transaction.
+                from robot_entry_limit import build_mirror_impulse_limit_research, RobotEntryLimitError
+                try:
+                    current_receipt = get_receipt(record)
+                    quote = build_mirror_impulse_limit_research(
+                        record, current_receipt, book, tick_size=instrument.tick_size,
+                        now_ms=int(time.time() * 1000),
+                        max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS)
+                    prepared = self._robot_breakout_monitor.prepare_mirror_impulse_campaign(record, quote)
+                except RobotEntryLimitError:
+                    return None
+                if prepared is None or get_receipt(record) != current_receipt or int(time.time() * 1000) > deadline:
+                    return None
             dispatch_started = True
-            result = self._dispatch_robot_command(
-                lambda owner: (owner._robot_commit_l_shape_impulse_entry if l_shape else
-                               owner._robot_commit_wedge_impulse_entry if wedge
-                               else owner._robot_commit_triangle_impulse_entry)(
-                    record, ready_epoch, marks, instrument))
+            if mirror:
+                result = self._dispatch_robot_command(
+                    lambda owner: owner._robot_commit_mirror_impulse_entry(
+                        record, ready_epoch, marks, instrument, prepared_campaign=prepared))
+            else:
+                result = self._dispatch_robot_command(
+                    lambda owner: (owner._robot_commit_l_shape_impulse_entry if l_shape else
+                                   owner._robot_commit_wedge_impulse_entry if wedge
+                                   else owner._robot_commit_triangle_impulse_entry)(
+                        record, ready_epoch, marks, instrument))
             dispatch_started = False
             return result
         finally:
@@ -1900,7 +1930,12 @@ class PaperRuntime:
         return self._robot_commit_boundary_impulse_entry(
             record, ready_epoch, marks, instrument, wedge=False, l_shape=True)
 
-    def _robot_commit_boundary_impulse_entry(self, record, ready_epoch, marks, instrument, *, wedge, l_shape=False):
+    def _robot_commit_mirror_impulse_entry(self, record, ready_epoch, marks, instrument, *, prepared_campaign):
+        return self._robot_commit_boundary_impulse_entry(
+            record, ready_epoch, marks, instrument, wedge=False, mirror=True,
+            prepared_campaign=prepared_campaign)
+
+    def _robot_commit_boundary_impulse_entry(self, record, ready_epoch, marks, instrument, *, wedge, l_shape=False, mirror=False, prepared_campaign=None):
         """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
 
         Instrument and marks must already be prepared off-owner. No REST,
@@ -1908,6 +1943,7 @@ class PaperRuntime:
         """
         from terminal.application.triangle_impulse_entry import (
             commit_triangle_impulse_entry, commit_wedge_impulse_entry, commit_l_shape_impulse_entry,
+            commit_mirror_impulse_entry,
         )
 
         observer = getattr(self, "_triangle_impulse_observer", None)
@@ -1920,12 +1956,12 @@ class PaperRuntime:
         context = PaperCommandContextProvider(
             store=self.store, account_id=self._paper_account_id, instrument=instrument,
         )
-        commit = (commit_l_shape_impulse_entry if l_shape else
+        commit = (commit_mirror_impulse_entry if mirror else commit_l_shape_impulse_entry if l_shape else
                   commit_wedge_impulse_entry if wedge else commit_triangle_impulse_entry)
         return commit(
             self.store, candidate_id=record.candidate_id,
             expected_revision=record.state_revision, expected_ready_version=ready_epoch,
-            get_pinned_receipt=(observer.get_pinned_l_shape_recent if l_shape else
+            get_pinned_receipt=(observer.get_pinned_mirror_recent if mirror else observer.get_pinned_l_shape_recent if l_shape else
                                 observer.get_pinned_wedge_recent if wedge
                                 else observer.get_pinned_triangle_recent),
             get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
@@ -1936,6 +1972,7 @@ class PaperRuntime:
             create_entry=lambda request: self._create_limit(
                 request, context, robot_entry=True, admission_transaction=True),
             max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+            **({"prepared_campaign": prepared_campaign} if mirror else {}),
         )
 
     def _dispatch_robot_match_symbol(self, symbol: str) -> int:
@@ -2727,11 +2764,12 @@ class PaperRuntime:
             execution = candidate.robot_state.get("execution") or {}
             stamp = execution.get("entry_admission_version")
             if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
-                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY")):
+                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
                 if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
                         ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
                         ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"),
-                        ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"))):
+                        ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"),
+                        ("MIRROR_IMPULSE_ENTRY", "MIRROR_IMPULSE_LIMIT_V1"))):
                     order_id = execution.get("limit_order_id")
                     if isinstance(order_id, str) and order_id:
                         linked[order_id] = stamp
@@ -2834,15 +2872,16 @@ class PaperRuntime:
             if not isinstance(execution, Mapping):
                 continue
             if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
-                    or candidate_state.get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY")
-                    or execution.get("entry_mode") in ("WEDGE_IMPULSE_LIMIT_V1", "L_SHAPE_IMPULSE_LIMIT_V1")):
+                    or candidate_state.get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
+                    or execution.get("entry_mode") in ("WEDGE_IMPULSE_LIMIT_V1", "L_SHAPE_IMPULSE_LIMIT_V1", "MIRROR_IMPULSE_LIMIT_V1")):
                 from terminal.application.triangle_impulse_entry import (
                     triangle_impulse_entry_window_valid, wedge_impulse_entry_window_valid,
-                    l_shape_impulse_entry_window_valid,
+                    l_shape_impulse_entry_window_valid, mirror_impulse_entry_window_valid,
                 )
                 wedge = execution.get("entry_mode") == "WEDGE_IMPULSE_LIMIT_V1"
                 l_shape = execution.get("entry_mode") == "L_SHAPE_IMPULSE_LIMIT_V1"
-                window_valid = (l_shape_impulse_entry_window_valid if l_shape else
+                mirror = execution.get("entry_mode") == "MIRROR_IMPULSE_LIMIT_V1"
+                window_valid = (mirror_impulse_entry_window_valid if mirror else l_shape_impulse_entry_window_valid if l_shape else
                                 wedge_impulse_entry_window_valid if wedge else triangle_impulse_entry_window_valid)
                 order_id = execution.get("limit_order_id")
                 order = active_by_id.get(order_id)
@@ -2851,7 +2890,7 @@ class PaperRuntime:
                     coverage = getattr(self, "_box_impulse_coverage_ready", None)
                     now = int(time.time() * 1000)
                     try:
-                        intent = execution["l_shape_impulse_intent" if l_shape else
+                        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
                         owned = self.store.get_robot_paper_limit_by_create_action(
                             self._paper_account_id, symbol, intent["client_action_id"])
@@ -2864,7 +2903,7 @@ class PaperRuntime:
                             and callable(coverage) and coverage(symbol.value) is True
                             and self._shadow_protection_health() is True
                             and observer is not None
-                            and (observer.l_shape_impulse_event_valid if l_shape else
+                            and (observer.mirror_impulse_event_valid if mirror else observer.l_shape_impulse_event_valid if l_shape else
                                  observer.wedge_impulse_event_valid if wedge else observer.triangle_impulse_event_valid)(
                                 candidate, event_book, ready_version=state.version, now_ms=now)
                         )
@@ -2994,7 +3033,7 @@ class PaperRuntime:
                             owned_limit_ids.add(order_id)
                     continue
                 if candidate.status == "APPROVED" and (
-                    phase == "RETEST_DETECTED"
+                    phase in ("RETEST_DETECTED", "MIRROR_IMPULSE_ENTRY")
                     or (phase in ("WAITING_RETEST", "L_SHAPE_WAITING_RETEST")
                         and execution.get("entry_mode") == "IMPULSE_EARLY_LIMIT")
                 ):
@@ -3628,7 +3667,7 @@ class PaperRuntime:
         context_provider: "PaperCommandContextProvider",
     ) -> int:
         if any(c.status in {"APPROVED", "OPEN"}
-               and (c.robot_state or {}).get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY")
+               and (c.robot_state or {}).get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
                for c in self.store.load_active_robot_candidates_for_symbol(self._paper_account_id, symbol)):
             # Use only the ordered Robot event pipeline, never the older
             # generic matcher/protection close for an owned Triangle.
@@ -3853,11 +3892,12 @@ class PaperRuntime:
             execution = candidate.robot_state.get("execution") or {}
             # This lightweight projection deliberately has no signal_snapshot.
             # Keep coverage for the durable Triangle entry phase and mode.
-            if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY"):
+            if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
                 if (phase, execution.get("entry_mode")) not in (
                         ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
                         ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"),
-                        ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1")):
+                        ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"),
+                        ("MIRROR_IMPULSE_ENTRY", "MIRROR_IMPULSE_LIMIT_V1")):
                     continue
                 order_ids = (execution.get("limit_order_id"),)
             elif phase == "RETEST_DETECTED" or (

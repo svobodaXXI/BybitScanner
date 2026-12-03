@@ -700,20 +700,29 @@ def join_wedge_recent_prints(record, snapshot, cursor, recent_response, *,
 
 
 def _l_shape_recent_scope(record, decision_ms):
-    """Fixed-direction L-shape targeting, independent of candle entry authority."""
+    return _fixed_direction_recent_scope(record, decision_ms, mirror=False)
+
+
+def _mirror_recent_scope(record, decision_ms):
+    return _fixed_direction_recent_scope(record, decision_ms, mirror=True)
+
+
+def _fixed_direction_recent_scope(record, decision_ms, *, mirror):
+    """Exact first-entry targeting provenance, never candle entry authority."""
     from robot_entry_flow_evidence import canonical_host_breakout_known_at_ms
-    from robot_l_shape import PHASE_WAITING_RETEST
+    from robot_l_shape import PHASE_WAITING_RETEST, PHASE_RETEST_DETECTED, initialize_state
     try:
         frozen, state = record.signal_snapshot, record.robot_state
         symbol, digest = record.symbol.value, record.snapshot_sha256
         if (type(decision_ms) is not int
                 or record.status != "APPROVED"
                 or record.trading_account_id.value != "paper"
-                or frozen.get("pattern") != "L-shape"
+                or frozen.get("pattern") != ("MIRROR" if mirror else "L-shape")
                 or frozen.get("symbol") != symbol
-                or state.get("phase") != PHASE_WAITING_RETEST
+                or state.get("phase") != (PHASE_RETEST_DETECTED if mirror else PHASE_WAITING_RETEST)
                 or state.get("execution") not in (None, {})
-                or state.get("retest_time_ms") is not None
+                or (mirror and state.get("mirror_first_retest_event_ms"))
+                or (not mirror and state.get("retest_time_ms") is not None)
                 or not isinstance(symbol, str) or not symbol.isalnum()
                 or not symbol.endswith("USDT")
                 or not isinstance(record.candidate_id, str) or not record.candidate_id
@@ -726,6 +735,16 @@ def _l_shape_recent_scope(record, decision_ms):
         known = canonical_host_breakout_known_at_ms(record)
         if known is None or not 0 < known <= record.approved_at_ms <= record.updated_at_ms <= decision_ms:
             return None
+        if mirror:
+            # MIRROR already has a closed Scanner confirmation. Preserve the
+            # exact original target; it is not permission to submit an order.
+            canonical, _ = initialize_state({
+                "status": "APPROVED", "signal_snapshot": frozen,
+            })
+            if any(state.get(key) != value for key, value in canonical.items()):
+                return None
+            if canonical["retest_time_ms"] != known:
+                return None
         return symbol, state["direction"]
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
@@ -753,6 +772,32 @@ def join_l_shape_recent_prints(record, snapshot, cursor, recent_response, *,
     retest candle, direction override or trading authority is introduced.
     """
     scope = _l_shape_recent_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _join_pattern_recent_prints(
+        record, snapshot, cursor, recent_response, symbol=scope[0],
+        direction=scope[1], window=window, decision_ms=decision_ms,
+    )
+
+
+def mirror_recent_directions(record, *, decision_ms):
+    scope = _mirror_recent_scope(record, decision_ms)
+    return (scope[1],) if scope is not None else ()
+
+
+def recent_mirror_window(record, snapshot, cursor, *, decision_ms):
+    scope = _mirror_recent_scope(record, decision_ms)
+    if scope is None:
+        return None
+    return _recent_pattern_window(
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+    )
+
+
+def join_mirror_recent_prints(record, snapshot, cursor, recent_response, *,
+                              window, decision_ms):
+    """Reuse the exact recent L200/print join for a confirmed MIRROR target."""
+    scope = _mirror_recent_scope(record, decision_ms)
     if scope is None:
         return None
     return _join_pattern_recent_prints(

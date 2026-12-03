@@ -6,18 +6,22 @@ or autonomous candidate admission.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import dataclass
 from decimal import Decimal
+from typing import Mapping
 
 from robot_entry_limit import (
     TRIANGLE_IMPULSE_LIMIT_MODE, WEDGE_IMPULSE_LIMIT_MODE,
     triangle_impulse_intent_matches_source, freeze_wedge_impulse_intent,
     L_SHAPE_IMPULSE_LIMIT_MODE, freeze_l_shape_impulse_intent,
+    MIRROR_IMPULSE_LIMIT_MODE, freeze_mirror_impulse_intent,
 )
 from terminal.api.models import CommandResultStatus
 from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
 from terminal.application.robot_admission import (
     PAPER_ACCOUNT_ID, reserve_triangle_first_impulse, read_wedge_impulse_reservation,
-    read_l_shape_impulse_reservation,
+    read_l_shape_impulse_reservation, read_mirror_impulse_reservation,
 )
 from terminal.application.robot_reentry_adapter import REENTRY_ADVERSE_SLIPPAGE_FRACTION
 from terminal.persistence.sqlite_store import PersistenceError
@@ -25,6 +29,86 @@ from terminal.persistence.sqlite_store import PersistenceError
 TRIANGLE_IMPULSE_ENTRY_PHASE = "TRIANGLE_IMPULSE_ENTRY"
 WEDGE_IMPULSE_ENTRY_PHASE = "WEDGE_IMPULSE_ENTRY"
 L_SHAPE_IMPULSE_ENTRY_PHASE = "L_SHAPE_IMPULSE_ENTRY"
+MIRROR_IMPULSE_ENTRY_PHASE = "MIRROR_IMPULSE_ENTRY"
+
+
+@dataclass(frozen=True)
+class PreparedMirrorCampaign:
+    """Off-owner existing campaign decision and exact prior-attempt facts."""
+    candidate_id: str
+    revision: int
+    snapshot_sha256: str
+    siblings_and_trades: tuple
+    attachment: Mapping
+
+
+def _mirror_campaign_facts(store, record):
+    import mirror_retest_robot as mirror
+    siblings = store.load_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)
+    return tuple((item, store.get_robot_trade(f"robot-trade-{item.candidate_id}")
+                  if mirror.is_attached((item.robot_state or {}).get("execution"))
+                  else None) for item in siblings)
+
+
+def prepare_mirror_impulse_campaign(store, record, quote, *, decide):
+    """Use the existing MIRROR replay/risk policy OFF the writer transaction.
+
+    The caller must pass the actual native quote, not the old reference LIMIT.
+    Any change to sibling ownership or attached trade facts invalidates it.
+    No second campaign or network request is created inside Admission.
+    """
+    import mirror_retest_robot as mirror
+    if store.in_robot_admission_transaction():
+        raise ValueError("MIRROR campaign preparation cannot run inside Admission")
+    try:
+        if (record.trading_account_id != PAPER_ACCOUNT_ID or record.status != "APPROVED"
+                or record.signal_snapshot.get("pattern") != "MIRROR"
+                or store.get_robot_candidate(record.candidate_id) != record):
+            return None
+        before = _mirror_campaign_facts(store, record)
+        attachment = decide(record, quote)
+        if (not isinstance(attachment, Mapping)
+                or attachment.get("decision") != mirror.ATTACHED
+                or _mirror_campaign_facts(store, record) != before
+                or store.get_robot_candidate(record.candidate_id) != record):
+            return None
+        return PreparedMirrorCampaign(record.candidate_id, record.state_revision,
+                                      record.snapshot_sha256, before, deepcopy(attachment))
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return None
+
+
+def _mirror_campaign_current(store, record, quote, intent, prepared, *, now_ms):
+    """Pure durable recheck. Never replays candles or reads external risk here."""
+    import mirror_retest_robot as mirror
+    try:
+        if not isinstance(prepared, PreparedMirrorCampaign):
+            return False
+        decision = prepared.attachment
+        stamp = decision["decided_at_ms"]
+        state = decision["state"]
+        return (
+            (prepared.candidate_id, prepared.revision, prepared.snapshot_sha256)
+            == (record.candidate_id, record.state_revision, record.snapshot_sha256)
+            and store.get_robot_candidate(record.candidate_id) == record
+            and decision["strategy_id"] == mirror.STRATEGY_ID
+            and decision["decision"] == mirror.ATTACHED and decision["mode"] == "STANDALONE"
+            and decision["campaign_direction"] == quote.direction
+            and isinstance(decision["campaign_id"], str) and bool(decision["campaign_id"])
+            and state["phase"] == mirror.PHASE_CAMPAIGN_ACTIVE
+            and not state.get("data_blocked")
+            and type(stamp) is int and type(now_ms) is int
+            and intent["flow_available_at_ms"] <= stamp <= now_ms <= intent["expires_at_ms"]
+            and stamp // mirror.COARSE_MS == now_ms // mirror.COARSE_MS
+            and Decimal(decision["entry_price"]) == quote.quoted_price
+            and Decimal(decision["stop_price"]) == quote.stop_price
+            and Decimal(decision["target_price"]) == quote.take_price
+            and all(Decimal(decision[key]).is_finite() and Decimal(decision[key]) > 0
+                    for key in ("one_wv_usdt", "r0_usdt", "worst_case_usdt", "budget_cap_usdt"))
+            and _mirror_campaign_facts(store, record) == prepared.siblings_and_trades
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return False
 
 
 class _RollbackEntry(PersistenceError):
@@ -83,18 +167,34 @@ def commit_l_shape_impulse_entry(
         max_book_age_ms=max_book_age_ms, wedge=False, l_shape=True)
 
 
+def commit_mirror_impulse_entry(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size,
+    daily_marks, clock_ms, create_entry, prepared_campaign, max_book_age_ms=1000,
+):
+    """Atomic first MIRROR order with both existing risk contracts."""
+    return _commit_boundary_impulse_entry(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
+        max_book_age_ms=max_book_age_ms, wedge=False, mirror=True,
+        prepared_campaign=prepared_campaign)
+
+
 def _commit_boundary_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, daily_marks,
-    clock_ms, create_entry, max_book_age_ms, wedge, l_shape=False,
+    clock_ms, create_entry, max_book_age_ms, wedge, l_shape=False, mirror=False,
+    prepared_campaign=None,
 ):
-    patterns = ("L-shape",) if l_shape else (
+    patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
         ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
-    mode = L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+    mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
         WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
-    phase = L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
+    phase = MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
         WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE)
-    intent_key = "l_shape_impulse_intent" if l_shape else (
+    intent_key = "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else (
         "wedge_impulse_intent" if wedge else "triangle_impulse_intent")
     if store.in_robot_admission_transaction():
         raise ValueError("Boundary impulse entry owns its Admission transaction")
@@ -114,7 +214,7 @@ def _commit_boundary_impulse_entry(
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return None
             book = get_book(record.symbol.value)
-            reserve = (read_l_shape_impulse_reservation if l_shape else
+            reserve = (read_mirror_impulse_reservation if mirror else read_l_shape_impulse_reservation if l_shape else
                        read_wedge_impulse_reservation if wedge else reserve_triangle_first_impulse)
             reserved = reserve(
                 store, candidate_id=candidate_id, expected_revision=expected_revision,
@@ -133,8 +233,12 @@ def _commit_boundary_impulse_entry(
                         and get_book(record.symbol.value) == book
                         and get_pinned_receipt(record) == receipt):
                     return False
-                if wedge or l_shape:
-                    freeze = freeze_l_shape_impulse_intent if l_shape else freeze_wedge_impulse_intent
+                if mirror and not _mirror_campaign_current(
+                        store, record, quote, intent, prepared_campaign, now_ms=clock_ms()):
+                    return False
+                if wedge or l_shape or mirror:
+                    freeze = (freeze_mirror_impulse_intent if mirror else
+                              freeze_l_shape_impulse_intent if l_shape else freeze_wedge_impulse_intent)
                     # Reconstruct the identical original quote from retained facts.
                     # Never move its original decision clock or deadline.
                     from robot_entry_limit import RobotEntryLimitError
@@ -175,7 +279,19 @@ def _commit_boundary_impulse_entry(
             risk = order.quantity * (
                 quote.worst_loss_per_base_usdt
                 + quote.quoted_price * REENTRY_ADVERSE_SLIPPAGE_FRACTION)
-            maximum = min(maximum, proposal if wedge or l_shape else proposal.reserved_risk_usdt)
+            maximum = min(maximum, proposal if wedge or l_shape or mirror else proposal.reserved_risk_usdt)
+            if mirror:
+                # The existing MIRROR policy prices 1 WV and adverse STOP
+                # execution. The normalized quantity must not exceed its
+                # authorized notional or its original campaign risk.
+                from mirror_retest_robot import STOP_SLIPPAGE_FRACTION
+                attachment = prepared_campaign.attachment
+                if order.quantity * quote.quoted_price > Decimal(attachment["one_wv_usdt"]):
+                    raise _RollbackEntry("MIRROR normalized order exceeds campaign volume")
+                mirror_loss = order.quantity * (
+                    quote.worst_loss_per_base_usdt + quote.stop_price * STOP_SLIPPAGE_FRACTION)
+                risk = max(risk, mirror_loss)
+                maximum = min(maximum, Decimal(attachment["worst_case_usdt"]))
             if not risk.is_finite() or not 0 < risk <= maximum or not source_current():
                 raise _RollbackEntry("Triangle normalized risk or source no longer admissible")
             intent.update(order_id=order.order_id.value, quantity=str(order.quantity),
@@ -186,6 +302,8 @@ def _commit_boundary_impulse_entry(
                 intent_key: intent,
                 "limit_order_id": order.order_id.value,
             }
+            if mirror:
+                execution["mirror"] = deepcopy(dict(prepared_campaign.attachment))
             # No invented candle breakout/retest; the direction is bound by
             # the original intrabar receipt, in its own owned execution phase.
             return store.save_robot_candidate_state(
@@ -212,29 +330,43 @@ def l_shape_owned_order_identity_valid(record, order) -> bool:
     return _boundary_owned_order_identity_valid(record, order, wedge=False, l_shape=True)
 
 
-def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False) -> bool:
+def mirror_owned_order_identity_valid(record, order) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=False, mirror=True)
+
+
+def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False, mirror=False) -> bool:
     """Durable identity, independent of whether the source is still live.
 
     Required for cancellation and protection even after restart/expiry.
     """
     try:
         execution = record.robot_state["execution"]
-        intent = execution["l_shape_impulse_intent" if l_shape else
+        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
-        mode = L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+        mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
             WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
-        if l_shape:
+        if l_shape or mirror:
             from robot_l_shape import frozen_terms
-            if (record.signal_snapshot["pattern"] != "L-shape"
+            if (record.signal_snapshot["pattern"] != ("MIRROR" if mirror else "L-shape")
                     or frozen_terms(record.signal_snapshot).direction != record.robot_state["direction"]):
+                return False
+        if mirror:
+            import mirror_retest_robot as mirror_policy
+            attachment = execution["mirror"]
+            if (not mirror_policy.is_attached(execution)
+                    or attachment["mode"] != "STANDALONE"
+                    or attachment["campaign_direction"] != intent["direction"]
+                    or Decimal(attachment["entry_price"]) != Decimal(intent["price"])
+                    or Decimal(attachment["stop_price"]) != Decimal(intent["stop_price"])
+                    or Decimal(attachment["target_price"]) != Decimal(intent["take_price"])):
                 return False
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
-            and record.signal_snapshot["pattern"] in (("L-shape",) if l_shape else (
+            and record.signal_snapshot["pattern"] in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
                 ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
             and (not wedge or record.robot_state["direction"] ==
                  {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
-            and record.robot_state["phase"] == (L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
+            and record.robot_state["phase"] == (MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
                 WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE)
             and execution["entry_mode"] == mode
             and intent["version"] == mode
@@ -272,18 +404,25 @@ def l_shape_impulse_entry_window_valid(record, order, *, ready_version, event_ms
         wedge=False, l_shape=True)
 
 
-def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge, l_shape=False):
+def mirror_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    return _boundary_impulse_entry_window_valid(
+        record, order, ready_version=ready_version, event_ms=event_ms, now_ms=now_ms,
+        wedge=False, mirror=True)
+
+
+def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge, l_shape=False, mirror=False):
     """No new epoch, partial fill or expired wave may authorize another fill."""
     try:
-        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge, l_shape=l_shape):
+        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge, l_shape=l_shape, mirror=mirror):
             return False
         execution = record.robot_state["execution"]
-        intent = execution["l_shape_impulse_intent" if l_shape else
+        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         decision, expires = intent["decision_ms"], intent["expires_at_ms"]
         return (
             record.status == "APPROVED" and order.status == "open"
+            and (not mirror or not record.robot_state.get("mirror_first_retest_event_ms"))
             and order.filled_quantity == 0
             and all(type(v) is int for v in (
                 ready_version, event_ms, now_ms, decision, expires,

@@ -450,6 +450,72 @@ class L200WindowTests(unittest.TestCase):
                 record.signal_snapshot["pattern"] = "MIRROR"
                 self.assertIsNone(join())
 
+    def test_mirror_recent_join_binds_original_confirmation_without_order_authority(self):
+        from robot_l_shape import initialize_state
+        from terminal.market_data.passive_box_replay import (
+            mirror_recent_directions, recent_mirror_window, join_mirror_recent_prints,
+            l_shape_recent_directions,
+        )
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        breakout = (record.approved_at_ms // 60_000 - 1) * 60_000
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                long = direction == "LONG"
+                record.signal_snapshot = {
+                    "pattern": "MIRROR", "symbol": record.symbol.value,
+                    "mirror_entry": {
+                        "direction": direction, "source_timeframe": "1",
+                        "breakout_time_ms": breakout, "reference": "101",
+                        "stop": "99" if long else "103",
+                        "structural_stop": "99" if long else "103",
+                        "target": "109" if long else "93",
+                        "stop_kind": "STRUCTURAL", "potential_percent": "7",
+                        "reward_risk": "4", "level_id": "lvl-test",
+                        "level_source": "swing_zone", "level_pattern": None,
+                        "level_side": "lower" if long else "upper",
+                        "level_breakout_direction": "DOWN" if long else "UP",
+                        "confirmation": {"kind": "ENGULFING", "timeframe": "1",
+                                         "close_time_ms": breakout + 60_000},
+                    },
+                }
+                record.robot_state, _ = initialize_state({
+                    "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+                })
+                self.assertEqual(mirror_recent_directions(record, decision_ms=now), (direction,))
+                self.assertEqual(l_shape_recent_directions(record, decision_ms=now), ())
+                self.assertEqual(recent_mirror_window(
+                    record, snapshot, cursor, decision_ms=now), window)
+
+                def join(stamp=now):
+                    return join_mirror_recent_prints(
+                        record, snapshot, cursor, recent, window=window, decision_ms=stamp)
+
+                result = join()
+                self.assertIsNotNone(result)
+                self.assertEqual((result.pattern, result.candidate_id, result.state_revision,
+                                  result.snapshot_sha256, result.book_epoch),
+                                 ("MIRROR", record.candidate_id, record.state_revision,
+                                  record.snapshot_sha256, cursor.epoch))
+                self.assertEqual(result.absorption.direction, direction)
+                self.assertFalse(result.trading_authorized)
+                self.assertIsNone(join(window[1] + 5001))
+                state = record.robot_state
+                for field, value in (
+                    ("direction", "SHORT" if long else "LONG"),
+                    ("retest_time_ms", breakout + 120_000),
+                    ("execution", {"limit_order_id": "owned"}),
+                ):
+                    with self.subTest(field=field):
+                        record.robot_state = {**state, field: value}
+                        self.assertIsNone(join())
+                record.robot_state = state
+                terms = record.signal_snapshot["mirror_entry"]
+                terms["level_side"] = "upper" if long else "lower"
+                self.assertIsNone(join())
+                terms["level_side"] = "lower" if long else "upper"
+                terms["confirmation"]["kind"] = "UNKNOWN"
+                self.assertIsNone(join())
+
     def test_l_shape_recent_quote_freezes_native_protection_without_retest(self):
         from dataclasses import replace
         from robot_entry_limit import (
@@ -513,6 +579,64 @@ class L200WindowTests(unittest.TestCase):
         record.robot_state["execution"] = {"limit_order_id": "already-owned"}
         with self.assertRaises(RobotEntryLimitError):
             freeze()
+
+    def test_mirror_recent_quote_preserves_buffered_formation_stop_and_costs(self):
+        from dataclasses import replace
+        from robot_entry_limit import (
+            freeze_mirror_impulse_intent, mirror_impulse_intent_matches_source,
+            MIRROR_IMPULSE_LIMIT_MODE, RobotEntryLimitError,
+        )
+        from robot_l_shape import initialize_state, net_reward_risk
+        from mirror_retest_robot import STOP_SLIPPAGE_FRACTION
+        from terminal.market_data.passive_box_replay import join_mirror_recent_prints
+        from terminal.market_data.models import NormalizedOrderBook, BookHealth, PriceLevel
+        from terminal.domain.models import Symbol, Price, Quantity
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        breakout = (record.approved_at_ms // 60_000 - 1) * 60_000
+        record.signal_snapshot = {
+            "pattern": "MIRROR", "symbol": record.symbol.value,
+            "mirror_entry": {
+                "direction": "LONG", "source_timeframe": "1",
+                "breakout_time_ms": breakout, "reference": "101",
+                "stop": "100.6", "structural_stop": "100.6", "target": "109",
+                "stop_kind": "STRUCTURAL", "potential_percent": "7", "reward_risk": "4",
+                "level_id": "lvl-test", "level_source": "swing_zone",
+                "level_pattern": None, "level_side": "lower", "level_breakout_direction": "DOWN",
+                "confirmation": {"kind": "ENGULFING", "timeframe": "1",
+                                 "close_time_ms": breakout + 60_000},
+            },
+        }
+        record.robot_state, _ = initialize_state({
+            "status": "APPROVED", "signal_snapshot": record.signal_snapshot,
+        })
+        receipt = join_mirror_recent_prints(
+            record, snapshot, cursor, recent, window=window, decision_ms=now)
+        self.assertIsNotNone(receipt)
+        book = NormalizedOrderBook(
+            symbol=Symbol(record.symbol.value),
+            bids=(PriceLevel(Price(D("101.5")), Quantity(D("10"))),),
+            asks=(PriceLevel(Price(D("102")), Quantity(D("10"))),),
+            health=BookHealth.READY, received_at_ms=now, available_depth=1,
+        )
+        def freeze(source=receipt, current=book, stamp=now):
+            return freeze_mirror_impulse_intent(
+                record, source, current, ready_version=2, tick_size=D("0.01"),
+                now_ms=stamp)
+        quote, intent = freeze()
+        self.assertEqual(quote.stop_price, D("100.59"))
+        self.assertEqual(quote.take_price, D("109"))
+        self.assertEqual(quote.planned_net_rr, net_reward_risk(
+            "LONG", entry_price=D("102"), stop_price=D("100.59"),
+            target_price=D("109"), exit_slippage_fraction=STOP_SLIPPAGE_FRACTION))
+        self.assertEqual(intent["version"], MIRROR_IMPULSE_LIMIT_MODE)
+        self.assertFalse(quote.trading_authorized)
+        self.assertTrue(mirror_impulse_intent_matches_source(intent, record, receipt, ready_version=2))
+        self.assertFalse(mirror_impulse_intent_matches_source(
+            {**intent, "stop_price": "100.8"}, record, receipt, ready_version=2))
+        with self.assertRaises(RobotEntryLimitError):
+            freeze(current=replace(book, asks=(PriceLevel(Price(D("103")), Quantity(D("10"))),)))
+        with self.assertRaises(RobotEntryLimitError):
+            freeze(stamp=window[1]+5001)
 
     def test_triangle_boundary_crossing_needs_directional_print_and_later_book(self):
         from robot_state_machine import STATE_VERSION
