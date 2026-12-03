@@ -778,12 +778,34 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
             self.assertEqual(evaluate_strict_wedge_wicks(upper["line"],p,"upper",k,k),[])
             self.assertEqual(evaluate_strict_wedge_wicks(lower["line"],p,"lower",k,k),[])
             direct=engine.evaluate_candidate_pair(upper,lower,highs=h,lows=l,current_index=k,candles=p)
+            from unittest.mock import patch
+            from geometry.triangle_boundaries import build_short_extension_lines
+            from geometry.wedge_boundaries import recover_non_strict_full_span
+            short=build_short_extension_lines(l,"low",k,p)
+            recovered=recover_non_strict_full_span(short,v,"lower",p,k)
+            actual=pick(recovered,153,179)
+            with patch.object(engine,"recover_non_strict_full_span",return_value=[]):
+                baseline=self._identity(engine.analyze_geometry(h,l,k,p,_freshness_predicate),p)
+            winner=self._identity(engine.analyze_geometry(h,l,k,p,_freshness_predicate),p)
+            if k==193:
+                self.assertIsNone(actual)
+                self.assertEqual(winner,baseline)
+            else:
+                self.assertIsNotNone(actual)
+                self.assertEqual(actual["structure_span"],41)
+                self.assertEqual(actual["wedge_full_span_contact"],"lower")
+                self.assertEqual(baseline["anchors"],[147,190,153,194])
+                self.assertEqual(winner["anchors"],list(target))
+                self.assertEqual(winner["mode"],"CANONICAL")
+                self.assertEqual(winner["sequence"]["family"],"falling")
+                self.assertTrue(all(winner[key] for key in ("detected","fresh","local","validation")))
+                self.assertEqual(recover_non_strict_full_span(short,[],"lower",p,k),[])
+                self.assertEqual(recover_non_strict_full_span(short,v,"lower",None,k),[])
             trace.append(dict(decision=k,upper_support=[x["index"] for x in upper["points"]],
                               lower_support=[x["index"] for x in lower["points"]],
                               strict_upper=pick(su,147,190) is not None,
                               strict_lower=pick(sv,153,179) is not None,
-                              direct=self._identity(direct,p),
-                              native=self._identity(engine.analyze_geometry(h,l,k,p,_freshness_predicate),p)))
+                              direct=self._identity(direct,p),baseline=baseline,native=winner))
         print("OP_CORRECTED_TRACE",json.dumps(trace,default=str,sort_keys=True))
 
     def test_other_op_false_positive_native_boundary(self):
