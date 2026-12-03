@@ -164,6 +164,76 @@ class PortfolioTests(unittest.TestCase):
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
 
+    def test_linked_box_shares_only_a_funded_wedge_reservation(self):
+        from terminal.application.robot_autopilot import evaluate_auto_admission
+        from terminal.application.robot_autopilot_shadow import _Candidate, _fresh_facts
+        from terminal.application.robot_portfolio import stage_native_wedge_targeting
+
+        for deferred, other_ro, expected in (
+                (False, 18, "ELIGIBLE"),
+                (True, 18, "ELIGIBLE"),
+                (True, 19, "PORTFOLIO_AGGREGATE_CAP")):
+            with self.subTest(deferred=deferred, other_ro=other_ro), tempfile.TemporaryDirectory() as directory:
+                db = _Db(Path(directory), autopilot="PAPER_AUTO")
+                store = db.store
+                try:
+                    symbol = Symbol("LABUSDT")
+                    parent, _ = store.create_robot_candidate(
+                        candidate_id="wedge-parent", trading_account_id=ACCOUNT,
+                        symbol=symbol, status="APPROVED",
+                        signal_snapshot={"pattern": "Falling Wedge", "symbol": symbol.value},
+                        approved_at_ms=1100, updated_at_ms=1100,
+                    )
+                    parent = store.save_robot_candidate_state(
+                        parent.candidate_id, status="APPROVED",
+                        robot_state={"pattern": "Falling Wedge", "direction": "LONG",
+                                     "phase": "WAITING_BREAKOUT"},
+                        expected_revision=parent.state_revision, updated_at_ms=1100,
+                    )
+                    with store.robot_admission_transaction():
+                        self.assertTrue(store.create_robot_reentry_campaign(
+                            account=ACCOUNT, campaign_id="parent-campaign",
+                            first_candidate_id=parent.candidate_id, direction="LONG",
+                            frozen_thesis_sha256="a" * 64,
+                            original_risk_budget_usdt=Decimal("10"),
+                            reserved_risk_usdt=Decimal("10"), reserved_at_ms=1100,
+                        ))
+                    if deferred:
+                        parent = stage_native_wedge_targeting(
+                            store, ACCOUNT, parent, now_ms=1200)
+                        self.assertIsNotNone(parent)
+                    for i in range(other_ro):
+                        store.create_robot_candidate(
+                            candidate_id=f"other-{i}", trading_account_id=ACCOUNT,
+                            symbol=Symbol(f"S{i}USDT"), status="APPROVED",
+                            signal_snapshot={"i": i}, approved_at_ms=1100, updated_at_ms=1100,
+                        )
+                    box = _Candidate(
+                        ref="new-box", pattern="IKIGAI_BOX", symbol=symbol, timeframe="5",
+                        source_identity="new-box", snapshot_sha256="b" * 64,
+                        valid=True, executable=True, invalidated=False, already_admitted=False,
+                        own_ids=frozenset({"new-box"}),
+                        snapshot={"identity": {"direction": "LONG"}},
+                    )
+                    with store.autopilot_decision_transaction():
+                        facts = _fresh_facts(
+                            store, ACCOUNT, mode="PAPER_AUTO", candidate=box, decisions=(),
+                            protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+                            now_ms=2000, daily_loss_gate_enabled=False,
+                        )
+                        self.assertEqual(facts.linked_mirror_parent_candidate_id, parent.candidate_id)
+                        self.assertFalse(facts.symbol_owned)
+                        self.assertEqual(facts.portfolio_facts["occupied_ro"],
+                                         other_ro + (0 if deferred else 1))
+                        self.assertEqual(facts.portfolio_facts["new_reserve_ro"], int(deferred))
+                        result = evaluate_auto_admission(facts)
+                        self.assertEqual(result.reason_code, expected)
+                        self.assertEqual(result.outcome,
+                                         "ALLOW" if expected == "ELIGIBLE" else "WAIT")
+                    self.assertEqual(store.load_active_paper_limits(ACCOUNT, symbol), ())
+                finally:
+                    store.close()
+
     def test_two_small_manual_limits_reserve_two_ro(self):
         self.limit("a"); self.limit("b")
         self.assertEqual(self.facts()["occupied_ro"], 2)
