@@ -312,7 +312,7 @@ def read_reserved_native_stop_retry(
     try:
         if (account.value != "paper" or record.trading_account_id != account
                 or record.status != "APPROVED"
-                or record.signal_snapshot.get("pattern") not in ("L-shape", "Falling Wedge", "Rising Wedge")
+                or record.signal_snapshot.get("pattern") not in ("L-shape", "Falling Wedge", "Rising Wedge", "MIRROR")
                 or store.get_robot_candidate(record.candidate_id) != record
                 or any(type(stamp) is not int for stamp in (
                     flow_start_ms, flow_end_ms, now_ms, record.approved_at_ms, record.updated_at_ms))):
@@ -378,12 +378,11 @@ def triangle_first_impulse_campaign_proposal(
     store: SQLiteStore, account: TradingAccountId, *, record, receipt, intent,
     ready_version: int, now_ms: int,
 ) -> RobotReentryAdmissionRequest | None:
-    """A first directional campaign only after a fresh Triangle impulse.
+    """Select a directional campaign only after a fresh Triangle impulse.
 
-    The canonical owner supplies its original pinned receipt and protected
-    quote INSIDE the existing admission transaction. Never infer direction
-    from Scanner geometry or mint a new budget to bypass a STOP campaign.
-    STOP retries remain unavailable until their own lineage is implemented.
+    A retry requires a newly closed M5 formation after the settled STOP,
+    then a new exact native wave after the targeting revision. Direction is
+    provided only by that wave, not by the candle or frozen geometry.
     """
     from robot_entry_limit import triangle_impulse_intent_matches_source
 
@@ -407,13 +406,15 @@ def triangle_first_impulse_campaign_proposal(
                 Decimal("0.015") + Decimal("2") * robot_l_shape.PAPER_ROBOT_FEE_RATE
                 + REENTRY_ADVERSE_SLIPPAGE_FRACTION),
         )
-        proposal = _campaign_proposal_from_proven_entry(
+        source_close = record.signal_snapshot["scanner_source_candle_time_ms"] + 300_000
+        if not (source_close <= record.approved_at_ms <= record.updated_at_ms
+                < receipt.start_ms < receipt.end_ms <= receipt.available_at_ms <= now_ms):
+            return None
+        return _campaign_proposal_from_proven_entry(
             store, account, candidate_id=record.candidate_id, symbol=record.symbol,
             snapshot=record.signal_snapshot, evidence=evidence, now_ms=now_ms,
+            post_stop_confirmed_at_ms=source_close,
         )
-        if proposal is None or proposal.previous_stop_exec_id is not None:
-            return None
-        return proposal
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return None
 
@@ -421,7 +422,7 @@ def triangle_first_impulse_campaign_proposal(
 def _campaign_proposal_from_proven_entry(
     store: SQLiteStore, account: TradingAccountId, *, candidate_id: str,
     symbol: Symbol, snapshot: Mapping[str, Any], evidence: ProvenPatternEntry,
-    now_ms: int,
+    now_ms: int, post_stop_confirmed_at_ms: int | None = None,
 ) -> RobotReentryAdmissionRequest | None:
     """One existing canonical lineage/budget selection for every trusted adapter."""
     if not store.in_robot_admission_transaction():
@@ -473,6 +474,11 @@ def _campaign_proposal_from_proven_entry(
         if evidence.confirmed_at_ms <= int(last["exit_time_ms"]):
             raise ReentryProposalRejected("CONFIRMATION_NOT_POST_CLOSE", "new pattern was not confirmed after previous close")
         if last["exit_reason"] == "STOP":
+            confirmation = (evidence.confirmed_at_ms if post_stop_confirmed_at_ms is None
+                            else post_stop_confirmed_at_ms)
+            if confirmation <= int(last["exit_time_ms"]):
+                raise ReentryProposalRejected("CONFIRMATION_NOT_POST_CLOSE",
+                                              "new frozen formation was not confirmed after STOP")
             if last["exec_id"] is None:
                 raise ReentryProposalRejected("STOP_EXECUTION_UNPROVEN", "STOP protection execution not proven")
             previous = store.get_robot_candidate(last["candidate_id"])
@@ -494,7 +500,7 @@ def _campaign_proposal_from_proven_entry(
                 frozen_thesis_sha256=parent["frozen_thesis_sha256"],
                 reserved_risk_usdt=evidence.risk_reservation_usdt,
                 previous_stop_exec_id=last["exec_id"],
-                confirmed_at_ms=evidence.confirmed_at_ms,
+                confirmed_at_ms=confirmation,
                 strategy_confirmation_proven=True,
             )
         # A verified TAKE closes the old directional campaign; a later new

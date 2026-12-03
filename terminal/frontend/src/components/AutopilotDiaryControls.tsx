@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { DiaryOverlay, type DiaryAccountMenuProps, type DiarySection } from "./DiaryOverlay";
+import { LazyDiaryOverlay } from "./LazyDiaryOverlay";
+import type { DiaryAccountMenuProps, DiarySection } from "./DiaryOverlay";
 
 type DiaryLaunch = {
   section: DiarySection;
@@ -57,7 +58,7 @@ export function AutopilotDiaryControls({
       </div> : null}
 
       {launch ? (
-        <DiaryOverlay
+        <LazyDiaryOverlay
           key={`${accountKey}:${launch.section}:${launch.tradeEpisodeId ?? ""}`}
           accountKey={accountKey}
           accountMenu={accountMenu}

@@ -132,7 +132,7 @@ def reserve_triangle_first_impulse(
     expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
     tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000,
 ):
-    """Reserve direction and freeze first protected quote in the owner transaction.
+    """Reserve direction and freeze protected quote in the owner transaction.
 
     This is a participant in the existing Admission transaction, NOT an
     independent admission or executor. The caller must commit its matching
@@ -187,6 +187,10 @@ def reserve_triangle_first_impulse(
                 or clock_ms() > intent["expires_at_ms"]):
             return None
     except (RobotEntryLimitError, PersistenceError):
+        return None
+    if proposal.previous_stop_exec_id is not None and (
+            position is None or position.sync_state != "synced"
+            or not store.prove_approved_candidate_never_traded(record)):
         return None
     # Explicitly deferred Triangle capital is checked in this same owner
     # transaction, after fresh source proof and before the campaign write.
@@ -276,7 +280,7 @@ def _read_fixed_direction_impulse_reservation(
             or not store.prove_approved_candidate_never_traded(record)):
         return None
     attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
-    retry = not mirror and attempt in (2, 3)
+    retry = attempt in (2, 3)
     if attempt != 1 and not retry:
         return None
     key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)

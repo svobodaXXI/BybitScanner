@@ -36,7 +36,7 @@ import { createLiveMarketAction, executeLiveMarketCommand } from "../orders/live
 import { PaperFullCloseSubmissionController } from "../orders/paperFullCloseSubmission";
 import { LiveFullCloseSubmissionController } from "../orders/liveFullCloseSubmission";
 import { OpenPositionsOverlay } from "./OpenPositionsOverlay";
-import { DiaryOverlay } from "./DiaryOverlay";
+import { LazyDiaryOverlay } from "./LazyDiaryOverlay";
 import { AccountMenu } from "./AccountMenu";
 import type { AccountMode, ModeAccountDescriptor } from "../accountWorkspace/modeAccountSelection";
 import { LiveAccountInventory } from "./LiveAccountInventory";
@@ -1287,7 +1287,7 @@ export function ModePanel({
           ) : null}
 
           {diaryVisible ? (
-            <DiaryOverlay
+            <LazyDiaryOverlay
               initialSection="FINREZ"
               accountMenu={{
                 workspaceProjection: accountWorkspaceProjection,

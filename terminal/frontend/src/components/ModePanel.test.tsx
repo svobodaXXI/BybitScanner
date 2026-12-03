@@ -70,6 +70,11 @@ function ModePanel(props: {
         ownedPaperState?.ok ? ownedPaperState.active_limit_orders : []
       }
       refreshPaperState={refreshPaperState}
+      applyPaperState={(state) => {
+        if (!state?.ok || state.account_id !== "paper" || state.symbol !== "BTCUSDT") return false;
+        setOwnedPaperState(state);
+        return true;
+      }}
       authoritativeTickSize="0.5"
       limitDraftState={limitDraftState}
       dispatchLimitDraft={dispatchLimitDraft}
@@ -406,7 +411,11 @@ describe("ModePanel PAPER Market amounts", () => {
       }
       return Promise.resolve({
         ok: true,
-        json: vi.fn().mockResolvedValue({ status: "completed" }),
+        json: vi.fn().mockResolvedValue({
+          status: "completed",
+          reason_code: "completed",
+          paper_state: paperState({ state_revision: 2, engaged_wv: "1.2", engaged_notional_usdt: "300", one_wv_usdt: "260" }),
+        }),
       });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -508,7 +517,7 @@ describe("ModePanel PAPER Market amounts", () => {
       }
       return Promise.resolve({
         ok: true,
-        json: vi.fn().mockResolvedValue({ status: "completed", reason_code: "completed" }),
+        json: vi.fn().mockResolvedValue({ status: "completed", reason_code: "completed", paper_state: paperState({ state_revision: 2 }) }),
       });
     });
     vi.stubGlobal("fetch", fetchMock);

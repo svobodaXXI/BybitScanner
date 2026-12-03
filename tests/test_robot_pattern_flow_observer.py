@@ -1520,8 +1520,19 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_native_stop_retry_fills_and_protects_existing_campaign(self):
         self._native_boundary_entry(wedge=True, stop_retry=True)
 
+    def test_mirror_native_stop_retry_preserves_both_campaign_budgets(self):
+        self._native_boundary_entry(wedge=False, mirror=True, stop_retry=True)
+
+    def test_mirror_native_stop_retry_denies_loss_above_reserved_risk(self):
+        self._native_boundary_entry(wedge=False, mirror=True, stop_retry=True,
+                                    retry_over_budget=True)
+
+    def test_triangle_native_stop_retry_fills_and_protects_existing_campaign(self):
+        self._native_boundary_entry(wedge=False, stop_retry=True)
+
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
-                               mirror=False, target_before_fill=False, stop_retry=False):
+                               mirror=False, target_before_fill=False, stop_retry=False,
+                               retry_over_budget=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1536,6 +1547,7 @@ class ObserverTests(unittest.TestCase):
         from tests.test_robot_paper_acceptance import _instrument
         from tests.test_sustained_absorption import L200WindowTests
 
+        triangle = not (wedge or l_shape or mirror)
         # Account predates Moscow midnight; the real daily-loss gate stays on.
         offset = 20_000 * 86_400_000
         raw, detached, _, recent, window, now = L200WindowTests().recent_fixture(day_offset=offset)
@@ -1590,6 +1602,10 @@ class ObserverTests(unittest.TestCase):
                              level_pattern=None, level_side="lower", level_breakout_direction="DOWN",
                              confirmation={"kind": "ENGULFING", "timeframe": "1",
                                            "close_time_ms": terms["breakout_time_ms"] + 60_000})
+            if stop_retry and mirror:
+                # Enough real reward for two attempts under the ordinary
+                # MIRROR R0 gate; the test does not enable paper_test.
+                terms["target"] = "120"
             state, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot})
         frames = deepcopy(detached["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
@@ -1765,15 +1781,18 @@ class ObserverTests(unittest.TestCase):
                                 one_wv_usdt=lambda: volume)
                             campaign = {
                                 "campaign_id": "mirror-first-campaign", "campaign_direction": "LONG",
-                                "boundary": Boundary.horizontal("lvl-test", 109, as_of_time_ms=raw.approved_at_ms),
+                                "boundary": Boundary.horizontal("lvl-test", float(snapshot["mirror_entry"]["target"]),
+                                                                as_of_time_ms=raw.approved_at_ms),
                                 "state": {"phase": policy.PHASE_CAMPAIGN_ACTIVE if active else policy.PHASE_RETEST_PROVEN},
                             }
+                            prior = owner._robot_breakout_monitor._mirror_prior_attempts(
+                                record, campaign, owner.store.load_robot_candidates_for_symbol(account, symbol))
                             return prepare_mirror_impulse_campaign(
                                 owner.store, record, quote,
                                 decide=lambda host, plan: policy.plan_standalone_attachment(
                                     mirror_policy, direction=plan.direction, entry_price=plan.quoted_price,
                                     stop_price=plan.stop_price, target_price=plan.take_price,
-                                    campaign=campaign, prior_attempts=(), now_ms=clock[0]))
+                                    campaign=campaign, prior_attempts=prior, now_ms=clock[0]))
                         self.assertIsNone(runtime.call(lambda owner: prepare(owner, active=False)))
                         self.assertIsNone(runtime.call(commit))  # risk reservation alone is insufficient
                         prepared = runtime.call(prepare)
@@ -1818,8 +1837,17 @@ class ObserverTests(unittest.TestCase):
                     self.assertTrue(observer.pin_triangle_recent_for_entry(record))
                     self.assertEqual(triangle_flow_bounds(record, window[0]),
                                      (Decimal("99"), Decimal("101")))
-                    committed = runtime.call(lambda owner: owner._robot_commit_triangle_impulse_entry(
-                        record, started.version, ({}, 5000), instrument))
+                    pin = observer.pin_triangle_recent_for_entry
+                    source_current = observer.triangle_impulse_source_current
+                    intent_key = "triangle_impulse_intent"
+                    def commit(owner):
+                        return owner._robot_commit_triangle_impulse_entry(
+                            record, started.version, ({}, 5000), instrument)
+                    def verify_no_candle_entry(owner):
+                        with patch.object(owner._robot_breakout_monitor, "_get_closed_candle",
+                                          side_effect=AssertionError("Triangle candle entry forbidden")):
+                            self.assertFalse(owner._robot_breakout_monitor._advance_one(record))
+                    committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                 order_id = committed.robot_state["execution"]["limit_order_id"]
                 self.assertEqual(runtime.call(occupied), 1)
@@ -1877,7 +1905,7 @@ class ObserverTests(unittest.TestCase):
                 self.assertGreater(protection.take_profit, trade.average_entry)
                 if mirror:
                     self.assertEqual(trade.stop_price, Decimal("100.6") - instrument.tick_size)
-                    self.assertEqual(trade.take_price, Decimal("109"))
+                    self.assertEqual(trade.take_price, Decimal(snapshot["mirror_entry"]["target"]))
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
                                  {symbol.value: "EXPOSURE"})
                 self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
@@ -1892,15 +1920,20 @@ class ObserverTests(unittest.TestCase):
                     first_id, first_order_id = record.candidate_id, order_id
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
                         first_id)).status, "CLOSED")
-                    if wedge:
+                    if mirror:
+                        first_attachment = committed.robot_state["execution"]["mirror"]
+                        observer.release_mirror_entry_pin()
+                    elif wedge:
                         observer.release_wedge_entry_pin()
+                    elif triangle:
+                        observer.release_triangle_entry_pin()
                     else:
                         observer.release_l_shape_entry_pin()
 
                     # A second independent synthetic native window, strictly
                     # after a new frozen pattern confirmation and Admission.
                     # Wedge's M5 geometry anchor must itself postdate the STOP.
-                    retry_shift = 600_000 if wedge else 120_000
+                    retry_shift = 600_000 if wedge or triangle else 120_000
                     raw2, detached, _, recent2, window2, now2 = L200WindowTests().recent_fixture(
                         day_offset=offset + retry_shift)
                     frames = deepcopy(detached["book_frames"])
@@ -1908,16 +1941,24 @@ class ObserverTests(unittest.TestCase):
                     detached = {**detached, "book_frames": frames}
                     ctx = _Context(detached["tape"])
                     snapshot2 = deepcopy(snapshot)
-                    if wedge:
+                    if wedge or triangle:
                         snapshot2["scanner_source_candle_time_ms"] = source_ms + retry_shift
                         snapshot2["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
                             geometry_index=100, source_candle_time_ms=source_ms + retry_shift,
                             timeframe="1")
-                        state2, _ = initialize_state({"status": "APPROVED", "timeframe": "1",
-                                                      "signal_snapshot": snapshot2})
+                        payload = {"status": "APPROVED", "timeframe": "1", "signal_snapshot": snapshot2}
+                        state2, _ = (initialize_triangle_from_m5(payload) if triangle else initialize_state(payload))
                     else:
-                        snapshot2["l_shape"]["breakout_time_ms"] = (
-                            raw2.approved_at_ms // 60_000 - 1) * 60_000
+                        terms2 = snapshot2["mirror_entry" if mirror else "l_shape"]
+                        terms2["breakout_time_ms"] = (raw2.approved_at_ms // 60_000 - 1) * 60_000
+                        if mirror:
+                            terms2["confirmation"]["close_time_ms"] = terms2["breakout_time_ms"] + 60_000
+                            # Independent new formation with a tighter structural
+                            # stop, not a change to the original closed trade or
+                            # the existing risk policy. The wider original stop
+                            # is separately exercised by the denial case.
+                            if not retry_over_budget:
+                                terms2.update(stop="100.9", structural_stop="100.9")
                         state2, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot2})
                     clock[0] = raw2.approved_at_ms
                     if wedge:
@@ -1968,14 +2009,24 @@ class ObserverTests(unittest.TestCase):
                         store = owner.store
                         with store.robot_admission_transaction():
                             row, created = store.create_robot_candidate(
-                                candidate_id="native-wedge-retry" if wedge else "native-lshape-retry",
+                                candidate_id=("native-mirror-retry" if mirror else
+                                              "native-wedge-retry" if wedge else
+                                              "native-triangle-retry" if triangle else "native-lshape-retry"),
                                 trading_account_id=account,
                                 symbol=symbol, status="APPROVED", signal_snapshot=snapshot2,
                                 approved_at_ms=clock[0], updated_at_ms=clock[0])
                             self.assertTrue(created)
+                            if triangle:
+                                from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                                state2["entry_capital_stage"] = {
+                                    "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": row.snapshot_sha256}
                             row = store.save_robot_candidate_state(
                                 row.candidate_id, status="APPROVED", robot_state=state2,
                                 expected_revision=row.state_revision, updated_at_ms=clock[0])
+                            if triangle:
+                                self.assertIsNone(row.robot_state["direction"])
+                                self.assertIsNone(store.get_robot_reentry_attempt_index(account, row.candidate_id))
+                                return row, None
                             proposal = automatic_reentry_proposal(
                                 store, account, candidate_id=row.candidate_id, symbol=symbol,
                                 snapshot=snapshot2, now_ms=clock[0])
@@ -1988,9 +2039,12 @@ class ObserverTests(unittest.TestCase):
                     record, retry_risk = runtime.call(admit_retry)
                     runtime.call(verify_no_candle_entry)
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
-                        account, record.candidate_id)), 2)
+                        account, record.candidate_id)), None if triangle else 2)
                     # No valid recent evidence yet, no retry order.
                     self.assertIsNone(runtime.call(commit))
+                    if triangle:
+                        self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)))
                     observer._rest = _REST(recent2, None, None)
                     clock[0] = now2
                     current_book[0] = book("101.5", "102")
@@ -1998,10 +2052,63 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(observer.once(), 0)
                     self.assertTrue(observer.recent_once())
                     self.assertTrue(pin(record))
+                    if mirror:
+                        self.assertIsNone(runtime.call(commit))  # old attachment cannot authorize retry
+                        self.assertIsNone(runtime.call(lambda owner: prepare(owner, active=False)))
+                        prepared = runtime.call(prepare)
+                        self.assertIsNotNone(prepared, "MIRROR retry R0 policy refused exact quote")
+                        self.assertEqual(prepared.attachment["campaign_id"], first_attachment["campaign_id"])
+                        self.assertEqual(prepared.attachment["r0_usdt"], first_attachment["r0_usdt"])
+                        self.assertLessEqual(
+                            Decimal(prepared.attachment["worst_case_usdt"]) +
+                            max(Decimal(0), stopped.fees_costs_usdt - stopped.realized_pnl_usdt),
+                            Decimal(prepared.attachment["budget_cap_usdt"]))
+                        # Confirm the existing owner risk boundary explicitly.
+                        # Use current 1 WV and the actual instrument step; a
+                        # MIRROR R0 ALLOW is not an increase to reserved retry risk.
+                        from terminal.application.normalization import floor_to_step
+                        from terminal.application.robot_admission import read_mirror_impulse_reservation
+                        def retry_quote(owner):
+                            with owner.store.robot_admission_transaction():
+                                return read_mirror_impulse_reservation(
+                                    owner.store, candidate_id=record.candidate_id,
+                                    expected_revision=record.state_revision,
+                                    expected_ready_version=started.version,
+                                    get_pinned_receipt=observer.get_pinned_mirror_recent,
+                                    get_book=lambda _: current_book[0], coverage_ready=lambda _: True,
+                                    tick_size=instrument.tick_size, clock_ms=lambda: clock[0])
+                        exact = runtime.call(retry_quote)
+                        self.assertIsNotNone(exact, "existing retry proof or quote refused")
+                        quote, _, reserved = exact
+                        self.assertEqual(reserved, retry_risk)
+                        quantity = floor_to_step(
+                            Decimal(prepared.attachment["one_wv_usdt"]) / quote.quoted_price,
+                            instrument.quantity_step)
+                        normalized_loss = quantity * (
+                            quote.worst_loss_per_base_usdt + quote.stop_price * policy.STOP_SLIPPAGE_FRACTION)
+                        if retry_over_budget:
+                            self.assertGreater(normalized_loss, retry_risk)
+                            self.assertIsNone(runtime.call(commit))
+                            self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                                account, symbol)), ())
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                                record.candidate_id)), record)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                                account, record.candidate_id)), 2)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
+                                account, record.candidate_id)), retry_risk)
+                            return
+                        self.assertLessEqual(normalized_loss, retry_risk)
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native STOP retry refused after verified wave")
                     self.assertEqual(committed.robot_state["phase"],
-                                     "WEDGE_IMPULSE_ENTRY" if wedge else "L_SHAPE_IMPULSE_ENTRY")
+                                     "MIRROR_IMPULSE_ENTRY" if mirror else
+                                     "WEDGE_IMPULSE_ENTRY" if wedge else
+                                     "TRIANGLE_IMPULSE_ENTRY" if triangle else "L_SHAPE_IMPULSE_ENTRY")
+                    if triangle:
+                        retry_risk = runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
+                            account, first_id))
+                        self.assertEqual(committed.robot_state["direction"], "LONG")
                     intent = committed.robot_state["execution"][intent_key]
                     self.assertLessEqual(Decimal(intent["reserved_loss"]), retry_risk)
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(

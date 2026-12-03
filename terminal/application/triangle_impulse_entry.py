@@ -216,13 +216,21 @@ def _commit_boundary_impulse_entry(
             book = get_book(record.symbol.value)
             reserve = (read_mirror_impulse_reservation if mirror else read_l_shape_impulse_reservation if l_shape else
                        read_wedge_impulse_reservation if wedge else reserve_triangle_first_impulse)
-            reserved = reserve(
-                store, candidate_id=candidate_id, expected_revision=expected_revision,
-                expected_ready_version=expected_ready_version,
-                get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
-                coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
-                max_book_age_ms=max_book_age_ms,
-            )
+            try:
+                reserved = reserve(
+                    store, candidate_id=candidate_id, expected_revision=expected_revision,
+                    expected_ready_version=expected_ready_version,
+                    get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
+                    coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
+                    max_book_age_ms=max_book_age_ms,
+                )
+            except PersistenceError as error:
+                if wedge or l_shape or mirror:
+                    raise
+                # A canonical Triangle reservation can refuse a STOP retry.
+                # Roll back the complete owner transaction, never leave an
+                # attempted reservation or uncertain order behind.
+                raise _RollbackEntry("Triangle campaign reservation refused") from error
             if reserved is None:
                 return None
             quote, intent, proposal = reserved
@@ -248,13 +256,17 @@ def _commit_boundary_impulse_entry(
                             record, receipt, book, ready_version=expected_ready_version,
                             tick_size=tick_size, now_ms=intent["decision_ms"],
                             max_book_age_ms=max_book_age_ms) == (quote, intent)
-                            and (attempt_index == 1 or ((wedge or l_shape) and attempt_index in (2, 3)))
+                            and (attempt_index == 1 or attempt_index in (2, 3))
                             and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
                             and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)
                     except (RobotEntryLimitError, PersistenceError):
                         return False
-                return triangle_impulse_intent_matches_source(
-                    intent, record, receipt, ready_version=expected_ready_version)
+                return (
+                    attempt_index in ((2, 3) if proposal.previous_stop_exec_id is not None else (1,))
+                    and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
+                    and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal.reserved_risk_usdt
+                    and triangle_impulse_intent_matches_source(
+                        intent, record, receipt, ready_version=expected_ready_version))
             if (not source_current()
                     or store.get_robot_paper_limit_by_create_action(
                         account, record.symbol, intent["client_action_id"]) is not None):
