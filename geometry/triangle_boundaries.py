@@ -181,11 +181,11 @@ def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     return kept
 
 
-def local_alternation_pivots(candles, current_index, include_equal=False):
-    """Q pivot lists from candles up to current_index (never beyond it)."""
+def local_alternation_pivots(candles, current_index, include_equal=False, return_raw=False):
+    """Q pivot lists; optionally expose the same already-computed raw context."""
 
     if candles is None or current_index is None:
-        return [], []
+        return ([], [], ([], [])) if return_raw else ([], [])
 
     frame = candles.iloc[: current_index + 1].reset_index(drop=True).copy()
     # min_change=0 keeps every raw 3/3 pivot (same detector as the Scanner).
@@ -196,10 +196,11 @@ def local_alternation_pivots(candles, current_index, include_equal=False):
         min_change=0, include_equal=include_equal
     )
 
-    return (
+    local = (
         _alternation_filter(raw_highs, raw_lows),
         _alternation_filter(raw_lows, raw_highs)
     )
+    return (*local, (raw_highs, raw_lows)) if return_raw else local
 
 
 def build_triangle_only_lines(
