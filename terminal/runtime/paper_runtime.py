@@ -2973,11 +2973,21 @@ class PaperRuntime:
                     if (not isinstance(event_book, NormalizedOrderBook)
                             or event_book.symbol != symbol or event_book.health is not BookHealth.READY):
                         raise ValueError("Box match book unproven")
+                    # Do not add exposure on an event that already qualifies
+                    # the existing STOP engine, even if the entry quote is
+                    # still on the valid side of STOP because of the spread.
+                    # Missing/crossed opposite quotes cannot prove safe entry.
+                    if (not event_book.bids or not event_book.asks
+                            or event_book.bids[0].price.value >= event_book.asks[0].price.value):
+                        raise ValueError("Box two-sided match book unproven")
+                    exit_quote = (event_book.bids[0].price.value if long
+                                  else event_book.asks[0].price.value)
+                    stop_crossed = _robot_protection_crossing_leg(
+                        PositionSide.LONG if long else PositionSide.SHORT,
+                        stop, None, exit_quote,
+                    ) == "STOP"
                     levels = event_book.asks if long else event_book.bids
-                    # Every executable ask/bid is bounded by the most favorable
-                    # quote on its side. That quote must remain strictly inside
-                    # the STOP, including when a gap makes P4 marketable.
-                    price_valid = bool(levels) and all(
+                    price_valid = not stop_crossed and all(
                         level.price.value > stop if long else level.price.value < stop
                         for level in levels
                     )
