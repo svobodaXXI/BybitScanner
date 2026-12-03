@@ -3127,6 +3127,9 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(expired.robot_state["wedge_monitoring"]["status"], "PENDING")
         self.assertEqual(expired.robot_state["wedge_monitoring"]["snapshot_sha256"],
                          before.snapshot_sha256)
+        self.assertEqual(expired.robot_state["wedge_monitoring"]["terminal_at_ms"],
+                         expired.updated_at_ms)
+        self.clock.value += 60_000
         self.monitor._get_wedge_observation_candles = Mock(return_value=tuple(
             self._x2_observation_bar(i) for i in range(101, 105)
         ))
@@ -3134,6 +3137,9 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         observed = self.store.get_robot_candidate("native-x2")
         self.assertEqual(observed.status, "EXPIRED")
         self.assertEqual(observed.robot_state["execution"], expired.robot_state["execution"])
+        self.assertGreater(observed.updated_at_ms, expired.updated_at_ms)
+        self.assertEqual(observed.robot_state["wedge_monitoring"]["terminal_at_ms"],
+                         expired.updated_at_ms)
         self.assertEqual(observed.robot_state["wedge_monitoring"]["last_proven_index"], 104)
         self.assertEqual(self.executor.limit_calls, [])
         self.assertEqual(self.executor.market_calls, [])

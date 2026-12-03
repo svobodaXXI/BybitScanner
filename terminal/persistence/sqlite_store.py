@@ -5660,9 +5660,31 @@ class SQLiteStore:
                     or candidate.symbol != symbol
                     or candidate.status not in {"INVALIDATED", "EXPIRED"}
                     or candidate.state_revision < 1
-                    or not candidate.approved_at_ms <= row["reserved_at_ms"]
-                       <= candidate.updated_at_ms < confirmed_at_ms
                     or not isinstance(candidate.robot_state, dict)):
+                return False
+            terminal_at_ms = candidate.updated_at_ms
+            if "wedge_monitoring" in candidate.robot_state:
+                # X2 observation may update the terminal candidate later,
+                # without changing its execution lifecycle. Use only the
+                # timestamp frozen by the original EXPIRED transition.
+                marker = candidate.robot_state["wedge_monitoring"]
+                if (candidate.status != "EXPIRED"
+                        or candidate.robot_state.get("phase") != "EXPIRED_AT_APEX"
+                        or candidate.signal_snapshot.get("pattern") not in
+                           ("Falling Wedge", "Rising Wedge")
+                        or not isinstance(marker, dict)
+                        or type(marker.get("version")) is not int
+                        or marker["version"] != 1
+                        or marker.get("status") not in ("PENDING", "COMPLETE")
+                        or marker.get("snapshot_sha256") != candidate.snapshot_sha256
+                        or not set(marker) <= {"version", "status", "snapshot_sha256",
+                                               "terminal_at_ms", "last_proven_index", "end_reason"}
+                        or type(marker.get("terminal_at_ms")) is not int):
+                    return False
+                terminal_at_ms = marker["terminal_at_ms"]
+            if not (candidate.approved_at_ms <= row["reserved_at_ms"]
+                    <= terminal_at_ms <= candidate.updated_at_ms <= now_ms
+                    and terminal_at_ms < confirmed_at_ms):
                 return False
             execution = candidate.robot_state.get("execution", {})
             if execution != {}:
@@ -5679,9 +5701,9 @@ class SQLiteStore:
                         or execution["stopped_without_entry_reason"] != "WEDGE_IMPULSE_APEX_REACHED"
                         or type(execution["stopped_without_entry_at_ms"]) is not int
                         or not row["reserved_at_ms"] <= execution["stopped_without_entry_at_ms"]
-                           <= candidate.updated_at_ms):
+                           <= terminal_at_ms):
                     return False
-            last_terminal = max(last_terminal, candidate.updated_at_ms)
+            last_terminal = max(last_terminal, terminal_at_ms)
 
         positions = self._connection.execute(
             """SELECT * FROM position_projections

@@ -5580,6 +5580,7 @@ class RobotBreakoutMonitor:
             else "APPROVED"
         )
         persisted = dict(new_state)
+        now_ms = self._now_ms()
         if (status == "EXPIRED" and self._account_id.value == "paper"
                 and record.status == "APPROVED"
                 and "wedge_monitoring" not in persisted):
@@ -5594,6 +5595,7 @@ class RobotBreakoutMonitor:
                 persisted["wedge_monitoring"] = {
                     "version": 1, "status": "PENDING",
                     "snapshot_sha256": record.snapshot_sha256,
+                    "terminal_at_ms": now_ms,
                 }
         try:
             self._store().save_robot_candidate_state(
@@ -5601,7 +5603,7 @@ class RobotBreakoutMonitor:
                 status=status,
                 robot_state=persisted,
                 expected_revision=record.state_revision,
-                updated_at_ms=self._now_ms(),
+                updated_at_ms=now_ms,
             )
         except ConcurrentUpdate:
             pass
