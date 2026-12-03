@@ -207,6 +207,56 @@ class RobotProtectionTests(unittest.TestCase):
                 existing_stop=Decimal("110.5"),
             )
 
+    def test_box_confirmed_fill_at_or_beyond_p4_keeps_valid_stop(self):
+        for direction, prices, stop, take, entries, invalid in (
+            ("LONG", ["94", "93.2", "92.4", "91.6"], "89.6", "99.2",
+             ("91.6", "91.5"), ("89.6", "89.5")),
+            ("SHORT", ["106", "106.8", "107.6", "108.4"], "110.4", "100.8",
+             ("108.4", "108.5"), ("110.4", "110.5")),
+        ):
+            snapshot = {
+                "pattern": "IKIGAI_BOX",
+                "identity": {"symbol": "TESTUSDT"},
+                "plan": {
+                    "direction": direction, "limit_prices": prices,
+                    "limit_quantities": ["2"] * 4,
+                    "take_price": take, "stop_price": stop,
+                },
+                "inputs": {
+                    "tick_size": "0.01", "entry_fee_rate": "0.00055",
+                    "target_fee_rate": "0.0002", "stop_fee_rate": "0.00055",
+                },
+            }
+            candidate = {"candidate_id": "box-fill", "status": "APPROVED",
+                         "signal_snapshot": snapshot}
+            for entry in entries:
+                for existing in (None, Decimal(stop)):
+                    with self.subTest(direction=direction, entry=entry, existing=existing):
+                        plan = build_box_stop_only_plan(
+                            candidate, {"direction": direction},
+                            average_entry=Decimal(entry),
+                            confirmed_position_quantity=Decimal("2"),
+                            existing_stop=existing,
+                        )
+                        self.assertEqual(plan.stop_price, Decimal(stop))
+                        self.assertEqual(plan.take_price, Decimal(take))
+                        self.assertGreaterEqual(plan.actual_fill_net_rr, Decimal("2"))
+            for entry in invalid:
+                for existing in (None, Decimal(stop)):
+                    with self.subTest(direction=direction, invalid=entry, existing=existing):
+                        with self.assertRaisesRegex(RobotProtectionError, "STOP/P4/entry"):
+                            build_box_stop_only_plan(
+                                candidate, {"direction": direction},
+                                average_entry=Decimal(entry),
+                                confirmed_position_quantity=Decimal("2"),
+                                existing_stop=existing,
+                            )
+            with self.assertRaisesRegex(RobotProtectionError, "STOP/P4/entry"):
+                box_stop_for_actual_entry(
+                    snapshot, average_entry=Decimal(prices[0]),
+                    existing_stop=Decimal(prices[-1]),
+                )
+
     def test_box_stop_terms_are_fixed_and_follow_confirmed_exposure(self):
         def snapshot(direction):
             prices = (("94", "93", "92", "91") if direction == "LONG"

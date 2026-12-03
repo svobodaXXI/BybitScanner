@@ -1153,6 +1153,124 @@ def post_fill_net_rr(
     return reward / risk
 
 
+@dataclass(frozen=True)
+class TriangleProtectionPreview:
+    """Price/cost estimate only; contains no execution request or authority."""
+
+    stop_price: Decimal
+    take_price: Decimal
+    net_rr: Decimal
+    min_net_rr: Decimal
+
+
+def triangle_latest_opposite_extreme(
+    signal_snapshot: Mapping[str, Any], direction: str,
+) -> Decimal:
+    """Last counted opposite-side native M5 touch, not a refit or a raw wick.
+
+    The frozen Scanner snapshot is the only source. Missing, future or
+    ambiguous counted touch provenance rejects the preview; an earlier
+    more distant extreme must not silently replace the latest confirmed one.
+    """
+    from robot_state_machine import TRIANGLE_PATTERN, triangle_targeting_context
+
+    try:
+        if (signal_snapshot.get("pattern") != TRIANGLE_PATTERN
+                or direction not in (DIRECTION_LONG, DIRECTION_SHORT)):
+            raise RobotProtectionError("Triangle structural direction unavailable")
+        geometry = signal_snapshot["geometry"]
+        current = geometry["current_index"]
+        if type(current) is not int or current < 0:
+            raise RobotProtectionError("Triangle native geometry index invalid")
+        # Reuse canonical handoff and convergence validation; the last M5
+        # constituent must be inside the frozen pattern.
+        triangle_targeting_context(signal_snapshot, geometry_index=current + 4)
+        side = "lower_touch_points" if direction == DIRECTION_LONG else "upper_touch_points"
+        points = geometry["touches"][side]
+        if not isinstance(points, (list, tuple)):
+            raise RobotProtectionError("Triangle counted touch evidence missing")
+        by_index = {}
+        for point in points:
+            if not isinstance(point, Mapping):
+                raise RobotProtectionError("Triangle touch evidence invalid")
+            if point.get("counted") is not True:
+                continue
+            index = point["index"]
+            price = _decimal(point["price"], "Triangle opposite touch price")
+            if type(index) is not int or not 0 <= index <= current:
+                raise RobotProtectionError("Triangle counted touch index invalid")
+            if index in by_index and by_index[index] != price:
+                raise RobotProtectionError("Triangle counted touch is ambiguous")
+            by_index[index] = price
+        if not by_index:
+            raise RobotProtectionError("Triangle counted opposite touch missing")
+        return by_index[max(by_index)]
+    except RobotProtectionError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError) as exc:
+        raise RobotProtectionError("Triangle frozen structural provenance invalid") from exc
+
+
+def _triangle_protection_preview(
+    signal_snapshot, direction, extreme, *, proposed_entry, quantity,
+    tick_size, estimated_entry_fee,
+) -> TriangleProtectionPreview:
+    reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
+    take = frozen_take_90(
+        direction, frozen_signal_reference_price=reference,
+        frozen_scanner_target_price=target,
+    )
+    stop = structural_stop(
+        direction, average_entry=proposed_entry,
+        structural_extreme=extreme, tick_size=tick_size,
+    )
+    rr = post_fill_net_rr(
+        direction, average_entry=proposed_entry, quantity=quantity,
+        entry_fee=estimated_entry_fee, stop_price=stop, take_price=take,
+    )
+    return TriangleProtectionPreview(stop, take, rr, max(MIN_ENTRY_RR, min_entry_rr()))
+
+
+def preview_triangle_impulse_protection(
+    signal_snapshot: Mapping[str, Any], direction: str, *,
+    proposed_entry: Decimal, quantity: Decimal, tick_size: Decimal,
+    estimated_entry_fee: Decimal,
+) -> TriangleProtectionPreview:
+    """Owner-approved pre-retest STOP; shared 1.5% cap, frozen 90% TAKE and RR.
+
+    Direction comes from the independently checked impulse receipt. No candle
+    trigger, admission, live source assertion, order or fill is created here.
+    """
+    extreme = triangle_latest_opposite_extreme(signal_snapshot, direction)
+    return _triangle_protection_preview(
+        signal_snapshot, direction, extreme, proposed_entry=proposed_entry,
+        quantity=quantity, tick_size=tick_size, estimated_entry_fee=estimated_entry_fee,
+    )
+
+
+def preview_triangle_retest_protection(
+    signal_snapshot: Mapping[str, Any], state: Mapping[str, Any], *,
+    proposed_entry: Decimal, quantity: Decimal, tick_size: Decimal,
+    estimated_entry_fee: Decimal,
+) -> TriangleProtectionPreview:
+    """Optional geometry preview when a confirmed retest is available.
+
+    Entry independently requires fresh L2/publicTrade evidence. This preview
+    neither imposes a mandatory retest nor replaces actual-fill risk checks.
+    """
+    from robot_state_machine import triangle_retest_context, RobotStateMachineError
+
+    try:
+        direction, extreme = triangle_retest_context(signal_snapshot, state)
+    except RobotStateMachineError as exc:
+        raise RobotProtectionError(str(exc)) from exc
+    return _triangle_protection_preview(
+        signal_snapshot, direction, _decimal(extreme, "Triangle retest extreme"),
+        proposed_entry=proposed_entry, quantity=quantity, tick_size=tick_size,
+        estimated_entry_fee=estimated_entry_fee,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BoxStopTerms:
     """Pure terms only; not an order, a fill proof, or execution approval."""
@@ -1254,13 +1372,15 @@ def box_stop_for_actual_entry(
         raise RobotProtectionError("actual Box entry is not on the loss side of frozen TAKE")
 
     current = frozen_stop if existing_stop is None else _decimal(existing_stop, "existing Box STOP")
+    # A confirmed LIMIT fill may improve to P4 or beyond it. The STOP
+    # must protect both the frozen grid boundary and the actual fill.
     if direction == DIRECTION_LONG:
-        if not current < p4 < entry:
+        if not (current < p4 and current < entry):
             raise RobotProtectionError("LONG Box STOP/P4/entry geometry is invalid")
         if existing_stop is not None and current < frozen_stop:
             raise RobotProtectionError("existing LONG Box STOP widens frozen risk")
     else:
-        if not current > p4 > entry:
+        if not (current > p4 and current > entry):
             raise RobotProtectionError("SHORT Box STOP/P4/entry geometry is invalid")
         if existing_stop is not None and current > frozen_stop:
             raise RobotProtectionError("existing SHORT Box STOP widens frozen risk")
@@ -1285,6 +1405,7 @@ def box_stop_for_actual_entry(
             stop > 0
             and stop % tick == 0
             and sign * (p4 - stop) > 0
+            and sign * (entry - stop) > 0
             and risk(stop) > 0
             and Decimal(2) * risk(stop) <= reward
         )
@@ -1504,6 +1625,7 @@ def build_l_shape_protection_plan(
     *,
     average_entry: Decimal,
     tick_size: Decimal | None = None,
+    existing_stop: Decimal | None = None,
 ) -> ProtectionPlan:
     """Build shared protection requests from immutable L-shape STOP/target terms.
 
@@ -1534,6 +1656,8 @@ def build_l_shape_protection_plan(
     except robot_l_shape.RobotLShapeError as exc:
         raise RobotProtectionError(str(exc)) from exc
     stop = limited_stop(direction, entry_price=entry, preferred_stop=preferred)
+    if existing_stop is not None:
+        stop = tighten_stop(direction, existing_stop=existing_stop, proposed_stop=stop)
     take = terms.target
     if direction == DIRECTION_LONG and not (stop < entry < take):
         raise RobotProtectionError("LONG L-shape protection geometry is invalid")

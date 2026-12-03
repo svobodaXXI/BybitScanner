@@ -52,7 +52,8 @@ from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
     restrict_recovered_strict_contacts, control_anchor_pair_allowed,
-    prefer_mandatory_control_contacts,
+    prefer_mandatory_control_contacts, build_control_outer_lines,
+    recover_non_strict_full_span, non_strict_full_span_pair_allowed,
 )
 
 from .ranking import (
@@ -501,6 +502,10 @@ def analyze_geometry(
     strict_upper, strict_lower = build_strict_wedge_support_lines(
         highs, lows, upper_candidates, lower_candidates, candles, current_index
     )
+    control_upper, control_lower = build_control_outer_lines(
+        highs, lows, upper_candidates, lower_candidates, strict_upper, strict_lower,
+        candles, current_index
+    )
     hull_upper, hull_lower = build_wedge_hull_support_lines(
         highs, lows, upper_candidates, lower_candidates, candles, current_index
     )
@@ -530,9 +535,11 @@ def analyze_geometry(
     if candles is not None:
         short_upper = build_short_extension_lines(highs, "high", current_index, candles)
         short_lower = build_short_extension_lines(lows, "low", current_index, candles)
-    upper_candidates = upper_candidates + short_upper + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
+    span_upper = recover_non_strict_full_span(short_upper, upper_candidates, "upper", candles, current_index)
+    span_lower = recover_non_strict_full_span(short_lower, lower_candidates, "lower", candles, current_index)
+    upper_candidates = upper_candidates + span_upper + short_upper + triangle_upper + strict_upper + control_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
 
-    lower_candidates = lower_candidates + short_lower + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
+    lower_candidates = lower_candidates + span_lower + short_lower + triangle_lower + strict_lower + control_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
 
     if (
         not upper_candidates
@@ -615,8 +622,29 @@ def analyze_geometry(
                         or not first_wave_extension_valid(ul, ll, pair_highs, pair_lows)):
                     continue
 
+            span_contact = next((c.get("wedge_full_span_contact")
+                                 for c in (upper_candidate, lower_candidate)
+                                 if isinstance(c, dict) and c.get("wedge_full_span_contact")), None)
+            if span_contact and (uses_recovery or not non_strict_full_span_pair_allowed(
+                    upper_candidate, lower_candidate, candles, current_index)):
+                continue
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
+            plateau_support = next((c.get("strict_wedge_plateau_span_support")
+                                    for c in (upper_candidate, lower_candidate)
+                                    if isinstance(c, dict) and c.get("strict_wedge_plateau_span_support") is not None), None)
+            if plateau_support is not None:
+                # A missing raw support is not permission to combine
+                # unrelated recovery paths or waive the impulse gate.
+                if uses_recovery or short_up or short_low or any(
+                    c.get("triangle_only") or c.get("wedge_hull_support")
+                    or c.get("strict_wedge_control_contact") is not None
+                    or c.get("strict_wedge_same_swing_contact") is not None
+                    for c in (upper_candidate, lower_candidate)
+                ) or not _recovered_impulse_valid(
+                    upper_candidate["line"], lower_candidate["line"], pair_highs, pair_lows
+                ):
+                    continue
             control_contact = next((c.get("strict_wedge_control_contact")
                                     for c in (upper_candidate, lower_candidate)
                                     if isinstance(c, dict) and c.get("strict_wedge_control_contact") is not None), None)
@@ -667,6 +695,10 @@ def analyze_geometry(
                 continue
             if control_contact is not None:
                 geometry.pair_metrics["strict_wedge_control_contact"] = control_contact
+                outer = next((c.get("strict_wedge_control_outer") for c in
+                              (upper_candidate, lower_candidate) if c.get("strict_wedge_control_outer")), None)
+                if outer:
+                    geometry.pair_metrics["strict_wedge_control_outer"] = outer
 
             # Carry the origin of the additional pair into cached/replayed
             # evaluations, so recovery cannot be reclassified as stale
@@ -824,6 +856,19 @@ def analyze_geometry(
             if control_contact is not None and (comparison_only or distant_apex
                     or not _is_candidate_fresh(geometry, freshness_predicate)):
                 continue
+
+            if span_contact:
+                if (comparison_only or distant_apex or mode_priority != 1
+                        or pair_metrics.get("strict_wick_exception_index") is not None
+                        or (pair_metrics.get("anchor_sequence") or {}).get("extended_first_wave")
+                        or not _is_candidate_fresh(geometry, freshness_predicate)):
+                    continue
+                pair_metrics["wedge_full_span_contact"] = span_contact
+            if plateau_support is not None:
+                if (comparison_only or distant_apex or mode_priority != 1
+                        or not _is_candidate_fresh(geometry, freshness_predicate)):
+                    continue
+                pair_metrics["strict_wedge_plateau_span_support"] = plateau_support
 
             (countertrend_comparisons if comparison_only else distant_apex_candidates
              if distant_apex else ranked_candidates).append(

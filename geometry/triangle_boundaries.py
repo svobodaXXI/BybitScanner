@@ -181,7 +181,7 @@ def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     return kept
 
 
-def local_alternation_pivots(candles, current_index):
+def local_alternation_pivots(candles, current_index, include_equal=False):
     """Q pivot lists from candles up to current_index (never beyond it)."""
 
     if candles is None or current_index is None:
@@ -193,7 +193,7 @@ def local_alternation_pivots(candles, current_index):
         frame,
         left=PIVOT_LEFT,
         right=PIVOT_RIGHT,
-        min_change=0
+        min_change=0, include_equal=include_equal
     )
 
     return (
@@ -223,12 +223,13 @@ def build_triangle_only_lines(
         return [], []
 
     local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    equal_highs, equal_lows = local_alternation_pivots(candles, current_index, include_equal=True)
 
     result = []
 
-    for side, points, local_points, existing in (
-        ("high", highs, local_highs, existing_upper),
-        ("low", lows, local_lows, existing_lower),
+    for side, points, local_points, equal_points, existing in (
+        ("high", highs, local_highs, equal_highs, existing_upper),
+        ("low", lows, local_lows, equal_lows, existing_lower),
     ):
         seen = {
             _line_key(candidate)
@@ -241,6 +242,20 @@ def build_triangle_only_lines(
             + build_candidate_lines(local_points)
             + _two_point_lines(local_points, side, current_index)
         )
+        # A newly confirmed equal-price pivot may provide the missing
+        # actual second contact, not merely extra confirmation of a
+        # different ray. Preserve the legacy candidate and swing context.
+        from pivots import confirmed_equal_extrema
+        equal_indices = {p["index"] for p in confirmed_equal_extrema(
+            candles[side].iloc[:current_index+1].to_numpy(dtype=float), side,
+            PIVOT_LEFT, PIVOT_RIGHT)}
+        for point in equal_points:
+            if point["index"] not in equal_indices:
+                continue
+            augmented = sorted([*local_points, point], key=lambda p:p["index"])
+            generated += [c for c in build_candidate_lines(augmented)
+                          + _two_point_lines(augmented, side, current_index)
+                          if c["second_index"] == point["index"]]
         for candidate in generated:
             key = _line_key(candidate)
             if key in seen or not _triangle_side_slope(candidate, side):

@@ -200,6 +200,11 @@ def evaluate_candidate_pair(
     hull_side = upper_candidate.get("wedge_hull_support") or lower_candidate.get("wedge_hull_support")
     if hull_side:
         pair_metrics["wedge_hull_support"] = hull_side
+        local_confirmation = next((c.get("wedge_hull_local_confirmation")
+                                   for c in (upper_candidate, lower_candidate)
+                                   if c.get("wedge_hull_local_confirmation") is not None), None)
+        if local_confirmation is not None:
+            pair_metrics["wedge_hull_local_confirmation"] = local_confirmation
 
     pre_pattern_impulse = (
         detect_pre_pattern_impulse(

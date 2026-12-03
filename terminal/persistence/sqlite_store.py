@@ -3386,9 +3386,16 @@ class SQLiteStore:
         order_id: OrderId, order_link_id: str, trading_account_id: TradingAccountId,
         symbol: Symbol, side: OrderSide, price: Decimal, quantity: Decimal,
         created_at_ms: int, robot_entry: bool = False,
+        admission_transaction: bool = False,
     ) -> tuple[PaperLimitOrderRecord, bool]:
         self._assert_owner()
-        with self._transaction():
+        if admission_transaction and (
+                not robot_entry or trading_account_id.value != "paper"
+                or not self.in_robot_admission_transaction()
+                or not self._connection.in_transaction):
+            raise PersistenceError("Robot PAPER entry requires active Admission transaction")
+        context = nullcontext() if admission_transaction else self._transaction()
+        with context:
             return self._create_paper_limit(
                 robot_entry=robot_entry,
                 client_action_id=client_action_id,
@@ -4978,6 +4985,7 @@ class SQLiteStore:
             # detail is UNKNOWN, never an inferred cause or raw error text.
             known = {
                 "CAMPAIGN_ORIGIN_MISSING", "CONFIRMATION_NOT_POST_CLOSE",
+                "LAST_ATTEMPT_TRADE_UNPROVEN", "LAST_TRADE_UNCLOSED",
                 "STOP_EXECUTION_UNPROVEN", "FROZEN_LINEAGE_UNPROVEN",
                 "CAMPAIGN_ATTEMPTS_EXHAUSTED", "PRIOR_EXIT_NOT_ELIGIBLE",
                 "PRIOR_TRADE_UNRESOLVED", "UNLINKED_TRADE_AFTER_CAMPAIGN",

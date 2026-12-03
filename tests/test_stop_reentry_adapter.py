@@ -10,7 +10,7 @@ import json
 import pytest
 
 from terminal.application.robot_reentry_adapter import (
-    proven_pattern_entry, automatic_reentry_proposal,
+    proven_pattern_entry, automatic_reentry_proposal, ReentryProposalRejected,
 )
 from terminal.domain.models import TradingAccountId, Symbol
 from terminal.persistence.sqlite_store import PersistenceError
@@ -200,6 +200,71 @@ def test_ordinary_wedge_and_box_do_not_forge_stop_or_confirmation_proof():
         snap = lshape()
         snap["pattern"] = name
         assert proven_pattern_entry(snap, now_ms=2_000_000) is None
+
+
+@pytest.mark.parametrize("prior, blocker", [
+    ("reserved", "LAST_ATTEMPT_TRADE_UNPROVEN"),
+    ("terminal_unfilled_unproven", "LAST_ATTEMPT_TRADE_UNPROVEN"),
+    ("open", "LAST_TRADE_UNCLOSED"),
+    ("closed", "CONFIRMATION_NOT_POST_CLOSE"),
+])
+def test_last_attempt_refusal_classifies_without_granting_new_budget(tmp_path, prior, blocker):
+    account = TradingAccountId("paper")
+    symbol = Symbol("LABUSDT")
+    with SQLiteStore.open(tmp_path / "attempt.sqlite3") as store:
+        state = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+        store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=state.version, updated_at_ms=2,
+        )
+        store.create_robot_candidate(
+            candidate_id="first", trading_account_id=account,
+            symbol=symbol, status="APPROVED",
+            signal_snapshot=lshape(breakout_ms=100_000),
+            approved_at_ms=200_000, updated_at_ms=200_000,
+        )
+        with store.robot_admission_transaction():
+            assert store.create_robot_reentry_campaign(
+                account=account, campaign_id="first-campaign",
+                first_candidate_id="first", frozen_thesis_sha256="f" * 64,
+                direction="LONG", original_risk_budget_usdt=Decimal("15"),
+                reserved_risk_usdt=Decimal("5"), reserved_at_ms=210_000,
+            )
+        if prior == "terminal_unfilled_unproven":
+            store.save_robot_candidate_state(
+                "first", status="INVALIDATED", robot_state={
+                    "execution": {"limit_order_id": "unproven-order"},
+                }, expected_revision=0, updated_at_ms=300_000,
+            )
+        if prior in ("open", "closed"):
+            store.create_robot_trade(
+                trade_id="first-trade", trading_account_id=account,
+                candidate_id="first", symbol=symbol, direction="LONG",
+                pattern="L-shape", source_timeframe="1", signal_time_ms=160_000,
+                entry_time_ms=220_000, entry_path="LIMIT", actual_wv=Decimal("1"),
+                average_entry=Decimal("100"), stop_price=Decimal("99"),
+                take_price=Decimal("110"), entry_quantity=Decimal("1"),
+                entry_position_version=1, created_at_ms=220_000,
+            )
+            if prior == "closed":
+                store.close_robot_trade(
+                    "first-trade", exit_time_ms=1_060_000, exit_price=Decimal("110"),
+                    exit_reason="TAKE", realized_pnl_usdt=Decimal("10"),
+                    realized_pnl_pct=Decimal("10"), fees_costs_usdt=Decimal("0.1"),
+                    updated_at_ms=1_060_000,
+                )
+        before = store.get_robot_candidate("first")
+        with pytest.raises(ReentryProposalRejected) as error, store.robot_admission_transaction():
+            automatic_reentry_proposal(
+                store, account, candidate_id="second", symbol=symbol,
+                snapshot=lshape(), now_ms=1_200_000,
+            )
+        assert error.value.reason_code == blocker
+        assert store.get_robot_candidate("first") == before
+        assert store.get_robot_candidate("second") is None
+        assert store._connection.execute(
+            "SELECT COUNT(*) FROM robot_reentry_attempts"
+        ).fetchone()[0] == 1
 
 
 def test_original_mirror_registers_new_campaign_without_any_risk_reset(prepared):
