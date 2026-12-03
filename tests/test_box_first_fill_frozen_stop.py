@@ -349,7 +349,9 @@ class BoxCatchupPrefillStopTests(unittest.TestCase):
                            bids=(PriceLevel(Price(bid), Quantity(D("1"))),),
                            asks=(PriceLevel(Price(ask), Quantity(D("1"))),))
 
-        for index, price in enumerate((stop, stop - sign * tick)):
+        # Include the spread boundary: entry price is strictly valid, but
+        # the opposite executable quote already triggers STOP on this event.
+        for index, price in enumerate((stop, stop - sign * tick, stop + sign * tick)):
             with self.subTest(direction=direction, price=price):
                 book = book_at(price)
                 self.runtime.process_robot_market_event(
@@ -363,7 +365,7 @@ class BoxCatchupPrefillStopTests(unittest.TestCase):
         # A price improvement between P4 and STOP is valid (#1584).
         # Exercise the actual common matcher with only the P4 slot selected;
         # the ordinary owner-event tests above cover protection finalization.
-        inside = stop + sign * tick
+        inside = stop + sign * 2 * tick
         p4_price = D(plan["limit_prices"][3])
         self.assertGreaterEqual(sign * (p4_price - inside), 0)
         book = book_at(inside)
@@ -374,6 +376,61 @@ class BoxCatchupPrefillStopTests(unittest.TestCase):
         fills = store.load_executions_for_order(ACCOUNT, p4.order_id)
         self.assertEqual(len(fills), 1)
         self.assertEqual(fills[0].price.value, inside)
+
+    def _assert_armed_stop_precedes_topup(self, direction):
+        HimsOwnerThreadFillTests.setUp(self, direction=direction)
+        store = self.runtime.store
+        symbol = self.source.symbol
+        plan = self.source.signal_snapshot["plan"]
+        tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+        long = direction == "LONG"
+        key = PositionKey(ACCOUNT, Category.LINEAR, symbol, 0)
+        p1 = D(plan["limit_prices"][0])
+
+        def event(bid, ask, qty, sequence):
+            return replace(_p1_book(),
+                           bids=(PriceLevel(Price(bid), Quantity(qty)),),
+                           asks=(PriceLevel(Price(ask), Quantity(qty)),),
+                           source_sequence=sequence, source_update_id=sequence)
+
+        initial = event(p1 - tick if long else p1,
+                        p1 if long else p1 + tick, D("1.17"), 1)
+        self.runtime.process_robot_market_event(
+            symbol.value, initial, event_id=f"{symbol.value}:entry",
+            received_at_ms=initial.received_at_ms,
+        )
+        trade = store.get_open_robot_trade_for_symbol(ACCOUNT, symbol)
+        self.assertIsNotNone(trade)
+        self.assertEqual(trade.entry_quantity, D("1.17"))
+        stop = store.get_protection_projection(key).stop_loss
+        self.assertIsNotNone(stop)
+        self.assertEqual(stop, trade.stop_price)
+        p4 = D(plan["limit_prices"][3])
+        self.assertTrue(stop + tick <= p4 if long else stop - tick >= p4)
+        entry_side = "Buy" if long else "Sell"
+        before = tuple(f for f in store.load_executions_for_symbol(ACCOUNT, symbol)
+                       if f.side.value == entry_side)
+        time.sleep(0.01)
+        crossed = event(stop if long else stop - tick,
+                        stop + tick if long else stop, D("5"), 2)
+        _, obligation = self.runtime.process_robot_market_event(
+            symbol.value, crossed, event_id=f"{symbol.value}:stop",
+            received_at_ms=crossed.received_at_ms,
+        )
+        after = tuple(f for f in store.load_executions_for_symbol(ACCOUNT, symbol)
+                      if f.side.value == entry_side)
+        self.assertEqual(after, before)
+        self.assertIsNotNone(obligation)
+        self.assertEqual((obligation.winning_leg, obligation.status), ("STOP", "RESOLVED"))
+        self.assertEqual(store.get_position_projection(key).side, PositionSide.FLAT)
+        closed = store.get_robot_trade(trade.trade_id)
+        self.assertEqual((closed.exit_reason, closed.entry_quantity), ("STOP", D("1.17")))
+
+    def test_long_armed_stop_precedes_marketable_topup(self):
+        self._assert_armed_stop_precedes_topup("LONG")
+
+    def test_short_armed_stop_precedes_marketable_topup(self):
+        self._assert_armed_stop_precedes_topup("SHORT")
 
     def test_long_catchup_never_fills_at_or_below_stop(self):
         self._assert_stop_boundary("LONG")
