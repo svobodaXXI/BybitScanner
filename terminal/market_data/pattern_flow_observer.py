@@ -36,7 +36,7 @@ from terminal.market_data.private_box_host_evidence import inspect_private_box_r
 from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.market_data.passive_box_replay import (
     BoxL200PrintJoin, BoxRecentPrintJoin, L200BookCursor,
-    RECENT_BOX_MAX_AGE_MS, join_box_l200_certified_prints,
+    RECENT_BOX_MAX_AGE_MS, RECENT_BOX_WINDOW_MS, join_box_l200_certified_prints,
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
@@ -50,6 +50,9 @@ LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://api.bybit.com"
 _PAPER = TradingAccountId("paper")
 MAX_CANDIDATES_PER_PASS = 1
+# One complete 20s recent window plus two existing 8s observer passes.
+# Rotation is scheduling only, not a shorter market-evidence requirement.
+NATIVE_PROBE_TURN_MS = RECENT_BOX_WINDOW_MS + 2 * 8_000
 BOX_ARCHIVE_SLOTS = 16
 BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
@@ -388,6 +391,7 @@ class PatternFlowObserver:
         )
         self._started = False
         self._flow_probe_symbol: str | None = None
+        self._native_probe_turn: tuple | None = None
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
         self._box_capture_path = box_capture_path
@@ -494,6 +498,21 @@ class PatternFlowObserver:
         if subscribe is None or release is None:
             return
         self._boundary_selected = None
+        native = not self._capture_only and any(callback is not None for callback in (
+            self._box_entry_callback, self._triangle_callback, self._wedge_callback,
+            self._l_shape_callback, self._mirror_callback))
+        now = self._clock()
+        if native:
+            # Never rotate the passive source during its original protected
+            # handoff. The matcher and owner still control its actual expiry.
+            with self._lock:
+                boundary_pin = self._boundary_entry_pin
+                box_pin = self._box_entry_pin
+            if ((boundary_pin is not None and
+                 now <= boundary_pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS)
+                    or (box_pin is not None and
+                        now <= box_pin[0].end_ms + RECENT_BOX_MAX_AGE_MS)):
+                return None
         allowed = {
             "Falling Wedge", "Rising Wedge", "L-shape", "MIRROR",
             "IKIGAI_BOX",
@@ -503,6 +522,7 @@ class PatternFlowObserver:
         # Prefer the exact canonical entry phase over earlier warm-up.
         chosen = None
         priority = None
+        ranked = []
         for record in candidates:
             if self._capture_only:
                 # Record only approved, still pre-breakout Wedges. Never
@@ -546,14 +566,41 @@ class PatternFlowObserver:
                 and phase == "WAITING_RETEST" else None
             )
             early = breakout_ms is not None and breakout_ms <= self._clock()
+            native_scope = native and bool(self._boundary_scope(record, now))
             score = (
                 -2 if _open_wedge_flow_scope(record)
                 else -1 if early
-                else 0 if triangle or existing_pattern_entry_scope(record) is not None else 1,
+                else 0 if triangle or native_scope or existing_pattern_entry_scope(record) is not None else 1,
                 str(record.candidate_id),
             )
+            if native:
+                ranked.append((score, record))
             if priority is None or score < priority:
                 chosen, priority = record, score
+        # Preserve OPEN Wedge fade and proven early-Wedge priority. At an
+        # approved equal-priority tier, the lexical first candidate must
+        # not monopolize the one shared passive lease indefinitely.
+        if native and chosen is not None and priority[0] >= 0:
+            tier = priority[0]
+            peers = sorted(
+                ((score[1], record.symbol.value, record) for score, record in ranked
+                 if score[0] == tier),
+                key=lambda item: item[:2],
+            )
+            previous = self._native_probe_turn
+            current = None
+            if previous is not None and previous[0] == tier:
+                current = next((item for item in peers if item[:2] == previous[1]), None)
+            if (current is not None and
+                    0 <= now - previous[2] < NATIVE_PROBE_TURN_MS):
+                chosen = current[2]
+            else:
+                after = previous[1] if previous is not None and previous[0] == tier else None
+                next_host = next((item for item in peers if after is None or item[:2] > after), peers[0])
+                chosen = next_host[2]
+                self._native_probe_turn = (tier, next_host[:2], now)
+        elif native:
+            self._native_probe_turn = None
         box_epoch = None
         # Existing Wedge/trading flow always wins. A Box may use only the
         # idle capture-only slot, and the original protected Box witness
