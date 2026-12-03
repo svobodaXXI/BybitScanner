@@ -1517,6 +1517,9 @@ class ObserverTests(unittest.TestCase):
     def test_l_shape_native_stop_retry_fills_and_protects_existing_campaign(self):
         self._native_boundary_entry(wedge=False, l_shape=True, stop_retry=True)
 
+    def test_wedge_native_stop_retry_fills_and_protects_existing_campaign(self):
+        self._native_boundary_entry(wedge=True, stop_retry=True)
+
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
@@ -1887,20 +1890,33 @@ class ObserverTests(unittest.TestCase):
                     first_id, first_order_id = record.candidate_id, order_id
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
                         first_id)).status, "CLOSED")
-                    observer.release_l_shape_entry_pin()
+                    if wedge:
+                        observer.release_wedge_entry_pin()
+                    else:
+                        observer.release_l_shape_entry_pin()
 
                     # A second independent synthetic native window, strictly
-                    # after a new frozen L-shape confirmation and Admission.
+                    # after a new frozen pattern confirmation and Admission.
+                    # Wedge's M5 geometry anchor must itself postdate the STOP.
+                    retry_shift = 600_000 if wedge else 120_000
                     raw2, detached, _, recent2, window2, now2 = L200WindowTests().recent_fixture(
-                        day_offset=offset + 120_000)
+                        day_offset=offset + retry_shift)
                     frames = deepcopy(detached["book_frames"])
                     frames[-3][1]["data"]["b"] = [["101.5", "10"]]
                     detached = {**detached, "book_frames": frames}
                     ctx = _Context(detached["tape"])
                     snapshot2 = deepcopy(snapshot)
-                    snapshot2["l_shape"]["breakout_time_ms"] = (
-                        raw2.approved_at_ms // 60_000 - 1) * 60_000
-                    state2, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot2})
+                    if wedge:
+                        snapshot2["scanner_source_candle_time_ms"] = source_ms + retry_shift
+                        snapshot2["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
+                            geometry_index=100, source_candle_time_ms=source_ms + retry_shift,
+                            timeframe="1")
+                        state2, _ = initialize_state({"status": "APPROVED", "timeframe": "1",
+                                                      "signal_snapshot": snapshot2})
+                    else:
+                        snapshot2["l_shape"]["breakout_time_ms"] = (
+                            raw2.approved_at_ms // 60_000 - 1) * 60_000
+                        state2, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot2})
                     clock[0] = raw2.approved_at_ms
                     from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
                     from terminal.application.robot_admission import _reserve_reentry_with_canonical_candidate
@@ -1908,7 +1924,8 @@ class ObserverTests(unittest.TestCase):
                         store = owner.store
                         with store.robot_admission_transaction():
                             row, created = store.create_robot_candidate(
-                                candidate_id="native-lshape-retry", trading_account_id=account,
+                                candidate_id="native-wedge-retry" if wedge else "native-lshape-retry",
+                                trading_account_id=account,
                                 symbol=symbol, status="APPROVED", signal_snapshot=snapshot2,
                                 approved_at_ms=clock[0], updated_at_ms=clock[0])
                             self.assertTrue(created)
@@ -1936,11 +1953,12 @@ class ObserverTests(unittest.TestCase):
                     self.assertLess(record.updated_at_ms, window2[0])
                     self.assertEqual(observer.once(), 0)
                     self.assertTrue(observer.recent_once())
-                    self.assertTrue(observer.pin_l_shape_recent_for_entry(record))
+                    self.assertTrue(pin(record))
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native STOP retry refused after verified wave")
-                    self.assertEqual(committed.robot_state["phase"], "L_SHAPE_IMPULSE_ENTRY")
-                    intent = committed.robot_state["execution"]["l_shape_impulse_intent"]
+                    self.assertEqual(committed.robot_state["phase"],
+                                     "WEDGE_IMPULSE_ENTRY" if wedge else "L_SHAPE_IMPULSE_ENTRY")
+                    intent = committed.robot_state["execution"][intent_key]
                     self.assertLessEqual(Decimal(intent["reserved_loss"]), retry_risk)
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
                         account, record.candidate_id)), retry_risk)

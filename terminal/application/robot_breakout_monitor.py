@@ -456,13 +456,13 @@ class RobotBreakoutMonitor:
             return True
         if not self._wedge_native_first_entry:
             return False
-        # Existing separately admitted STOP-reentries keep their current owner
-        # policy. Missing first reservation never permits a legacy fallback.
-        attempt = self._store().get_robot_reentry_attempt_index(self._account_id, record.candidate_id)
-        return attempt is None or attempt == 1
+        # Every unowned Wedge attempt under the native binding requires its
+        # own current boundary wave. A STOP reservation is not a candle-entry
+        # permit. Previously owned execution stays with its original owner.
+        return True
 
     def _advance_wedge_first_targeting(self, record) -> bool:
-        """No closed candle may authorize a new first-attempt Wedge order."""
+        """No closed candle may authorize a new native Wedge order."""
         state = record.robot_state
         execution = state.get("execution") or {}
         if not isinstance(execution, Mapping):

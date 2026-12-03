@@ -293,11 +293,11 @@ def automatic_reentry_proposal(
         snapshot=snapshot, evidence=evidence, now_ms=now_ms)
 
 
-def read_reserved_l_shape_stop_retry(
+def read_reserved_native_stop_retry(
     store: SQLiteStore, account: TradingAccountId, *, record,
     flow_start_ms: int, flow_end_ms: int, now_ms: int,
 ) -> Decimal | None:
-    """Re-attest a previously admitted L-shape STOP retry, without reserving again.
+    """Re-attest a previously admitted native fixed-direction STOP retry, without reserving again.
 
     Only the original campaign's canonical closed STOP proof and remaining
     budget count. A new pattern plus a later complete native flow window may
@@ -308,7 +308,8 @@ def read_reserved_l_shape_stop_retry(
         raise PersistenceError("native retry requires Robot admission transaction")
     try:
         if (account.value != "paper" or record.trading_account_id != account
-                or record.status != "APPROVED" or record.signal_snapshot.get("pattern") != "L-shape"
+                or record.status != "APPROVED"
+                or record.signal_snapshot.get("pattern") not in ("L-shape", "Falling Wedge", "Rising Wedge")
                 or store.get_robot_candidate(record.candidate_id) != record
                 or any(type(stamp) is not int for stamp in (
                     flow_start_ms, flow_end_ms, now_ms, record.approved_at_ms, record.updated_at_ms))):
