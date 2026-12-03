@@ -4340,6 +4340,14 @@ class RobotBreakoutMonitor:
             execution["entry_rr_filter"] = dict(details)
         new_state = dict(record.robot_state)
         new_state["execution"] = execution
+        if reason == "WEDGE_IMPULSE_APEX_REACHED":
+            # Native first-entry retirement is a time expiry, not a broken
+            # thesis. Preserve the existing no-entry audit and last closed
+            # cursor; the forming-slot clock is not closed-candle evidence.
+            new_state["phase"] = robot_state_machine.PHASE_EXPIRED_AT_APEX
+            new_state["last_event"] = robot_state_machine.EVENT_EXPIRED_AT_APEX
+            self._persist_state(record, new_state)
+            return
         try:
             self._store().save_robot_candidate_state(
                 record.candidate_id,

@@ -3103,6 +3103,66 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             "geometry_index": index, "closed": True, "timeframe": "1",
         }
 
+    def test_x2_native_first_entry_apex_expiry_retains_source_and_no_entry_audit(self):
+        self.monitor._wedge_native_first_entry = True
+        snapshot = _snapshot(apex_index=104)
+        snapshot["scanner_source_timeframe"] = "1"
+        snapshot["geometry"]["start_index"] = 90
+        self.store.create_robot_candidate(
+            candidate_id="native-x2", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=snapshot, approved_at_ms=1, updated_at_ms=1,
+        )
+        self.monitor.tick()
+        before = self.store.get_robot_candidate("native-x2")
+        self.assertEqual(before.robot_state["phase"], robot_state_machine.PHASE_WAITING_BREAKOUT)
+        self.clock.value = T0_MS + 4 * 60_000
+        self.monitor.tick()
+        expired = self.store.get_robot_candidate("native-x2")
+        self.assertEqual(expired.status, "EXPIRED")
+        self.assertEqual(expired.robot_state["phase"], robot_state_machine.PHASE_EXPIRED_AT_APEX)
+        self.assertEqual(expired.robot_state["geometry_cursor"], before.robot_state["geometry_cursor"])
+        self.assertEqual(expired.robot_state["execution"]["stopped_without_entry_reason"],
+                         "WEDGE_IMPULSE_APEX_REACHED")
+        self.assertEqual(expired.robot_state["wedge_monitoring"]["status"], "PENDING")
+        self.assertEqual(expired.robot_state["wedge_monitoring"]["snapshot_sha256"],
+                         before.snapshot_sha256)
+        self.monitor._get_wedge_observation_candles = Mock(return_value=tuple(
+            self._x2_observation_bar(i) for i in range(101, 105)
+        ))
+        self.assertTrue(self.monitor._observe_one_expired_wedge())
+        observed = self.store.get_robot_candidate("native-x2")
+        self.assertEqual(observed.status, "EXPIRED")
+        self.assertEqual(observed.robot_state["execution"], expired.robot_state["execution"])
+        self.assertEqual(observed.robot_state["wedge_monitoring"]["last_proven_index"], 104)
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.executor.market_calls, [])
+        self.assertEqual(self.executor.protection_calls, [])
+
+    def test_x2_native_first_entry_stop_is_not_apex_observation(self):
+        self.monitor._wedge_native_first_entry = True
+        snapshot = _snapshot(apex_index=104)
+        snapshot["scanner_source_timeframe"] = "1"
+        snapshot["geometry"]["start_index"] = 90
+        self.store.create_robot_candidate(
+            candidate_id="stopped-native", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=snapshot, approved_at_ms=1, updated_at_ms=1,
+        )
+        self.monitor.tick()
+        before = self.store.get_robot_candidate("stopped-native")
+        self.clock.value = T0_MS + 4 * 60_000
+        with patch.object(self.monitor, "_read_admission_gate", return_value=(False, True)):
+            self.assertTrue(self.monitor._advance_wedge_first_targeting(before))
+        stopped = self.store.get_robot_candidate("stopped-native")
+        self.assertEqual(stopped.status, "INVALIDATED")
+        self.assertEqual(stopped.robot_state["execution"]["stopped_without_entry_reason"],
+                         "ROBOT_STOPPED before Wedge impulse")
+        self.assertNotIn("wedge_monitoring", stopped.robot_state)
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.executor.market_calls, [])
+        self.assertEqual(self.executor.protection_calls, [])
+
     def test_x2_default_public_source_reuses_canonical_closed_candle_loader(self):
         import sys
         import pandas as pd
