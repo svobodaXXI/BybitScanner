@@ -129,12 +129,15 @@ def proven_pattern_entry(
             return None
         stamp = cursor.get("source_candle_time_ms")
         index = cursor.get("geometry_index")
+        source_interval_ms = int(source_tf) * 60_000
         if (cursor.get("version") != CURSOR_VERSION or cursor.get("timeframe") != "1"
-                or type(stamp) is not int or stamp <= 0 or stamp % 60_000 != 0
+                or type(stamp) is not int or stamp <= 0 or stamp % source_interval_ms != 0
                 or type(index) is not int or index < 0
                 or geometry.get("current_index") != index):
             return None
-        confirmation = stamp + 60_000
+        # The M1 projection is anchored at the opening of the native
+        # Scanner candle. It does not shorten that candle's confirmation.
+        confirmation = stamp + source_interval_ms
         if confirmation > now_ms:
             return None
         try:
