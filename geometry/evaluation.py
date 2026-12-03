@@ -27,8 +27,50 @@ from .model import GeometryModel
 from .pair_metrics import calculate_pair_metrics
 from .envelope_metrics import (
     calculate_envelope_metrics, evaluate_strict_wedge_wicks, is_isolated_strict_wick,
+    line_value, outside_percent,
 )
+from .candidate import DEFAULT_TOLERANCE_PERCENT
 from .pre_pattern import detect_pre_pattern_impulse
+
+def _triangle_outer_extreme_crossed(line, points, side, candles, end_index, current_index):
+    """A later confirmed outer swing may not escape the initial triangle.
+
+    Only an actual same-side structural pivot after the first anchor,
+    beyond the first anchor AND outside the existing pivot tolerance,
+    within the supported formation, is a construction disqualifier.
+    Small excursions, post-END breakouts and candle-free replay are not
+    reclassified by this check.
+    """
+    if candles is None or current_index is None or end_index is None:
+        return False
+    first = line.get("anchor_price")
+    anchor = line.get("anchor_index")
+    if first is None or anchor is None:
+        return False
+    from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
+
+    column, sign = ("high", 1) if side == "upper" else ("low", -1)
+    if column not in candles.columns:
+        return False
+    for p in points or ():
+        i, price = p.get("index"), p.get("price")
+        if (i is None or price is None or not anchor < i <= end_index
+                or i < PIVOT_LEFT
+                or i + PIVOT_RIGHT > min(current_index, len(candles)-1)
+                or sign*(float(price)-float(first)) <= 0):
+            continue
+        deviation = outside_percent(price, line_value(line, i), side)
+        if deviation is None or deviation <= DEFAULT_TOLERANCE_PERCENT:
+            continue
+        if float(candles[column].iloc[i]) != float(price):
+            continue
+        # The source window must independently confirm the supplied pivot.
+        neighborhood = candles[column].iloc[i-PIVOT_LEFT:i+PIVOT_RIGHT+1]
+        if all(sign*(float(price)-float(value)) > 0
+               for j, value in enumerate(neighborhood, i-PIVOT_LEFT) if j != i):
+            return True
+    return False
+
 
 def evaluate_candidate_pair(
     upper_candidate,
@@ -101,7 +143,8 @@ def evaluate_candidate_pair(
     # Strict containment is a construction condition, not a ranking penalty.
     # One independently supported, body-contained wick is a lower-quality
     # exception. No tolerance for multiple crossings or a structural contact.
-    # Falling = upper strict, rising = lower strict. Triangle stays unchanged.
+    # Falling = upper strict, rising = lower strict. The separate triangle
+    # structural outer-extreme check uses the ordinary pivot tolerance.
     strict_side = None
     strict_wick_exception_index = None
     upper_slope = upper_line.get("slope", 0)
@@ -110,6 +153,12 @@ def evaluate_candidate_pair(
         strict_side = "lower"
     elif upper_slope < 0 and lower_slope < 0:
         strict_side = "upper"
+
+    triangle_outer_crossed = upper_slope < 0 < lower_slope and (
+            _triangle_outer_extreme_crossed(
+                upper_line, highs, "upper", candles, end_index, current_index)
+            or _triangle_outer_extreme_crossed(
+                lower_line, lows, "lower", candles, end_index, current_index))
 
     if strict_side is not None and candles is not None:
         strict_line = upper_line if strict_side == "upper" else lower_line
@@ -190,6 +239,11 @@ def evaluate_candidate_pair(
 
     if pair_metrics is None:
         return None
+
+    # Preserve geometry only as evidence for an independently valid
+    # replacement. The engine routes this pair out of admission.
+    if triangle_outer_crossed:
+        pair_metrics["triangle_outer_extreme_crossed"] = True
 
     if upper_candidate.get("triangle_closed_wick") and lower_candidate.get("triangle_closed_wick"):
         pair_metrics["triangle_closed_wick"] = True

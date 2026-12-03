@@ -573,7 +573,7 @@ def wedge_hull_pair_allowed(upper, lower, highs, lows, candles, current_index):
             and evaluate_strict_wedge_wicks(ll, candles, "lower", end, current_index) == [])
 
 
-def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
+def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=(), rejected_triangles=()):
     """Replace only a proven defective competing boundary of the same episode.
 
     A recovered hull must share both strict contacts, the other second
@@ -640,7 +640,8 @@ def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
             other_key = (other["anchor_index"], other["anchor_price"])
             strict_key = tuple(strict[k] for k in (
                 "anchor_index", "anchor_price", "second_index", "second_price"))
-            for j, old in enumerate(candidates):
+            witnesses = list(enumerate(candidates)) + [(None, old) for old in rejected_triangles]
+            for j, old in witnesses:
                 og = old["geometry"]
                 opm = og.pair_metrics
                 os = opm.get("anchor_sequence") or {}
@@ -664,7 +665,8 @@ def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
                         and other["second_index"] in breaches
                         and float(candles[col].iloc[other["second_index"]]) == other["second_price"]):
                     drop.discard(i)
-                    drop.add(j)
+                    if j is not None:
+                        drop.add(j)
         if recovered is not None:
             continue
         if (seq.get("primary_anchor") != strict.get("anchor_index")
