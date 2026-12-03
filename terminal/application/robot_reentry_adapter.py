@@ -293,6 +293,83 @@ def automatic_reentry_proposal(
         snapshot=snapshot, evidence=evidence, now_ms=now_ms)
 
 
+def read_reserved_l_shape_stop_retry(
+    store: SQLiteStore, account: TradingAccountId, *, record,
+    flow_start_ms: int, flow_end_ms: int, now_ms: int,
+) -> Decimal | None:
+    """Re-attest a previously admitted L-shape STOP retry, without reserving again.
+
+    Only the original campaign's canonical closed STOP proof and remaining
+    budget count. A new pattern plus a later complete native flow window may
+    time the existing attempt; neither can mint a replacement campaign.
+    Called solely inside the existing serialized Admission transaction.
+    """
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("native retry requires Robot admission transaction")
+    try:
+        if (account.value != "paper" or record.trading_account_id != account
+                or record.status != "APPROVED" or record.signal_snapshot.get("pattern") != "L-shape"
+                or store.get_robot_candidate(record.candidate_id) != record
+                or any(type(stamp) is not int for stamp in (
+                    flow_start_ms, flow_end_ms, now_ms, record.approved_at_ms, record.updated_at_ms))):
+            return None
+        evidence = proven_pattern_entry(record.signal_snapshot, now_ms=now_ms)
+        if (evidence is None or evidence.direction != record.robot_state.get("direction")
+                or not evidence.confirmed_at_ms <= record.approved_at_ms <= record.updated_at_ms
+                       < flow_start_ms < flow_end_ms <= now_ms):
+            return None
+        attempt = store._connection.execute(
+            """SELECT * FROM robot_reentry_attempts
+               WHERE trading_account_id=? AND candidate_id=?""",
+            (account.value, record.candidate_id),
+        ).fetchone()
+        if (attempt is None or attempt["attempt_index"] not in (2, 3)
+                or not attempt["previous_stop_exec_id"]
+                or not evidence.confirmed_at_ms <= attempt["reserved_at_ms"] < flow_start_ms):
+            return None
+        campaign = store._connection.execute(
+            """SELECT * FROM robot_reentry_campaigns
+               WHERE trading_account_id=? AND campaign_id=?""",
+            (account.value, attempt["campaign_id"]),
+        ).fetchone()
+        if (campaign is None or campaign["symbol"] != record.symbol.value
+                or campaign["direction"] != evidence.direction):
+            return None
+        rows = store._connection.execute(
+            """SELECT * FROM robot_reentry_attempts
+               WHERE trading_account_id=? AND campaign_id=? ORDER BY attempt_index""",
+            (account.value, attempt["campaign_id"]),
+        ).fetchall()
+        if (len(rows) != attempt["attempt_index"]
+                or any(row["attempt_index"] != i + 1 for i, row in enumerate(rows))
+                or rows[-1]["candidate_id"] != record.candidate_id):
+            return None
+        # Reuse the canonical settled financial/STOP evidence validator used
+        # by reserve_robot_stop_reentry. No alternate risk or exit policy.
+        spent, exit_ms, stop_exec, contains_catapult = (
+            store._prove_closed_reentry_campaign_spend(account, campaign, rows[:-1]))
+        if (contains_catapult or exit_ms is None or stop_exec != attempt["previous_stop_exec_id"]
+                or not exit_ms < evidence.confirmed_at_ms < flow_start_ms):
+            return None
+        parent = store.get_robot_candidate(rows[-2]["candidate_id"])
+        if (parent is None or parent.trading_account_id != account or parent.symbol != record.symbol
+                or not verified_same_thesis(
+                    previous_candidate_id=parent.candidate_id,
+                    previous_snapshot_sha256=parent.snapshot_sha256,
+                    previous_snapshot=parent.signal_snapshot,
+                    new_snapshot=record.signal_snapshot,
+                    direction=evidence.direction)):
+            return None
+        risk = store.get_robot_reentry_attempt_risk(account, record.candidate_id)
+        budget = Decimal(campaign["original_risk_budget_usdt"])
+        if (risk is None or not budget.is_finite() or not 0 < risk <= budget
+                or spent + risk > budget):
+            return None
+        return risk
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, PersistenceError):
+        return None
+
+
 def triangle_first_impulse_campaign_proposal(
     store: SQLiteStore, account: TradingAccountId, *, record, receipt, intent,
     ready_version: int, now_ms: int,

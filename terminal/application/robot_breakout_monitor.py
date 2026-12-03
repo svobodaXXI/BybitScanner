@@ -413,11 +413,12 @@ class RobotBreakoutMonitor:
                 or self._account_id.value != "paper"
                 or record.signal_snapshot.get("pattern") != "L-shape"):
             return False
-        attempt = self._store().get_robot_reentry_attempt_index(self._account_id, record.candidate_id)
-        return attempt is None or attempt == 1
+        # Every unowned L-shape attempt under this binding needs a fresh
+        # native wave. An admitted STOP retry is not a candle-entry permit.
+        return True
 
     def _advance_l_shape_first_targeting(self, record) -> bool:
-        """A candle may retire a setup, never authorize its first LIMIT."""
+        """A candle may retire a setup, never authorize a native L-shape LIMIT."""
         state = record.robot_state
         phase = state.get("phase")
         if phase == robot_l_shape.PHASE_INVALIDATED:

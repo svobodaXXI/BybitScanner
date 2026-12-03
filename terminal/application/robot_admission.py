@@ -220,7 +220,7 @@ def read_l_shape_impulse_reservation(
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
     max_book_age_ms=1000,
 ):
-    """Reuse the original L-shape first-attempt risk, never create a new campaign."""
+    """Reuse the exact admitted L-shape attempt, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
@@ -273,13 +273,16 @@ def _read_fixed_direction_impulse_reservation(
             or record.robot_state.get("phase") != phase
             or record.robot_state.get("execution") not in (None, {})
             or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
-            or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id) != 1
             or not store.prove_approved_candidate_never_traded(record)):
+        return None
+    attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
+    retry = l_shape and attempt in (2, 3)
+    if attempt != 1 and not retry:
         return None
     key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
     if (store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol)
             or store.get_protection_projection(key) is not None
-            or store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id)):
+            or (not retry and store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id))):
         return None
     if l_shape or mirror:
         if any(other.candidate_id != candidate_id for other in
@@ -288,6 +291,8 @@ def _read_fixed_direction_impulse_reservation(
         position = store.get_position_projection(key)
         if (position is not None and (position.side is not PositionSide.FLAT
                                      or position.quantity.value != 0)):
+            return None
+        if retry and (position is None or position.sync_state != "synced"):
             return None
         if any(item.symbol == record.symbol for item in
                store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID)):
@@ -305,6 +310,12 @@ def _read_fixed_direction_impulse_reservation(
                 or coverage_ready(record.symbol.value) is not True
                 or clock_ms() > intent["expires_at_ms"]):
             return None
+        if retry:
+            from terminal.application.robot_reentry_adapter import read_reserved_l_shape_stop_retry
+            if read_reserved_l_shape_stop_retry(
+                    store, PAPER_ACCOUNT_ID, record=record, flow_start_ms=intent["flow_start_ms"],
+                    flow_end_ms=intent["flow_end_ms"], now_ms=clock_ms()) != risk:
+                return None
         if "entry_capital_stage" in record.robot_state:
             from terminal.application.robot_portfolio import entry_capital_available
             if not entry_capital_available(store, PAPER_ACCOUNT_ID,

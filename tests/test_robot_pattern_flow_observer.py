@@ -1514,8 +1514,11 @@ class ObserverTests(unittest.TestCase):
     def test_mirror_native_target_before_fill_cannot_revive_order(self):
         self._native_boundary_entry(wedge=False, mirror=True, target_before_fill=True)
 
+    def test_l_shape_native_stop_retry_fills_and_protects_existing_campaign(self):
+        self._native_boundary_entry(wedge=False, l_shape=True, stop_retry=True)
+
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
-                               mirror=False, target_before_fill=False):
+                               mirror=False, target_before_fill=False, stop_retry=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1717,7 +1720,7 @@ class ObserverTests(unittest.TestCase):
                                 account=account, campaign_id="native-first-campaign",
                                 first_candidate_id=record.candidate_id,
                                 frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
-                                direction="LONG", original_risk_budget_usdt=risk,
+                                direction="LONG", original_risk_budget_usdt=risk * 3 if stop_retry else risk,
                                 reserved_risk_usdt=risk, reserved_at_ms=raw.approved_at_ms)
                     if not defer_wedge:
                         runtime.call(lambda owner: reserve(owner, Decimal("10")))
@@ -1874,6 +1877,93 @@ class ObserverTests(unittest.TestCase):
                                  {symbol.value: "EXPOSURE"})
                 self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
                     record.candidate_id)).status, "OPEN")
+                if stop_retry:
+                    # Actual first-attempt protected STOP, not inserted history.
+                    stop = protection.stop_loss
+                    event("native-first-stop", str(stop - instrument.tick_size), str(stop))
+                    stopped = runtime.call(lambda owner: owner.store.get_robot_trade(trade.trade_id))
+                    self.assertEqual(stopped.exit_reason, "STOP")
+                    self.assertIsNotNone(stopped.exit_time_ms)
+                    first_id, first_order_id = record.candidate_id, order_id
+                    self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                        first_id)).status, "CLOSED")
+                    observer.release_l_shape_entry_pin()
+
+                    # A second independent synthetic native window, strictly
+                    # after a new frozen L-shape confirmation and Admission.
+                    raw2, detached, _, recent2, window2, now2 = L200WindowTests().recent_fixture(
+                        day_offset=offset + 120_000)
+                    frames = deepcopy(detached["book_frames"])
+                    frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+                    detached = {**detached, "book_frames": frames}
+                    ctx = _Context(detached["tape"])
+                    snapshot2 = deepcopy(snapshot)
+                    snapshot2["l_shape"]["breakout_time_ms"] = (
+                        raw2.approved_at_ms // 60_000 - 1) * 60_000
+                    state2, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot2})
+                    clock[0] = raw2.approved_at_ms
+                    from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
+                    from terminal.application.robot_admission import _reserve_reentry_with_canonical_candidate
+                    def admit_retry(owner):
+                        store = owner.store
+                        with store.robot_admission_transaction():
+                            row, created = store.create_robot_candidate(
+                                candidate_id="native-lshape-retry", trading_account_id=account,
+                                symbol=symbol, status="APPROVED", signal_snapshot=snapshot2,
+                                approved_at_ms=clock[0], updated_at_ms=clock[0])
+                            self.assertTrue(created)
+                            row = store.save_robot_candidate_state(
+                                row.candidate_id, status="APPROVED", robot_state=state2,
+                                expected_revision=row.state_revision, updated_at_ms=clock[0])
+                            proposal = automatic_reentry_proposal(
+                                store, account, candidate_id=row.candidate_id, symbol=symbol,
+                                snapshot=snapshot2, now_ms=clock[0])
+                            self.assertIsNotNone(proposal)
+                            self.assertEqual(proposal.campaign_id, "native-first-campaign")
+                            self.assertTrue(proposal.previous_stop_exec_id)
+                            self.assertGreater(proposal.confirmed_at_ms, stopped.exit_time_ms)
+                            _reserve_reentry_with_canonical_candidate(store, row, proposal, now=clock[0])
+                            return row, proposal.reserved_risk_usdt
+                    record, retry_risk = runtime.call(admit_retry)
+                    runtime.call(verify_no_candle_entry)
+                    self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)), 2)
+                    # No valid recent evidence yet, no retry order.
+                    self.assertIsNone(runtime.call(commit))
+                    observer._rest = _REST(recent2, None, None)
+                    clock[0] = now2
+                    current_book[0] = book("101.5", "102")
+                    self.assertLess(record.updated_at_ms, window2[0])
+                    self.assertEqual(observer.once(), 0)
+                    self.assertTrue(observer.recent_once())
+                    self.assertTrue(observer.pin_l_shape_recent_for_entry(record))
+                    committed = runtime.call(commit)
+                    self.assertIsNotNone(committed, "native STOP retry refused after verified wave")
+                    self.assertEqual(committed.robot_state["phase"], "L_SHAPE_IMPULSE_ENTRY")
+                    intent = committed.robot_state["execution"]["l_shape_impulse_intent"]
+                    self.assertLessEqual(Decimal(intent["reserved_loss"]), retry_risk)
+                    self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
+                        account, record.candidate_id)), retry_risk)
+                    self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)), 2)
+                    order_id = committed.robot_state["execution"]["limit_order_id"]
+                    self.assertNotEqual(order_id, first_order_id)
+                    self.assertIsNone(runtime.call(commit))
+                    self.assertTrue(source_current(committed, ready_version=started.version))
+                    event("native-retry-fill", "101.5", "102")
+                    trade = runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(account, symbol))
+                    self.assertIsNotNone(trade)
+                    self.assertEqual(trade.candidate_id, record.candidate_id)
+                    self.assertEqual(trade.entry_path, "LIMIT")
+                    protection = runtime.call(lambda owner: owner.store.get_protection_projection(key))
+                    self.assertIsNotNone(protection)
+                    self.assertEqual(protection.status, "confirmed_active")
+                    self.assertIsNone(protection.pending_command_id)
+                    self.assertLess(protection.stop_loss, trade.average_entry)
+                    self.assertGreater(protection.take_profit, trade.average_entry)
+                    # Both attempts must remain in the original campaign.
+                    self.assertEqual(len(runtime.call(lambda owner: owner.store.load_robot_reentry_campaign_trades(
+                        account, record.candidate_id))), 2)
                 # The same ordered production protection path executes the TAKE.
                 take = protection.take_profit
                 event("triangle-take", str(take + instrument.tick_size),
