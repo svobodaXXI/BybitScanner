@@ -1009,6 +1009,10 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
                      patch.object(engine,"_preserve_corrective_episode",traced_preserve), \
                      patch.object(engine,"prefer_recovered_wedge_hulls",traced_prefer):
                     winner=engine.analyze_geometry(h,l,k,p,_freshness_predicate)
+                if (symbol == "VANA" and k >= 190) or (symbol == "ARC" and k >= 197):
+                    self.assertIsNotNone(winner, (symbol, k))
+                    self.assertEqual(line_ids(winner.upper_line,winner.lower_line),target,(symbol,k))
+                    self.assertEqual(winner.pair_metrics["anchor_sequence"]["family"],"triangle")
                 print("OWNER_TRIANGLE_NATIVE_TRACE",json.dumps(dict(
                     symbol=symbol,decision=k,target=target,trace=native_trace),
                     default=str,sort_keys=True))
