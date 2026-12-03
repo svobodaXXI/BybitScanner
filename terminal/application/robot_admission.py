@@ -228,17 +228,35 @@ def read_l_shape_impulse_reservation(
         clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=True)
 
 
+def read_mirror_impulse_reservation(
+    store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
+    max_book_age_ms=1000,
+):
+    """Reuse the already admitted first attempt; MIRROR campaign gate is separate."""
+    return _read_fixed_direction_impulse_reservation(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=False, mirror=True)
+
+
 def _read_fixed_direction_impulse_reservation(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms, l_shape,
+    max_book_age_ms, l_shape, mirror=False,
 ):
     from robot_entry_limit import (
         freeze_wedge_impulse_intent, freeze_l_shape_impulse_intent, RobotEntryLimitError,
+        freeze_mirror_impulse_intent,
     )
-    patterns = ("L-shape",) if l_shape else ("Falling Wedge", "Rising Wedge")
-    phase = robot_l_shape.PHASE_WAITING_RETEST if l_shape else "WAITING_BREAKOUT"
-    freeze = freeze_l_shape_impulse_intent if l_shape else freeze_wedge_impulse_intent
+    patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else ("Falling Wedge", "Rising Wedge")
+    phase = (robot_l_shape.PHASE_RETEST_DETECTED if mirror else
+             robot_l_shape.PHASE_WAITING_RETEST if l_shape else "WAITING_BREAKOUT")
+    freeze = (freeze_mirror_impulse_intent if mirror else
+              freeze_l_shape_impulse_intent if l_shape else freeze_wedge_impulse_intent)
+    if mirror and not robot_l_shape.mirror_standalone_enabled():
+        return None
 
     if not store.in_robot_admission_transaction():
         raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
@@ -263,7 +281,7 @@ def _read_fixed_direction_impulse_reservation(
             or store.get_protection_projection(key) is not None
             or store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id)):
         return None
-    if l_shape:
+    if l_shape or mirror:
         if any(other.candidate_id != candidate_id for other in
                store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
             return None

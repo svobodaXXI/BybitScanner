@@ -5056,6 +5056,12 @@ class RobotBreakoutMonitor:
             prior.append({"mirror": other, "closed": closed, "net_pnl_usdt": net})
         return prior
 
+    def prepare_mirror_impulse_campaign(self, record: RobotCandidateRecord, quote):
+        """Off-owner preparation for the existing MIRROR attachment policy."""
+        from terminal.application.triangle_impulse_entry import prepare_mirror_impulse_campaign
+        return prepare_mirror_impulse_campaign(
+            self._store(), record, quote, decide=self._mirror_standalone_attachment)
+
     def _mirror_standalone_attachment(self, record: RobotCandidateRecord, plan) -> dict[str, object]:
         """Durable decision for a standalone MIRROR entry, except transient failures (retry without orders)."""
         now_ms = self._now_ms()
