@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from research.simulator_v2.box_backtest import run_cached_box_trade_range
 from research.simulator_v2.box_historical_market import (
-    HistoricalBoxSources, load_pinned_box_market_window,
+    HistoricalBoxSources, load_pinned_box_market_window, observe_pinned_box_impulse_cut,
 )
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.trade_range import import_local_trade_range
@@ -114,3 +114,93 @@ class HistoricalBoxMarketTests(TestCase):
         self.assertEqual(evidence["raw_trade_archive_sha256"],
                          self.proofs[0].raw_archive_sha256)
         self.assertIs(evidence["live_entry_evidence"], False)
+
+    def historical_cut(self, prints, *, book_sha="0" * 64):
+        rows = [
+            {"timestamp": str(D(BEGIN + offset) / 1000), "symbol": SYMBOL,
+             "side": side, "size": size, "price": price, "trdMatchID": str(i)}
+            for i, (offset, side, price, size) in enumerate(prints)
+        ]
+        path = write_archive(self.raw, list(reversed(rows)))
+        return observe_pinned_box_impulse_cut(
+            trade_path=path, trade_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            book_path=self.book, book_sha256=book_sha,
+            symbol=SYMBOL, direction="SHORT", cut_ms=BEGIN + 20_000,
+        )
+
+    def test_sparse_exact_cut_keeps_missing_half_unknown_and_excludes_future(self):
+        for prints, counts in (
+            ([(20_000, "Sell", "99", "2")], (0, 0)),
+            ([(19_000, "Buy", "101", "1"), (20_000, "Sell", "99", "2")], (0, 1)),
+        ):
+            with self.subTest(counts=counts):
+                result = self.historical_cut(prints)
+                self.assertEqual(result["status"], "ARCHIVE_FLOW_UNKNOWN")
+                self.assertEqual((result["first_prints"], result["second_prints"]), counts)
+                self.assertIsNone(result["directional_wave"])
+                self.assertIs(result["book_evaluated"], False)
+                self.assertIs(result["trading_authorized"], False)
+        from research.simulator_v2.taker_flow_archive import pinned_taker_window
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            pinned_taker_window(
+                self.trade_path, symbol=SYMBOL, sha256="0" * 64,
+                start_ms=BEGIN, end_ms=BEGIN + 20_000,
+            )
+
+    def test_wrong_direction_and_ambiguous_print_order_do_not_create_receipt(self):
+        result = self.historical_cut([
+            (1000, "Buy", "101", "1"), (11_000, "Buy", "101", "2"),
+            (19_000, "Buy", "102", "3"),
+        ])
+        self.assertEqual(result["status"], "ARCHIVE_DIRECTION_NOT_CONFIRMED")
+        self.assertIs(result["directional_wave"], False)
+        self.assertIs(result["book_evaluated"], False)
+        result = self.historical_cut([
+            (1000, "Buy", "101", "1"), (11_000, "Sell", "100", "3"),
+            (11_000, "Sell", "99", "3"),
+        ])
+        self.assertEqual(result["status"], "ARCHIVE_PRINT_ORDER_UNKNOWN")
+        self.assertIsNone(result["directional_wave"])
+
+    def test_exact_cut_uses_shared_direction_and_fixed_level_recovery(self):
+        prints = [
+            (1100, "Buy", "101", "1"), (11_100, "Buy", "101", "1"),
+            (14_100, "Sell", "100", "3"), (17_100, "Sell", "99", "3"),
+        ]
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery):
+                frames = []
+                for i, offset in enumerate(range(-2000, 20_000, 1000)):
+                    asks = [[str(p), "10"] for p in range(101, 106)] if i == 0 else []
+                    bids = [["99", "10"]] if i == 0 else []
+                    if offset == 2000:
+                        asks = [["101", "9"]]
+                    elif offset == 12_000:
+                        asks = [["101", "9" if recovery else "8"]]
+                    elif recovery and offset in (3000, 13_000):
+                        asks = [["101", "10"]]
+                    if offset == 14_000:
+                        bids = [["100", "10"]]
+                    elif offset == 17_000:
+                        bids = [["100", "0"]]
+                    stamp = BEGIN + offset
+                    frames.append({
+                        "topic": "orderbook.200.BTCUSDT",
+                        "type": "snapshot" if i == 0 else "delta",
+                        "ts": stamp, "cts": stamp,
+                        "data": {"s": SYMBOL, "u": 10+i, "seq": 20+i,
+                                 "b": bids, "a": asks},
+                    })
+                payload = "".join(json.dumps(frame) + "\n" for frame in frames).encode()
+                self.book.write_bytes(payload)
+                result = self.historical_cut(prints, book_sha=hashlib.sha256(payload).hexdigest())
+                self.assertIs(result["directional_wave"], True)
+                self.assertIs(result["book_evaluated"], True)
+                self.assertIs(result["repeated_recovery"], recovery)
+                self.assertEqual(result["status"], "ARCHIVE_FEATURES_MATCH" if recovery
+                                 else "ARCHIVE_ABSORPTION_NOT_CONFIRMED")
+                self.assertIs(result["receive_time_proven"], False)
+                self.assertIs(result["capture_completeness_proven"], False)
+                self.assertIs(result["live_entry_evidence"], False)
+                self.assertIs(result["trading_authorized"], False)
+                self.assertEqual(result["execution_effect"], "NONE")
