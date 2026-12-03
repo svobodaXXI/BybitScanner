@@ -248,7 +248,7 @@ def _commit_boundary_impulse_entry(
                             record, receipt, book, ready_version=expected_ready_version,
                             tick_size=tick_size, now_ms=intent["decision_ms"],
                             max_book_age_ms=max_book_age_ms) == (quote, intent)
-                            and (attempt_index == 1 or (l_shape and attempt_index in (2, 3)))
+                            and (attempt_index == 1 or ((wedge or l_shape) and attempt_index in (2, 3)))
                             and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
                             and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)
                     except (RobotEntryLimitError, PersistenceError):

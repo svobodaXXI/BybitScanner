@@ -207,7 +207,7 @@ def read_wedge_impulse_reservation(
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
     max_book_age_ms=1000,
 ):
-    """Use the exact existing first-attempt Wedge reservation, never reserve again."""
+    """Use the exact existing Wedge reservation, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
@@ -276,7 +276,7 @@ def _read_fixed_direction_impulse_reservation(
             or not store.prove_approved_candidate_never_traded(record)):
         return None
     attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
-    retry = l_shape and attempt in (2, 3)
+    retry = not mirror and attempt in (2, 3)
     if attempt != 1 and not retry:
         return None
     key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
@@ -284,7 +284,7 @@ def _read_fixed_direction_impulse_reservation(
             or store.get_protection_projection(key) is not None
             or (not retry and store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id))):
         return None
-    if l_shape or mirror:
+    if l_shape or mirror or retry:
         if any(other.candidate_id != candidate_id for other in
                store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
             return None
@@ -311,8 +311,8 @@ def _read_fixed_direction_impulse_reservation(
                 or clock_ms() > intent["expires_at_ms"]):
             return None
         if retry:
-            from terminal.application.robot_reentry_adapter import read_reserved_l_shape_stop_retry
-            if read_reserved_l_shape_stop_retry(
+            from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
+            if read_reserved_native_stop_retry(
                     store, PAPER_ACCOUNT_ID, record=record, flow_start_ms=intent["flow_start_ms"],
                     flow_end_ms=intent["flow_end_ms"], now_ms=clock_ms()) != risk:
                 return None
