@@ -866,5 +866,40 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
               baseline=baseline,native=winner),default=str,sort_keys=True))
 
 
+    def test_alch_owner_false_positive_native_boundary(self):
+        # source-original:af6f6be2fc6db9bdb237d100; source bars SHA
+        # e3721e563fb46d3b5b8a57e098daca7b67e16fb14c63838bdb491b6b37c98141.
+        f=self._frame(
+            "eNpVVO1uFDEMdDbJZu+Dq1pVVPzg/R+Cl0EICRBtod376G6PC854km7vx1nZOPaMPfaX9Vb2eSvld8pO/zuZYJO8ZMHZbJRj9mq9nov9IGNe4/yao9pbucf5Sp7ylVqncTzsjHgrjT8gz2vumKfD+QwbGKf4BeSbYIu/0M/w/EPcqHHL/Z38xLnTe/O3X6/vk9qBeIU8nOJLi3hr5bUinh7vZliRA3B5zedwnpn/gu+J/AbF28PvyPuZeA13IL8Sz/hfeH9p+a2OFb/h9KxPwRPxfWL8A85OMnBF9e/ZByFez3eBOCPrVfHY/d8s9OsWvKT1fYQt9RsY13Dfw67Iu/AM5BEXcXbUgWf/C39Z1Mmp7gyX6cGxT4F1j4w7NDwP0GnPPon8Rt+Euuw0X8F5I9/zJ/jZu6R5NvDbI15PXQXWq/A3nZ5aPxL1Z3o/wSbOxU4eGW9i3U0fjvVdK/7Nom4iPxrP+K6O3/DuTn7lj/B/5pxZv5PmTajzEXlim4sj62h9q/pxjB81f098Efye8w58J+p+4rxVfGfimd7Voeoo8d21/MnXizmQxvvM+TpTXy+8N7xd0/8If9/m2ObMsb5CvfXURZ0j3/wszlb1d0sctq9MJ5/lK/v+0Ppq9dgTzx51CuxjaPMy0//AvCfoKlKv0viZfsp+K/XcsM6e+aXxvFB3xqfi3XIe6r7t2F/HeSr7tkO/x9aP2odu0YfyfkX+yz3wdj+2ei/3kOe9a/utzvvbngrcr8t9FzgflZeD339yzIvv",
+            "2fc4ee9abe84258845c8d390e373d5c62ab8df1f22c400a5a504981283c674b4",1796003100000)
+        from geometry import engine, evaluation
+        from geometry.envelope_metrics import outside_percent, line_value
+        from unittest.mock import patch
+        h,l=find_pivots(f.copy())
+        rh,rl=find_pivots(f.copy(),min_change=0)
+        def ray(a,b,p,q):
+            slope=(q-p)/(b-a)
+            return dict(anchor_index=a,second_index=b,anchor_price=p,
+                        slope=slope,intercept=p-slope*a)
+        upper=ray(153,194,.02734,.02723)
+        lower=ray(157,189,.027,.02714)
+        hp=next(p for p in rh if p["index"]==186)
+        lp=next(p for p in l if p["index"]==165)
+        gate=evaluation._triangle_outer_extreme_crossed
+        self.assertNotIn(186,[p["index"] for p in h])
+        self.assertTrue(gate(upper,rh,"upper",f,194,198))
+        self.assertTrue(gate(lower,l,"lower",f,194,198))
+        with patch.object(evaluation,"_triangle_outer_extreme_crossed",return_value=False):
+            baseline=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
+        winner=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
+        print("ALCH_OWNER_FALSE_POSITIVE_TRACE",json.dumps(dict(
+            baseline=baseline,native=winner,
+            upper_excess=outside_percent(hp["price"],line_value(upper,186),"upper"),
+            lower_excess=outside_percent(lp["price"],line_value(lower,165),"lower")),
+            default=str,sort_keys=True))
+        self.assertTrue(winner is None or not winner["detected"],
+                        "Owner rejected this frozen formation; inspect any remaining native signal")
+
+
 if __name__ == "__main__":
     unittest.main()
