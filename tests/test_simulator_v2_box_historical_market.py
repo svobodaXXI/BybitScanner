@@ -11,6 +11,7 @@ from unittest.mock import patch
 from research.simulator_v2.box_backtest import run_cached_box_trade_range
 from research.simulator_v2.box_historical_market import (
     HistoricalBoxSources, load_pinned_box_market_window, observe_pinned_box_impulse_cut,
+    sweep_pinned_box_impulse,
 )
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.trade_range import import_local_trade_range
@@ -204,3 +205,62 @@ class HistoricalBoxMarketTests(TestCase):
                 self.assertIs(result["live_entry_evidence"], False)
                 self.assertIs(result["trading_authorized"], False)
                 self.assertEqual(result["execution_effect"], "NONE")
+
+                # The same positive/negative fixture, evaluated causally at
+                # each observed market event, must retain the exact-cut policy.
+                args = dict(
+                    trade_path=self.trade_path,
+                    trade_sha256=hashlib.sha256(self.trade_path.read_bytes()).hexdigest(),
+                    book_path=self.book, book_sha256=hashlib.sha256(payload).hexdigest(),
+                    symbol=SYMBOL, direction="SHORT", known_after_ms=BEGIN - 2000,
+                    end_exclusive_ms=BEGIN + 21_000, p1=D("98"), p4=D("102"),
+                )
+                sweep = sweep_pinned_box_impulse(**args)
+                self.assertEqual(sweep["print_count"], len(prints))
+                self.assertEqual(sweep["sampled_cuts"], sum(sweep["status_counts"].values()))
+                self.assertEqual(sweep["matching_cuts"] > 0, recovery)
+                self.assertIs(sweep["trading_authorized"], False)
+                for match in sweep["first_matching_cuts"]:
+                    self.assertGreater(match["start_ms"], args["known_after_ms"])
+                    self.assertLess(match["quote_available_at_ms"], match["end_exclusive_ms"])
+                    exact = observe_pinned_box_impulse_cut(
+                        **{k: args[k] for k in ("trade_path", "trade_sha256", "book_path",
+                                               "book_sha256", "symbol", "direction")},
+                        cut_ms=match["end_exclusive_ms"],
+                    )
+                    self.assertEqual(exact["status"], "ARCHIVE_FEATURES_MATCH")
+                if recovery:
+                    outside = sweep_pinned_box_impulse(**{**args, "p1": D("101"), "p4": D("103")})
+                    self.assertEqual(outside["matching_cuts"], 0)
+                    self.assertEqual(outside["status_counts"]["ARCHIVE_OUTSIDE_FROZEN_ENVELOPE"],
+                                     sweep["matching_cuts"])
+
+    def test_event_sweep_sparse_tape_keeps_unknown_and_validates_book(self):
+        path = write_archive(self.raw, [{
+            "timestamp": str(D(BEGIN + 21_000) / 1000), "symbol": SYMBOL,
+            "side": "Buy", "size": "1", "price": "101", "trdMatchID": "only",
+        }])
+        frames = [
+            {"topic": "orderbook.200.BTCUSDT",
+             "type": "snapshot" if i == 0 else "delta",
+             "ts": stamp, "cts": stamp,
+             "data": {"s": SYMBOL, "u": 10+i, "seq": 20+i,
+                      "b": [["100", "3"]], "a": [["101", "3"]]}}
+            for i, stamp in enumerate((BEGIN, BEGIN + 22_000))
+        ]
+        payload = "".join(json.dumps(frame) + "\n" for frame in frames).encode()
+        self.book.write_bytes(payload)
+        args = dict(
+            trade_path=path, trade_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            book_path=self.book, book_sha256=hashlib.sha256(payload).hexdigest(),
+            symbol=SYMBOL, direction="SHORT", known_after_ms=BEGIN,
+            end_exclusive_ms=BEGIN + 23_000, p1=D("99"), p4=D("102"),
+        )
+        result = sweep_pinned_box_impulse(**args)
+        self.assertEqual(result["book_frames"], 2)
+        self.assertEqual(result["sampled_cuts"], 2)
+        self.assertEqual(result["status_counts"], {"ARCHIVE_FLOW_UNKNOWN": 2})
+        self.assertEqual(result["matching_cuts"], 0)
+        self.assertIs(result["capture_completeness_proven"], False)
+        with self.assertRaisesRegex(ValueError, "SHA mismatch"):
+            sweep_pinned_box_impulse(**{**args, "book_sha256": "0"*64})
