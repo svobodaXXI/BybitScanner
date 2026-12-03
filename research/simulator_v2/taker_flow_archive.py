@@ -9,6 +9,7 @@ import csv
 import gzip
 import hashlib
 from pathlib import Path
+from datetime import datetime, timezone
 
 from robot_entry_flow_evidence import TakerPrint, normalize_bybit_taker_print
 from research.simulator_v2.history import MINUTE_MS
@@ -51,17 +52,40 @@ def pinned_taker_minutes(
         if day_start_ms >= end_ms or day_start_ms + DAY_MS <= start_ms:
             continue
         path = archive_dir / f"{symbol}{proof.utc_day.isoformat()}.csv.gz"
-        if (path.is_symlink() or not path.is_file()
-                or not 0 < path.stat().st_size <= MAX_ARCHIVE_BYTES):
-            raise ValueError("missing or unsafe pinned raw trade archive")
-        sha = hashlib.sha256()
-        with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                sha.update(block)
-        if sha.hexdigest() != proof.raw_archive_sha256:
-            raise ValueError("pinned raw trade archive SHA-256 mismatch")
+        _verify_pinned_taker_file(path, proof.raw_archive_sha256)
         sources.append(path)
 
+    minutes = _read_pinned_taker_minutes(
+        sources, symbol=symbol, start_ms=start_ms, end_ms=end_ms,
+    )
+    expected = range(start_ms, end_ms, MINUTE_MS)
+    if any(minute not in minutes for minute in expected):
+        raise ValueError("raw taker tape has missing minutes in the pinned M1 range")
+    return {
+        minute: tuple(sorted(minutes[minute], key=lambda p: (p.event_ms, p.trade_id)))
+        for minute in expected
+    }
+
+
+def _verify_pinned_taker_file(path: Path, sha256: str) -> None:
+    if (path.is_symlink() or not path.is_file()
+            or not 0 < path.stat().st_size <= MAX_ARCHIVE_BYTES):
+        raise ValueError("missing or unsafe pinned raw trade archive")
+    if (not isinstance(sha256, str) or len(sha256) != 64
+            or any(c not in "0123456789abcdef" for c in sha256)):
+        raise ValueError("explicit raw taker SHA-256 required")
+    sha = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            sha.update(block)
+    if sha.hexdigest() != sha256:
+        raise ValueError("pinned raw trade archive SHA-256 mismatch")
+
+
+def _read_pinned_taker_minutes(
+    sources: list[Path], *, symbol: str, start_ms: int, end_ms: int,
+    day_start_ms: int | None = None,
+) -> dict[int, list[TakerPrint]]:
     minutes: dict[int, list[TakerPrint]] = {}
     total = 0
     seen: set[str] = set()
@@ -88,6 +112,10 @@ def pinned_taker_minutes(
                     ts_ms = int(stamp * 1000)
                 except (ArithmeticError, ValueError, TypeError) as exc:
                     raise ValueError("invalid pinned trade timestamp") from exc
+                if day_start_ms is not None and (
+                    row["symbol"] != symbol or not day_start_ms <= ts_ms < day_start_ms + DAY_MS
+                ):
+                    raise ValueError("foreign symbol or UTC day in pinned taker archive")
                 if not start_ms <= ts_ms < end_ms:
                     continue
                 trade = normalize_bybit_taker_print(row, layout="PUBLIC_TRADE_ARCHIVE")
@@ -100,10 +128,34 @@ def pinned_taker_minutes(
                 minute = ts_ms // MINUTE_MS * MINUTE_MS
                 minutes.setdefault(minute, []).append(trade)
 
-    expected = range(start_ms, end_ms, MINUTE_MS)
-    if any(minute not in minutes for minute in expected):
-        raise ValueError("raw taker tape has missing minutes in the pinned M1 range")
-    return {
-        minute: tuple(sorted(minutes[minute], key=lambda p: (p.event_ms, p.trade_id)))
-        for minute in expected
-    }
+    return minutes
+
+
+def pinned_taker_window(
+    path: Path, *, symbol: str, sha256: str, start_ms: int, end_ms: int,
+) -> tuple[TakerPrint, ...]:
+    """Original prints in one exact event-time window, independent of derived M1.
+
+    Sparse/empty windows are observations, not proof of no trades on the
+    exchange. No receive-time, live coverage or synthetic candles are inferred.
+    The existing complete-minute adapter retains its strict default contract.
+    """
+    if (not isinstance(path, Path) or path.parent.is_symlink()
+            or not isinstance(symbol, str) or not symbol.isascii()
+            or not symbol.isalnum() or not symbol.endswith("USDT")
+            or type(start_ms) is not int or type(end_ms) is not int
+            or not 0 <= start_ms < end_ms
+            or start_ms // DAY_MS != (end_ms - 1) // DAY_MS):
+        raise ValueError("one exact UTC-day taker window required")
+    day = datetime.fromtimestamp(start_ms // 1000, timezone.utc).date()
+    if path.name != f"{symbol}{day.isoformat()}.csv.gz":
+        raise ValueError("pinned taker archive name mismatch")
+    _verify_pinned_taker_file(path, sha256)
+    minutes = _read_pinned_taker_minutes(
+        [path], symbol=symbol, start_ms=start_ms, end_ms=end_ms,
+        day_start_ms=start_ms // DAY_MS * DAY_MS,
+    )
+    return tuple(sorted(
+        (p for bucket in minutes.values() for p in bucket),
+        key=lambda p: (p.event_ms, p.trade_id),
+    ))
