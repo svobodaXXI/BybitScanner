@@ -721,19 +721,19 @@ class PlaysoutOwnerAnchorEvidenceTest(unittest.TestCase):
 
 class OpOwnerGeometryEvidenceTest(unittest.TestCase):
     """Two distinct original editor windows; offline diagnosis, no gate waiver."""
-    def _frame(self, packed, digest, start):
+    def _frame(self, packed, digest, start, scale=100000):
         import base64
         import hashlib
         import struct
         import zlib
         from itertools import accumulate
-        # Lossless signed integer deltas of OHLC x 100000, exact source rows.
+        # Lossless signed integer deltas of scaled OHLC, exact source rows.
         raw=zlib.decompress(base64.b64decode(packed))
         values=list(accumulate(struct.unpack("<"+"h"*(len(raw)//2),raw)))
         rows=[values[i:i+4] for i in range(0,len(values),4)]
         self.assertEqual(len(rows),199)
         self.assertEqual(hashlib.sha256(json.dumps(rows,separators=(",",":")).encode()).hexdigest(),digest)
-        f=pd.DataFrame(rows,columns=["open","high","low","close"])/100000
+        f=pd.DataFrame(rows,columns=["open","high","low","close"])/scale
         f["time"]=[start+i*300000 for i in range(len(f))]
         f["volume"]=0.
         return f
@@ -920,6 +920,114 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
             default=str,sort_keys=True))
         self.assertTrue(winner is None or not winner["detected"],
                         "Owner rejected this frozen formation; inspect any remaining native signal")
+
+
+    def test_owner_triangle_prefix_vana_arc(self):
+        # Original owner-reviewed editor windows, no future pivots.
+        # VANA source-original:67d6d661b2a1695d55c52a28
+        # bars SHA a7f07d617f87aa95be72c2a12d0110a4170d7f78bdb48c56ffb0217010949ed6
+        vana=self._frame(
+            "eJxtVLtuE1EQHe/bj/VDDnFiQBAlQtQ0NHwAEgUNBR/FD1BTQE/BN9BSBpBAIJOHE9uxYzsJaDj33Nn1IrHFHt3HzNxz5tzbulWXldbFfUfq/qlcEDOZE916BgzlTANgTZYac/9aE/w7iBtwPLc8fzTEP5AZ41uy0BbjJ1oD9oA9YCw3luec+wV1PE40Ii6s7pr7YqynVleY/5pYk7HmHN9wHOJ8Li7BPh//2/L5+TryxpX4GBjbesy4pTY4vjI9rlh3KCMdct7rExn/OsYJx8em22nJM63wKPLmMtWu8XT7tuVEtzn+aXVnzFdD3ZD7fR8S60OAPiRWPyYuud5F3rzCI0R8RCzqTTmOTMfU9MmA7hwN5O2w3pj5xNYT8AutT3Wbr1XqCHh3mPea+9y5gkp+kbd6gP++fNU9YBv6dDh/Sh4t1IuNp+/LBfM7vQo/+D7P6SPXPxe3hbg+5wufzU2fwheX5NsEJsY7qfgiKnmMiIH8oi7uHE364iP1HMgPvcv1gu+mbz3zT/Qfvwj86Pbdl288tyC/VHR0/uiaDiHjFqzr6uem1z3W9eM+4neBT+WdPgc+kvf6DPhSXuk+8LF80CfU9zX55WW9Q/K+I1+oVxP1m+R1qA/E32vfh2Oed4C4HfrpjPEd+KZtfDPq6u+P07fB+m/0BfOOyaMNXkmFVwgU9u2c2EZ/2+yD71cT+bwvvU/rqOPH/r7GWPd9uqSvOujHba6PqMeunbd4b8Ky/yt7N2bmt7Xdd183NV0z83tUvoNL1smsz+5+FPe4Zn5KZXNvAvQ74fyEfBPzQWbvg+Obs+5Yt7g+pf4B3qWQ80vma2Hexe3gPe2Lfx8jO7fXYfMeNMT7PjBdYjuf93XBf834HPv8u7D659yt0n/zkpfjP5Tv9N2efLb3aMR8B/JJHzL/Efb9BbJNjZI=",
+            "c247bdda6112d9c91e6fe832991ffa713ade5b178695b5ea1376309ea76ca688",1795917600000,10000)
+        # ARC source-original:1d32d8371980d042b7fdc746
+        # bars SHA 6f091c3eea36f176b4a88af137b41811a1c8f65a63139cbd736f92989d5337cd
+        arc=self._frame(
+            "eJxVVMtuE1EM9bwyj7waWiqKKEKs+A+EYMVv8Qd8A1vEggW/wAqJFU8JIhFKIU0ymYRJudjHZ1LIItYd28f28eNZlUkd+mK/ixDrfyxnwV6JLEOpMpV1yFWWKnvQb2BXqp/pT2QajlRek58hVTmQVRjAbxcilZHaJSpz2UIfSQP8U/kSjvH+jXek+oz6BPk08E9Ub36Zxs2A2+IdM5++/IJdoXrHv4R/j3ix+ifwrxGnp36e14ZxHSfXd46432nX8bIjHy3qjuQP3hX5qdS//C/fDXncIR/R+B7P/TseLL+c9STgc8U6W+TdU/wBec7x3XnoyzwMWb/5Xdd+TYBbI85E+zAmjqAfS9hH5G2ofa6Q55Q8L2CXkr9E6yhhP8f3Yl/fivVsEMf6nCNuQz/HL/Y4S9bh9um+/g34Hih+RLs+6pyzTrcX7WvMujPm5bzXwD8gD6L1ZuTZ66mZ9wJxCs6N7OdnyzpaxMnIf9cni19ArhF/qPn5XFwQ1/sxUvyR+H7ErNPiPZBX4cY/eeXyIdyUq30R9qXHPC1uj/PT9aHbr4L5RZxD52PLvvqedXOR0t72tOI8VYhzDvyEc2/9jvG+hLS4LtfM5wfyfikPwxOVj+V5eKTynrwJdzEXL4BbyGfgHsrTcF9sn1+j7kr3x/S35Cv2+0hmqDuRd8At5T14K5RXgX4Kv4n6HcN/xn0+Qz2xvOU+z+EX6XeLO1Z+h/ju83pHPoXbxC04PxWkz3+psmKfnN+GdjPgjxX/AO9z5NVXnnxvfT9itTskf1aH3bsR+G94Z7bAsbk0eSIfwynnowTeCnNuc1OAjwXeqfLh99H7YvqUfU2Yp8/tDu8++3x1B2vuR8t9+gZ9xPvRzVvCO1twX+1u+b1tyYfPTco56+5gto/XcH7s7v0F06SOPg==",
+            "1a8f5c8aa1426ea9706162e7d84eff468791b6b73fd6a3b06405a0522f536c92",1796003100000)
+        from geometry import engine
+        from geometry.candidate import build_candidate_lines
+        from geometry.filter import filter_candidates
+        from geometry.triangle_boundaries import build_triangle_only_lines, local_alternation_pivots
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        # Owner placed VANA at bar 121 with bar 120's high; actual
+        # confirmed high is 120, not a synthetic anchor at 121.
+        self.assertEqual(float(vana["high"].iloc[120]),.5433)
+        self.assertEqual(float(vana["high"].iloc[121]),.5407)
+        for symbol,f,target,decisions in (
+                ("VANA",vana,(120,182,125,187),(189,190,194,198)),
+                ("ARC",arc,(133,194,136,187),(196,197,198))):
+            a,b,c,d=target
+            for k in decisions:
+                p=f.iloc[:k+1].copy()
+                h,l=find_pivots(p.copy())
+                qh,ql=local_alternation_pivots(p,k)
+                u,v=filter_candidates(build_candidate_lines(h)),filter_candidates(build_candidate_lines(l))
+                tu,tv=build_triangle_only_lines(h,l,u,v,k,p)
+                def pick(pool,i,j):
+                    return next((x for x in pool if (x["anchor_index"],x["second_index"])==(i,j)),None)
+                upper=pick(u+tu,a,b)
+                lower=pick(v+tv,c,d)
+                direct=None
+                if upper is not None and lower is not None:
+                    # Use candidate-local structural context only for
+                    # this direct comparison, not for native selection.
+                    direct=engine.evaluate_candidate_pair(upper,lower,highs=qh,lows=ql,current_index=k,candles=p)
+                # Observe the real selection path without changing any verdict.
+                from unittest.mock import patch
+                eval_pair,rank=engine.evaluate_candidate_pair,engine.rank_geometry
+                preserve=engine._preserve_corrective_episode
+                prefer=engine.prefer_recovered_wedge_hulls
+                native_trace=[]
+                def line_ids(upper,lower):
+                    return tuple(line.get(key) for line in (upper,lower)
+                                 for key in ("anchor_index","second_index"))
+                def target_geometry(g):
+                    return g is not None and line_ids(g.upper_line,g.lower_line)==target
+                def traced_eval(upper,lower,*args,**kwargs):
+                    result=eval_pair(upper,lower,*args,**kwargs)
+                    if line_ids(upper["line"],lower["line"])==target:
+                        pm=getattr(result,"pair_metrics",{}) or {}
+                        native_trace.append(dict(stage="evaluation",
+                            identity=self._identity(result,p),
+                            outer_extreme_crossed=pm.get("triangle_outer_extreme_crossed"),
+                            boundary=engine._is_boundary_structurally_valid(result) if result is not None else None,
+                            actual_highs=[x["index"] for x in kwargs["highs"]],
+                            actual_lows=[x["index"] for x in kwargs["lows"]]))
+                    return result
+                def traced_rank(g):
+                    score=rank(g)
+                    if target_geometry(g):
+                        native_trace.append(dict(stage="rank",score=score))
+                    return score
+                def capture(stage,pool):
+                    for candidate in pool:
+                        if target_geometry(candidate["geometry"]):
+                            native_trace.append(dict(stage=stage,
+                                **{key:candidate.get(key) for key in
+                                   ("mode_priority","strict_wick_exception","body_breaches","score","fresh")}))
+                def traced_preserve(pool,*args,**kwargs):
+                    capture("fresh_pool",pool)
+                    result=preserve(pool,*args,**kwargs)
+                    capture("after_episode",result)
+                    return result
+                def traced_prefer(pool,*args,**kwargs):
+                    result=prefer(pool,*args,**kwargs)
+                    capture("final_pool",result)
+                    return result
+                with patch.object(engine,"evaluate_candidate_pair",traced_eval), \
+                     patch.object(engine,"rank_geometry",traced_rank), \
+                     patch.object(engine,"_preserve_corrective_episode",traced_preserve), \
+                     patch.object(engine,"prefer_recovered_wedge_hulls",traced_prefer):
+                    winner=engine.analyze_geometry(h,l,k,p,_freshness_predicate)
+                if (symbol == "VANA" and k >= 190) or (symbol == "ARC" and k >= 197):
+                    self.assertIsNotNone(winner, (symbol, k))
+                    self.assertEqual(line_ids(winner.upper_line,winner.lower_line),target,(symbol,k))
+                    self.assertEqual(winner.pair_metrics["anchor_sequence"]["family"],"triangle")
+                print("OWNER_TRIANGLE_NATIVE_TRACE",json.dumps(dict(
+                    symbol=symbol,decision=k,target=target,trace=native_trace),
+                    default=str,sort_keys=True))
+                print("OWNER_TRIANGLE_PREFIX",json.dumps(dict(
+                    symbol=symbol,decision=k,target=target,
+                    native=self._identity(winner,p),direct=self._identity(direct,p),
+                    direct_boundary=engine._is_boundary_structurally_valid(direct) if direct is not None else None,
+                    upper_generated=upper is not None,lower_generated=lower is not None,
+                    upper_support=[x["index"] for x in upper["points"]] if upper is not None else [],
+                    lower_support=[x["index"] for x in lower["points"]] if lower is not None else [],
+                    upper_wicks=evaluate_strict_wedge_wicks(upper["line"],p,"upper",max(b,d),k) if upper is not None and k>=max(b,d) else None,
+                    lower_wicks=evaluate_strict_wedge_wicks(lower["line"],p,"lower",max(b,d),k) if lower is not None and k>=max(b,d) else None,
+                    global_pivots=dict(high=[x["index"] for x in h],low=[x["index"] for x in l]),
+                    local_pivots=dict(high=[x["index"] for x in qh],low=[x["index"] for x in ql])),
+                    default=str,sort_keys=True))
 
 
 if __name__ == "__main__":

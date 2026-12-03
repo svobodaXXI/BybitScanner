@@ -47,6 +47,7 @@ from .evaluation import (
 )
 
 from .touches import _atr_series
+from .envelope_metrics import evaluate_strict_wedge_wicks
 from .pair_metrics import _triangle_impulse_leg, first_wave_extension_valid
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
@@ -285,6 +286,71 @@ def _preserve_corrective_episode(candidates, candles):
 
     return [candidate for i, candidate in enumerate(candidates)
             if i not in tails or tails[i] not in owners]
+
+
+def _preserve_triangle_episode(candidates, candles):
+    """Retain an admitted triangle over a nested tail of its first wave.
+
+    Require the identical opposite boundary, a chronologically earlier
+    confirmed first side and its wick-clean outer contour through END.
+    A later contact outside that completed contour cannot redefine it as
+    a wedge with the same START. Independent episodes still compete using
+    the existing ranking; no validation or freshness gate is changed.
+    """
+    if candles is None:
+        return candidates
+
+    def ray_key(line):
+        return tuple(line.get(k) for k in
+                     ("anchor_index", "second_index", "anchor_price", "slope", "intercept"))
+
+    removed = set()
+    for owner in candidates:
+        g = owner["geometry"]
+        seq = g.pair_metrics.get("anchor_sequence") or {}
+        if not (owner["fresh"] and seq.get("valid") and seq.get("family") == "triangle"):
+            continue
+        a, b = seq.get("primary_anchor"), seq.get("secondary_anchor")
+        if a is None or b is None or not a < b:
+            continue
+        upper_first = g.upper_line.get("anchor_index") == a
+        first, opposite = ((g.upper_line, g.lower_line) if upper_first
+                           else (g.lower_line, g.upper_line))
+        side = "upper" if upper_first else "lower"
+        contact, end = first.get("second_index"), g.end_index
+        if (opposite.get("anchor_index") != b or contact is None or end is None
+                or not b < contact <= end
+                or evaluate_strict_wedge_wicks(first, candles, side, end, len(candles)-1) != []):
+            continue
+        for i, rival in enumerate(candidates):
+            if rival is owner or not rival["fresh"]:
+                continue
+            h = rival["geometry"]
+            hs = h.pair_metrics.get("anchor_sequence") or {}
+            if not hs.get("valid") or hs.get("family") not in ("triangle", "rising", "falling"):
+                continue
+            rf, ro = ((h.upper_line, h.lower_line) if upper_first
+                      else (h.lower_line, h.upper_line))
+            if ray_key(ro) != ray_key(opposite):
+                continue
+            start, second = rf.get("anchor_index"), rf.get("second_index")
+            if start is None or second is None:
+                continue
+            # The competing ray starts inside the already owned first wave
+            # and ends no later than its established outer contact.
+            nested = b < start < second <= contact and hs.get("primary_anchor") == b
+            # The same frozen START is reclassified using a later breakout
+            # contact, not a new independent first wave.
+            breakout = False
+            if (start == a and end < second < len(candles)
+                    and hs.get("primary_anchor") == a
+                    and hs.get("family") in ("rising", "falling")):
+                breaches = evaluate_strict_wedge_wicks(first, candles, side, second, len(candles)-1)
+                breakout = breaches is not None and second in breaches
+            if nested or breakout:
+                removed.add(i)
+
+    return [candidate for i, candidate in enumerate(candidates) if i not in removed]
 
 
 def _pivot_keys(points):
@@ -945,6 +1011,7 @@ def analyze_geometry(
     else:
         # Resolve proven same-episode ownership before comparing fit quality.
         eligible_candidates = _preserve_corrective_episode(eligible_candidates, candles)
+        eligible_candidates = _preserve_triangle_episode(eligible_candidates, candles)
         eligible_candidates = prefer_recovered_wedge_hulls(
             eligible_candidates, candles, comparison_only=countertrend_comparisons,
             rejected_triangles=rejected_triangle_comparisons
