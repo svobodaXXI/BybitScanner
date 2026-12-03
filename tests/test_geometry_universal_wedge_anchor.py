@@ -852,8 +852,12 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
         self.assertTrue(winner is None or not winner["detected"]
                         or winner["sequence"]["family"]!="triangle"
                         or (winner["anchors"][0],winner["anchors"][2])!=(107,102))
-        later=next(x for x in h if x["index"]==170)
-        later_slope=(later["price"]-.0692)/(170-107)
+        # The alternative selected by the previous native run used the
+        # actual candle 170 as its ray contact. It need not survive the
+        # global pivot filter; the escaping pivot 156 does.
+        later_price=float(f["high"].iloc[170])
+        self.assertAlmostEqual(later_price,.06903,places=10)
+        later_slope=(later_price-.0692)/(170-107)
         later_line=dict(old_upper,second_index=170,slope=later_slope,
                         intercept=.0692-later_slope*107)
         self.assertTrue(gate(later_line,h,"upper",f,183,198))
