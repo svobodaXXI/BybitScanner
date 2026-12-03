@@ -102,6 +102,7 @@ describe("AutopilotDiaryControls", () => {
     );
 
     render(<AutopilotDiaryControls accountKey="paper:1" />);
+    expect(fetchMock).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Статистика" }));
 
     await screen.findByText("BTCUSDT");
