@@ -718,6 +718,79 @@ class ObserverTests(unittest.TestCase):
                     observer.close()
                 self.assertEqual(calls[-1], ("release", expected))
 
+    def test_native_equal_priority_hosts_rotate_without_shortening_recent_window(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        now = [PatternFlowSourceTests.CLOSE + 5_000]
+        first = _candidate(phase="WAITING_BREAKOUT")
+        first.candidate_id = "a-wedge"
+        second = _candidate(phase="L_SHAPE_WAITING_RETEST")
+        second.candidate_id = "b-l-shape"
+        second.signal_snapshot = {"pattern": "L-shape"}
+        second.symbol.value = "ETHUSDT"
+        third = _candidate(phase="RETEST_DETECTED")
+        third.candidate_id = "c-mirror"
+        third.signal_snapshot = {"pattern": "MIRROR"}
+        third.symbol.value = "SOLUSDT"
+        opened = _candidate(phase="OPEN")
+        opened.status = "OPEN"
+        opened.symbol.value = "XRPUSDT"
+        calls = []
+        context = object()
+        def subscribe(symbol):
+            calls.append(("subscribe", symbol))
+            return context
+        hub = SimpleNamespace(
+            subscribe_flow_only=subscribe,
+            release_flow_only=lambda symbol: calls.append(("release", symbol)),
+        )
+        candidates = (third, second, first)
+        observer = PatternFlowObserver(hub, _REST(None, None, None), "unused",
+                                       clock_ms=lambda: now[0], get_candidates=lambda: candidates)
+        try:
+            observer.bind_wedge_flow(lambda *_: False)
+            observer.bind_l_shape_flow(lambda *_: False)
+            observer.bind_mirror_flow(lambda *_: False)
+            with patch.object(observer, "_boundary_scope",
+                              side_effect=lambda r, _: ("LONG",) if r.status == "APPROVED" else ()), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_flow_probe(candidates)
+                self.assertEqual(observer._flow_probe_symbol, "BTCUSDT")
+                now[0] += NATIVE_PROBE_TURN_MS - 1
+                first.state_revision += 1
+                observer._sync_flow_probe(tuple(reversed(candidates)))
+                self.assertEqual(observer._flow_probe_symbol, "BTCUSDT")
+                now[0] += 1
+                observer._sync_flow_probe(candidates)
+                self.assertEqual(observer._flow_probe_symbol, "ETHUSDT")
+                now[0] += NATIVE_PROBE_TURN_MS
+                observer._sync_flow_probe(candidates)
+                self.assertEqual(observer._flow_probe_symbol, "SOLUSDT")
+                # A pinned wave cannot lose its original retained context to rotation.
+                receipt = SimpleNamespace(end_ms=now[0])
+                observer._boundary_entry_pin = (third, ((receipt,), context))
+                before = list(calls)
+                observer._sync_flow_probe(candidates)
+                self.assertEqual(calls, before)
+                self.assertEqual(observer._flow_probe_symbol, "SOLUSDT")
+                observer._boundary_entry_pin = None
+                now[0] += NATIVE_PROBE_TURN_MS
+                observer._sync_flow_probe(candidates)
+                self.assertEqual(observer._flow_probe_symbol, "BTCUSDT")
+                # Open-position fade observation keeps the existing priority.
+                observer._sync_flow_probe(candidates + (opened,))
+                self.assertEqual(observer._flow_probe_symbol, "XRPUSDT")
+                # At most one passive subscription, even on priority changes.
+                live = set()
+                for action, symbol in calls:
+                    if action == "subscribe":
+                        live.add(symbol)
+                    else:
+                        live.remove(symbol)
+                    self.assertLessEqual(len(live), 1)
+        finally:
+            observer._boundary_entry_pin = None
+            observer.close()
+
     def test_unknown_or_terminal_patterns_never_warm_trade_subscription(self):
         from terminal.market_data.hub import MarketDataHub
         from tests.test_terminal_market_data_hub import _Registry, _context
