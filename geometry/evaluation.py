@@ -72,6 +72,33 @@ def _triangle_outer_extreme_crossed(line, points, side, candles, end_index, curr
     return False
 
 
+def _triangle_outer_witness_points(line, points, raw, opposite_raw, side):
+    """Keep structural pivots and their confirmed outward same-swing extensions.
+
+    An omitted raw extremum is evidence only when it extends an already
+    outward structural pivot, with no confirmed opposite turn between them.
+    It cannot become a new anchor or change the structural pivot lists.
+    """
+    points = list(points or ())
+    known = {(p["index"], float(p["price"])) for p in points}
+    anchor = line.get("anchor_index")
+    first = line.get("anchor_price")
+    if anchor is None or first is None:
+        return points
+    sign = 1 if side == "upper" else -1
+    for previous, point in zip(raw, raw[1:]):
+        pi, price = previous["index"], float(previous["price"])
+        i, value = point["index"], float(point["price"])
+        if (pi <= anchor or (pi, price) not in known
+                or (i, value) in known
+                or sign*(price-float(first)) <= 0
+                or sign*(value-price) <= 0
+                or any(pi < other["index"] < i for other in opposite_raw)):
+            continue
+        points.append(point)
+    return points
+
+
 def evaluate_candidate_pair(
     upper_candidate,
     lower_candidate,
@@ -81,6 +108,7 @@ def evaluate_candidate_pair(
     candles=None,
     atr_series=None,
     touch_cache=None,
+    triangle_raw_pivots=None,
 ):
     """
     Оценивает пару линий
@@ -154,11 +182,22 @@ def evaluate_candidate_pair(
     elif upper_slope < 0 and lower_slope < 0:
         strict_side = "upper"
 
-    triangle_outer_crossed = upper_slope < 0 < lower_slope and (
-            _triangle_outer_extreme_crossed(
-                upper_line, highs, "upper", candles, end_index, current_index)
-            or _triangle_outer_extreme_crossed(
-                lower_line, lows, "lower", candles, end_index, current_index))
+    triangle_outer_crossed = False
+    if upper_slope < 0 < lower_slope:
+        if triangle_raw_pivots is None and candles is not None and current_index is not None:
+            from pivots import find_pivots
+            from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
+            triangle_raw_pivots = find_pivots(
+                candles.iloc[:current_index+1].reset_index(drop=True).copy(),
+                left=PIVOT_LEFT, right=PIVOT_RIGHT, min_change=0)
+        raw_highs, raw_lows = triangle_raw_pivots or ([], [])
+        triangle_outer_crossed = (
+            _triangle_outer_extreme_crossed(upper_line,
+                _triangle_outer_witness_points(upper_line, highs, raw_highs, raw_lows, "upper"),
+                "upper", candles, end_index, current_index)
+            or _triangle_outer_extreme_crossed(lower_line,
+                _triangle_outer_witness_points(lower_line, lows, raw_lows, raw_highs, "lower"),
+                "lower", candles, end_index, current_index))
 
     if strict_side is not None and candles is not None:
         strict_line = upper_line if strict_side == "upper" else lower_line
