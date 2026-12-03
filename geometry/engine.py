@@ -554,6 +554,7 @@ def analyze_geometry(
 
     ranked_candidates = []
     countertrend_comparisons = []
+    rejected_triangle_comparisons = []
     distant_apex_candidates = []
 
     # ATR(14) depends on the CLOSED candle window, not on the candidate
@@ -816,6 +817,18 @@ def analyze_geometry(
                 if not comparison_only:
                     continue
 
+            # A structurally rejected triangle is never admitted to the
+            # ranking or stale fallback. Keep a fresh, otherwise valid
+            # episode only as a witness for the existing hull correction.
+            if geometry.pair_metrics.get("triangle_outer_extreme_crossed"):
+                if not comparison_only and not distant_apex and _is_candidate_fresh(
+                        geometry, freshness_predicate):
+                    rejected_triangle_comparisons.append(dict(
+                        geometry=geometry, fresh=True, mode_priority=0,
+                        strict_wick_exception=False,
+                        body_breaches=_body_zone_breach_count(geometry)))
+                continue
+
             #
             # 5. Geometry Ranking
             #
@@ -931,7 +944,8 @@ def analyze_geometry(
         # Resolve proven same-episode ownership before comparing fit quality.
         eligible_candidates = _preserve_corrective_episode(eligible_candidates, candles)
         eligible_candidates = prefer_recovered_wedge_hulls(
-            eligible_candidates, candles, comparison_only=countertrend_comparisons
+            eligible_candidates, candles, comparison_only=countertrend_comparisons,
+            rejected_triangles=rejected_triangle_comparisons
         )
 
     best_geometry = None
