@@ -96,6 +96,58 @@ def read_pin_status(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
         return "UNPROVEN"
 
 
+def _retargeted_drain_proven(transactions, old_sha, target, transaction, *, uid):
+    """Recognize only a proven deferred STOP continued to a different target.
+
+    The caller holds the release/journal locks and has already verified the
+    exact installed manifest and pinned receipt reader. This is diagnostic
+    continuity only, never STOP/install authorization.
+    """
+    from tools.paper_maintenance import (
+        _confirmed_stop_receipt, _known_drain_receipt,
+        _unsealed_paused_payload, _unsealed_paused_receipt,
+    )
+
+    # A successor with its own STOP/deferred intent is not this transition.
+    phases = ("deferred", "continuation-invoked", "completed")
+    forbidden = (
+        ".stop-invoked-" + target, ".stop-confirmed-" + target,
+        *(".known-natural-drain-" + phase + "-" + target for phase in phases),
+    )
+    if any(os.path.lexists(transactions / name) for name in forbidden):
+        raise ValueError("conflicting retargeted transition receipts")
+
+    matches = []
+    prefix = ".unsealed-paused-invoked-"
+    for path in transactions.glob(prefix + "*"):
+        prior = path.name.removeprefix(prefix)
+        if not SHA40.fullmatch(prior) or prior in (old_sha, target):
+            continue
+        if _trusted_file(path, uid) == _unsealed_paused_payload(old_sha, prior, target):
+            matches.append(prior)
+    if len(matches) != 1:
+        return False
+
+    prior = matches[0]
+    if os.path.lexists(transactions / prior):
+        raise ValueError("prior transition already installed")
+    if _confirmed_stop_receipt(transactions, prior, old_sha, uid=uid):
+        raise ValueError("prior STOP unexpectedly confirmed")
+    if not _known_drain_receipt(
+        transactions, prior, old_sha, phase="deferred", uid=uid,
+    ):
+        return False
+    if any(_known_drain_receipt(transactions, prior, old_sha, phase=phase, uid=uid)
+           for phase in phases[1:]):
+        raise ValueError("conflicting same-target drain continuation")
+    if not _unsealed_paused_receipt(
+        transactions, old_sha, prior, target, "completed", uid,
+    ):
+        return False
+    _trusted_file(transaction / "units.json", uid)
+    return True
+
+
 def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSACTIONS,
                       config_dir=CONFIG_DIR, state_dir=STATE_DIR,
                       unit_dir=Path("/etc/systemd/system"), uid=0):
@@ -154,15 +206,20 @@ def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSAC
             # The initial failed STOP never becomes an ordinary success.
             # Its same-target deferred continuation has its own three
             # immutable, exact predecessor/target receipts.
-            ordinary = _confirmed_stop_receipt(transactions, target, old_sha, uid=uid)
-            phases = tuple(
-                _known_drain_receipt(transactions, target, old_sha, phase=phase, uid=uid)
-                for phase in ("deferred", "continuation-invoked", "completed")
-            )
-            if ordinary:
-                if any(phases):
-                    raise ValueError("conflicting owner transition receipts")
-            elif not all(phases):
+            if os.path.lexists(transactions / (".stop-invoked-" + target)):
+                ordinary = _confirmed_stop_receipt(transactions, target, old_sha, uid=uid)
+                phases = tuple(
+                    _known_drain_receipt(transactions, target, old_sha, phase=phase, uid=uid)
+                    for phase in ("deferred", "continuation-invoked", "completed")
+                )
+                if ordinary:
+                    if any(phases):
+                        raise ValueError("conflicting owner transition receipts")
+                elif not all(phases):
+                    raise ValueError("owner transition unproven")
+            elif not _retargeted_drain_proven(
+                transactions, old_sha, target, transaction, uid=uid,
+            ):
                 raise ValueError("owner transition unproven")
             info = unit_dir.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
