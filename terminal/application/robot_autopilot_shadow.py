@@ -484,9 +484,14 @@ def _fresh_facts(
             excluded_candidate_ids=candidate.own_ids,
         )
         if linked_parent is not None:
-            # The Box is a subordinate attempt of the already-reserved Wedge
-            # campaign, not a second independent Robot idea.
-            portfolio["new_reserve_ro"] = 0
+            # A linked Box can share a physical RO only if the parent's
+            # exact reservation actually exists. A TARGETING_ONLY Wedge
+            # owns its symbol but may have no monetary RO yet.
+            if any(row.get("identity") == "robot:" + linked_parent.candidate_id
+                   and row.get("symbol") == linked_parent.symbol.value
+                   and type(row.get("ro")) is int and row["ro"] == 1
+                   for row in portfolio.get("reservations", ())):
+                portfolio["new_reserve_ro"] = 0
     symbol_owned = (
         _symbol_owned(store, account, candidate)
         or candidate.symbol.value in portfolio.get("owned_symbols", [])
