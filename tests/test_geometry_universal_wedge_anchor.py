@@ -889,6 +889,27 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
         self.assertNotIn(186,[p["index"] for p in h])
         self.assertTrue(gate(upper,rh,"upper",f,194,198))
         self.assertTrue(gate(lower,l,"lower",f,194,198))
+        self.assertFalse(gate(upper,h,"upper",f,194,198))
+        actual_lower=ray(150,189,.02689,.02714)
+        self.assertFalse(gate(actual_lower,l,"lower",f,194,198))
+        witness=evaluation._triangle_outer_witness_points
+        enhanced=witness(upper,h,rh,rl,"upper")
+        self.assertEqual({p["index"] for p in enhanced}-{p["index"] for p in h},{186})
+        self.assertTrue(gate(upper,enhanced,"upper",f,194,198))
+        self.assertFalse(gate(upper,enhanced,"upper",f,186,188))
+        self.assertTrue(gate(upper,enhanced,"upper",f,186,189))
+        self.assertNotIn(186,[p["index"] for p in witness(
+            upper,h,rh,rl+[dict(index=180,price=.027)],"upper")])
+        self.assertNotIn(186,[p["index"] for p in witness(
+            upper,[p for p in h if p["index"]!=175],rh,rl,"upper")])
+        # Mirror the same real extremum sequence and preserve its direction.
+        reflect=lambda points:[dict(p,price=.055-p["price"]) for p in points]
+        mirrored=f.copy()
+        mirrored["low"]=.055-f["high"]
+        mirrored_line=ray(153,194,.055-.02734,.055-.02723)
+        mirrored_witness=witness(mirrored_line,reflect(h),reflect(rh),reflect(rl),"lower")
+        self.assertIn(186,[p["index"] for p in mirrored_witness])
+        self.assertTrue(gate(mirrored_line,mirrored_witness,"lower",mirrored,194,198))
         with patch.object(evaluation,"_triangle_outer_extreme_crossed",return_value=False):
             baseline=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
         winner=self._identity(engine.analyze_geometry(h,l,198,f,_freshness_predicate),f)
