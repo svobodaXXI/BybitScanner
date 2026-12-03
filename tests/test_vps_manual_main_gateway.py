@@ -903,3 +903,82 @@ def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
     assert not params["port_listening"]()
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
+
+
+def test_legacy_recovery_preflight_is_read_only_and_exact_proof_required(tmp_path, monkeypatch):
+    from tools import vps_manual_main_legacy_recovery as recovery
+
+    pwd = pytest.importorskip("pwd")
+    grp = pytest.importorskip("grp")
+    monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=1000))
+    monkeypatch.setattr(grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=1000))
+    monkeypatch.setattr(recovery.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(gateway, "_main_policy", lambda: True)
+    revision = gateway.manual_main_policy_revision(True)
+    site = tmp_path / "nginx"
+    site.write_bytes(b"unchanged")
+    monkeypatch.setattr(gateway, "_unit_attested", lambda *a, **k: tmp_path / "unit")
+    state = ["active"]
+    monkeypatch.setattr(gateway, "_service_state", lambda **k: state[0])
+    monkeypatch.setattr(gateway, "inspect_authenticated_site",
+                        lambda **k: (site, b"unchanged", b"unchanged"))
+    monkeypatch.setattr(gateway, "_read_gateway_health", lambda **k: None)
+    monkeypatch.setattr(gateway, "_verify_anonymous_denial", lambda **k: None)
+    monkeypatch.setattr(gateway, "_verify_effective_login", lambda **k: None)
+    monkeypatch.setattr(gateway, "_main_port_listening", lambda: False)
+    monkeypatch.setattr(recovery, "_sdk_evidence", lambda root: {"sdk": "a" * 64})
+    monkeypatch.setattr(recovery, "_journal_evidence", lambda **k: "b" * 64)
+    identity = ("bybit-main-one", "c" * 64)
+    monkeypatch.setattr(recovery, "_ledger_evidence", lambda *a, **k: (identity, "d" * 64))
+    events = []
+    monkeypatch.setattr(recovery, "_observe",
+                        lambda account, **k: events.append(("observe", k.get("resolved", False))))
+
+    def command(argv, **kwargs):
+        assert argv == ["systemctl", "stop", gateway.UNIT]
+        events.append("stop")
+        state[0] = "inactive"
+
+    def commit(*args, **kwargs):
+        assert state[0] == "inactive"
+        events.append("commit")
+
+    def prepare(*args, **kwargs):
+        events.append("start")
+        state[0] = "active"
+
+    monkeypatch.setattr(gateway, "_command", command)
+    monkeypatch.setattr(recovery, "_commit", commit)
+    monkeypatch.setattr(gateway, "prepare_gateway", prepare)
+    target = "e" * 40
+    args = dict(root=tmp_path, expected_revision=revision, run=None, open_url=None,
+                verify=lambda root: target)
+    preflight = recovery.recover(target, apply_proof=None, **args)
+    assert events == [("observe", False)]
+    proof = preflight.split("proof_sha256=")[1]
+    with pytest.raises(gateway.MainGatewayBlocked, match="approved_proof_changed"):
+        recovery.recover(target, apply_proof="f" * 64, **args)
+    assert events == [("observe", False), ("observe", False)]
+    recovery.recover(target, apply_proof=proof, **args)
+    assert events[-5:] == [("observe", False), "stop", "commit", "start", ("observe", True)]
+
+
+@pytest.mark.parametrize("source_status", ["MATCHED", "UNAVAILABLE", "AMBIGUOUS"])
+def test_legacy_recovery_rejects_nonmatching_exchange_observation(source_status):
+    from io import BytesIO
+    from tools import vps_manual_main_legacy_recovery as recovery
+
+    evidence = {"ok": True, "evidence": {
+        "status": "OBSERVATION_ONLY", "operation": "limit", "state": "UNKNOWN",
+        "action_id": recovery.LEGACY_ZERO_ATTEMPT_ACTION,
+        "sources": {"realtime": {"status": source_status},
+                    "history": {"status": "NOT_FOUND_INCONCLUSIVE"}},
+    }}
+
+    def open_url(url, **kwargs):
+        response = BytesIO(json.dumps(evidence).encode())
+        response.status = 200
+        return response
+
+    with pytest.raises(gateway.MainGatewayBlocked, match="exchange_contradiction_or_unavailable"):
+        recovery._observe("bybit-main-one", open_url=open_url)
