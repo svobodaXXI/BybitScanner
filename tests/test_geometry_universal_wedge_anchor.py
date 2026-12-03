@@ -962,7 +962,56 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
                     # Use candidate-local structural context only for
                     # this direct comparison, not for native selection.
                     direct=engine.evaluate_candidate_pair(upper,lower,highs=qh,lows=ql,current_index=k,candles=p)
-                winner=engine.analyze_geometry(h,l,k,p,_freshness_predicate)
+                # Observe the real selection path without changing any verdict.
+                from unittest.mock import patch
+                eval_pair,rank=engine.evaluate_candidate_pair,engine.rank_geometry
+                preserve=engine._preserve_corrective_episode
+                prefer=engine.prefer_recovered_wedge_hulls
+                native_trace=[]
+                def line_ids(upper,lower):
+                    return tuple(line.get(key) for line in (upper,lower)
+                                 for key in ("anchor_index","second_index"))
+                def target_geometry(g):
+                    return g is not None and line_ids(g.upper_line,g.lower_line)==target
+                def traced_eval(upper,lower,*args,**kwargs):
+                    result=eval_pair(upper,lower,*args,**kwargs)
+                    if line_ids(upper["line"],lower["line"])==target:
+                        pm=getattr(result,"pair_metrics",{}) or {}
+                        native_trace.append(dict(stage="evaluation",
+                            identity=self._identity(result,p),
+                            outer_extreme_crossed=pm.get("triangle_outer_extreme_crossed"),
+                            boundary=engine._is_boundary_structurally_valid(result) if result is not None else None,
+                            actual_highs=[x["index"] for x in kwargs["highs"]],
+                            actual_lows=[x["index"] for x in kwargs["lows"]]))
+                    return result
+                def traced_rank(g):
+                    score=rank(g)
+                    if target_geometry(g):
+                        native_trace.append(dict(stage="rank",score=score))
+                    return score
+                def capture(stage,pool):
+                    for candidate in pool:
+                        if target_geometry(candidate["geometry"]):
+                            native_trace.append(dict(stage=stage,
+                                **{key:candidate.get(key) for key in
+                                   ("mode_priority","strict_wick_exception","body_breaches","score","fresh")}))
+                def traced_preserve(pool,*args,**kwargs):
+                    capture("fresh_pool",pool)
+                    result=preserve(pool,*args,**kwargs)
+                    capture("after_episode",result)
+                    return result
+                def traced_prefer(pool,*args,**kwargs):
+                    result=prefer(pool,*args,**kwargs)
+                    capture("final_pool",result)
+                    return result
+                with patch.object(engine,"evaluate_candidate_pair",traced_eval), \
+                     patch.object(engine,"rank_geometry",traced_rank), \
+                     patch.object(engine,"_preserve_corrective_episode",traced_preserve), \
+                     patch.object(engine,"prefer_recovered_wedge_hulls",traced_prefer):
+                    winner=engine.analyze_geometry(h,l,k,p,_freshness_predicate)
+                print("OWNER_TRIANGLE_NATIVE_TRACE",json.dumps(dict(
+                    symbol=symbol,decision=k,target=target,trace=native_trace),
+                    default=str,sort_keys=True))
                 print("OWNER_TRIANGLE_PREFIX",json.dumps(dict(
                     symbol=symbol,decision=k,target=target,
                     native=self._identity(winner,p),direct=self._identity(direct,p),
