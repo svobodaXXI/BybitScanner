@@ -312,7 +312,7 @@ def read_reserved_native_stop_retry(
     try:
         if (account.value != "paper" or record.trading_account_id != account
                 or record.status != "APPROVED"
-                or record.signal_snapshot.get("pattern") not in ("L-shape", "Falling Wedge", "Rising Wedge")
+                or record.signal_snapshot.get("pattern") not in ("L-shape", "Falling Wedge", "Rising Wedge", "MIRROR")
                 or store.get_robot_candidate(record.candidate_id) != record
                 or any(type(stamp) is not int for stamp in (
                     flow_start_ms, flow_end_ms, now_ms, record.approved_at_ms, record.updated_at_ms))):

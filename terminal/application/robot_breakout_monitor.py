@@ -382,11 +382,12 @@ class RobotBreakoutMonitor:
                 or self._account_id.value != "paper"
                 or record.signal_snapshot.get("pattern") != "MIRROR"):
             return False
-        attempt = self._store().get_robot_reentry_attempt_index(self._account_id, record.candidate_id)
-        return attempt is None or attempt == 1
+        # Every unowned native MIRROR attempt requires a fresh wave and
+        # the existing independently revalidated standalone campaign policy.
+        return True
 
     def _advance_mirror_first_targeting(self, record) -> bool:
-        """Retire invalid/legacy unowned first entries, never submit from a candle."""
+        """Retire invalid/legacy unowned MIRROR entries, never submit from a candle."""
         state = record.robot_state
         _, stopped = self._read_admission_gate()
         reason = "ROBOT_STOPPED before MIRROR impulse" if stopped else None
