@@ -1435,7 +1435,14 @@ class ObserverTests(unittest.TestCase):
     def test_wedge_native_paper_entry_defers_ro_but_keeps_campaign(self):
         self._native_boundary_entry(wedge=True, defer_wedge=True)
 
-    def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False):
+    def test_mirror_native_paper_entry_reuses_campaign_and_structural_stop(self):
+        self._native_boundary_entry(wedge=False, mirror=True)
+
+    def test_mirror_native_target_before_fill_cannot_revive_order(self):
+        self._native_boundary_entry(wedge=False, mirror=True, target_before_fill=True)
+
+    def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
+                               mirror=False, target_before_fill=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1482,12 +1489,12 @@ class ObserverTests(unittest.TestCase):
         state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
                                       "signal_snapshot": snapshot}) if wedge else
                     initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot}))
-        if l_shape:
+        if l_shape or mirror:
             from robot_l_shape import initialize_state as initialize_l_shape
             snapshot = {
-                "pattern": "L-shape", "symbol": symbol.value,
+                "pattern": "MIRROR" if mirror else "L-shape", "symbol": symbol.value,
                 "robot_handoff_ready": True, "scanner_source_timeframe": "1",
-                "l_shape": {
+                ("mirror_entry" if mirror else "l_shape"): {
                     "direction": "LONG", "source_timeframe": "1",
                     "breakout_time_ms": (raw.approved_at_ms // 60_000 - 1) * 60_000,
                     "reference": "101", "stop": "99", "structural_stop": "99",
@@ -1495,6 +1502,13 @@ class ObserverTests(unittest.TestCase):
                     "potential_percent": "7", "reward_risk": "4",
                 },
             }
+            if mirror:
+                terms = snapshot["mirror_entry"]
+                terms.update(stop="100.6", structural_stop="100.6",
+                             level_id="lvl-test", level_timeframe="1", level_source="swing_zone",
+                             level_pattern=None, level_side="lower", level_breakout_direction="DOWN",
+                             confirmation={"kind": "ENGULFING", "timeframe": "1",
+                                           "close_time_ms": terms["breakout_time_ms"] + 60_000})
             state, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot})
         frames = deepcopy(detached["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
@@ -1525,7 +1539,8 @@ class ObserverTests(unittest.TestCase):
         instrument = _instrument(symbol.value)
         with tempfile.TemporaryDirectory() as temp, patch("time.time", side_effect=lambda: clock[0] / 1000 + 0.0001), patch.dict(
                 os.environ, {"BYBITSCANNER_PAPER_DAILY_LOSS_GATE": "ENABLED",
-                             "ROBOT_MIN_ENTRY_RR": "1.5"}):
+                             "ROBOT_MIN_ENTRY_RR": "1.5",
+                             "BYBITSCANNER_MIRROR_STANDALONE_ROBOT": "1"}):
             db = Path(temp) / "paper.sqlite3"
             runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
                 db, book_provider=provider, instrument_snapshot=instrument,
@@ -1544,7 +1559,7 @@ class ObserverTests(unittest.TestCase):
                         symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
                         approved_at_ms=clock[0], updated_at_ms=clock[0])
                     self.assertTrue(created)
-                    if not wedge and not l_shape:
+                    if not wedge and not l_shape and not mirror:
                         from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
                         state["entry_capital_stage"] = {
                             "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": row.snapshot_sha256}
@@ -1557,8 +1572,8 @@ class ObserverTests(unittest.TestCase):
                     facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
                     self.assertTrue(facts["available"])
                     return facts["occupied_ro"]
-                self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape else 0)
-                self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape else None)
+                self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror else 0)
+                self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape or mirror else None)
                 if not defer_wedge:
                     clock[0] = now
                     current_book[0] = book("101.5", "102")
@@ -1596,19 +1611,28 @@ class ObserverTests(unittest.TestCase):
                     current_book[0] = book("101.5", "102")
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
-                if wedge or l_shape:
+                if wedge or l_shape or mirror:
                     from terminal.application.robot_admission import candidate_snapshot_sha256
-                    pin = observer.pin_l_shape_recent_for_entry if l_shape else observer.pin_wedge_recent_for_entry
-                    source_current = (observer.l_shape_impulse_source_current if l_shape
+                    pin = (observer.pin_mirror_recent_for_entry if mirror else
+                           observer.pin_l_shape_recent_for_entry if l_shape else observer.pin_wedge_recent_for_entry)
+                    source_current = (observer.mirror_impulse_source_current if mirror else
+                                      observer.l_shape_impulse_source_current if l_shape
                                       else observer.wedge_impulse_source_current)
-                    event_valid = (observer.l_shape_impulse_event_valid if l_shape
+                    event_valid = (observer.mirror_impulse_event_valid if mirror else
+                                   observer.l_shape_impulse_event_valid if l_shape
                                    else observer.wedge_impulse_event_valid)
-                    intent_key = "l_shape_impulse_intent" if l_shape else "wedge_impulse_intent"
+                    intent_key = ("mirror_impulse_intent" if mirror else
+                                  "l_shape_impulse_intent" if l_shape else "wedge_impulse_intent")
                     self.assertTrue(pin(record))
-                    if not l_shape:
+                    if not l_shape and not mirror:
                         self.assertEqual(wedge_flow_bounds(record, window[0]),
                                          (Decimal("99"), Decimal("101")))
+                    prepared = None
                     def commit(owner):
+                        if mirror:
+                            return owner._robot_commit_mirror_impulse_entry(
+                                record, started.version, ({}, 5000), instrument,
+                                prepared_campaign=prepared)
                         call = (owner._robot_commit_l_shape_impulse_entry if l_shape
                                 else owner._robot_commit_wedge_impulse_entry)
                         return call(record, started.version, ({}, 5000), instrument)
@@ -1626,7 +1650,7 @@ class ObserverTests(unittest.TestCase):
                         runtime.call(lambda owner: reserve(owner, Decimal("10")))
                     def verify_no_candle_entry(owner):
                         monitor = owner._robot_breakout_monitor
-                        if l_shape:
+                        if l_shape or mirror:
                             # A real retest would previously have permitted a candle entry.
                             # The native path must not advance or revise the candidate.
                             candle = {"time_ms": clock[0], "low": "101", "high": "103"}
@@ -1643,12 +1667,54 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
                         self.assertEqual(owner.store.load_active_paper_limits(account, symbol), ())
                     runtime.call(verify_no_candle_entry)
+                    if mirror:
+                        import mirror_retest_robot as policy
+                        from geometry.naked_retest import Boundary
+                        from robot_entry_limit import build_mirror_impulse_limit_research
+                        from terminal.application.triangle_impulse_entry import prepare_mirror_impulse_campaign
+                        from dataclasses import replace
+                        def prepare(owner, *, active=True):
+                            receipt = observer.get_pinned_mirror_recent(record)
+                            quote = build_mirror_impulse_limit_research(
+                                record, receipt, current_book[0], tick_size=instrument.tick_size, now_ms=clock[0])
+                            volume = owner._robot_context.context_for(symbol.value).one_wv_usdt
+                            mirror_policy = policy.MirrorRobotPolicy(
+                                candles=None, account_risk_limit_usdt=lambda _: Decimal("100"),
+                                quantity_step=lambda _: instrument.quantity_step,
+                                one_wv_usdt=lambda: volume)
+                            campaign = {
+                                "campaign_id": "mirror-first-campaign", "campaign_direction": "LONG",
+                                "boundary": Boundary.horizontal("lvl-test", 109, as_of_time_ms=raw.approved_at_ms),
+                                "state": {"phase": policy.PHASE_CAMPAIGN_ACTIVE if active else policy.PHASE_RETEST_PROVEN},
+                            }
+                            return prepare_mirror_impulse_campaign(
+                                owner.store, record, quote,
+                                decide=lambda host, plan: policy.plan_standalone_attachment(
+                                    mirror_policy, direction=plan.direction, entry_price=plan.quoted_price,
+                                    stop_price=plan.stop_price, target_price=plan.take_price,
+                                    campaign=campaign, prior_attempts=(), now_ms=clock[0]))
+                        self.assertIsNone(runtime.call(lambda owner: prepare(owner, active=False)))
+                        self.assertIsNone(runtime.call(commit))  # risk reservation alone is insufficient
+                        prepared = runtime.call(prepare)
+                        self.assertIsNotNone(prepared, "MIRROR campaign policy refused exact quote")
+                        original_prepared = prepared
+                        prepared = replace(prepared, revision=record.state_revision + 1)
+                        self.assertIsNone(runtime.call(commit))  # stale campaign must not submit
+                        prepared = original_prepared
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native fixed-direction first-reservation entry refused")
                     intent = committed.robot_state["execution"][intent_key]
                     self.assertEqual(committed.robot_state["phase"],
+                                     "MIRROR_IMPULSE_ENTRY" if mirror else
                                      "L_SHAPE_IMPULSE_ENTRY" if l_shape else "WEDGE_IMPULSE_ENTRY")
-                    self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
+                    if mirror:
+                        self.assertEqual(committed.robot_state["retest_time_ms"], record.robot_state["retest_time_ms"])
+                        self.assertEqual(committed.robot_state["execution"]["mirror"]["campaign_id"],
+                                         "mirror-first-campaign")
+                        self.assertLessEqual(Decimal(intent["reserved_loss"]),
+                                             Decimal(committed.robot_state["execution"]["mirror"]["worst_case_usdt"]))
+                    else:
+                        self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                         account, record.candidate_id)), 1)
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
@@ -1677,9 +1743,10 @@ class ObserverTests(unittest.TestCase):
                 order_id = committed.robot_state["execution"]["limit_order_id"]
                 self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
-                                 "L_SHAPE_IMPULSE_ENTRY" if l_shape else
+                                 "MIRROR_IMPULSE_ENTRY" if mirror else "L_SHAPE_IMPULSE_ENTRY" if l_shape else
                                  "WEDGE_IMPULSE_ENTRY" if wedge else "TRIANGLE_IMPULSE_ENTRY")
-                self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
+                if not mirror:
+                    self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
                                  {symbol.value: "ENTRY_PENDING"})
                 self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
@@ -1689,6 +1756,18 @@ class ObserverTests(unittest.TestCase):
                     current_book[0] = book(bid, ask)
                     return runtime.call(lambda owner: owner.process_robot_market_event(
                         symbol.value, current_book[0], event_id=event_id, received_at_ms=clock[0]))
+                if target_before_fill:
+                    event("mirror-target-before-fill", "109", "109.1")
+                    event("mirror-return-after-target", "101.5", "102")
+                    order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
+                    self.assertEqual(order.status, "cancelled")
+                    self.assertEqual(order.filled_quantity, 0)
+                    retired = runtime.call(lambda owner: owner.store.get_robot_candidate(record.candidate_id))
+                    self.assertEqual(retired.status, "INVALIDATED")
+                    self.assertEqual(retired.robot_state["invalidated_reason"], "MIRROR_FIRST_RETEST_BEFORE_FILL")
+                    self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
+                        account, symbol)))
+                    return
                 # A marketable quote inside the Triangle must not fill.
                 event("triangle-inside", "99.9", "100")
                 order = runtime.call(lambda owner: owner.store.get_paper_limit(order_id, account))
@@ -1715,6 +1794,9 @@ class ObserverTests(unittest.TestCase):
                     trade.take_price, instrument.tick_size, OrderSide.SELL))
                 self.assertLess(protection.stop_loss, trade.average_entry)
                 self.assertGreater(protection.take_profit, trade.average_entry)
+                if mirror:
+                    self.assertEqual(trade.stop_price, Decimal("100.6") - instrument.tick_size)
+                    self.assertEqual(trade.take_price, Decimal("109"))
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
                                  {symbol.value: "EXPOSURE"})
                 self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
