@@ -490,6 +490,61 @@ def prefer_mandatory_control_contacts(candidates):
     return [c for i,c in enumerate(candidates) if i not in drop]
 
 
+def recover_non_strict_full_span(short_lines, ordinary, side, candles, current_index):
+    """Reuse a real short outer contact only once its full support spans 30 bars.
+
+    The ordinary later-contact ray must start at the same pivot, include the
+    earlier contact in its support and actually cross that confirmed wick.
+    No extra pivots, tolerance change or relaxation of the full support span.
+    """
+    if candles is None or current_index is None:
+        return []
+    result = []
+    for c in short_lines:
+        slope = c["line"]["slope"]
+        if not (slope > 0 if side == "upper" else slope < 0):
+            continue
+        if (c["confirmations"] < 2 or c["structure_span"] < DEFAULT_MIN_LINE_SPAN
+                or c["points"][-1]["index"] <= c["second_index"]):
+            continue
+        for old in ordinary:
+            if (old.get("anchor_index") != c["anchor_index"]
+                    or old.get("second_index", -1) <= c["second_index"]
+                    or not any(p["index"] == c["second_index"]
+                               for p in old.get("points", ()))):
+                continue
+            breaches = evaluate_strict_wedge_wicks(
+                old["line"], candles, side, old["points"][-1]["index"], current_index)
+            if breaches is None or c["second_index"] not in breaches:
+                continue
+            alternative = dict(c, wedge_full_span_contact=side)
+            alternative.pop("short_extension_contact", None)
+            result.append(alternative)
+            break
+    return result
+
+
+def non_strict_full_span_pair_allowed(upper, lower, candles, current_index):
+    up, low = upper.get("wedge_full_span_contact"), lower.get("wedge_full_span_contact")
+    if not up and not low:
+        return True
+    if (up and low) or candles is None or current_index is None:
+        return False
+    strict = lower if up else upper
+    if any(strict.get(k) for k in (
+            "triangle_only", "recovered_structural_start", "short_extension_contact",
+            "wedge_hull_support", "strict_wedge_control_contact",
+            "strict_wedge_control_outer", "strict_wedge_plateau_span_support",
+            "strict_wedge_same_swing_contact")):
+        return False
+    us, ls = upper["line"]["slope"], lower["line"]["slope"]
+    if not (0 < us < ls if up else us < ls < 0):
+        return False
+    end = max(upper["points"][-1]["index"], lower["points"][-1]["index"])
+    return all(evaluate_strict_wedge_wicks(c["line"], candles, side, end, current_index) == []
+               for c, side in ((upper, "upper"), (lower, "lower")))
+
+
 def wedge_hull_pair_allowed(upper, lower, highs, lows, candles, current_index):
     """Extra two-contact edges may pair only with a regular strict boundary.
 

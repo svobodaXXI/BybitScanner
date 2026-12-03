@@ -715,5 +715,118 @@ class PlaysoutOwnerAnchorEvidenceTest(unittest.TestCase):
             default=str,sort_keys=True))
 
 
+class OpOwnerGeometryEvidenceTest(unittest.TestCase):
+    """Two distinct original editor windows; offline diagnosis, no gate waiver."""
+    def _frame(self, packed, digest, start):
+        import base64
+        import hashlib
+        import struct
+        import zlib
+        from itertools import accumulate
+        # Lossless signed integer deltas of OHLC x 100000, exact source rows.
+        raw=zlib.decompress(base64.b64decode(packed))
+        values=list(accumulate(struct.unpack("<"+"h"*(len(raw)//2),raw)))
+        rows=[values[i:i+4] for i in range(0,len(values),4)]
+        self.assertEqual(len(rows),199)
+        self.assertEqual(hashlib.sha256(json.dumps(rows,separators=(",",":")).encode()).hexdigest(),digest)
+        f=pd.DataFrame(rows,columns=["open","high","low","close"])/100000
+        f["time"]=[start+i*300000 for i in range(len(f))]
+        f["volume"]=0.
+        return f
+
+    def _identity(self,g,f):
+        from geometry import engine
+        from wedge.detector import detect_structure
+        if g is None:
+            return None
+        return dict(anchors=[g.upper_line["anchor_index"],g.upper_line["second_index"],
+                    g.lower_line["anchor_index"],g.lower_line["second_index"]],
+                    end=g.end_index,sequence=g.pair_metrics.get("anchor_sequence"),
+                    mode=g.pair_metrics.get("geometry_mode"),validation=g.validation["valid"],
+                    local=engine._is_candidate_local(g,len(f)-1),
+                    fresh=engine._is_candidate_fresh(g,_freshness_predicate),
+                    detected=detect_structure(g,candles=f)["detected"])
+
+    def test_corrected_op_falling_wedge_candidate_boundary(self):
+        # source-original:b5acb79ca6e10ed00c8445a1; source bars SHA
+        # 6546fdfe743f5ce55174d935c5979c0a5cbffdfb122f2158ecf13e35ac9a1b94.
+        f=self._frame(
+            "eNo1lEtPU1EUhTe0t5RCH5S2lPJUAa3Et0bFaOLERBOd+AP8Aw6MMwf+F+dGJ2pUEuNbNIL4FkVRQaE+QNEfsF33u9cO7so53efstdde+8x0r7E5L5pZyWY9LczYDw+EdXvum4UV++plYZP98Ywwaz+9JDxo435IWNX5XuFae+PD4GtvEibsjheEZXvhzRb+Jr1d3/447v+9OfvOfRt1rov7Zn2A/Q/eIxzWul/YrXPrhYHd8xTr557k3vfeR/xn7xbusgnfK0zbvNeErbZAfQO6z+L4hL41e8v/dXvi26lvkv0DdtUPC3fYY+oKlDfBuTn4HbHLvp86Jrwi7LGXviE+34o+z6i3ov0Mer4nb5utoGvKluHdrP+b0f0j9VZtGl0K+j/ULWkN8tXsC9ildYuww5bQzewu96e07mDdQN+kLcI3kB6hfnn7hL5disvHuhSIX4JHm60SX1CeCnX89Sy4iM4hnyLxi54Dl+PzZ/2kvkV76kPc02C/WXEVeK3Ap0OYpw9R/qJ9Y79LmKZvy/Av2TtfQ1wDPjn1LRf3r0Y9D/BVk3wTnmsX3yo+W6WOPtU5iC/mwIR0Dflvin1S1bmwrhZ7RP6MfJwhz+/Y9wvEtYhvAv6r8M1q3YEOv71NOCSeYZ/G7L7vRIeb3GviE/IdUf+3cP419yc0N2nq+MZ6MPZ5Svc1Udcv+BSlW9jXo3YJf43IH6H/tmuO9sN/hjybVU8P5y7gtwH5axA/PvQ9+PmVjwo7NZ8BcfPoNCBeo8zjJ/jUxWMk9meZvt2i3pR8E547Y6f9FDymmb9R9Xkk9m8WHV6iR0nxIe5Rf8bowxXqqovPDvhO845sUL4yfYvybtW89MHvGr4+Zuf9OL54gp9O2Dn81G63OVdVviF4THkdn4+jd7tdZL4qmsewvp12g3xVzYfF+dfRnxl8WRaGfd6mPMPsv+OepHQqots89ezTO7OLvk1QT5v6G5DnMzqF8f3M/xT9Tus9CeAzxzvUKp064bEA/5r2y+gTzWVB8xDg51ny5cQriPlE/lugb9lY77ze5cin87wbec1JiXMN4oqKD1hHvu4UZunPT/w7pDxr6eej+D2L3sPddp39Fr1z0Zx/jed3CV698ks3dUU8kronYf8AWJ+QKw==",
+            "874cd0272253a31b62cdfa6deaaded7464a764e0f21f67f610cf4ea0b85c14db",1795919100000)
+        from geometry import engine
+        from geometry.candidate import build_candidate_lines
+        from geometry.filter import filter_candidates
+        from geometry.triangle_boundaries import local_alternation_pivots
+        from geometry.wedge_boundaries import build_strict_wedge_support_lines
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        target=(147,190,153,179)
+        def pick(pool,a,b):
+            return next((c for c in pool if (c["anchor_index"],c["second_index"])==(a,b)),None)
+        trace=[]
+        for k in (193,198):
+            p=f.iloc[:k+1].copy()
+            h,l=find_pivots(p.copy())
+            qh,ql=local_alternation_pivots(p,k)
+            u,v=filter_candidates(build_candidate_lines(h)),filter_candidates(build_candidate_lines(l))
+            su,sv=build_strict_wedge_support_lines(h,l,u,v,p,k)
+            upper=pick(build_candidate_lines(qh),147,190)
+            lower=pick(build_candidate_lines(ql,min_line_span=1),153,179)
+            self.assertIsNotNone(upper)
+            self.assertIsNotNone(lower)
+            self.assertIsNone(pick(u,147,190))
+            self.assertIsNone(pick(v,153,179))
+            self.assertEqual(evaluate_strict_wedge_wicks(upper["line"],p,"upper",k,k),[])
+            self.assertEqual(evaluate_strict_wedge_wicks(lower["line"],p,"lower",k,k),[])
+            direct=engine.evaluate_candidate_pair(upper,lower,highs=h,lows=l,current_index=k,candles=p)
+            from unittest.mock import patch
+            from geometry.triangle_boundaries import build_short_extension_lines
+            from geometry.wedge_boundaries import recover_non_strict_full_span
+            short=build_short_extension_lines(l,"low",k,p)
+            recovered=recover_non_strict_full_span(short,v,"lower",p,k)
+            actual=pick(recovered,153,179)
+            with patch.object(engine,"recover_non_strict_full_span",return_value=[]):
+                baseline=self._identity(engine.analyze_geometry(h,l,k,p,_freshness_predicate),p)
+            winner=self._identity(engine.analyze_geometry(h,l,k,p,_freshness_predicate),p)
+            if k==193:
+                self.assertIsNone(actual)
+                self.assertEqual(winner,baseline)
+            else:
+                self.assertIsNotNone(actual)
+                self.assertEqual(actual["structure_span"],41)
+                self.assertEqual(actual["wedge_full_span_contact"],"lower")
+                self.assertEqual(baseline["anchors"],[147,190,153,194])
+                self.assertEqual(winner["anchors"],list(target))
+                self.assertEqual(winner["mode"],"CANONICAL")
+                self.assertEqual(winner["sequence"]["family"],"falling")
+                self.assertTrue(all(winner[key] for key in ("detected","fresh","local","validation")))
+                self.assertEqual(recover_non_strict_full_span(short,[],"lower",p,k),[])
+                self.assertEqual(recover_non_strict_full_span(short,v,"lower",None,k),[])
+            trace.append(dict(decision=k,upper_support=[x["index"] for x in upper["points"]],
+                              lower_support=[x["index"] for x in lower["points"]],
+                              strict_upper=pick(su,147,190) is not None,
+                              strict_lower=pick(sv,153,179) is not None,
+                              direct=self._identity(direct,p),baseline=baseline,native=winner))
+        print("OP_CORRECTED_TRACE",json.dumps(trace,default=str,sort_keys=True))
+
+    def test_other_op_false_positive_native_boundary(self):
+        # source-original:cc1c65ddcffd3a0c3e525806; source bars SHA
+        # 2d74d1606f07997bdbe9ba60eb633f0e8eb5abed5453d7f7207e3277caba9441.
+        f=self._frame(
+            "eNpNVNtuElEU3TMMMANlLmU6QLG11kuaNF7ig/oP/qhfYox3Y9RqJbZCaUuB0pbGxJftOmv2gy8szuzrWmfvE/db8lkDEfHki9aAicw0Ae7KK30KXJF9XQMGMtBVYEWOFCBV+Hvuj7zXBn5j+akd4C3gBjCTc82AN+Ub/Xfhvwts4nvEOhPiXeS/ze+H9MtkrCvAugy1yXwD3QLW5FQrwB6+56z7hvVTfA+BDeT12dcV43fkLfvqym/2E8qS/KqyYJ2mnNFeRR/u3JGRxc+0xbwlNgy3wKvFuifsq4I67uTLsfG5oL2Hc491h7QL8vvUb2n+f7XK/BMt+H2udeZbaEz7FfsqwGuN+i8Y74NfyHxnrFfgHmL2d0EdPNMrkmue16Gji2+DV8l3wvMm9OgDc/AojJ+z34Bfj/wPNKX+p9SxY9g0nXzUd3WeyEt9SP85+xPEJ/Q/5hwEyJ8z7oRxOfKk7OeIfOvIU6XfJfkEdi8h8kWmY5fxl/Rz81XqOeU9un5C8r1kf6HF15A/pX1GfQLo4VudmDpNGZdCnx7z7Vv+BfuvoE+x+yjvZWT6L9mXB/sq7+WcOtTAz/X5SD7oDvNMtQ1cRR8B7VPG5cDM5qvKuqXu7p47xAl5VcC7RvuccxDIH9uLGeMjzIeL7yN/l35Lq3NtczllnNu/ku8h+3f7tWn6lbzGvH+3jwn9lrbPY/o3wL9Jnc5s3wa0d+1eU5vzB+B9h/qc0u70iulf6p2AR/Yf3z7sXfpdk4eH9yGi/Yq8I/TTIJ+F6XFu/RxwfiObW7H3oI15Luf0K/UvYE9Zd0x8Li/0Gf0+Mt89+a7b9p6V8zbSdWAL8TXWLfe1sHlPoHPEfdpjXM/23cO75/G+P+l91h/wHctgD+we28w/5rsQ2vvWwhw3bf6cDtvI85j1fvCdi8FzgzxfM08hv8hzB3WEczfiucC+19jXkP4d5AvJc8j9Tmw+2vieM36Pc+vLO96/4N3wbZ9XeF7Yvsx5L3Wrk0GH3N6Tts2ByD+kJI0f",
+            "cd01f53a54979cea34bcfdafe47f6374631d28526f0cc0b37441b14bba9f344d",1796002200000)
+        from geometry import engine
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        h,l=find_pivots(f.copy())
+        winner=engine.analyze_geometry(h,l,198,f,_freshness_predicate)
+        # Historical owner-negative original geometry, not a claim that
+        # every possible later pattern on this ticker is invalid.
+        slope=(.06914-.0692)/(142-107)
+        old_upper=dict(anchor_index=107,anchor_price=.0692,slope=slope,intercept=.0692-slope*107)
+        breaches=evaluate_strict_wedge_wicks(old_upper,f,"upper",183,198)
+        self.assertIn(156,breaches)
+        print("OP_FALSE_POSITIVE_TRACE",json.dumps(dict(old_upper_breaches=breaches,
+              native=self._identity(winner,f)),default=str,sort_keys=True))
+
+
 if __name__ == "__main__":
     unittest.main()
