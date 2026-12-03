@@ -691,17 +691,29 @@ def main() -> int:
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--enable-boot", action="store_true")
     actions.add_argument("--set-policy", choices=("enabled", "disabled"))
+    actions.add_argument("--recover-legacy-limit", action="store_true",
+                         help="one incident only; read-only unless an exact proof is approved")
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--expected-policy-revision")
+    parser.add_argument("--apply-recovery-proof")
     args = parser.parse_args()
     if args.enable_boot and args.expected_policy_revision is not None:
         parser.error("boot registration cannot change policy")
-    if args.set_policy and args.expected_policy_revision is None:
-        parser.error("policy transition requires exact previous revision")
+    if (args.set_policy or args.recover_legacy_limit) and args.expected_policy_revision is None:
+        parser.error("operation requires exact previous revision")
+    if args.apply_recovery_proof is not None and not args.recover_legacy_limit:
+        parser.error("recovery proof requires the incident-specific operation")
     try:
         with _owner_action_lifecycle_guard():
             if args.enable_boot:
                 result = enable_gateway_boot(args.expected_sha, root=ROOT)
+            elif args.recover_legacy_limit:
+                from tools.vps_manual_main_legacy_recovery import recover
+                result = recover(
+                    args.expected_sha, root=ROOT, expected_revision=args.expected_policy_revision,
+                    apply_proof=args.apply_recovery_proof, run=subprocess.run,
+                    open_url=urlopen, verify=verify_release,
+                )
             else:
                 result = set_gateway_policy(
                     args.expected_sha, root=ROOT, enabled=args.set_policy == "enabled",

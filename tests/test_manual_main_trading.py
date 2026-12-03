@@ -494,3 +494,50 @@ def test_main_worker_restarts_from_the_same_protected_policy_without_orders(tmp_
     path.write_text("invalid policy")
     server.main()
     assert observed[-1] == (False, None)
+
+
+def test_legacy_recovery_preserves_original_identity_and_never_replays(setup):
+    from terminal.application.manual_main_trading import LEGACY_ZERO_ATTEMPT_ACTION
+    import hashlib
+    import json
+
+    trader, _, api, ledger = setup
+    request = {**MARKET, "client_action_id": LEGACY_ZERO_ATTEMPT_ACTION, "limit_price": "99"}
+    fingerprint = hashlib.sha256(json.dumps(
+        {"operation": "limit", "payload": request},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode()).hexdigest()
+    ledger.reserve(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, fingerprint, "limit")
+    ledger.finish(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, "UNKNOWN", None)
+    ledger.reserve("bybit-other", "other-unresolved", "a" * 64, "limit")
+    ledger.finish("bybit-other", "other-unresolved", "UNKNOWN", None)
+    with pytest.raises(ManualMainTradeBlocked, match="identity_changed"):
+        ledger.reconcile_legacy_zero_attempt((ACCOUNT, "b" * 64), "c" * 64)
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    ledger.reconcile_legacy_zero_attempt((ACCOUNT, fingerprint), "c" * 64)
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 0}
+    assert ledger.reconciliation_counts("bybit-other") == {"pending": 0, "unknown": 1}
+    original = trader.submit("limit", request)
+    assert original["status"] == "rejected"
+    assert original["reason_code"] == "historical_transport_not_dispatched"
+    assert original["order_id"] is None
+    assert api.calls == []
+    with pytest.raises(ManualMainTradeBlocked):
+        ledger.reconcile_legacy_zero_attempt((ACCOUNT, fingerprint), "c" * 64)
+    assert ledger._conn.execute(
+        "SELECT previous_state,resolved_state,fingerprint,proof_sha256 FROM manual_main_legacy_recovery"
+    ).fetchall() == [("UNKNOWN", "NOT_DISPATCHED", fingerprint, "c" * 64)]
+
+
+@pytest.mark.parametrize("operation,state", [("market", "UNKNOWN"), ("limit", "PENDING")])
+def test_legacy_recovery_refuses_wrong_operation_or_state(setup, operation, state):
+    from terminal.application.manual_main_trading import LEGACY_ZERO_ATTEMPT_ACTION
+
+    _, _, api, ledger = setup
+    ledger.reserve(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, "a" * 64, operation)
+    if state == "UNKNOWN":
+        ledger.finish(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, "UNKNOWN", None)
+    with pytest.raises(ManualMainTradeBlocked, match="identity_mismatch"):
+        ledger.reconcile_legacy_zero_attempt((ACCOUNT, "a" * 64), "b" * 64)
+    assert ledger.reconciliation_counts(ACCOUNT)[state.lower()] == 1
+    assert api.calls == []
