@@ -1568,6 +1568,8 @@ class ObserverTests(unittest.TestCase):
                 upper_line={"slope": -2, "intercept": 303},
                 lower_line={"slope": -1, "intercept": 200},
                 apex={"index": 103, "price": 97, "valid_intersection": True})
+            if stop_retry:
+                geometry["start_index"] = 95
         source_ms = offset + 1_500_000
         snapshot = {
             "pattern": "Falling Wedge" if wedge else "Triangle Compression", "symbol": symbol.value,
@@ -1959,6 +1961,48 @@ class ObserverTests(unittest.TestCase):
                                 terms2.update(stop="100.9", structural_stop="100.9")
                         state2, _ = initialize_l_shape({"status": "APPROVED", "signal_snapshot": snapshot2})
                     clock[0] = raw2.approved_at_ms
+                    if wedge:
+                        # Actual native STOP produced a terminal X2 marker.
+                        # Advance the old observation before new Admission:
+                        # the later row revision must not consume risk, own
+                        # the symbol, rewrite the trade, or fence the new host.
+                        from scanner_geometry_cursor import (
+                            wedge_monitoring_target, wedge_monitoring_window,
+                        )
+                        def observe_prior(owner):
+                            store = owner.store
+                            prior = store.get_robot_candidate(first_id)
+                            self.assertEqual(prior.status, "CLOSED")
+                            marker = prior.robot_state["wedge_monitoring"]
+                            self.assertEqual(marker["status"], "PENDING")
+                            self.assertEqual(marker["closed_trade_id"], stopped.trade_id)
+                            self.assertEqual(marker["closed_exit_reason"], "STOP")
+                            cursor, horizon = wedge_monitoring_window(prior.signal_snapshot)
+                            last_closed = 100 + (clock[0] - source_ms) // 60_000 - 1
+                            self.assertGreater(last_closed, cursor)
+                            self.assertLess(last_closed, horizon)
+                            target = wedge_monitoring_target(prior.signal_snapshot)
+                            self.assertGreater(target, Decimal("102"))
+                            bars = tuple({
+                                "closed": True, "timeframe": "1", "geometry_index": index,
+                                "time_ms": source_ms + (index - 100) * 60_000,
+                                "high": "102", "low": "98", "close": "100",
+                            } for index in range(cursor + 1, last_closed + 1))
+                            monitor = owner._robot_breakout_monitor
+                            with patch.object(monitor, "_get_wedge_observation_candles",
+                                              return_value=bars):
+                                self.assertTrue(monitor._observe_one_expired_wedge())
+                            observed = store.get_robot_candidate(first_id)
+                            self.assertEqual(observed.status, "CLOSED")
+                            self.assertGreater(observed.updated_at_ms, prior.updated_at_ms)
+                            self.assertEqual(observed.robot_state["execution"], prior.robot_state["execution"])
+                            self.assertEqual(observed.robot_state["wedge_monitoring"]["status"], "PENDING")
+                            self.assertEqual(observed.robot_state["wedge_monitoring"]["last_proven_index"],
+                                             last_closed)
+                            self.assertEqual(store.get_robot_trade(stopped.trade_id), stopped)
+                            self.assertEqual(store.load_active_paper_limits(account, symbol), ())
+                        runtime.call(observe_prior)
+                        self.assertEqual(runtime.call(occupied), 0)
                     from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
                     from terminal.application.robot_admission import _reserve_reentry_with_canonical_candidate
                     def admit_retry(owner):

@@ -2,7 +2,9 @@ import unittest
 
 import pandas as pd
 
-from robot_state_machine import boundary_price
+from robot_state_machine import (
+    RobotStateMachineError, boundary_price, replay_wedge_monitoring,
+)
 
 from scanner_geometry_cursor import (
     ScannerGeometryCursorError,
@@ -11,6 +13,8 @@ from scanner_geometry_cursor import (
     load_scanner_catchup_closed_candles,
     project_frozen_geometry_to_robot_1m,
     project_latest_geometry_index,
+    wedge_monitoring_x2_index,
+    wedge_monitoring_end_reason,
 )
 
 
@@ -139,6 +143,79 @@ class ScannerGeometryCursorTests(unittest.TestCase):
         self.assertLess(0.12681, boundary_price(
             snapshot, side="upper", geometry_index=index,
         ))
+
+    def test_wedge_x2_projects_native_start_and_fractional_apex_once(self):
+        from decimal import Decimal
+        for minutes in (1, 5, 60):
+            with self.subTest(minutes=minutes):
+                snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+                    geometry_index=199, source_candle_time_ms=1_800_000,
+                    timeframe="1",
+                ), apex_index=220.25)
+                source = snapshot["geometry"]
+                source["start_index"] = 180
+                source["pair_metrics"] = {"reference_price": 100, "start_width": 20}
+                snapshot["scanner_source_timeframe"] = str(minutes)
+                snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+                    source, source_timeframe=str(minutes),
+                )
+                self.assertEqual(snapshot["robot_geometry"]["start_index"], 180)
+                horizon = Decimal(199) + Decimal("61.5") * minutes
+                self.assertEqual(wedge_monitoring_x2_index(snapshot), horizon)
+                self.assertIsNone(wedge_monitoring_end_reason(
+                    snapshot, geometry_index=int(horizon), candle_high=119, candle_low=99,
+                ))
+                self.assertEqual(wedge_monitoring_end_reason(
+                    snapshot, geometry_index=int(horizon) + 1, candle_high=119, candle_low=99,
+                ), "WEDGE_X2_EXCEEDED")
+
+    def test_wedge_monitoring_target_is_full_potential_both_directions(self):
+        for pattern, before, touched in (
+            ("Falling Wedge", (119, 99), (120, 99)),
+            ("Rising Wedge", (101, 81), (101, 80)),
+        ):
+            with self.subTest(pattern=pattern):
+                snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+                    geometry_index=199, source_candle_time_ms=1_800_000,
+                    timeframe="1",
+                ), apex_index=220)
+                snapshot["pattern"] = pattern
+                snapshot["scanner_source_timeframe"] = "1"
+                snapshot["geometry"]["start_index"] = 180
+                snapshot["geometry"]["pair_metrics"] = {
+                    "reference_price": 100, "start_width": 20,
+                }
+                for index in (200, 220, 221, 260):
+                    self.assertIsNone(wedge_monitoring_end_reason(
+                        snapshot, geometry_index=index, candle_high=before[0], candle_low=before[1],
+                    ))
+                    self.assertEqual(wedge_monitoring_end_reason(
+                        snapshot, geometry_index=index, candle_high=touched[0], candle_low=touched[1],
+                    ), "WEDGE_POTENTIAL_REACHED")
+                self.assertEqual(wedge_monitoring_end_reason(
+                    snapshot, geometry_index=261, candle_high=before[0], candle_low=before[1],
+                ), "WEDGE_X2_EXCEEDED")
+
+    def test_wedge_x2_rejects_missing_or_inconsistent_frozen_evidence(self):
+        snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+            geometry_index=199, source_candle_time_ms=1_800_000, timeframe="1",
+        ))
+        snapshot["scanner_source_timeframe"] = "5"
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_x2_index(snapshot)
+        snapshot["geometry"]["start_index"] = 180
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_x2_index(snapshot)
+        snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe="5",
+        )
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_end_reason(
+                snapshot, geometry_index=200, candle_high=101, candle_low=99,
+            )
+        snapshot["robot_geometry"]["apex"]["index"] += 1
+        with self.assertRaises(ScannerGeometryCursorError):
+            wedge_monitoring_x2_index(snapshot)
 
     def test_projection_advances_in_frozen_index_space(self):
         snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
@@ -270,6 +347,113 @@ class ScannerGeometryCursorTests(unittest.TestCase):
         self.assertEqual(len(candles), 1)
         self.assertEqual(candles[0]["time_ms"], 1_980_000)
         self.assertEqual(candles[0]["geometry_index"], 202)
+
+    def _x2_snapshot(self, minutes=1):
+        snapshot = _snapshot(build_scanner_geometry_cursor_anchor(
+            geometry_index=199, source_candle_time_ms=1_800_000,
+            timeframe="1",
+        ), apex_index=202)
+        snapshot["scanner_source_timeframe"] = str(minutes)
+        snapshot["geometry"]["start_index"] = 180
+        snapshot["geometry"]["pair_metrics"] = {
+            "reference_price": 100, "start_width": 20,
+        }
+        snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe=str(minutes),
+        )
+        return snapshot
+
+    def test_x2_replay_preserves_intermediate_target_after_apex(self):
+        snapshot = self._x2_snapshot()
+        calls = []
+        frame = _frame([1_800_000 + i * 60_000 for i in range(8)])
+        frame.loc[4, "high"] = 120  # first target at index 203, AFTER apex 202
+
+        def loader(symbol, timeframe, limit, minimum):
+            calls.append((symbol, timeframe, limit, minimum))
+            return frame
+
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=loader, wedge_monitoring_only=True,
+        )
+        self.assertEqual(calls, [("TESTUSDT", "1", 27, 2)])
+        self.assertEqual([c["geometry_index"] for c in candles], list(range(200, 206)))
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (
+            203, "WEDGE_POTENTIAL_REACHED",
+        ))
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles[:3]), (202, None))
+        with self.assertRaisesRegex(RobotStateMachineError, "range is incomplete"):
+            replay_wedge_monitoring(snapshot, candles[1:])
+        wrong_time = dict(candles[0], time_ms=candles[1]["time_ms"])
+        with self.assertRaisesRegex(RobotStateMachineError, "timestamp differs"):
+            replay_wedge_monitoring(snapshot, [wrong_time])
+
+    def test_x2_catchup_skips_native_m5_constituents_and_rejects_live_gap(self):
+        snapshot = self._x2_snapshot(5)
+        frame = _frame([1_800_000 + i * 60_000 for i in range(7)])
+        frame.loc[3, "high"] = 120  # in already closed M5 source candle
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=lambda *a, **k: frame,
+            wedge_monitoring_only=True,
+        )
+        self.assertEqual([c["geometry_index"] for c in candles], [204])
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (204, None))
+        gap = _frame([1_800_000 + i * 60_000 for i in (0, 4, 6, 7)])
+        with self.assertRaisesRegex(ScannerGeometryCursorError, "incomplete or non-contiguous"):
+            load_scanner_catchup_closed_candles(
+                "TESTUSDT", snapshot, candle_loader=lambda *a, **k: gap,
+                wedge_monitoring_only=True,
+            )
+
+    def test_x2_equality_is_live_and_strictly_later_time_is_terminal(self):
+        snapshot = self._x2_snapshot()
+        # X2=224; equality still requires all preceding observations.
+        frame = _frame([1_800_000 + i * 60_000 for i in range(27)])
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=lambda *a, **k: frame,
+            wedge_monitoring_only=True,
+        )
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (224, None))
+        # A proven index strictly after X2 ends monitoring, even if an earlier
+        # target is unknown. This is not permission to replay order events.
+        late = _frame([1_800_000 + i * 60_000 for i in (26, 27)])
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=lambda *a, **k: late,
+            wedge_monitoring_only=True,
+        )
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(replay_wedge_monitoring(snapshot, candles), (
+            225, "WEDGE_X2_EXCEEDED",
+        ))
+
+    def test_x2_resume_needs_only_proven_cursor_suffix_and_keeps_first_terminal(self):
+        snapshot = self._x2_snapshot()
+        calls = []
+        # Source history before cursor 220 is no longer needed. X2=224.
+        frame = _frame([1_800_000 + i * 60_000 for i in range(22, 28)])
+        frame.loc[1, "high"] = 120  # 222, before strict expiry at 225
+
+        def loader(symbol, timeframe, limit, minimum):
+            calls.append(limit)
+            return frame
+
+        candles = load_scanner_catchup_closed_candles(
+            "TESTUSDT", snapshot, candle_loader=loader,
+            wedge_monitoring_only=True, after_geometry_index=220,
+        )
+        self.assertEqual(calls, [6])
+        self.assertEqual([c["geometry_index"] for c in candles], list(range(221, 226)))
+        self.assertEqual(replay_wedge_monitoring(
+            snapshot, candles, after_geometry_index=220,
+        ), (222, "WEDGE_POTENTIAL_REACHED"))
+        with self.assertRaisesRegex(RobotStateMachineError, "range is incomplete"):
+            replay_wedge_monitoring(snapshot, candles[1:], after_geometry_index=220)
+        with self.assertRaisesRegex(ScannerGeometryCursorError, "continuation cursor"):
+            load_scanner_catchup_closed_candles(
+                "TESTUSDT", snapshot, candle_loader=loader,
+                wedge_monitoring_only=True, after_geometry_index=225,
+            )
+        self.assertEqual(calls, [6])
 
     def test_catchup_validates_snapshot_before_market_data_read(self):
         calls = []

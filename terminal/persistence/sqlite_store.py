@@ -5660,9 +5660,31 @@ class SQLiteStore:
                     or candidate.symbol != symbol
                     or candidate.status not in {"INVALIDATED", "EXPIRED"}
                     or candidate.state_revision < 1
-                    or not candidate.approved_at_ms <= row["reserved_at_ms"]
-                       <= candidate.updated_at_ms < confirmed_at_ms
                     or not isinstance(candidate.robot_state, dict)):
+                return False
+            terminal_at_ms = candidate.updated_at_ms
+            if "wedge_monitoring" in candidate.robot_state:
+                # X2 observation may update the terminal candidate later,
+                # without changing its execution lifecycle. Use only the
+                # timestamp frozen by the original EXPIRED transition.
+                marker = candidate.robot_state["wedge_monitoring"]
+                if (candidate.status != "EXPIRED"
+                        or candidate.robot_state.get("phase") != "EXPIRED_AT_APEX"
+                        or candidate.signal_snapshot.get("pattern") not in
+                           ("Falling Wedge", "Rising Wedge")
+                        or not isinstance(marker, dict)
+                        or type(marker.get("version")) is not int
+                        or marker["version"] != 1
+                        or marker.get("status") not in ("PENDING", "COMPLETE")
+                        or marker.get("snapshot_sha256") != candidate.snapshot_sha256
+                        or not set(marker) <= {"version", "status", "snapshot_sha256",
+                                               "terminal_at_ms", "last_proven_index", "end_reason"}
+                        or type(marker.get("terminal_at_ms")) is not int):
+                    return False
+                terminal_at_ms = marker["terminal_at_ms"]
+            if not (candidate.approved_at_ms <= row["reserved_at_ms"]
+                    <= terminal_at_ms <= candidate.updated_at_ms <= now_ms
+                    and terminal_at_ms < confirmed_at_ms):
                 return False
             execution = candidate.robot_state.get("execution", {})
             if execution != {}:
@@ -5679,9 +5701,9 @@ class SQLiteStore:
                         or execution["stopped_without_entry_reason"] != "WEDGE_IMPULSE_APEX_REACHED"
                         or type(execution["stopped_without_entry_at_ms"]) is not int
                         or not row["reserved_at_ms"] <= execution["stopped_without_entry_at_ms"]
-                           <= candidate.updated_at_ms):
+                           <= terminal_at_ms):
                     return False
-            last_terminal = max(last_terminal, candidate.updated_at_ms)
+            last_terminal = max(last_terminal, terminal_at_ms)
 
         positions = self._connection.execute(
             """SELECT * FROM position_projections
@@ -6160,6 +6182,26 @@ class SQLiteStore:
             (trading_account_id.value, *wanted),
         )
         return tuple(_robot_candidate_from_row(row) for row in rows)
+
+    def next_pending_wedge_monitoring_candidate(
+        self, trading_account_id: TradingAccountId, *, after_candidate_id: str = "",
+    ) -> RobotCandidateRecord | None:
+        """One exact, newly marked terminal Wedge observation (never an order owner).
+
+        The background Robot monitor uses keyset rotation. Existing historical
+        EXPIRED rows without the explicit marker are not reopened or parsed.
+        No schema migration, new ledger or owner-thread query is required.
+        """
+        self._assert_owner()
+        row = self._connection.execute(
+            """SELECT * FROM robot_candidates
+               WHERE trading_account_id=? AND status IN ('EXPIRED', 'CLOSED') AND candidate_id>?
+                 AND json_extract(robot_state_json, '$.wedge_monitoring.version')=1
+                 AND json_extract(robot_state_json, '$.wedge_monitoring.status')='PENDING'
+               ORDER BY candidate_id LIMIT 1""",
+            (trading_account_id.value, after_candidate_id),
+        ).fetchone()
+        return _robot_candidate_from_row(row) if row is not None else None
 
     def load_active_robot_candidate_states(
         self, trading_account_id: TradingAccountId,
@@ -6701,6 +6743,7 @@ class SQLiteStore:
     def save_robot_candidate_state(
         self, candidate_id: str, *, status: str, robot_state: dict[str, object],
         expected_revision: int, updated_at_ms: int,
+        expected_running_runtime_version: int | None = None,
     ) -> RobotCandidateRecord:
         self._assert_owner()
         if status not in ROBOT_CANDIDATE_STATUSES or expected_revision < 0 or updated_at_ms < 0:
@@ -6710,10 +6753,20 @@ class SQLiteStore:
                    else self._transaction())
         with context:
             current = self._connection.execute(
-                "SELECT status FROM robot_candidates WHERE candidate_id=?", (candidate_id,),
+                "SELECT status, trading_account_id FROM robot_candidates WHERE candidate_id=?", (candidate_id,),
             ).fetchone()
             if current is None:
                 raise PersistenceError("Robot candidate does not exist")
+            if expected_running_runtime_version is not None:
+                # The X2 observation read its source outside the writer
+                # transaction. Fence the observation commit against STOP,
+                # PAUSE, recovery or a new runtime revision atomically.
+                runtime = self.get_robot_runtime_state(
+                    TradingAccountId(current["trading_account_id"]),
+                )
+                if (runtime is None or runtime.version != expected_running_runtime_version
+                        or (runtime.mode, runtime.recovery_status) != ("ROBOT_RUNNING", "READY")):
+                    raise ConcurrentUpdate("Robot runtime changed during observation")
             if status not in ROBOT_CANDIDATE_TRANSITIONS[current["status"]]:
                 raise PersistenceError("Robot candidate lifecycle cannot move backwards")
             cursor = self._connection.execute(
@@ -7034,11 +7087,38 @@ class SQLiteStore:
                  _decimal_text(realized_pnl_usdt), _decimal_text(realized_pnl_pct),
                  _optional_decimal_value(fees_costs_usdt), updated_at_ms, trade_id),
             )
-            cursor = self._connection.execute(
-                """UPDATE robot_candidates SET status='CLOSED', updated_at_ms=?
-                   WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?""",
-                (updated_at_ms, record.candidate_id, updated_at_ms),
-            )
+            # Keep the frozen source identity after a newly committed PAPER
+            # Wedge STOP or CATAPULT_FULL. Observation is not reentry authority.
+            # No network, geometry calculation or second transaction here.
+            cursor = None
+            if (exit_reason in ("STOP", "CATAPULT_FULL")
+                    and record.trading_account_id.value == "paper"
+                    and record.pattern in ("Falling Wedge", "Rising Wedge")):
+                cursor = self._connection.execute(
+                    """UPDATE robot_candidates
+                       SET status='CLOSED', updated_at_ms=?,
+                           state_revision=state_revision+1,
+                           robot_state_json=json_set(robot_state_json, '$.wedge_monitoring',
+                               json_object('version', 1, 'status', 'PENDING',
+                                   'snapshot_sha256', snapshot_sha256,
+                                   'closed_trade_id', ?, 'closed_exit_time_ms', ?,
+                                   'closed_exit_reason', ?))
+                       WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?
+                         AND trading_account_id='paper'
+                         AND json_extract(signal_snapshot_json, '$.pattern')=?
+                         AND json_type(signal_snapshot_json, '$.geometry.start_index')='integer'
+                         AND json_type(signal_snapshot_json, '$.scanner_geometry_cursor')='object'
+                         AND json_type(robot_state_json)='object'
+                         AND json_type(robot_state_json, '$.wedge_monitoring') IS NULL""",
+                    (updated_at_ms, record.trade_id, exit_time_ms, exit_reason,
+                     record.candidate_id, updated_at_ms, record.pattern),
+                )
+            if cursor is None or cursor.rowcount != 1:
+                cursor = self._connection.execute(
+                    """UPDATE robot_candidates SET status='CLOSED', updated_at_ms=?
+                       WHERE candidate_id=? AND status='OPEN' AND updated_at_ms<=?""",
+                    (updated_at_ms, record.candidate_id, updated_at_ms),
+                )
             if cursor.rowcount != 1:
                 raise ConcurrentUpdate("Robot candidate changed before trade close")
         return self.get_robot_trade(trade_id), True  # type: ignore[return-value]

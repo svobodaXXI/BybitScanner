@@ -714,6 +714,9 @@ class StopReentryPaperFillE2E(MirrorStandaloneHarness):
     "native_apex_unknown_reason", "native_apex_order_intent",
     "native_apex_bad_time", "native_apex_wrong_pattern", "native_apex_wrong_phase",
     "native_apex_cancelled_limit", "native_apex_stale_confirmation",
+    "native_apex_x2_observed", "native_apex_x2_bad_time",
+    "native_apex_x2_missing_time", "native_apex_x2_foreign_snapshot",
+    "native_apex_x2_stale_confirmation", "native_apex_x2_order_intent",
 ))
 def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
     """Only never-submitted terminal initial reservations release a fresh entry."""
@@ -772,9 +775,23 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
                     "stopped_without_entry_reason": "WEDGE_IMPULSE_APEX_REACHED",
                 },
             }
-            if case == "native_apex_expired":
+            if case == "native_apex_expired" or "native_apex_x2" in case:
                 terminal_status = "EXPIRED"
                 terminal_state["phase"] = "EXPIRED_AT_APEX"
+                if "native_apex_x2" in case:
+                    terminal_state["wedge_monitoring"] = {
+                        "version": 1, "status": "PENDING",
+                        "snapshot_sha256": current.snapshot_sha256,
+                        "terminal_at_ms": 300_000,
+                    }
+                    if case == "native_apex_x2_bad_time":
+                        terminal_state["wedge_monitoring"]["terminal_at_ms"] = 299_999
+                    elif case == "native_apex_x2_missing_time":
+                        del terminal_state["wedge_monitoring"]["terminal_at_ms"]
+                    elif case == "native_apex_x2_foreign_snapshot":
+                        terminal_state["wedge_monitoring"]["snapshot_sha256"] = "0" * 64
+                    elif case == "native_apex_x2_order_intent":
+                        terminal_state["execution"]["limit_order_id"] = "unresolved-intent"
             elif case == "native_apex_unknown_reason":
                 terminal_state["execution"]["stopped_without_entry_reason"] = "UNKNOWN"
             elif case == "native_apex_order_intent":
@@ -787,6 +804,17 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
             "first", status=terminal_status, robot_state=terminal_state,
             expected_revision=current.state_revision, updated_at_ms=300_000,
         )
+        if "native_apex_x2" in case:
+            expired = store.get_robot_candidate("first")
+            observed = dict(expired.robot_state)
+            observed["wedge_monitoring"] = {
+                **observed["wedge_monitoring"], "last_proven_index": 15,
+                "end_reason": None,
+            }
+            store.save_robot_candidate_state(
+                "first", status="EXPIRED", robot_state=observed,
+                expected_revision=expired.state_revision, updated_at_ms=400_000,
+            )
         if case in {"cancelled_limit", "active_limit", "native_apex_cancelled_limit"}:
             store.create_paper_limit(
                 client_action_id="old-create", request_fingerprint="create",
@@ -826,9 +854,11 @@ def test_initial_reservation_requires_pristine_terminal_proof(tmp_path, case):
         assert not store.load_robot_reentry_campaign_trades(account, "first")
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
         snapshot = lshape(breakout_ms=240_000 if case in
-                          {"stale_confirmation", "native_apex_stale_confirmation"} else 360_000)
+                          {"stale_confirmation", "native_apex_stale_confirmation",
+                           "native_apex_x2_stale_confirmation"} else 360_000)
         if case not in {"pristine", "missing_flat", "missing_flat_no_execution_key",
-                        "missing_flat_native_apex", "native_apex", "native_apex_expired"}:
+                        "missing_flat_native_apex", "native_apex", "native_apex_expired",
+                        "native_apex_x2_observed"}:
             with pytest.raises(ReentryProposalRejected) as error, store.robot_admission_transaction():
                 automatic_reentry_proposal(
                     store, account, candidate_id="second", symbol=symbol,
