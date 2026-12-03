@@ -109,15 +109,16 @@ def reconcile_restart(
                 )
             )
             continue
-        if state.get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY"):
+        if state.get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
             wedge = state.get("phase") == "WEDGE_IMPULSE_ENTRY"
             l_shape = state.get("phase") == "L_SHAPE_IMPULSE_ENTRY"
+            mirror = state.get("phase") == "MIRROR_IMPULSE_ENTRY"
             pattern = snapshot.get("pattern")
-            mode = "L_SHAPE_IMPULSE_LIMIT_V1" if l_shape else (
+            mode = "MIRROR_IMPULSE_LIMIT_V1" if mirror else "L_SHAPE_IMPULSE_LIMIT_V1" if l_shape else (
                 "WEDGE_IMPULSE_LIMIT_V1" if wedge else "TRIANGLE_IMPULSE_LIMIT_V1")
-            if (pattern not in (("L-shape",) if l_shape else (
+            if (pattern not in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
                     ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
-                    or (l_shape and robot_l_shape.frozen_terms(snapshot).direction != state.get("direction"))
+                    or ((l_shape or mirror) and robot_l_shape.frozen_terms(snapshot).direction != state.get("direction"))
                     or state.get("pattern") != pattern
                     or (wedge and state.get("direction") !=
                         {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[pattern])):
@@ -126,7 +127,7 @@ def reconcile_restart(
             # process restart; the native matcher rejects the old READY epoch,
             # and the owner cancels or finalizes the exact existing order.
             execution = state.get("execution") or {}
-            intent = execution.get("l_shape_impulse_intent" if l_shape else
+            intent = execution.get("mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                 "wedge_impulse_intent" if wedge else "triangle_impulse_intent") if isinstance(execution, Mapping) else None
             if (not isinstance(intent, Mapping)
                     or execution.get("entry_mode") != mode
@@ -144,7 +145,7 @@ def reconcile_restart(
                 raise RobotRestartError("Triangle pending entry ownership is unproven")
             decisions.append(RestartDecision(
                 RESUME_WAITING, candidate_id=candidate_id,
-                reason=("L_SHAPE_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if l_shape else
+                reason=("MIRROR_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if mirror else "L_SHAPE_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if l_shape else
                         "WEDGE_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if wedge else
                         "TRIANGLE_IMPULSE_ENTRY_RETAINED_FOR_OWNER"), state=state,
             ))

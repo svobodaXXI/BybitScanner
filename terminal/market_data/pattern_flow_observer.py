@@ -1285,16 +1285,21 @@ class PatternFlowObserver:
         return self._boundary_impulse_source_current(
             record, ready_version=ready_version, wedge=False, l_shape=True)
 
-    def _boundary_impulse_source_current(self, record, *, ready_version, wedge, l_shape=False) -> bool:
+    def mirror_impulse_source_current(self, record, *, ready_version) -> bool:
+        return self._boundary_impulse_source_current(
+            record, ready_version=ready_version, wedge=False, mirror=True)
+
+    def _boundary_impulse_source_current(self, record, *, ready_version, wedge, l_shape=False, mirror=False) -> bool:
         """Check committed entry against its ORIGINAL pin, never a new wave."""
         from robot_entry_limit import (
             TRIANGLE_IMPULSE_LIMIT_MODE, WEDGE_IMPULSE_LIMIT_MODE,
             triangle_impulse_intent_matches_source, wedge_impulse_intent_matches_source,
             L_SHAPE_IMPULSE_LIMIT_MODE, l_shape_impulse_intent_matches_source,
+            MIRROR_IMPULSE_LIMIT_MODE, mirror_impulse_intent_matches_source,
         )
-        mode = L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+        mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
             WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
-        patterns = ("L-shape",) if l_shape else (
+        patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
             ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
         with self._lock:
             pin = self._boundary_entry_pin
@@ -1303,7 +1308,7 @@ class PatternFlowObserver:
         original, cached = pin
         try:
             execution = record.robot_state["execution"]
-            intent = execution["l_shape_impulse_intent" if l_shape else
+            intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             if (original.signal_snapshot.get("pattern") not in patterns
                     or record.status not in {"APPROVED", "OPEN"}
@@ -1320,7 +1325,7 @@ class PatternFlowObserver:
                     or self._clock() > intent["expires_at_ms"]):
                 return False
             results = self._boundary_receipts_current(original, cached)
-            validator = (l_shape_impulse_intent_matches_source if l_shape else
+            validator = (mirror_impulse_intent_matches_source if mirror else l_shape_impulse_intent_matches_source if l_shape else
                          wedge_impulse_intent_matches_source if wedge else triangle_impulse_intent_matches_source)
             return len(results) == 1 and validator(
                 intent, original, results[0], ready_version=ready_version)
@@ -1339,19 +1344,23 @@ class PatternFlowObserver:
         return self._boundary_impulse_event_valid(
             record, book, ready_version=ready_version, now_ms=now_ms, wedge=False, l_shape=True)
 
-    def _boundary_impulse_event_valid(self, record, book, *, ready_version, now_ms, wedge, l_shape=False) -> bool:
+    def mirror_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        return self._boundary_impulse_event_valid(
+            record, book, ready_version=ready_version, now_ms=now_ms, wedge=False, mirror=True)
+
+    def _boundary_impulse_event_valid(self, record, book, *, ready_version, now_ms, wedge, l_shape=False, mirror=False) -> bool:
         """Check original wave AND executable event against frozen live bounds."""
         from terminal.market_data.models import BookHealth, NormalizedOrderBook
         try:
             if not self._boundary_impulse_source_current(
-                    record, ready_version=ready_version, wedge=wedge, l_shape=l_shape):
+                    record, ready_version=ready_version, wedge=wedge, l_shape=l_shape, mirror=mirror):
                 return False
             with self._lock:
                 pin = self._boundary_entry_pin
             if pin is None:
                 return False
             original, _ = pin
-            intent = record.robot_state["execution"]["l_shape_impulse_intent" if l_shape else
+            intent = record.robot_state["execution"]["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                 "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             if (not isinstance(book, NormalizedOrderBook)
                     or book.symbol != record.symbol or book.health is not BookHealth.READY
@@ -1364,7 +1373,7 @@ class PatternFlowObserver:
                 if stamp is not None and (type(stamp) is not int
                         or not intent["flow_end_ms"] <= stamp <= now_ms):
                     return False
-            if l_shape:
+            if l_shape or mirror:
                 from robot_l_shape import frozen_terms
                 terms = frozen_terms(original.signal_snapshot)
                 bid, ask = book.bids[0].price.value, book.asks[0].price.value

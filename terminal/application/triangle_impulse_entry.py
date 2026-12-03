@@ -330,29 +330,43 @@ def l_shape_owned_order_identity_valid(record, order) -> bool:
     return _boundary_owned_order_identity_valid(record, order, wedge=False, l_shape=True)
 
 
-def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False) -> bool:
+def mirror_owned_order_identity_valid(record, order) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=False, mirror=True)
+
+
+def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False, mirror=False) -> bool:
     """Durable identity, independent of whether the source is still live.
 
     Required for cancellation and protection even after restart/expiry.
     """
     try:
         execution = record.robot_state["execution"]
-        intent = execution["l_shape_impulse_intent" if l_shape else
+        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
-        mode = L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+        mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
             WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
-        if l_shape:
+        if l_shape or mirror:
             from robot_l_shape import frozen_terms
-            if (record.signal_snapshot["pattern"] != "L-shape"
+            if (record.signal_snapshot["pattern"] != ("MIRROR" if mirror else "L-shape")
                     or frozen_terms(record.signal_snapshot).direction != record.robot_state["direction"]):
+                return False
+        if mirror:
+            import mirror_retest_robot as mirror_policy
+            attachment = execution["mirror"]
+            if (not mirror_policy.is_attached(execution)
+                    or attachment["mode"] != "STANDALONE"
+                    or attachment["campaign_direction"] != intent["direction"]
+                    or Decimal(attachment["entry_price"]) != Decimal(intent["price"])
+                    or Decimal(attachment["stop_price"]) != Decimal(intent["stop_price"])
+                    or Decimal(attachment["target_price"]) != Decimal(intent["take_price"])):
                 return False
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
-            and record.signal_snapshot["pattern"] in (("L-shape",) if l_shape else (
+            and record.signal_snapshot["pattern"] in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
                 ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
             and (not wedge or record.robot_state["direction"] ==
                  {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
-            and record.robot_state["phase"] == (L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
+            and record.robot_state["phase"] == (MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
                 WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE)
             and execution["entry_mode"] == mode
             and intent["version"] == mode
@@ -390,18 +404,25 @@ def l_shape_impulse_entry_window_valid(record, order, *, ready_version, event_ms
         wedge=False, l_shape=True)
 
 
-def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge, l_shape=False):
+def mirror_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    return _boundary_impulse_entry_window_valid(
+        record, order, ready_version=ready_version, event_ms=event_ms, now_ms=now_ms,
+        wedge=False, mirror=True)
+
+
+def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge, l_shape=False, mirror=False):
     """No new epoch, partial fill or expired wave may authorize another fill."""
     try:
-        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge, l_shape=l_shape):
+        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge, l_shape=l_shape, mirror=mirror):
             return False
         execution = record.robot_state["execution"]
-        intent = execution["l_shape_impulse_intent" if l_shape else
+        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         decision, expires = intent["decision_ms"], intent["expires_at_ms"]
         return (
             record.status == "APPROVED" and order.status == "open"
+            and (not mirror or not record.robot_state.get("mirror_first_retest_event_ms"))
             and order.filled_quantity == 0
             and all(type(v) is int for v in (
                 ready_version, event_ms, now_ms, decision, expires,

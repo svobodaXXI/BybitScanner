@@ -721,6 +721,7 @@ def _fixed_direction_recent_scope(record, decision_ms, *, mirror):
                 or frozen.get("symbol") != symbol
                 or state.get("phase") != (PHASE_RETEST_DETECTED if mirror else PHASE_WAITING_RETEST)
                 or state.get("execution") not in (None, {})
+                or (mirror and state.get("mirror_first_retest_event_ms"))
                 or (not mirror and state.get("retest_time_ms") is not None)
                 or not isinstance(symbol, str) or not symbol.isalnum()
                 or not symbol.endswith("USDT")
