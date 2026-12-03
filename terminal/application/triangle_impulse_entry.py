@@ -226,6 +226,7 @@ def _commit_boundary_impulse_entry(
             if reserved is None:
                 return None
             quote, intent, proposal = reserved
+            attempt_index = store.get_robot_reentry_attempt_index(account, candidate_id)
             receipt = get_pinned_receipt(record)
             def source_current():
                 if not (clock_ms() <= intent["expires_at_ms"]
@@ -247,7 +248,8 @@ def _commit_boundary_impulse_entry(
                             record, receipt, book, ready_version=expected_ready_version,
                             tick_size=tick_size, now_ms=intent["decision_ms"],
                             max_book_age_ms=max_book_age_ms) == (quote, intent)
-                            and store.get_robot_reentry_attempt_index(account, candidate_id) == 1
+                            and (attempt_index == 1 or ((wedge or l_shape) and attempt_index in (2, 3)))
+                            and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
                             and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)
                     except (RobotEntryLimitError, PersistenceError):
                         return False

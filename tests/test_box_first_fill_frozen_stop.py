@@ -177,7 +177,7 @@ def _p1_book(*, quantity="1.17"):
 class HimsOwnerThreadFillTests(unittest.TestCase):
     """The live failure path: owner-thread fill finalization on a partial P1 fill."""
 
-    def setUp(self):
+    def setUp(self, *, direction="LONG"):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.runtime = PaperRuntime(
@@ -188,17 +188,22 @@ class HimsOwnerThreadFillTests(unittest.TestCase):
         _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="READY")
         store = self.runtime.store
         # f1 28.70 / f1.618 28.10 yields exactly the HIMS grid, TAKE and STOP.
+        anchors = ({"anchor_a_price": "29.30", "anchor_b_price": "28.70",
+                    "f1": "28.70", "f1618": "28.10", "f2618": "27.13"}
+                   if direction == "LONG" else
+                   {"anchor_a_price": "27.50", "anchor_b_price": "28.10",
+                    "f1": "28.10", "f1618": "28.70", "f2618": "29.67"})
         source_id = self.runtime._prepare_ikigai_box_robot_plan("HIMSUSDT", "5", {
-            "direction": "LONG", "a_time_ms": 1000, "b_time_ms": 2000, "decision_time_ms": 3000,
-            "anchor_a_price": "29.30", "anchor_b_price": "28.70",
-            "f1": "28.70", "f1618": "28.10", "f2618": "27.13",
+            "direction": direction, "a_time_ms": 1000, "b_time_ms": 2000,
+            "decision_time_ms": 3000, **anchors,
         })
         self.source = store.get_robot_candidate(source_id)
         plan = self.source.signal_snapshot["plan"]
-        self.assertEqual(
-            (plan["limit_prices"], plan["limit_quantities"], plan["take_price"], plan["stop_price"]),
-            (HIMS_PRICES, ["2.21"] * 4, "28.64", "27.98"),
-        )
+        if direction == "LONG":
+            self.assertEqual(
+                (plan["limit_prices"], plan["limit_quantities"], plan["take_price"], plan["stop_price"]),
+                (HIMS_PRICES, ["2.21"] * 4, "28.64", "27.98"),
+            )
         self.candidate, _ = store.handoff_box_plan_to_robot(
             source_id, symbol=self.source.symbol,
             expected_snapshot_sha256=self.source.snapshot_sha256,
@@ -323,6 +328,58 @@ class HimsOwnerThreadFillTests(unittest.TestCase):
         self.assertEqual(record.robot_state["execution"]["box_first_fill_protection"], before)
         trade = store.get_open_robot_trade_for_symbol(ACCOUNT, Symbol("HIMSUSDT"))
         self.assertEqual((trade.entry_quantity, trade.stop_price), (D("1.67"), D("27.98")))
+
+
+class BoxCatchupPrefillStopTests(unittest.TestCase):
+    def _assert_stop_boundary(self, direction):
+        HimsOwnerThreadFillTests.setUp(self, direction=direction)
+        store = self.runtime.store
+        symbol = self.source.symbol
+        plan = self.source.signal_snapshot["plan"]
+        stop = D(plan["stop_price"])
+        tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+        sign = D(1 if direction == "LONG" else -1)
+        p4 = next(owner for owner in store.load_box_order_ownership(self.source.candidate_id)
+                  if owner.role == "ENTRY" and owner.slot == 4)
+
+        def book_at(price):
+            bid, ask = ((price - tick, price) if direction == "LONG"
+                        else (price, price + tick))
+            return replace(_p1_book(),
+                           bids=(PriceLevel(Price(bid), Quantity(D("1"))),),
+                           asks=(PriceLevel(Price(ask), Quantity(D("1"))),))
+
+        for index, price in enumerate((stop, stop - sign * tick)):
+            with self.subTest(direction=direction, price=price):
+                book = book_at(price)
+                self.runtime.process_robot_market_event(
+                    symbol.value, book, event_id=f"{symbol.value}:gap:{index}",
+                    received_at_ms=book.received_at_ms,
+                )
+                self.assertEqual(store.load_executions_for_symbol(ACCOUNT, symbol), ())
+                self.assertEqual(store.get_paper_limit(p4.order_id.value, ACCOUNT).filled_quantity, 0)
+                self.assertIsNone(store.get_open_robot_trade_for_symbol(ACCOUNT, symbol))
+
+        # A price improvement between P4 and STOP is valid (#1584).
+        # Exercise the actual common matcher with only the P4 slot selected;
+        # the ordinary owner-event tests above cover protection finalization.
+        inside = stop + sign * tick
+        p4_price = D(plan["limit_prices"][3])
+        self.assertGreaterEqual(sign * (p4_price - inside), 0)
+        book = book_at(inside)
+        self.assertEqual(self.runtime._match_limits_only(
+            symbol, book, f"{symbol.value}:inside",
+            allowed_order_ids={p4.order_id.value},
+        ), 1)
+        fills = store.load_executions_for_order(ACCOUNT, p4.order_id)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].price.value, inside)
+
+    def test_long_catchup_never_fills_at_or_below_stop(self):
+        self._assert_stop_boundary("LONG")
+
+    def test_short_catchup_never_fills_at_or_above_stop(self):
+        self._assert_stop_boundary("SHORT")
 
 
 def _refuse_stop(*_args, **_kwargs):
