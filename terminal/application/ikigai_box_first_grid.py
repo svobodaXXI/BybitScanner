@@ -297,7 +297,7 @@ def commit_box_impulse_entry(
     get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
     max_book_age_ms: int,
 ) -> RobotCandidateRecord | None:
-    """Atomic owner-side first-entry primitive, not a production activation.
+    """Atomic owner-side standalone Box entry, including already admitted STOP retries.
 
     Caller must select the approved standalone mode and arm protection first.
     Callbacks read only already-available in-process facts; no network IO.
@@ -346,7 +346,11 @@ def commit_box_impulse_entry(
                        store.load_unresolved_paper_protection_obligations(account))):
             return None
         attempt = store.get_robot_reentry_attempt_index(account, candidate_id)
-        if attempt not in (None, 1):
+        if attempt not in (None, 1, 2, 3):
+            return None
+        retry = attempt in (2, 3)
+        if retry and (position is None or position.sync_state != "synced"
+                      or not store.prove_approved_candidate_never_traded(record)):
             return None
         if coverage_ready(record.symbol.value) is not True:
             return None
@@ -394,6 +398,16 @@ def commit_box_impulse_entry(
             return None
         if clock_ms() > intent.expires_at_ms:
             return None
+        if retry:
+            from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
+            # The frozen source plan's attempt=1 is its immutable schema,
+            # not the logical campaign attempt. Never reopen the old source
+            # or reserve another attempt here. Require fresh flow after the
+            # new plan's actual confirmation, Admission and reservation.
+            if (reserved is None or read_reserved_native_stop_retry(
+                    store, account, record=record, flow_start_ms=receipt.start_ms,
+                    flow_end_ms=receipt.end_ms, now_ms=clock_ms()) != reserved):
+                return None
         # Existing FLAT journal baseline, single real ENTRY identity and
         # candidate intent share the very same BEGIN IMMEDIATE. No synthetic
         # slots. An exception rolls back all three, including the risk record.

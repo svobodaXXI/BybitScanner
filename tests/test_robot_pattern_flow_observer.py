@@ -2108,6 +2108,160 @@ class ObserverTests(unittest.TestCase):
                     observer.close()
                 runtime.close()
 
+    def test_box_native_stop_retry_preserves_original_campaign_and_new_source(self):
+        """Real isolated PAPER owner, STOP, canonical new plan/admission, fresh join, TAKE."""
+        from copy import deepcopy
+        from dataclasses import replace
+        from terminal.application.robot_admission import (
+            _admit_box_plan_candidate, box_plan_admission_handle,
+        )
+        from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
+        from terminal.domain.models import Category, PositionKey, Price, Quantity
+        from terminal.market_data.passive_box_replay import join_box_recent_prints
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from tests.test_terminal_paper_runtime import MutableBookProvider, _instrument, _set_admission
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        original, source, first_receipt, book, now = fixture.impulse_entry_fixture()
+        account, symbol = original.trading_account_id, original.symbol
+        clock = [now]
+        instrument = replace(_instrument(), tick_size=Decimal("0.01"),
+                             quantity_step=Decimal("0.1"), min_order_quantity=Decimal("0.1"))
+        provider = MutableBookProvider(symbol.value, book)
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
+                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+            runtime = PaperRuntime(
+                Path(directory) / "paper.sqlite3", book_provider=provider,
+                instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                box_impulse_paper_enabled=True,
+            )
+            try:
+                _set_admission(runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+                store = runtime.store
+                epoch = store.get_robot_runtime_state(account).version
+                key = PositionKey(account, Category.LINEAR, symbol, 0)
+                pinned = [None]
+                runtime._box_impulse_observer = SimpleNamespace(get_pinned_box_recent=lambda _: pinned[0])
+                runtime._box_impulse_coverage_ready = lambda _: True
+                runtime._box_impulse_source_current = lambda _: True
+                runtime._autopilot_protection_health = lambda: True
+
+                def admit(data, approved):
+                    saved, created = store.save_box_plan_only(
+                        snapshot=data, created_at_ms=data["decision_time_ms"] + 300_000)
+                    self.assertTrue(created)
+                    with store.robot_admission_transaction():
+                        proposal = automatic_reentry_proposal(
+                            store, account, candidate_id=saved.candidate_id,
+                            symbol=symbol, snapshot=saved.signal_snapshot, now_ms=approved)
+                        self.assertIsNotNone(proposal)
+                        record, created = _admit_box_plan_candidate(
+                            box_plan_admission_handle(saved.candidate_id), database_path=None,
+                            clock_ms=lambda: approved, transaction_store=store,
+                            expected_snapshot_sha256=saved.snapshot_sha256, reentry=proposal)
+                        self.assertTrue(created)
+                    return record, proposal
+
+                def bind(receipt, record):
+                    return replace(receipt, absorption=replace(
+                        receipt.absorption, candidate_id=record.candidate_id,
+                        state_revision=record.state_revision, snapshot_sha256=record.snapshot_sha256))
+
+                def commit(record):
+                    return runtime._robot_commit_box_impulse_entry(record, epoch, ({}, 5000))
+
+                def event(sequence, bid, ask):
+                    clock[0] += 1
+                    update = replace(
+                        book, received_at_ms=clock[0], source_generation=0,
+                        source_sequence=sequence, source_update_id=sequence,
+                        source_event_at_ms=clock[0],
+                        bids=(replace(book.bids[0], price=Price(Decimal(bid)), quantity=Quantity(Decimal("5"))),),
+                        asks=(replace(book.asks[0], price=Price(Decimal(ask)), quantity=Quantity(Decimal("5"))),),
+                    )
+                    provider.set_book(symbol.value, update)
+                    runtime.process_robot_market_event(
+                        symbol.value, update, event_id=f"{symbol.value}:{sequence}",
+                        received_at_ms=clock[0])
+
+                data = deepcopy(source.signal_snapshot)
+                data["identity"].update(a_time_ms=0, b_time_ms=300_000)
+                data["decision_time_ms"] = 600_000
+                first, first_proposal = admit(data, original.approved_at_ms)
+                self.assertEqual(store.get_robot_reentry_attempt_index(account, first.candidate_id), 1)
+                pinned[0] = bind(first_receipt, first)
+                entry = commit(first)
+                self.assertIsNotNone(entry)
+                first_id = entry.robot_state["execution"]["box_impulse_intent"]["order_id"]
+                event(1, "92.39", "92.4")
+                trade = store.get_open_robot_trade_for_symbol(account, symbol)
+                self.assertIsNotNone(trade)
+                self.assertEqual(trade.candidate_id, first.candidate_id)
+                self.assertEqual(trade.entry_quantity, Decimal("2"))
+                stop = store.get_protection_projection(key).stop_loss
+                event(2, str(stop - instrument.tick_size), str(stop))
+                stopped = store.get_robot_trade(trade.trade_id)
+                self.assertEqual(stopped.exit_reason, "STOP")
+                self.assertEqual(store.get_robot_candidate(first.candidate_id).status, "CLOSED")
+                self.assertEqual(store.get_position_projection(key).quantity.value, 0)
+
+                raw, detached, cursor, recent, window, now2 = fixture.recent_fixture(day_offset=1_200_000)
+                receipt = join_box_recent_prints(raw, detached, cursor, recent,
+                                                 window=window, decision_ms=now2)
+                self.assertIsNotNone(receipt)
+                new_data = deepcopy(data)
+                next_boundary = (stopped.exit_time_ms // 300_000 + 1) * 300_000
+                new_data["identity"].update(a_time_ms=next_boundary, b_time_ms=next_boundary + 300_000)
+                new_data["decision_time_ms"] = next_boundary + 300_000
+                retry, proposal = admit(new_data, raw.approved_at_ms)
+                self.assertNotEqual(first.candidate_id, retry.candidate_id)
+                self.assertEqual(proposal.campaign_id, first_proposal.campaign_id)
+                self.assertTrue(proposal.previous_stop_exec_id)
+                self.assertGreater(proposal.confirmed_at_ms, stopped.exit_time_ms)
+                self.assertEqual(store.get_robot_reentry_attempt_index(account, retry.candidate_id), 2)
+                self.assertEqual(proposal.reserved_risk_usdt, first_proposal.reserved_risk_usdt)
+                clock[0] = now2
+                provider.set_book(symbol.value, replace(book, received_at_ms=now2))
+                self.assertIsNone(commit(retry))  # stale old candidate receipt
+                self.assertEqual(store.load_active_paper_limits(account, symbol), ())
+                self.assertEqual(store.get_robot_candidate(retry.candidate_id), retry)
+                self.assertLess(retry.updated_at_ms, receipt.start_ms)
+                pinned[0] = bind(receipt, retry)
+                entry2 = commit(retry)
+                self.assertIsNotNone(entry2)
+                intent = entry2.robot_state["execution"]["box_impulse_intent"]
+                self.assertNotEqual(intent["order_id"], first_id)
+                self.assertLessEqual(Decimal(intent["reserved_loss"]), proposal.reserved_risk_usdt)
+                self.assertEqual(store.get_robot_reentry_attempt_index(account, retry.candidate_id), 2)
+                self.assertIsNone(commit(retry))
+                event(3, "92.39", "92.4")
+                trade2 = store.get_open_robot_trade_for_symbol(account, symbol)
+                self.assertIsNotNone(trade2)
+                self.assertEqual(trade2.candidate_id, retry.candidate_id)
+                protection = store.get_protection_projection(key)
+                self.assertIsNotNone(protection)
+                self.assertEqual(protection.status, "confirmed_active")
+                self.assertIsNone(protection.pending_command_id)
+                self.assertLess(protection.stop_loss, trade2.average_entry)
+                take = Decimal(intent["take_price"])
+                event(4, str(take), str(take + instrument.tick_size))
+                self.assertEqual(store.get_robot_trade(trade2.trade_id).exit_reason, "TAKE")
+                self.assertEqual(len(store.load_robot_reentry_campaign_trades(account, retry.candidate_id)), 2)
+                self.assertEqual(store.get_robot_reentry_attempt_risk(account, retry.candidate_id),
+                                 proposal.reserved_risk_usdt)
+                self.assertEqual(store.get_position_projection(key).quantity.value, 0)
+                self.assertEqual(store.load_active_paper_limits(account, symbol), ())
+            finally:
+                runtime.close()
+
     def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
         from tests.test_sustained_absorption import L200WindowTests
 
