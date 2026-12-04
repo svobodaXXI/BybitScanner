@@ -404,7 +404,9 @@ def test_issuer_rejects_invalid_authorization_header(monkeypatch, token):
                                     "deferred_changed_unit", "deferred_missing_journal",
                                     "deferred_missing_intent", "deferred_unpinned_reader",
                                     "retargeted", "retargeted_missing_intent",
-                                    "retargeted_missing_deferred", "retargeted_missing_completed",
+                                    "retargeted_legacy_paused", "retargeted_missing_completed",
+                                    "retargeted_legacy_missing_completed", "retargeted_legacy_missing_intent",
+                                    "retargeted_legacy_conflicting", "retargeted_corrupt_deferred",
                                     "retargeted_wrong_predecessor", "retargeted_wrong_target",
                                     "retargeted_conflicting", "retargeted_duplicate",
                                     "retargeted_untrusted", "retargeted_missing_units",
@@ -489,15 +491,16 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         intent.unlink()
         for candidate in (prior, "a" * 40) if defect == "retargeted_duplicate" else (prior,):
             prior_intent = transactions / (".stop-invoked-" + candidate)
-            if defect != "retargeted_missing_intent":
+            if defect not in ("retargeted_missing_intent", "retargeted_legacy_missing_intent"):
                 prior_intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
                 prior_intent.chmod(0o600)
-            if defect != "retargeted_missing_deferred":
+            if not defect.startswith("retargeted_legacy"):
                 deferred = transactions / (".known-natural-drain-deferred-" + candidate)
-                deferred.write_bytes(f"KNOWN_NATURAL_DRAIN:deferred:{old}:{candidate}\n".encode("ascii"))
+                predecessor = "e" * 40 if defect == "retargeted_corrupt_deferred" else old
+                deferred.write_bytes(f"KNOWN_NATURAL_DRAIN:deferred:{predecessor}:{candidate}\n".encode("ascii"))
                 deferred.chmod(0o600)
             for phase in ("invoked", "completed"):
-                if defect == "retargeted_missing_completed" and phase == "completed":
+                if defect in ("retargeted_missing_completed", "retargeted_legacy_missing_completed") and phase == "completed":
                     continue
                 predecessor = "e" * 40 if defect == "retargeted_wrong_predecessor" else old
                 successor = "f" * 40 if defect == "retargeted_wrong_target" else target
@@ -509,7 +512,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         if defect != "retargeted_missing_units":
             (transaction / "units.json").write_text("{}")
             (transaction / "units.json").chmod(0o600)
-        if defect == "retargeted_conflicting":
+        if defect in ("retargeted_conflicting", "retargeted_legacy_conflicting"):
             intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
             intent.chmod(0o600)
         if defect == "retargeted_prior_confirmed":
@@ -530,7 +533,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         journal.path.unlink()
     kw = dict(root=root, manifest_path=manifest_path, transactions=transactions,
               config_dir=config_dir, state_dir=state_dir, unit_dir=unit_dir, uid=os.geteuid())
-    if defect in (None, "deferred", "retargeted"):
+    if defect in (None, "deferred", "retargeted", "retargeted_legacy_paused"):
         assert runtime.carry_forward_pin(**kw) == "ADVANCED"
         assert json.loads(config_path.read_bytes()) == {**config, "release_sha": target}
         assert config_path.stat().st_mode & 0o777 == 0o600
