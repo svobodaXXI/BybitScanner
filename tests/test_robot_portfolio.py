@@ -219,7 +219,7 @@ class PortfolioTests(unittest.TestCase):
                 robot_state={**first.robot_state,
                              "execution": {"limit_order_id": order.order_id.value}},
                 expected_revision=first.state_revision, updated_at_ms=11)
-            self.assertFalse(allows(second))
+            self.assertTrue(allows(second))  # pending ownership elsewhere does not consume exposure
 
         with self.assertRaisesRegex(RuntimeError, "abort entry"):
             with self.store.robot_admission_transaction():
@@ -232,7 +232,7 @@ class PortfolioTests(unittest.TestCase):
             commit_first()
         self.assertEqual(self.facts()["occupied_ro"], 19)
         with self.store.robot_admission_transaction():
-            self.assertFalse(allows(second))
+            self.assertTrue(allows(second))
         # A foreign working order is not erased by a targeting marker.
         self.limit("foreign", "SECONDUSDT")
         facts = self.facts()
@@ -315,20 +315,18 @@ class PortfolioTests(unittest.TestCase):
                 self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
                 receipt = replace(receipt, absorption=replace(
                     receipt.absorption, state_revision=staged.state_revision))
-                last = other(18)
-                self.assertIsNone(runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000)))
-                self.assertEqual(store.get_robot_candidate(staged.candidate_id), staged)
-                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
-                self.assertEqual(store.load_active_paper_limits(ACCOUNT, record.symbol), ())
-                store.save_robot_candidate_state(last.candidate_id, status="INVALIDATED",
-                    robot_state={}, expected_revision=last.state_revision, updated_at_ms=now)
+                other(18)
+                # The 19 unexecuted campaigns no longer block a valid owned
+                # LIMIT. Its actual fill still faces the atomic exposure gate.
                 committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
                 self.assertIsNotNone(committed)
                 self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
                 self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)
                 portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
                 self.assertTrue(portfolio["available"], portfolio.get("data_error"))
-                self.assertEqual(portfolio["occupied_ro"], 19)
+                self.assertEqual(portfolio["occupied_ro"], 20)
+                self.assertEqual(Decimal(portfolio["open_exposure_usdt"]), 0)
+                self.assertGreater(Decimal(portfolio["working_limit_remaining_notional_usdt"]), 0)
                 self.assertNotIn(staged.candidate_id, {r["candidate_id"] for r in portfolio.get("targeting_ideas", ())})
             finally:
                 runtime.close()
@@ -341,7 +339,7 @@ class PortfolioTests(unittest.TestCase):
         for deferred, other_ro, expected in (
                 (False, 18, "ELIGIBLE"),
                 (True, 18, "ELIGIBLE"),
-                (True, 19, "PORTFOLIO_AGGREGATE_CAP")):
+                (True, 19, "ELIGIBLE")):
             with self.subTest(deferred=deferred, other_ro=other_ro), tempfile.TemporaryDirectory() as directory:
                 db = _Db(Path(directory), autopilot="PAPER_AUTO")
                 store = db.store
@@ -395,6 +393,7 @@ class PortfolioTests(unittest.TestCase):
                         self.assertEqual(facts.portfolio_facts["occupied_ro"],
                                          other_ro + (0 if deferred else 1))
                         self.assertEqual(facts.portfolio_facts["new_reserve_ro"], int(deferred))
+                        self.assertEqual(Decimal(facts.portfolio_facts["open_exposure_usdt"]), 0)
                         result = evaluate_auto_admission(facts)
                         self.assertEqual(result.reason_code, expected)
                         self.assertEqual(result.outcome,
