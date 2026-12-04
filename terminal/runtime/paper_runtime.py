@@ -2007,8 +2007,8 @@ class PaperRuntime:
         book = self._robot_execution_book(request.symbol, evidence)
         action_id = request.client_action_id.value
         # The action namespace selects the stricter path; it is NOT ownership
-        # proof. Only this monitor entry port uses it; EXIT-0 and manual closes
-        # use their independent, already authorized close paths.
+        # proof. The background monitor also submits durable emergency EXIT-0
+        # through this port; distinguish it by exact intent and EXIT ownership.
         if (action_id.startswith("box-market-")
                 or (len(action_id) == 32 and all(ch in "0123456789abcdef" for ch in action_id))):
             from terminal.domain.states import CommandState
@@ -2030,7 +2030,10 @@ class PaperRuntime:
                               and settled_fill.side is request.side)
             if may_dispatch and not already_filled:
                 try:
-                    valid = self._box_catchup_market_entry_valid(request, identity, book)
+                    valid = (
+                        self._box_emergency_market_exit_valid(request, identity)
+                        or self._box_catchup_market_entry_valid(request, identity, book)
+                    )
                 except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
                     valid = False
                 if not valid:
@@ -2042,6 +2045,45 @@ class PaperRuntime:
                         reconciliation_required=command is not None,
                     )
         return self._robot_api.market(request, identity=identity, market_book=book)
+
+    def _box_emergency_market_exit_valid(self, request, identity):
+        """Recognize only the exact durable, owned emergency EXIT-0."""
+        account = self._paper_account_id
+        symbol = Symbol(request.symbol)
+        matches = []
+        for candidate in self.store.load_active_robot_candidates_for_symbol(account, symbol):
+            execution = (candidate.robot_state or {}).get("execution") or {}
+            raw = execution.get("box_emergency_close_intent")
+            if isinstance(raw, Mapping) and raw.get("command_id") == identity.command_id.value:
+                matches.append((candidate, restore_box_market_plan(raw)))
+        if len(matches) != 1:
+            return False
+        candidate, plan = matches[0]
+        source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+        if not isinstance(source_id, str) or not source_id:
+            return False
+        source = self.store.get_robot_candidate(source_id)
+        if (source is None or source.status != "BOX_PLAN_ONLY"
+                or source.trading_account_id != account or source.symbol != symbol
+                or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                or candidate.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                or plan.slot != 0 or plan.identity != identity or plan.request != request
+                or plan.order_id.value != f"paper-order-{identity.order_link_id}"):
+            return False
+        digest = hashlib.sha256(
+            f"box-emergency-close\0{source_id}".encode("utf-8")
+        ).hexdigest()[:32]
+        direction = (source.signal_snapshot.get("identity") or {}).get("direction")
+        if (direction not in ("LONG", "SHORT")
+                or request.client_action_id.value != f"box-market-{digest}"
+                or request.side is not (OrderSide.SELL if direction == "LONG" else OrderSide.BUY)):
+            return False
+        owners = self.store.load_box_order_ownership(source_id)
+        if len([o for o in owners if o.role == "EXIT" and o.slot == 0
+                and o.order_id == plan.order_id]) != 1:
+            return False
+        proof = self.store.prove_box_owned_position(source_id)
+        return proof.remaining_quantity > 0 and plan.quantity == proof.remaining_quantity
 
     def _box_catchup_market_entry_valid(self, request, identity, book):
         """Prove the exact durable ENTRY slot, not a prefix or stale monitor plan."""
