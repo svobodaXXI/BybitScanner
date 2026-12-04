@@ -1999,11 +1999,109 @@ class PaperRuntime:
     def _dispatch_robot_market_submit(self, request, identity):
         evidence = self._dispatch_robot_market_book(request.symbol)
         return self._dispatch_robot_command(
-            lambda runtime: runtime._robot_api.market(
-                request, identity=identity,
-                market_book=runtime._robot_execution_book(request.symbol, evidence),
-            )
+            lambda runtime: runtime._submit_robot_market_on_owner(request, identity, evidence)
         )
+
+    def _submit_robot_market_on_owner(self, request, identity, evidence):
+        """Guard new owned Box catch-up exposure on the actual execution book."""
+        book = self._robot_execution_book(request.symbol, evidence)
+        action_id = request.client_action_id.value
+        # The action namespace selects the stricter path; it is NOT ownership
+        # proof. Only this monitor entry port uses it; EXIT-0 and manual closes
+        # use their independent, already authorized close paths.
+        if (action_id.startswith("box-market-")
+                or (len(action_id) == 32 and all(ch in "0123456789abcdef" for ch in action_id))):
+            from terminal.domain.states import CommandState
+
+            command = self.store.get_command(identity.command_id)
+            # Preserve the canonical stable-identity result for commands which
+            # TradingApplication cannot dispatch again. An exact durable fill
+            # also cannot acquire new exposure under its immutable execution id.
+            may_dispatch = command is None or command.current_state in (
+                CommandState.ADMITTED, CommandState.SUBMITTING,
+            )
+            settled_fill = None if command is None else self.store.get_execution(
+                ExecutionDedupKey(self._paper_account_id, Category.LINEAR,
+                                  ExecutionId(f"paper-exec-{identity.order_link_id}"))
+            )
+            already_filled = (settled_fill is not None
+                              and settled_fill.order_id.value == f"paper-order-{identity.order_link_id}"
+                              and settled_fill.symbol.value == request.symbol
+                              and settled_fill.side is request.side)
+            if may_dispatch and not already_filled:
+                try:
+                    valid = self._box_catchup_market_entry_valid(request, identity, book)
+                except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+                    valid = False
+                if not valid:
+                    return CommandResult(
+                        action_id, CommandResultStatus.BLOCKED,
+                        "BOX_CATCHUP_MARKET_STOP_UNPROVEN",
+                        "Box entry ownership or executable STOP boundary is not proven",
+                        command_id=command.command_id.value if command is not None else None,
+                        reconciliation_required=command is not None,
+                    )
+        return self._robot_api.market(request, identity=identity, market_book=book)
+
+    def _box_catchup_market_entry_valid(self, request, identity, book):
+        """Prove the exact durable ENTRY slot, not a prefix or stale monitor plan."""
+        symbol = Symbol(request.symbol)
+        account = self._paper_account_id
+        runtime = self.store.get_robot_runtime_state(account)
+        if (runtime is None or runtime.mode != ROBOT_RUNNING
+                or runtime.recovery_status != READY
+                or self.store.robot_symbol_quarantine_candidate_ids(account, symbol)):
+            return False
+        candidates = []
+        order_id = f"paper-order-{identity.order_link_id}"
+        for candidate in self.store.load_active_robot_candidates_for_symbol(account, symbol):
+            state = candidate.robot_state or {}
+            execution = state.get("execution") or {}
+            if (candidate.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                    or state.get("phase") != "BOX_ENTRY_READY"
+                    or execution.get("entry_mode") != "BOX_CATCHUP"):
+                continue
+            catchup = execution.get("box_catchup") or {}
+            for raw in catchup.get("market_intents", ()):
+                if isinstance(raw, Mapping) and raw.get("command_id") == identity.command_id.value:
+                    candidates.append((candidate, execution, catchup, restore_box_market_plan(raw)))
+        if len(candidates) != 1:
+            return False
+        candidate, execution, catchup, plan = candidates[0]
+        source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+        if (not isinstance(source_id, str) or not source_id
+                or execution.get("source_box_candidate_id") != source_id
+                or (candidate.robot_state or {}).get("source_box_candidate_id") not in (None, source_id)
+                or not execution.get("box_ownership_ready")
+                or plan.slot not in (1, 2, 3, 4)
+                or plan.slot not in catchup.get("market_slots", ())
+                or plan.identity != identity or plan.request != request
+                or plan.order_id.value != order_id
+                or order_id not in execution.get("market_order_ids", ())):
+            return False
+        source = self.store.get_robot_candidate(source_id)
+        if (source is None or source.status != "BOX_PLAN_ONLY"
+                or source.trading_account_id != account or source.symbol != symbol
+                or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                or source.signal_snapshot.get("plan") != candidate.signal_snapshot.get("plan")):
+            return False
+        digest = hashlib.sha256(
+            f"box-catchup-market\0{source_id}\0{plan.slot}".encode("utf-8")
+        ).hexdigest()[:32]
+        if (request.client_action_id.value != f"box-market-{digest}"
+                or plan.quantity != Decimal(str(source.signal_snapshot["plan"]["limit_quantities"][plan.slot - 1]))):
+            return False
+        owners = self.store.load_box_order_ownership(source_id)
+        if len([o for o in owners if o.role == "ENTRY" and o.slot == plan.slot
+                and o.order_id.value == order_id]) != 1:
+            return False
+        proof = self.store.prove_box_owned_position(source_id)
+        if (proof.entry_quantity > 0 and proof.remaining_quantity == 0
+                or proof.entry_by_slot[plan.slot - 1] != 0):
+            return False
+        self._market_executor.validate_book(symbol, book)
+        side, price_valid = self._box_catchup_entry_book_valid(candidate, symbol, book)
+        return request.side is side and price_valid
 
     def _owner_emergency_close_path(
         self, event_book: NormalizedOrderBook | None = None,
@@ -2814,6 +2912,63 @@ class PaperRuntime:
                         note_owner(item, candidate)
         return linked
 
+    def _box_catchup_entry_book_valid(self, candidate, symbol, event_book):
+        """Same frozen/armed STOP boundary for legacy LIMIT and MARKET entries."""
+        candidate_state = candidate.robot_state or {}
+        plan = candidate.signal_snapshot["plan"]
+        direction = plan["direction"]
+        stop = Decimal(str(plan["stop_price"]))
+        if (direction not in ("LONG", "SHORT")
+                or direction != candidate_state.get("direction")
+                or not stop.is_finite() or stop <= 0):
+            raise ValueError("invalid Box STOP")
+        long = direction == "LONG"
+        side = OrderSide.BUY if long else OrderSide.SELL
+        key = PositionKey(self._paper_account_id, Category.LINEAR, symbol, 0)
+        position = self.store.get_position_projection(key)
+        if position is not None and position.side is not PositionSide.FLAT:
+            protection = self.store.get_protection_projection(key)
+            trade = self.store.get_open_robot_trade_for_symbol(
+                self._paper_account_id, symbol)
+            if (position.side is not (PositionSide.LONG if long else PositionSide.SHORT)
+                    or protection is None or protection.status != "confirmed_active"
+                    or protection.pending_command_id is not None
+                    or protection.stop_loss is None):
+                raise ValueError("existing Box STOP unproven")
+            armed = protection.stop_loss
+            if not armed.is_finite() or armed <= 0:
+                raise ValueError("invalid armed Box STOP")
+            stop = max(stop, armed) if long else min(stop, armed)
+            if trade is not None:
+                if (trade.candidate_id != candidate.candidate_id
+                        or trade.direction != direction
+                        or not trade.stop_price.is_finite() or trade.stop_price <= 0):
+                    raise ValueError("existing Box trade STOP unproven")
+                stop = (max(stop, trade.stop_price) if long
+                        else min(stop, trade.stop_price))
+        if (not isinstance(event_book, NormalizedOrderBook)
+                or event_book.symbol != symbol or event_book.health is not BookHealth.READY):
+            raise ValueError("Box match book unproven")
+        # Do not add exposure on an event that already qualifies
+        # the existing STOP engine, even if the entry quote is
+        # still on the valid side of STOP because of the spread.
+        # Missing/crossed opposite quotes cannot prove safe entry.
+        if (not event_book.bids or not event_book.asks
+                or event_book.bids[0].price.value >= event_book.asks[0].price.value):
+            raise ValueError("Box two-sided match book unproven")
+        exit_quote = (event_book.bids[0].price.value if long
+                      else event_book.asks[0].price.value)
+        stop_crossed = _robot_protection_crossing_leg(
+            PositionSide.LONG if long else PositionSide.SHORT,
+            stop, None, exit_quote,
+        ) == "STOP"
+        levels = event_book.asks if long else event_book.bids
+        price_valid = not stop_crossed and all(
+            level.price.value > stop if long else level.price.value < stop
+            for level in levels
+        )
+        return side, price_valid
+
     def _robot_entry_limit_ids_fenced_by_admission(
         self, symbol: Symbol, active_orders, *, event_received_at_ms: int | None = None,
         observed_entries: dict | None = None,
@@ -2939,57 +3094,8 @@ class PaperRuntime:
                 if not entries or not ready:
                     continue
                 try:
-                    plan = candidate.signal_snapshot["plan"]
-                    direction = plan["direction"]
-                    stop = Decimal(str(plan["stop_price"]))
-                    if (direction not in ("LONG", "SHORT")
-                            or direction != candidate_state.get("direction")
-                            or not stop.is_finite() or stop <= 0):
-                        raise ValueError("invalid Box STOP")
-                    long = direction == "LONG"
-                    side = OrderSide.BUY if long else OrderSide.SELL
-                    key = PositionKey(self._paper_account_id, Category.LINEAR, symbol, 0)
-                    position = self.store.get_position_projection(key)
-                    if position is not None and position.side is not PositionSide.FLAT:
-                        protection = self.store.get_protection_projection(key)
-                        trade = self.store.get_open_robot_trade_for_symbol(
-                            self._paper_account_id, symbol)
-                        if (position.side is not (PositionSide.LONG if long else PositionSide.SHORT)
-                                or protection is None or protection.status != "confirmed_active"
-                                or protection.pending_command_id is not None
-                                or protection.stop_loss is None):
-                            raise ValueError("existing Box STOP unproven")
-                        armed = protection.stop_loss
-                        if not armed.is_finite() or armed <= 0:
-                            raise ValueError("invalid armed Box STOP")
-                        stop = max(stop, armed) if long else min(stop, armed)
-                        if trade is not None:
-                            if (trade.candidate_id != candidate.candidate_id
-                                    or trade.direction != direction
-                                    or not trade.stop_price.is_finite() or trade.stop_price <= 0):
-                                raise ValueError("existing Box trade STOP unproven")
-                            stop = (max(stop, trade.stop_price) if long
-                                    else min(stop, trade.stop_price))
-                    if (not isinstance(event_book, NormalizedOrderBook)
-                            or event_book.symbol != symbol or event_book.health is not BookHealth.READY):
-                        raise ValueError("Box match book unproven")
-                    # Do not add exposure on an event that already qualifies
-                    # the existing STOP engine, even if the entry quote is
-                    # still on the valid side of STOP because of the spread.
-                    # Missing/crossed opposite quotes cannot prove safe entry.
-                    if (not event_book.bids or not event_book.asks
-                            or event_book.bids[0].price.value >= event_book.asks[0].price.value):
-                        raise ValueError("Box two-sided match book unproven")
-                    exit_quote = (event_book.bids[0].price.value if long
-                                  else event_book.asks[0].price.value)
-                    stop_crossed = _robot_protection_crossing_leg(
-                        PositionSide.LONG if long else PositionSide.SHORT,
-                        stop, None, exit_quote,
-                    ) == "STOP"
-                    levels = event_book.asks if long else event_book.bids
-                    price_valid = not stop_crossed and all(
-                        level.price.value > stop if long else level.price.value < stop
-                        for level in levels
+                    side, price_valid = self._box_catchup_entry_book_valid(
+                        candidate, symbol, event_book,
                     )
                     fenced.update(order.order_id.value for order in entries
                                   if order.side is not side or not price_valid)
