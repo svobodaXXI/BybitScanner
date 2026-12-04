@@ -264,3 +264,44 @@ class HistoricalBoxMarketTests(TestCase):
         self.assertIs(result["capture_completeness_proven"], False)
         with self.assertRaisesRegex(ValueError, "SHA mismatch"):
             sweep_pinned_box_impulse(**{**args, "book_sha256": "0"*64})
+
+
+    def test_wave_is_invariant_or_unknown_under_tied_print_permutations(self):
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.box_historical_market import _archived_cut_flow
+        from itertools import permutations
+
+        def evaluate(rows, direction):
+            prints = tuple(TakerPrint(SYMBOL, str(i), BEGIN + offset,
+                                      side, D(price), D(size))
+                           for i, (offset, side, price, size) in enumerate(rows))
+            return _archived_cut_flow(
+                prints, symbol=SYMBOL, direction=direction, cut_ms=BEGIN+20_000,
+                trade_sha256="0"*64, book_sha256="0"*64,
+            )
+
+        for direction, side, opposite, opening, middle, closing in (
+            ("LONG", "Buy", "Sell", ("98", "99"), ("100", "101"), ("102", "103")),
+            ("SHORT", "Sell", "Buy", ("102", "103"), ("100", "101"), ("98", "99")),
+        ):
+            previous = [(1000, opposite, "100", "1"), (1000, opposite, "101", "1")]
+            groups = [
+                [(11_000, side, p, "3") for p in opening],
+                [(15_000, side, p, "3") for p in middle],
+                [(19_000, side, p, "3") for p in closing],
+            ]
+            for ordered in permutations(groups[1]):
+                for endpoints in (groups[0]+groups[2], list(reversed(groups[0]))+list(reversed(groups[2]))):
+                    result = evaluate(previous+endpoints[:2]+list(ordered)+endpoints[2:], direction)
+                    self.assertIs(result["directional_wave"], True)
+            wrong = previous + [(11_000, opposite, "100", "3"),
+                                (19_000, opposite, "99", "3"),
+                                (19_000, opposite, "101", "3")]
+            result = evaluate(wrong, direction)
+            self.assertIs(result["directional_wave"], False)
+            self.assertEqual(result["status"], "ARCHIVE_DIRECTION_NOT_CONFIRMED")
+            ambiguous = previous + [(15_000, side, "99", "3"),
+                                    (15_000, side, "101", "3")]
+            result = evaluate(ambiguous, direction)
+            self.assertIsNone(result["directional_wave"])
+            self.assertEqual(result["status"], "ARCHIVE_PRINT_ORDER_UNKNOWN")
