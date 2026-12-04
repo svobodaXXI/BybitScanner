@@ -2082,6 +2082,8 @@ def test_gitless_editor_to_full_paper_reuses_owner_oneshot(monkeypatch, tmp_path
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "PAUSED"))
     calls = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze",
@@ -2102,6 +2104,100 @@ def test_gitless_editor_to_full_paper_reuses_owner_oneshot(monkeypatch, tmp_path
     assert result == "READY: full PAPER verified"
     assert calls == [["sudo", "-n", "systemctl", "start",
                       "bybitscanner-paper-start.service"]]
+
+
+def test_editor_stopped_release_uses_one_guarded_start_without_incident_reconcile(
+    monkeypatch, tmp_path,
+):
+    import tools.paper_maintenance as maintenance
+    import tools.vps_release_identity as release
+
+    target = "a" * 40
+    events = []
+    monkeypatch.setattr(release, "verify_release", lambda *_: target)
+    monkeypatch.setattr(maintenance, "_durable_editor_freeze", lambda *_: "d" * 64)
+    monkeypatch.setattr(maintenance, "_editor_runtime_ready", lambda *_: True)
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_STOPPED", "ROBOT_STOPPED"))
+    monkeypatch.setattr(maintenance, "_paper_start_quiescence_blocker", lambda *_: None)
+    monkeypatch.setattr(maintenance, "_editor_reconcile_once",
+                        lambda *_a, **_kw: pytest.fail("no incident reconcile"))
+    monkeypatch.setattr(maintenance, "_editor_retire_inert_approvals",
+                        lambda *_a, **_kw: pytest.fail("no extra STOP"))
+    monkeypatch.setattr(maintenance, "_start_active_stopped_paper",
+                        lambda *_a, **_kw: events.append("start") or "READY: PAPER")
+    assert maintenance.start_installed_paper_from_editor(
+        target, root=tmp_path, editor_status="READY: EDITOR_ONLY",
+        runner=lambda *_a, **_kw: pytest.fail("no second START route"),
+    ) == "READY: PAPER"
+    assert events == ["start"]
+
+
+@pytest.mark.parametrize("converges", [True, False])
+def test_editor_stopped_quiescence_wait_is_read_only_until_proven(
+    monkeypatch, tmp_path, converges,
+):
+    import tools.paper_maintenance as maintenance
+
+    elapsed = [0.0]
+    events = []
+    def sleep(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_STOPPED", "ROBOT_STOPPED"))
+    monkeypatch.setattr(maintenance, "_paper_start_quiescence_blocker",
+                        lambda *_: None if converges and elapsed[0] >= 1
+                        else "unresolved_ledger:robot_candidates")
+    monkeypatch.setattr(maintenance, "_durable_editor_freeze", lambda *_: "d" * 64)
+    monkeypatch.setattr(maintenance, "_editor_runtime_ready", lambda *_: True)
+    monkeypatch.setattr(maintenance, "_start_active_stopped_paper",
+                        lambda *_a, **_kw: events.append("start") or "READY: PAPER")
+    result = maintenance._resume_stopped_editor_paper(
+        "a" * 40, "d" * 64, root=tmp_path, env_file=None,
+        wait_seconds=2, clock=lambda: elapsed[0], sleep=sleep,
+    )
+    if converges:
+        assert result == "READY: PAPER"
+        assert elapsed[0] == 1
+        assert events == ["start"]
+    else:
+        assert result == ("BLOCKED: editor_stopped_quiescence:"
+                          "unresolved_ledger:robot_candidates; START_not_attempted")
+        assert elapsed[0] == 2
+        assert events == []
+
+
+@pytest.mark.parametrize("changed", ["state", "freeze", "runtime", "start"])
+def test_editor_stopped_release_never_replays_or_falls_back(
+    monkeypatch, tmp_path, changed,
+):
+    import tools.paper_maintenance as maintenance
+
+    elapsed = [0.0]
+    calls = []
+    def sleep(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED")
+                        if changed == "state" and elapsed[0] else
+                        ("ROBOT_STOPPED", "ROBOT_STOPPED"))
+    monkeypatch.setattr(maintenance, "_paper_start_quiescence_blocker",
+                        lambda *_: "position_not_flat_synchronized"
+                        if elapsed[0] == 0 else None)
+    monkeypatch.setattr(maintenance, "_durable_editor_freeze",
+                        lambda *_: "e" * 64 if changed == "freeze" else "d" * 64)
+    monkeypatch.setattr(maintenance, "_editor_runtime_ready",
+                        lambda *_: changed != "runtime")
+    monkeypatch.setattr(maintenance, "_start_active_stopped_paper",
+                        lambda *_a, **_kw: calls.append("start") or "BLOCKED: unknown; no_replay")
+    result = maintenance._resume_stopped_editor_paper(
+        "a" * 40, "d" * 64, root=tmp_path, env_file=None,
+        wait_seconds=2, clock=lambda: elapsed[0], sleep=sleep,
+    )
+    assert result.startswith("BLOCKED:")
+    assert calls == (["start"] if changed == "start" else [])
 
 
 def test_gitless_full_paper_start_refuses_unproven_editor_and_sha(monkeypatch, tmp_path):
@@ -2128,6 +2224,8 @@ def test_gitless_full_paper_start_unknown_systemd_outcome_never_replays(monkeypa
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "PAUSED"))
     calls = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze", lambda *_: "d" * 64)
@@ -2152,6 +2250,8 @@ def test_editor_only_never_starts_paper_with_frozen_orphan_or_approvals(
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED"))
     calls = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze", lambda *_: "d" * 64)
@@ -2177,6 +2277,8 @@ def test_editor_only_reconciles_once_then_starts_only_after_full_postproof(
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED"))
     events = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze",
@@ -2209,6 +2311,8 @@ def test_editor_only_does_not_start_on_failed_reconcile_postproof(
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED"))
     events = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze",
@@ -2360,6 +2464,8 @@ def test_editor_resumes_paused_frozen_candidates_without_replaying_reconcile(
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "PAUSED"))
     events = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze", lambda *_: "d" * 64)
@@ -2387,6 +2493,8 @@ def test_editor_unknown_robot_stop_does_not_reconcile_or_start(
     import tools.vps_release_identity as release
 
     target = "a" * 40
+    monkeypatch.setattr(maintenance, "_editor_robot_state",
+                        lambda *_: ("ROBOT_RUNNING", "PAUSED"))
     events = []
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(maintenance, "_durable_editor_freeze", lambda *_: "d" * 64)
