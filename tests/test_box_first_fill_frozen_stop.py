@@ -487,8 +487,8 @@ class BoxCatchupMarketStopTests(unittest.TestCase):
         def dispatch(plan, book):
             # Exercise the exact dispatch wiring and real PAPER API, with an
             # inline owner dispatcher (this temporary store belongs to the test).
-            with patch.object(self.runtime, "_dispatch_robot_market_book", return_value=self.planning_book), \\
-                    patch.object(self.runtime, "_dispatch_robot_command", side_effect=lambda op: op(self.runtime)), \\
+            with patch.object(self.runtime, "_dispatch_robot_market_book", return_value=self.planning_book), \
+                    patch.object(self.runtime, "_dispatch_robot_command", side_effect=lambda op: op(self.runtime)), \
                     patch.object(self.runtime, "_robot_execution_book", return_value=book):
                 return self.runtime._dispatch_robot_market_submit(plan.request, plan.identity)
 
