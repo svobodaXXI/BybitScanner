@@ -589,6 +589,16 @@ class RuntimeShutdown:
         if (before_mutation is not None and backend == PRESENT
                 and scope == SCOPE_ALL and not legacy_starved):
             initial_mode = self._read_autopilot_mode()
+        # A missing Backend cannot reconcile or stop a running Robot. This
+        # is a read-only refusal, not an irreversible STOP attempt. Preserve
+        # the later state recheck for races and all existing shutdown gates.
+        if before_mutation is not None and backend == ABSENT and scope == SCOPE_ALL:
+            state = self._robot_state()
+            if state not in (ROBOT_STOPPED_PAIR, None):
+                raise SafeStopError(
+                    f"Robot is {state} but the PAPER backend is unavailable to stop it"
+                )
+
         # Seal before the first possible mutation, including legacy shutdown.
         if before_mutation is not None and before_mutation() is not True:
             raise SafeStopError("release STOP intent unproven; no runtime mutation")

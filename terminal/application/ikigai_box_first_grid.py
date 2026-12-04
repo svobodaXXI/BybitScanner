@@ -263,17 +263,15 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
 
     The legacy loss collector only bounds pending Box orders. An unowned
     or non-Box working LIMIT cannot be silently omitted from its commitments.
-    The existing candidate reservation already occupies one RO; do not charge
-    a second RO for its one smaller order.
+    Existing candidate reservations establish identity, not executed exposure.
+    Retain the loss commitment checks; actual exposure is fenced on fill.
     """
     from mirror_retest_sidecar import read_account_facts
     from retest_account_risk import DECISION_OK, account_risk_limit
-    from terminal.application.robot_portfolio import collect_portfolio_facts
+    from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
-    portfolio = collect_portfolio_facts(store, account)
-    if (portfolio.get("available") is not True
-            or type(portfolio.get("occupied_ro")) is not int
-            or not 0 <= portfolio["occupied_ro"] <= portfolio["cap_ro"]):
+    portfolio = collect_portfolio_facts(store, account, auto_decisions=())
+    if not paper_open_exposure_ready(portfolio):
         return None
     active = store.load_active_paper_limits_for_account(account)
     if active:

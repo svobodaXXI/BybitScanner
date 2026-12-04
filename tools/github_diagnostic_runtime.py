@@ -97,7 +97,7 @@ def read_pin_status(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
 
 
 def _retargeted_drain_proven(transactions, old_sha, target, transaction, *, uid):
-    """Recognize only a proven deferred STOP continued to a different target.
+    """Recognize only a protected PAUSED continuation to a different target.
 
     The caller holds the release/journal locks and has already verified the
     exact installed manifest and pinned receipt reader. This is diagnostic
@@ -133,10 +133,13 @@ def _retargeted_drain_proven(transactions, old_sha, target, transaction, *, uid)
         raise ValueError("prior transition already installed")
     if _confirmed_stop_receipt(transactions, prior, old_sha, uid=uid):
         raise ValueError("prior STOP unexpectedly confirmed")
-    if not _known_drain_receipt(
+    # The canonical legacy PAUSED continuation can seal both phases without
+    # a deferred receipt. Validate a deferred receipt if present, but require
+    # the exact protected invoked/completed pair in either case. The confirmed
+    # STOP reader above also validates the original STOP intent bytes.
+    _known_drain_receipt(
         transactions, prior, old_sha, phase="deferred", uid=uid,
-    ):
-        return False
+    )
     if any(_known_drain_receipt(transactions, prior, old_sha, phase=phase, uid=uid)
            for phase in phases[1:]):
         raise ValueError("conflicting same-target drain continuation")

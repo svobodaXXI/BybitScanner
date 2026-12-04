@@ -168,6 +168,8 @@ class ImmutableExecutionConflict(PersistenceError):
 class ExecutionApplyResult(str, Enum):
     APPLIED = "applied"
     DUPLICATE = "duplicate"
+    PAPER_EXPOSURE_CAP = "paper_exposure_cap"
+    PAPER_EXPOSURE_UNAVAILABLE = "paper_exposure_unavailable"
 
 
 ROBOT_MODES = {"ROBOT_STOPPED", "ROBOT_RUNNING"}
@@ -4079,6 +4081,7 @@ class SQLiteStore:
         projection: PositionProjectionUpdate,
         *,
         command_id: CommandId | None = None,
+        enforce_paper_open_cap: bool = False,
     ) -> ExecutionApplyResult:
         if execution.dedup_key.trading_account_id != projection.position_key.trading_account_id:
             raise ValueError("execution and projection account differ")
@@ -4097,6 +4100,26 @@ class SQLiteStore:
                 if command_id is not None:
                     self._correlate_command_order(command_id, execution.order_id)
                 return ExecutionApplyResult.DUPLICATE
+
+            if enforce_paper_open_cap:
+                blocked = self._paper_open_exposure_block(projection)
+                if blocked is not None:
+                    # No fill, no projection change. A simulator MARKET
+                    # command's definitive rejection shares this transaction.
+                    if command_id is not None:
+                        command = self.get_command(command_id)
+                        if (command is None
+                                or command.trading_account_id != projection.position_key.trading_account_id
+                                or command.symbol != execution.symbol
+                                or command.side != execution.side
+                                or command.current_state is not CommandState.SUBMITTING
+                                or command.exchange_order_id is not None):
+                            raise PersistenceError("PAPER exposure rejection command identity is unproven")
+                        self._transition_command_in_transaction(
+                            command, CommandState.REJECTED, blocked.value,
+                            max(command.updated_at_ms, execution.exchange_timestamp_ms),
+                        )
+                    return blocked
 
             self._insert_execution(execution)
             self._write_projection(projection)
@@ -4163,6 +4186,10 @@ class SQLiteStore:
                 else "partially_filled"
             )
 
+            blocked = self._paper_open_exposure_block(projection)
+            if blocked is not None:
+                return blocked  # resting order and partial-fill remainder unchanged
+
             self._insert_execution(execution)
             self._write_projection(projection)
             self._clear_protection_after_confirmed_flat(projection)
@@ -4190,6 +4217,72 @@ class SQLiteStore:
             )
 
         return ExecutionApplyResult.APPLIED
+
+    def _paper_open_exposure_block(
+        self, projection: PositionProjectionUpdate,
+    ) -> ExecutionApplyResult | None:
+        """PAPER only: exact post-fill entry notional, inside BEGIN IMMEDIATE.
+
+        No pending/idea reservation is exposure. Do not let an unrelated
+        unknown/over-cap position prevent a proven same-side reduction or
+        full close; a reversal is not a reduction. Authoritative exchange
+        facts and isolated simulation accounts do not use this guard.
+        """
+        key = projection.position_key
+        if key.trading_account_id.value != "paper":
+            return None
+        if not self._connection.in_transaction:
+            raise PersistenceError("PAPER exposure check requires writer transaction")
+        if key.category is not Category.LINEAR or key.position_idx != 0:
+            return ExecutionApplyResult.PAPER_EXPOSURE_UNAVAILABLE
+        current = self.get_position_projection(key)
+        if projection.expected_version != (current.version if current else None):
+            raise ConcurrentUpdate("PAPER exposure projection version changed")
+        if (current is not None and current.side in (PositionSide.LONG, PositionSide.SHORT)
+                and current.quantity.value > 0
+                and (projection.side is PositionSide.FLAT
+                     or (projection.side is current.side
+                         and 0 < projection.quantity.value < current.quantity.value))):
+            return None
+
+        from terminal.application.robot_portfolio import CAP_RO, RO_USDT
+        def notional(item):
+            qty = item.quantity.value
+            amount = item.engaged_notional.value
+            if (not qty.is_finite() or not amount.is_finite()
+                    or qty < 0 or amount < 0):
+                raise ValueError("invalid PAPER exposure")
+            if item.side is PositionSide.FLAT:
+                if qty != 0 or amount != 0:
+                    raise ValueError("inconsistent FLAT exposure")
+                return Decimal(0)
+            if (item.side not in (PositionSide.LONG, PositionSide.SHORT)
+                    or qty <= 0 or item.average_entry is None
+                    or item.average_entry.value <= 0
+                    or item.sync_state not in ("synced", "synchronized")
+                    or amount <= 0 or amount != qty * item.average_entry.value):
+                raise ValueError("unproven PAPER exposure")
+            return amount
+
+        try:
+            # Validate the old row too, even though its exposure is replaced.
+            if current is not None:
+                notional(current)
+            total = notional(projection)
+            for row in self._connection.execute(
+                    "SELECT * FROM position_projections WHERE trading_account_id=?",
+                    (key.trading_account_id.value,)):
+                item = _projection_from_row(row)
+                if item.position_key == key:
+                    continue
+                if (item.position_key.category is not Category.LINEAR
+                        or item.position_key.position_idx != 0):
+                    raise ValueError("unsupported PAPER exposure scope")
+                total += notional(item)
+        except (ValueError, TypeError, ArithmeticError, PersistenceError):
+            return ExecutionApplyResult.PAPER_EXPOSURE_UNAVAILABLE
+        return (ExecutionApplyResult.PAPER_EXPOSURE_CAP
+                if total > Decimal(CAP_RO * RO_USDT) else None)
 
     def _clear_protection_after_confirmed_flat(
         self, projection: PositionProjectionUpdate,

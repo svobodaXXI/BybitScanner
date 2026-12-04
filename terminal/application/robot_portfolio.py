@@ -148,11 +148,11 @@ def _stage_native_targeting(store, account, record, *, now_ms, patterns):
 
 
 def entry_capital_available(store, account, *, candidate_id, expected_revision):
-    """Recheck the existing RO ceiling inside the canonical entry transaction.
+    """Recheck actual exposure health and ownership inside the entry transaction.
 
-    A read alone is NOT an order permit. The caller must commit its existing
-    campaign, owned entry intent and order in this same transaction; never
-    dispatch externally on the strength of this result. No new ledger.
+    A resting intent is not open exposure. The existing campaign risk and
+    ownership proofs still apply. The PAPER fill transaction alone decides
+    whether the projected executed position fits 19 RO.
     """
     if account.value != "paper" or not store.in_robot_admission_transaction():
         return False
@@ -163,9 +163,7 @@ def entry_capital_available(store, account, *, candidate_id, expected_revision):
     facts = collect_portfolio_facts(store, account, auto_decisions=(),
         robot_candidates=store.load_robot_candidates_for_portfolio(
             account, plan_only_status="BOX_PLAN_ONLY"))
-    occupied = facts.get("occupied_ro")
-    if (facts.get("available") is not True or type(occupied) is not int
-            or not 0 <= occupied <= CAP_RO):
+    if not paper_open_exposure_ready(facts):
         return False
     reservations = facts["reservations"]
     own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
@@ -177,8 +175,26 @@ def entry_capital_available(store, account, *, candidate_id, expected_revision):
                 and own[0]["ro"] == 1)
     if not any(r["candidate_id"] == candidate_id for r in facts.get("targeting_ideas", ())):
         return False
-    return (occupied + 1 <= CAP_RO
-            and not any(r["symbol"] == record.symbol.value for r in reservations))
+    return not any(r["symbol"] == record.symbol.value for r in reservations)
+
+
+def paper_open_exposure_ready(facts):
+    """Only proven actual open exposure, not virtual or resting commitments.
+
+    Exactly at the cap is allowed for staging; the atomic PAPER fill gate
+    owns the post-fill ceiling. An already over-cap or unknown account
+    cannot stage new entries. Reservations still prove ownership and risk
+    obligations, not available trading exposure.
+    """
+    if facts.get("available") is not True:
+        return False
+    value = facts.get("open_exposure_usdt")
+    if not isinstance(value, str):
+        return False
+    try:
+        return _number(value) <= Decimal(CAP_RO * RO_USDT)
+    except (ValueError, ArithmeticError):
+        return False
 
 
 def collect_portfolio_facts(
@@ -462,6 +478,28 @@ def collect_portfolio_facts(
             for key in lots:
                 reserve(key, symbol)
 
+        # Keep the existing reservation view for SHADOW and ownership.
+        # The PAPER cap is actual position entry notional, with no pending
+        # quantity included. Report resting notional separately, not margin:
+        # PAPER has no verified leverage/margin model in this collector.
+        open_exposure = Decimal(0)
+        for position in projections.values():
+            if position["category"] != "linear" or position["position_idx"] != 0:
+                raise Unavailable("unsupported PAPER exposure scope")
+            quantity = _number(position["quantity"])
+            notional = _number(position["engaged_notional"])
+            if quantity:
+                average = _number(position["average_entry"])
+                if average <= 0 or notional != quantity * average:
+                    raise Unavailable("position entry notional is inconsistent")
+                open_exposure += notional
+        pending_notional = sum(
+            (_number(o["quantity"]) - _number(o["filled_quantity"])) * _number(o["price"])
+            for o in working_limits
+        )
+        facts["open_exposure_usdt"] = str(open_exposure)
+        facts["open_exposure_ro"] = str(open_exposure / RO_USDT)
+        facts["working_limit_remaining_notional_usdt"] = str(pending_notional)
         facts["paper_account_version"] = paper_account.version
         facts["working_limits"] = [
             {name: order[name] for name in ("order_id", "symbol", "side", "price", "quantity",
