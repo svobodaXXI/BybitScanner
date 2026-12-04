@@ -180,8 +180,12 @@ class PortfolioTests(unittest.TestCase):
                         "block_pct": "-1"},
             committed_worst_case_usdt=(),
         )
+        # The entire synthetic flow window must follow staging. Do not
+        # re-label a pre-stage receipt as current by revision alone.
+        clock = [receipt.start_ms - 1]
+        self.assertGreaterEqual(clock[0], original.approved_at_ms)
         with tempfile.TemporaryDirectory() as directory, patch(
-                "time.time", side_effect=lambda: (now + 0.1) / 1000), patch(
+                "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
                 "mirror_retest_sidecar.read_account_facts", return_value=facts):
             runtime = PaperRuntime(
                 Path(directory) / "paper.sqlite3", book_provider=MutableBookProvider(original.symbol.value, book),
@@ -220,13 +224,18 @@ class PortfolioTests(unittest.TestCase):
                 self.assertEqual(store.get_robot_candidate(staged.candidate_id), staged)
                 self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
 
-                receipt = replace(receipt, absorption=replace(
-                    receipt.absorption, state_revision=staged.state_revision))
+                clock[0] = now
+                self.assertLess(staged.updated_at_ms, receipt.start_ms)
                 epoch = store.get_robot_runtime_state(ACCOUNT).version
                 runtime._box_impulse_observer = SimpleNamespace(get_pinned_box_recent=lambda _: receipt)
                 runtime._box_impulse_coverage_ready = lambda _: True
                 runtime._box_impulse_source_current = lambda _: True
                 runtime._autopilot_protection_health = lambda: True
+                # Old revision must fail even with headroom.
+                self.assertIsNone(runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000)))
+                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
+                receipt = replace(receipt, absorption=replace(
+                    receipt.absorption, state_revision=staged.state_revision))
                 last = other(18)
                 self.assertIsNone(runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000)))
                 self.assertEqual(store.get_robot_candidate(staged.candidate_id), staged)
