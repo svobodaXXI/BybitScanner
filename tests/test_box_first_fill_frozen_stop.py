@@ -177,7 +177,7 @@ def _p1_book(*, quantity="1.17"):
 class HimsOwnerThreadFillTests(unittest.TestCase):
     """The live failure path: owner-thread fill finalization on a partial P1 fill."""
 
-    def setUp(self, *, direction="LONG"):
+    def setUp(self, *, direction="LONG", market_slots=()):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.runtime = PaperRuntime(
@@ -211,18 +211,38 @@ class HimsOwnerThreadFillTests(unittest.TestCase):
         )
         self.assertTrue(store.begin_box_attempt_ownership(source_id))
         specs = build_box_first_grid_specs(self.source, created_at_ms=int(time.time() * 1000))
+        from terminal.application.ikigai_box_catchup import (
+            build_box_market_plans, build_box_market_ownership_specs, durable_box_market_intent,
+        )
+        self.market_plans = ()
+        if market_slots:
+            tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+            price = D(plan["limit_prices"][max(market_slots) - 1])
+            bid, ask = ((price - tick, price) if direction == "LONG" else (price, price + tick))
+            self.planning_book = replace(
+                _p1_book(),
+                bids=(PriceLevel(Price(bid), Quantity(D("20"))),),
+                asks=(PriceLevel(Price(ask), Quantity(D("20"))),),
+            )
+            self.market_plans = build_box_market_plans(self.source, self.planning_book, slots=market_slots)
+        specs = tuple(spec for spec in specs if spec.slot not in market_slots)
         store.create_box_mixed_entry_ownership(
-            source_id, trading_account_id=ACCOUNT, symbol=self.source.symbol, market_orders=(),
+            source_id, trading_account_id=ACCOUNT, symbol=self.source.symbol,
+            market_orders=build_box_market_ownership_specs(self.market_plans),
             limit_orders=specs,
         )
-        # The durable state the monitor writes once it owns a pure-LIMIT grid (HIMS live shape).
+        # The same durable state the monitor writes after exact mixed ownership.
         order_ids = [spec.order_id.value for spec in specs]
         state = dict(self.candidate.robot_state)
         state["execution"] = {
             "entry_mode": "BOX_CATCHUP", "source_box_candidate_id": source_id,
-            "box_catchup": {"market_slots": [], "limit_slots": [1, 2, 3, 4], "market_intents": [],
+            "box_catchup": {"market_slots": list(market_slots),
+                            "limit_slots": [spec.slot for spec in specs],
+                            "market_intents": [durable_box_market_intent(p) for p in self.market_plans],
                             "limit_order_ids": order_ids, "book_received_at_ms": 1},
-            "limit_order_ids": order_ids, "market_order_ids": [], "box_ownership_ready": True,
+            "limit_order_ids": order_ids,
+            "market_order_ids": [p.order_id.value for p in self.market_plans],
+            "box_ownership_ready": True,
         }
         self.candidate = store.save_robot_candidate_state(
             self.candidate.candidate_id, status="APPROVED", robot_state=state,
@@ -437,6 +457,99 @@ class BoxCatchupPrefillStopTests(unittest.TestCase):
 
     def test_short_catchup_never_fills_at_or_above_stop(self):
         self._assert_stop_boundary("SHORT")
+
+
+class BoxCatchupMarketStopTests(unittest.TestCase):
+    def _assert_market_boundary(self, direction):
+        from terminal.api.models import CommandResultStatus
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.runtime.paper_runtime import _DirectRobotActionExecutor
+
+        HimsOwnerThreadFillTests.setUp(self, direction=direction, market_slots=(1, 2))
+        store = self.runtime.store
+        symbol = self.source.symbol
+        key = PositionKey(ACCOUNT, Category.LINEAR, symbol, 0)
+        first, topup = self.market_plans
+        tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+        frozen_stop = D(self.source.signal_snapshot["plan"]["stop_price"])
+        long = direction == "LONG"
+
+        def crossed(stop, *, adverse=False):
+            # Spread alone qualifies STOP, despite a still-valid entry quote;
+            # also check the strictly adverse gap.
+            exit_quote = stop - tick if long and adverse else stop + tick if adverse else stop
+            bid, ask = ((exit_quote, stop + tick) if long else (stop - tick, exit_quote))
+            return replace(_p1_book(),
+                           bids=(PriceLevel(Price(bid), Quantity(D("20"))),),
+                           asks=(PriceLevel(Price(ask), Quantity(D("20"))),),
+                           source_sequence=2, source_update_id=2)
+
+        def dispatch(plan, book):
+            # Exercise the exact dispatch wiring and real PAPER API, with an
+            # inline owner dispatcher (this temporary store belongs to the test).
+            with patch.object(self.runtime, "_dispatch_robot_market_book", return_value=self.planning_book), \
+                    patch.object(self.runtime, "_dispatch_robot_command", side_effect=lambda op: op(self.runtime)), \
+                    patch.object(self.runtime, "_robot_execution_book", return_value=book):
+                return self.runtime._dispatch_robot_market_submit(plan.request, plan.identity)
+
+        for adverse in (False, True):
+            with self.subTest(direction=direction, adverse=adverse):
+                result = dispatch(first, crossed(frozen_stop, adverse=adverse))
+                self.assertEqual(result.status, CommandResultStatus.BLOCKED)
+                self.assertEqual(result.reason_code, "BOX_CATCHUP_MARKET_STOP_UNPROVEN")
+                self.assertIsNone(store.get_command(first.identity.command_id))
+                self.assertEqual(store.load_executions_for_symbol(ACCOUNT, symbol), ())
+
+        # Canonical fresh market at the planning price is still executable.
+        book = replace(self.planning_book, received_at_ms=int(time.time() * 1000))
+        result = dispatch(first, book)
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED, result)
+        fills = store.load_executions_for_order(ACCOUNT, first.order_id)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].quantity.value, first.quantity)
+        self.assertEqual(fills[0].price.value, first.best_price)
+
+        # The real existing monitor owns protection finalization; do not
+        # fabricate an OPEN trade or a protection projection in the fixture.
+        monitor = RobotBreakoutMonitor(
+            lambda: store, ACCOUNT, get_closed_candle=lambda _symbol: None,
+            action_executor=_DirectRobotActionExecutor(self.runtime),
+            tick_size_provider=lambda _symbol: tick,
+            clock_ms=lambda: int(time.time() * 1000),
+            emergency_close_path=self.runtime._owner_emergency_close_path(book),
+        )
+        current = store.get_robot_candidate(self.candidate.candidate_id)
+        self.assertTrue(monitor._sync_box_trade(current, current.robot_state["execution"]))
+        trade = store.get_open_robot_trade_for_symbol(ACCOUNT, symbol)
+        self.assertIsNotNone(trade)
+        stop = store.get_protection_projection(key).stop_loss
+        self.assertEqual(stop, trade.stop_price)
+
+        # A completed stable identity remains an idempotent result, while a
+        # different pending ENTRY cannot add quantity at the same STOP event.
+        time.sleep(0.01)
+        stop_book = crossed(stop)
+        self.assertEqual(dispatch(first, stop_book).status, CommandResultStatus.COMPLETED)
+        self.assertEqual(store.load_executions_for_order(ACCOUNT, first.order_id), fills)
+        denied = dispatch(topup, stop_book)
+        self.assertEqual(denied.status, CommandResultStatus.BLOCKED)
+        self.assertIsNone(store.get_command(topup.identity.command_id))
+        self.assertEqual(store.load_executions_for_order(ACCOUNT, topup.order_id), ())
+        self.assertEqual(store.get_position_projection(key).quantity.value, first.quantity)
+        _, obligation = self.runtime.process_robot_market_event(
+            symbol.value, stop_book, event_id=f"{symbol.value}:market-stop",
+            received_at_ms=stop_book.received_at_ms,
+        )
+        self.assertIsNotNone(obligation)
+        self.assertEqual((obligation.winning_leg, obligation.status), ("STOP", "RESOLVED"))
+        self.assertEqual(store.get_position_projection(key).side, PositionSide.FLAT)
+        self.assertEqual(store.get_robot_trade(trade.trade_id).entry_quantity, first.quantity)
+
+    def test_long_market_stop_prevents_first_entry_and_topup(self):
+        self._assert_market_boundary("LONG")
+
+    def test_short_market_stop_prevents_first_entry_and_topup(self):
+        self._assert_market_boundary("SHORT")
 
 
 def _refuse_stop(*_args, **_kwargs):
