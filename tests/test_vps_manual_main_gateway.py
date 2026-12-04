@@ -674,6 +674,103 @@ def test_stale_auth_login_cannot_complete_gateway_release(tmp_path):
     assert not any("paper-backend" in " ".join(call) for call in calls)
 
 
+def _stale_auth_fixture(tmp_path, *, unit_delta=None, keep_stale=False,
+                        restart_fails=False, denial_after=True, proxy_only=False):
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    root, unit_dir = params["root"], params["unit_dir"]
+    installed = unit_dir / gateway.AUTH_UNIT
+    installed.write_text("[Service]\nUser=bybitscanner\n")
+    state = dict.fromkeys(gateway._AUTH_EMPTY_FIELDS, "")
+    state.update(LoadState="loaded", ActiveState="active", SubState="running",
+                 MainPID="4097926", FragmentPath=str(installed), NeedDaemonReload="no",
+                 User="bybitscanner", Group="bybitscanner", WorkingDirectory=str(root),
+                 ControlGroup="/system.slice/" + gateway.AUTH_UNIT, Type="simple",
+                 Requires="-.mount system.slice sysinit.target", Wants="network.target",
+                 WantedBy="multi-user.target", Conflicts="shutdown.target",
+                 ExecStart=("{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 "
+                            + str(root / "deploy/terminal_ingress/auth_server.py")
+                            + " ; ignore_errors=no ; pid=4097926 ; status=0/0 }"))
+    state.update(unit_delta or {})
+    old_run, old_open = params["run"], params["open_url"]
+    restarted = [False]
+    stale = b"<html>old login</html>"
+
+    def run(argv, **kwargs):
+        if argv[:3] == ["systemctl", "show", gateway.AUTH_UNIT]:
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=0, stdout="\n".join(
+                key + "=" + value for key, value in state.items()))
+        if argv == ["systemctl", "restart", gateway.AUTH_UNIT]:
+            calls.append(tuple(argv))
+            if restart_fails:
+                return SimpleNamespace(returncode=1, stdout="")
+            restarted[0] = True
+            state["MainPID"] = "4097927"
+            return SimpleNamespace(returncode=0, stdout="")
+        return old_run(argv, **kwargs)
+
+    def open_url(url, **kwargs):
+        if url.startswith("http://127.0.0.1:8091/login?"):
+            class DirectLogin(_GatewayHealth):
+                def read(self, *_args):
+                    return b"<html>other login</html>" if proxy_only else stale
+            return DirectLogin()
+        if url.startswith("http://127.0.0.1:8081/login?") and (
+                not restarted[0] or keep_stale):
+            class StaleLogin(_GatewayHealth):
+                def read(self, *_args):
+                    return stale
+            return StaleLogin()
+        if restarted[0] and not denial_after and url == "http://127.0.0.1:8081/api/manual-main/health":
+            return _GatewayHealth()
+        return old_open(url, **kwargs)
+
+    params.update(run=run, open_url=open_url, recover_stale_login=True)
+    return params, calls
+
+
+def test_authorized_stale_login_refresh_once_then_gateway_ready(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert [call for call in calls if call[:2] == ("systemctl", "restart")] == [
+        ("systemctl", "restart", gateway.AUTH_UNIT)]
+
+
+@pytest.mark.parametrize("delta", [
+    {"PartOf": "bybitscanner-paper-backend.service"},
+    {"ExecStop": "{ path=/bin/false }"},
+    {"DropInPaths": "/etc/systemd/system/unknown.conf"},
+    {"ExecStart": "{ path=/bin/sh ; argv[]=/bin/sh ; ignore_errors=no ; pid=1 }"},
+    {"NeedDaemonReload": "yes"},
+])
+def test_stale_login_unknown_unit_blocks_without_restart(tmp_path, delta):
+    params, calls = _stale_auth_fixture(tmp_path, unit_delta=delta)
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+def test_proxy_only_mismatch_does_not_restart_auth(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path, proxy_only=True)
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_stale_sidecar_unproven"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+@pytest.mark.parametrize("kwargs, reason", [
+    ({"keep_stale": True}, "terminal_auth_login_stale_or_mismatched"),
+    ({"restart_fails": True}, "gateway_command_failed"),
+    ({"denial_after": False}, "main_gateway_auth_bypassed"),
+])
+def test_auth_refresh_failure_blocks_without_retry(tmp_path, kwargs, reason):
+    params, calls = _stale_auth_fixture(tmp_path, **kwargs)
+    with pytest.raises(gateway.MainGatewayBlocked, match=reason):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert [call for call in calls if call[:2] == ("systemctl", "restart")] == [
+        ("systemctl", "restart", gateway.AUTH_UNIT)]
+
+
 def test_unavailable_login_is_not_ready(tmp_path):
     from urllib.error import URLError
     params, _site_path, _original, _calls = _gateway_deploy_fixture(tmp_path)

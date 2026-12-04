@@ -942,7 +942,8 @@ try:
     elif phase == "prepare":
         result = gateway.prepare_gateway(
             sha, root=root, unit_dir=units, uid=int(uid_arg),
-            verify=lambda path: verify_release(path, manifest))
+            verify=lambda path: verify_release(path, manifest),
+            recover_stale_login=True)
     else:
         raise ValueError("main_gateway_phase_invalid")
     if not isinstance(result, str) or not result.startswith("READY:"):
@@ -3962,7 +3963,9 @@ def main(argv=None) -> int:
                 MainGatewayBlocked, prepare_gateway,
             )
             try:
-                confirmation = prepare_gateway(args.sha, root=REPO)
+                confirmation = prepare_gateway(
+                    args.sha, root=REPO, recover_stale_login=args.start_paper_after_editor,
+                )
                 if not confirmation.startswith("READY:"):
                     status = "BLOCKED: manual_main_gateway_postcondition_unproven"
             except (MainGatewayBlocked, OSError, ValueError) as exc:
