@@ -675,7 +675,9 @@ def test_stale_auth_login_cannot_complete_gateway_release(tmp_path):
 
 
 def _stale_auth_fixture(tmp_path, *, unit_delta=None, keep_stale=False,
-                        restart_fails=False, denial_after=True, proxy_only=False):
+                        restart_fails=False, denial_after=True, proxy_only=False,
+                        systemd255=False, dbus_reply="a(sasbttttuii) 0",
+                        dbus_exit=0, missing_field=None):
     params, _, _, calls = _gateway_deploy_fixture(tmp_path)
     root, unit_dir = params["root"], params["unit_dir"]
     installed = unit_dir / gateway.AUTH_UNIT
@@ -691,11 +693,26 @@ def _stale_auth_fixture(tmp_path, *, unit_delta=None, keep_stale=False,
                             + str(root / "deploy/terminal_ingress/auth_server.py")
                             + " ; ignore_errors=no ; pid=4097926 ; status=0/0 }"))
     state.update(unit_delta or {})
+    if systemd255:
+        state["Wants"] = "tmp.mount"
+        for field in gateway._AUTH_HOOK_FIELDS:
+            del state[field]
+    if missing_field is not None:
+        del state[missing_field]
     old_run, old_open = params["run"], params["open_url"]
     restarted = [False]
     stale = b"<html>old login</html>"
 
     def run(argv, **kwargs):
+        if argv[:3] == ["busctl", "--system", "get-property"]:
+            assert argv[3:6] == [
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1/unit/bybitscanner_2dterminal_2dauth_2eservice",
+                "org.freedesktop.systemd1.Service",
+            ]
+            assert argv[6] in gateway._AUTH_HOOK_FIELDS
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=dbus_exit, stdout=dbus_reply + "\n")
         if argv[:3] == ["systemctl", "show", gateway.AUTH_UNIT]:
             calls.append(tuple(argv))
             return SimpleNamespace(returncode=0, stdout="\n".join(
@@ -743,12 +760,44 @@ def test_authorized_stale_login_refresh_once_then_gateway_ready(tmp_path):
     {"DropInPaths": "/etc/systemd/system/unknown.conf"},
     {"ExecStart": "{ path=/bin/sh ; argv[]=/bin/sh ; ignore_errors=no ; pid=1 }"},
     {"NeedDaemonReload": "yes"},
+    {"Wants": "bybitscanner-paper-backend.service"},
+    {"Requires": "-.mount tmp.mount"},
 ])
 def test_stale_login_unknown_unit_blocks_without_restart(tmp_path, delta):
     params, calls = _stale_auth_fixture(tmp_path, unit_delta=delta)
     with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_"):
         gateway.prepare_gateway("a" * 40, **params)
     assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+def test_systemd255_missing_hooks_proven_empty_and_tmp_mount_allowed(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path, systemd255=True)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert [call[-1] for call in calls if call[0] == "busctl"] == [
+        *gateway._AUTH_HOOK_FIELDS, *gateway._AUTH_HOOK_FIELDS,
+    ]
+    assert [call for call in calls if call[:2] == ("systemctl", "restart")] == [
+        ("systemctl", "restart", gateway.AUTH_UNIT)]
+
+
+@pytest.mark.parametrize("reply, exit_code", [
+    ("a(sasbttttuii) 1", 0), ("as 0", 0), ("", 0),
+    ("a(sasbttttuii) 0", 1),
+])
+def test_systemd255_missing_hook_without_exact_dbus_proof_blocks(tmp_path, reply, exit_code):
+    params, calls = _stale_auth_fixture(tmp_path, systemd255=True,
+                                        dbus_reply=reply, dbus_exit=exit_code)
+    with pytest.raises(gateway.MainGatewayBlocked):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+def test_missing_non_hook_property_never_inferred_empty(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path, systemd255=True, missing_field="PartOf")
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_unit_properties_unproven"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[0] == "busctl" or call[:2] == ("systemctl", "restart")
+                   for call in calls)
 
 
 def test_proxy_only_mismatch_does_not_restart_auth(tmp_path):

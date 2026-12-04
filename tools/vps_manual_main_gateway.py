@@ -425,11 +425,14 @@ def _read_login(*, open_url: Callable, port: int) -> bytes:
 
 # The auth unit is host-owned, not a tracked systemd template. Prove its
 # effective identity and isolation instead of assuming every named unit is safe.
+_AUTH_HOOK_FIELDS = (
+    "ExecCondition", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
+)
 _AUTH_EMPTY_FIELDS = (
     "DropInPaths", "BindsTo", "BoundBy", "PartOf", "ConsistsOf",
     "RequiredBy", "PropagatesStopTo", "StopPropagatedFrom",
     "Requisite", "Upholds", "OnFailure", "OnSuccess", "Triggers",
-    "ExecCondition", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
+    *_AUTH_HOOK_FIELDS,
 )
 _AUTH_FIELDS = (
     "LoadState", "ActiveState", "SubState", "MainPID", "FragmentPath",
@@ -457,8 +460,22 @@ def _auth_unit_identity(*, root: Path, unit_dir: Path, uid: int,
                        "--property=" + ",".join(_AUTH_FIELDS), "--no-pager"], run=run)
     pairs = [line.split("=", 1) for line in output.splitlines() if "=" in line]
     state = dict(pairs)
-    _require(len(pairs) == len(state) and set(_AUTH_FIELDS) <= state.keys(),
+    _require(len(pairs) == len(state)
+             and (set(_AUTH_FIELDS) - set(_AUTH_HOOK_FIELDS)) <= state.keys(),
              "terminal_auth_unit_properties_unproven")
+    # systemd 255 omits empty Exec command arrays from systemctl show even
+    # with --all. Absence is not evidence of emptiness: prove the exact typed
+    # zero-length array from the same unit's Service D-Bus object instead.
+    for field in _AUTH_HOOK_FIELDS:
+        if field not in state:
+            reply = _command([
+                "busctl", "--system", "get-property", "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1/unit/bybitscanner_2dterminal_2dauth_2eservice",
+                "org.freedesktop.systemd1.Service", field,
+            ], run=run)
+            _require(reply.strip() == "a(sasbttttuii) 0",
+                     "terminal_auth_hook_emptiness_unproven")
+            state[field] = ""
     _require(state["LoadState"] == "loaded"
              and state["ActiveState"] == "active" and state["SubState"] == "running"
              and state["FragmentPath"] == str(installed)
@@ -470,7 +487,9 @@ def _auth_unit_identity(*, root: Path, unit_dir: Path, uid: int,
              and state["MainPID"].isdigit() and int(state["MainPID"]) > 0
              and all(state[key] == "" for key in _AUTH_EMPTY_FIELDS)
              and set(state["Requires"].split()) <= _AUTH_START_DEPS
-             and set(state["Wants"].split()) <= _AUTH_START_DEPS
+             # The observed Ubuntu unit also weakly wants the standard /tmp
+             # mount. This permits neither a service nor a new Requires edge.
+             and set(state["Wants"].split()) <= (_AUTH_START_DEPS | {"tmp.mount"})
              and set(state["WantedBy"].split()) <= {"multi-user.target"}
              and set(state["Conflicts"].split()) <= {"shutdown.target"},
              "terminal_auth_unit_identity_or_isolation_unproven")
