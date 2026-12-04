@@ -164,6 +164,81 @@ class PortfolioTests(unittest.TestCase):
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
 
+    def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
+        from types import SimpleNamespace
+        from terminal.application.robot_portfolio import stage_native_box_targeting
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from tests.test_sustained_absorption import L200WindowTests
+        from tests.test_terminal_paper_runtime import MutableBookProvider, _instrument, _set_admission
+
+        original, source, receipt, book, now = L200WindowTests().impulse_entry_fixture()
+        instrument = replace(_instrument(), tick_size=Decimal("0.01"),
+                             quantity_step=Decimal("0.1"), min_order_quantity=Decimal("0.1"))
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "time.time", side_effect=lambda: (now + 0.1) / 1000), patch(
+                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+            runtime = PaperRuntime(
+                Path(directory) / "paper.sqlite3", book_provider=MutableBookProvider(original.symbol.value, book),
+                instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                box_impulse_paper_enabled=True,
+            )
+            try:
+                _set_admission(runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+                store = runtime.store
+                saved, _ = store.save_box_plan_only(snapshot=source.signal_snapshot, created_at_ms=3001)
+                record, _ = store.handoff_box_plan_to_robot(
+                    saved.candidate_id, symbol=saved.symbol,
+                    expected_snapshot_sha256=saved.snapshot_sha256,
+                    approved_at_ms=original.approved_at_ms)
+                def other(i):
+                    return store.create_robot_candidate(
+                        candidate_id=f"other-{i}", trading_account_id=ACCOUNT,
+                        symbol=Symbol(f"OTHER{i}USDT"), status="APPROVED",
+                        signal_snapshot={"i": i}, approved_at_ms=1, updated_at_ms=1)[0]
+                for i in range(18):
+                    other(i)
+                self.assertEqual(collect_portfolio_facts(store, ACCOUNT, auto_decisions=())["occupied_ro"], 19)
+                staged = stage_native_box_targeting(store, ACCOUNT, record, now_ms=now)
+                self.assertIsNotNone(staged)
+                self.assertEqual(staged.snapshot_sha256, record.snapshot_sha256)
+                portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
+                self.assertTrue(portfolio["available"], portfolio.get("data_error"))
+                self.assertEqual(portfolio["occupied_ro"], 18)
+                self.assertIn(record.symbol.value, portfolio["owned_symbols"])
+                self.assertIn(staged.candidate_id, {r["candidate_id"] for r in portfolio["targeting_ideas"]})
+                self.assertIsNone(stage_native_box_targeting(store, ACCOUNT, staged, now_ms=now))
+
+                receipt = replace(receipt, absorption=replace(
+                    receipt.absorption, state_revision=staged.state_revision))
+                epoch = store.get_robot_runtime_state(ACCOUNT).version
+                runtime._box_impulse_observer = SimpleNamespace(get_pinned_box_recent=lambda _: receipt)
+                runtime._box_impulse_coverage_ready = lambda _: True
+                runtime._box_impulse_source_current = lambda _: True
+                runtime._autopilot_protection_health = lambda: True
+                last = other(18)
+                self.assertIsNone(runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000)))
+                self.assertEqual(store.get_robot_candidate(staged.candidate_id), staged)
+                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
+                self.assertEqual(store.load_active_paper_limits(ACCOUNT, record.symbol), ())
+                store.save_robot_candidate_state(last.candidate_id, status="INVALIDATED",
+                    robot_state={}, expected_revision=last.state_revision, updated_at_ms=now)
+                committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
+                self.assertIsNotNone(committed)
+                self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
+                self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)
+                portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
+                self.assertTrue(portfolio["available"], portfolio.get("data_error"))
+                self.assertEqual(portfolio["occupied_ro"], 19)
+                self.assertNotIn(staged.candidate_id, {r["candidate_id"] for r in portfolio.get("targeting_ideas", ())})
+            finally:
+                runtime.close()
+
     def test_linked_box_shares_only_a_funded_wedge_reservation(self):
         from terminal.application.robot_autopilot import evaluate_auto_admission
         from terminal.application.robot_autopilot_shadow import _Candidate, _fresh_facts
