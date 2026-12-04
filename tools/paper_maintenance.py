@@ -1839,7 +1839,7 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
     return "READY: exact HEAD, PAPER-only, Robot, Scanner, PAPER_AUTO, reentry and protection confirmed"
 
 
-def _paper_start_quiescent(root: Path, env_file: Path | None) -> bool:
+def _paper_start_quiescence_blocker(root: Path, env_file: Path | None) -> str | None:
     """Never re-enable PAPER_AUTO on unresolved incident owners or entry ideas.
 
     EDITOR_ONLY remains usable for canonical reconciliation. The existing
@@ -1851,7 +1851,7 @@ def _paper_start_quiescent(root: Path, env_file: Path | None) -> bool:
     from tools.stop_robot_runtime import _database_path
     db = _database_path(root, _environment(env_file))
     if not db.is_file() or db.is_symlink():
-        return False
+        return "database_missing_or_symlink"
     with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
@@ -1864,7 +1864,7 @@ def _paper_start_quiescent(root: Path, env_file: Path | None) -> bool:
             ("ROBOT_RUNNING", "PAUSED"),
             ("ROBOT_RUNNING", "READY"),
         ):
-            return False
+            return "robot_state_not_quiescent"
         # Robot ledgers can be empty while a separate manual PAPER position
         # remains open. Never restart ingress on that unprotected exposure.
         positions = conn.execute(
@@ -1875,10 +1875,10 @@ def _paper_start_quiescent(root: Path, env_file: Path | None) -> bool:
             try:
                 quantity = Decimal(str(raw_quantity))
             except (ValueError, ArithmeticError):
-                return False
+                return "position_quantity_invalid"
             if (not symbol or side != "Flat" or not quantity.is_finite()
                     or quantity != 0 or sync_state not in ("synced", "synchronized")):
-                return False
+                return "position_not_flat_synchronized"
         for table, condition in (
             ("robot_trades", "exit_time_ms IS NULL"),
             ("robot_candidates",
@@ -1895,8 +1895,54 @@ def _paper_start_quiescent(root: Path, env_file: Path | None) -> bool:
                 f"SELECT 1 FROM {table} WHERE trading_account_id='paper' "
                 f"AND ({condition}) LIMIT 1"
             ).fetchone() is not None:
-                return False
-    return True
+                return "unresolved_ledger:" + table
+    return None
+
+
+
+def _paper_start_quiescent(root: Path, env_file: Path | None) -> bool:
+    return _paper_start_quiescence_blocker(root, env_file) is None
+
+
+def _editor_robot_state(root: Path, env_file: Path | None) -> tuple[str, str] | None:
+    """Read the exact durable Robot mode; unknown is never an incident."""
+    from tools.stop_robot_runtime import _database_path
+
+    db = _database_path(root, _environment(env_file))
+    if not db.is_file() or db.is_symlink():
+        return None
+    with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            "SELECT mode, recovery_status FROM robot_runtime_state "
+            "WHERE trading_account_id='paper'"
+        ).fetchall()
+        return tuple(rows[0]) if len(rows) == 1 else None
+
+
+def _resume_stopped_editor_paper(
+    target: str, identity: str, *, root: Path, env_file: Path | None,
+    wait_seconds: float = 8.0, clock=time.monotonic, sleep=time.sleep,
+) -> str:
+    """Allow bounded read-only settling, then one existing guarded START.
+
+    Never send an incident reconcile for STOPPED, never retry a mutation,
+    and never treat an ownership blocker as permission to clear that owner.
+    """
+    deadline = clock() + max(0, wait_seconds)
+    while True:
+        if _editor_robot_state(root, env_file) != ("ROBOT_STOPPED", "ROBOT_STOPPED"):
+            return "BLOCKED: editor_stopped_Robot_state_changed; START_not_attempted"
+        blocker = _paper_start_quiescence_blocker(root, env_file)
+        if blocker is None:
+            if (_durable_editor_freeze(root, env_file) != identity
+                    or not _editor_runtime_ready(target, identity)):
+                return "BLOCKED: editor_stopped_identity_or_freeze_changed; START_not_attempted"
+            return _start_active_stopped_paper(target, root=root, env_file=env_file)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return "BLOCKED: editor_stopped_quiescence:" + blocker + "; START_not_attempted"
+        sleep(min(0.5, remaining))
 
 
 def _editor_retire_inert_approvals(root: Path, env_file: Path | None) -> bool | None:
@@ -2184,6 +2230,16 @@ def start_installed_paper_from_editor(
             _release_preset_environment(root, _environment(env_file)), target)
         if preset is not None:
             return preset
+        state = _editor_robot_state(root, env_file)
+        if state == ("ROBOT_STOPPED", "ROBOT_STOPPED"):
+            return _resume_stopped_editor_paper(
+                target, identity, root=root, env_file=env_file,
+            )
+        if state not in (
+            ("ROBOT_RUNNING", "PAUSED"), ("ROBOT_RUNNING", "READY"),
+            ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED"),
+        ):
+            return "BLOCKED: editor_Robot_state_unproven; START_not_attempted"
         if not _paper_start_quiescent(root, env_file):
             # Resume the *observed* phase. A prior successful reconcile may
             # have left PAUSED with inert APPROVED rows; it cannot be replayed.
