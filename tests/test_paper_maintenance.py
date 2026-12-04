@@ -544,8 +544,8 @@ def test_main_gateway_phases_load_exact_installed_source_in_fresh_process(tmp_pa
     # Replace the installed version exactly once. The new module has no
     # old quiesce method; a cached old module has no prepare method.
     source.write_text(
-        "def prepare_gateway(sha, *, root, unit_dir, uid, verify):\n"
-        "    assert verify(root) == sha\n"
+        "def prepare_gateway(sha, *, root, unit_dir, uid, verify, recover_stale_login):\n"
+        "    assert verify(root) == sha and recover_stale_login is True\n"
         "    (root / 'events').write_text('NEW_PREPARE')\n"
         "    return 'READY: new'\n"
     )

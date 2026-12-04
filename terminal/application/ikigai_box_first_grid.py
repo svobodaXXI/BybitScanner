@@ -376,6 +376,14 @@ def commit_box_impulse_entry(
                                      instrument.max_order_quantity), instrument.quantity_step)
         if quantity < instrument.min_order_quantity:
             return None
+        if "entry_capital_stage" in record.robot_state:
+            from terminal.application.robot_portfolio import entry_capital_available
+            # Same serialized transaction as the first real owned LIMIT.
+            # No headroom, no commitment; a lost pristine proof is not ALLOW.
+            if not entry_capital_available(
+                    store, account, candidate_id=candidate_id,
+                    expected_revision=record.state_revision):
+                return None
         receipt, book = get_receipt(record), get_book(record.symbol.value)
         intent = build_box_impulse_limit_intent(
             record, source, receipt, book, quantity=quantity, qty_step=instrument.quantity_step,

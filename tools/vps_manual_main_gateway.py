@@ -28,6 +28,8 @@ from tools.vps_release_identity import verify_release
 from tools.vps_main_store_key import KEY_NAME, KEY_PATH, verify_main_store_key
 
 UNIT = "bybitscanner-manual-main-read.service"
+AUTH_UNIT = "bybitscanner-terminal-auth.service"
+_LOGIN_QUERY = "/login?mode=AUTOPILOT&symbol=BTCUSDT&timeframe=5m"
 UNIT_DIR = Path("/etc/systemd/system")
 NGINX_DIR = Path("/etc/nginx")
 AUTH_LISTENER = "    listen 127.0.0.1:8081;"
@@ -64,6 +66,12 @@ MARKER = re.compile(r"(?m)^# configuration file ([^:\n]+):\s*$")
 
 class MainGatewayBlocked(ValueError):
     pass
+
+
+class _StaleAuthLogin(MainGatewayBlocked):
+    def __init__(self, actual: bytes):
+        super().__init__("terminal_auth_login_stale_or_mismatched")
+        self.actual = actual
 
 
 def _require(condition: bool, reason: str) -> None:
@@ -396,18 +404,144 @@ def _verify_effective_login(*, root: Path, open_url: Callable) -> None:
         if isinstance(exc, MainGatewayBlocked):
             raise
         raise MainGatewayBlocked("terminal_auth_login_source_unproven") from exc
+    actual = _read_login(open_url=open_url, port=8081)
+    if actual != expected:
+        raise _StaleAuthLogin(actual)
+
+
+def _read_login(*, open_url: Callable, port: int) -> bytes:
     try:
-        with open_url(
-            "http://127.0.0.1:8081/login?mode=AUTOPILOT&symbol=BTCUSDT&timeframe=5m",
-            timeout=5,
-        ) as res:
+        with open_url(f"http://127.0.0.1:{port}" + _LOGIN_QUERY, timeout=5) as res:
             _require(res.status == 200, "terminal_auth_login_response_unproven")
             actual = res.read(65537)
-            _require(actual == expected, "terminal_auth_login_stale_or_mismatched")
+            _require(isinstance(actual, bytes) and 0 < len(actual) <= 65536,
+                     "terminal_auth_login_response_unproven")
+            return actual
     except (OSError, URLError, ValueError) as exc:
         if isinstance(exc, MainGatewayBlocked):
             raise
         raise MainGatewayBlocked("terminal_auth_login_probe_unavailable") from exc
+
+
+# The auth unit is host-owned, not a tracked systemd template. Prove its
+# effective identity and isolation instead of assuming every named unit is safe.
+_AUTH_HOOK_FIELDS = (
+    "ExecCondition", "ExecStartPre", "ExecStartPost", "ExecStop", "ExecStopPost",
+)
+_AUTH_EMPTY_FIELDS = (
+    "DropInPaths", "BindsTo", "BoundBy", "PartOf", "ConsistsOf",
+    "RequiredBy", "PropagatesStopTo", "StopPropagatedFrom",
+    "Requisite", "Upholds", "OnFailure", "OnSuccess", "Triggers",
+    *_AUTH_HOOK_FIELDS,
+)
+_AUTH_FIELDS = (
+    "LoadState", "ActiveState", "SubState", "MainPID", "FragmentPath",
+    "NeedDaemonReload", "User", "Group", "WorkingDirectory", "ControlGroup",
+    "Type", "ExecStart", "Requires", "Wants", "WantedBy", "Conflicts",
+    *_AUTH_EMPTY_FIELDS,
+)
+_AUTH_START_DEPS = frozenset({
+    "-.mount", "system.slice", "sysinit.target", "basic.target",
+    "network.target", "network-online.target",
+})
+
+
+def _auth_unit_identity(*, root: Path, unit_dir: Path, uid: int,
+                        run: Callable) -> tuple[int, bytes]:
+    installed = unit_dir / AUTH_UNIT
+    try:
+        info = installed.lstat()
+        _require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                 and not info.st_mode & 0o022, "terminal_auth_unit_untrusted")
+        raw = installed.read_bytes()
+    except OSError as exc:
+        raise MainGatewayBlocked("terminal_auth_unit_unproven") from exc
+    output = _command(["systemctl", "show", AUTH_UNIT, "--all",
+                       "--property=" + ",".join(_AUTH_FIELDS), "--no-pager"], run=run)
+    pairs = [line.split("=", 1) for line in output.splitlines() if "=" in line]
+    state = dict(pairs)
+    _require(len(pairs) == len(state)
+             and (set(_AUTH_FIELDS) - set(_AUTH_HOOK_FIELDS)) <= state.keys(),
+             "terminal_auth_unit_properties_unproven")
+    # systemd 255 omits empty Exec command arrays from systemctl show even
+    # with --all. Absence is not evidence of emptiness: prove the exact typed
+    # zero-length array from the same unit's Service D-Bus object instead.
+    for field in _AUTH_HOOK_FIELDS:
+        if field not in state:
+            reply = _command([
+                "busctl", "--system", "get-property", "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1/unit/bybitscanner_2dterminal_2dauth_2eservice",
+                "org.freedesktop.systemd1.Service", field,
+            ], run=run)
+            _require(reply.strip() == "a(sasbttttuii) 0",
+                     "terminal_auth_hook_emptiness_unproven")
+            state[field] = ""
+    _require(state["LoadState"] == "loaded"
+             and state["ActiveState"] == "active" and state["SubState"] == "running"
+             and state["FragmentPath"] == str(installed)
+             and state["NeedDaemonReload"] == "no"
+             and state["User"] == state["Group"] == "bybitscanner"
+             and state["WorkingDirectory"] == str(root)
+             and state["ControlGroup"] == "/system.slice/" + AUTH_UNIT
+             and state["Type"] in ("simple", "exec")
+             and state["MainPID"].isdigit() and int(state["MainPID"]) > 0
+             and all(state[key] == "" for key in _AUTH_EMPTY_FIELDS)
+             and set(state["Requires"].split()) <= _AUTH_START_DEPS
+             # The observed Ubuntu unit also weakly wants the standard /tmp
+             # mount. This permits neither a service nor a new Requires edge.
+             and set(state["Wants"].split()) <= (_AUTH_START_DEPS | {"tmp.mount"})
+             and set(state["WantedBy"].split()) <= {"multi-user.target"}
+             and set(state["Conflicts"].split()) <= {"shutdown.target"},
+             "terminal_auth_unit_identity_or_isolation_unproven")
+    command = re.fullmatch(
+        r"\{ path=([^ ;]+) ; argv\[\]=([^;]+) ; ignore_errors=no ; [^{}]*\}",
+        state["ExecStart"],
+    )
+    _require(command is not None, "terminal_auth_exec_start_unproven")
+    executable, argv = command.groups()
+    args = argv.split()
+    scripts = {str(root / "deploy/terminal_ingress/auth_server.py"),
+               "deploy/terminal_ingress/auth_server.py"}
+    _require(executable in {"/usr/bin/python3", "/usr/bin/python",
+                            str(root / "venv/bin/python"),
+                            str(root / "venv/bin/python3")}
+             and len(args) >= 2 and args[0] == executable and args[-1] in scripts
+             and all(arg in ("-B", "-u", "-Bu", "-uB") for arg in args[1:-1]),
+             "terminal_auth_exec_start_unproven")
+    return int(state["MainPID"]), raw
+
+
+def _verify_or_refresh_login(*, root: Path, unit_dir: Path, uid: int,
+                             run: Callable, open_url: Callable,
+                             recover_stale_login: bool) -> None:
+    try:
+        _verify_effective_login(root=root, open_url=open_url)
+        return
+    except _StaleAuthLogin as exc:
+        if not recover_stale_login:
+            raise
+        # A proxy-only mismatch, unavailable source or anonymous bypass cannot
+        # authorize a restart. Confirm the stale bytes at the sidecar itself.
+        _require(_read_login(open_url=open_url, port=8091) == exc.actual,
+                 "terminal_auth_stale_sidecar_unproven")
+    old_pid, unit_bytes = _auth_unit_identity(root=root, unit_dir=unit_dir, uid=uid, run=run)
+    # This is the single additional mutation within an already authorized
+    # monolith. Never retry a failed or unknown restart.
+    _command(["systemctl", "restart", AUTH_UNIT], run=run)
+    new_pid, after_bytes = _auth_unit_identity(root=root, unit_dir=unit_dir, uid=uid, run=run)
+    _require(new_pid != old_pid and after_bytes == unit_bytes,
+             "terminal_auth_restart_identity_unproven")
+    # Only bounded read-only warm-up probes, not repeated service actions.
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            _verify_effective_login(root=root, open_url=open_url)
+            break
+        except MainGatewayBlocked as exc:
+            if str(exc) != "terminal_auth_login_probe_unavailable" or time.monotonic() >= deadline:
+                raise
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    _verify_anonymous_denial(open_url=open_url)
 
 
 def _verify_anonymous_denial(*, open_url: Callable) -> None:
@@ -469,11 +603,12 @@ def prepare_gateway(
     target: str, *, root: Path, run: Callable = subprocess.run,
     open_url: Callable = urlopen, nginx_dir: Path = NGINX_DIR,
     unit_dir: Path = UNIT_DIR, uid: int = 0,
-    verify: Callable = verify_release,
+    verify: Callable = verify_release, recover_stale_login: bool = False,
 ) -> str:
     """Idempotently adopt existing gateway after EDITOR_ONLY proof.
 
-    No service stop/restart, no PAPER or Robot API, no credential touches.
+    Only the explicitly authorized release path may refresh an attested stale
+    auth sidecar once. No PAPER or Robot API or credential touches.
     Nginx patch is limited to one confirmed owner-authenticated site and can
     be rolled back to *exact* prior bytes if reload fails.
     """
@@ -528,7 +663,8 @@ def prepare_gateway(
                     raise MainGatewayBlocked("main_gateway_nginx_rollback_unknown")
             raise MainGatewayBlocked("main_gateway_" + phase + "_unproven") from exc
     _verify_anonymous_denial(open_url=open_url)
-    _verify_effective_login(root=root, open_url=open_url)
+    _verify_or_refresh_login(root=root, unit_dir=unit_dir, uid=uid, run=run,
+                             open_url=open_url, recover_stale_login=recover_stale_login)
     _require(manual_main_policy_revision(_main_policy()) == manual_main_policy_revision(expected_policy),
              "main_gateway_policy_changed")
     return "READY: MAIN service healthy, configured authority and authenticated ingress proven; PAPER unchanged"

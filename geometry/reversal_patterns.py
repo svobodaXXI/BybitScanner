@@ -174,12 +174,17 @@ def is_morning_star(candles, index):
         return False
 
 
-def is_smooth_arc(candles, index, atr_value=None):
+def is_smooth_arc(candles, index, atr_value=None, *, require_decline=False):
     """A run of ARC_MIN_RUN..ARC_MAX_RUN consecutive lows ending at index
     that declines, flattens, and turns up (at most one down-to-up turn),
     without a single-step change larger than
     ARC_MAX_SINGLE_STEP_ATR_MULTIPLIER * ATR (which would read as a sharp
-    V-shaped reversal instead of a smooth rounding bottom)."""
+    V-shaped reversal instead of a smooth rounding bottom).
+
+    require_decline=True is the strict external-arc evidence mode: a real
+    declining leg must precede the rise. The legacy containment exception
+    keeps its existing behavior by default.
+    """
 
     if candles is None or index is None:
         return False
@@ -207,6 +212,7 @@ def is_smooth_arc(candles, index, atr_value=None):
             continue
 
         turned_up = False
+        declined = False
         valid_shape = True
 
         for diff in diffs:
@@ -218,10 +224,11 @@ def is_smooth_arc(candles, index, atr_value=None):
                 if turned_up:
                     valid_shape = False
                     break
+                declined = True
             else:
                 turned_up = True
 
-        if not valid_shape or not turned_up:
+        if not valid_shape or not turned_up or (require_decline and not declined):
             continue
 
         if atr_value:

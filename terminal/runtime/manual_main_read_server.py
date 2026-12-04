@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from threading import get_ident
+from threading import Thread, get_ident
 from terminal.exchange.bybit_account_validation import AccountValidationError
 from terminal.persistence.credential_store import CredentialStoreError
 from terminal.application.manual_main_accounts import ManualMainAccountError
@@ -313,6 +313,15 @@ class MainReadHandler(BaseHTTPRequestHandler):
         pass
 
 
+def _refresh_selected_at_startup(accounts: ManualMainAccounts) -> None:
+    try:
+        accounts.refresh_selected_on_startup()
+    except Exception:
+        # Keep the independent HTTP service available; never infer READY, retry
+        # an order, change policy, or disclose account/credential details.
+        _LOG.warning("MAIN_STARTUP_REFRESH_FAILED")
+
+
 def serve(accounts: ManualMainAccounts, *, port: int = PORT,
           trader: ManualMainTrader | None = None, policy_revision: str | None = None) -> None:
     """Intentionally loopback-bound; Nginx owner auth is the public boundary."""
@@ -320,10 +329,17 @@ def serve(accounts: ManualMainAccounts, *, port: int = PORT,
         "accounts": accounts, "trader": trader, "policy_revision": policy_revision,
     })
     server = ThreadingHTTPServer((HOST, port), handler)
+    # Bind first: exchange read latency must not delay the health listener
+    # or become a prerequisite for the independent PAPER release.
+    startup = Thread(target=_refresh_selected_at_startup, args=(accounts,),
+                     name="main-startup-refresh", daemon=False)
     try:
+        startup.start()
         server.serve_forever()
     finally:
         server.server_close()
+        if startup.ident is not None:
+            startup.join()
 
 
 def main() -> None:
