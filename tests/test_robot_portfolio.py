@@ -76,6 +76,54 @@ class PortfolioTests(unittest.TestCase):
         _wedge(self.db.candidates, ref, symbol=symbol)
         return self.db.observe(ref, health=lambda: True)
 
+    def test_open_exposure_guard_serializes_limits_and_preserves_closes(self):
+        from terminal.application.execution_engine import ExecutionEngine
+        from terminal.domain.models import Quantity, Price, ExecutionId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.executor import PaperLimitExecutor, PaperMarketExecutor, PaperOpenExposureBlocked
+        from terminal.persistence.sqlite_store import ExecutionApplyResult
+
+        class BookProvider:
+            def get_book(self, symbol):
+                level = PriceLevel(Price(Decimal(1)), Quantity(Decimal(10000)))
+                return NormalizedOrderBook(symbol, (level,), (level,), BookHealth.READY, 20, 1)
+
+        provider = BookProvider()
+        engine = ExecutionEngine(self.store)
+        market = PaperMarketExecutor(provider, engine, 1000, clock_ms=lambda: 20)
+        limits = PaperLimitExecutor(engine, clock_ms=lambda: 20)
+
+        def trade(ref, symbol, side, qty):
+            return market.execute(trading_account_id=ACCOUNT, symbol=Symbol(symbol), side=side,
+                quantity=Quantity(Decimal(qty)), order_link_id=ref,
+                order_id=OrderId(ref), exec_id=ExecutionId(ref))
+        def match(ref, symbol, event):
+            order = self.store.get_paper_limit(ref, ACCOUNT)
+            return limits.execute(order=order, book=provider.get_book(Symbol(symbol)),
+                                  match_event_id=event)
+        def exposure():
+            return sum(p.engaged_notional.value for p in self.store.load_open_position_projections(ACCOUNT))
+
+        self.assertIs(trade("first", "AAAUSDT", OrderSide.BUY, "4500").apply_result,
+                      ExecutionApplyResult.APPLIED)
+        self.limit("l1", "BBBUSDT", "250")
+        self.limit("l2", "CCCUSDT", "250")
+        self.assertEqual(exposure(), Decimal(4500))
+        self.assertIs(match("l1", "BBBUSDT", "one").apply_result, ExecutionApplyResult.APPLIED)
+        self.assertEqual(exposure(), Decimal(4750))
+        self.assertIs(match("l2", "CCCUSDT", "two").apply_result,
+                      ExecutionApplyResult.PAPER_EXPOSURE_CAP)
+        self.assertEqual(self.store.get_paper_limit("l2", ACCOUNT).filled_quantity, 0)
+        self.assertEqual(exposure(), Decimal(4750))
+        with self.assertRaises(PaperOpenExposureBlocked):
+            trade("blocked", "DDDUSDT", OrderSide.SELL, "1")
+        self.assertEqual(exposure(), Decimal(4750))
+        self.assertIs(trade("close", "BBBUSDT", OrderSide.SELL, "250").apply_result,
+                      ExecutionApplyResult.APPLIED)
+        self.assertEqual(exposure(), Decimal(4500))
+        self.assertIs(match("l2", "CCCUSDT", "three").apply_result, ExecutionApplyResult.APPLIED)
+        self.assertEqual(exposure(), Decimal(4750))
+
     def test_boundary_zero_18_19_20_and_audited_allow(self):
         for count in (0, 18, 19, 20):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
