@@ -13,6 +13,9 @@ from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.report import ReplayReport, run_verified_chunks
 from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
+from research.simulator_v2.box_historical_market import (
+    HistoricalBoxSources, HistoricalBoxMarketWindow, load_pinned_box_market_window,
+)
 from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.trade_range import (
     TradeDayProof, _ordered_proofs, iter_pinned_trade_chunks,
@@ -33,6 +36,7 @@ class BoxBacktestResult:
     archive_proofs: tuple[TradeDayProof, ...] = ()
     replay_document: dict[str, object] | None = None
     namespace: str = "SIMULATION"
+    historical_market: HistoricalBoxMarketWindow | None = None
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -50,6 +54,8 @@ class BoxBacktestResult:
             ],
             **({"replay": self.replay_document}
                if self.replay_document is not None else {}),
+            **({"historical_market": self.historical_market.provenance()}
+               if self.historical_market is not None else {}),
             "execution_model": (
                 "SIMULATION_OHLC_ONE_BOX_FILL_PER_CLOSED_M1_STOP_FIRST_"
                 "NOT_REAL_BYBIT_FILLS"
@@ -142,6 +148,7 @@ def run_cached_box_trade_range(
     maker_fee_rate: Decimal = Decimal("0.0002"),
     capture_replay: bool = False,
     on_replay_events: Callable[[list[dict[str, object]]], None] | None = None,
+    historical_sources: HistoricalBoxSources | None = None,
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     _, archive_start, archive_end = _ordered_proofs(
@@ -160,6 +167,13 @@ def run_cached_box_trade_range(
     selected = proofs[first_index:last_index]
     if not selected:
         raise ValueError("selected UTC range has no verified archive days")
+    historical_market = None
+    if historical_sources is not None:
+        historical_market = load_pinned_box_market_window(
+            sources=historical_sources, symbol=symbol, proofs=selected,
+            start_ms=start_ms, end_ms=end_exclusive,
+            latest_closed_boundary_ms=latest_closed_boundary_ms,
+        )
 
     def chunks():
         for chunk in iter_pinned_trade_chunks(
@@ -196,4 +210,5 @@ def run_cached_box_trade_range(
             visual_recorder=recorder,
         ),
         archive_proofs=selected,
+        historical_market=historical_market,
     )
