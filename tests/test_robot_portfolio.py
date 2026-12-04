@@ -124,6 +124,37 @@ class PortfolioTests(unittest.TestCase):
         self.assertIs(match("l2", "CCCUSDT", "three").apply_result, ExecutionApplyResult.APPLIED)
         self.assertEqual(exposure(), Decimal(4750))
 
+    def test_market_cap_rejection_is_durable_without_fill(self):
+        from terminal.api.models import ClientActionId, MarketCommandRequest, VolumeRequest, VolumeUnit, CommandResultStatus
+        from terminal.domain.models import Quantity, OrderId, ExecutionId
+        from terminal.domain.states import CommandState
+        from tests.test_terminal_paper_runtime import _runtime
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = _runtime(Path(directory) / "paper.sqlite3")
+            try:
+                # The actual PAPER executor, not a forged projection.
+                market = runtime._market_executor
+                market.execute(trading_account_id=ACCOUNT, symbol=Symbol("ETHUSDT"),
+                    side=OrderSide.BUY, quantity=Quantity(Decimal("0.073")),
+                    order_link_id="cap-seed", order_id=OrderId("cap-seed"),
+                    exec_id=ExecutionId("cap-seed"))
+                before = runtime.store.load_executions()
+                result = runtime.api.market(MarketCommandRequest(
+                    ClientActionId("cap-blocked"), "BTCUSDT", OrderSide.BUY,
+                    VolumeRequest(VolumeUnit.USDT, Decimal("321")),
+                    Decimal("64250"), "Percent", Decimal("0.5")))
+                self.assertIsNot(result.status, CommandResultStatus.COMPLETED)
+                self.assertIsNotNone(result.command_id)
+                from terminal.domain.models import CommandId
+                command = runtime.store.get_command(CommandId(result.command_id))
+                self.assertIs(command.current_state, CommandState.REJECTED)
+                self.assertIsNone(command.exchange_order_id)
+                self.assertEqual(runtime.store.load_executions(), before)
+                self.assertEqual(runtime.store.load_unfinished_commands(), ())
+            finally:
+                runtime.close()
+
     def test_boundary_zero_18_19_20_and_audited_allow(self):
         for count in (0, 18, 19, 20):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
