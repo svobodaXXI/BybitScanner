@@ -124,6 +124,58 @@ class PortfolioTests(unittest.TestCase):
         self.assertIs(match("l2", "CCCUSDT", "three").apply_result, ExecutionApplyResult.APPLIED)
         self.assertEqual(exposure(), Decimal(4750))
 
+    def test_partial_parallel_fills_and_restart_share_exact_open_exposure(self):
+        from terminal.application.execution_engine import ExecutionEngine
+        from terminal.domain.models import Quantity, Price, ExecutionId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.executor import PaperLimitExecutor, PaperMarketExecutor
+        from terminal.persistence.sqlite_store import ExecutionApplyResult
+
+        class BookProvider:
+            def get_book(self, symbol):
+                level = PriceLevel(Price(Decimal(1)), Quantity(Decimal(10000)))
+                return NormalizedOrderBook(symbol, (level,), (level,), BookHealth.READY, 20, 1)
+
+        provider = BookProvider()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "paper.sqlite3"
+            with SQLiteStore.open(path) as store:
+                market = PaperMarketExecutor(provider, ExecutionEngine(store), 1000, clock_ms=lambda: 20)
+                self.assertIs(market.execute(trading_account_id=ACCOUNT, symbol=Symbol("BASEUSDT"),
+                    side=OrderSide.BUY, quantity=Quantity(Decimal(4500)), order_link_id="base",
+                    order_id=OrderId("base"), exec_id=ExecutionId("base")).apply_result,
+                    ExecutionApplyResult.APPLIED)
+                for i in range(2):
+                    ref = f"pending-{i}"
+                    store.create_paper_limit(client_action_id=ref, request_fingerprint=ref,
+                        order_id=OrderId(ref), order_link_id=ref, trading_account_id=ACCOUNT,
+                        symbol=Symbol(f"PART{i}USDT"), side=OrderSide.BUY, price=Decimal(1),
+                        quantity=Decimal(500), created_at_ms=21)
+            barrier = threading.Barrier(2)
+            def match(index):
+                with SQLiteStore.open(path) as store:
+                    order = store.get_paper_limit(f"pending-{index}", ACCOUNT)
+                    level = PriceLevel(Price(Decimal(1)), Quantity(Decimal(250)))
+                    book = NormalizedOrderBook(order.symbol, (level,), (level,), BookHealth.READY, 22, 1)
+                    executor = PaperLimitExecutor(ExecutionEngine(store), clock_ms=lambda: 22)
+                    barrier.wait(timeout=10)
+                    return executor.execute(order=order, book=book, match_event_id="parallel").apply_result
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(match, (0, 1)))
+            self.assertCountEqual(results, [ExecutionApplyResult.APPLIED, ExecutionApplyResult.PAPER_EXPOSURE_CAP])
+            with SQLiteStore.open(path) as store:
+                positions = store.load_open_position_projections(ACCOUNT)
+                self.assertEqual(sum(p.engaged_notional.value for p in positions), Decimal(4750))
+                orders = [store.get_paper_limit(f"pending-{i}", ACCOUNT) for i in range(2)]
+                self.assertCountEqual([o.filled_quantity for o in orders], [Decimal(250), Decimal(0)])
+                winner = next(o for o in orders if o.filled_quantity)
+                executor = PaperLimitExecutor(ExecutionEngine(store), clock_ms=lambda: 23)
+                denied = executor.execute(order=winner, book=provider.get_book(winner.symbol),
+                                          match_event_id="after-restart")
+                self.assertIs(denied.apply_result, ExecutionApplyResult.PAPER_EXPOSURE_CAP)
+                self.assertEqual(store.get_paper_limit(winner.order_id.value, ACCOUNT).filled_quantity, Decimal(250))
+                self.assertEqual(sum(p.engaged_notional.value for p in store.load_open_position_projections(ACCOUNT)), Decimal(4750))
+
     def test_market_cap_rejection_is_durable_without_fill(self):
         from terminal.api.models import ClientActionId, MarketCommandRequest, VolumeRequest, VolumeUnit, CommandResultStatus
         from terminal.domain.models import Quantity, OrderId, ExecutionId
