@@ -204,8 +204,10 @@ class PortfolioTests(unittest.TestCase):
                 for i in range(18):
                     other(i)
                 self.assertEqual(collect_portfolio_facts(store, ACCOUNT, auto_decisions=())["occupied_ro"], 19)
-                staged = stage_native_box_targeting(store, ACCOUNT, record, now_ms=now)
-                self.assertIsNotNone(staged)
+                monitor = runtime._robot_breakout_monitor
+                self.assertTrue(monitor._advance_box_entry_ready(record))
+                staged = store.get_robot_candidate(record.candidate_id)
+                self.assertEqual(staged.state_revision, record.state_revision + 1)
                 self.assertEqual(staged.snapshot_sha256, record.snapshot_sha256)
                 portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
                 self.assertTrue(portfolio["available"], portfolio.get("data_error"))
@@ -213,6 +215,10 @@ class PortfolioTests(unittest.TestCase):
                 self.assertIn(record.symbol.value, portfolio["owned_symbols"])
                 self.assertIn(staged.candidate_id, {r["candidate_id"] for r in portfolio["targeting_ideas"]})
                 self.assertIsNone(stage_native_box_targeting(store, ACCOUNT, staged, now_ms=now))
+                with patch.object(monitor, "_box_impulse_paper_enabled", False):
+                    self.assertFalse(monitor._advance_box_entry_ready(staged))
+                self.assertEqual(store.get_robot_candidate(staged.candidate_id), staged)
+                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
 
                 receipt = replace(receipt, absorption=replace(
                     receipt.absorption, state_revision=staged.state_revision))
