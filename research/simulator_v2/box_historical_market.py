@@ -205,19 +205,37 @@ def _archived_cut_flow(prints, *, symbol, direction, cut_ms, trade_sha256, book_
         "live_entry_evidence": False, "trading_authorized": False,
         "execution_effect": "NONE",
     }
-    # Neither an empty interval nor an ambiguous same-millisecond price
-    # ordering can be turned into a directional flow observation.
     if not first or not second:
         return {**result, "status": "ARCHIVE_FLOW_UNKNOWN"}
-    if any(a.event_ms == b.event_ms and a.price != b.price
-           for a, b in zip(prints, prints[1:])):
-        return {**result, "status": "ARCHIVE_PRINT_ORDER_UNKNOWN"}
     before = aggregate_taker_prints(first, symbol=symbol, start_ms=start, end_ms=midpoint)
     after = aggregate_taker_prints(second, symbol=symbol, start_ms=midpoint, end_ms=cut_ms)
     if before is None or after is None:
         return {**result, "status": "ARCHIVE_FLOW_UNKNOWN"}
-    flow = compare_flow_windows(before, after, decision_ms=cut_ms)
-    wave = flow.buy_wave_accelerating if direction == "LONG" else flow.sell_wave_accelerating
+
+    # The canonical directional-wave predicate uses previous/current signed
+    # notional fractions, directional notional and current price-change sign.
+    # Within-millisecond permutations cannot change notionals. Only the
+    # current window's first/last price can change that sign. Test BOTH
+    # extremes via the canonical comparator, not an invented print order.
+    # This proves only the requested wave boolean, not other FlowTransition
+    # fields or the live sequence. Absorption still receives the original
+    # millisecond events and grants no tied cross-stream matching credit.
+    from dataclasses import replace
+    opens = tuple(p.price for p in second if p.event_ms == second[0].event_ms)
+    closes = tuple(p.price for p in second if p.event_ms == second[-1].event_ms)
+    extremes = (
+        replace(after, start_price=max(opens), end_price=min(closes)),
+        replace(after, start_price=min(opens), end_price=max(closes)),
+    )
+    waves = tuple(
+        (flow.buy_wave_accelerating if direction == "LONG"
+         else flow.sell_wave_accelerating)
+        for flow in (compare_flow_windows(before, bound, decision_ms=cut_ms)
+                     for bound in extremes)
+    )
+    if waves[0] != waves[1]:
+        return {**result, "status": "ARCHIVE_PRINT_ORDER_UNKNOWN"}
+    wave = waves[0]
     result["directional_wave"] = wave
     if not wave:
         return {**result, "status": "ARCHIVE_DIRECTION_NOT_CONFIRMED"}
