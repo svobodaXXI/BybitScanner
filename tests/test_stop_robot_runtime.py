@@ -651,6 +651,18 @@ class FullShutdownTests(unittest.TestCase):
         self.assertEqual(runtime.calls, ["resolve:backend:127.0.0.1:8765"] * 2)
         self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
 
+    def test_release_absent_backend_with_active_robot_never_seals_stop(self):
+        for state in (READY, RECON):
+            with self.subTest(state=state):
+                runtime = FakeRuntime(robot=state, backend=False)
+                seal = mock.Mock(return_value=True)
+                result = runtime.orchestrator().run("all", before_mutation=seal)
+                self.assertFalse(result.ok)
+                self.assertIn("PAPER backend is unavailable to stop it", result.message)
+                seal.assert_not_called()
+                self.assertEqual(runtime.calls, [])
+                self.assertTrue(runtime.telegram_alive)
+
     def test_release_identity_mismatch_and_unsealed_intent_never_mutate(self):
         for wrong_identity in (True, False):
             with self.subTest(wrong_identity=wrong_identity):
