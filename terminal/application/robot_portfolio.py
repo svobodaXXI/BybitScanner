@@ -24,7 +24,7 @@ from terminal.persistence.source_terminal_events import (
 RO_USDT = 250
 CAP_RO = 19
 DEFERRED = ("per_asset_2_ro", "correlation", "cluster", "direction", "daily_loss")
-# Mint only in canonical Admission or the bound native Wedge monitor.
+# Mint only in canonical Admission or the bound native entry monitor.
 # No legacy candidate acquires it by phase alone or by absence of an order.
 TARGETING_CAPITAL_STAGE = "TARGETING_ONLY_V1"
 
@@ -41,19 +41,49 @@ def _number(value):
 
 
 def _targeting_pristine(store, account, candidate):
-    """Only native unsubmitted Triangle or first Wedge, never a STOP retry."""
+    """Only exact native unsubmitted targeting; never a STOP retry."""
     state = candidate.robot_state or {}
     pattern = candidate.signal_snapshot.get("pattern")
     direction = {"Triangle Compression": None, "Falling Wedge": "LONG",
                  "Rising Wedge": "SHORT"}
     if (account.value != "paper" or candidate.status != "APPROVED"
-            or candidate.trading_account_id != account or pattern not in direction
-            or state.get("pattern") != pattern or state.get("direction") != direction[pattern]
-            or state.get("phase") != "WAITING_BREAKOUT"
+            or candidate.trading_account_id != account
+            or state.get("pattern") != pattern
             or state.get("execution") not in (None, {})):
         return False
     attempt = store.get_robot_reentry_attempt_index(account, candidate.candidate_id)
-    if pattern == "Triangle Compression":
+    if pattern == "IKIGAI_BOX":
+        # Only the standalone native first entry, never a linked legacy grid
+        # or a later campaign attempt. Verify the full immutable handoff.
+        snapshot = dict(candidate.signal_snapshot)
+        source_id = snapshot.pop("source_box_candidate_id", None)
+        identity = snapshot.get("identity")
+        if (state.get("phase") != "BOX_ENTRY_READY"
+                or state.get("execution_authorized") is not False
+                or state.get("mirror_parent_candidate_id") is not None
+                or not isinstance(source_id, str)
+                or state.get("source_box_candidate_id") != source_id
+                or not isinstance(identity, dict)
+                or identity.get("direction") not in ("LONG", "SHORT")
+                or state.get("direction") != identity["direction"]
+                or attempt not in (None, 1)):
+            return False
+        source = store.get_robot_candidate(source_id)
+        if (source is None or source.status != "BOX_PLAN_ONLY"
+                or source.trading_account_id != account
+                or source.symbol != candidate.symbol
+                or source.signal_snapshot != snapshot
+                or store.load_box_order_ownership(source_id)
+                or store.load_robot_reentry_campaign_trades(account, candidate.candidate_id)):
+            return False
+        if attempt == 1 and store.get_robot_reentry_attempt_risk(
+                account, candidate.candidate_id) is None:
+            return False
+    elif (pattern not in direction
+            or state.get("direction") != direction[pattern]
+            or state.get("phase") != "WAITING_BREAKOUT"):
+        return False
+    elif pattern == "Triangle Compression":
         if attempt is not None:
             return False
     else:
@@ -80,11 +110,23 @@ def _unreserved_targeting(store, account, candidate):
 
 
 def stage_native_wedge_targeting(store, account, record, *, now_ms):
-    """Called only by the bound native Wedge monitor, before any entry work.
+    """Called only by the bound native Wedge monitor before entry work."""
+    return _stage_native_targeting(store, account, record, now_ms=now_ms,
+                                   patterns=("Falling Wedge", "Rising Wedge"))
 
-    Keep the already-created first campaign risk budget. Adopt only proven
-    never-traded waiting candidates, under the same SQLite serialization as
-    Admission. A failed proof leaves the prior RO intact.
+
+def stage_native_box_targeting(store, account, record, *, now_ms):
+    """Called only by the enabled standalone native Box monitor."""
+    return _stage_native_targeting(store, account, record, now_ms=now_ms,
+                                   patterns=("IKIGAI_BOX",))
+
+
+def _stage_native_targeting(store, account, record, *, now_ms, patterns):
+    """Keep campaign risk and symbol ownership; defer only proven unused RO.
+
+    Under the same serialization as Admission, a failed proof leaves the
+    prior reservation intact. The bound entry path must atomically recheck RO
+    before creating any owned intent/order.
     """
     with store.robot_admission_transaction():
         current = store.get_robot_candidate(record.candidate_id)
@@ -92,7 +134,7 @@ def stage_native_wedge_targeting(store, account, record, *, now_ms):
         if (runtime is None or runtime.mode != "ROBOT_RUNNING"
                 or runtime.recovery_status != "READY" or current != record
                 or current is None
-                or current.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")
+                or current.signal_snapshot.get("pattern") not in patterns
                 or "entry_capital_stage" in (current.robot_state or {})
                 or not _targeting_pristine(store, account, current)
                 or store.robot_symbol_quarantine_candidate_ids(account, current.symbol)):
