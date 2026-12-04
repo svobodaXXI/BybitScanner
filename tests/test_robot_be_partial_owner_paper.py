@@ -380,6 +380,16 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
     _assert_historical_autonomous_exit_keys(
         case, (previous[1].dedup_key,) if unknown else (previous[1].dedup_key, *new_keys),
     )
+    if sufficient:
+        from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+        snapshot = load_paper_source_snapshot(case.db.resolve(), include_wedge_evidence=True)
+        proof = snapshot.robot_be_stops[previous[1].dedup_key]
+        case.assertEqual(proof, {
+            "kind": "NO_CHANGE",
+            "partial_execution_id": previous[1].dedup_key.exec_id.value,
+            "occurred_at_ms": record.robot_state["execution"]["wedge_be_stop_sufficient"]["observed_at_ms"],
+            "stop_price": str(protection.stop_loss),
+        })
 
 
 def _assert_partial_then_close_all(case, direction, *, book, split=False):
@@ -980,6 +990,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
         self.assertEqual(len(fills), before + 2)
         snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        self.assertEqual(snapshot.robot_partial_reasons[fills[1].dedup_key], "IMPULSE_FADE")
         proof = snapshot.robot_be_stops[fills[1].dedup_key]
         self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
         self.assertEqual(Decimal(proof["previous_stop"]), self.fixture_stop)
@@ -1389,6 +1400,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(len(fills), before + 2)
         from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
         snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        self.assertEqual(snapshot.robot_partial_reasons[fills[1].dedup_key], "PLUS_TWO_R")
         proof = snapshot.robot_be_stops[fills[1].dedup_key]
         self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
         self.assertEqual(Decimal(proof["stop_price"]), protection.stop_loss)

@@ -23,6 +23,7 @@ export type PaperAllocation = {
   allocation_role: "OPEN" | "REVERSAL_OPEN" | "INCREASE" | "REDUCE" | "CLOSE";
   controller: "ROBOT" | "MANUAL";
   robot_exit_action?: RobotExitAction;
+  robot_partial_reason?: "PLUS_TWO_R" | "IMPULSE_FADE";
 };
 
 export type D2DecisionObservation = {
@@ -121,6 +122,13 @@ export type PaperBreakevenStop = {
   stop_price: string;
 };
 
+export type PaperSufficientStop = {
+  kind: "NO_CHANGE";
+  partial_execution_id: string;
+  occurred_at_ms: number;
+  stop_price: string;
+};
+
 export type PaperEpisodeFacts = {
   schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1";
   namespace: "PAPER_READ_ONLY";
@@ -143,7 +151,36 @@ export type PaperEpisodeFacts = {
   geometry_revisions?: GeometryRevisionObservation[];
   campaign_context?: PaperCampaignContext;
   robot_breakeven_stop?: PaperBreakevenStop;
+  robot_breakeven_stop_unchanged?: PaperSufficientStop;
 };
+
+/** Keep the proven partial → STOP amendment → terminal close order when
+ * exchange timestamps tie. Other rows keep their original sorted slots. */
+export function orderPaperTimeline<T extends { id: string; timeMs: number; executionId?: string }>(
+  rows: T[], facts: Pick<PaperEpisodeFacts, "robot_breakeven_stop" | "robot_breakeven_stop_unchanged" | "closed_at_ms" | "execution_allocations">,
+): T[] {
+  const ordered = [...rows].sort((a, b) => a.timeMs - b.timeMs || a.id.localeCompare(b.id));
+  const stop = facts.robot_breakeven_stop ?? facts.robot_breakeven_stop_unchanged;
+  if (!stop || stop.occurred_at_ms !== facts.closed_at_ms) return ordered;
+  const stopId = "action_id" in stop ? "stop:" + stop.action_id
+    : "stop:unchanged:" + stop.partial_execution_id;
+  if (!ordered.some(row => row.id === stopId && row.timeMs === stop.occurred_at_ms) ||
+      !ordered.some(row => row.executionId === stop.partial_execution_id && row.timeMs <= stop.occurred_at_ms))
+    return ordered;
+  const closeIds = new Set(facts.execution_allocations
+    .filter(row => row.allocation_role === "CLOSE" && row.occurred_at_ms === stop.occurred_at_ms)
+    .map(row => row.execution_id));
+  const rank = (row: T): number => {
+    if (row.timeMs !== stop.occurred_at_ms) return -1;
+    if (row.executionId === stop.partial_execution_id) return 0;
+    if (row.id === stopId) return 1;
+    if (row.executionId !== undefined && closeIds.has(row.executionId)) return 2;
+    return -1;
+  };
+  const linked = ordered.filter(row => rank(row) >= 0).sort((a, b) => rank(a) - rank(b));
+  let next = 0;
+  return ordered.map(row => rank(row) >= 0 ? linked[next++] : row);
+}
 
 export type PaperMarker = {
   time_ms: number;
@@ -740,6 +777,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
   if (f.owner === "ROBOT" && Array.isArray(f.robot_exit_actions)
       && f.robot_exit_actions.length <= allocations.length) {
     const labels = new Map<PaperAllocation, RobotExitAction>();
+    const reasons = new Map<PaperAllocation, "PLUS_TWO_R" | "IMPULSE_FADE">();
     let valid = true;
     for (const raw of f.robot_exit_actions) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
@@ -753,12 +791,20 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
                || ((action === "CATAPULT_FULL" || action === "CATAPULT_REMAINDER")
                    && item.allocation_role === "CLOSE"))) { valid = false; break; }
       labels.set(item, action as RobotExitAction);
+      if (action === "WEDGE_PARTIAL" &&
+          (row.partial_reason === "PLUS_TWO_R" || row.partial_reason === "IMPULSE_FADE"))
+        reasons.set(item, row.partial_reason);
     }
-    if (valid) for (const [item, label] of labels) item.robot_exit_action = label;
+    if (valid) for (const [item, label] of labels) {
+      item.robot_exit_action = label;
+      const reason = reasons.get(item);
+      if (reason) item.robot_partial_reason = reason;
+    }
   }
 
   let breakeven: PaperBreakevenStop | undefined;
-  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop !== undefined) {
+  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop !== undefined
+      && f.robot_breakeven_stop_unchanged === undefined) {
     try {
       const row = object(f.robot_breakeven_stop);
       const actionId = id(row.action_id, "action_id");
@@ -776,6 +822,24 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
           occurred_at_ms: stamp, previous_stop: previousStop, stop_price: stopPrice };
       }
     } catch { /* Missing or malformed optional proof never hides factual executions. */ }
+  }
+
+  let sufficient: PaperSufficientStop | undefined;
+  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop === undefined
+      && f.robot_breakeven_stop_unchanged !== undefined) {
+    try {
+      const row = object(f.robot_breakeven_stop_unchanged);
+      const partialId = id(row.partial_execution_id, "partial_execution_id");
+      const stamp = time(row.occurred_at_ms, "occurred_at_ms");
+      const stopPrice = decimal(row.stop_price, "stop_price", true);
+      const partials = allocations.filter(a => a.execution_id === partialId &&
+        a.robot_exit_action === "WEDGE_PARTIAL");
+      if (row.kind === "NO_CHANGE" && Object.keys(row).length === 4 && partials.length === 1
+          && stamp >= partials[0].occurred_at_ms && stamp <= closed) {
+        sufficient = { kind: "NO_CHANGE", partial_execution_id: partialId,
+          occurred_at_ms: stamp, stop_price: stopPrice };
+      }
+    } catch { /* Optional evidence never hides factual executions. */ }
   }
 
   const d2 = f.setup_context !== undefined
@@ -817,6 +881,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     ...(revisions ? { geometry_revisions: revisions } : {}),
     ...(campaign ? { campaign_context: campaign } : {}),
     ...(breakeven ? { robot_breakeven_stop: breakeven } : {}),
+    ...(sufficient ? { robot_breakeven_stop_unchanged: sufficient } : {}),
   };
 }
 
