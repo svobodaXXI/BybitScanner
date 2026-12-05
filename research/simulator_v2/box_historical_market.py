@@ -397,3 +397,97 @@ def sweep_pinned_box_impulse(
         "live_entry_evidence": False, "trading_authorized": False,
         "execution_effect": "NONE",
     }
+
+
+def preview_archived_box_impulse_terms(
+    *, snapshot, cut, quantity, maximum_allowed_loss_usdt,
+) -> dict[str, object]:
+    """Conditional economic screen of an archived quote, never an entry receipt.
+
+    Caller supplies the exact frozen source snapshot, a pinned sweep match,
+    instrument-normalized quantity and remaining loss budget. This does not
+    prove their historical availability, candidate identity, Admission,
+    instrument limits or an executable fill. Reuse native price/risk functions;
+    do not construct a PAPER candidate or fabricate live observation evidence.
+    """
+    from decimal import Decimal
+    from collections.abc import Mapping
+    from robot_protection import (
+        BoxActualFillRRUnsatisfied, RobotProtectionError,
+        box_stop_for_actual_entry, box_actual_fill_net_rr,
+    )
+    from retest_account_risk import position_worst_case_loss_usdt
+
+    result = {
+        "status": "ARCHIVE_TERMS_UNPROVEN",
+        "execution_effect": "NONE",
+        "live_entry_evidence": False,
+        "trading_authorized": False,
+    }
+    try:
+        if not isinstance(snapshot, Mapping) or not isinstance(cut, Mapping):
+            return result
+        plan, inputs = snapshot["plan"], snapshot["inputs"]
+        direction = plan["direction"]
+        if (snapshot["pattern"] != "IKIGAI_BOX"
+                or direction not in ("LONG", "SHORT")
+                or snapshot["identity"]["symbol"] != cut["symbol"]
+                or direction != cut["direction"]
+                or cut["status"] != "ARCHIVE_FEATURES_MATCH"
+                or cut["directional_wave"] is not True
+                or cut["repeated_recovery"] is not True
+                or cut["adverse_quote_break"] is not False
+                or cut["live_entry_evidence"] is not False
+                or cut["trading_authorized"] is not False
+                or cut["execution_effect"] != "NONE"):
+            return result
+        decision, start, end, quote_at = (
+            snapshot["decision_time_ms"], cut["start_ms"],
+            cut["end_exclusive_ms"], cut["quote_available_at_ms"],
+        )
+        if (any(type(t) is not int for t in (decision, start, end, quote_at))
+                or not 0 <= decision < start <= quote_at < end
+                or not 0 < end - quote_at <= 2000):
+            return result
+        entry = Decimal(cut["quote_price"])
+        tick = Decimal(inputs["tick_size"])
+        levels = tuple(Decimal(p) for p in plan["limit_prices"])
+        sizes = tuple(Decimal(q) for q in plan["limit_quantities"])
+        take = Decimal(plan["take_price"])
+        grid_loss = Decimal(plan["full_position"]["net_stop_loss"])
+        depth = Decimal(cut["minimum_depth_notional"])
+        values = (entry, tick, take, grid_loss, depth, quantity,
+                  maximum_allowed_loss_usdt, *levels, *sizes)
+        if (any(not isinstance(v, Decimal) or not v.is_finite() or v <= 0
+                for v in values)
+                or len(levels) != 4 or len(sizes) != 4
+                or len(set(sizes)) != 1 or quantity > sizes[0]
+                or entry % tick
+                or any(p % tick for p in levels)
+                or not all((a > b if direction == "LONG" else a < b)
+                           for a, b in zip(levels, levels[1:]))):
+            return result
+        p1, p4 = levels[0], levels[-1]
+        if not (p4 < entry <= p1 if direction == "LONG" else p1 <= entry < p4):
+            return {**result, "status": "ARCHIVE_OUTSIDE_FROZEN_ENVELOPE"}
+        result.update(entry=str(entry), quantity=str(quantity), take=str(take))
+        stop = box_stop_for_actual_entry(snapshot, average_entry=entry)
+        rr = box_actual_fill_net_rr(snapshot, average_entry=entry, stop=stop)
+        fees = tuple(Decimal(inputs[k]) for k in ("entry_fee_rate", "stop_fee_rate"))
+        loss = position_worst_case_loss_usdt(
+            direction=direction, quantity=quantity, entry_price=entry,
+            stop_price=stop, fee_rate=max(fees),
+        )
+        if loss is None or loss <= 0 or rr < 2:
+            return result
+        cap = min(maximum_allowed_loss_usdt, grid_loss)
+        return {
+            **result, "stop": str(stop), "net_rr": str(rr),
+            "loss_bound_usdt": str(loss), "loss_cap_usdt": str(cap),
+            "status": ("ARCHIVE_CONDITIONAL_TERMS_MATCH" if loss <= cap
+                       else "ARCHIVE_RISK_REJECTED"),
+        }
+    except BoxActualFillRRUnsatisfied:
+        return {**result, "status": "ARCHIVE_RR_REJECTED"}
+    except (RobotProtectionError, KeyError, TypeError, ValueError, ArithmeticError):
+        return result
