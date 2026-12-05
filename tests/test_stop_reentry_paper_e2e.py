@@ -1128,9 +1128,10 @@ def test_retired_initial_cancelled_orders_prove_zero_fill_without_reset(tmp_path
         )
         if family == "box":
             box_snapshot = compatible_retry_box_plan()
-            box_snapshot["decision_time_ms"] = 900_000
+            # M5 confirmation at 900_000 precedes reservation at 1_100_000.
+            box_snapshot["decision_time_ms"] = 600_000
             source, _ = store.save_box_plan_only(
-                snapshot=box_snapshot, created_at_ms=900_001)
+                snapshot=box_snapshot, created_at_ms=600_001)
             first, _ = store.handoff_box_plan_to_robot(
                 source.candidate_id, symbol=symbol,
                 expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=reserved)
