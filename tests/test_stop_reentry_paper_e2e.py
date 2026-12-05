@@ -996,11 +996,12 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
             account, mode="ROBOT_RUNNING", recovery_status="READY",
             reason=None, expected_version=runtime.version, updated_at_ms=3,
         )
-        first = store.create_robot_candidate(
+        first, created = store.create_robot_candidate(
             candidate_id="first", trading_account_id=account,
             symbol=symbol, status="APPROVED", signal_snapshot=old_snapshot,
             approved_at_ms=reserved_ms, updated_at_ms=reserved_ms,
         )
+        assert created
         with store.robot_admission_transaction():
             original = automatic_reentry_proposal(
                 store, account, candidate_id="first", symbol=symbol,
