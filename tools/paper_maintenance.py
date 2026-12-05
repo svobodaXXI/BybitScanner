@@ -1016,6 +1016,7 @@ def deploy_staged_editor_only(
     frontend_publisher=None,
     confirmed_stop_only: bool = False,
     require_paper_preset: bool = False,
+    auto_prepare_paused: bool = False,
 ) -> str:
     """Single bounded intent: preflight -> canonical STOP -> Gitless switch -> Editor.
 
@@ -1316,9 +1317,13 @@ def deploy_staged_editor_only(
                             trusted_uid,
                         ):
                             return "BLOCKED: legacy_paused_continuation_already_invoked; no retry"
-                        owner = RuntimeShutdown(root=root, env=_environment(env_file))
+                        env = _environment(env_file)
+                        owner = RuntimeShutdown(root=root, env=env)
                         try:
-                            owner.require_known_natural_drain_ready(current)
+                            prepare_ready = (auto_prepare_paused and require_paper_preset
+                                             and owner._robot_state() == ("ROBOT_RUNNING", "READY"))
+                            if not prepare_ready:
+                                owner.require_known_natural_drain_ready(current)
                             if not _legacy_paused_backend_predates_stop(pending[0]):
                                 return ("BLOCKED: prior_STOP_outcome_unproven:"
                                         "legacy_backend_continuity_missing; no replay")
@@ -1331,11 +1336,64 @@ def deploy_staged_editor_only(
                             target, stage=stage, root=root, manifest=manifest_path,
                             unit_dir=installed_units, uid=trusted_uid,
                         )
+                        if prepare_ready:
+                            # Only the locked owner update-and-start may prepare
+                            # READY -> PAUSED. All target and old-owner proofs
+                            # precede the irreversible one-shot continuation.
+                            from tools.stop_robot_runtime import _database_path
+                            try:
+                                if (prior == current or _confirmed_stop_receipt(
+                                        journal_root, prior, current, uid=trusted_uid)):
+                                    raise ValueError("legacy_prior_STOP_conflict")
+                                if any(_known_drain_receipt(
+                                    journal_root, prior, current, phase=phase, uid=trusted_uid,
+                                ) for phase in ("continuation-invoked", "completed")):
+                                    raise ValueError("legacy_prior_continuation_conflict")
+                                preset = _impulse_preset_configuration_blocker(
+                                    _release_preset_environment(stage, env))
+                                if preset is not None:
+                                    return preset + "; no STOP or deployment"
+                                if gateway_scope:
+                                    _installed_gateway_phase(
+                                        "preflight", current, root=root, manifest=manifest_path,
+                                        unit_dir=installed_units, uid=trusted_uid,
+                                    )
+                                db = _database_path(root, env)
+                                flat = _active_required_flat_proof(db)
+                                if (verify_release(root, manifest_path) != current
+                                        or not _legacy_paused_backend_predates_stop(pending[0])
+                                        or flat is None or flat[:2] != ("ROBOT_RUNNING", "READY")
+                                        or not _paper_full_readiness(
+                                            root=root, env_file=env_file, target=current,
+                                            require_gitless_telegram=True,
+                                        ).startswith("READY:")):
+                                    raise ValueError("legacy_READY_flat_preflight_unproven")
+                            except Exception as exc:
+                                return ("BLOCKED: legacy_READY_preparation_preflight:"
+                                        + type(exc).__name__ + ":" + str(exc)[:160]
+                                        + "; no mutation")
                         _write_unsealed_paused_receipt(
                             journal_root, current, prior, target, "invoked",
                             trusted_uid,
                         )
                         try:
+                            if prepare_ready:
+                                # The existing invoked receipt fences every
+                                # freeze/PAUSE/STOP side effect, even on a lost
+                                # response. Reprove FLAT after closing ingress.
+                                if (verify_release(root, manifest_path) != current
+                                        or not _legacy_paused_backend_predates_stop(pending[0])):
+                                    raise ValueError("legacy_READY_owner_changed_before_freeze")
+                                owner.freeze_ingress_for_required_recovery()
+                                flat = _active_required_flat_proof(db)
+                                if (flat is None or flat[:2] != ("ROBOT_RUNNING", "READY")
+                                        or not _legacy_paused_backend_predates_stop(pending[0])):
+                                    raise ValueError("legacy_READY_flat_changed_after_freeze")
+                                owner.pause_frozen_ready_for_drain(current)
+                                flat = _active_required_flat_proof(db)
+                                if (flat is None or flat[:2] != ("ROBOT_RUNNING", "PAUSED")
+                                        or not _legacy_paused_backend_predates_stop(pending[0])):
+                                    raise ValueError("legacy_PAUSED_flat_unproven")
                             result = owner.continue_known_natural_drain(current)
                         except Exception as exc:
                             return ("BLOCKED: legacy_paused_continuation_unknown:"
@@ -3496,7 +3554,7 @@ def _stop_exact_installed_paper_once(
 
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
     parser = _MaintenanceParser(description="Fail-closed one-action PAPER maintenance")
     parser.add_argument("sha")
     parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal"),
@@ -3694,7 +3752,8 @@ def main(argv=None) -> int:
                 )
                 if args.action in ("start", "update-and-start"):
                     owner_flags.append("--start-paper-after-editor")
-                return main([args.sha, "--env-file", str(args.env_file), *owner_flags])
+                return main([args.sha, "--env-file", str(args.env_file), *owner_flags],
+                            _owner_update_and_start=args.action == "update-and-start")
         except (OSError, ValueError, BlockingIOError) as exc:
             print("BLOCKED: owner_action_global_lock_unproven; no mutation")
             return 2
@@ -3795,7 +3854,8 @@ def main(argv=None) -> int:
                           if bundle is not None else [])
         return main([args.sha, "--env-file", str(args.env_file),
                      *mode, *frontend_flags,
-                     *(["--start-paper-after-editor"] if args.start_paper_after_editor else [])])
+                     *(["--start-paper-after-editor"] if args.start_paper_after_editor else [])],
+                    _owner_update_and_start=_owner_update_and_start)
     if args.continue_confirmed_stop_only and (
         not args.staged_gitless_editor_only or args.resume_installed_editor_only
         or args.start_paper_after_editor or args.publish_frontend_only
@@ -3997,6 +4057,7 @@ def main(argv=None) -> int:
             frontend_expected_index_sha256=args.frontend_current_index_sha256,
             confirmed_stop_only=args.continue_confirmed_stop_only,
             require_paper_preset=args.start_paper_after_editor,
+            auto_prepare_paused=_owner_update_and_start,
         )
     elif args.resume_installed_editor_only:
         status = resume_installed_release(args.sha, root=REPO, env_file=args.env_file)
