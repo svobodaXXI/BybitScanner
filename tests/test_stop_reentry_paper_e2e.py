@@ -1118,7 +1118,7 @@ def test_retired_initial_cancelled_orders_prove_zero_fill_without_reset(tmp_path
 
     monkeypatch.setenv("BYBITSCANNER_STOP_REENTRY_AUTO", "1")
     account, symbol = TradingAccountId("paper"), Symbol("LABUSDT")
-    reserved, retired, now = 600_000, 1_200_000, 1_320_000
+    reserved, retired, now = 1_100_000, 1_200_000, 1_320_000
     with SQLiteStore.open(tmp_path / "paper.sqlite3") as store:
         store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
         runtime = store.initialize_robot_runtime_state(account, updated_at_ms=2)
@@ -1127,8 +1127,10 @@ def test_retired_initial_cancelled_orders_prove_zero_fill_without_reset(tmp_path
             expected_version=runtime.version, updated_at_ms=3,
         )
         if family == "box":
+            box_snapshot = compatible_retry_box_plan()
+            box_snapshot["decision_time_ms"] = 900_000
             source, _ = store.save_box_plan_only(
-                snapshot=compatible_retry_box_plan(), created_at_ms=300_001)
+                snapshot=box_snapshot, created_at_ms=900_001)
             first, _ = store.handoff_box_plan_to_robot(
                 source.candidate_id, symbol=symbol,
                 expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=reserved)
