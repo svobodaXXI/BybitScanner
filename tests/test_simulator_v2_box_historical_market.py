@@ -305,3 +305,73 @@ class HistoricalBoxMarketTests(TestCase):
             result = evaluate(ambiguous, direction)
             self.assertIsNone(result["directional_wave"])
             self.assertEqual(result["status"], "ARCHIVE_PRINT_ORDER_UNKNOWN")
+
+
+class ArchivedBoxImpulseTermsTests(TestCase):
+    def preview(self, direction="LONG", price="98", budget="20", quantity="2",
+                **cut_updates):
+        from research.simulator_v2.box_historical_market import (
+            preview_archived_box_impulse_terms,
+        )
+        long = direction == "LONG"
+        snapshot = {
+            "pattern": "IKIGAI_BOX", "identity": {"symbol": SYMBOL},
+            "decision_time_ms": BEGIN,
+            "plan": {
+                "direction": direction,
+                "limit_prices": ["100", "99", "98", "97"] if long
+                                else ["100", "101", "102", "103"],
+                "limit_quantities": ["2"] * 4,
+                "stop_price": "96" if long else "104",
+                "take_price": "104.5" if long else "95.5",
+                "full_position": {"net_stop_loss": "25"},
+            },
+            "inputs": {
+                "tick_size": "0.1", "entry_fee_rate": "0.0006",
+                "target_fee_rate": "0.0006", "stop_fee_rate": "0.0006",
+            },
+        }
+        cut = {
+            "symbol": SYMBOL, "direction": direction,
+            "status": "ARCHIVE_FEATURES_MATCH", "directional_wave": True,
+            "repeated_recovery": True, "adverse_quote_break": False,
+            "minimum_depth_notional": "100", "start_ms": BEGIN + 1,
+            "end_exclusive_ms": BEGIN + 20_001, "quote_available_at_ms": BEGIN + 20_000,
+            "quote_price": price, "live_entry_evidence": False,
+            "trading_authorized": False, "execution_effect": "NONE",
+            **cut_updates,
+        }
+        return preview_archived_box_impulse_terms(
+            snapshot=snapshot, cut=cut, quantity=D(quantity),
+            maximum_allowed_loss_usdt=D(budget),
+        )
+
+    def test_native_rr_rejection_and_conditional_terms_in_both_directions(self):
+        for direction, better in (("LONG", "98"), ("SHORT", "102")):
+            with self.subTest(direction=direction):
+                rejected = self.preview(direction, price="100")
+                self.assertEqual(rejected["status"], "ARCHIVE_RR_REJECTED")
+                valid = self.preview(direction, price=better)
+                self.assertEqual(valid["status"], "ARCHIVE_CONDITIONAL_TERMS_MATCH")
+                self.assertGreaterEqual(D(valid["net_rr"]), D("2"))
+                self.assertLessEqual(D(valid["loss_bound_usdt"]), D("20"))
+                self.assertIs(valid["trading_authorized"], False)
+                self.assertIs(valid["live_entry_evidence"], False)
+                self.assertEqual(valid["execution_effect"], "NONE")
+
+    def test_budget_and_frozen_envelope_remain_binding(self):
+        self.assertEqual(self.preview(budget="1")["status"], "ARCHIVE_RISK_REJECTED")
+        self.assertEqual(self.preview(price="97")["status"],
+                         "ARCHIVE_OUTSIDE_FROZEN_ENVELOPE")
+        self.assertEqual(self.preview(quantity="2.1")["status"], "ARCHIVE_TERMS_UNPROVEN")
+        self.assertEqual(self.preview(price="98.01")["status"], "ARCHIVE_TERMS_UNPROVEN")
+
+    def test_unknown_or_future_market_evidence_does_not_produce_terms(self):
+        for changes in (
+            {"symbol": "OTHERUSDT"}, {"directional_wave": None},
+            {"repeated_recovery": False}, {"minimum_depth_notional": "0"},
+            {"quote_available_at_ms": BEGIN + 20_001},
+            {"start_ms": BEGIN}, {"trading_authorized": True},
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.preview(**changes)["status"], "ARCHIVE_TERMS_UNPROVEN")
