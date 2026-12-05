@@ -275,6 +275,7 @@ def sweep_pinned_box_impulse(
     *, trade_path: Path, trade_sha256: str, book_path: Path, book_sha256: str,
     symbol: str, direction: str, known_after_ms: int, end_exclusive_ms: int,
     p1, p4,
+    frozen_snapshot=None, normalized_quantity=None, remaining_loss_budget_usdt=None,
 ) -> dict[str, object]:
     """Sample every distinct archive print/publication timestamp in one day.
 
@@ -282,7 +283,10 @@ def sweep_pinned_box_impulse(
     are available under the declared archive policy. Within-timestamp cross
     channel ordering is not invented. This is a market feature sweep at
     event cuts, not an exhaustive simulation of the live observer's clock,
-    REST bracket, candidate lifetime, risk, order queue or executions.
+    REST bracket, candidate lifetime, account admission, order queue or executions.
+    Optional frozen economics screen every feature/envelope match, including
+    matches beyond the bounded diagnostic sample. Its results are conditional
+    on caller-supplied snapshot, normalized quantity and available budget.
     """
     from bisect import bisect_left
     from collections import Counter, deque
@@ -302,6 +306,24 @@ def sweep_pinned_box_impulse(
             or not (p4 < p1 if direction == "LONG" else p1 < p4)):
         raise ValueError("one UTC-day sweep and frozen directional P1/P4 required")
 
+    supplied = (frozen_snapshot, normalized_quantity, remaining_loss_budget_usdt)
+    screen = any(value is not None for value in supplied)
+    if screen:
+        try:
+            if (any(value is None for value in supplied)
+                    or frozen_snapshot["pattern"] != "IKIGAI_BOX"
+                    or frozen_snapshot["identity"]["symbol"] != symbol
+                    or frozen_snapshot["plan"]["direction"] != direction
+                    or type(frozen_snapshot["decision_time_ms"]) is not int
+                    or not 0 <= frozen_snapshot["decision_time_ms"] <= known_after_ms
+                    or Decimal(frozen_snapshot["plan"]["limit_prices"][0]) != p1
+                    or Decimal(frozen_snapshot["plan"]["limit_prices"][-1]) != p4
+                    or any(not isinstance(value, Decimal) or not value.is_finite()
+                           or value <= 0 for value in supplied[1:])):
+                raise ValueError("invalid frozen economics scope")
+        except (KeyError, IndexError, TypeError, ArithmeticError, ValueError) as exc:
+            raise ValueError("complete matching frozen economics scope required") from exc
+
     prints = pinned_taker_window(
         trade_path, symbol=symbol, sha256=trade_sha256,
         start_ms=known_after_ms, end_ms=end_exclusive_ms,
@@ -314,6 +336,7 @@ def sweep_pinned_box_impulse(
     # Retain one extra state so overflow cannot silently look complete.
     recent = deque(maxlen=1025)
     counts, matches = Counter(), []
+    economic_counts, first_eligible = Counter(), None
     candidate_count = book_count = cut_count = 0
     try:
         events = merge(
@@ -377,9 +400,21 @@ def sweep_pinned_box_impulse(
             else:
                 counts["ARCHIVE_FEATURES_AND_ENVELOPE_MATCH"] += 1
                 candidate_count += 1
+                match = {**result, "quote_price": str(price),
+                         "quote_available_at_ms": latest.available_at_ms}
+                if screen:
+                    economic = preview_archived_box_impulse_terms(
+                        snapshot=frozen_snapshot, cut=match,
+                        quantity=normalized_quantity,
+                        maximum_allowed_loss_usdt=remaining_loss_budget_usdt,
+                    )
+                    economic_counts[economic["status"]] += 1
+                    match["conditional_economics"] = economic
+                    if (first_eligible is None
+                            and economic["status"] == "ARCHIVE_CONDITIONAL_TERMS_MATCH"):
+                        first_eligible = match
                 if len(matches) < 100:
-                    matches.append({**result, "quote_price": str(price),
-                                    "quote_available_at_ms": latest.available_at_ms})
+                    matches.append(match)
     finally:
         stream.close()
     return {
@@ -391,6 +426,13 @@ def sweep_pinned_box_impulse(
         "sampled_cuts": cut_count, "status_counts": dict(sorted(counts.items())),
         "matching_cuts": candidate_count, "first_matching_cuts": matches,
         "matching_cuts_truncated": candidate_count > len(matches),
+        **({"conditional_economics": {
+            "status_counts": dict(sorted(economic_counts.items())),
+            "evaluated_cuts": sum(economic_counts.values()),
+            "first_terms_match": first_eligible,
+            "historical_budget_availability_proven": False,
+            "execution_effect": "NONE",
+        }} if screen else {}),
         "sampling": "EACH_DISTINCT_ARCHIVE_EVENT_TIMESTAMP_PLUS_ONE_MS",
         "clock": "ARCHIVE_BOOK_PUBLICATION_PRINT_EVENT_TIME_ASSUMED_AVAILABLE",
         "receive_time_proven": False, "capture_completeness_proven": False,
