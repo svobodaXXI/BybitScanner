@@ -965,6 +965,14 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
     ("lshape", "L_SHAPE_WAITING_RETEST", "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY", "valid"),
     ("lshape", "L_SHAPE_WAITING_RETEST", "ROBOT_STOPPED before L-shape impulse", "valid"),
     ("wedge", "WAITING_BREAKOUT", "ROBOT_STOPPED before Wedge impulse", "valid"),
+    ("wedge", "WAITING_RETEST", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "valid"),
+    ("wedge", "WAITING_BREAKOUT", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "valid"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "valid"),
+    ("wedge", "RETEST_DETECTED", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "intent"),
+    ("wedge", "WAITING_RETEST", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "cancelled_limit"),
+    ("wedge", "WAITING_RETEST", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "bad_receipt_time"),
+    ("wedge", "BOX_ENTRY_READY", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "wrong_phase"),
+    ("mirror", "RETEST_DETECTED", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "foreign_reason"),
     ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "missing_retest"),
     ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "future_retest"),
     ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "bad_receipt_time"),
@@ -1080,4 +1088,162 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
                 assert store.get_robot_reentry_attempt_index(account, "second") == 1
         assert store.get_robot_candidate("first") == terminal
         assert store.get_robot_reentry_attempt_index(account, "first") == 1
+        assert not store.load_executions_for_symbol(account, symbol)
+
+@pytest.mark.parametrize(("family", "case"), (
+    ("box", "valid"),
+    ("box", "active"),
+    ("box", "wrong_cancel"),
+    ("box", "foreign_order"),
+    ("box", "market_intent"),
+    ("box", "stale_confirmation"),
+    ("wedge", "valid"),
+    ("wedge", "amended"),
+    ("wedge", "noop_amend"),
+    ("wedge", "foreign_order"),
+    ("wedge", "unknown_owner"),
+    ("wedge", "wrong_cancel"),
+    ("wedge", "active"),
+))
+def test_retired_initial_cancelled_orders_prove_zero_fill_without_reset(tmp_path, monkeypatch, family, case):
+    import hashlib
+    from robot_entry_limit import _stable_client_action_id, _stable_reprice_action_id
+    from terminal.application.ikigai_box_first_grid import build_box_first_grid_specs
+    from terminal.application.robot_reentry_adapter import (
+        automatic_reentry_proposal, ReentryProposalRejected,
+    )
+    from terminal.domain.models import TradingAccountId, OrderId, OrderSide
+    from tests.test_stop_reentry_adapter import lshape, wedge
+    from tests.test_stop_reentry_box_handoff import compatible_retry_box_plan
+
+    monkeypatch.setenv("BYBITSCANNER_STOP_REENTRY_AUTO", "1")
+    account, symbol = TradingAccountId("paper"), Symbol("LABUSDT")
+    reserved, retired, now = 1_100_000, 1_200_000, 1_320_000
+    with SQLiteStore.open(tmp_path / "paper.sqlite3") as store:
+        store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
+        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=2)
+        runtime = store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY", reason=None,
+            expected_version=runtime.version, updated_at_ms=3,
+        )
+        if family == "box":
+            box_snapshot = compatible_retry_box_plan()
+            # M5 confirmation at 900_000 precedes reservation at 1_100_000.
+            box_snapshot["decision_time_ms"] = 600_000
+            source, _ = store.save_box_plan_only(
+                snapshot=box_snapshot, created_at_ms=600_001)
+            first, _ = store.handoff_box_plan_to_robot(
+                source.candidate_id, symbol=symbol,
+                expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=reserved)
+            snapshot = source.signal_snapshot
+        else:
+            snapshot = wedge()
+            first, _ = store.create_robot_candidate(
+                candidate_id="old-wedge", trading_account_id=account,
+                symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
+                approved_at_ms=reserved, updated_at_ms=reserved)
+        with store.robot_admission_transaction():
+            original = automatic_reentry_proposal(
+                store, account, candidate_id=first.candidate_id, symbol=symbol,
+                snapshot=snapshot, now_ms=reserved)
+            assert original is not None
+            assert store.create_robot_reentry_campaign(
+                account=account, campaign_id=original.campaign_id,
+                first_candidate_id=first.candidate_id, direction=original.direction,
+                frozen_thesis_sha256=original.frozen_thesis_sha256,
+                original_risk_budget_usdt=original.original_risk_budget_usdt,
+                reserved_risk_usdt=original.reserved_risk_usdt, reserved_at_ms=reserved)
+        if family == "box":
+            assert store.begin_box_attempt_ownership(source.candidate_id)
+            specs = build_box_first_grid_specs(source, created_at_ms=reserved + 10)
+            for spec in specs:
+                store.create_box_owned_paper_limit(
+                    source.candidate_id, role="ENTRY", slot=spec.slot,
+                    client_action_id=spec.client_action_id,
+                    request_fingerprint=spec.request_fingerprint, order_id=spec.order_id,
+                    order_link_id=spec.order_link_id, trading_account_id=account,
+                    symbol=symbol, side=spec.side, price=spec.price, quantity=spec.quantity,
+                    created_at_ms=spec.created_at_ms)
+            ids = [spec.order_id.value for spec in specs]
+            state = {**first.robot_state, "execution": {
+                "box_catchup": {"market_slots": [], "market_intents": [],
+                                "limit_slots": [1, 2, 3, 4], "limit_order_ids": ids},
+                "box_ownership_ready": True, "entry_admission_version": runtime.version,
+                "entry_mode": "BOX_CATCHUP", "limit_order_ids": ids,
+                "market_order_ids": ["unknown-market"] if case == "market_intent" else [],
+                "mirror": {}, "source_box_candidate_id": source.candidate_id,
+                "stopped_without_entry_reason":
+                    "ROBOT_STOPPED after Box pending entries were cancelled",
+            }}
+        else:
+            ids = ["old-wedge-limit"]
+            oid = OrderId(ids[0])
+            store.create_paper_limit(
+                client_action_id=_stable_client_action_id(first.candidate_id, 120).value,
+                request_fingerprint="create", order_id=oid, order_link_id="old-wedge-link",
+                trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
+                price=Decimal("100"), quantity=Decimal("1"),
+                created_at_ms=reserved + 10, robot_entry=case != "unknown_owner")
+            if case in ("amended", "noop_amend"):
+                store.amend_paper_limit(
+                    client_action_id=_stable_reprice_action_id(first.candidate_id, oid.value, 125).value,
+                    request_fingerprint="amend", order_id=oid, trading_account_id=account,
+                    price=Decimal("101" if case == "amended" else "100"),
+                    updated_at_ms=reserved + 20)
+            state = {"phase": "RETEST_DETECTED", "direction": "LONG", "retest_index": 120,
+                     "execution": {"entry_admission_version": runtime.version,
+                                   "last_limit_index": 125, "limit_order_id": oid.value,
+                                   "stopped_without_entry_at_ms": retired,
+                                   "stopped_without_entry_reason": "ENTRY_LIMIT_INACTIVE_BEFORE_FILL"}}
+
+        for i, oid in enumerate(ids):
+            if case == "active" and i == len(ids) - 1:
+                continue
+            fingerprint = hashlib.sha256((symbol.value + "\x1f" + oid).encode()).hexdigest()
+            store.cancel_paper_limit(
+                client_action_id=f"cancel-{i}", request_fingerprint=(
+                    "unproven" if case == "wrong_cancel" and i == 0 else fingerprint),
+                order_id=OrderId(oid), trading_account_id=account,
+                updated_at_ms=retired - 10 + i)
+        terminal = store.save_robot_candidate_state(
+            first.candidate_id, status="INVALIDATED", robot_state=state,
+            expected_revision=first.state_revision, updated_at_ms=retired)
+        if case == "foreign_order":
+            store.create_paper_limit(
+                client_action_id="foreign-create", request_fingerprint="foreign",
+                order_id=OrderId("foreign"), order_link_id="foreign-link",
+                trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
+                price=Decimal("90"), quantity=Decimal("1"), created_at_ms=reserved + 20)
+            store.cancel_paper_limit(
+                client_action_id="foreign-cancel", request_fingerprint="foreign",
+                order_id=OrderId("foreign"), trading_account_id=account, updated_at_ms=retired - 1)
+        valid = case in ("valid", "amended")
+        fresh = lshape(breakout_ms=1_140_000 if case == "stale_confirmation" else 1_260_000)
+        with store.robot_admission_transaction():
+            assert not store.prove_never_submitted_initial_reservations(
+                account, symbol, confirmed_at_ms=1_260_000, now_ms=now)
+            if valid:
+                proposal = automatic_reentry_proposal(
+                    store, account, candidate_id="fresh", symbol=symbol, snapshot=fresh, now_ms=now)
+                assert proposal is not None and proposal.campaign_id != original.campaign_id
+                assert proposal.previous_stop_exec_id is None
+                assert proposal.original_risk_budget_usdt == proposal.reserved_risk_usdt * 3
+                store.create_robot_candidate(
+                    candidate_id="fresh", trading_account_id=account, symbol=symbol,
+                    status="APPROVED", signal_snapshot=fresh,
+                    approved_at_ms=now, updated_at_ms=now)
+                assert store.create_robot_reentry_campaign(
+                    account=account, campaign_id=proposal.campaign_id, first_candidate_id="fresh",
+                    direction=proposal.direction, frozen_thesis_sha256=proposal.frozen_thesis_sha256,
+                    original_risk_budget_usdt=proposal.original_risk_budget_usdt,
+                    reserved_risk_usdt=proposal.reserved_risk_usdt, reserved_at_ms=now)
+                assert store.get_robot_reentry_attempt_index(account, "fresh") == 1
+            else:
+                with pytest.raises(ReentryProposalRejected) as error:
+                    automatic_reentry_proposal(
+                        store, account, candidate_id="fresh", symbol=symbol, snapshot=fresh, now_ms=now)
+                assert error.value.reason_code == "LAST_ATTEMPT_TRADE_UNPROVEN"
+                assert store.get_robot_candidate("fresh") is None
+        assert store.get_robot_candidate(first.candidate_id) == terminal
+        assert store.get_robot_reentry_attempt_index(account, first.candidate_id) == 1
         assert not store.load_executions_for_symbol(account, symbol)

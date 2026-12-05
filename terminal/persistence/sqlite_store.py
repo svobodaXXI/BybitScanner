@@ -5714,20 +5714,162 @@ class SQLiteStore:
         if runtime is None or runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY":
             raise PersistenceError("Robot is not READY for a reentry reservation")
 
+    def _prove_cancelled_initial_reservation_orders(
+        self, candidate: RobotCandidateRecord, reserved_at_ms: int,
+    ) -> tuple[set[str], str | None, int] | None:
+        """Prove retired zero-filled Robot LIMIT ownership and cancellation.
+
+        The caller also proves the full symbol inventory, revision accounting
+        and absence of exposure/history inside the same Admission writer.
+        """
+        state = candidate.robot_state
+        if candidate.status != "INVALIDATED" or not isinstance(state, dict):
+            return None
+        execution = state.get("execution")
+        if not isinstance(execution, dict):
+            return None
+        account, symbol = candidate.trading_account_id, candidate.symbol
+        pattern, phase = candidate.signal_snapshot.get("pattern"), state.get("phase")
+        reason = execution.get("stopped_without_entry_reason")
+        source_id = None
+        create_action = None
+        try:
+            if pattern in ("Falling Wedge", "Rising Wedge") and phase == "RETEST_DETECTED":
+                if (set(execution) != {
+                        "entry_admission_version", "last_limit_index", "limit_order_id",
+                        "stopped_without_entry_at_ms", "stopped_without_entry_reason"}
+                        or reason not in (
+                            "ENTRY_LIMIT_INACTIVE_BEFORE_FILL",
+                            "ROBOT_STOPPED with unfilled resting entry LIMIT",
+                            "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                            "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)")):
+                    return None
+                retired_at = execution["stopped_without_entry_at_ms"]
+                retest_index = state.get("retest_index")
+                last_index = execution["last_limit_index"]
+                if (type(retired_at) is not int
+                        or not reserved_at_ms <= retired_at <= candidate.updated_at_ms
+                        or type(retest_index) is not int or type(last_index) is not int
+                        or last_index < retest_index):
+                    return None
+                from robot_entry_limit import _stable_client_action_id
+
+                create_action = _stable_client_action_id(
+                    candidate.candidate_id, retest_index).value
+                order_ids = [execution["limit_order_id"]]
+                direction = state.get("direction")
+            elif pattern == "IKIGAI_BOX" and phase == "BOX_ENTRY_READY":
+                if (set(execution) != {
+                        "box_catchup", "box_ownership_ready", "entry_admission_version",
+                        "entry_mode", "limit_order_ids", "market_order_ids", "mirror",
+                        "source_box_candidate_id", "stopped_without_entry_reason"}
+                        or reason != "ROBOT_STOPPED after Box pending entries were cancelled"
+                        or execution["entry_mode"] != "BOX_CATCHUP"
+                        or execution["box_ownership_ready"] is not True
+                        or execution["market_order_ids"] != []):
+                    return None
+                source_id = execution["source_box_candidate_id"]
+                if (not isinstance(source_id, str)
+                        or source_id != candidate.signal_snapshot.get("source_box_candidate_id")):
+                    return None
+                source = self._box_ownership_candidate(source_id)
+                if (source.trading_account_id != account or source.symbol != symbol
+                        or {**source.signal_snapshot, "source_box_candidate_id": source_id}
+                           != candidate.signal_snapshot):
+                    return None
+                plan = execution["box_catchup"]
+                order_ids = execution["limit_order_ids"]
+                if (not isinstance(plan, dict)
+                        or plan.get("market_slots") != [] or plan.get("market_intents") != []
+                        or plan.get("limit_slots") != [1, 2, 3, 4]
+                        or plan.get("limit_order_ids") != order_ids
+                        or not isinstance(order_ids, list) or len(order_ids) != 4
+                        or not all(isinstance(oid, str) and oid for oid in order_ids)):
+                    return None
+                owners = self.load_box_order_ownership(source_id)
+                if (len(owners) != 4 or
+                        {(o.role, o.slot, o.order_id.value) for o in owners}
+                        != {("ENTRY", i, oid) for i, oid in enumerate(order_ids, 1)}):
+                    return None
+                proof = self.prove_box_owned_position(source_id)
+                if (proof.entry_quantity != 0 or proof.exit_quantity != 0
+                        or proof.remaining_quantity != 0 or proof.execution_ids
+                        or proof.position_version != 0):
+                    return None
+                retired_at = candidate.updated_at_ms
+                direction = source.signal_snapshot["identity"]["direction"]
+            else:
+                return None
+            if (direction not in ("LONG", "SHORT")
+                    or not all(isinstance(oid, str) and oid for oid in order_ids)
+                    or len(set(order_ids)) != len(order_ids)
+                    or type(execution.get("entry_admission_version")) is not int
+                    or execution["entry_admission_version"] <= 0):
+                return None
+            expected_side = OrderSide.BUY if direction == "LONG" else OrderSide.SELL
+            revisions = 0
+            for oid in order_ids:
+                order = self.get_paper_limit(oid, account)
+                if (order is None or order.symbol != symbol
+                        or order.side is not expected_side
+                        or order.status != "cancelled" or order.filled_quantity != 0
+                        or order.quantity <= 0
+                        or not reserved_at_ms <= order.created_at_ms <= order.updated_at_ms
+                           <= retired_at):
+                    return None
+                marker = self._connection.execute(
+                    "SELECT trading_account_id, origin, created_at_ms FROM robot_entry_orders "
+                    "WHERE order_id=?", (oid,),
+                ).fetchone()
+                if (marker is None or marker["trading_account_id"] != account.value
+                        or marker["origin"] not in ("ROBOT", "LEGACY")
+                        or marker["created_at_ms"] != order.created_at_ms):
+                    return None
+                actions = self._connection.execute(
+                    "SELECT client_action_id, operation, created_at_ms FROM paper_limit_actions "
+                    "WHERE order_id=?", (oid,),
+                ).fetchall()
+                creates = [a for a in actions if a["operation"] == "create"]
+                amends = [a for a in actions if a["operation"] == "amend"]
+                if (len(creates) != 1 or len(actions) != 1 + len(amends)
+                        or creates[0]["created_at_ms"] != order.created_at_ms
+                        or (create_action is not None
+                            and creates[0]["client_action_id"] != create_action)
+                        or (source_id is not None and amends)
+                        or any(not order.created_at_ms <= a["created_at_ms"] <= order.updated_at_ms
+                               or not a["client_action_id"].startswith("robot-retest-reprice-")
+                               for a in amends)):
+                    return None
+                # Cancellation stores NULL order_id: correlate the exact
+                # symbol/order fingerprint to the terminal change timestamp.
+                fingerprint = hashlib.sha256(
+                    (symbol.value + "\x1f" + oid).encode("utf-8")).hexdigest()
+                cancels = self._connection.execute(
+                    "SELECT 1 FROM paper_limit_actions WHERE operation='cancel' "
+                    "AND order_id IS NULL AND request_fingerprint=? AND created_at_ms=? LIMIT 2",
+                    (fingerprint, order.updated_at_ms),
+                ).fetchall()
+                if len(cancels) != 1:
+                    return None
+                revisions += 2 + len(amends)
+            return set(order_ids), source_id, revisions
+        except (PersistenceError, KeyError, TypeError, ValueError, ArithmeticError):
+            return None
+
     def prove_never_submitted_initial_reservations(
         self, account: TradingAccountId, symbol: Symbol, *,
-        confirmed_at_ms: int, now_ms: int,
+        confirmed_at_ms: int, now_ms: int, allow_proven_cancelled: bool = False,
     ) -> bool:
-        """Narrow pristine-symbol exception, not cancellation or STOP retry proof.
+        """Initial-only reservation reuse, never a STOP retry or budget reset.
 
-        All earlier reservations must be immutable initial-only terminal
-        candidates, with no durable execution intent or trading history.
-        A cancelled order (even apparently zero-filled) is NOT eligible.
-        The existing admission transaction fences proof and new reservation.
+        Default remains strictly never-submitted. Canonical Admission may also
+        request exact cancelled zero-fill LIMIT proof for a symbol without any
+        trading history or unexplained mutation. The existing writer fences proof.
         """
         self._require_reentry_admission_writer(account)
         if (account.value != "paper" or type(confirmed_at_ms) is not int
-                or type(now_ms) is not int or not 0 < confirmed_at_ms <= now_ms):
+                or type(now_ms) is not int or not 0 < confirmed_at_ms <= now_ms
+                or type(allow_proven_cancelled) is not bool):
             return False
         params = (account.value, symbol.value)
         rows = self._connection.execute(
@@ -5742,6 +5884,9 @@ class SQLiteStore:
         if not rows:
             return False
         last_terminal = 0
+        cancelled_ids: set[str] = set()
+        box_sources: set[str] = set()
+        cancelled_revisions = 0
         for row in rows:
             if (row["attempt_index"] != 1
                     or row["candidate_id"] != row["first_candidate_id"]
@@ -5759,6 +5904,18 @@ class SQLiteStore:
                 return False
             execution = candidate.robot_state.get("execution", {})
             if execution != {}:
+                cancelled = (self._prove_cancelled_initial_reservation_orders(
+                    candidate, row["reserved_at_ms"]) if allow_proven_cancelled else None)
+                if cancelled is not None:
+                    ids, source, revisions = cancelled
+                    if cancelled_ids.intersection(ids) or (source is not None and source in box_sources):
+                        return False
+                    cancelled_ids.update(ids)
+                    if source is not None:
+                        box_sources.add(source)
+                    cancelled_revisions += revisions
+                    last_terminal = max(last_terminal, candidate.updated_at_ms)
+                    continue
                 # Only exact audit-only receipts from existing pre-entry
                 # retirement producers are evidence, never arbitrary reasons
                 # or a missing trade row. Keep every historical journal veto.
@@ -5784,8 +5941,17 @@ class SQLiteStore:
                         return False
                 elif candidate.status != "INVALIDATED":
                     return False
-                elif wedge and phase == "WAITING_BREAKOUT":
-                    if reason != "ROBOT_STOPPED before Wedge impulse":
+                elif wedge and phase in ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"):
+                    # Legacy frozen reconciliation/STOP retirement uses the
+                    # existing PAPER owner producer. The exact two-field
+                    # receipt is eligible only with ALL pristine journal vetoes.
+                    if reason in (
+                        "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                        "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                    ):
+                        pass
+                    elif not (phase == "WAITING_BREAKOUT"
+                              and reason == "ROBOT_STOPPED before Wedge impulse"):
                         return False
                 elif pattern == "L-shape" and phase == "L_SHAPE_WAITING_RETEST":
                     if not candle_retirement and reason != "ROBOT_STOPPED before L-shape impulse":
@@ -5807,7 +5973,7 @@ class SQLiteStore:
             """SELECT * FROM position_projections
                WHERE trading_account_id=? AND symbol=?""", params,
         ).fetchall()
-        if len(positions) > 1:
+        if len(positions) > 1 or (cancelled_ids and positions):
             return False
         if positions:
             position = positions[0]
@@ -5822,7 +5988,7 @@ class SQLiteStore:
             # Missing projection is admissible ONLY for a pristine symbol:
             # no prior PAPER mutation or reconciliation, plus the full durable
             # journal and ownership vetoes below. Never synthesize a FLAT row.
-            if self.get_paper_state_revision(account, symbol) != 0:
+            if self.get_paper_state_revision(account, symbol) != cancelled_revisions:
                 return False
             if self._connection.execute(
                 """SELECT 1 FROM reconciliation_checkpoints
@@ -5833,15 +5999,28 @@ class SQLiteStore:
         # Do not infer zero-fill from an absent trade row or the active-order
         # projection. Historical commands/orders and executions also veto.
         for table in (
-            "robot_trades", "paper_limit_orders", "trading_commands",
-            "executions", "protection_projections",
-            "paper_protection_obligations", "box_attempt_ownership",
+            "robot_trades", "trading_commands", "executions",
+            "protection_projections", "paper_protection_obligations",
         ):
             if self._connection.execute(
                 f"SELECT 1 FROM {table} WHERE trading_account_id=? AND symbol=? LIMIT 1",
                 params,
             ).fetchone():
                 return False
+        # Exact historical inventory; no unrelated orders or Box baselines.
+        for table, field, expected in (
+            ("paper_limit_orders", "order_id", cancelled_ids),
+            ("box_attempt_ownership", "candidate_id", box_sources),
+        ):
+            actual = {row[0] for row in self._connection.execute(
+                f"SELECT {field} FROM {table} WHERE trading_account_id=? AND symbol=?", params)}
+            if actual != expected:
+                return False
+        if cancelled_ids and self._connection.execute(
+            "SELECT 1 FROM paper_protection_actions WHERE trading_account_id=? AND symbol=? LIMIT 1",
+            params,
+        ).fetchone() is not None:
+            return False
         if self._connection.execute(
             """SELECT 1 FROM robot_candidates WHERE trading_account_id=? AND symbol=?
                AND status IN ('APPROVED','OPEN') LIMIT 1""", params,
