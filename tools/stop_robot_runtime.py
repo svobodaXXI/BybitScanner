@@ -470,14 +470,8 @@ class RuntimeShutdown:
         except (SafeStopError, RobotControlRejected) as exc:
             return ShutdownResult(scope, False, f"STOP BLOCKED: {exc}", tuple(steps))
 
-    def require_known_natural_drain_ready(self, expected_build_sha: str) -> None:
-        """Read-only gate for a *durably proved* previous PAUSED drain refusal.
-
-        This is NOT a new shutdown intent. Before any further Robot mutation,
-        require the original Backend/Telegram identity, frozen admissions,
-        zero OPEN Robot ownership and fully quiescent STOP/TAKE coverage.
-        Historical Flat/OPEN or manual exposure must never be waved through.
-        """
+    def _require_known_drain_owner_identity(self, expected_build_sha: str) -> None:
+        """Read-only exact PAPER owner identity shared by continuation phases."""
         if self._probe_backend() != PRESENT:
             raise SafeStopError("known drain: original PAPER Backend is absent")
         try:
@@ -499,6 +493,10 @@ class RuntimeShutdown:
                 or len(expected_build_sha) != 40):
             raise SafeStopError("known drain: running SHA differs from pinned installed build")
         self._probe_telegram()  # When present, must match the same PAPER DB.
+
+    def require_known_natural_drain_ready(self, expected_build_sha: str) -> None:
+        """Read-only gate for a durably proved previous PAUSED drain refusal."""
+        self._require_known_drain_owner_identity(expected_build_sha)
         self._require_scanner_stopped()
         self._require_autopilot_off()
         if self._robot_state() != ("ROBOT_RUNNING", "PAUSED"):
@@ -507,6 +505,24 @@ class RuntimeShutdown:
             raise SafeStopError("known drain: OPEN Robot ownership remains")
         if not self._protection_quiescent():
             raise SafeStopError("known drain: protection/exposure still active or unproven")
+
+    def pause_frozen_ready_for_drain(self, expected_build_sha: str) -> None:
+        """Canonical PAUSE of the exact READY owner after admission freeze.
+
+        The release coordinator must already hold its lifecycle lock, seal the
+        one-shot continuation and prove durable FLAT ownership. No STOP, trade
+        close or reconciliation is authorized here. An uncertain PAUSE is
+        never replayed; the caller must retain the invocation fence.
+        """
+        self._require_known_drain_owner_identity(expected_build_sha)
+        self._require_scanner_stopped()
+        self._require_autopilot_off()
+        if self._robot_state() != ("ROBOT_RUNNING", "READY"):
+            raise SafeStopError("known drain: frozen Robot no longer READY")
+        if self._open_robot_ownership():
+            raise SafeStopError("known drain: OPEN Robot ownership remains")
+        self._pause_robot()
+        self.require_known_natural_drain_ready(expected_build_sha)
 
     def continue_known_natural_drain(self, expected_build_sha: str) -> ShutdownResult:
         """Complete only the remaining, guarded phases; no freeze/PAUSE replay.
