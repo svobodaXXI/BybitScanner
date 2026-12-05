@@ -229,7 +229,43 @@ class HistoricalBoxMarketTests(TestCase):
                         cut_ms=match["end_exclusive_ms"],
                     )
                     self.assertEqual(exact["status"], "ARCHIVE_FEATURES_MATCH")
+                snapshot = {
+                    "pattern": "IKIGAI_BOX", "identity": {"symbol": SYMBOL},
+                    "decision_time_ms": args["known_after_ms"],
+                    "plan": {
+                        "direction": "SHORT", "limit_prices": ["98", "99", "100", "102"],
+                        "limit_quantities": ["2"] * 4, "stop_price": "103",
+                        "take_price": "90", "full_position": {"net_stop_loss": "25"},
+                    },
+                    "inputs": {
+                        "tick_size": "0.1", "entry_fee_rate": "0.0006",
+                        "stop_fee_rate": "0.0006", "target_fee_rate": "0.0006",
+                    },
+                }
+                options = dict(frozen_snapshot=snapshot, normalized_quantity=D("2"),
+                               remaining_loss_budget_usdt=D("20"))
+                screened = sweep_pinned_box_impulse(**args, **options)
+                self.assertNotIn("conditional_economics", sweep)
+                self.assertEqual(screened["status_counts"], sweep["status_counts"])
+                self.assertEqual(screened["matching_cuts"], sweep["matching_cuts"])
+                economics = screened["conditional_economics"]
+                self.assertEqual(economics["evaluated_cuts"], sweep["matching_cuts"])
+                self.assertEqual(economics["status_counts"],
+                                 {"ARCHIVE_CONDITIONAL_TERMS_MATCH": sweep["matching_cuts"]}
+                                 if recovery else {})
+                self.assertIs(economics["historical_budget_availability_proven"], False)
                 if recovery:
+                    self.assertEqual(economics["first_terms_match"],
+                                     screened["first_matching_cuts"][0])
+                    rejected = sweep_pinned_box_impulse(
+                        **args, **{**options, "remaining_loss_budget_usdt": D("1")})
+                    self.assertEqual(rejected["conditional_economics"]["status_counts"],
+                                     {"ARCHIVE_RISK_REJECTED": sweep["matching_cuts"]})
+                    self.assertIsNone(rejected["conditional_economics"]["first_terms_match"])
+                    with self.assertRaisesRegex(ValueError, "matching frozen economics"):
+                        sweep_pinned_box_impulse(**args, frozen_snapshot=snapshot)
+                    with self.assertRaisesRegex(ValueError, "matching frozen economics"):
+                        sweep_pinned_box_impulse(**{**args, "p1": D("97")}, **options)
                     outside = sweep_pinned_box_impulse(**{**args, "p1": D("101"), "p4": D("103")})
                     self.assertEqual(outside["matching_cuts"], 0)
                     self.assertEqual(outside["status_counts"]["ARCHIVE_OUTSIDE_FROZEN_ENVELOPE"],
