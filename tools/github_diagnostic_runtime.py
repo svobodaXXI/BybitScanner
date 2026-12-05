@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import subprocess
 import time
 
@@ -252,6 +253,99 @@ def assert_enable_ready(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
         journal._load()
 
 
+def _paper_activity_snapshot(store, until_ms, expected_sha):
+    from terminal.domain.models import TradingAccountId
+
+    account = TradingAccountId("paper")
+    since_ms = until_ms - protocol.ACTIVITY_WINDOW_MS
+    with store.read_snapshot():
+        if (store.get_robot_runtime_state(account) is None
+                or store.get_robot_autopilot_state(account) is None):
+            raise ValueError("PAPER runtime history unavailable")
+        summary = store.summarize_recent_robot_auto_decisions(
+            account, since_ms=since_ms, until_ms=until_ms,
+            limit=protocol.ACTIVITY_SAMPLE_LIMIT, include_reentry_breakdown=True,
+        )
+        result = dict(state="OBSERVED", build_sha=expected_sha, since_ms=since_ms,
+                      until_ms=until_ms, sample_count=summary["sample_count"],
+                      truncated=summary["truncated"])
+        result.update(dict.fromkeys(protocol._ACTIVITY_COUNTS, 0))
+        for row in summary["counts"]:
+            if row["mode"] != "PAPER_AUTO":
+                continue
+            outcome, reason, count = row["outcome"], row["reason_code"], row["count"]
+            bucket = {"ALLOW": "paper_auto_allow", "WAIT": "paper_auto_wait"}.get(
+                outcome, "paper_auto_other")
+            result[bucket] += count
+            if outcome == "WAIT":
+                reason_bucket = {
+                    "PORTFOLIO_AGGREGATE_CAP": "wait_portfolio_cap",
+                    "REENTRY_THESIS_UNPROVEN": "wait_reentry",
+                    "SYMBOL_OWNED": "wait_symbol_owned",
+                }.get(reason)
+                if reason_bucket is not None:
+                    result[reason_bucket] += count
+        result["last_attempt_trade_unproven"] = sum(
+            row["count"] for row in summary["reentry_breakdown"]
+            if row["blocker"] == "LAST_ATTEMPT_TRADE_UNPROVEN")
+        result["approved_candidates"] = sum(
+            c.status == "APPROVED" for c in store.load_active_robot_candidate_states(account))
+        result["working_entry_limits"] = len(store.load_active_robot_entry_orders(account))
+        result["entries"] = sum(
+            since_ms <= t.entry_time_ms < until_ms
+            for t in store.load_robot_trades_with_events_since(account, since_ms))
+        result["open_positions"] = len(store.load_open_position_projections(account))
+    return result
+
+
+def _read_paper_activity(*, root, manifest_path, expected_sha, fetch, clock, uid,
+                         env_file=Path("/etc/bybitscanner/paper.env")):
+    """One bounded off-owner read-only snapshot, with no public raw fields."""
+    unknown = {"state": "UNKNOWN"}
+    try:
+        # Additional imported reader sources are authenticated against the
+        # exact installed release before loading or touching persistence.
+        if verify_release(root, manifest_path, require_protected_manifest=(uid == 0)) != expected_sha:
+            return unknown
+        from tools.stop_robot_runtime import _database_path, _environment
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tools.github_status_reporter import BACKEND
+
+        path = _database_path(root, _environment(env_file))
+        if not path.is_file() or path.is_symlink():
+            return unknown
+        before = fetch(BACKEND + "/api/health")
+        if (before.get("ok") is not True or before.get("component") != "paper_backend"
+                or before.get("mode") != "paper" or before.get("paper_live_safe") is not True
+                or before.get("build_sha") != expected_sha
+                or not isinstance(before.get("process_instance_id"), str)
+                or not before["process_instance_id"]):
+            return unknown
+        # SQLite mode=ro fails if the DB disappears; never create a database,
+        # migrate, acquire a writer lock or import a second runtime owner.
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=1, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            deadline = time.monotonic() + 2
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
+            store = SQLiteStore(connection, path, 1000)
+            if before.get("database_identity") != store.database_identity:
+                return unknown
+            result = _paper_activity_snapshot(store, clock() * 1000, expected_sha)
+        finally:
+            connection.close()
+        after = fetch(BACKEND + "/api/health")
+        identity_fields = ("ok", "component", "mode", "paper_live_safe", "build_sha",
+                           "process_instance_id", "database_identity")
+        if any(after.get(k) != before.get(k) for k in identity_fields):
+            return unknown
+        return result
+    except Exception:
+        return unknown
+
+
 def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
              state_dir=STATE_DIR, token_file=TOKEN_FILE, clock=lambda: int(time.time()),
              fetch=_get, session_factory=requests.Session, uid=0):
@@ -285,7 +379,10 @@ def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
         return DiagnosticJournal(state_dir).run_once(
             enabled=True, issuer_public=issuer, responder_key=responder,
             audience=config["audience"], clock=clock, fetch=fetch, transport=transport,
-            owner_status=owner_status)
+            owner_status=owner_status,
+            paper_activity=lambda: _read_paper_activity(
+                root=root, manifest_path=manifest_path, expected_sha=config['release_sha'],
+                fetch=fetch, clock=clock, uid=uid))
 
 
 def enable_diagnostic(expected_sha: str, *, root=ROOT, unit_dir=Path("/etc/systemd/system"),
