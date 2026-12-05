@@ -4926,6 +4926,118 @@ def test_legacy_unsealed_paused_unknown_continuation_is_not_replayed(
     assert calls == ["remaining-phases"]
 
 
+@pytest.mark.parametrize("defect", [
+    None, "no_authority", "continuity", "flat", "readiness", "preset",
+    "after_freeze", "unknown_freeze", "unknown_pause", "after_pause",
+])
+def test_owner_update_prepares_legacy_ready_once_or_fails_closed(
+    monkeypatch, unsealed_paused_case, defect,
+):
+    from tools import paper_maintenance as maintenance
+    from tools.stop_robot_runtime import ShutdownResult
+
+    root, stage, journal, old, prior, target, marker = unsealed_paused_case
+    calls = []
+    state = ["ROBOT_RUNNING", "READY"]
+    uid = os.geteuid()
+
+    def invoked():
+        return maintenance._unsealed_paused_receipt(
+            journal, old, prior, target, "invoked", uid,
+        )
+
+    class Owner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def _robot_state(self):
+            return tuple(state)
+
+        def require_known_natural_drain_ready(self, sha):
+            assert sha == old
+            if state[1] != "PAUSED":
+                raise ValueError("not paused")
+
+        def freeze_ingress_for_required_recovery(self):
+            assert invoked()
+            calls.append("freeze")
+            if defect == "unknown_freeze":
+                raise OSError("lost freeze response")
+
+        def pause_frozen_ready_for_drain(self, sha):
+            assert sha == old and invoked()
+            assert calls[-1] == "freeze"
+            calls.append("pause")
+            if defect == "unknown_pause":
+                raise OSError("lost pause response")
+            state[1] = "PAUSED"
+
+        def continue_known_natural_drain(self, sha):
+            assert sha == old and invoked()
+            assert state[1] == "PAUSED"
+            calls.append("remaining-phases")
+            return ShutdownResult("all", True, "stopped", runtime_stopped=True)
+
+    def flat(_db):
+        if (defect == "flat"
+                or defect == "after_freeze" and "freeze" in calls
+                or defect == "after_pause" and "pause" in calls):
+            return None
+        return (*state, None)
+
+    monkeypatch.setattr(maintenance, "RuntimeShutdown", Owner)
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop",
+                        lambda original: original == marker and defect != "continuity")
+    monkeypatch.setattr(maintenance, "_active_required_flat_proof", flat)
+    monkeypatch.setattr(maintenance, "_paper_full_readiness",
+                        lambda **_kw: "BLOCKED: readiness" if defect == "readiness" else "READY: PAPER")
+    monkeypatch.setattr(maintenance, "_release_preset_environment", lambda *_a: {})
+    monkeypatch.setattr(maintenance, "_impulse_preset_configuration_blocker",
+                        lambda _env: "BLOCKED: preset" if defect == "preset" else None)
+
+    def preflight(*_a, **_kw):
+        assert not invoked()
+        calls.append("preflight")
+
+    def install(_sha, **kw):
+        assert kw["stopped_proof"].ok is True
+        assert maintenance._unsealed_paused_receipt(
+            journal, old, prior, target, "completed", uid,
+        )
+        calls.append("install")
+        return "INSTALLED_STOPPED: exact"
+
+    options = dict(
+        stage=stage, root=root, transactions=journal, trusted_uid=uid,
+        preflight=preflight, installer=install,
+        resume=lambda *_a, **_kw: "READY: EDITOR_ONLY",
+        require_paper_preset=True,
+        auto_prepare_paused=defect != "no_authority",
+    )
+    result = maintenance.deploy_staged_editor_only(target, **options)
+    if defect is None:
+        assert result == "READY: EDITOR_ONLY"
+        assert calls == ["preflight", "freeze", "pause", "remaining-phases", "install"]
+    else:
+        assert result.startswith("BLOCKED:")
+        assert "install" not in calls
+        assert "remaining-phases" not in calls
+        if defect in ("no_authority", "continuity", "flat", "readiness", "preset"):
+            assert not invoked()
+            assert "freeze" not in calls
+        else:
+            assert invoked()
+            assert not maintenance._unsealed_paused_receipt(
+                journal, old, prior, target, "completed", uid,
+            )
+            previous = calls[:]
+            assert maintenance.deploy_staged_editor_only(target, **options) == (
+                "BLOCKED: legacy_paused_continuation_already_invoked; no retry"
+            )
+            assert calls == previous
+    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
+
+
 def test_legacy_unsealed_paused_successor_only_retires_prior_after_editor_ready(
     monkeypatch, unsealed_paused_case,
 ):
