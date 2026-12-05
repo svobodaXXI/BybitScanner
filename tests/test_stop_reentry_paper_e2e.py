@@ -956,3 +956,128 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
             finally:
                 runtime.close()
 
+@pytest.mark.parametrize(("family", "phase", "reason", "case"), (
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "valid"),
+    ("mirror", "RETEST_DETECTED", "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY", "valid"),
+    ("mirror", "RETEST_DETECTED", "L_SHAPE_STOP_REACHED_BEFORE_ENTRY", "valid"),
+    ("mirror", "RETEST_DETECTED", "L_SHAPE_STOP_AND_TARGET_REACHED_BEFORE_ENTRY", "valid"),
+    ("mirror", "RETEST_DETECTED", "ROBOT_STOPPED before MIRROR impulse", "valid"),
+    ("lshape", "L_SHAPE_WAITING_RETEST", "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY", "valid"),
+    ("lshape", "L_SHAPE_WAITING_RETEST", "ROBOT_STOPPED before L-shape impulse", "valid"),
+    ("wedge", "WAITING_BREAKOUT", "ROBOT_STOPPED before Wedge impulse", "valid"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "missing_retest"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "future_retest"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "bad_receipt_time"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "stale_confirmation"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "intent"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "cancelled_limit"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "active_limit"),
+    ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "expired_status"),
+    ("mirror", "WAITING_BREAKOUT", "MIRROR_FIRST_RETEST_BEFORE_FILL", "wrong_phase"),
+    ("lshape", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "wrong_pattern"),
+    ("mirror", "RETEST_DETECTED", "UNKNOWN", "unknown_reason"),
+    ("mirror", "RETEST_DETECTED", "WEDGE_IMPULSE_APEX_REACHED", "foreign_reason"),
+))
+def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, phase, reason, case):
+    """Native audit-only retirement is not an execution or a STOP budget reset."""
+    from terminal.application.robot_reentry_adapter import (
+        automatic_reentry_proposal, ReentryProposalRejected,
+    )
+    from terminal.domain.models import TradingAccountId, OrderId, OrderSide
+    from tests.test_stop_reentry_adapter import lshape, mirror, wedge
+
+    account, symbol = TradingAccountId("paper"), Symbol("LABUSDT")
+    old_snapshot = {"mirror": mirror, "lshape": lshape, "wedge": wedge}[family]()
+    reserved_ms, retired_ms, now_ms = 1_100_000, 1_200_000, 1_320_000
+    with SQLiteStore.open(tmp_path / "paper.sqlite3") as store:
+        store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
+        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=2)
+        store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=runtime.version, updated_at_ms=3,
+        )
+        first, created = store.create_robot_candidate(
+            candidate_id="first", trading_account_id=account,
+            symbol=symbol, status="APPROVED", signal_snapshot=old_snapshot,
+            approved_at_ms=reserved_ms, updated_at_ms=reserved_ms,
+        )
+        assert created
+        with store.robot_admission_transaction():
+            original = automatic_reentry_proposal(
+                store, account, candidate_id="first", symbol=symbol,
+                snapshot=old_snapshot, now_ms=reserved_ms,
+            )
+            assert original is not None
+            assert store.create_robot_reentry_campaign(
+                account=account, campaign_id=original.campaign_id,
+                first_candidate_id="first", direction=original.direction,
+                frozen_thesis_sha256=original.frozen_thesis_sha256,
+                original_risk_budget_usdt=original.original_risk_budget_usdt,
+                reserved_risk_usdt=original.reserved_risk_usdt, reserved_at_ms=reserved_ms,
+            )
+
+        execution = {
+            "stopped_without_entry_at_ms": retired_ms,
+            "stopped_without_entry_reason": reason,
+        }
+        state = {"phase": phase, "execution": execution}
+        if reason == "MIRROR_FIRST_RETEST_BEFORE_FILL" and case != "missing_retest":
+            state["mirror_first_retest_event_ms"] = (
+                retired_ms + 1 if case == "future_retest" else retired_ms - 1
+            )
+        if case == "bad_receipt_time":
+            execution["stopped_without_entry_at_ms"] = reserved_ms - 1
+        if case == "intent":
+            execution["limit_order_id"] = "unresolved-intent"
+        terminal = store.save_robot_candidate_state(
+            "first", status="EXPIRED" if case == "expired_status" else "INVALIDATED",
+            robot_state=state, expected_revision=first.state_revision, updated_at_ms=retired_ms,
+        )
+        if case in ("cancelled_limit", "active_limit"):
+            store.create_paper_limit(
+                client_action_id="old-create", request_fingerprint="create",
+                order_id=OrderId("old-limit"), order_link_id="old-link",
+                trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
+                price=Decimal("100"), quantity=Decimal("1"), created_at_ms=reserved_ms + 1,
+            )
+            if case == "cancelled_limit":
+                store.cancel_paper_limit(
+                    client_action_id="old-cancel", request_fingerprint="cancel",
+                    order_id=OrderId("old-limit"), trading_account_id=account,
+                    updated_at_ms=retired_ms - 1,
+                )
+        snapshot = lshape(breakout_ms=1_140_000 if case == "stale_confirmation" else 1_260_000)
+        with store.robot_admission_transaction():
+            if case != "valid":
+                with pytest.raises(ReentryProposalRejected) as error:
+                    automatic_reentry_proposal(
+                        store, account, candidate_id="second", symbol=symbol,
+                        snapshot=snapshot, now_ms=now_ms,
+                    )
+                assert error.value.reason_code == "LAST_ATTEMPT_TRADE_UNPROVEN"
+                assert store.get_robot_candidate("second") is None
+            else:
+                proposed = automatic_reentry_proposal(
+                    store, account, candidate_id="second", symbol=symbol,
+                    snapshot=snapshot, now_ms=now_ms,
+                )
+                assert proposed is not None
+                assert proposed.campaign_id != original.campaign_id
+                assert proposed.previous_stop_exec_id is None
+                assert proposed.original_risk_budget_usdt == proposed.reserved_risk_usdt * 3
+                store.create_robot_candidate(
+                    candidate_id="second", trading_account_id=account,
+                    symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
+                    approved_at_ms=now_ms, updated_at_ms=now_ms,
+                )
+                assert store.create_robot_reentry_campaign(
+                    account=account, campaign_id=proposed.campaign_id,
+                    first_candidate_id="second", direction=proposed.direction,
+                    frozen_thesis_sha256=proposed.frozen_thesis_sha256,
+                    original_risk_budget_usdt=proposed.original_risk_budget_usdt,
+                    reserved_risk_usdt=proposed.reserved_risk_usdt, reserved_at_ms=now_ms,
+                )
+                assert store.get_robot_reentry_attempt_index(account, "second") == 1
+        assert store.get_robot_candidate("first") == terminal
+        assert store.get_robot_reentry_attempt_index(account, "first") == 1
+        assert not store.load_executions_for_symbol(account, symbol)

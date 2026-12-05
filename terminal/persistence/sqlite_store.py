@@ -5759,20 +5759,47 @@ class SQLiteStore:
                 return False
             execution = candidate.robot_state.get("execution", {})
             if execution != {}:
-                # Native Wedge APEX retirement records an audit-only receipt
-                # inside execution. It does not submit an order. Recognize
-                # exactly that producer's two fields; the historical journal,
-                # ownership, projection and chronology vetoes below still apply.
-                if (candidate.signal_snapshot.get("pattern") not in
-                        ("Falling Wedge", "Rising Wedge")
-                        or (candidate.status, candidate.robot_state.get("phase")) not in
-                        (("INVALIDATED", "WAITING_BREAKOUT"), ("EXPIRED", "EXPIRED_AT_APEX"))
-                        or not isinstance(execution, dict)
+                # Only exact audit-only receipts from existing pre-entry
+                # retirement producers are evidence, never arbitrary reasons
+                # or a missing trade row. Keep every historical journal veto.
+                if (not isinstance(execution, dict)
                         or set(execution) != {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
-                        or execution["stopped_without_entry_reason"] != "WEDGE_IMPULSE_APEX_REACHED"
                         or type(execution["stopped_without_entry_at_ms"]) is not int
                         or not row["reserved_at_ms"] <= execution["stopped_without_entry_at_ms"]
                            <= candidate.updated_at_ms):
+                    return False
+                pattern = candidate.signal_snapshot.get("pattern")
+                phase = candidate.robot_state.get("phase")
+                reason = execution["stopped_without_entry_reason"]
+                wedge = pattern in ("Falling Wedge", "Rising Wedge")
+                candle_retirement = reason in (
+                    "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY",
+                    "L_SHAPE_STOP_REACHED_BEFORE_ENTRY",
+                    "L_SHAPE_STOP_AND_TARGET_REACHED_BEFORE_ENTRY",
+                )
+                if wedge and reason == "WEDGE_IMPULSE_APEX_REACHED":
+                    if (candidate.status, phase) not in (
+                            ("INVALIDATED", "WAITING_BREAKOUT"),
+                            ("EXPIRED", "EXPIRED_AT_APEX")):
+                        return False
+                elif candidate.status != "INVALIDATED":
+                    return False
+                elif wedge and phase == "WAITING_BREAKOUT":
+                    if reason != "ROBOT_STOPPED before Wedge impulse":
+                        return False
+                elif pattern == "L-shape" and phase == "L_SHAPE_WAITING_RETEST":
+                    if not candle_retirement and reason != "ROBOT_STOPPED before L-shape impulse":
+                        return False
+                elif pattern == "MIRROR" and phase == "RETEST_DETECTED":
+                    if reason == "MIRROR_FIRST_RETEST_BEFORE_FILL":
+                        retest_ms = candidate.robot_state.get("mirror_first_retest_event_ms")
+                        if (type(retest_ms) is not int
+                                or not row["reserved_at_ms"] <= retest_ms
+                                   <= execution["stopped_without_entry_at_ms"]):
+                            return False
+                    elif not candle_retirement and reason != "ROBOT_STOPPED before MIRROR impulse":
+                        return False
+                else:
                     return False
             last_terminal = max(last_terminal, candidate.updated_at_ms)
 
