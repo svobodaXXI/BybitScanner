@@ -275,6 +275,7 @@ def sweep_pinned_box_impulse(
     *, trade_path: Path, trade_sha256: str, book_path: Path, book_sha256: str,
     symbol: str, direction: str, known_after_ms: int, end_exclusive_ms: int,
     p1, p4,
+    frozen_snapshot=None, normalized_quantity=None, remaining_loss_budget_usdt=None,
 ) -> dict[str, object]:
     """Sample every distinct archive print/publication timestamp in one day.
 
@@ -282,7 +283,10 @@ def sweep_pinned_box_impulse(
     are available under the declared archive policy. Within-timestamp cross
     channel ordering is not invented. This is a market feature sweep at
     event cuts, not an exhaustive simulation of the live observer's clock,
-    REST bracket, candidate lifetime, risk, order queue or executions.
+    REST bracket, candidate lifetime, account admission, order queue or executions.
+    Optional frozen economics screen every feature/envelope match, including
+    matches beyond the bounded diagnostic sample. Its results are conditional
+    on caller-supplied snapshot, normalized quantity and available budget.
     """
     from bisect import bisect_left
     from collections import Counter, deque
@@ -302,6 +306,24 @@ def sweep_pinned_box_impulse(
             or not (p4 < p1 if direction == "LONG" else p1 < p4)):
         raise ValueError("one UTC-day sweep and frozen directional P1/P4 required")
 
+    supplied = (frozen_snapshot, normalized_quantity, remaining_loss_budget_usdt)
+    screen = any(value is not None for value in supplied)
+    if screen:
+        try:
+            if (any(value is None for value in supplied)
+                    or frozen_snapshot["pattern"] != "IKIGAI_BOX"
+                    or frozen_snapshot["identity"]["symbol"] != symbol
+                    or frozen_snapshot["plan"]["direction"] != direction
+                    or type(frozen_snapshot["decision_time_ms"]) is not int
+                    or not 0 <= frozen_snapshot["decision_time_ms"] <= known_after_ms
+                    or Decimal(frozen_snapshot["plan"]["limit_prices"][0]) != p1
+                    or Decimal(frozen_snapshot["plan"]["limit_prices"][-1]) != p4
+                    or any(not isinstance(value, Decimal) or not value.is_finite()
+                           or value <= 0 for value in supplied[1:])):
+                raise ValueError("invalid frozen economics scope")
+        except (KeyError, IndexError, TypeError, ArithmeticError, ValueError) as exc:
+            raise ValueError("complete matching frozen economics scope required") from exc
+
     prints = pinned_taker_window(
         trade_path, symbol=symbol, sha256=trade_sha256,
         start_ms=known_after_ms, end_ms=end_exclusive_ms,
@@ -314,6 +336,7 @@ def sweep_pinned_box_impulse(
     # Retain one extra state so overflow cannot silently look complete.
     recent = deque(maxlen=1025)
     counts, matches = Counter(), []
+    economic_counts, first_eligible = Counter(), None
     candidate_count = book_count = cut_count = 0
     try:
         events = merge(
@@ -377,9 +400,21 @@ def sweep_pinned_box_impulse(
             else:
                 counts["ARCHIVE_FEATURES_AND_ENVELOPE_MATCH"] += 1
                 candidate_count += 1
+                match = {**result, "quote_price": str(price),
+                         "quote_available_at_ms": latest.available_at_ms}
+                if screen:
+                    economic = preview_archived_box_impulse_terms(
+                        snapshot=frozen_snapshot, cut=match,
+                        quantity=normalized_quantity,
+                        maximum_allowed_loss_usdt=remaining_loss_budget_usdt,
+                    )
+                    economic_counts[economic["status"]] += 1
+                    match["conditional_economics"] = economic
+                    if (first_eligible is None
+                            and economic["status"] == "ARCHIVE_CONDITIONAL_TERMS_MATCH"):
+                        first_eligible = match
                 if len(matches) < 100:
-                    matches.append({**result, "quote_price": str(price),
-                                    "quote_available_at_ms": latest.available_at_ms})
+                    matches.append(match)
     finally:
         stream.close()
     return {
@@ -391,9 +426,112 @@ def sweep_pinned_box_impulse(
         "sampled_cuts": cut_count, "status_counts": dict(sorted(counts.items())),
         "matching_cuts": candidate_count, "first_matching_cuts": matches,
         "matching_cuts_truncated": candidate_count > len(matches),
+        **({"conditional_economics": {
+            "status_counts": dict(sorted(economic_counts.items())),
+            "evaluated_cuts": sum(economic_counts.values()),
+            "first_terms_match": first_eligible,
+            "historical_budget_availability_proven": False,
+            "execution_effect": "NONE",
+        }} if screen else {}),
         "sampling": "EACH_DISTINCT_ARCHIVE_EVENT_TIMESTAMP_PLUS_ONE_MS",
         "clock": "ARCHIVE_BOOK_PUBLICATION_PRINT_EVENT_TIME_ASSUMED_AVAILABLE",
         "receive_time_proven": False, "capture_completeness_proven": False,
         "live_entry_evidence": False, "trading_authorized": False,
         "execution_effect": "NONE",
     }
+
+
+def preview_archived_box_impulse_terms(
+    *, snapshot, cut, quantity, maximum_allowed_loss_usdt,
+) -> dict[str, object]:
+    """Conditional economic screen of an archived quote, never an entry receipt.
+
+    Caller supplies the exact frozen source snapshot, a pinned sweep match,
+    instrument-normalized quantity and remaining loss budget. This does not
+    prove their historical availability, candidate identity, Admission,
+    instrument limits or an executable fill. Reuse native price/risk functions;
+    do not construct a PAPER candidate or fabricate live observation evidence.
+    """
+    from decimal import Decimal
+    from collections.abc import Mapping
+    from robot_protection import (
+        BoxActualFillRRUnsatisfied, RobotProtectionError,
+        box_stop_for_actual_entry, box_actual_fill_net_rr,
+    )
+    from retest_account_risk import position_worst_case_loss_usdt
+    from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
+
+    result = {
+        "status": "ARCHIVE_TERMS_UNPROVEN",
+        "execution_effect": "NONE",
+        "live_entry_evidence": False,
+        "trading_authorized": False,
+    }
+    try:
+        if not isinstance(snapshot, Mapping) or not isinstance(cut, Mapping):
+            return result
+        plan, inputs = snapshot["plan"], snapshot["inputs"]
+        direction = plan["direction"]
+        if (snapshot["pattern"] != "IKIGAI_BOX"
+                or direction not in ("LONG", "SHORT")
+                or snapshot["identity"]["symbol"] != cut["symbol"]
+                or direction != cut["direction"]
+                or cut["status"] != "ARCHIVE_FEATURES_MATCH"
+                or cut["directional_wave"] is not True
+                or cut["repeated_recovery"] is not True
+                or cut["adverse_quote_break"] is not False
+                or cut["live_entry_evidence"] is not False
+                or cut["trading_authorized"] is not False
+                or cut["execution_effect"] != "NONE"):
+            return result
+        decision, start, end, quote_at = (
+            snapshot["decision_time_ms"], cut["start_ms"],
+            cut["end_exclusive_ms"], cut["quote_available_at_ms"],
+        )
+        if (any(type(t) is not int for t in (decision, start, end, quote_at))
+                or not 0 <= decision < start <= quote_at < end
+                or end - start != RECENT_BOX_WINDOW_MS
+                or not 0 < end - quote_at <= 2000):
+            return result
+        entry = Decimal(cut["quote_price"])
+        tick = Decimal(inputs["tick_size"])
+        levels = tuple(Decimal(p) for p in plan["limit_prices"])
+        sizes = tuple(Decimal(q) for q in plan["limit_quantities"])
+        take = Decimal(plan["take_price"])
+        grid_loss = Decimal(plan["full_position"]["net_stop_loss"])
+        depth = Decimal(cut["minimum_depth_notional"])
+        values = (entry, tick, take, grid_loss, depth, quantity,
+                  maximum_allowed_loss_usdt, *levels, *sizes)
+        if (any(not isinstance(v, Decimal) or not v.is_finite() or v <= 0
+                for v in values)
+                or len(levels) != 4 or len(sizes) != 4
+                or len(set(sizes)) != 1 or quantity > sizes[0]
+                or entry % tick
+                or any(p % tick for p in levels)
+                or not all((a > b if direction == "LONG" else a < b)
+                           for a, b in zip(levels, levels[1:]))):
+            return result
+        p1, p4 = levels[0], levels[-1]
+        if not (p4 < entry <= p1 if direction == "LONG" else p1 <= entry < p4):
+            return {**result, "status": "ARCHIVE_OUTSIDE_FROZEN_ENVELOPE"}
+        result.update(entry=str(entry), quantity=str(quantity), take=str(take))
+        stop = box_stop_for_actual_entry(snapshot, average_entry=entry)
+        rr = box_actual_fill_net_rr(snapshot, average_entry=entry, stop=stop)
+        fees = tuple(Decimal(inputs[k]) for k in ("entry_fee_rate", "stop_fee_rate"))
+        loss = position_worst_case_loss_usdt(
+            direction=direction, quantity=quantity, entry_price=entry,
+            stop_price=stop, fee_rate=max(fees),
+        )
+        if loss is None or loss <= 0 or rr < 2:
+            return result
+        cap = min(maximum_allowed_loss_usdt, grid_loss)
+        return {
+            **result, "stop": str(stop), "net_rr": str(rr),
+            "loss_bound_usdt": str(loss), "loss_cap_usdt": str(cap),
+            "status": ("ARCHIVE_CONDITIONAL_TERMS_MATCH" if loss <= cap
+                       else "ARCHIVE_RISK_REJECTED"),
+        }
+    except BoxActualFillRRUnsatisfied:
+        return {**result, "status": "ARCHIVE_RR_REJECTED"}
+    except (RobotProtectionError, KeyError, TypeError, ValueError, ArithmeticError):
+        return result
