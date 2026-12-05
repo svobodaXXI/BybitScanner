@@ -417,6 +417,7 @@ def preview_archived_box_impulse_terms(
         box_stop_for_actual_entry, box_actual_fill_net_rr,
     )
     from retest_account_risk import position_worst_case_loss_usdt
+    from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
 
     result = {
         "status": "ARCHIVE_TERMS_UNPROVEN",
@@ -447,6 +448,7 @@ def preview_archived_box_impulse_terms(
         )
         if (any(type(t) is not int for t in (decision, start, end, quote_at))
                 or not 0 <= decision < start <= quote_at < end
+                or end - start != RECENT_BOX_WINDOW_MS
                 or not 0 < end - quote_at <= 2000):
             return result
         entry = Decimal(cut["quote_price"])
