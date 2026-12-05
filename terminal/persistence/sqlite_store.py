@@ -5784,8 +5784,17 @@ class SQLiteStore:
                         return False
                 elif candidate.status != "INVALIDATED":
                     return False
-                elif wedge and phase == "WAITING_BREAKOUT":
-                    if reason != "ROBOT_STOPPED before Wedge impulse":
+                elif wedge and phase in ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"):
+                    # Legacy frozen reconciliation/STOP retirement uses the
+                    # existing PAPER owner producer. The exact two-field
+                    # receipt is eligible only with ALL pristine journal vetoes.
+                    if reason in (
+                        "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                        "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                    ):
+                        pass
+                    elif not (phase == "WAITING_BREAKOUT"
+                              and reason == "ROBOT_STOPPED before Wedge impulse"):
                         return False
                 elif pattern == "L-shape" and phase == "L_SHAPE_WAITING_RETEST":
                     if not candle_retirement and reason != "ROBOT_STOPPED before L-shape impulse":
