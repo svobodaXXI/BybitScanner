@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from robot_state_machine import (
-    ASCENDING_TRIANGLE_PATTERN, TRIANGLE_PATTERNS,
+    TRIANGLE_PATTERNS, triangle_pattern_directions,
     PHASE_EXPIRED_AT_APEX, resume_without_replay,
 )
 import robot_l_shape
@@ -123,7 +123,7 @@ def reconcile_restart(
                     ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
                     or ((l_shape or mirror) and robot_l_shape.frozen_terms(snapshot).direction != state.get("direction"))
                     or state.get("pattern") != pattern
-                    or (pattern == ASCENDING_TRIANGLE_PATTERN and state.get("direction") != "LONG")
+                    or (pattern in TRIANGLE_PATTERNS and state.get("direction") not in triangle_pattern_directions(pattern))
                     or (wedge and state.get("direction") !=
                         {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[pattern])):
                 raise RobotRestartError("Boundary pending entry ownership is unproven")

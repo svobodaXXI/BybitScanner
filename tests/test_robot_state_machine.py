@@ -578,13 +578,13 @@ class TriangleLifecycleTests(unittest.TestCase):
 
 
 class AscendingNativeTargetingTests(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, *, descending=False):
         from scanner_geometry_cursor import (
             build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
         )
         from robot_state_machine import initialize_triangle_from_m5
         from types import SimpleNamespace
-        candidate = _candidate("Ascending Triangle")
+        candidate = _candidate("Descending Triangle" if descending else "Ascending Triangle")
         candidate["timeframe"] = "5"
         snapshot = candidate["signal_snapshot"]
         source_ms = 1_800_000
@@ -602,6 +602,20 @@ class AscendingNativeTargetingTests(unittest.TestCase):
                                        {"index": 92, "price": 110.0}],
             }},
         )
+        if descending:
+            native.update(
+                geometry_family="descending_triangle",
+                upper_line={"slope": -1.0, "intercept": 200.0},
+                lower_line={"slope": 0.0, "intercept": 90.0},
+                apex={"index": 110.0, "price": 90.0, "valid_intersection": True},
+                pair_metrics={"anchor_sequence": {
+                    "family": "descending_triangle", "valid": True,
+                    "first_wave_single": True, "support": 90.0,
+                    "first_wave_height": 20.0,
+                    "first_wave_anchors": [{"index": 90, "price": 110.0},
+                                           {"index": 92, "price": 90.0}],
+                }},
+            )
         snapshot.update(scanner_source_timeframe="5",
                         scanner_source_candle_time_ms=source_ms, robot_handoff_ready=True)
         snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
@@ -646,6 +660,56 @@ class AscendingNativeTargetingTests(unittest.TestCase):
         with self.assertRaises(RobotStateMachineError):
             process_closed_candle(snapshot, record.robot_state,
                                   _candle(107, high=100, low=85, close=90))
+
+    def test_descending_native_identity_and_short_only_targeting(self):
+        from decimal import Decimal
+        from robot_state_machine import triangle_flow_bounds, triangle_pattern_directions
+        from terminal.market_data.passive_box_replay import triangle_recent_directions
+        candidate, record, now = self.fixture(descending=True)
+        state, snapshot = record.robot_state, record.signal_snapshot
+        self.assertEqual(state["pattern"], "Descending Triangle")
+        self.assertIsNone(state["direction"])
+        self.assertEqual(triangle_pattern_directions("Triangle Compression"), ("LONG", "SHORT"))
+        self.assertEqual(triangle_pattern_directions("MIRROR"), ())
+        self.assertEqual(triangle_recent_directions(record, decision_ms=now), ("SHORT",))
+        self.assertEqual(triangle_flow_bounds(record, now), (Decimal("90.0"), Decimal("99.0")))
+        self.assertEqual(triangle_recent_directions(record, decision_ms=now-1), ())
+        self.assertEqual(triangle_recent_directions(record, decision_ms=now+45*60_000), ())
+        state, event = process_closed_candle(snapshot, state,
+                    _candle(105, high=105, low=98, close=104))
+        self.assertEqual(event, EVENT_NO_TRANSITION)
+        self.assertIsNone(state["direction"])
+        state, event = process_closed_candle(snapshot, state,
+                    _candle(106, high=95, low=88, close=89))
+        self.assertEqual(event, EVENT_BREAKOUT)
+        self.assertEqual(state["direction"], "SHORT")
+        record.robot_state = dict(state, direction="LONG", breakout_close=110)
+        self.assertEqual(triangle_recent_directions(record, decision_ms=now+120_000), ())
+        with self.assertRaises(RobotStateMachineError):
+            process_closed_candle(snapshot, record.robot_state,
+                                  _candle(107, high=115, low=100, close=110))
+
+    def test_descending_rejects_relabel_invalid_support_and_wave(self):
+        from robot_state_machine import initialize_triangle_from_m5
+        from scanner_geometry_cursor import project_frozen_geometry_to_robot_1m
+        for key in ("family", "height", "support", "upper", "projection"):
+            candidate, _, _ = self.fixture(descending=True)
+            snapshot = candidate["signal_snapshot"]
+            native = snapshot["geometry"]
+            seq = native["pair_metrics"]["anchor_sequence"]
+            if key == "family":
+                native["geometry_family"] = "ascending_triangle"
+            elif key == "height":
+                seq["first_wave_height"] = 21
+            elif key == "support":
+                seq["support"] = 91
+            elif key == "upper":
+                native["upper_line"]["slope"] = .1
+            snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(native, source_timeframe="5")
+            if key == "projection":
+                snapshot["robot_geometry"]["lower_line"]["intercept"] += 1
+            with self.subTest(key=key), self.assertRaises(RobotStateMachineError):
+                initialize_triangle_from_m5(candidate)
 
     def test_no_relabel_or_invented_wave_or_projection(self):
         from robot_state_machine import initialize_triangle_from_m5
