@@ -373,6 +373,9 @@ def format_signal(
         # A wedge's own slope, not the (possibly not-yet-happened) breakout
         # direction: fixed for the pattern and never changes after breakout.
         arrow = WEDGE_GEOMETRY_ARROWS[pattern]
+    elif pattern in ("Ascending Triangle", "Descending Triangle"):
+        # The pattern has one permitted targeting side, not a confirmed entry.
+        arrow = "↑" if pattern == "Ascending Triangle" else "↓"
     else:
         confirmation = result.get("confirmation") or {}
         arrow = DIRECTION_ARROWS.get(confirmation.get("direction"), "")
