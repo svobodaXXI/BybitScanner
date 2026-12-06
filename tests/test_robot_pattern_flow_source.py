@@ -325,18 +325,51 @@ class NativeEntryPassPriorityTests(unittest.TestCase):
         record, detached, _, recent, window, now = L200WindowTests().recent_fixture()
         self.assertTrue(2000 <= now % 60000 <= 45000)
         ctx = SimpleNamespace(symbol=record.symbol.value)
-        legacy_contexts = Mock(return_value=())
+        # A second existing candidate really has both closed-M1 windows,
+        # so the old legacy-first scheduler would consume the REST pass.
+        closed = now // 60000 * 60000
+        tape, legacy_recent, previous, current = PatternFlowSourceTests.source(close_ms=closed)
+        tape["symbol"] = "ETHUSDT"
+        for row in legacy_recent["result"]["list"]:
+            row["symbol"] = "ETHUSDT"
+        for payload in (legacy_recent, previous, current):
+            payload["time"] = now - 100
+        for payload in (previous, current):
+            payload["result"]["symbol"] = "ETHUSDT"
+        self.assertIsNotNone(certified_snapshot(
+            tape, legacy_recent, previous, current, closed_at_ms=closed, decision_ms=now))
+        legacy = SimpleNamespace(
+            candidate_id="legacy-ready", state_revision=1,
+            symbol=SimpleNamespace(value="ETHUSDT"), status="APPROVED",
+            signal_snapshot={"pattern": "Falling Wedge"},
+            robot_state={"phase": "RETEST_DETECTED", "direction": "LONG"},
+        )
+        legacy_ctx = SimpleNamespace(
+            symbol="ETHUSDT", trades_subscription_state="SUBSCRIBED",
+            trade_bootstrap_complete=True,
+            impulse_observation=SimpleNamespace(snapshot=lambda: tape),
+        )
+        legacy_contexts = Mock(return_value=(legacy_ctx,))
         hub = SimpleNamespace(
             list_contexts=legacy_contexts,
             private_passive_wedge_snapshot=lambda context: detached,
         )
         rest = Mock()
         rest.verify = True
-        rest.get.return_value = SimpleNamespace(
-            status_code=200, raise_for_status=lambda: None, json=lambda: recent)
+        def respond(url, *, params, **kwargs):
+            if params["symbol"] == record.symbol.value:
+                self.assertTrue(url.endswith("/recent-trade"))
+                payload = recent
+            elif url.endswith("/recent-trade"):
+                payload = legacy_recent
+            else:
+                payload = previous if params["start"] == closed - 120000 else current
+            return SimpleNamespace(
+                status_code=200, raise_for_status=lambda: None, json=lambda: payload)
+        rest.get.side_effect = respond
         observer = PatternFlowObserver(
             hub, rest, Path("unused"), clock_ms=lambda: now,
-            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"),
+            get_candidates=lambda: (legacy, record), box_capture_path=Path("unused-box.json"),
         )
         callback = Mock(return_value=False)
         observer.bind_box_entry_callback(callback)
@@ -360,10 +393,12 @@ class NativeEntryPassPriorityTests(unittest.TestCase):
                 callback.reset_mock()
                 rest.get.reset_mock()
                 with patch.object(observer, "recent_once", return_value=False) as no_native:
-                    observer.once(include_recent=True)
+                    self.assertEqual(observer.once(include_recent=True), 1)
                 no_native.assert_called_once_with()
                 legacy_contexts.assert_called_once_with()
-                rest.get.assert_not_called()
+                self.assertEqual(rest.get.call_count, 3)
+                self.assertTrue(all(call.kwargs["params"]["symbol"] == "ETHUSDT"
+                                    for call in rest.get.call_args_list))
                 callback.assert_not_called()
         finally:
             observer.close()
