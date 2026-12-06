@@ -535,3 +535,148 @@ def preview_archived_box_impulse_terms(
         return {**result, "status": "ARCHIVE_RR_REJECTED"}
     except (RobotProtectionError, KeyError, TypeError, ValueError, ArithmeticError):
         return result
+
+
+def replay_first_archived_box_impulse(
+    *, trade_path: Path, trade_sha256: str, book_path: Path, book_sha256: str,
+    symbol: str, direction: str, known_after_ms: int, end_exclusive_ms: int,
+    p1, p4, frozen_snapshot, normalized_quantity, remaining_loss_budget_usdt,
+    initial_balance, simulation_run_id: str,
+) -> dict[str, object]:
+    """One conditional first-attempt replay on the existing VirtualExchange.
+
+    Select the earliest economic match without choosing by subsequent PnL.
+    Replay only subsequent pinned events, not M1 extremes or the decision
+    quote itself. No historical Admission/latency/queue/size proof is implied.
+    No retry, cancellation or partial-fill assumptions beyond the existing
+    full-size venue model; one explicit fee rate is required for this model.
+    """
+    from decimal import Decimal
+    from heapq import merge
+    from itertools import groupby
+    from research.simulator_v2.taker_flow_archive import pinned_taker_window
+    from research.simulator_v2.virtual_account import VirtualAccount
+    from research.simulator_v2.virtual_exchange import (
+        VirtualExchange, LimitRequest, ProtectedLimitRequest,
+    )
+
+    account = VirtualAccount(simulation_run_id=simulation_run_id, symbol=symbol,
+                             initial_balance=initial_balance)
+    inputs = frozen_snapshot["inputs"]
+    rates = tuple(Decimal(inputs[k]) for k in (
+        "entry_fee_rate", "target_fee_rate", "stop_fee_rate",
+    ))
+    if (any(not rate.is_finite() or not 0 <= rate < 1 for rate in rates)
+            or len(set(rates)) != 1):
+        raise ValueError("one explicit equal frozen fee rate required for this replay")
+    sweep = sweep_pinned_box_impulse(
+        trade_path=trade_path, trade_sha256=trade_sha256,
+        book_path=book_path, book_sha256=book_sha256, symbol=symbol,
+        direction=direction, known_after_ms=known_after_ms,
+        end_exclusive_ms=end_exclusive_ms, p1=p1, p4=p4,
+        frozen_snapshot=frozen_snapshot, normalized_quantity=normalized_quantity,
+        remaining_loss_budget_usdt=remaining_loss_budget_usdt,
+    )
+    cut = sweep["conditional_economics"]["first_terms_match"]
+    result = {
+        "namespace": "SIMULATION",
+        "execution_model": "CONDITIONAL_FULL_SIZE_HISTORICAL_L2_BRACKET",
+        "sweep": sweep,
+        "trading_authorized": False,
+        "live_entry_evidence": False,
+        "historical_admission_proven": False,
+        "actual_fill_proven": False,
+        "closed_net_pnl_usdt": None,
+        "virtual_fills": [],
+    }
+    if cut is None:
+        return {**result, "status": "NO_SAMPLED_CONDITIONAL_TERMS_MATCH"}
+
+    terms = cut["conditional_economics"]
+    decision = cut["end_exclusive_ms"]
+    entry = Decimal(terms["entry"])
+    venue = VirtualExchange(account=account, execution_mode="HISTORICAL_L2",
+                            taker_fee_rate=rates[0], maker_fee_rate=rates[0])
+    request = ProtectedLimitRequest(
+        LimitRequest("box_impulse_first", "BUY" if direction == "LONG" else "SELL",
+                     normalized_quantity, entry),
+        Decimal(terms["stop"]), Decimal(terms["take"]),
+    )
+    tape = pinned_taker_window(
+        trade_path, symbol=symbol, sha256=trade_sha256,
+        start_ms=decision, end_ms=end_exclusive_ms,
+    )
+    stream = iter_pinned_orderbook(
+        book_path, symbol=symbol, depth=200, sha256=book_sha256,
+        start_ms=known_after_ms, end_exclusive_ms=end_exclusive_ms,
+    )
+    status = "VIRTUAL_PENDING_AT_WINDOW_END"
+    failure = None
+    try:
+        # Keep the last original book strictly before submission, and
+        # replay the remainder using the same validated archive iterator.
+        prior = None
+        first = next(stream, None)
+        while first is not None and first.available_at_ms < decision:
+            prior, first = first, next(stream, None)
+        if (prior is None or prior.available_at_ms != cut["quote_available_at_ms"]
+                or (prior.best_ask[0] if direction == "LONG"
+                    else prior.best_bid[0]) != entry):
+            return {**result, "status": "ARCHIVE_DECISION_QUOTE_UNPROVEN"}
+        venue.on_historical_book(prior)
+        venue.submit_protected_limit(request, submitted_at_ms=decision)
+        from itertools import chain
+        books = chain(() if first is None else (first,), stream)
+        events = merge(
+            ((b.available_at_ms, "BOOK", b) for b in books),
+            ((p.event_ms, "TRADE", p) for p in tape),
+            key=lambda row: row[0],
+        )
+        for stamp, group in groupby(events, key=lambda row: row[0]):
+            book_group, print_group = [], []
+            for _, kind, item in group:
+                (book_group if kind == "BOOK" else print_group).append(item)
+                if len(book_group) + len(print_group) > 4000:
+                    raise ValueError("historical execution group budget exceeded")
+            try:
+                if book_group and print_group:
+                    venue.on_historical_same_ms_inert_bucket(
+                        books=tuple(book_group), trades=tuple(print_group))
+                elif book_group:
+                    for book in book_group:
+                        venue.on_historical_book(book)
+                else:
+                    venue.on_historical_trade_batch(tuple(print_group))
+            except ValueError as exc:
+                status, failure = "VIRTUAL_EXECUTION_UNPROVEN", str(exc)
+                break
+            if account.fills and venue.active_protection is None:
+                # Single first-attempt bracket; no selection of a later
+                # profitable signal or reuse of the old source after STOP.
+                status = "VIRTUAL_CLOSED_CONDITIONAL"
+                break
+        if status == "VIRTUAL_PENDING_AT_WINDOW_END":
+            if venue.l2_stop_pending:
+                status = "VIRTUAL_STOP_UNSETTLED"
+            elif venue.active_protection is not None:
+                status = "VIRTUAL_OPEN_AT_WINDOW_END"
+        result["virtual_fills"] = [
+            {"time_ms": f.virtual_time_ms, "side": f.side,
+             "quantity": str(f.quantity), "price": str(f.price), "fee": str(f.fee)}
+            for f in account.fills
+        ]
+        if status == "VIRTUAL_CLOSED_CONDITIONAL":
+            projection = account.snapshot(as_of_ms=account.fills[-1].virtual_time_ms)
+            if projection.position_quantity != 0:
+                raise RuntimeError("closed virtual bracket retained exposure")
+            result["closed_net_pnl_usdt"] = str(projection.realized_net_pnl)
+            result["loss_cap_exceeded"] = (
+                max(Decimal(0), -projection.realized_net_pnl)
+                > Decimal(terms["loss_cap_usdt"])
+            )
+            result["exit_reason"] = venue.events[-1].kind
+        return {**result, "status": status, "decision_ms": decision,
+                "execution_error": failure,
+                "unproven_entry_depth_count": venue.l2_unproven_entry_depth_count}
+    finally:
+        stream.close()
