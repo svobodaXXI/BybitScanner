@@ -403,6 +403,100 @@ class NativeEntryPassPriorityTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_open_wedge_management_and_native_entry_share_consecutive_passes(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+        from terminal.market_data.passive_box_replay import join_box_recent_prints
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        first = fixture.recent_fixture(day_offset=-8000)
+        second = fixture.recent_fixture()
+        record, detached, cursor, recent, window, now = first
+        self.assertIsNotNone(join_box_recent_prints(
+            record, detached, cursor, recent, window=window, decision_ms=now))
+        closed = now // 60000 * 60000
+        self.assertTrue(2000 <= now - closed <= 37000)
+        self.assertEqual(second[-1], now + 8000)
+        tape, legacy_recent, previous, current = PatternFlowSourceTests.fading_source()
+        self.assertEqual(closed, PatternFlowSourceTests.CLOSE)
+        tape["symbol"] = "ETHUSDT"
+        for row in legacy_recent["result"]["list"]:
+            row["symbol"] = "ETHUSDT"
+        for payload in (legacy_recent, previous, current):
+            payload["time"] = now - 100
+        for payload in (previous, current):
+            payload["result"]["symbol"] = "ETHUSDT"
+        self.assertIsNone(certified_snapshot(
+            tape, legacy_recent, previous, current, closed_at_ms=closed, decision_ms=now))
+        self.assertIsNotNone(certified_snapshot(
+            tape, legacy_recent, previous, current, closed_at_ms=closed, decision_ms=now,
+            source_only=True))
+        opened = SimpleNamespace(candidate_id="open-wedge", state_revision=3,
+            symbol=SimpleNamespace(value="ETHUSDT"), status="OPEN",
+            signal_snapshot={"pattern": "Falling Wedge"},
+            robot_state={"phase": "OPEN", "pattern": "Falling Wedge", "direction": "LONG"})
+        context = SimpleNamespace(symbol="ETHUSDT", trades_subscription_state="SUBSCRIBED",
+            trade_bootstrap_complete=True, impulse_observation=SimpleNamespace(snapshot=lambda: tape))
+        active, clock = [first], [now]
+        native_ctx = SimpleNamespace(symbol=record.symbol.value)
+        hub = SimpleNamespace(list_contexts=lambda: (context,),
+            private_passive_wedge_snapshot=lambda _: active[0][1])
+        rest = Mock()
+        rest.verify = True
+        def respond(url, *, params, **kwargs):
+            if params["symbol"] == record.symbol.value:
+                self.assertTrue(url.endswith("/recent-trade"))
+                payload = active[0][3]
+            elif url.endswith("/recent-trade"):
+                payload = legacy_recent
+            else:
+                payload = previous if params["start"] == closed - 120000 else current
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: payload)
+        rest.get.side_effect = respond
+        observer = PatternFlowObserver(hub, rest, Path("unused"), clock_ms=lambda: clock[0],
+            get_candidates=lambda: (active[0][0], opened), box_capture_path=Path("unused-box.json"))
+        callback = Mock(return_value=False)
+        observer.bind_box_entry_callback(callback)
+        try:
+            with patch.object(observer, "_sync_flow_probe", side_effect=lambda _: (active[0][0], 2, native_ctx)), patch(
+                    "terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                    side_effect=lambda *a, **k: ((active[0][0], 2),)):
+                self.assertEqual(observer.once(include_recent=True), 1)
+                callback.assert_not_called()
+                self.assertEqual(rest.get.call_count, 3)
+                self.assertTrue(all(call.kwargs["params"]["symbol"] == "ETHUSDT"
+                                    for call in rest.get.call_args_list))
+                receipt = observer.get(opened)
+                self.assertIsNotNone(receipt)
+                self.assertTrue(receipt.source_complete)
+                self.assertEqual(receipt.direction, "LONG")
+                self.assertEqual(receipt.state_revision, opened.state_revision)
+                self.assertEqual(receipt.closed_at_ms, closed)
+                self.assertFalse(receipt.transition.buy_wave_accelerating)
+                # A new exact native window/host eight seconds later must not
+                # lose its REST opportunity to the already attempted OPEN host.
+                active[0] = second
+                second[0].candidate_id = "next-native-box"
+                clock[0] = second[-1]
+                rest.get.reset_mock()
+                self.assertEqual(observer.once(include_recent=True), 0)
+                callback.assert_called_once_with(second[0], 2)
+                rest.get.assert_called_once()
+                self.assertTrue(rest.get.call_args.args[0].endswith("/recent-trade"))
+                self.assertEqual(rest.get.call_args.kwargs["params"]["symbol"], record.symbol.value)
+                self.assertIsNotNone(observer.get_box_recent(second[0]))
+                self.assertIs(observer.get(opened), receipt)
+                tape["generation"] += 1
+                self.assertIsNone(observer.get(opened))
+                tape["generation"] -= 1
+                clock[0] = closed + 120001
+                self.assertIsNone(observer.get(opened))
+        finally:
+            observer.close()
+
     def test_failed_native_rest_still_consumes_one_pass_budget(self):
         from pathlib import Path
         from types import SimpleNamespace

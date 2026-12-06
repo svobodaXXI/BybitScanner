@@ -2327,9 +2327,9 @@ class PatternFlowObserver:
     def once(self, *, include_recent: bool = False) -> int:
         """One bounded observer pass; return legacy certification count.
 
-        The live loop gives selected native entry receipts first use of the
-        existing recent-trade budget. Explicit legacy-only callers retain
-        the original closed-M1 certification interface.
+        A due OPEN Wedge management certificate gets one existing closed-M1
+        opportunity before native entry. Otherwise the native entry uses the
+        existing recent-trade budget first. Legacy-only callers are unchanged.
         """
         previous_request = self._last_recent_request_ms
         now = self._clock()
@@ -2380,6 +2380,18 @@ class PatternFlowObserver:
             self._boundary_selected is not None
             or (selected_box is not None and self._box_entry_callback is not None)
         )
+        if native_attempt and legacy_window:
+            # Existing OPEN Wedge FADING serves actual position management,
+            # not another entry. Give an unattempted management host the
+            # existing closed-M1 pass before competing native entry. The
+            # original per-host/revision/window attempt fence remains binding.
+            management = tuple(record for record in candidates
+                if _open_wedge_flow_scope(record)
+                and (record.candidate_id, record.state_revision, closed) not in self._attempted)
+            if management:
+                count = self._certify_closed_window(management, closed, selected_box)
+                if previous_request != self._last_recent_request_ms:
+                    return count
         if native_attempt:
             # The native 20s certificate expires much sooner than a legacy
             # closed-M1 observation. Even an unsuccessful native REST read
@@ -2392,6 +2404,14 @@ class PatternFlowObserver:
             if include_recent and not native_attempt:
                 self.recent_once()
             return 0
+        count = self._certify_closed_window(candidates, closed, selected_box)
+        if (include_recent and not native_attempt
+                and previous_request == self._last_recent_request_ms):
+            self.recent_once()
+        return count
+
+    def _certify_closed_window(self, candidates, closed, selected_box) -> int:
+        """Existing bounded legacy certification; no independent REST loop."""
         list_contexts = getattr(
             self._hub, "list_flow_contexts", self._hub.list_contexts,
         )
@@ -2542,11 +2562,6 @@ class PatternFlowObserver:
                     type(error).__name__,
                 )
                 continue
-        if (include_recent and not native_attempt
-                and previous_request == self._last_recent_request_ms):
-            # Preserve the previous legacy-first behavior for capture-only
-            # evidence without a selected native entry callback.
-            self.recent_once()
         return 0
 
     def _run(self) -> None:
