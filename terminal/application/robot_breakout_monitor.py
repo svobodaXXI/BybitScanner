@@ -1971,6 +1971,11 @@ class RobotBreakoutMonitor:
             return False
         if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
             return self._advance_owned_box_impulse(record)
+        if ("entry_capital_stage" in record.robot_state
+                and (not self._box_impulse_paper_enabled or execution)):
+            # A staged native Box may not fall back to a legacy grid/market
+            # path after restart, configuration change or ambiguous state.
+            return False
         source = self._box_source(record, execution)
         catchup = execution.get("box_catchup")
         if (self._box_impulse_paper_enabled
@@ -1986,7 +1991,14 @@ class RobotBreakoutMonitor:
                     record, reason="ROBOT_STOPPED before Box impulse entry",
                 )
                 return True
+            if "entry_capital_stage" not in record.robot_state:
+                from terminal.application.robot_portfolio import stage_native_box_targeting
+                return stage_native_box_targeting(
+                    self._store(), self._account_id, record, now_ms=self._now_ms(),
+                ) is not None  # next receipt must bind the new revision
             return False
+        if "entry_capital_stage" in record.robot_state:
+            return False  # no marked candidate may enter the legacy path
         if (
             record.robot_state.get("mirror_parent_candidate_id") is not None
             and self._linked_mirror_parent(record) is None

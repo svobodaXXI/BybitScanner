@@ -76,6 +76,137 @@ class PortfolioTests(unittest.TestCase):
         _wedge(self.db.candidates, ref, symbol=symbol)
         return self.db.observe(ref, health=lambda: True)
 
+    def test_open_exposure_guard_serializes_limits_and_preserves_closes(self):
+        from terminal.application.execution_engine import ExecutionEngine
+        from terminal.domain.models import Quantity, Price, ExecutionId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.executor import PaperLimitExecutor, PaperMarketExecutor, PaperOpenExposureBlocked
+        from terminal.persistence.sqlite_store import ExecutionApplyResult
+
+        class BookProvider:
+            def get_book(self, symbol):
+                level = PriceLevel(Price(Decimal(1)), Quantity(Decimal(10000)))
+                return NormalizedOrderBook(symbol, (level,), (level,), BookHealth.READY, 20, 1)
+
+        provider = BookProvider()
+        engine = ExecutionEngine(self.store)
+        market = PaperMarketExecutor(provider, engine, 1000, clock_ms=lambda: 20)
+        limits = PaperLimitExecutor(engine, clock_ms=lambda: 20)
+
+        def trade(ref, symbol, side, qty):
+            return market.execute(trading_account_id=ACCOUNT, symbol=Symbol(symbol), side=side,
+                quantity=Quantity(Decimal(qty)), order_link_id=ref,
+                order_id=OrderId(ref), exec_id=ExecutionId(ref))
+        def match(ref, symbol, event):
+            order = self.store.get_paper_limit(ref, ACCOUNT)
+            return limits.execute(order=order, book=provider.get_book(Symbol(symbol)),
+                                  match_event_id=event)
+        def exposure():
+            return sum(p.engaged_notional.value for p in self.store.load_open_position_projections(ACCOUNT))
+
+        self.assertIs(trade("first", "AAAUSDT", OrderSide.BUY, "4500").apply_result,
+                      ExecutionApplyResult.APPLIED)
+        self.limit("l1", "BBBUSDT", "250")
+        self.limit("l2", "CCCUSDT", "250")
+        self.assertEqual(exposure(), Decimal(4500))
+        self.assertIs(match("l1", "BBBUSDT", "one").apply_result, ExecutionApplyResult.APPLIED)
+        self.assertEqual(exposure(), Decimal(4750))
+        self.assertIs(match("l2", "CCCUSDT", "two").apply_result,
+                      ExecutionApplyResult.PAPER_EXPOSURE_CAP)
+        self.assertEqual(self.store.get_paper_limit("l2", ACCOUNT).filled_quantity, 0)
+        self.assertEqual(exposure(), Decimal(4750))
+        with self.assertRaises(PaperOpenExposureBlocked):
+            trade("blocked", "DDDUSDT", OrderSide.SELL, "1")
+        self.assertEqual(exposure(), Decimal(4750))
+        self.assertIs(trade("close", "BBBUSDT", OrderSide.SELL, "250").apply_result,
+                      ExecutionApplyResult.APPLIED)
+        self.assertEqual(exposure(), Decimal(4500))
+        self.assertIs(match("l2", "CCCUSDT", "three").apply_result, ExecutionApplyResult.APPLIED)
+        self.assertEqual(exposure(), Decimal(4750))
+
+    def test_partial_parallel_fills_and_restart_share_exact_open_exposure(self):
+        from terminal.application.execution_engine import ExecutionEngine
+        from terminal.domain.models import Quantity, Price, ExecutionId
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+        from terminal.paper.executor import PaperLimitExecutor, PaperMarketExecutor
+        from terminal.persistence.sqlite_store import ExecutionApplyResult
+
+        class BookProvider:
+            def get_book(self, symbol):
+                level = PriceLevel(Price(Decimal(1)), Quantity(Decimal(10000)))
+                return NormalizedOrderBook(symbol, (level,), (level,), BookHealth.READY, 20, 1)
+
+        provider = BookProvider()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "paper.sqlite3"
+            with SQLiteStore.open(path) as store:
+                market = PaperMarketExecutor(provider, ExecutionEngine(store), 1000, clock_ms=lambda: 20)
+                self.assertIs(market.execute(trading_account_id=ACCOUNT, symbol=Symbol("BASEUSDT"),
+                    side=OrderSide.BUY, quantity=Quantity(Decimal(4500)), order_link_id="base",
+                    order_id=OrderId("base"), exec_id=ExecutionId("base")).apply_result,
+                    ExecutionApplyResult.APPLIED)
+                for i in range(2):
+                    ref = f"pending-{i}"
+                    store.create_paper_limit(client_action_id=ref, request_fingerprint=ref,
+                        order_id=OrderId(ref), order_link_id=ref, trading_account_id=ACCOUNT,
+                        symbol=Symbol(f"PART{i}USDT"), side=OrderSide.BUY, price=Decimal(1),
+                        quantity=Decimal(500), created_at_ms=21)
+            barrier = threading.Barrier(2)
+            def match(index):
+                with SQLiteStore.open(path) as store:
+                    order = store.get_paper_limit(f"pending-{index}", ACCOUNT)
+                    level = PriceLevel(Price(Decimal(1)), Quantity(Decimal(250)))
+                    book = NormalizedOrderBook(order.symbol, (level,), (level,), BookHealth.READY, 22, 1)
+                    executor = PaperLimitExecutor(ExecutionEngine(store), clock_ms=lambda: 22)
+                    barrier.wait(timeout=10)
+                    return executor.execute(order=order, book=book, match_event_id="parallel").apply_result
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(match, (0, 1)))
+            self.assertCountEqual(results, [ExecutionApplyResult.APPLIED, ExecutionApplyResult.PAPER_EXPOSURE_CAP])
+            with SQLiteStore.open(path) as store:
+                positions = store.load_open_position_projections(ACCOUNT)
+                self.assertEqual(sum(p.engaged_notional.value for p in positions), Decimal(4750))
+                orders = [store.get_paper_limit(f"pending-{i}", ACCOUNT) for i in range(2)]
+                self.assertCountEqual([o.filled_quantity for o in orders], [Decimal(250), Decimal(0)])
+                winner = next(o for o in orders if o.filled_quantity)
+                executor = PaperLimitExecutor(ExecutionEngine(store), clock_ms=lambda: 23)
+                denied = executor.execute(order=winner, book=provider.get_book(winner.symbol),
+                                          match_event_id="after-restart")
+                self.assertIs(denied.apply_result, ExecutionApplyResult.PAPER_EXPOSURE_CAP)
+                self.assertEqual(store.get_paper_limit(winner.order_id.value, ACCOUNT).filled_quantity, Decimal(250))
+                self.assertEqual(sum(p.engaged_notional.value for p in store.load_open_position_projections(ACCOUNT)), Decimal(4750))
+
+    def test_market_cap_rejection_is_durable_without_fill(self):
+        from terminal.api.models import ClientActionId, MarketCommandRequest, VolumeRequest, VolumeUnit, CommandResultStatus
+        from terminal.domain.models import Quantity, OrderId, ExecutionId
+        from terminal.domain.states import CommandState
+        from tests.test_terminal_paper_runtime import _runtime
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = _runtime(Path(directory) / "paper.sqlite3")
+            try:
+                # The actual PAPER executor, not a forged projection.
+                market = runtime._market_executor
+                market.execute(trading_account_id=ACCOUNT, symbol=Symbol("ETHUSDT"),
+                    side=OrderSide.BUY, quantity=Quantity(Decimal("0.073")),
+                    order_link_id="cap-seed", order_id=OrderId("cap-seed"),
+                    exec_id=ExecutionId("cap-seed"))
+                before = runtime.store.load_executions()
+                result = runtime.api.market(MarketCommandRequest(
+                    ClientActionId("cap-blocked"), "BTCUSDT", OrderSide.BUY,
+                    VolumeRequest(VolumeUnit.USDT, Decimal("321")),
+                    Decimal("64250"), "Percent", Decimal("0.5")))
+                self.assertIsNot(result.status, CommandResultStatus.COMPLETED)
+                self.assertIsNotNone(result.command_id)
+                from terminal.domain.models import CommandId
+                command = runtime.store.get_command(CommandId(result.command_id))
+                self.assertIs(command.current_state, CommandState.REJECTED)
+                self.assertIsNone(command.exchange_order_id)
+                self.assertEqual(runtime.store.load_executions(), before)
+                self.assertEqual(runtime.store.load_unfinished_commands(), ())
+            finally:
+                runtime.close()
+
     def test_boundary_zero_18_19_20_and_audited_allow(self):
         for count in (0, 18, 19, 20):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
@@ -140,7 +271,7 @@ class PortfolioTests(unittest.TestCase):
                 robot_state={**first.robot_state,
                              "execution": {"limit_order_id": order.order_id.value}},
                 expected_revision=first.state_revision, updated_at_ms=11)
-            self.assertFalse(allows(second))
+            self.assertTrue(allows(second))  # pending ownership elsewhere does not consume exposure
 
         with self.assertRaisesRegex(RuntimeError, "abort entry"):
             with self.store.robot_admission_transaction():
@@ -153,7 +284,7 @@ class PortfolioTests(unittest.TestCase):
             commit_first()
         self.assertEqual(self.facts()["occupied_ro"], 19)
         with self.store.robot_admission_transaction():
-            self.assertFalse(allows(second))
+            self.assertTrue(allows(second))
         # A foreign working order is not erased by a targeting marker.
         self.limit("foreign", "SECONDUSDT")
         facts = self.facts()
@@ -164,6 +295,95 @@ class PortfolioTests(unittest.TestCase):
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
 
+    def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
+        from types import SimpleNamespace
+        from terminal.application.robot_portfolio import stage_native_box_targeting
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from tests.test_sustained_absorption import L200WindowTests
+        from tests.test_terminal_paper_runtime import MutableBookProvider, _instrument, _set_admission
+
+        original, source, receipt, book, now = L200WindowTests().impulse_entry_fixture()
+        instrument = replace(_instrument(), tick_size=Decimal("0.01"),
+                             quantity_step=Decimal("0.1"), min_order_quantity=Decimal("0.1"))
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        # The entire synthetic flow window must follow staging. Do not
+        # re-label a pre-stage receipt as current by revision alone.
+        clock = [receipt.start_ms - 1]
+        self.assertGreaterEqual(clock[0], original.approved_at_ms)
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
+                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+            runtime = PaperRuntime(
+                Path(directory) / "paper.sqlite3", book_provider=MutableBookProvider(original.symbol.value, book),
+                instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                box_impulse_paper_enabled=True,
+            )
+            try:
+                _set_admission(runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+                store = runtime.store
+                saved, _ = store.save_box_plan_only(snapshot=source.signal_snapshot, created_at_ms=3001)
+                record, _ = store.handoff_box_plan_to_robot(
+                    saved.candidate_id, symbol=saved.symbol,
+                    expected_snapshot_sha256=saved.snapshot_sha256,
+                    approved_at_ms=original.approved_at_ms)
+                def other(i):
+                    return store.create_robot_candidate(
+                        candidate_id=f"other-{i}", trading_account_id=ACCOUNT,
+                        symbol=Symbol(f"OTHER{i}USDT"), status="APPROVED",
+                        signal_snapshot={"i": i}, approved_at_ms=1, updated_at_ms=1)[0]
+                for i in range(18):
+                    other(i)
+                self.assertEqual(collect_portfolio_facts(store, ACCOUNT, auto_decisions=())["occupied_ro"], 19)
+                monitor = runtime._robot_breakout_monitor
+                self.assertTrue(monitor._advance_box_entry_ready(record))
+                staged = store.get_robot_candidate(record.candidate_id)
+                self.assertEqual(staged.state_revision, record.state_revision + 1)
+                self.assertEqual(staged.snapshot_sha256, record.snapshot_sha256)
+                portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
+                self.assertTrue(portfolio["available"], portfolio.get("data_error"))
+                self.assertEqual(portfolio["occupied_ro"], 18)
+                self.assertIn(record.symbol.value, portfolio["owned_symbols"])
+                self.assertIn(staged.candidate_id, {r["candidate_id"] for r in portfolio["targeting_ideas"]})
+                self.assertIsNone(stage_native_box_targeting(store, ACCOUNT, staged, now_ms=now))
+                with patch.object(monitor, "_box_impulse_paper_enabled", False):
+                    self.assertFalse(monitor._advance_box_entry_ready(staged))
+                self.assertEqual(store.get_robot_candidate(staged.candidate_id), staged)
+                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
+
+                clock[0] = now
+                self.assertLess(staged.updated_at_ms, receipt.start_ms)
+                epoch = store.get_robot_runtime_state(ACCOUNT).version
+                runtime._box_impulse_observer = SimpleNamespace(get_pinned_box_recent=lambda _: receipt)
+                runtime._box_impulse_coverage_ready = lambda _: True
+                runtime._box_impulse_source_current = lambda _: True
+                runtime._autopilot_protection_health = lambda: True
+                # Old revision must fail even with headroom.
+                self.assertIsNone(runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000)))
+                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
+                receipt = replace(receipt, absorption=replace(
+                    receipt.absorption, state_revision=staged.state_revision))
+                other(18)
+                # The 19 unexecuted campaigns no longer block a valid owned
+                # LIMIT. Its actual fill still faces the atomic exposure gate.
+                committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
+                self.assertIsNotNone(committed)
+                self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
+                self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)
+                portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
+                self.assertTrue(portfolio["available"], portfolio.get("data_error"))
+                self.assertEqual(portfolio["occupied_ro"], 20)
+                self.assertEqual(Decimal(portfolio["open_exposure_usdt"]), 0)
+                self.assertGreater(Decimal(portfolio["working_limit_remaining_notional_usdt"]), 0)
+                self.assertNotIn(staged.candidate_id, {r["candidate_id"] for r in portfolio.get("targeting_ideas", ())})
+            finally:
+                runtime.close()
+
+    @patch.dict("os.environ", {"BYBITSCANNER_MIRROR_RETEST_ROBOT": "1"})
     def test_linked_box_shares_only_a_funded_wedge_reservation(self):
         from terminal.application.robot_autopilot import evaluate_auto_admission
         from terminal.application.robot_autopilot_shadow import _Candidate, _fresh_facts
@@ -172,7 +392,7 @@ class PortfolioTests(unittest.TestCase):
         for deferred, other_ro, expected in (
                 (False, 18, "ELIGIBLE"),
                 (True, 18, "ELIGIBLE"),
-                (True, 19, "PORTFOLIO_AGGREGATE_CAP")):
+                (True, 19, "ELIGIBLE")):
             with self.subTest(deferred=deferred, other_ro=other_ro), tempfile.TemporaryDirectory() as directory:
                 db = _Db(Path(directory), autopilot="PAPER_AUTO")
                 store = db.store
@@ -226,6 +446,7 @@ class PortfolioTests(unittest.TestCase):
                         self.assertEqual(facts.portfolio_facts["occupied_ro"],
                                          other_ro + (0 if deferred else 1))
                         self.assertEqual(facts.portfolio_facts["new_reserve_ro"], int(deferred))
+                        self.assertEqual(Decimal(facts.portfolio_facts["open_exposure_usdt"]), 0)
                         result = evaluate_auto_admission(facts)
                         self.assertEqual(result.reason_code, expected)
                         self.assertEqual(result.outcome,

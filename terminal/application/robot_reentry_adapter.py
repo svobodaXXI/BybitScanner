@@ -312,7 +312,8 @@ def read_reserved_native_stop_retry(
     try:
         if (account.value != "paper" or record.trading_account_id != account
                 or record.status != "APPROVED"
-                or record.signal_snapshot.get("pattern") not in ("L-shape", "Falling Wedge", "Rising Wedge", "MIRROR")
+                or record.signal_snapshot.get("pattern") not in (
+                    "L-shape", "Falling Wedge", "Rising Wedge", "MIRROR", "IKIGAI_BOX")
                 or store.get_robot_candidate(record.candidate_id) != record
                 or any(type(stamp) is not int for stamp in (
                     flow_start_ms, flow_end_ms, now_ms, record.approved_at_ms, record.updated_at_ms))):
@@ -440,11 +441,13 @@ def _campaign_proposal_from_proven_entry(
            ORDER BY created_at_ms DESC""",
         (account.value, symbol.value, evidence.direction),
     ).fetchall()
-    # A reservation alone is not an executed trade. Only a strictly pristine
-    # symbol with terminal, never-submitted initial reservations can start a
-    # fresh thesis without consuming a STOP retry. Preserve every old row.
+    # A reservation is not an executed trade. A fresh independent thesis
+    # requires proof of ALL prior initial-only retirements: never-submitted
+    # or exact cancelled zero-fill orders with fully explained symbol history.
+    # Preserve every old row; never bypass the actual STOP retry budget.
     if matches and store.prove_never_submitted_initial_reservations(
         account, symbol, confirmed_at_ms=evidence.confirmed_at_ms, now_ms=now_ms,
+        allow_proven_cancelled=True,
     ):
         matches = []
     # Only the latest campaign is eligible. Older campaigns can exist after

@@ -109,6 +109,19 @@ class BoxImpulseLimitIntent:
     maximum_allowed_loss: Decimal
 
 
+def _box_impulse_stop_not_crossed(direction: str, book, stop: Decimal) -> bool:
+    """Same executable exit-side STOP boundary at intent and owned LIMIT match."""
+    if not stop.is_finite() or stop <= 0:
+        return False
+    if direction == "LONG":
+        quote = book.bids[0].price.value
+        return quote.is_finite() and quote > stop
+    if direction == "SHORT":
+        quote = book.asks[0].price.value
+        return quote.is_finite() and 0 < quote < stop
+    return False
+
+
 def build_box_impulse_limit_intent(
     record: RobotCandidateRecord, source: RobotCandidateRecord,
     receipt, book, *, quantity: Decimal, qty_step: Decimal,
@@ -216,6 +229,8 @@ def build_box_impulse_limit_intent(
         stop = robot_protection.box_stop_for_actual_entry(
             source.signal_snapshot, average_entry=price,
         )
+        if not _box_impulse_stop_not_crossed(direction, book, stop):
+            return None
         rr = robot_protection.box_actual_fill_net_rr(
             source.signal_snapshot, average_entry=price, stop=stop,
         )
@@ -263,17 +278,15 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
 
     The legacy loss collector only bounds pending Box orders. An unowned
     or non-Box working LIMIT cannot be silently omitted from its commitments.
-    The existing candidate reservation already occupies one RO; do not charge
-    a second RO for its one smaller order.
+    Existing candidate reservations establish identity, not executed exposure.
+    Retain the loss commitment checks; actual exposure is fenced on fill.
     """
     from mirror_retest_sidecar import read_account_facts
     from retest_account_risk import DECISION_OK, account_risk_limit
-    from terminal.application.robot_portfolio import collect_portfolio_facts
+    from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
-    portfolio = collect_portfolio_facts(store, account)
-    if (portfolio.get("available") is not True
-            or type(portfolio.get("occupied_ro")) is not int
-            or not 0 <= portfolio["occupied_ro"] <= portfolio["cap_ro"]):
+    portfolio = collect_portfolio_facts(store, account, auto_decisions=())
+    if not paper_open_exposure_ready(portfolio):
         return None
     active = store.load_active_paper_limits_for_account(account)
     if active:
@@ -299,7 +312,7 @@ def commit_box_impulse_entry(
     get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
     max_book_age_ms: int,
 ) -> RobotCandidateRecord | None:
-    """Atomic owner-side first-entry primitive, not a production activation.
+    """Atomic owner-side standalone Box entry, including already admitted STOP retries.
 
     Caller must select the approved standalone mode and arm protection first.
     Callbacks read only already-available in-process facts; no network IO.
@@ -348,7 +361,11 @@ def commit_box_impulse_entry(
                        store.load_unresolved_paper_protection_obligations(account))):
             return None
         attempt = store.get_robot_reentry_attempt_index(account, candidate_id)
-        if attempt not in (None, 1):
+        if attempt not in (None, 1, 2, 3):
+            return None
+        retry = attempt in (2, 3)
+        if retry and (position is None or position.sync_state != "synced"
+                      or not store.prove_approved_candidate_never_traded(record)):
             return None
         if coverage_ready(record.symbol.value) is not True:
             return None
@@ -372,6 +389,14 @@ def commit_box_impulse_entry(
                                      instrument.max_order_quantity), instrument.quantity_step)
         if quantity < instrument.min_order_quantity:
             return None
+        if "entry_capital_stage" in record.robot_state:
+            from terminal.application.robot_portfolio import entry_capital_available
+            # Same serialized transaction as the first real owned LIMIT.
+            # No headroom, no commitment; a lost pristine proof is not ALLOW.
+            if not entry_capital_available(
+                    store, account, candidate_id=candidate_id,
+                    expected_revision=record.state_revision):
+                return None
         receipt, book = get_receipt(record), get_book(record.symbol.value)
         intent = build_box_impulse_limit_intent(
             record, source, receipt, book, quantity=quantity, qty_step=instrument.quantity_step,
@@ -388,6 +413,16 @@ def commit_box_impulse_entry(
             return None
         if clock_ms() > intent.expires_at_ms:
             return None
+        if retry:
+            from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
+            # The frozen source plan's attempt=1 is its immutable schema,
+            # not the logical campaign attempt. Never reopen the old source
+            # or reserve another attempt here. Require fresh flow after the
+            # new plan's actual confirmation, Admission and reservation.
+            if (reserved is None or read_reserved_native_stop_retry(
+                    store, account, record=record, flow_start_ms=receipt.start_ms,
+                    flow_end_ms=receipt.end_ms, now_ms=clock_ms()) != reserved):
+                return None
         # Existing FLAT journal baseline, single real ENTRY identity and
         # candidate intent share the very same BEGIN IMMEDIATE. No synthetic
         # slots. An exception rolls back all three, including the risk record.
@@ -472,7 +507,7 @@ def box_impulse_entry_window_valid(record, order, *, ready_version, event_ms, no
 
 
 def box_impulse_event_price_valid(record, book):
-    """Keep actual executable price inside the frozen envelope, even on a gap."""
+    """Require the frozen entry envelope and the durable reserved STOP on this book."""
     from terminal.market_data.models import BookHealth, NormalizedOrderBook
     try:
         plan = record.signal_snapshot["plan"]
@@ -482,6 +517,12 @@ def box_impulse_event_price_valid(record, book):
         if (not isinstance(book, NormalizedOrderBook) or book.health is not BookHealth.READY
                 or book.symbol != record.symbol or not book.bids or not book.asks
                 or book.bids[0].price.value >= book.asks[0].price.value):
+            return False
+        # The post-fill Box lifecycle retains this reserved STOP as its
+        # minimum protection (never widens it on price improvement).
+        intent = record.robot_state["execution"]["box_impulse_intent"]
+        stop = _decimal(intent["stop_price"], "reserved impulse STOP")
+        if not _box_impulse_stop_not_crossed(direction, book, stop):
             return False
         if direction == "LONG":
             return p4 < book.asks[0].price.value <= p1

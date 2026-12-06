@@ -15,7 +15,7 @@ import {
   positionPnlPercentFromEntryNotional,
 } from "../marketData/positionPnl";
 import { baseAssetFromSymbol } from "../marketData/symbol";
-import { mainPositionWorkingVolume, formatWorkingVolume } from "../marketData/positionWorkingVolume";
+import { mainPositionWorkingVolume, mainPositionEntryNotional, mainEntryWorkingVolume, formatWorkingVolume } from "../marketData/positionWorkingVolume";
 import { TradingControlButton } from "../interactions/useTradingControlActivation";
 import { useTradingNumericInputFocusPolicy } from "../interactions/tradingNumericInput";
 import {
@@ -372,6 +372,18 @@ export function ModePanel({
         && Number(position.size) > 0,
       )
     : undefined;
+  // The MAIN position badge shows the remaining position's entry notional,
+  // not its fluctuating mark value. Keep close-confirmation and sizing unchanged.
+  const mainEntryNotional = mainPnlPosition ? mainPositionEntryNotional(mainPnlPosition) : null;
+  const mainEntryDisplay = isMainPosition && accountWorkspaceProjection.environment === "MAINNET";
+  const positionBadgeWv = mainEntryDisplay
+    ? formatWorkingVolume(mainPnlPosition ? mainEntryWorkingVolume(mainPnlPosition, accountWorkspaceProjection.one_wv_usdt) : null)
+    : engagedWorkingVolume ?? "—";
+  const positionBadgeNotional = mainEntryDisplay
+    ? !mainPnlPosition ? "0"
+      : mainEntryNotional !== null
+        ? String(Math.round(mainEntryNotional)) : "—"
+    : engagedNotionalUsdt;
   const paperPercent = !isMainPosition && paperState?.ok && paperState.symbol === symbol
     ? positionPnlPercent(paperState.position_side, Number(paperState.average_entry), Number(sizingReferencePrice))
     : null;
@@ -941,7 +953,7 @@ export function ModePanel({
                   onTouchCancel={stopHoldTooltip}
                   onContextMenu={(event) => event.preventDefault()}
                 >
-                  {"⚔️"} {engagedWorkingVolume ?? "—"}
+                  {"⚔️"} {positionBadgeWv}
                 </span>
 
                 {positionSide !== "Flat" ? (
@@ -1003,7 +1015,7 @@ export function ModePanel({
                 onTouchCancel={stopHoldTooltip}
                 onContextMenu={(event) => event.preventDefault()}
               >
-                <span className="paper-wv-amount">{engagedNotionalUsdt}</span>
+                <span className="paper-wv-amount">{positionBadgeNotional}</span>
                 <span className="paper-wv-currency">USDT</span>
               </span>
 

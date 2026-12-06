@@ -2324,8 +2324,14 @@ class PatternFlowObserver:
             now_ms=self._clock(),
         )
 
-    def once(self) -> int:
-        """At most one existing approved Robot pattern per M1; zero owner/DB writes."""
+    def once(self, *, include_recent: bool = False) -> int:
+        """One bounded observer pass; return legacy certification count.
+
+        A due OPEN Wedge management certificate gets one existing closed-M1
+        opportunity before native entry. Otherwise the native entry uses the
+        existing recent-trade budget first. Legacy-only callers are unchanged.
+        """
+        previous_request = self._last_recent_request_ms
         now = self._clock()
         if type(now) is not int or now < 180_000:
             return 0
@@ -2350,8 +2356,11 @@ class PatternFlowObserver:
                 if 0 <= now - cached[0].closed_at_ms <= 120_000
             }
         legacy_window = 2_000 <= now - closed <= 45_000
-        if (not legacy_window and self._triangle_callback is None
-                and self._l_shape_callback is None and self._mirror_callback is None):
+        if (not legacy_window and not any(callback is not None for callback in (
+                self._box_entry_callback, self._triangle_callback, self._wedge_callback,
+                self._l_shape_callback, self._mirror_callback))):
+            if include_recent:
+                self.recent_once()
             return 0
 
         candidates = tuple(self._get_candidates())
@@ -2367,8 +2376,42 @@ class PatternFlowObserver:
                 self._clear_box_cursor()
         else:
             self._clear_box_cursor()
+        native_attempt = include_recent and (
+            self._boundary_selected is not None
+            or (selected_box is not None and self._box_entry_callback is not None)
+        )
+        if native_attempt and legacy_window:
+            # Existing OPEN Wedge FADING serves actual position management,
+            # not another entry. Give an unattempted management host the
+            # existing closed-M1 pass before competing native entry. The
+            # original per-host/revision/window attempt fence remains binding.
+            management = tuple(record for record in candidates
+                if _open_wedge_flow_scope(record)
+                and (record.candidate_id, record.state_revision, closed) not in self._attempted)
+            if management:
+                count = self._certify_closed_window(management, closed, selected_box)
+                if previous_request != self._last_recent_request_ms:
+                    return count
+        if native_attempt:
+            # The native 20s certificate expires much sooner than a legacy
+            # closed-M1 observation. Even an unsuccessful native REST read
+            # consumes this pass's existing recent-trade budget. If the
+            # source is not yet ready and no read occurred, allow legacy.
+            self.recent_once()
+            if previous_request != self._last_recent_request_ms:
+                return 0
         if not legacy_window:
+            if include_recent and not native_attempt:
+                self.recent_once()
             return 0
+        count = self._certify_closed_window(candidates, closed, selected_box)
+        if (include_recent and not native_attempt
+                and previous_request == self._last_recent_request_ms):
+            self.recent_once()
+        return count
+
+    def _certify_closed_window(self, candidates, closed, selected_box) -> int:
+        """Existing bounded legacy certification; no independent REST loop."""
         list_contexts = getattr(
             self._hub, "list_flow_contexts", self._hub.list_contexts,
         )
@@ -2524,12 +2567,7 @@ class PatternFlowObserver:
     def _run(self) -> None:
         while not self._stop.wait(8):
             try:
-                previous_request = self._last_recent_request_ms
-                self.once()
-                # Preserve legacy closed-M1 priority and avoid a second
-                # recent-trade request in the same observer pass.
-                if previous_request == self._last_recent_request_ms:
-                    self.recent_once()
+                self.once(include_recent=True)
             except Exception as error:
                 LOGGER.warning(
                     "Pattern flow observer skipped: %s", type(error).__name__,
