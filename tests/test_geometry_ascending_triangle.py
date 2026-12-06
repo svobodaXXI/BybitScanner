@@ -108,3 +108,70 @@ class AscendingTriangleTest(unittest.TestCase):
             {"bar_open_time_ms": int(candles.iloc[100]["time"]), "price": 110.1},
         ])
         self.assertEqual(snapshot["boundaries"][1]["kind"], "ray")
+
+    def test_existing_real_m5_prefixes_construct_causal_candidates(self):
+        """Actual archived OHLC, not a reconstruction of a historical signal.
+
+        The discovered windows are exploratory controls, not owner-approved
+        ascending exemplars. Report full evaluation and timing separately
+        from raw candidate construction; never turn a rejection into a pass.
+        """
+        import json
+        from pathlib import Path
+        from time import perf_counter
+        from geometry.evaluation import evaluate_candidate_pair
+
+        root = Path(__file__).resolve().parent / "fixtures" / "geometry_gold"
+        cases = [
+            ("EIGENUSDT_5m_early_impulse_20261124.json", 137, (95, 128, 91, 134)),
+            ("CLUSDT_5m_strict_lower_20261112.json", 192, (140, 189, 138, 169)),
+            ("KERNELUSDT_5m_triangle_split_first_wave_20261012.json", 141, (84, 118, 108, 138)),
+        ]
+        for filename, cutoff, identity in cases:
+            with self.subTest(fixture=filename, cutoff=cutoff):
+                source = json.loads((root / filename).read_text(encoding="utf-8"))
+                if "ohlc_int" in source:
+                    frame = pd.DataFrame(source["ohlc_int"], columns=["open","high","low","close"])
+                    frame = frame / source["price_scale"]
+                else:
+                    frame = pd.DataFrame(source["candles"], columns=source["columns"])
+                    if "time" not in frame and "price_scale" in source:
+                        frame[["open","high","low","close"]] = frame[["open","high","low","close"]] / source["price_scale"]
+                prefix = frame.iloc[:cutoff+1].copy()
+                pairs = list(build_ascending_triangle_pairs(prefix, cutoff, round(len(prefix)*0.60)))
+
+                def anchors(pair):
+                    upper, lower = pair[:2]
+                    return (upper["anchor_index"], upper["second_index"],
+                            lower["anchor_index"], lower["second_index"])
+
+                self.assertIn(identity, [anchors(pair) for pair in pairs])
+                # Feeding later candles to the constructor must give the
+                # same candidate identities at the historical closed cutoff.
+                self.assertEqual([anchors(pair) for pair in pairs],
+                    [anchors(pair) for pair in build_ascending_triangle_pairs(
+                        frame, cutoff, round(len(prefix)*0.60))])
+                upper, lower, highs, lows, seq = next(p for p in pairs if anchors(p) == identity)
+                first, second = seq["first_wave_anchors"]
+                self.assertEqual(seq["first_wave_height"], abs(float(first["price"])-float(second["price"])))
+                evaluated = evaluate_candidate_pair(
+                    upper, lower, highs=highs, lows=lows,
+                    current_index=cutoff, candles=prefix, ascending_sequence=seq,
+                )
+                start = perf_counter()
+                winner = analyze_ascending_triangle(prefix, cutoff, _fresh)
+                elapsed_ms = round((perf_counter()-start)*1000, 3)
+                if winner is not None:
+                    self.assertTrue(winner.validation["valid"])
+                    self.assertTrue(winner.pair_metrics["anchor_sequence"]["valid"])
+                    self.assertTrue(_fresh(winner.start_index, winner.end_index,
+                                           winner.apex["index"], cutoff))
+                print("ASCENDING_REAL_M5", json.dumps({
+                    "symbol": source["symbol"], "decision_index": cutoff,
+                    "constructed_anchors": identity,
+                    "resistance": seq["resistance"], "first_wave_height": seq["first_wave_height"],
+                    "pair_validation": evaluated.validation if evaluated is not None else None,
+                    "admitted_geometry": winner is not None,
+                    "winner_start": winner.start_index if winner is not None else None,
+                    "elapsed_ms": elapsed_ms,
+                }, default=lambda value: value.item(), sort_keys=True))
