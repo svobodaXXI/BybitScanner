@@ -109,6 +109,49 @@ class AscendingTriangleTest(unittest.TestCase):
         ])
         self.assertEqual(snapshot["boundaries"][1]["kind"], "ray")
 
+    def test_short_mirror_uses_same_causal_engine_and_snapshot(self):
+        import json
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from scanner_geometry_cursor import project_frozen_geometry_to_robot_1m
+
+        long = _candles()
+        # Synthetic reflection solely for a mirrored geometry contract test.
+        short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                  high=220-long.low, low=220-long.high))
+        short["time"] = (np.arange(len(short))+1)*300_000
+        self.assertFalse(list(build_ascending_triangle_pairs(short, 161, 97, direction="SHORT")))
+        self.assertFalse(list(build_ascending_triangle_pairs(short, 205, 124)))
+        pairs = list(build_ascending_triangle_pairs(short, 205, 124, direction="SHORT"))
+        self.assertTrue(pairs)
+        upper, lower, highs, lows, seq = pairs[0]
+        self.assertEqual(seq["family"], "descending_triangle")
+        self.assertEqual((seq["primary_anchor"], seq["secondary_anchor"]), (100, 120))
+        self.assertAlmostEqual(seq["support"], 109.9)
+        self.assertAlmostEqual(seq["first_wave_height"], 20.2)
+        np.testing.assert_allclose(seq["high_to_support_widths"], [20.2, 13.2, 6.2])
+        self.assertLess(upper["line"]["slope"], 0)
+        self.assertEqual(lower["line"]["slope"], 0)
+        self.assertEqual(lower["line"]["second_index"], 140)
+        result = analyze_ascending(short, 205, direction="SHORT")
+        self.assertEqual(result["pattern"], "Descending Triangle")
+        self.assertEqual(result["potential"]["direction"], "DOWN")
+        self.assertAlmostEqual(result["potential"]["geometric_target"], 89.7)
+        self.assertEqual(result["potential"]["signed_percent"], -round(20.2/109.9*100, 2))
+        geometry = result["geometry"]
+        json.dumps(geometry, allow_nan=False, default=lambda value: value.item())
+        projected = project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5")
+        self.assertEqual(projected["lower_line"]["slope"], 0)
+        self.assertAlmostEqual(projected["lower_line"]["intercept"], 109.9)
+        snapshot = build_wedge_geometry_snapshot(
+            "descending-test", "TESTUSDT", "5", geometry, short,
+            now_ms=int(short.iloc[205]["time"])+300_000)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot["boundaries"][0]["kind"], "ray")
+        self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
+        self.assertEqual(snapshot["boundaries"][1]["anchors"][0]["bar_open_time_ms"],
+                         int(short.iloc[100]["time"]))
+        self.assertAlmostEqual(snapshot["boundaries"][1]["anchors"][0]["price"], 109.9)
+
     def test_existing_real_m5_prefixes_construct_causal_candidates(self):
         """Actual archived OHLC, not a reconstruction of a historical signal.
 

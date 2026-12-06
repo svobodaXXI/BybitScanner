@@ -33,30 +33,33 @@ def build_wedge_geometry_snapshot(signal_id, symbol, timeframe, geometry, candle
             line = geometry.get(kind + "_line")
             if not isinstance(line, dict):
                 return None
-            if (kind == "upper" and geometry.get("geometry_family") == "ascending_triangle"
-                    and line.get("model") == "horizontal"):
+            family = geometry.get("geometry_family")
+            flat = ((kind == "upper" and family == "ascending_triangle")
+                    or (kind == "lower" and family == "descending_triangle"))
+            if flat and line.get("model") == "horizontal":
                 a = line.get("anchor_index")
                 seq = (geometry.get("pair_metrics") or {}).get("anchor_sequence") or {}
-                resistance = float(line["anchor_price"])
+                level_key, wick = ("resistance", "high") if kind == "upper" else ("support", "low")
+                level = float(line["anchor_price"])
                 contacts = line.get("horizontal_contacts")
-                if (seq.get("family") != "ascending_triangle" or not seq.get("valid")
+                if (seq.get("family") != family or not seq.get("valid")
                         or type(a) is not int or not 0 <= a < len(rows)
-                        or line.get("slope") != 0 or line.get("intercept") != resistance
-                        or seq.get("resistance") != resistance or rows[a]["high"] != resistance
+                        or line.get("slope") != 0 or line.get("intercept") != level
+                        or seq.get(level_key) != level or rows[a][wick] != level
                         or not isinstance(contacts, list) or len(contacts) < 2):
                     return None
                 previous = -1
                 for point in contacts:
                     i = point["index"]
                     if (type(i) is not int or not a <= i < len(rows) or i <= previous
-                            or float(point["price"]) != rows[i]["high"]):
+                            or float(point["price"]) != rows[i][wick]):
                         return None
                     previous = i
                 if contacts[0]["index"] != a:
                     return None
                 boundaries.append({"boundary_id": kind, "kind": "horizontal-ray",
                                    "anchors": [{"bar_open_time_ms": rows[a]["open_time_ms"],
-                                                "price": resistance}]})
+                                                "price": level}]})
                 continue
             if line.get("model") != "anchor":
                 return None  # Regression line has no proven two source anchors.

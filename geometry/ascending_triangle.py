@@ -40,40 +40,47 @@ def _swing_segments(highs, lows):
         yield segment
 
 
-def _horizontal_candidate(highs):
-    anchor = highs[0]
-    second = next((p for p in highs[1:]
+def _horizontal_candidate(contacts):
+    anchor = contacts[0]
+    second = next((p for p in contacts[1:]
                    if p["index"] - anchor["index"] >= DEFAULT_MIN_LINE_SPAN), None)
     if second is None:
         return None
-    resistance = float(anchor["price"])
-    errors = [abs(float(p["price"]) - resistance) for p in highs]
+    level = float(anchor["price"])
+    errors = [abs(float(p["price"]) - level) for p in contacts]
     line = fit_anchor_trendline([anchor, second])
     if line is None:
         return None
     # The second real contact retains its observed price. Unlike a diagonal
     # two-anchor ray it may differ from the horizontal level, within tolerance.
     line.update(
-        model="horizontal", slope=0.0, intercept=resistance,
-        points=len(highs), confirmations=len(highs)-1, support_ratio=1.0,
-        structure_span=highs[-1]["index"]-anchor["index"],
+        model="horizontal", slope=0.0, intercept=level,
+        points=len(contacts), confirmations=len(contacts)-1, support_ratio=1.0,
+        structure_span=contacts[-1]["index"]-anchor["index"],
         error_mean=sum(errors)/len(errors), error_max=max(errors),
-        confirmation_error_percent=100.0*sum(errors[1:])/(resistance*(len(highs)-1)),
-        horizontal_contacts=[dict(p) for p in highs],
+        confirmation_error_percent=100.0*sum(errors[1:])/(level*(len(contacts)-1)),
+        horizontal_contacts=[dict(p) for p in contacts],
     )
-    return dict(points=highs, line=line, anchor_index=anchor["index"],
-                second_index=second["index"], confirmations=len(highs)-1,
+    return dict(points=contacts, line=line, anchor_index=anchor["index"],
+                second_index=second["index"], confirmations=len(contacts)-1,
                 support_ratio=1.0, structure_span=line["structure_span"])
 
 
-def build_ascending_triangle_pairs(candles, current_index, max_span):
+def build_ascending_triangle_pairs(candles, current_index, max_span, *, direction="LONG"):
     """Yield (upper, lower, confirmed highs, confirmed lows, sequence).
 
-    Only causal confirmed alternating swings, flat resistance and strictly
-    rising lows. A shelf does not get a fresh START just because a later
+    Only causal confirmed alternating swings: flat resistance/rising lows
+    for LONG, flat support/falling highs for SHORT. A shelf does not get a fresh START just because a later
     nested tail is shorter. The shared evaluator still owns final validity,
     candle containment, apex, support, freshness and ranking.
     """
+    if direction not in ("LONG", "SHORT"):
+        return
+    sign = 1 if direction == "LONG" else -1
+    flat_side = "high" if sign == 1 else "low"
+    family = "ascending_triangle" if sign == 1 else "descending_triangle"
+    level_key = "resistance" if sign == 1 else "support"
+    widths_key = "low_to_resistance_widths" if sign == 1 else "high_to_support_widths"
     if (candles is None or current_index is None or max_span is None
             or not 0 <= current_index < len(candles)
             or not {"high", "low"}.issubset(candles.columns)):
@@ -87,8 +94,8 @@ def build_ascending_triangle_pairs(candles, current_index, max_span):
         for start_pos, (_, first) in enumerate(segment):
             if first["index"] < owned_until:
                 continue
-            episode_highs, episode_lows, episode = [], [], []
-            resistance = None
+            flat, diagonal, episode = [], [], []
+            level = None
             for side, point in segment[start_pos:]:
                 index, price = point["index"], float(point["price"])
                 if (index-first["index"] > max_span
@@ -99,48 +106,50 @@ def build_ascending_triangle_pairs(candles, current_index, max_span):
                     distance = price-previous if side == "high" else previous-price
                     if distance / previous < PIVOT_MIN_CHANGE:
                         break
-                if side == "high":
-                    if resistance is None:
-                        resistance = price
-                    if (abs(price-resistance)/resistance*100 > DEFAULT_TOLERANCE_PERCENT
-                            or any(float(p["price"]) >= resistance for p in episode_lows)):
+                if side == flat_side:
+                    if level is None:
+                        level = price
+                    if (abs(price-level)/level*100 > DEFAULT_TOLERANCE_PERCENT
+                            or any(sign*(level-float(p["price"])) <= 0 for p in diagonal)):
                         break
-                    episode_highs.append(point)
+                    flat.append(point)
                 else:
-                    if ((resistance is not None and price >= resistance)
-                            or (episode_lows and price <= float(episode_lows[-1]["price"]))):
+                    if ((level is not None and sign*(level-price) <= 0)
+                            or (diagonal and sign*(price-float(diagonal[-1]["price"])) <= 0)):
                         break
-                    episode_lows.append(point)
+                    diagonal.append(point)
                 episode.append(point)
-            if len(episode_highs) < 2 or len(episode_lows) < 2:
+            if len(flat) < 2 or len(diagonal) < 2:
                 continue
-            upper = _horizontal_candidate(episode_highs)
-            if upper is None:
+            horizontal = _horizontal_candidate(flat)
+            if horizontal is None:
                 continue
-            low_indices = [p["index"] for p in episode_lows]
-            lower_lines = [
+            diagonal_indices = [p["index"] for p in diagonal]
+            diagonal_lines = [
                 candidate for candidate in build_candidate_lines(
-                    episode_lows, min_confirmations=1)
-                if candidate["line"]["slope"] > 0
-                and [p["index"] for p in candidate["points"]] == low_indices
+                    diagonal, min_confirmations=1)
+                if sign*candidate["line"]["slope"] > 0
+                and [p["index"] for p in candidate["points"]] == diagonal_indices
             ]
-            if not lower_lines:
+            if not diagonal_lines:
                 continue
             first, second = episode[:2]
             height = abs(float(first["price"])-float(second["price"]))
             sequence = dict(
-                family="ascending_triangle", valid=True,
+                family=family, valid=True,
                 primary_anchor=first["index"], secondary_anchor=second["index"],
                 expected_secondary_index=second["index"],
                 swing_contraction_valid=True, first_wave_single=True,
-                first_wave_height=height, resistance=resistance,
+                first_wave_height=height,
                 first_wave_anchors=[dict(first), dict(second)],
-                low_to_resistance_widths=[
-                    resistance-float(p["price"]) for p in episode_lows
-                ],
             )
-            for lower in lower_lines:
-                yield upper, lower, episode_highs, episode_lows, sequence
+            sequence[level_key] = level
+            sequence[widths_key] = [sign*(level-float(p["price"])) for p in diagonal]
+            for sloped in diagonal_lines:
+                if sign == 1:
+                    yield horizontal, sloped, flat, diagonal, sequence
+                else:
+                    yield sloped, horizontal, diagonal, flat, sequence
             # Suppress only the nested starts of this episode, not a
             # later independent shelf in the same alternating swing series.
             owned_until = episode[-1]["index"]

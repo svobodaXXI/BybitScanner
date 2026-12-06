@@ -154,12 +154,12 @@ def analyze_wedge(
     return _analyze_geometry_result(geometry, candles)
 
 
-def analyze_ascending(candles, current_index):
+def analyze_ascending(candles, current_index, *, direction="LONG"):
     """Native pattern result for the #1627 Scanner/Robot integration.
 
     This is not a second Scanner or observation publication path.
     """
-    geometry = analyze_ascending_triangle(candles, current_index, _freshness_predicate)
+    geometry = analyze_ascending_triangle(candles, current_index, _freshness_predicate, direction=direction)
     prefix = candles.iloc[:current_index+1] if geometry is not None else None
     return _analyze_geometry_result(geometry, prefix)
 

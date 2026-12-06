@@ -1135,7 +1135,7 @@ def analyze_geometry(
     return best_geometry
 
 
-def analyze_ascending_triangle(candles, current_index, freshness_predicate):
+def analyze_ascending_triangle(candles, current_index, freshness_predicate, *, direction="LONG"):
     """Opt-in geometry family for #1627, using the existing evaluation gates.
 
     Not connected to Scanner/Robot until the new family has a complete
@@ -1154,7 +1154,7 @@ def analyze_ascending_triangle(candles, current_index, freshness_predicate):
     max_span = round((current_index+1)*GEOMETRY_MAX_STRUCTURE_SPAN_RATIO)
     candidates = []
     for upper, lower, highs, lows, sequence in build_ascending_triangle_pairs(
-            prefix, current_index, max_span):
+            prefix, current_index, max_span, direction=direction):
         geometry = evaluate_candidate_pair(
             upper, lower, highs=highs, lows=lows, current_index=current_index,
             candles=prefix, atr_series=atr, touch_cache=touch_cache,
@@ -1166,6 +1166,6 @@ def analyze_ascending_triangle(candles, current_index, freshness_predicate):
                 or not _is_boundary_structurally_valid(geometry)
                 or not _is_candidate_fresh(geometry, freshness_predicate)):
             continue
-        geometry.geometry_family = "ascending_triangle"
+        geometry.geometry_family = sequence["family"]
         candidates.append(geometry)
     return max(candidates, key=rank_geometry, default=None)

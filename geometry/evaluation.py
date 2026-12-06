@@ -281,9 +281,10 @@ def evaluate_candidate_pair(
         return None
 
     if ascending_sequence is not None:
-        if (ascending_sequence.get("family") != "ascending_triangle"
-                or not ascending_sequence.get("valid")
-                or upper_slope != 0 or lower_slope <= 0):
+        family = ascending_sequence.get("family")
+        if (not ascending_sequence.get("valid") or not (
+                (family == "ascending_triangle" and upper_slope == 0 and lower_slope > 0)
+                or (family == "descending_triangle" and upper_slope < 0 and lower_slope == 0))):
             return None
         pair_metrics["anchor_sequence"].update(ascending_sequence)
         # A horizontal line has no finite two-slope ratio. Preserve the
@@ -346,7 +347,7 @@ def evaluate_candidate_pair(
             else "EXPLORATORY"
         )
 
-    elif anchor_family in ("triangle", "ascending_triangle"):
+    elif anchor_family in ("triangle", "ascending_triangle", "descending_triangle"):
 
         geometry_mode = "EXPLORATORY"
 

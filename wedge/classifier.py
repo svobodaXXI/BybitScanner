@@ -41,6 +41,12 @@ def classify_structure(pattern):
             "reason": "Horizontal resistance and rising swing lows"
         },
 
+        "Descending Triangle": {
+            "pattern": "Descending Triangle",
+            "bias": "bearish",
+            "reason": "Horizontal support and falling swing highs"
+        },
+
         "Triangle Compression": {
             "pattern": "Triangle Compression",
             "bias": "neutral",
