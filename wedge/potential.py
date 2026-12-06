@@ -36,6 +36,24 @@ def calculate_potential_move(
         or {}
     )
 
+    if pattern == "Ascending Triangle":
+        from math import isfinite
+
+        seq = pair_metrics.get("anchor_sequence") or {}
+        if seq.get("family") != "ascending_triangle" or not seq.get("valid"):
+            return None
+        try:
+            height = float(seq["first_wave_height"])
+            resistance = float(seq["resistance"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if not (isfinite(height) and isfinite(resistance) and height > 0 and resistance > 0):
+            return None
+        percent = round(100.0 * height / resistance, 2)
+        return dict(percent=percent, signed_percent=percent, direction="UP",
+                    method="FIRST_WAVE_HEIGHT", first_wave_height=height,
+                    resistance=resistance, geometric_target=resistance+height)
+
     start_width = pair_metrics.get(
         "start_width"
     )
