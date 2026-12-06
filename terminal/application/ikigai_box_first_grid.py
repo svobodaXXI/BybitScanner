@@ -109,6 +109,19 @@ class BoxImpulseLimitIntent:
     maximum_allowed_loss: Decimal
 
 
+def _box_impulse_stop_not_crossed(direction: str, book, stop: Decimal) -> bool:
+    """Same executable exit-side STOP boundary at intent and owned LIMIT match."""
+    if not stop.is_finite() or stop <= 0:
+        return False
+    if direction == "LONG":
+        quote = book.bids[0].price.value
+        return quote.is_finite() and quote > stop
+    if direction == "SHORT":
+        quote = book.asks[0].price.value
+        return quote.is_finite() and 0 < quote < stop
+    return False
+
+
 def build_box_impulse_limit_intent(
     record: RobotCandidateRecord, source: RobotCandidateRecord,
     receipt, book, *, quantity: Decimal, qty_step: Decimal,
@@ -216,6 +229,8 @@ def build_box_impulse_limit_intent(
         stop = robot_protection.box_stop_for_actual_entry(
             source.signal_snapshot, average_entry=price,
         )
+        if not _box_impulse_stop_not_crossed(direction, book, stop):
+            return None
         rr = robot_protection.box_actual_fill_net_rr(
             source.signal_snapshot, average_entry=price, stop=stop,
         )
@@ -492,7 +507,7 @@ def box_impulse_entry_window_valid(record, order, *, ready_version, event_ms, no
 
 
 def box_impulse_event_price_valid(record, book):
-    """Keep actual executable price inside the frozen envelope, even on a gap."""
+    """Require the frozen entry envelope and the durable reserved STOP on this book."""
     from terminal.market_data.models import BookHealth, NormalizedOrderBook
     try:
         plan = record.signal_snapshot["plan"]
@@ -502,6 +517,12 @@ def box_impulse_event_price_valid(record, book):
         if (not isinstance(book, NormalizedOrderBook) or book.health is not BookHealth.READY
                 or book.symbol != record.symbol or not book.bids or not book.asks
                 or book.bids[0].price.value >= book.asks[0].price.value):
+            return False
+        # The post-fill Box lifecycle retains this reserved STOP as its
+        # minimum protection (never widens it on price improvement).
+        intent = record.robot_state["execution"]["box_impulse_intent"]
+        stop = _decimal(intent["stop_price"], "reserved impulse STOP")
+        if not _box_impulse_stop_not_crossed(direction, book, stop):
             return False
         if direction == "LONG":
             return p4 < book.asks[0].price.value <= p1
