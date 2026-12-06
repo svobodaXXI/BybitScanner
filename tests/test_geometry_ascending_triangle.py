@@ -112,22 +112,25 @@ class AscendingTriangleTest(unittest.TestCase):
     def test_existing_real_m5_prefixes_construct_causal_candidates(self):
         """Actual archived OHLC, not a reconstruction of a historical signal.
 
-        The discovered windows are exploratory controls, not owner-approved
-        ascending exemplars. Report full evaluation and timing separately
-        from raw candidate construction; never turn a rejection into a pass.
+        The discovered windows are regression controls for the previously
+        observed full evaluation, not owner-approved ascending exemplars.
+        Preserve the rejected case and the exact native M5 → M1 handoff.
         """
         import json
         from pathlib import Path
         from time import perf_counter
         from geometry.evaluation import evaluate_candidate_pair
+        from scanner_geometry_cursor import (build_scanner_geometry_cursor_anchor,
+                                             project_frozen_geometry_to_robot_1m)
+        from signal_geometry_producer import build_wedge_geometry_snapshot
 
         root = Path(__file__).resolve().parent / "fixtures" / "geometry_gold"
         cases = [
-            ("EIGENUSDT_5m_early_impulse_20261124.json", 137, (95, 128, 91, 134)),
-            ("CLUSDT_5m_strict_lower_20261112.json", 192, (140, 189, 138, 169)),
-            ("KERNELUSDT_5m_triangle_split_first_wave_20261012.json", 141, (84, 118, 108, 138)),
+            ("EIGENUSDT_5m_early_impulse_20261124.json", 137, (95, 128, 91, 134), True),
+            ("CLUSDT_5m_strict_lower_20261112.json", 192, (140, 189, 138, 169), True),
+            ("KERNELUSDT_5m_triangle_split_first_wave_20261012.json", 141, (84, 118, 108, 138), False),
         ]
-        for filename, cutoff, identity in cases:
+        for filename, cutoff, identity, admitted in cases:
             with self.subTest(fixture=filename, cutoff=cutoff):
                 source = json.loads((root / filename).read_text(encoding="utf-8"))
                 if "ohlc_int" in source:
@@ -137,6 +140,9 @@ class AscendingTriangleTest(unittest.TestCase):
                     frame = pd.DataFrame(source["candles"], columns=source["columns"])
                     if "time" not in frame and "price_scale" in source:
                         frame[["open","high","low","close"]] = frame[["open","high","low","close"]] / source["price_scale"]
+                if "time" not in frame:
+                    first_open = source.get("first_open_ms", source.get("first_open_time_ms"))
+                    frame["time"] = [first_open + i * 300_000 for i in range(len(frame))]
                 prefix = frame.iloc[:cutoff+1].copy()
                 pairs = list(build_ascending_triangle_pairs(prefix, cutoff, round(len(prefix)*0.60)))
 
@@ -161,11 +167,33 @@ class AscendingTriangleTest(unittest.TestCase):
                 start = perf_counter()
                 winner = analyze_ascending_triangle(prefix, cutoff, _fresh)
                 elapsed_ms = round((perf_counter()-start)*1000, 3)
+                self.assertEqual(winner is not None, admitted)
                 if winner is not None:
+                    self.assertEqual((winner.upper_line["anchor_index"], winner.upper_line["second_index"],
+                                      winner.lower_line["anchor_index"], winner.lower_line["second_index"]), identity)
                     self.assertTrue(winner.validation["valid"])
                     self.assertTrue(winner.pair_metrics["anchor_sequence"]["valid"])
                     self.assertTrue(_fresh(winner.start_index, winner.end_index,
                                            winner.apex["index"], cutoff))
+                    geometry = winner.to_dict()
+                    projected = project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5")
+                    self.assertEqual(projected["upper_line"]["slope"], 0)
+                    self.assertAlmostEqual(projected["upper_line"]["intercept"], seq["resistance"])
+                    self.assertAlmostEqual(projected["lower_line"]["slope"], winner.lower_line["slope"]/5)
+                    self.assertAlmostEqual(projected["apex"]["index"], cutoff + (winner.apex["index"]-cutoff)*5)
+                    self.assertEqual(projected["pair_metrics"]["anchor_sequence"]["first_wave_height"], seq["first_wave_height"])
+                    source_time = int(prefix.iloc[-1]["time"])
+                    cursor = build_scanner_geometry_cursor_anchor(geometry_index=cutoff,
+                        source_candle_time_ms=source_time, timeframe="1")
+                    self.assertEqual(cursor["source_candle_time_ms"], source_time)
+                    snapshot = build_wedge_geometry_snapshot("real-m5", source["symbol"], "5", geometry,
+                        frame, now_ms=source_time+300_000)
+                    self.assertIsNotNone(snapshot)
+                    self.assertEqual(len(snapshot["bars"]), cutoff+1)
+                    self.assertEqual(snapshot["boundaries"][0]["kind"], "horizontal-ray")
+                    self.assertEqual(snapshot["boundaries"][0]["anchors"][0]["bar_open_time_ms"],
+                                     int(frame.iloc[identity[0]]["time"]))
+                    self.assertAlmostEqual(snapshot["boundaries"][0]["anchors"][0]["price"], seq["resistance"])
                 print("ASCENDING_REAL_M5", json.dumps({
                     "symbol": source["symbol"], "decision_index": cutoff,
                     "constructed_anchors": identity,
