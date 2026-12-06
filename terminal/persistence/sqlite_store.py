@@ -5856,6 +5856,73 @@ class SQLiteStore:
         except (PersistenceError, KeyError, TypeError, ValueError, ArithmeticError):
             return None
 
+    def _legacy_unfilled_retirement_receipt(
+        self, candidate: RobotCandidateRecord, reserved_at_ms: int,
+    ) -> bool:
+        """Recognize exact historical pre-entry audit shapes, not order intents.
+
+        Caller owns initial-attempt identity/chronology and the complete
+        symbol inventory under the admission writer. Never use this alone.
+        """
+        state = candidate.robot_state
+        if candidate.status != "INVALIDATED" or not isinstance(state, dict):
+            return False
+        execution = state.get("execution")
+        if not isinstance(execution, dict):
+            return False
+        keys = set(execution)
+        reason = execution.get("stopped_without_entry_reason")
+        pattern, phase = candidate.signal_snapshot.get("pattern"), state.get("phase")
+        stamp = execution.get("stopped_without_entry_at_ms")
+        stamp_ok = (type(stamp) is int and reserved_at_ms <= stamp <= candidate.updated_at_ms)
+        two_fields = {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
+
+        # The old L-shape retest monitor also handled standalone MIRROR.
+        # This does not enable that strategy; it only reads terminal history.
+        if (pattern in ("L-shape", "MIRROR") and phase == "RETEST_DETECTED"
+                and keys == two_fields and stamp_ok
+                and reason == "ROBOT_STOPPED before L-shape entry submission"):
+            return True
+
+        # Exact pre-submit RR rejection: the five numeric diagnostics are
+        # not trading intent. Do not accept missing/unknown fields.
+        if (pattern in ("L-shape", "MIRROR", "Double Top", "Double Bottom")
+                and phase == "RETEST_DETECTED" and stamp_ok
+                and keys == two_fields | {"entry_rr_filter"}
+                and reason == "SKIPPED_POOR_RR"):
+            detail = execution["entry_rr_filter"]
+            if (not isinstance(detail, dict)
+                    or set(detail) != {"entry_price", "stop_price", "take_price", "rr", "min_rr"}
+                    or not all(isinstance(value, str) for value in detail.values())):
+                return False
+            try:
+                values = {key: Decimal(value) for key, value in detail.items()}
+            except (InvalidOperation, ValueError, TypeError):
+                return False
+            return (all(value.is_finite() for value in values.values())
+                    and all(values[key] > 0 for key in ("entry_price", "stop_price", "take_price", "min_rr"))
+                    and values["rr"] < values["min_rr"])
+
+        if pattern == "IKIGAI_BOX" and phase == "BOX_ENTRY_READY":
+            native_stop = (keys == two_fields and stamp_ok
+                           and reason == "ROBOT_STOPPED before Box impulse entry")
+            # The existing reconciliation producer writes only the reason
+            # and terminal CAS timestamp after proving never-started flat.
+            never_started = (keys == {"stopped_without_entry_reason"}
+                             and reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT")
+            if native_stop or never_started:
+                source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+                if not isinstance(source_id, str) or state.get("source_box_candidate_id") != source_id:
+                    return False
+                source = self.get_robot_candidate(source_id)
+                return (source is not None and source.status == "BOX_PLAN_ONLY"
+                        and source.trading_account_id == candidate.trading_account_id
+                        and source.symbol == candidate.symbol
+                        and source.updated_at_ms <= candidate.approved_at_ms
+                        and candidate.signal_snapshot == {
+                            **source.signal_snapshot, "source_box_candidate_id": source_id})
+        return False
+
     def prove_never_submitted_initial_reservations(
         self, account: TradingAccountId, symbol: Symbol, *,
         confirmed_at_ms: int, now_ms: int, allow_proven_cancelled: bool = False,
@@ -5914,6 +5981,13 @@ class SQLiteStore:
                     if source is not None:
                         box_sources.add(source)
                     cancelled_revisions += revisions
+                    last_terminal = max(last_terminal, candidate.updated_at_ms)
+                    continue
+                # Legacy retirement producers also wrote diagnostic-only
+                # receipts. These are never evidence of a fill or a fresh
+                # budget by themselves; the full symbol journal below must
+                # still prove that no trading history or ownership exists.
+                if self._legacy_unfilled_retirement_receipt(candidate, row["reserved_at_ms"]):
                     last_terminal = max(last_terminal, candidate.updated_at_ms)
                     continue
                 # Only exact audit-only receipts from existing pre-entry
