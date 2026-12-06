@@ -59,19 +59,27 @@ class RobotAdmissionGateTests(unittest.TestCase):
             store.close()
 
     def test_ascending_native_m5_admission_is_targeting_only(self):
+        self._check_flat_triangle_native_m5_admission_is_targeting_only(descending=False)
+
+    def test_descending_native_m5_admission_is_targeting_only(self):
+        self._check_flat_triangle_native_m5_admission_is_targeting_only(descending=True)
+
+    def _check_flat_triangle_native_m5_admission_is_targeting_only(self, *, descending):
         from copy import deepcopy
         from pattern_robot_integration import is_robot_executable_signal
         from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
         from terminal.application.robot_reentry_thesis import frozen_corridor
         from tests.test_robot_state_machine import AscendingNativeTargetingTests
 
-        candidate, _, now = AscendingNativeTargetingTests().fixture()
+        candidate, _, now = AscendingNativeTargetingTests().fixture(descending=descending)
         snapshot = candidate["signal_snapshot"]
         account = TradingAccountId("paper")
         self.assertTrue(is_robot_executable_signal(snapshot, timeframe="5"))
         self.assertFalse(is_robot_executable_signal(snapshot, timeframe="1"))
-        self.assertIsNotNone(frozen_corridor(snapshot, triangle_direction="LONG"))
-        self.assertIsNone(frozen_corridor(snapshot, triangle_direction="SHORT"))
+        direction = "SHORT" if descending else "LONG"
+        opposite = "LONG" if descending else "SHORT"
+        self.assertIsNotNone(frozen_corridor(snapshot, triangle_direction=direction))
+        self.assertIsNone(frozen_corridor(snapshot, triangle_direction=opposite))
         invalid = deepcopy(snapshot)
         invalid["geometry"]["pair_metrics"]["anchor_sequence"]["first_wave_single"] = False
         self.assertFalse(is_robot_executable_signal(invalid, timeframe="5"))
@@ -89,7 +97,8 @@ class RobotAdmissionGateTests(unittest.TestCase):
                 "ascending", database_path=db, store_dir=candidates, clock_ms=lambda: now,
             )
             self.assertTrue(created)
-            self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+            self.assertEqual(record.signal_snapshot["pattern"],
+                                 "Descending Triangle" if descending else "Ascending Triangle")
             self.assertEqual(record.robot_state["phase"], "WAITING_BREAKOUT")
             self.assertIsNone(record.robot_state["direction"])
             self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)

@@ -323,12 +323,18 @@ class ShadowObserverTests(unittest.TestCase):
                 db.store.close()
 
     def test_ascending_targeting_at_cap_does_not_reserve_or_erase_ownership(self):
+        self._check_flat_triangle_targeting_at_cap_does_not_reserve_or_erase_ownership(descending=False)
+
+    def test_descending_targeting_at_cap_does_not_reserve_or_erase_ownership(self):
+        self._check_flat_triangle_targeting_at_cap_does_not_reserve_or_erase_ownership(descending=True)
+
+    def _check_flat_triangle_targeting_at_cap_does_not_reserve_or_erase_ownership(self, *, descending):
         from unittest.mock import patch
         from terminal.application.robot_autopilot_shadow import admit_arrived_auto_candidate
         from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
         from tests.test_robot_state_machine import AscendingNativeTargetingTests
 
-        candidate, _, now = AscendingNativeTargetingTests().fixture()
+        candidate, _, now = AscendingNativeTargetingTests().fixture(descending=descending)
         snapshot = candidate["signal_snapshot"]
         db = self._db(autopilot="PAPER_AUTO")
         for index in range(19):
@@ -355,7 +361,8 @@ class ShadowObserverTests(unittest.TestCase):
             self.assertEqual(admitted.facts.portfolio_facts["occupied_ro"], 19)
             self.assertEqual(admitted.facts.portfolio_facts["new_reserve_ro"], 0)
             record = db.store.get_robot_candidate("ascending-targeting")
-            self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+            self.assertEqual(record.signal_snapshot["pattern"],
+                                 "Descending Triangle" if descending else "Ascending Triangle")
             self.assertEqual(record.robot_state["phase"], "WAITING_BREAKOUT")
             self.assertIsNone(record.robot_state["direction"])
             self.assertEqual(record.robot_state["entry_capital_stage"]["stage"],
