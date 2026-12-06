@@ -1192,6 +1192,7 @@ class SQLiteStore:
             cls._initialize_or_validate_schema(connection)
             cls._ensure_robot_candidate_read_indexes(connection)
             cls._ensure_auto_decision_read_indexes(connection)
+            cls._ensure_paper_ledger_read_indexes(connection)
             cls._ensure_robot_entry_orders(connection)
             return cls(
                 connection, database_path, busy_timeout_ms,
@@ -1292,6 +1293,42 @@ class SQLiteStore:
         ]
         if not missing:
             return  # steady state: no write transaction on open
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for name, target in missing:
+                connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+    # Admission repeatedly proves pristine targeting against the durable ledgers.
+    # Restrict the existing exact reads by account/symbol or order identity; do
+    # not skip terminal rows or change the execution/ownership proof.
+    _PAPER_LEDGER_READ_INDEXES = (
+        ("paper_limit_orders_account_symbol", "paper_limit_orders(trading_account_id, symbol)"),
+        ("trading_commands_account_symbol", "trading_commands(trading_account_id, symbol)"),
+        ("executions_account_symbol_time",
+         "executions(trading_account_id, symbol, exchange_timestamp_ms)"),
+        ("executions_account_order_proof",
+         "executions(trading_account_id, order_id, symbol, quantity, exchange_timestamp_ms)"),
+    )
+
+    @staticmethod
+    def _ensure_paper_ledger_read_indexes(connection: sqlite3.Connection) -> None:
+        present = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name IN ('paper_limit_orders', 'trading_commands', 'executions')"
+            )
+        }
+        missing = [
+            (name, target)
+            for name, target in SQLiteStore._PAPER_LEDGER_READ_INDEXES
+            if name not in present
+        ]
+        if not missing:
+            return
         connection.execute("BEGIN IMMEDIATE")
         try:
             for name, target in missing:
