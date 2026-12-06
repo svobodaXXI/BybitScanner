@@ -39,7 +39,7 @@ from terminal.market_data.passive_box_replay import (
     RECENT_BOX_MAX_AGE_MS, RECENT_BOX_WINDOW_MS, join_box_l200_certified_prints,
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
-    native_boundary_window_actionable,
+    native_boundary_window_actionable, native_fixed_window_actionable,
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
     recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
     recent_mirror_window, join_mirror_recent_prints, mirror_recent_directions,
@@ -779,6 +779,9 @@ class PatternFlowObserver:
                             window=window, decision_ms=now,
                             bounds_at_ms=lambda stamp: self._boundary_bounds(host, stamp)):
                         continue
+                elif not native_fixed_window_actionable(
+                        host, detached, window=window, decision_ms=now):
+                    continue
                 ready.append((lease, checkpoint, box))
             except Exception:
                 continue  # Unproven source cannot consume a native request.

@@ -69,12 +69,23 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 class ObserverTests(unittest.TestCase):
     def test_selected_native_pool_warms_independently_and_serves_ready_peer(self):
+        self._selected_native_pool_ready_peer(competing_flat=False)
+
+    def test_selected_native_pool_skips_complete_nonaccelerating_box_window(self):
+        self._selected_native_pool_ready_peer(competing_flat=True)
+
+    def _selected_native_pool_ready_peer(self, *, competing_flat):
         from copy import deepcopy
+        from dataclasses import replace
+        from terminal.market_data.passive_box_replay import (
+            recent_box_window, native_fixed_window_actionable,
+        )
         from tests.test_sustained_absorption import L200WindowTests
 
         fixture = L200WindowTests()
         first, source1, _, recent1, _, now = fixture.recent_fixture()
-        later, raw2, _, recent2, _, next_now = fixture.recent_fixture(day_offset=8000)
+        later, raw2, _, recent2, window2, next_now = fixture.recent_fixture(
+            day_offset=0 if competing_flat else 8000)
         later.candidate_id = "box-robot-2"
         later.symbol = SimpleNamespace(value="ETHUSDT")
         later.signal_snapshot["identity"]["symbol"] = "ETHUSDT"
@@ -92,7 +103,16 @@ class ObserverTests(unittest.TestCase):
                 "tape": {**source2["tape"], "prints": tuple(p for p in source2["tape"]["prints"]
                                                          if p.received_at_ms <= now)}}
         self.assertTrue(cold["book_frames"])
-        self.assertLess(len(cold["book_frames"]), len(source2["book_frames"]))
+        if competing_flat:
+            # Complete, fresh, independently bracketable window, but no
+            # price progression in the intended LONG direction.
+            source2["tape"]["prints"] = tuple(
+                replace(print_, price=Decimal("100")) for print_ in source2["tape"]["prints"])
+            for row in recent2["result"]["list"]:
+                row["price"] = "100"
+            cold = source2
+        else:
+            self.assertLess(len(cold["book_frames"]), len(source2["book_frames"]))
         contexts = {symbol: SimpleNamespace(symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")}
         snapshots = {"BTCUSDT": source1, "ETHUSDT": cold}
         leases, released, callbacks = set(), [], []
@@ -126,17 +146,25 @@ class ObserverTests(unittest.TestCase):
                 self.assertIsNotNone(observer.get_box_recent(first))
                 self.assertIsNone(observer.get_box_recent(later))
                 cursor = observer._native_pool["ETHUSDT"][2][2]
-                snapshots["ETHUSDT"] = source2
-                clock[0] = next_now
-                rest.recent = recent2
-                self.assertEqual(observer.once(include_recent=True), 0)
-                self.assertEqual(callbacks, [(first.candidate_id, 2), (later.candidate_id, 2)])
-                self.assertEqual(len(rest.requests), 2)
-                self.assertEqual(rest.requests[-1][1]["symbol"], "ETHUSDT")
-                self.assertIs(observer._native_pool["ETHUSDT"][2][2], cursor)
-                self.assertEqual(released, [])
-                self.assertIsNotNone(observer.get_box_recent(later))
-                self.assertIsNone(observer.get_box_recent(first))
+                if competing_flat:
+                    # Prove the peer was skipped by the existing necessary
+                    # impulse predicate, NOT because it lacked source data.
+                    self.assertEqual(recent_box_window(later, source2, cursor, decision_ms=now), window2)
+                    self.assertFalse(native_fixed_window_actionable(
+                        later, source2, window=window2, decision_ms=now))
+                    self.assertEqual(rest.requests[0][1]["symbol"], "BTCUSDT")
+                else:
+                    snapshots["ETHUSDT"] = source2
+                    clock[0] = next_now
+                    rest.recent = recent2
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    self.assertEqual(callbacks, [(first.candidate_id, 2), (later.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 2)
+                    self.assertEqual(rest.requests[-1][1]["symbol"], "ETHUSDT")
+                    self.assertIs(observer._native_pool["ETHUSDT"][2][2], cursor)
+                    self.assertEqual(released, [])
+                    self.assertIsNotNone(observer.get_box_recent(later))
+                    self.assertIsNone(observer.get_box_recent(first))
                 records[:] = [later]
                 observer.once()
                 self.assertEqual(released, ["BTCUSDT"])

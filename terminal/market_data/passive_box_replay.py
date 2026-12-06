@@ -896,6 +896,39 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
         return None
 
 
+def native_fixed_window_actionable(record, snapshot, *, window, decision_ms):
+    """Cheap necessary acceleration check for selected fixed-direction hosts.
+
+    Use the original scope and taker transition. No proof of absorption,
+    REST parity, price envelope or execution is implied. The canonical
+    intent still checks all of them.
+    """
+    try:
+        pattern = record.signal_snapshot.get("pattern")
+        if pattern == "IKIGAI_BOX":
+            box = _box_scope(record, decision_ms)
+            scope = (box.symbol, box.direction) if box is not None else None
+        elif pattern == "L-shape":
+            scope = _l_shape_recent_scope(record, decision_ms)
+        elif pattern == "MIRROR":
+            scope = _mirror_recent_scope(record, decision_ms)
+        else:
+            return False
+        if scope is None or window is None:
+            return False
+        symbol, direction = scope
+        start, end = window
+        selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
+        transition = _recent_print_transition(selected, symbol=symbol,
+            start=start, end=end, decision_ms=decision_ms)
+        if transition is None:
+            return False
+        return (transition.buy_wave_accelerating if direction == "LONG"
+                else transition.sell_wave_accelerating if direction == "SHORT" else False) is True
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return False
+
+
 def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
                                       window, decision_ms, bounds_at_ms):
     """Scheduling precheck ONLY: no certificate, no REST, no entry authorization.
