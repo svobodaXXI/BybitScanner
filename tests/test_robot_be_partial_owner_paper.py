@@ -54,6 +54,17 @@ def _assert_two_r_unprofitable_depth_does_not_dispatch(case, direction, book, di
     expected_vwap = (best * tiny + loss_level * (partial - tiny)) / partial
     case.assertLess(sign * (expected_vwap - trade.average_entry), Decimal(0))
 
+    insufficient = replace(book, **({"bids": levels[:1]} if long else {"asks": levels[:1]}),
+                           available_depth=1)
+    result = dispatch(insufficient)
+    case.assertEqual(result.status, CommandResultStatus.BLOCKED)
+    case.assertEqual(result.reason_code, "be_two_r_unproven")
+    case.assertEqual(case.runtime.store.load_executions_for_symbol(case.account, case.symbol), before)
+    case.assertNotIn("wedge_be_partial_intent",
+                     case.runtime.store.get_robot_candidate(case.candidate_id).robot_state["execution"])
+    case.assertEqual(case.runtime.store.get_position_projection(case.key), position)
+    case.assertEqual(case.runtime.store.get_protection_projection(case.key), protection)
+
     result = dispatch(thin)
     after = case.runtime.store.load_executions_for_symbol(case.account, case.symbol)
     actual = case.runtime.store.get_robot_candidate(case.candidate_id).robot_state["execution"]
