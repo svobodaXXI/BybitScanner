@@ -68,6 +68,83 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_selected_native_pool_warms_independently_and_serves_ready_peer(self):
+        from copy import deepcopy
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        first, source1, _, recent1, _, now = fixture.recent_fixture()
+        later, raw2, _, recent2, _, next_now = fixture.recent_fixture(day_offset=8000)
+        later.candidate_id = "box-robot-2"
+        later.symbol = SimpleNamespace(value="ETHUSDT")
+        later.signal_snapshot["identity"]["symbol"] = "ETHUSDT"
+        later.snapshot_sha256 = "b" * 64
+        source2 = deepcopy(raw2)
+        source2["tape"]["symbol"] = "ETHUSDT"
+        source2["subscription_acks"] = {key.replace("BTCUSDT", "ETHUSDT"): value
+                                        for key, value in source2["subscription_acks"].items()}
+        for _, frame in source2["book_frames"]:
+            frame["topic"] = frame["topic"].replace("BTCUSDT", "ETHUSDT")
+            frame["data"]["s"] = "ETHUSDT"
+        for row in recent2["result"]["list"]:
+            row["symbol"] = "ETHUSDT"
+        cold = {**source2, "book_frames": tuple(row for row in source2["book_frames"] if row[0] <= now),
+                "tape": {**source2["tape"], "prints": tuple(p for p in source2["tape"]["prints"]
+                                                         if p.received_at_ms <= now)}}
+        self.assertTrue(cold["book_frames"])
+        self.assertLess(len(cold["book_frames"]), len(source2["book_frames"]))
+        contexts = {symbol: SimpleNamespace(symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")}
+        snapshots = {"BTCUSDT": source1, "ETHUSDT": cold}
+        leases, released, callbacks = set(), [], []
+        def subscribe(symbol):
+            leases.add(symbol)
+            return contexts[symbol]
+        def release(symbol):
+            released.append(symbol)
+            leases.discard(symbol)
+        hub = SimpleNamespace(flow_only_capacity=2, subscribe_flow_only=subscribe,
+            release_flow_only=release, promote_flow_research_book=lambda ctx, rolling=False: True,
+            private_passive_wedge_snapshot=lambda ctx: snapshots[ctx.symbol],
+            list_contexts=lambda: ())
+        records = [later, first]  # colder source has first policy priority
+        clock = [now]
+        rest = _REST(recent1, None, None)
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records), box_capture_path=Path("unused-box.json"))
+        observer.bind_box_entry_callback(lambda host, epoch: callbacks.append((host.candidate_id, epoch)))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        def hosts(_db, _now, *, candidate_id=None):
+            return tuple((record, 2) for record in records if record.candidate_id == candidate_id)
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
+                    observer, "_save_box_capture"):
+                self.assertEqual(observer.once(include_recent=True), 0)
+                self.assertEqual(callbacks, [(first.candidate_id, 2)])
+                self.assertEqual(leases, {"BTCUSDT", "ETHUSDT"})
+                self.assertEqual(released, [])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertIsNotNone(observer.get_box_recent(first))
+                self.assertIsNone(observer.get_box_recent(later))
+                cursor = observer._native_pool["ETHUSDT"][2][2]
+                snapshots["ETHUSDT"] = source2
+                clock[0] = next_now
+                rest.recent = recent2
+                self.assertEqual(observer.once(include_recent=True), 0)
+                self.assertEqual(callbacks, [(first.candidate_id, 2), (later.candidate_id, 2)])
+                self.assertEqual(len(rest.requests), 2)
+                self.assertEqual(rest.requests[-1][1]["symbol"], "ETHUSDT")
+                self.assertIs(observer._native_pool["ETHUSDT"][2][2], cursor)
+                self.assertEqual(released, [])
+                self.assertIsNotNone(observer.get_box_recent(later))
+                self.assertIsNone(observer.get_box_recent(first))
+                records[:] = [later]
+                observer.once()
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(leases, {"ETHUSDT"})
+        finally:
+            observer.close()
+        self.assertEqual(leases, set())
+
     def test_capture_only_wedge_subscribes_without_robot_or_rest_evidence(self):
         """Independent Wedge diagnostic never certifies or changes admission."""
         requests = []

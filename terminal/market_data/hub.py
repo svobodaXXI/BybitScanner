@@ -495,6 +495,11 @@ class MarketDataHub:
                 self._send_subscribe(ws, context)
         return context
 
+    @property
+    def flow_only_capacity(self) -> int:
+        """Bounded passive source slots; never capital or order capacity."""
+        return self._flow_only_capacity
+
     def subscribe_flow_only(
         self, symbol: str, *, capture_book: bool = False,
     ) -> _FlowOnlyContext | SymbolContext | None:
