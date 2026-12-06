@@ -13,6 +13,7 @@ from decimal import Decimal, ROUND_CEILING
 import sqlite3
 from typing import Iterable
 
+from robot_state_machine import TRIANGLE_PATTERNS
 from terminal.domain.models import Category, PositionKey, TradingAccountId
 from terminal.persistence.sqlite_store import (
     PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord, SQLiteStore,
@@ -44,7 +45,7 @@ def _targeting_pristine(store, account, candidate):
     """Only exact native unsubmitted targeting; never a STOP retry."""
     state = candidate.robot_state or {}
     pattern = candidate.signal_snapshot.get("pattern")
-    direction = {"Triangle Compression": None, "Falling Wedge": "LONG",
+    direction = {**dict.fromkeys(TRIANGLE_PATTERNS), "Falling Wedge": "LONG",
                  "Rising Wedge": "SHORT"}
     if (account.value != "paper" or candidate.status != "APPROVED"
             or candidate.trading_account_id != account
@@ -83,7 +84,7 @@ def _targeting_pristine(store, account, candidate):
             or state.get("direction") != direction[pattern]
             or state.get("phase") != "WAITING_BREAKOUT"):
         return False
-    elif pattern == "Triangle Compression":
+    elif pattern in TRIANGLE_PATTERNS:
         if attempt is not None:
             return False
     else:
