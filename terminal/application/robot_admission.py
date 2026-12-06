@@ -20,7 +20,7 @@ import time
 
 from robot_candidate_store import approve_candidate, load_candidate
 import robot_l_shape
-from robot_state_machine import is_supported_pattern
+from robot_state_machine import ASCENDING_TRIANGLE_PATTERN, TRIANGLE_PATTERNS, is_supported_pattern
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
 from terminal.persistence.source_terminal_events import (
     SourceTerminalEventError, load_terminal_identities, source_terminal_events_path,
@@ -152,7 +152,7 @@ def reserve_triangle_first_impulse(
             or runtime.version != expected_ready_version
             or record is None or record.trading_account_id != PAPER_ACCOUNT_ID
             or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") != "Triangle Compression"
+            or record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS
             or not isinstance(record.robot_state, Mapping)
             or record.robot_state.get("execution") not in (None, {})
             or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
@@ -178,6 +178,9 @@ def reserve_triangle_first_impulse(
         quote, intent = freeze_triangle_impulse_intent(
             record, receipt, book, ready_version=runtime.version,
             tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
+        if (record.signal_snapshot.get("pattern") == ASCENDING_TRIANGLE_PATTERN
+                and receipt.absorption.direction != "LONG"):
+            return None
         proposal = triangle_first_impulse_campaign_proposal(
             store, PAPER_ACCOUNT_ID, record=record, receipt=receipt, intent=intent,
             ready_version=runtime.version, now_ms=clock_ms())
@@ -582,7 +585,7 @@ def scanner_candidate_admission_error(candidate: Mapping[str, Any]) -> str | Non
     # admit a *new* standalone double-extremum trade from that source.
     if str(snapshot.get("pattern", "")).strip() in robot_l_shape.DOUBLE_PATTERNS:
         return "Double Top/Bottom is auxiliary-only, not a Robot entry strategy"
-    if snapshot.get("pattern") == "Triangle Compression":
+    if snapshot.get("pattern") in TRIANGLE_PATTERNS:
         if str(candidate.get("timeframe", "")).strip() != "5":
             return "Scanner candidate pattern is not supported by Robot"
         from pattern_robot_integration import is_robot_executable_signal
@@ -695,7 +698,7 @@ def admit_robot_candidate(
             and snapshot_sha256 != expected_snapshot_sha256):
         raise RobotAdmissionRejected("Robot candidate immutable snapshot changed")
     is_l_shape = robot_l_shape.is_l_shape_snapshot(snapshot)
-    is_triangle = snapshot.get("pattern") == "Triangle Compression"
+    is_triangle = snapshot.get("pattern") in TRIANGLE_PATTERNS
     if is_triangle and reentry is not None:
         raise RobotAdmissionRejected("Triangle direction and campaign require actual impulse")
 
