@@ -879,6 +879,52 @@ class ObserverTests(unittest.TestCase):
         self.assertTrue(match_existing_pattern_flow(scope, receipt, now_ms=clock()))
         observer.close()
 
+    def test_box_relative_activity_reuses_corroborated_prints_without_veto(self):
+        from dataclasses import replace
+        from terminal.market_data.passive_box_replay import join_box_recent_prints
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, snapshot, cursor, recent, window, now = L200WindowTests().recent_fixture()
+        sparse = join_box_recent_prints(record, snapshot, cursor, recent,
+                                        window=window, decision_ms=now)
+        self.assertIsNotNone(sparse)
+        self.assertIsNone(sparse.relative_print_activity)
+        self.assertTrue(sparse.print_transition.buy_wave_accelerating)
+        self.assertTrue(sparse.absorption.observation.repeated_recovery_observed)
+        original = snapshot["tape"]["prints"]
+        start, _ = window
+        extras = (
+            replace(original[-2], trade_id="extra_baseline_buy",
+                    timestamp_ms=start+6500, received_at_ms=start+6500,
+                    quantity=Decimal("1")),
+            replace(original[-2], trade_id="extra_current_buy",
+                    timestamp_ms=start+18000, received_at_ms=start+18000,
+                    quantity=Decimal("1")),
+        )
+        ordered = sorted(original+extras, key=lambda p: p.timestamp_ms)
+        prints = tuple(replace(p, sequence=i+1) for i, p in enumerate(ordered))
+        dense_source = {**snapshot, "tape": {**snapshot["tape"], "prints": prints}}
+        dense_rest = {**recent, "result": {**recent["result"], "list": [
+            {"symbol": record.symbol.value, "execId": p.trade_id,
+             "time": str(p.timestamp_ms), "seq": str(p.sequence),
+             "side": p.side, "price": str(p.price), "size": str(p.quantity)}
+            for p in prints
+        ]}}
+        dense = join_box_recent_prints(record, dense_source, cursor, dense_rest,
+                                        window=window, decision_ms=now)
+        self.assertIsNotNone(dense)
+        self.assertEqual(dense.matched_prints, 5)
+        self.assertEqual(dense.relative_print_activity.total.count_ratio, Decimal("2"))
+        self.assertEqual(dense.relative_print_activity.total.notional_ratio,
+                         Decimal("1122") / Decimal("400"))
+        self.assertEqual(dense.relative_print_activity.known_at_ms, now)
+        self.assertTrue(dense.print_transition.buy_wave_accelerating)
+        self.assertTrue(dense.absorption.observation.repeated_recovery_observed)
+        self.assertFalse(dense.source_complete)
+        self.assertFalse(dense.trading_authorized)
+        self.assertIsNone(join_box_recent_prints(record, dense_source, cursor, recent,
+                                                window=window, decision_ms=now))
+
     def test_recent_box_observer_reuses_selected_lease_without_waiting_for_m1(self):
         from tests.test_sustained_absorption import L200WindowTests
 

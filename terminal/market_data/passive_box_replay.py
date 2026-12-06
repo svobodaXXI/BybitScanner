@@ -11,7 +11,7 @@ from decimal import Decimal
 
 from robot_entry_flow_evidence import (
     FlowTransition, TakerPrint, aggregate_taker_prints, compare_flow_windows,
-    existing_pattern_entry_scope,
+    existing_pattern_entry_scope, RecentPrintActivity, measure_recent_print_activity,
 )
 from terminal.market_data.ikigai_box_reversal_research import BoxBoundAbsorption
 from terminal.market_data.impulse_producer import certified_snapshot
@@ -404,6 +404,8 @@ class BoxRecentPrintJoin:
     start_ms: int
     end_ms: int
     matched_prints: int
+    # Optional descriptive measurement; not part of receipt identity or authorization.
+    relative_print_activity: RecentPrintActivity | None = field(default=None, compare=False)
     source_kind: str = field(default="BYBIT_RECENT_TRADE_EXACT_OVERLAP", init=False)
     source_complete: bool = field(default=False, init=False)
     trading_authorized: bool = field(default=False, init=False)
@@ -582,12 +584,27 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
     )
     if joined is None:
         return None
+    # Reuse the already corroborated source interval. A missing comparison
+    # is not an entry veto and cannot change the established receipt digest.
+    activity = None
+    try:
+        tape = tuple(TakerPrint(joined.symbol, p.trade_id, p.timestamp_ms,
+                                p.side, p.price, p.quantity)
+                     for p in snapshot["tape"]["prints"]
+                     if joined.start_ms <= p.timestamp_ms < joined.end_ms)
+        activity = measure_recent_print_activity(
+            tape, symbol=joined.symbol, start_ms=joined.start_ms,
+            end_ms=joined.end_ms, decision_ms=joined.available_at_ms,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        pass
     return BoxRecentPrintJoin(
         BoxBoundAbsorption(joined.candidate_id, joined.state_revision,
                            joined.snapshot_sha256, joined.symbol, joined.generation,
                            joined.available_at_ms, joined.absorption),
         joined.print_transition, joined.print_facts_sha256,
         joined.start_ms, joined.end_ms, joined.matched_prints,
+        relative_print_activity=activity,
     )
 
 
