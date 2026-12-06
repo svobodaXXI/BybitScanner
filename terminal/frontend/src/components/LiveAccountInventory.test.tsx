@@ -22,13 +22,13 @@ describe("LiveAccountInventory", () => {
     expect(screen.getByTestId("live-positions-surface").parentElement).toBe(document.body);
     expect(screen.getByRole("dialog", { name: "Открытые позиции" })).toHaveTextContent("Main Bybit");
     const summary = screen.getByLabelText("Сводка активного счёта");
-    expect(summary).toHaveTextContent(/Wallet.*342\.75.*Equity.*89\.79.*⚔ 3\.5.*7366\.03 USDT/);
+    expect(summary).toHaveTextContent(/Wallet.*342\.75.*Equity.*89\.79.*⚔ 147\.3.*7366\.03 USDT/);
     expect(summary).not.toHaveTextContent("Available");
     const home = screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")!;
     expect(home.querySelector(".live-position-pnl strong")).toHaveTextContent("-150.35 USDT");
     expect(home.querySelector(".live-position-pnl small")).toHaveTextContent("−41.07%");
-    expect(home).toHaveTextContent("Объём 35300 HOME · 366.03 USDT · ⚔ 1.2");
-    expect(screen.getByLabelText("Всего рабочих объёмов")).toHaveClass("is-normal");
+    expect(home).toHaveTextContent("Объём 35300 HOME · 366.03 USDT · ⚔ 7.3");
+    expect(screen.getByLabelText("Всего рабочих объёмов")).toHaveClass("is-high");
     expect(home).toHaveTextContent("Цена 0.0103691Mark 0.0061085");
     expect(home).not.toHaveTextContent(/\bSize\b|\bEntry\b/);
     expect(screen.getByRole("button", { name: /^Открыть ETHUSDT/ }).closest("article")).toHaveTextContent("7000.00 USDT");
@@ -42,6 +42,7 @@ describe("LiveAccountInventory", () => {
       ...position, mark_price: "1",
     })) }} {...props} />);
     expect(screen.getByLabelText("Сводка активного счёта")).toHaveTextContent("7366.03 USDT");
+    expect(screen.getByLabelText("Всего рабочих объёмов")).toHaveTextContent("⚔ 147.3");
     expect(screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")).toHaveTextContent("366.03 USDT");
   });
 
@@ -56,19 +57,19 @@ describe("LiveAccountInventory", () => {
     rerender(<LiveAccountInventory projection={{ ...projection, account_id: "bybit-next", session_generation: 3,
       positions: [{ symbol: "SOLUSDT", side: "Long", size: "4", average_entry: "100", mark_price: "110", unrealized_pnl: "40", engaged_wv: "0.4" }] }} {...renderProps} />);
     expect(screen.queryByText("BTCUSDT")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Сводка активного счёта")).toHaveTextContent(/⚔ 0\.4.*400\.00 USDT/);
+    expect(screen.getByLabelText("Сводка активного счёта")).toHaveTextContent(/⚔ 8\.0.*400\.00 USDT/);
     expect(screen.getByLabelText("Сводка активного счёта")).not.toHaveTextContent("⚔ 3.5");
     fireEvent.click(screen.getByRole("button", { name: /^Открыть SOLUSDT/ }));
     expect(onNavigate).toHaveBeenCalledWith("SOLUSDT");
   });
 
-  it("fails closed when authoritative engaged WV is unavailable", () => {
+  it("derives entry WV despite missing legacy mark-based WV", () => {
     render(<LiveAccountInventory projection={{ ...projection, positions: [
       { symbol: "BTCUSDT", side: "Long", size: "10", average_entry: "100", mark_price: "110", unrealized_pnl: "100", engaged_wv: null },
     ] }} {...props} activeSymbol="BTCUSDT" />);
 
     const summary = screen.getByLabelText("Сводка активного счёта");
-    expect(summary).toHaveTextContent(/⚔ —.*1000\.00 USDT/);
+    expect(summary).toHaveTextContent(/⚔ 20\.0.*1000\.00 USDT/);
     expect(summary).not.toHaveTextContent("⚔ 22.0");
   });
 
@@ -92,7 +93,7 @@ describe("LiveAccountInventory", () => {
     const total = screen.getByLabelText("Всего рабочих объёмов");
     expect(total).toHaveTextContent("⚔ 20.0");
     expect(total).toHaveClass("is-high");
-    expect(screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")).toHaveTextContent("450.00 USDT · ⚔ 10.0");
+    expect(screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")).toHaveTextContent("450.00 USDT · ⚔ 9.0");
     rerender(<LiveAccountInventory projection={{ ...projection, one_wv_usdt: "100", positions }} {...props} />);
     expect(total).toHaveTextContent("⚔ 10.0");
     expect(total).toHaveClass("is-normal");

@@ -11,6 +11,8 @@ type SocketFactory = (url: string) => WebSocket;
 export const FIRST_SNAPSHOT_DEADLINE_MS = 2000;
 type NavigationTransport = {
   attempts: number; opens: number; closes: number; rejected: number; timeouts: number;
+  handshakeTimeouts: number; snapshotTimeouts: number;
+  acceptedHandshakeMs: number | null; acceptedDataMs: number | null;
 };
 
 const initialSnapshot = (): MarketDataSnapshot => ({
@@ -85,7 +87,10 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
 
   getNavigationTransportTiming = () => {
     const value = this.navigationTransport;
-    return value ? `WS ${value.attempts} попыток / ${value.opens} открытий / ${value.closes} закрытий / ${value.rejected} отклонений / ${value.timeouts} тайм-аутов` : null;
+    if (!value) return null;
+    const ms = (n: number | null) => n === null ? "—" : String(Math.round(Math.max(0, n)));
+    return `WS ${value.attempts} попыток / ${value.opens} открытий / ${value.closes} закрытий / ${value.rejected} отклонений / ${value.timeouts} тайм-аутов`
+      + ` · до открытия ${value.handshakeTimeouts}, после открытия ${value.snapshotTimeouts} · успешный WS: открытие ${ms(value.acceptedHandshakeMs)} мс, данные +${ms(value.acceptedDataMs)} мс`;
   };
 
   subscribe = (listener: () => void) => {
@@ -114,7 +119,8 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
     this.fastSwitchRetryAvailable = true;
     this.awaitingFirstSnapshot = true;
     this.firstSnapshotRecoveryAvailable = true;
-    this.navigationTransport = { attempts: 0, opens: 0, closes: 0, rejected: 0, timeouts: 0 };
+    this.navigationTransport = { attempts: 0, opens: 0, closes: 0, rejected: 0, timeouts: 0,
+      handshakeTimeouts: 0, snapshotTimeouts: 0, acceptedHandshakeMs: null, acceptedDataMs: null };
     this.replaceConnection(false);
   };
 
@@ -132,11 +138,16 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
       authority?.streamId,
       authority?.eventSequence,
     );
+    const connectAt = performance.now();
+    let openedAt: number | null = null;
     const socket = this.socketFactory(websocketUrl(path));
     this.socket = socket;
     if (this.awaitingFirstSnapshot && this.navigationTransport) this.navigationTransport.attempts++;
     socket.onopen = () => {
-      if (this.socket === socket && this.awaitingFirstSnapshot && this.navigationTransport) this.navigationTransport.opens++;
+      if (this.socket === socket && this.awaitingFirstSnapshot && this.navigationTransport) {
+        openedAt = performance.now();
+        this.navigationTransport.opens++;
+      }
     };
     if (this.awaitingFirstSnapshot && this.firstSnapshotRecoveryAvailable) {
       this.firstSnapshotTimer = setTimeout(() => {
@@ -144,7 +155,11 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
         if (this.socket !== socket || !this.awaitingFirstSnapshot) return;
         this.firstSnapshotRecoveryAvailable = false;
         this.fastSwitchRetryAvailable = false;
-        if (this.navigationTransport) this.navigationTransport.timeouts++;
+        if (this.navigationTransport) {
+          this.navigationTransport.timeouts++;
+          if (openedAt === null) this.navigationTransport.handshakeTimeouts++;
+          else this.navigationTransport.snapshotTimeouts++;
+        }
         this.markDisconnected();
         this.replaceConnection(false);
       }, FIRST_SNAPSHOT_DEADLINE_MS);
@@ -171,6 +186,10 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
       }
       if (result.decision === "IGNORED_STALE") return;
       if (this.awaitingFirstSnapshot) {
+        if (this.navigationTransport && openedAt !== null) {
+          this.navigationTransport.acceptedHandshakeMs = openedAt - connectAt;
+          this.navigationTransport.acceptedDataMs = performance.now() - openedAt;
+        }
         this.clearFirstSnapshotTimer();
         this.awaitingFirstSnapshot = false;
         this.firstSnapshotRecoveryAvailable = false;

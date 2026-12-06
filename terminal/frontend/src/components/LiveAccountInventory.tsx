@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import type { AccountWorkspaceProjection } from "../accountWorkspace/accountWorkspaceStore";
 import { formatPositionPnlPercent, positionPnlPercentFromEntryNotional } from "../marketData/positionPnl";
 import { baseAssetFromSymbol } from "../marketData/symbol";
-import { formatWorkingVolume, mainPositionWorkingVolume, totalWorkingVolumes, workingVolumeTotalClass } from "../marketData/positionWorkingVolume";
+import { formatWorkingVolume, mainPositionWorkingVolume, mainPositionEntryNotional, mainEntryWorkingVolume, totalWorkingVolumes, workingVolumeTotalClass } from "../marketData/positionWorkingVolume";
 
 const text = (value: unknown) => typeof value === "string" && value ? value : "—";
 const side = (value: unknown) => {
@@ -36,13 +36,6 @@ const positionValue = (position: Record<string, unknown>) => {
   return Number.isFinite(value) ? value : 0;
 };
 
-const entryPositionValue = (position: Record<string, unknown>): number | null => {
-  const size = Math.abs(Number(position.size));
-  const price = Number(position.average_entry);
-  const value = size * price;
-  return size > 0 && price > 0 && Number.isFinite(value) ? value : null;
-};
-
 export function LiveAccountInventory({
   projection, activeAccountName, activeSymbol, onClose, onNavigate,
 }: {
@@ -67,10 +60,11 @@ export function LiveAccountInventory({
   const activePositionPinned = positions.length > 1 && text(positions[0]?.position.symbol) === activeSymbol;
   const mainEntryAmounts = projection?.environment === "MAINNET";
   const displayedValues = positions.map(({ position }) =>
-    mainEntryAmounts ? entryPositionValue(position) : positionValue(position));
+    mainEntryAmounts ? mainPositionEntryNotional(position) : positionValue(position));
   const totalPositionValue = totalWorkingVolumes(displayedValues);
   const engagedValues = positions.map(({ position }) =>
-    mainPositionWorkingVolume(position, projection?.one_wv_usdt));
+    mainEntryAmounts ? mainEntryWorkingVolume(position, projection?.one_wv_usdt)
+      : mainPositionWorkingVolume(position, projection?.one_wv_usdt));
   const totalEngagedWv = totalWorkingVolumes(engagedValues);
   return createPortal(
     <div className="live-positions-surface" data-testid="live-positions-surface" role="presentation">

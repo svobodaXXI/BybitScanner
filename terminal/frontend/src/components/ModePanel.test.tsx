@@ -109,13 +109,16 @@ describe("ModePanel position PnL", () => {
     const { container, rerender } = render(<ModePanelView {...props} accountWorkspaceProjection={projection} />);
     const lines = () => Array.from(container.querySelectorAll(".paper-position-pnl"));
     const badge = () => container.querySelector(".paper-wv-amount")?.textContent;
+    const swords = () => container.querySelector(".paper-wv-value")?.textContent;
     expect(badge()).toBe("200");
+    expect(swords()).toContain("40.0");
     expect(lines().map((el) => el.textContent)).toEqual(["−6.00 USDT", "−3.00%"]);
     expect(lines().every((el) => el.classList.contains("negative"))).toBe(true);
     rerender(<ModePanelView {...props} accountWorkspaceProjection={{
-      ...projection, positions: [{ ...projection.positions[0], mark_price: "102", unrealized_pnl: "4" }],
+      ...projection, positions: [{ ...projection.positions[0], mark_price: "102", unrealized_pnl: "4", engaged_wv: "1" }],
     }} />);
     expect(badge()).toBe("200");
+    expect(swords()).toContain("40.0");
     expect(lines().map((el) => el.textContent)).toEqual(["+4.00 USDT", "+2.00%"]);
     expect(lines().every((el) => el.classList.contains("positive"))).toBe(true);
     rerender(<ModePanelView {...props} accountWorkspaceProjection={{
