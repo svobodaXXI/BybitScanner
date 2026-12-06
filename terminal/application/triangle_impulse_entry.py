@@ -17,6 +17,7 @@ from robot_entry_limit import (
     L_SHAPE_IMPULSE_LIMIT_MODE, freeze_l_shape_impulse_intent,
     MIRROR_IMPULSE_LIMIT_MODE, freeze_mirror_impulse_intent,
 )
+from robot_state_machine import ASCENDING_TRIANGLE_PATTERN, TRIANGLE_PATTERNS
 from terminal.api.models import CommandResultStatus
 from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
 from terminal.application.robot_admission import (
@@ -189,7 +190,7 @@ def _commit_boundary_impulse_entry(
     prepared_campaign=None,
 ):
     patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
     mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
         WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
     phase = MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
@@ -377,7 +378,10 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
             and record.signal_snapshot["pattern"] in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-                ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
+                ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
+            and (record.signal_snapshot["pattern"] != ASCENDING_TRIANGLE_PATTERN
+                 or (record.robot_state["pattern"] == ASCENDING_TRIANGLE_PATTERN
+                     and record.robot_state["direction"] == "LONG"))
             and (not wedge or record.robot_state["direction"] ==
                  {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
             and record.robot_state["phase"] == (MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else

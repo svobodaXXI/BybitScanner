@@ -881,7 +881,7 @@ class RobotBreakoutMonitor:
             phase = record.robot_state.get("phase")
             execution = record.robot_state.get("execution") or {}
 
-            if (record.signal_snapshot.get("pattern") == "Triangle Compression"
+            if (record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS
                     or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
                 if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
                     try:
@@ -1397,7 +1397,7 @@ class RobotBreakoutMonitor:
     def _advance_one(self, record: RobotCandidateRecord) -> bool:
         if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
             return self._advance_owned_triangle_impulse(record)
-        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+        if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
             if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
                 return self._advance_owned_triangle_impulse(record)
             # Unbound legacy runtime still rejects unsupported, unstaged
@@ -1405,7 +1405,7 @@ class RobotBreakoutMonitor:
             if record.robot_state is None:
                 self._invalidate_unsupported_pattern(
                     record, robot_state_machine.RobotStateMachineError(
-                        "unsupported Robot v0.1 pattern: Triangle Compression"))
+                        f"unsupported Robot v0.1 pattern: {record.signal_snapshot.get('pattern')}"))
                 return True
             # Do not bind direction from candles or churn source revisions.
             # Release the inert slot only at the original apex or durable STOP.
@@ -3454,7 +3454,7 @@ class RobotBreakoutMonitor:
         average_entry = entry_evidence.average_entry
         try:
             payload = self._candidate_payload(record)
-            if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
                 intent = execution["triangle_impulse_intent"]
                 if execution.get("entry_mode") != robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
                     raise robot_protection.RobotProtectionError("Triangle owned intent missing")
