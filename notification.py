@@ -55,6 +55,7 @@ PATTERN_LABELS_RU = {
     "Rising Wedge": "Клин",
     "Triangle Compression": "Треугольник",
     "Ascending Triangle": "Поджатие",
+    "Descending Triangle": "Поджатие",
     "No wedge": "Клин не найден",
     "Unknown": "Неизвестная структура",
 }
@@ -573,7 +574,7 @@ def send_signal(
 
     # Do not emit an orphan text-only Scanner card when its image was
     # missing at send time. The caller can retain/retry the same signal.
-    ascending = result.get("pattern") == "Ascending Triangle"
+    ascending = result.get("pattern") in ("Ascending Triangle", "Descending Triangle")
     if not ascending:
         all_delivered = send_message_to_recipients(message)
 
@@ -594,7 +595,7 @@ def send_signal(
         # This family is trading-only. A missing durable candidate is a
         # failed signal delivery, not a Telegram observation card.
         if not test_mode and not robot_candidate_id:
-            print(f"[ASCENDING HANDOFF FAILED] {symbol} {timeframe}m")
+            print(f"[COMPRESSION HANDOFF FAILED] {symbol} {timeframe}m")
             return False
         all_delivered = send_message_to_recipients(message)
 

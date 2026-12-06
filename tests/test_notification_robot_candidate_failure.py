@@ -81,13 +81,15 @@ class RobotCandidateFailureWarningTests(unittest.TestCase):
         return [call for call in messages.call_args_list if call.args[2] == WARNING]
 
     def test_ascending_without_candidate_does_not_publish_observation(self):
-        signal = {**_signal(), "pattern": "Ascending Triangle"}
-        delivered, messages, photos, create = self._send(
-            candidate_error=RuntimeError("persistence failed"), signal=signal)
-        self.assertFalse(delivered)
-        create.assert_called_once()
-        messages.assert_not_called()
-        photos.assert_not_called()
+        for pattern in ("Ascending Triangle", "Descending Triangle"):
+            with self.subTest(pattern=pattern):
+                signal = {**_signal(), "pattern": pattern}
+                delivered, messages, photos, create = self._send(
+                    candidate_error=RuntimeError("persistence failed"), signal=signal)
+                self.assertFalse(delivered)
+                create.assert_called_once()
+                messages.assert_not_called()
+                photos.assert_not_called()
 
     def test_persistence_success_sends_no_warning_and_keeps_robot_button(self):
         delivered, messages, photos, create = self._send(

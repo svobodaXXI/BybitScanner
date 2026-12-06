@@ -134,6 +134,9 @@ def build_chart_title(symbol, result):
         "Ascending Triangle":
             'Поджатие',
 
+        "Descending Triangle":
+            'Поджатие',
+
         "No wedge":
             'Клин не найден',
 

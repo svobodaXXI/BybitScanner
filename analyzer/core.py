@@ -112,6 +112,7 @@ def analyze_symbol(symbol, *, timeframe=None):
         # Independent of the global same-side pivot filter: equal highs may
         # be absent from the legacy lists. No second OHLC fetch or Scanner.
         ascending = _ascending_result(symbol, timeframe, wedge_df)
+        descending = _ascending_result(symbol, timeframe, wedge_df, direction="SHORT")
 
         if (
             len(highs) < 3
@@ -132,6 +133,7 @@ def analyze_symbol(symbol, *, timeframe=None):
                 "data": df,
                 "wedge_decision_candles": wedge_df,
                 "ascending_result": ascending,
+                "descending_result": descending,
             }
 
         # =========================
@@ -159,6 +161,7 @@ def analyze_symbol(symbol, *, timeframe=None):
                 "data": df,
                 "wedge_decision_candles": wedge_df,
                 "ascending_result": ascending,
+                "descending_result": descending,
             }
 
         result = _complete_pattern_result(symbol, timeframe, wedge_df, result)
@@ -195,6 +198,7 @@ def analyze_symbol(symbol, *, timeframe=None):
             "data": df,
             "wedge_decision_candles": wedge_df,
             "ascending_result": ascending,
+                "descending_result": descending,
         }
 
     except Exception:
@@ -206,18 +210,20 @@ def analyze_symbol(symbol, *, timeframe=None):
         raise
 
 
-def _ascending_result(symbol, timeframe, candles):
+def _ascending_result(symbol, timeframe, candles, *, direction="LONG"):
     """Same closed M5 frame; legacy Wedge result remains independent."""
-    if timeframe != "5":
+    if timeframe != "5" or direction not in ("LONG", "SHORT"):
         return None
+    expected = "Ascending Triangle" if direction == "LONG" else "Descending Triangle"
     try:
-        result = analyze_ascending(candles, len(candles)-1)
-        if not result or result.get("pattern") != "Ascending Triangle":
+        result = (analyze_ascending(candles, len(candles)-1) if direction == "LONG"
+                  else analyze_ascending(candles, len(candles)-1, direction=direction))
+        if not result or result.get("pattern") != expected:
             return None
         return _complete_pattern_result(symbol, timeframe, candles, result)
     except Exception as exc:
         # A new family failure cannot suppress the existing Wedge path.
-        print(f"[ASCENDING ANALYSIS ERROR] {symbol}: {exc}")
+        print(f"[COMPRESSION {direction} ANALYSIS ERROR] {symbol}: {exc}")
         return None
 
 

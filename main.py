@@ -402,11 +402,12 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                 # Preserve the ordinary result and its chart. A second family
                 # shares the complete signal/admission/delivery pipeline.
                 envelopes = [analysis_result]
-                if analysis_result.get("ascending_result") is not None:
-                    ascending_result = analysis_result["ascending_result"]
-                    points = ascending_result["geometry"]["candidate_points"]
-                    envelopes.append({**analysis_result, "result": ascending_result,
-                                      "highs": points["upper"], "lows": points["lower"]})
+                for family_key in ("ascending_result", "descending_result"):
+                    compression_result = analysis_result.get(family_key)
+                    if compression_result is not None:
+                        points = compression_result["geometry"]["candidate_points"]
+                        envelopes.append({**analysis_result, "result": compression_result,
+                                          "highs": points["upper"], "lows": points["lower"]})
                 for candidate_envelope in envelopes:
                     analysis = candidate_envelope.get("result")
 
@@ -425,14 +426,14 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                         print(f"{symbol:<15} {timeframe}m no wedge")
                         continue
 
-                    ascending = pattern == "Ascending Triangle"
+                    ascending = pattern in ("Ascending Triangle", "Descending Triangle")
                     if ascending:
                         from pattern_robot_integration import is_robot_executable_signal
                         # No observation-only publication. Do not mark the signal
                         # delivered or store it in memory without a native adapter.
                         if (not analysis.get("scanner_formation_id")
                                 or not is_robot_executable_signal({**analysis, "symbol": symbol}, timeframe=timeframe)):
-                            print(f"{symbol:<15} {timeframe}m ASCENDING ROBOT HANDOFF UNAVAILABLE")
+                            print(f"{symbol:<15} {timeframe}m COMPRESSION ROBOT HANDOFF UNAVAILABLE")
                             continue
 
                     signal_decision = analysis.get("signal") or {}

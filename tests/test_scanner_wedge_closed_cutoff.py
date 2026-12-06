@@ -110,7 +110,10 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
         self.assertEqual(result["ascending_result"]["pattern"], "Ascending Triangle")
         self.assertTrue(result["ascending_result"]["robot_handoff_ready"])
         self.assertFalse(result["ascending_result"]["scanner_observational_only"])
-        decided, index = ascending.call_args.args
+        self.assertEqual(ascending.call_count, 2)
+        decided, index = ascending.call_args_list[0].args
+        self.assertEqual(ascending.call_args_list[1].kwargs, {"direction": "SHORT"})
+        self.assertIsNone(result["descending_result"])
         self.assertEqual(index, 58)
         pd.testing.assert_frame_equal(decided, result["wedge_decision_candles"])
         chart.assert_not_called()  # rendered only on the ordinary delivery edge
@@ -178,6 +181,37 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
                     "formation_id": result["scanner_formation_id"],
                     "robot_handoff_ready": result["robot_handoff_ready"],
                 }, default=lambda value: value.item(), sort_keys=True))
+
+    def test_short_native_scanner_filter_and_frozen_targeting(self):
+        from tests.test_geometry_ascending_triangle import _candles
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+
+        long = _candles()
+        short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                  high=220-long.low, low=220-long.high))
+        short["time"] = (pd.RangeIndex(len(short))+1)*300_000
+        short["volume"] = 1.0
+        prefix = short.iloc[:206].copy()
+        with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+            result = core._ascending_result("TESTUSDT", "5", prefix, direction="SHORT")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["pattern"], "Descending Triangle")
+        self.assertTrue(result["signal"]["approved"])
+        self.assertEqual(result["confirmation"]["direction"], "WAIT")
+        self.assertTrue(result["robot_handoff_ready"])
+        self.assertFalse(result["scanner_observational_only"])
+        self.assertEqual(result["robot_geometry"]["lower_line"]["slope"], 0)
+        self.assertEqual(result["scanner_geometry_cursor"]["geometry_index"], 205)
+        self.assertEqual(result["scanner_source_candle_time_ms"], int(prefix.iloc[-1]["time"]))
+        self.assertEqual(result["scanner_formation_id"],
+                         f"{int(prefix.iloc[120]['time'])}:{int(prefix.iloc[100]['time'])}")
+        snapshot = build_wedge_geometry_snapshot(
+            "short-filter", "TESTUSDT", "5", result["geometry"], short,
+            now_ms=int(prefix.iloc[-1]["time"])+300_000)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
+        self.assertEqual(len(snapshot["bars"]), 206)
+        self.assertIsNone(core._ascending_result("TESTUSDT", "1", prefix, direction="SHORT"))
 
     def test_fully_closed_latest_bar_is_retained(self):
         frame = _frame()
