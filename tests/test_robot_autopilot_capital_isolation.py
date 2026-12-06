@@ -154,6 +154,47 @@ class SeparationTests(_Case):
 
 
 class PhysicalCapitalStillBlocksTests(_Case):
+    def test_ascending_targeting_at_cap_does_not_reserve_or_erase_ownership(self):
+        from robot_candidate_store import create_signal_snapshot
+        from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+        from tests.test_robot_state_machine import AscendingNativeTargetingTests
+
+        candidate, _, now = AscendingNativeTargetingTests().fixture()
+        snapshot = candidate["signal_snapshot"]
+        self.physical_ideas(19)
+        self.enable_paper_auto()
+
+        def arrive(ref):
+            create_signal_snapshot(snapshot, timeframe="5", store_dir=self.db.candidates,
+                                   candidate_id=ref)
+            return admit_arrived_auto_candidate(
+                self.db.store, ACCOUNT, source=SOURCE_SCANNER, candidate_ref=ref,
+                protection_healthy=_healthy, candidate_fresh=_fresh,
+                candidate_store_dir=self.db.candidates, clock_ms=lambda: now)
+
+        with mock.patch.dict("os.environ", {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+            admitted = arrive("ascending-targeting")
+            self.assertOutcome(admitted, OUTCOME_ALLOW, REASON_ELIGIBLE)
+            self.assertTrue(admitted.candidate_created)
+            self.assertEqual(self.facts_of(admitted)["occupied_ro"], 19)
+            record = self.db.store.get_robot_candidate("ascending-targeting")
+            self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+            self.assertEqual(record.robot_state["phase"], "WAITING_BREAKOUT")
+            self.assertIsNone(record.robot_state["direction"])
+            self.assertEqual(record.robot_state["entry_capital_stage"]["stage"],
+                             TARGETING_CAPITAL_STAGE)
+            self.assertIsNone(self.db.store.get_robot_reentry_attempt_index(
+                ACCOUNT, record.candidate_id))
+            self.assertEqual(self.db.store.load_active_paper_limits(ACCOUNT, record.symbol), ())
+            facts = collect_portfolio_facts(self.db.store, ACCOUNT)
+            self.assertEqual(facts["occupied_ro"], 19)
+            self.assertIn(record.candidate_id,
+                          {item["candidate_id"] for item in facts["targeting_ideas"]})
+            self.assertIn(record.symbol.value, facts["owned_symbols"])
+            duplicate = arrive("ascending-duplicate")
+            self.assertOutcome(duplicate, OUTCOME_WAIT, REASON_SYMBOL_OWNED)
+            self.assertIsNone(self.db.store.get_robot_candidate("ascending-duplicate"))
+
     def test_physical_robot_obligations_still_enforce_the_cap_with_shadow_noise(self):
         self.shadow_allow(19)
         self.physical_ideas(18)
