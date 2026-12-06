@@ -397,6 +397,74 @@ def _box_scope(record, decision_ms):
 
 
 @dataclass(frozen=True, slots=True)
+class DisplayedLevelGrowth:
+    price: Decimal
+    baseline_notional: Decimal
+    current_excess_notional: Decimal
+    minimum_excess_notional: Decimal
+    minimum_relative_to_baseline_median: Decimal
+    observed_since_ms: int
+    last_observed_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayedDepthGrowth:
+    """Fixed-band displayed depth, not placement, execution or participant proof."""
+    baseline_median_notional: Decimal
+    active_level_count: int
+    strongest: DisplayedLevelGrowth | None
+
+
+def _measure_displayed_growth(states, *, side) -> DisplayedDepthGrowth | None:
+    """Use only the already validated L200 states of the same native join.
+
+    Freeze the initial five levels plus the initial spread; do not move the
+    reference with the best quote. Loss of visible outer-band coverage makes
+    the measurement unknown. Track continuous positive excess over the initial
+    displayed quantity, resetting on any return to baseline. A restored level
+    at its original size is not new density. Report the strongest minimum
+    excess and its witnessed lifetime, without a significance threshold.
+    """
+    if not states or side not in ("bids", "asks"):
+        return None
+    initial = dict(getattr(states[0], side))
+    is_bid = side == "bids"
+    levels = sorted(initial, reverse=is_bid)[:5]
+    if len(levels) != 5:
+        return None
+    edge = levels[-1]
+    opposite = (min(p for p, _ in states[0].asks) if is_bid
+                else max(p for p, _ in states[0].bids))
+    baseline_median = sorted(p * initial[p] for p in levels)[2]
+    active = {}
+    for state in states[1:]:
+        book = getattr(state, side)
+        if not book or (min(p for p, _ in book) > edge if is_bid
+                        else max(p for p, _ in book) < edge):
+            return None
+        updated = {}
+        for price, quantity in book:
+            if not (edge <= price < opposite if is_bid else opposite < price <= edge):
+                continue
+            excess = price * (quantity - initial.get(price, Decimal(0)))
+            if excess <= 0:
+                continue
+            prior = active.get(price)
+            since = prior.observed_since_ms if prior is not None else state.event_ms
+            minimum = min(prior.minimum_excess_notional, excess) if prior else excess
+            updated[price] = DisplayedLevelGrowth(
+                price, price * initial.get(price, Decimal(0)), excess, minimum,
+                minimum / baseline_median, since, state.event_ms,
+            )
+        active = updated
+    strongest = max(active.values(), key=lambda item: (
+        item.minimum_excess_notional, item.last_observed_ms-item.observed_since_ms,
+        item.price,
+    ), default=None)
+    return DisplayedDepthGrowth(baseline_median, len(active), strongest)
+
+
+@dataclass(frozen=True, slots=True)
 class BoxRecentPrintJoin:
     absorption: BoxBoundAbsorption
     print_transition: FlowTransition
@@ -406,6 +474,8 @@ class BoxRecentPrintJoin:
     matched_prints: int
     # Optional descriptive measurement; not part of receipt identity or authorization.
     relative_print_activity: RecentPrintActivity | None = field(default=None, compare=False)
+    bid_depth_growth: DisplayedDepthGrowth | None = field(default=None, compare=False)
+    ask_depth_growth: DisplayedDepthGrowth | None = field(default=None, compare=False)
     source_kind: str = field(default="BYBIT_RECENT_TRADE_EXACT_OVERLAP", init=False)
     source_complete: bool = field(default=False, init=False)
     trading_authorized: bool = field(default=False, init=False)
@@ -598,6 +668,14 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         pass
+    bid_growth = ask_growth = None
+    try:
+        _, states = cursor.window(start=joined.start_ms, end=joined.end_ms,
+                                  decision=joined.available_at_ms)
+        bid_growth = _measure_displayed_growth(states, side="bids")
+        ask_growth = _measure_displayed_growth(states, side="asks")
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        pass
     return BoxRecentPrintJoin(
         BoxBoundAbsorption(joined.candidate_id, joined.state_revision,
                            joined.snapshot_sha256, joined.symbol, joined.generation,
@@ -605,6 +683,7 @@ def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
         joined.print_transition, joined.print_facts_sha256,
         joined.start_ms, joined.end_ms, joined.matched_prints,
         relative_print_activity=activity,
+        bid_depth_growth=bid_growth, ask_depth_growth=ask_growth,
     )
 
 

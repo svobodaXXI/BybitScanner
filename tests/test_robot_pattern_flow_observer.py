@@ -879,6 +879,51 @@ class ObserverTests(unittest.TestCase):
         self.assertTrue(match_existing_pattern_flow(scope, receipt, now_ms=clock()))
         observer.close()
 
+    def test_fixed_band_depth_growth_distinguishes_new_level_refill_and_flash(self):
+        from terminal.market_data.passive_box_replay import _measure_displayed_growth
+        from terminal.market_data.sustained_absorption import ReconstructedBook
+        D = Decimal
+        base_bids = tuple((D(p), D(10)) for p in range(100, 95, -1))
+        base_asks = tuple((D(p), D(10)) for p in range(102, 107))
+        def book(i, bids=base_bids, asks=base_asks):
+            return ReconstructedBook("BTCUSDT", 1, i, 1000+i*100, 1000+i*100,
+                                     bids, asks)
+
+        for side in ("bids", "asks"):
+            with self.subTest(side=side):
+                base = base_bids if side == "bids" else base_asks
+                def update(i, quantity, levels=base):
+                    values = levels + (((D(101), D(quantity)),) if quantity else ())
+                    return book(i, **{side: values})
+                baseline = book(0)
+                recovered = _measure_displayed_growth(
+                    (baseline, update(1, 0, base[1:]), update(2, 0)), side=side)
+                self.assertEqual(recovered.active_level_count, 0)
+                growth = _measure_displayed_growth(
+                    (baseline, update(1, 4), update(2, 6), update(3, 5)), side=side)
+                self.assertEqual(growth.active_level_count, 1)
+                self.assertEqual(growth.strongest.price, D(101))
+                self.assertEqual(growth.strongest.baseline_notional, D(0))
+                self.assertEqual(growth.strongest.minimum_excess_notional, D(404))
+                self.assertEqual(growth.strongest.current_excess_notional, D(505))
+                self.assertEqual(growth.strongest.minimum_relative_to_baseline_median,
+                                 D(404) / (D(980) if side == "bids" else D(1040)))
+                self.assertEqual(growth.strongest.observed_since_ms, 1100)
+                self.assertEqual(growth.strongest.last_observed_ms, 1300)
+                flash = _measure_displayed_growth(
+                    (baseline, update(1, 4), update(2, 0), update(3, 6)), side=side)
+                self.assertEqual(flash.strongest.observed_since_ms, 1300)
+                self.assertEqual(flash.strongest.last_observed_ms, 1300)
+                self.assertIsNone(_measure_displayed_growth(
+                    (baseline, update(1, 6, base[:-1])), side=side))
+                # Existing visible level strengthened above, not merely restored to baseline.
+                strengthened = ((base[0][0], D(15)),) + base[1:]
+                known = _measure_displayed_growth(
+                    (baseline, update(1, 0, strengthened), update(2, 0, strengthened)),
+                    side=side)
+                self.assertEqual(known.strongest.baseline_notional, base[0][0]*10)
+                self.assertEqual(known.strongest.minimum_excess_notional, base[0][0]*5)
+
     def test_box_relative_activity_reuses_corroborated_prints_without_veto(self):
         from dataclasses import replace
         from terminal.market_data.passive_box_replay import join_box_recent_prints
@@ -889,6 +934,8 @@ class ObserverTests(unittest.TestCase):
                                         window=window, decision_ms=now)
         self.assertIsNotNone(sparse)
         self.assertIsNone(sparse.relative_print_activity)
+        self.assertEqual(sparse.bid_depth_growth.active_level_count, 0)
+        self.assertEqual(sparse.ask_depth_growth.active_level_count, 0)
         self.assertTrue(sparse.print_transition.buy_wave_accelerating)
         self.assertTrue(sparse.absorption.observation.repeated_recovery_observed)
         original = snapshot["tape"]["prints"]
