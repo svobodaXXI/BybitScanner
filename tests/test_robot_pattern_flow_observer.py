@@ -2276,18 +2276,32 @@ class ObserverTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         for direction in ("LONG", "SHORT"):
-            for stage in ("intent", "fill"):
+            for stage in ("intent", "fill", "safe_fill", "tightened_fill"):
                 with self.subTest(direction=direction, stage=stage):
                     original, source, receipt, book, now = L200WindowTests().impulse_entry_fixture(direction)
                     account, symbol = original.trading_account_id, original.symbol
                     clock = [now]
                     instrument = replace(_instrument(), tick_size=Decimal("0.01"),
                                          quantity_step=Decimal("0.1"), min_order_quantity=Decimal("0.1"))
-                    stop = Decimal(source.signal_snapshot["plan"]["stop_price"])
+                    import robot_protection
+                    if stage == "tightened_fill":
+                        bid, ask = (("93.19", "93.2") if direction == "LONG"
+                                    else ("106.8", "106.81"))
+                        book = replace(book,
+                            bids=(replace(book.bids[0], price=Price(Decimal(bid))),),
+                            asks=(replace(book.asks[0], price=Price(Decimal(ask))),))
+                    entry_price = (book.asks[0].price.value if direction == "LONG"
+                                   else book.bids[0].price.value)
+                    stop = robot_protection.box_stop_for_actual_entry(
+                        source.signal_snapshot, average_entry=entry_price)
+                    if stage == "tightened_fill":
+                        self.assertNotEqual(stop, Decimal(source.signal_snapshot["plan"]["stop_price"]))
+                    exit_price = (stop + (instrument.tick_size if direction == "LONG" else -instrument.tick_size)
+                                  if stage == "safe_fill" else stop)
                     crossed = replace(
                         book,
-                        bids=(replace(book.bids[0], price=Price(stop)),) if direction == "LONG" else book.bids,
-                        asks=(replace(book.asks[0], price=Price(stop)),) if direction == "SHORT" else book.asks,
+                        bids=(replace(book.bids[0], price=Price(exit_price)),) if direction == "LONG" else book.bids,
+                        asks=(replace(book.asks[0], price=Price(exit_price)),) if direction == "SHORT" else book.asks,
                     )
                     provider = MutableBookProvider(symbol.value, crossed if stage == "intent" else book)
                     facts = SimpleNamespace(
@@ -2352,9 +2366,13 @@ class ObserverTests(unittest.TestCase):
                                     symbol.value, update, event_id=f"{symbol.value}:1",
                                     received_at_ms=clock[0])
                                 order = store.get_paper_limit(intent["order_id"], account)
-                                self.assertEqual(order.filled_quantity, 0,
-                                                 "already-triggered STOP allowed owned LIMIT fill")
-                                self.assertEqual(store.load_executions_for_symbol(account, symbol), ())
+                                if stage == "safe_fill":
+                                    self.assertEqual(order.filled_quantity, Decimal("2"))
+                                    self.assertIsNotNone(store.get_open_robot_trade_for_symbol(account, symbol))
+                                else:
+                                    self.assertEqual(order.filled_quantity, 0,
+                                                     "already-triggered STOP allowed owned LIMIT fill")
+                                    self.assertEqual(store.load_executions_for_symbol(account, symbol), ())
                         finally:
                             runtime.close()
 
