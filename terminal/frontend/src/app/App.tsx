@@ -397,7 +397,8 @@ export function App() {
       secondFrame = requestAnimationFrame(() => {
         if (coldTiming.current !== timing || !matchesColdLaunchSnapshot(timing, marketDataStore.getSnapshot())) return;
         coldTiming.current = null;
-        setColdOutput(coldLaunchTimingText(timing, performance.now()));
+        const transport = marketDataStore.getNavigationTransportTiming?.();
+        setColdOutput(coldLaunchTimingText(timing, performance.now()) + (transport ? ` · ${transport}` : ""));
       });
     });
     return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };

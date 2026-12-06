@@ -148,10 +148,34 @@ describe("multiplexed Workspace market-data store", () => {
     expect(store.getSnapshot().book.symbol).toBe("ONGUSDT");
     sockets[2].message(candidate);
     expect(store.getSnapshot().workspace).toMatchObject({ generation: 8, symbol: "BTCUSDT" });
-    expect(store.getNavigationTransportTiming()).toBe("WS 2 попыток / 2 открытий / 0 закрытий / 1 отклонений / 1 тайм-аутов");
+    expect(store.getNavigationTransportTiming()).toContain("WS 2 попыток / 2 открытий / 0 закрытий / 1 отклонений / 1 тайм-аутов · до открытия 0, после открытия 1");
     vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS * 5);
     expect(sockets).toHaveLength(3);
     store.dispose();
+  });
+
+  it("distinguishes a timeout before opening from data wait, without changing recovery", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const sockets: FakeSocket[] = [];
+    const store = new BackendWorkspaceMarketDataStore((url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    });
+    store.start();
+    sockets[0].message(snapshotEvent());
+    store.setSymbol("BTCUSDT", 8);
+    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS);
+    expect(sockets).toHaveLength(3);
+    sockets[1].onopen?.(); // Late callback from abandoned socket is ignored.
+    vi.advanceTimersByTime(120);
+    sockets[2].onopen?.();
+    vi.advanceTimersByTime(80);
+    sockets[2].message({ ...snapshotEvent(), symbol: "BTCUSDT", workspace_generation: 8, stream_id: "btc" });
+    expect(store.getNavigationTransportTiming()).toContain("до открытия 1, после открытия 0 · успешный WS: открытие 120 мс, данные +80 мс");
+    expect(store.getSnapshot().workspace?.generation).toBe(8);
+    store.dispose();
+    expect(store.getNavigationTransportTiming()).toBeNull();
   });
 
   it("cancels first-snapshot deadline on accepted snapshot, timeframe change and dispose", () => {
