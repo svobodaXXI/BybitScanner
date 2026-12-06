@@ -62,3 +62,18 @@ def test_future_bars_cannot_confirm_second_low():
     assert not list(build_ascending_triangle_pairs(candles, 161, 97))
     assert not list(build_ascending_triangle_pairs(candles.iloc[:162], 161, 97))
     assert list(build_ascending_triangle_pairs(candles, 205, 124))
+
+
+def test_later_independent_shelf_is_not_hidden_by_older_episode():
+    indices = [0, 100, 120, 140, 160, 180, 200, 220, 240,
+               260, 280, 300, 320, 330]
+    prices = [60, 110, 90, 110, 97, 110, 104, 140, 120,
+              140, 127, 140, 134, 138]
+    close = np.interp(np.arange(331), indices, prices)
+    candles = pd.DataFrame(dict(open=close, close=close, high=close+0.1,
+                                low=close-0.1))
+    pairs = list(build_ascending_triangle_pairs(candles, 325, 196))
+    assert {round(pair[4]["resistance"], 1) for pair in pairs} == {110.1, 140.1}
+    result = analyze_ascending_triangle(candles, 325, _fresh)
+    assert result is not None
+    assert result.pair_metrics["anchor_sequence"]["resistance"] == pytest.approx(140.1)

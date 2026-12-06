@@ -83,7 +83,10 @@ def build_ascending_triangle_pairs(candles, current_index, max_span):
         return
     highs, lows = local_alternation_pivots(prefix, current_index, include_equal=True)
     for segment in _swing_segments(highs, lows):
+        owned_until = -1
         for start_pos, (_, first) in enumerate(segment):
+            if first["index"] < owned_until:
+                continue
             episode_highs, episode_lows, episode = [], [], []
             resistance = None
             for side, point in segment[start_pos:]:
@@ -138,6 +141,6 @@ def build_ascending_triangle_pairs(candles, current_index, max_span):
             )
             for lower in lower_lines:
                 yield upper, lower, episode_highs, episode_lows, sequence
-            # This structurally supported episode owns its START. Do not
-            # emit its nested tails as competing fresh episodes.
-            break
+            # Suppress only the nested starts of this episode, not a
+            # later independent shelf in the same alternating swing series.
+            owned_until = episode[-1]["index"]
