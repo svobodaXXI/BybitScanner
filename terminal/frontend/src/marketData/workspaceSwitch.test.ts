@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { requestWorkspaceActivation, matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming, matchesColdLaunchSnapshot, coldLaunchTimingText, type ColdLaunchTiming } from "./workspaceSwitch";
+import { requestWorkspaceActivation, matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming, matchesColdLaunchSnapshot, coldLaunchTimingText, recentLoginTimingText, type ColdLaunchTiming } from "./workspaceSwitch";
 import type { MarketDataSnapshot } from "../contracts/marketData";
 
 describe("transactional Workspace activation", () => {
@@ -85,5 +85,24 @@ describe("MAIN position navigation timing", () => {
     expect(navigationTimingText(timing)).toContain("ACK 1100 мс · ожидание снимка");
     expect(navigationTimingText({ ...timing, snapshotAt: 21000 }, 21200))
       .toContain("ACK 1100 мс · снимок +19800 мс · кадр +200 мс · всего 21100 мс");
+  });
+});
+
+describe("previous login timing", () => {
+  const receipt = { response: 150, tls: 70, boot: 400, auth: 200, redirectAt: 1000000 };
+  it("reports separate local login phases and unavailable TLS without inventing tap latency", () => {
+    expect(recentLoginTimingText(JSON.stringify(receipt), 1000100))
+      .toBe("пред. /login: ответ 150 мс, TLS 70 мс, boot +400 мс, auth 200 мс");
+    expect(recentLoginTimingText(JSON.stringify({ ...receipt, tls: null }), 1000100))
+      .toContain("TLS —");
+    expect(recentLoginTimingText(JSON.stringify({ ...receipt, response: null, boot: null }), 1000100))
+      .toContain("ответ — мс");
+  });
+  it("rejects stale, future, malformed or inconsistent diagnostics", () => {
+    for (const raw of [null, "{", JSON.stringify({ ...receipt, auth: -1 }),
+      JSON.stringify({ ...receipt, boot: null }), JSON.stringify({ ...receipt, tls: "70" })])
+      expect(recentLoginTimingText(raw, 1000100)).toBeNull();
+    expect(recentLoginTimingText(JSON.stringify(receipt), 999000)).toBeNull();
+    expect(recentLoginTimingText(JSON.stringify(receipt), 1120001)).toBeNull();
   });
 });
