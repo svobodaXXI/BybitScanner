@@ -961,6 +961,20 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
     ("lshape", "RETEST_DETECTED", "ROBOT_STOPPED before L-shape entry submission", "valid"),
     ("mirror", "RETEST_DETECTED", "ROBOT_STOPPED before L-shape entry submission", "intent"),
     ("mirror", "WAITING_BREAKOUT", "ROBOT_STOPPED before L-shape entry submission", "wrong_phase"),
+    ("wedge", "RETEST_DETECTED", "SKIPPED_POOR_RR", "valid"),
+    ("wedge", "RETEST_DETECTED", "SKIPPED_POOR_RR", "intent"),
+    ("wedge", "RETEST_DETECTED", "SKIPPED_POOR_RR", "bad_rr"),
+    ("wedge", "RETEST_DETECTED", "SKIPPED_POOR_RR", "cancelled_limit"),
+    ("mirror", "RETEST_DETECTED", "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid", "valid"),
+    ("mirror", "RETEST_DETECTED", "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid", "intent"),
+    ("mirror", "RETEST_DETECTED", "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid", "bad_mirror_decision"),
+    ("mirror", "RETEST_DETECTED", "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid", "bad_mirror_timestamp"),
+    ("mirror", "RETEST_DETECTED", "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid", "cancelled_limit"),
+    ("mirror", "L_SHAPE_INVALIDATED", "mirror_error:CandleSourceUnavailable", "valid"),
+    ("mirror", "L_SHAPE_INVALIDATED", "mirror_error:CandleSourceUnavailable", "intent"),
+    ("mirror", "L_SHAPE_INVALIDATED", "mirror_error:CandleSourceUnavailable", "bad_deferred_time"),
+    ("mirror", "L_SHAPE_INVALIDATED", "mirror_error:CandleSourceUnavailable", "unknown_deferred_reason"),
+    ("mirror", "RETEST_DETECTED", "mirror_error:CandleSourceUnavailable", "wrong_phase"),
     ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "valid"),
     ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "intent"),
     ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "bad_rr"),
@@ -1056,6 +1070,19 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
             "stopped_without_entry_at_ms": retired_ms,
             "stopped_without_entry_reason": reason,
         }
+        if reason == "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid":
+            execution["mirror"] = {
+                "strategy_id": "MIRROR_RETEST",
+                "decision": "ATTACHED" if case == "bad_mirror_decision" else "BLOCKED",
+                "mode": "STANDALONE",
+                "reason": "mirror_formation_stop_exceeds_1p5_percent_or_invalid",
+                "decided_at_ms": retired_ms + 1 if case == "bad_mirror_timestamp" else retired_ms - 1,
+            }
+        if reason == "mirror_error:CandleSourceUnavailable":
+            execution = {
+                "mirror_deferred_at_ms": reserved_ms - 1 if case == "bad_deferred_time" else retired_ms - 1,
+                "mirror_deferred_reason": "unknown" if case == "unknown_deferred_reason" else reason,
+            }
         if reason == "SKIPPED_POOR_RR":
             execution["entry_rr_filter"] = {
                 "entry_price": "100", "stop_price": "99", "take_price": "101",
