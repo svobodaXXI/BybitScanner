@@ -403,7 +403,10 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                 # shares the complete signal/admission/delivery pipeline.
                 envelopes = [analysis_result]
                 if analysis_result.get("ascending_result") is not None:
-                    envelopes.append({**analysis_result, "result": analysis_result["ascending_result"]})
+                    ascending_result = analysis_result["ascending_result"]
+                    points = ascending_result["geometry"]["candidate_points"]
+                    envelopes.append({**analysis_result, "result": ascending_result,
+                                      "highs": points["upper"], "lows": points["lower"]})
                 for candidate_envelope in envelopes:
                     analysis = candidate_envelope.get("result")
 
@@ -440,7 +443,7 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                         diary_observed_at_ms = int(time.time() * 1000)
                         diary_result = record_scanner_diary_observation(
                             symbol=symbol,
-                            candidate_envelope=candidate_envelope,
+                            analysis_result=candidate_envelope,
                             timeframe=timeframe,
                             scanner_mode=MODE,
                             observed_at_ms=diary_observed_at_ms,
@@ -524,9 +527,16 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                         # Render only after the legacy card was sent: both use
                         # the existing chart path and exact same closed frame.
                         from analyzer.charts import create_chart
-                        points = analysis["geometry"]["candidate_points"]
-                        create_chart(candidate_envelope["wedge_decision_candles"],
-                                     points["upper"], points["lower"], symbol, analysis)
+                        try:
+                            create_chart(candidate_envelope["wedge_decision_candles"],
+                                         candidate_envelope["highs"], candidate_envelope["lows"],
+                                         symbol, analysis)
+                        except Exception:
+                            # update_signal has already recorded NEW. A failed
+                            # render must not consume this candidate forever.
+                            if not config.TELEGRAM_TEST_MODE:
+                                record_telegram_delivery(signal, False)
+                            raise
 
                     if config.TELEGRAM_TEST_MODE:
                         telegram_sent = send_signal(
