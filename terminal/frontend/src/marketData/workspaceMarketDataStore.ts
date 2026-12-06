@@ -6,9 +6,10 @@ import { applyWorkspaceEvent, type WorkspaceProjectionState } from "./workspaceP
 
 type SocketFactory = (url: string) => WebSocket;
 
-// A silent socket may never deliver onclose. Bound one recovery attempt
-// during symbol navigation; normal reconnect/resnapshot remains unchanged.
+// One fast recovery, then a slower watchdog until an accepted snapshot.
+// A silent replacement socket may never deliver onclose either.
 export const FIRST_SNAPSHOT_DEADLINE_MS = 2000;
+export const RECOVERY_SNAPSHOT_DEADLINE_MS = 10000;
 type NavigationTransport = {
   attempts: number; opens: number; closes: number; rejected: number; timeouts: number;
   handshakeTimeouts: number; snapshotTimeouts: number;
@@ -110,10 +111,12 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
 
   setSymbol = (symbol: string, generation?: number) => {
     const normalized = symbol.trim().toUpperCase();
-    if (!normalized || normalized === this.symbol) return;
-    this.symbol = normalized;
-    this.expectedGeneration = Number.isInteger(generation) && Number(generation) > 0
+    const nextGeneration = Number.isInteger(generation) && Number(generation) > 0
       ? Number(generation) : null;
+    if (!normalized || (normalized === this.symbol
+      && (nextGeneration === null || nextGeneration === this.expectedGeneration))) return;
+    this.symbol = normalized;
+    this.expectedGeneration = nextGeneration;
     // The activation ACK can precede the selected interval's first snapshot.
     // Permit one faster retry, then return to the normal reconnect cadence.
     this.fastSwitchRetryAvailable = true;
@@ -129,6 +132,8 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
     const symbol = this.symbol;
     const interval = BYBIT_INTERVAL_BY_TIMEFRAME[this.timeframe];
     const authority = allowResume
+      && !this.awaitingFirstSnapshot
+      && (this.expectedGeneration === null || this.projection.authority?.generation === this.expectedGeneration)
       && this.projection.authority?.symbol === symbol
       && this.projection.authority.interval === interval
       ? this.projection.authority
@@ -149,7 +154,8 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
         this.navigationTransport.opens++;
       }
     };
-    if (this.awaitingFirstSnapshot && this.firstSnapshotRecoveryAvailable) {
+    if (this.awaitingFirstSnapshot) {
+      const fastRecovery = this.firstSnapshotRecoveryAvailable;
       this.firstSnapshotTimer = setTimeout(() => {
         this.firstSnapshotTimer = null;
         if (this.socket !== socket || !this.awaitingFirstSnapshot) return;
@@ -162,7 +168,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
         }
         this.markDisconnected();
         this.replaceConnection(false);
-      }, FIRST_SNAPSHOT_DEADLINE_MS);
+      }, fastRecovery ? FIRST_SNAPSHOT_DEADLINE_MS : RECOVERY_SNAPSHOT_DEADLINE_MS);
     }
 
     socket.onmessage = (message) => {
@@ -179,6 +185,12 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
       const result = applyWorkspaceEvent(
         this.projection, event, symbol, interval, Date.now(), this.expectedGeneration,
       );
+      // A same-symbol reactivation must not accept a delta from the old generation.
+      if (result.decision === "APPLIED" && this.expectedGeneration !== null
+        && result.state.authority?.generation !== this.expectedGeneration) {
+        if (this.awaitingFirstSnapshot && this.navigationTransport) this.navigationTransport.rejected++;
+        return;
+      }
       if (result.decision !== "APPLIED" && this.awaitingFirstSnapshot && this.navigationTransport) this.navigationTransport.rejected++;
       if (result.decision === "RESNAPSHOT_REQUIRED") {
         this.requireFreshSnapshot(socket);
