@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BackendWorkspaceMarketDataStore, FIRST_SNAPSHOT_DEADLINE_MS } from "./workspaceMarketDataStore";
+import { BackendWorkspaceMarketDataStore, FIRST_SNAPSHOT_DEADLINE_MS, RECOVERY_SNAPSHOT_DEADLINE_MS } from "./workspaceMarketDataStore";
 
 class FakeSocket {
   onopen: (() => void) | null = null;
@@ -117,7 +117,7 @@ describe("multiplexed Workspace market-data store", () => {
     store.dispose();
   });
 
-  it("recovers once from a silent new socket without accepting a stale snapshot", () => {
+  it("recovers from repeated silent sockets at a slower cadence without accepting a stale snapshot", () => {
     vi.useFakeTimers();
     const sockets: FakeSocket[] = [];
     const store = new BackendWorkspaceMarketDataStore((url) => {
@@ -140,17 +140,22 @@ describe("multiplexed Workspace market-data store", () => {
     sockets[1].message(candidate);
     sockets[1].disconnect();
     expect(store.getSnapshot().book.symbol).toBe("ONGUSDT");
-    // The replacement is bounded; no timeout-induced reconnect storm.
-    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS * 5);
+    // A replacement may be silent too. The slower watchdog cannot spin.
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS - 1);
     expect(sockets).toHaveLength(3);
-    sockets[2].onopen?.();
-    sockets[2].message({ ...candidate, workspace_generation: 7 });
-    expect(store.getSnapshot().book.symbol).toBe("ONGUSDT");
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(4);
+    expect(sockets[2].closed).toBe(true);
     sockets[2].message(candidate);
+    expect(store.getSnapshot().book.symbol).toBe("ONGUSDT");
+    sockets[3].onopen?.();
+    sockets[3].message({ ...candidate, workspace_generation: 7 });
+    expect(store.getSnapshot().book.symbol).toBe("ONGUSDT");
+    sockets[3].message(candidate);
     expect(store.getSnapshot().workspace).toMatchObject({ generation: 8, symbol: "BTCUSDT" });
-    expect(store.getNavigationTransportTiming()).toContain("WS 2 попыток / 2 открытий / 0 закрытий / 1 отклонений / 1 тайм-аутов · до открытия 0, после открытия 1");
-    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS * 5);
-    expect(sockets).toHaveLength(3);
+    expect(store.getNavigationTransportTiming()).toContain("WS 3 попыток / 2 открытий / 0 закрытий / 1 отклонений / 2 тайм-аутов · до открытия 1, после открытия 1");
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS * 2);
+    expect(sockets).toHaveLength(4);
     store.dispose();
   });
 
@@ -222,6 +227,37 @@ describe("multiplexed Workspace market-data store", () => {
     sockets[1].message({ ...candidate, workspace_generation: 8 });
     expect(store.getSnapshot().book.symbol).toBe("BTCUSDT");
     expect(store.getSnapshot().workspace?.generation).toBe(8);
+    store.dispose();
+  });
+
+  it("honors a new generation for the same symbol and rejects old-generation deltas", () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const store = new BackendWorkspaceMarketDataStore((url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    });
+    store.setSymbol("ONGUSDT", 4);
+    store.start();
+    sockets[0].message(snapshotEvent());
+    store.setSymbol("ONGUSDT", 4);
+    expect(sockets).toHaveLength(1);
+    store.setSymbol("ONGUSDT", 8);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0].closed).toBe(true);
+    expect(sockets[1].url).not.toContain("stream_id=");
+    sockets[1].message({ ...snapshotEvent(), stream_id: "stale" });
+    sockets[1].message({
+      stream_id: "stream-1", event_sequence: 2, symbol: "ONGUSDT",
+      workspace_generation: 4, kind: "health", state: "DEGRADED",
+      component: "book", payload: {},
+    });
+    expect(store.getSnapshot().workspace?.eventSequence).toBe(1);
+    sockets[1].message({ ...snapshotEvent(), workspace_generation: 8, stream_id: "new" });
+    expect(store.getSnapshot().workspace?.generation).toBe(8);
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS * 2);
+    expect(sockets).toHaveLength(2);
     store.dispose();
   });
 
