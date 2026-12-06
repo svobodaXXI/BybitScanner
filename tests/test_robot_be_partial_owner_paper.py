@@ -23,6 +23,66 @@ from tests.test_terminal_paper_runtime import (
 )
 
 
+
+def _assert_two_r_unprofitable_depth_does_not_dispatch(case, direction, book, dispatch):
+    """Actual isolated owner, not a mock of the MARKET fill or protection."""
+    from dataclasses import replace
+    from terminal.domain.models import Price, Quantity
+    from terminal.market_data.models import PriceLevel
+
+    trade = case.runtime.store.get_robot_trade(case.trade_id)
+    position = case.runtime.store.get_position_projection(case.key)
+    protection = case.runtime.store.get_protection_projection(case.key)
+    instrument = case.runtime._instrument_provider(case.symbol.value)
+    before = case.runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(len(before), 1)
+    partial = (position.quantity.value * Decimal("0.25") / instrument.quantity_step
+               ).to_integral_value(rounding="ROUND_FLOOR") * instrument.quantity_step
+    case.assertGreater(partial, Decimal(0))
+    long = direction == "LONG"
+    best = (book.bids if long else book.asks)[0].price.value
+    loss_level = protection.stop_loss + (instrument.tick_size if long else -instrument.tick_size)
+    sign = Decimal(1) if long else Decimal(-1)
+    case.assertGreaterEqual(sign * (best - trade.average_entry),
+                            2 * abs(trade.average_entry - trade.stop_price))
+    case.assertGreater(sign * (loss_level - protection.stop_loss), Decimal(0))
+    tiny = partial / 10
+    levels = (PriceLevel(Price(best), Quantity(tiny)),
+              PriceLevel(Price(loss_level), Quantity(partial)))
+    thin = replace(book, **({"bids": levels} if long else {"asks": levels}),
+                   available_depth=len(levels))
+    expected_vwap = (best * tiny + loss_level * (partial - tiny)) / partial
+    case.assertLess(sign * (expected_vwap - trade.average_entry), Decimal(0))
+
+    insufficient = replace(book, **({"bids": levels[:1]} if long else {"asks": levels[:1]}),
+                           available_depth=1)
+    result = dispatch(insufficient)
+    case.assertEqual(result.status, CommandResultStatus.BLOCKED)
+    case.assertEqual(result.reason_code, "be_two_r_unproven")
+    case.assertEqual(case.runtime.store.load_executions_for_symbol(case.account, case.symbol), before)
+    case.assertNotIn("wedge_be_partial_intent",
+                     case.runtime.store.get_robot_candidate(case.candidate_id).robot_state["execution"])
+    case.assertEqual(case.runtime.store.get_position_projection(case.key), position)
+    case.assertEqual(case.runtime.store.get_protection_projection(case.key), protection)
+
+    result = dispatch(thin)
+    after = case.runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    actual = case.runtime.store.get_robot_candidate(case.candidate_id).robot_state["execution"]
+    net = None
+    if len(after) == len(before) + 1:
+        fill = after[-1]
+        net = (sign * (fill.price.value - trade.average_entry) * fill.quantity.value
+               - before[0].fee * fill.quantity.value / position.quantity.value - fill.fee)
+    case.assertEqual(
+        (result.status, len(after), "wedge_be_partial_intent" in actual),
+        (CommandResultStatus.BLOCKED, len(before), False),
+        f"{direction}: same-book unprofitable partial, expected VWAP={expected_vwap}, "
+        f"actual partial net={net}, reason={result.reason_code}",
+    )
+    case.assertEqual(case.runtime.store.get_position_projection(case.key), position)
+    case.assertEqual(case.runtime.store.get_protection_projection(case.key), protection)
+
+
 def _assert_synthetic_catapult_preview_then_explicit_owner_close(case, direction):
     """Research preview is inert; separate simulated operator closes via native PAPER.
 
@@ -1157,6 +1217,11 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
     def test_synthetic_full_exit_preview_then_explicit_paper_owner_close_long(self):
         _assert_synthetic_catapult_preview_then_explicit_owner_close(self, "LONG")
 
+    def test_two_r_long_unprofitable_depth_blocks_before_intent(self):
+        _assert_two_r_unprofitable_depth_does_not_dispatch(
+            self, "LONG", self.book, lambda book: self.run_partial(book=book),
+        )
+
     def test_exact_reduce_only_partial_preserves_stop_take_and_trade(self):
         initial = len(self.runtime.store.load_executions())
         result = self.run_partial()
@@ -2045,6 +2110,11 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
                 self.account, self.symbol,
             )),
             before + 2,
+        )
+
+    def test_two_r_short_unprofitable_depth_blocks_before_intent(self):
+        _assert_two_r_unprofitable_depth_does_not_dispatch(
+            self, "SHORT", self._book(), lambda book: self._partial(book=book),
         )
 
     def test_short_retraced_quote_does_not_latch_or_execute(self):

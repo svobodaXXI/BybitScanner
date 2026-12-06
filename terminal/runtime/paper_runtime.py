@@ -5658,80 +5658,8 @@ class PaperRuntime:
                     "No causal, profitable, owner-bound fading impulse",
                 )
             partial = fade_choice.partial_quantity
-            remaining = position.quantity.value - partial
-            # Preview the exact same PAPER matcher with the same book and
-            # quantity as the reduce-only dispatch below. Top-of-book is
-            # insufficient when the partial must consume several levels.
-            from dataclasses import replace
-            from terminal.paper.matching import (
-                PaperBookUnavailable, PaperInsufficientLiquidity, match_market_order,
-            )
-
-            try:
-                match = match_market_order(
-                    book, side=OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY,
-                    quantity=Quantity(partial),
-                )
-            except (PaperBookUnavailable, PaperInsufficientLiquidity):
-                return CommandResult(
-                    "be-fade-depth-" + candidate.candidate_id,
-                    CommandResultStatus.BLOCKED, "be_fade_unproven",
-                    "Incomplete executable depth for the exact partial quantity",
-                )
-            vwap = match.vwap.value
-            adverse_price = (
-                vwap - tick * 2 if trade.direction == "LONG"
-                else vwap + tick * 2
-            )
-            if adverse_price <= 0:
-                raise RuntimeError("BE fade adverse exit price is invalid")
-            gross = (
-                (adverse_price - trade.average_entry) * partial
-                if trade.direction == "LONG"
-                else (trade.average_entry - adverse_price) * partial
-            )
-            entry_fees = sum((f.fee for f in fills), Decimal(0))
-            adverse_exit_fee = adverse_price * partial * fee
-            conservative_net = (
-                gross - entry_fees * partial / trade.entry_quantity
-                - adverse_exit_fee
-            )
-            if conservative_net <= 0:
-                return CommandResult(
-                    "be-fade-net-" + candidate.candidate_id,
-                    CommandResultStatus.BLOCKED, "be_fade_unproven",
-                    "Partial is not profitable after sweeping depth, fees and adverse ticks",
-                )
-            fade_choice = replace(
-                fade_choice, quote_price=vwap,
-                estimated_partial_net_usdt=conservative_net,
-            )
-            # Strict preflight: after a WORSE partial fill, the unchanged
-            # remaining STOP must still be tighten-able to net BE. Actual
-            # post-fill execution prices/fees are re-attested before amendment.
-            try:
-                robot_protection.fee_aware_break_even_stop(
-                    trade.direction, average_entry=trade.average_entry,
-                    original_quantity=trade.entry_quantity,
-                    closed_quantity=partial,
-                    remaining_quantity=remaining,
-                    realized_gross_pnl=gross,
-                    total_entry_fees=sum((f.fee for f in fills), Decimal(0)),
-                    realized_exit_fees=adverse_exit_fee,
-                    stop_exit_fee_rate=fee, tick_size=tick,
-                    current_stop=protection.stop_loss,
-                    executable_price=price,
-                    worst_case_slippage_ticks=2,
-                )
-            except robot_protection.RobotProtectionError:
-                return CommandResult(
-                    "be-fade-no-safe-stop-" + candidate.candidate_id,
-                    CommandResultStatus.BLOCKED, "be_fade_no_safe_stop",
-                    "Even a conservative fill cannot protect the remainder at net BE",
-                )
         else:
-            # Legacy +2R mode is unchanged unless the separately authorized
-            # fade source/opt-in is present.
+            # Preserve the original +2R trigger and quantity proposal.
             risk = abs(trade.average_entry - trade.stop_price)
             if (
                 (trade.direction == "LONG" and price < trade.average_entry + risk * 2)
@@ -5760,6 +5688,92 @@ class PaperRuntime:
                     CommandResultStatus.BLOCKED, "be_not_triggered",
                     "Closed M1 did not prove an unambiguous +2R partial",
                 )
+        # Both partial policies require executable profit and a feasible
+        # fee-aware STOP before latching an irreversible partial intent.
+        if fade_choice is None:
+            instrument = self._instrument_provider(candidate.symbol.value)
+            tick = instrument.tick_size
+            fee = self._market_executor.fee_rate
+            if tick <= 0 or not price.is_finite() or price <= 0:
+                raise RuntimeError("Wedge +2R tick/quote unavailable")
+        partial_mode = "fade" if fade_choice is not None else "two-r"
+        unproven_code = "be_fade_unproven" if fade_choice is not None else "be_two_r_unproven"
+        no_safe_stop_code = (
+            "be_fade_no_safe_stop" if fade_choice is not None else "be_two_r_no_safe_stop"
+        )
+        remaining = position.quantity.value - partial
+        # Preview the exact same PAPER matcher with the same book and
+        # quantity as the reduce-only dispatch below. Top-of-book is
+        # insufficient when the partial must consume several levels.
+        from terminal.paper.matching import (
+            PaperBookUnavailable, PaperInsufficientLiquidity, match_market_order,
+        )
+
+        try:
+            match = match_market_order(
+                book, side=OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY,
+                quantity=Quantity(partial),
+            )
+        except (PaperBookUnavailable, PaperInsufficientLiquidity):
+            return CommandResult(
+                f"be-{partial_mode}-depth-" + candidate.candidate_id,
+                CommandResultStatus.BLOCKED, unproven_code,
+                "Incomplete executable depth for the exact partial quantity",
+            )
+        vwap = match.vwap.value
+        adverse_price = (
+            vwap - tick * 2 if trade.direction == "LONG"
+            else vwap + tick * 2
+        )
+        if adverse_price <= 0:
+            raise RuntimeError("BE partial adverse exit price is invalid")
+        gross = (
+            (adverse_price - trade.average_entry) * partial
+            if trade.direction == "LONG"
+            else (trade.average_entry - adverse_price) * partial
+        )
+        entry_fees = sum((f.fee for f in fills), Decimal(0))
+        adverse_exit_fee = adverse_price * partial * fee
+        conservative_net = (
+            gross - entry_fees * partial / trade.entry_quantity
+            - adverse_exit_fee
+        )
+        if conservative_net <= 0:
+            return CommandResult(
+                f"be-{partial_mode}-net-" + candidate.candidate_id,
+                CommandResultStatus.BLOCKED, unproven_code,
+                "Partial is not profitable after sweeping depth, fees and adverse ticks",
+            )
+        if fade_choice is not None:
+            from dataclasses import replace
+
+            fade_choice = replace(
+                fade_choice, quote_price=vwap,
+                estimated_partial_net_usdt=conservative_net,
+            )
+        # Strict preflight: after a WORSE partial fill, the unchanged
+        # remaining STOP must still be tighten-able to net BE. Actual
+        # post-fill execution prices/fees are re-attested before amendment.
+        try:
+            robot_protection.fee_aware_break_even_stop(
+                trade.direction, average_entry=trade.average_entry,
+                original_quantity=trade.entry_quantity,
+                closed_quantity=partial,
+                remaining_quantity=remaining,
+                realized_gross_pnl=gross,
+                total_entry_fees=entry_fees,
+                realized_exit_fees=adverse_exit_fee,
+                stop_exit_fee_rate=fee, tick_size=tick,
+                current_stop=protection.stop_loss,
+                executable_price=price,
+                worst_case_slippage_ticks=2,
+            )
+        except robot_protection.RobotProtectionError:
+            return CommandResult(
+                f"be-{partial_mode}-no-safe-stop-" + candidate.candidate_id,
+                CommandResultStatus.BLOCKED, no_safe_stop_code,
+                "Even a conservative fill cannot protect the remainder at net BE",
+            )
         if (
             (trade.direction == "LONG" and not (protection.stop_loss < price < protection.take_profit))
             or (trade.direction == "SHORT" and not (protection.take_profit < price < protection.stop_loss))
