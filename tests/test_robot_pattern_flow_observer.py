@@ -2262,6 +2262,120 @@ class ObserverTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_native_box_never_enters_when_exit_quote_already_crosses_stop(self):
+        """Actual isolated PAPER owner: same-book STOP fence at intent and fill."""
+        from copy import deepcopy
+        from dataclasses import replace
+        from terminal.application.robot_admission import (
+            _admit_box_plan_candidate, box_plan_admission_handle,
+        )
+        from terminal.application.robot_reentry_adapter import automatic_reentry_proposal
+        from terminal.domain.models import Price
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from tests.test_terminal_paper_runtime import MutableBookProvider, _instrument, _set_admission
+        from tests.test_sustained_absorption import L200WindowTests
+
+        for direction in ("LONG", "SHORT"):
+            for stage in ("intent", "fill", "safe_fill", "tightened_fill"):
+                with self.subTest(direction=direction, stage=stage):
+                    original, source, receipt, book, now = L200WindowTests().impulse_entry_fixture(direction)
+                    account, symbol = original.trading_account_id, original.symbol
+                    clock = [now]
+                    instrument = replace(_instrument(), tick_size=Decimal("0.01"),
+                                         quantity_step=Decimal("0.1"), min_order_quantity=Decimal("0.1"))
+                    import robot_protection
+                    if stage == "tightened_fill":
+                        bid, ask = (("93.19", "93.2") if direction == "LONG"
+                                    else ("106.8", "106.81"))
+                        book = replace(book,
+                            bids=(replace(book.bids[0], price=Price(Decimal(bid))),),
+                            asks=(replace(book.asks[0], price=Price(Decimal(ask))),))
+                    entry_price = (book.asks[0].price.value if direction == "LONG"
+                                   else book.bids[0].price.value)
+                    stop = robot_protection.box_stop_for_actual_entry(
+                        source.signal_snapshot, average_entry=entry_price)
+                    if stage == "tightened_fill":
+                        self.assertNotEqual(stop, Decimal(source.signal_snapshot["plan"]["stop_price"]))
+                    exit_price = (stop + (instrument.tick_size if direction == "LONG" else -instrument.tick_size)
+                                  if stage == "safe_fill" else stop)
+                    crossed = replace(
+                        book,
+                        bids=(replace(book.bids[0], price=Price(exit_price)),) if direction == "LONG" else book.bids,
+                        asks=(replace(book.asks[0], price=Price(exit_price)),) if direction == "SHORT" else book.asks,
+                    )
+                    provider = MutableBookProvider(symbol.value, crossed if stage == "intent" else book)
+                    facts = SimpleNamespace(
+                        daily_gate={"enabled": True, "latched": False, "data_available": True,
+                                    "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                                    "block_pct": "-1"},
+                        committed_worst_case_usdt=(),
+                    )
+                    with tempfile.TemporaryDirectory() as directory, patch(
+                            "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
+                            "mirror_retest_sidecar.read_account_facts", return_value=facts):
+                        runtime = PaperRuntime(
+                            Path(directory) / "paper.sqlite3", book_provider=provider,
+                            instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                            box_impulse_paper_enabled=True,
+                        )
+                        try:
+                            _set_admission(runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+                            store = runtime.store
+                            epoch = store.get_robot_runtime_state(account).version
+                            runtime._box_impulse_coverage_ready = lambda _: True
+                            runtime._box_impulse_source_current = lambda _: True
+                            runtime._autopilot_protection_health = lambda: True
+                            data = deepcopy(source.signal_snapshot)
+                            data["identity"].update(a_time_ms=0, b_time_ms=300_000)
+                            data["decision_time_ms"] = 600_000
+                            saved, created = store.save_box_plan_only(snapshot=data, created_at_ms=900_000)
+                            self.assertTrue(created)
+                            with store.robot_admission_transaction():
+                                proposal = automatic_reentry_proposal(
+                                    store, account, candidate_id=saved.candidate_id,
+                                    symbol=symbol, snapshot=saved.signal_snapshot,
+                                    now_ms=original.approved_at_ms)
+                                self.assertIsNotNone(proposal)
+                                record, created = _admit_box_plan_candidate(
+                                    box_plan_admission_handle(saved.candidate_id), database_path=None,
+                                    clock_ms=lambda: original.approved_at_ms, transaction_store=store,
+                                    expected_snapshot_sha256=saved.snapshot_sha256, reentry=proposal)
+                                self.assertTrue(created)
+                            pinned = replace(receipt, absorption=replace(
+                                receipt.absorption, candidate_id=record.candidate_id,
+                                state_revision=record.state_revision, snapshot_sha256=record.snapshot_sha256))
+                            runtime._box_impulse_observer = SimpleNamespace(
+                                get_pinned_box_recent=lambda _: pinned)
+                            entry = runtime._robot_commit_box_impulse_entry(record, epoch, ({}, 5000))
+                            if stage == "intent":
+                                self.assertIsNone(entry, "already-triggered STOP allowed entry intent")
+                                self.assertEqual(store.load_active_paper_limits(account, symbol), ())
+                                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
+                            else:
+                                self.assertIsNotNone(entry, "safe initial quote must admit entry")
+                                intent = entry.robot_state["execution"]["box_impulse_intent"]
+                                self.assertEqual(Decimal(intent["stop_price"]), stop)
+                                clock[0] += 1
+                                update = replace(
+                                    crossed, received_at_ms=clock[0], source_generation=0,
+                                    source_sequence=1, source_update_id=1,
+                                    source_event_at_ms=clock[0],
+                                )
+                                provider.set_book(symbol.value, update)
+                                runtime.process_robot_market_event(
+                                    symbol.value, update, event_id=f"{symbol.value}:1",
+                                    received_at_ms=clock[0])
+                                order = store.get_paper_limit(intent["order_id"], account)
+                                if stage == "safe_fill":
+                                    self.assertEqual(order.filled_quantity, Decimal("2"))
+                                    self.assertIsNotNone(store.get_open_robot_trade_for_symbol(account, symbol))
+                                else:
+                                    self.assertEqual(order.filled_quantity, 0,
+                                                     "already-triggered STOP allowed owned LIMIT fill")
+                                    self.assertEqual(store.load_executions_for_symbol(account, symbol), ())
+                        finally:
+                            runtime.close()
+
     def test_pinned_box_evidence_rejects_late_native_gap_and_changed_intent(self):
         from tests.test_sustained_absorption import L200WindowTests
 
