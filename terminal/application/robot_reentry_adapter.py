@@ -392,8 +392,11 @@ def triangle_first_impulse_campaign_proposal(
     if account.value != "paper":
         return None
     try:
+        pattern = record.signal_snapshot["pattern"]
         if (record.trading_account_id != account or record.status != "APPROVED"
-                or record.signal_snapshot["pattern"] != "Triangle Compression"
+                or pattern not in robot_state_machine.TRIANGLE_PATTERNS
+                or (pattern == robot_state_machine.ASCENDING_TRIANGLE_PATTERN
+                    and receipt.absorption.direction != "LONG")
                 or type(now_ms) is not int
                 or not intent["decision_ms"] <= now_ms <= intent["expires_at_ms"]
                 or not triangle_impulse_intent_matches_source(
@@ -401,7 +404,7 @@ def triangle_first_impulse_campaign_proposal(
             return None
         # Same conservative one-RO reservation as the approved non-Box policy.
         evidence = ProvenPatternEntry(
-            pattern="Triangle Compression", direction=receipt.absorption.direction,
+            pattern=pattern, direction=receipt.absorption.direction,
             confirmed_at_ms=receipt.available_at_ms,
             risk_reservation_usdt=Decimal(RO_USDT) * (
                 Decimal("0.015") + Decimal("2") * robot_l_shape.PAPER_ROBOT_FEE_RATE
