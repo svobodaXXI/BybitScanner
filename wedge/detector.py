@@ -270,7 +270,13 @@ def detect_structure(
     #
 
 
-    if (
+    if (geometry.get("geometry_family") == "ascending_triangle"
+            and upper_slope == 0 and lower_slope > 0
+            and (geometry.get("pair_metrics") or {}).get("anchor_sequence", {}).get("valid")):
+
+        pattern = "Ascending Triangle"
+
+    elif (
         upper_slope < 0
         and
         lower_slope < 0

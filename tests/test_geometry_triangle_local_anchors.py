@@ -657,5 +657,8 @@ class PythOwnerAnchorEvidenceTest(unittest.TestCase):
         print("PYTH_NATIVE_WICK_EXTENSION",json.dumps(observed,sort_keys=True))
 
 
+from tests.test_geometry_ascending_triangle import AscendingTriangleTest
+
+
 if __name__ == "__main__":
     unittest.main()

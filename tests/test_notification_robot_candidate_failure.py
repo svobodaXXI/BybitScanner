@@ -46,7 +46,7 @@ def _buttons(photo_call):
 
 class RobotCandidateFailureWarningTests(unittest.TestCase):
     def _send(self, *, recipients=("owner",), candidate=None, candidate_error=None,
-              message_side_effect=None):
+              message_side_effect=None, signal=None):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             (Path(directory) / "BTCUSDT_1_analysis.png").write_bytes(b"1m chart")
             stack.enter_context(patch.object(notification.config, "TELEGRAM_CHAT_IDS", recipients))
@@ -73,12 +73,21 @@ class RobotCandidateFailureWarningTests(unittest.TestCase):
                 notification, "prepare_robot_handoff",
                 return_value=handoff_result,
             ))
-            delivered = notification.send_signal(_signal())
+            delivered = notification.send_signal(_signal() if signal is None else signal)
         return delivered, messages, photos, create
 
     @staticmethod
     def _warnings(messages):
         return [call for call in messages.call_args_list if call.args[2] == WARNING]
+
+    def test_ascending_without_candidate_does_not_publish_observation(self):
+        signal = {**_signal(), "pattern": "Ascending Triangle"}
+        delivered, messages, photos, create = self._send(
+            candidate_error=RuntimeError("persistence failed"), signal=signal)
+        self.assertFalse(delivered)
+        create.assert_called_once()
+        messages.assert_not_called()
+        photos.assert_not_called()
 
     def test_persistence_success_sends_no_warning_and_keeps_robot_button(self):
         delivered, messages, photos, create = self._send(

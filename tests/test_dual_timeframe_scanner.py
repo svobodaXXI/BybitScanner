@@ -40,6 +40,54 @@ class DualTimeframeScannerContractTests(unittest.TestCase):
             [("5", 1, 1, 2, "RUNNING"), ("5", 2, 2, 2, "COMPLETE")],
         )
 
+    def test_ascending_and_legacy_share_diary_and_delivery_without_crossing_geometry(self):
+        points = {"upper": [{"index": 10, "price": 110}],
+                  "lower": [{"index": 20, "price": 95}]}
+        legacy = {"pattern": "Falling Wedge", "timeframe": "5", "final_score": 80,
+                  "scanner_formation_id": "legacy", "signal": {"approved": True}}
+        ascending = {"pattern": "Ascending Triangle", "timeframe": "5", "final_score": 85,
+                     "scanner_formation_id": "ascending", "signal": {"approved": True},
+                     "geometry": {"candidate_points": points}}
+        frame = object()
+        source = {"symbol": "AAAUSDT", "data": None, "wedge_decision_candles": frame,
+                  "result": legacy, "ascending_result": ascending,
+                  "highs": ["legacy high"], "lows": ["legacy low"]}
+        for executable in (False, True):
+            with self.subTest(executable=executable), (
+                patch.object(main, "MAX_SYMBOLS", None),
+                patch.object(main.config, "TELEGRAM_TEST_MODE", False),
+                patch.object(main, "get_symbols", return_value=["AAAUSDT"]),
+                patch.object(main, "analyze_symbol", return_value=source),
+                patch.object(main, "send_message"),
+                patch("horn_scanner.horn_observation_enabled", return_value=False),
+                patch("mirror_scanner.mirror_observation_enabled", return_value=False),
+                patch("horn_scanner.write_progress"),
+                patch("pattern_robot_integration.is_robot_executable_signal",
+                      return_value=executable) as capability,
+                patch.object(main, "record_scanner_diary_observation", autospec=True,
+                             return_value=SimpleNamespace(setup_instance_id=None,
+                                                          decision_event_id=None)) as diary,
+                patch.object(main, "update_signal", return_value="NEW") as memory,
+                patch.object(main, "record_telegram_delivery") as delivery,
+                patch("analyzer.charts.create_chart") as chart,
+                patch.object(main, "send_signal", return_value=True) as send,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                main.run_scan_pass()
+            capability.assert_called_once_with({**ascending, "symbol": "AAAUSDT"}, timeframe="5")
+            patterns = ["Falling Wedge"] + (["Ascending Triangle"] if executable else [])
+            self.assertEqual([c.kwargs["analysis_result"]["result"]["pattern"]
+                              for c in diary.call_args_list], patterns)
+            self.assertEqual([c.args[0]["pattern"] for c in memory.call_args_list], patterns)
+            self.assertEqual([c.args[0]["pattern"] for c in send.call_args_list], patterns)
+            self.assertEqual(delivery.call_count, len(patterns))
+            if executable:
+                self.assertEqual(diary.call_args.kwargs["analysis_result"]["highs"], points["upper"])
+                self.assertEqual(diary.call_args.kwargs["analysis_result"]["lows"], points["lower"])
+                chart.assert_called_once_with(frame, points["upper"], points["lower"], "AAAUSDT", ascending)
+            else:
+                chart.assert_not_called()
+
     def test_mirror_m1_is_auxiliary_only(self):
         primary = object()
         fine = object()

@@ -35,6 +35,12 @@ def classify_structure(pattern):
             "reason": "Ascending converging trendlines"
         },
 
+        "Ascending Triangle": {
+            "pattern": "Ascending Triangle",
+            "bias": "bullish",
+            "reason": "Horizontal resistance and rising swing lows"
+        },
+
         "Triangle Compression": {
             "pattern": "Triangle Compression",
             "bias": "neutral",

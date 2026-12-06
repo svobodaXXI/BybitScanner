@@ -23,6 +23,7 @@ import time
 
 from pivots import find_pivots
 from wedge import analyze_wedge
+from wedge.analyzer import analyze_ascending
 from confirmation import confirm_signal
 
 from signal.quality import evaluate_quality
@@ -108,6 +109,10 @@ def analyze_symbol(symbol, *, timeframe=None):
 
         highs, lows = find_pivots(wedge_df)
 
+        # Independent of the global same-side pivot filter: equal highs may
+        # be absent from the legacy lists. No second OHLC fetch or Scanner.
+        ascending = _ascending_result(symbol, timeframe, wedge_df)
+
         if (
             len(highs) < 3
             or len(lows) < 3
@@ -124,7 +129,9 @@ def analyze_symbol(symbol, *, timeframe=None):
                 "lows": lows,
                 # Reuse this OHLC snapshot for opt-in Box observation even
                 # when Wedge pivot or geometry admission fails.
-                "data": df
+                "data": df,
+                "wedge_decision_candles": wedge_df,
+                "ascending_result": ascending,
             }
 
         # =========================
@@ -149,129 +156,12 @@ def analyze_symbol(symbol, *, timeframe=None):
                 "lows": lows,
                 # Reuse this OHLC snapshot for opt-in Box observation even
                 # when Wedge pivot or geometry admission fails.
-                "data": df
+                "data": df,
+                "wedge_decision_candles": wedge_df,
+                "ascending_result": ascending,
             }
 
-        # Scanner geometry stays in its native timeframe for charting and
-        # provenance. Robot v0.1, however, evaluates the accepted frozen wedge
-        # on closed 1m candles. Build an exact affine 1m coordinate projection
-        # at the same source-candle timestamp instead of pretending a 5m
-        # geometry index is already a 1m index.
-        result["timeframe"] = timeframe
-        # A canonical Scanner Wedge is Robot-eligible on both 5m and 1m.
-        result["scanner_observational_only"] = False
-        result["scanner_source_timeframe"] = timeframe.strip()
-        # Identify a frozen formation by source-candle anchor timestamps,
-        # not moving dataframe indices or the current scan candle.
-        try:
-            geometry = result["geometry"]
-            anchor_indices = (
-                int(geometry[name]["anchor_index"])
-                for name in ("upper_line", "lower_line")
-            )
-            upper, lower = anchor_indices
-            if any(index < 0 or index >= len(wedge_df) for index in (upper, lower)):
-                raise ValueError("formation anchor outside source candles")
-            result["scanner_formation_id"] = (
-                f"{int(wedge_df.iloc[upper]['time'])}:{int(wedge_df.iloc[lower]['time'])}"
-            )
-        except (KeyError, TypeError, ValueError, OverflowError):
-            # Unknown identity cannot be used to create a new dedup namespace.
-            result["scanner_formation_id"] = None
-
-        try:
-            source_candle_time_ms = int(wedge_df.iloc[current_index]["time"])
-            result["scanner_source_candle_time_ms"] = source_candle_time_ms
-            result["robot_geometry"] = project_frozen_geometry_to_robot_1m(
-                result["geometry"],
-                source_timeframe=timeframe,
-            )
-            result["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
-                geometry_index=current_index,
-                source_candle_time_ms=source_candle_time_ms,
-                timeframe="1",
-            )
-            result["robot_handoff_ready"] = True
-        except (ScannerGeometryCursorError, KeyError, TypeError, ValueError, OverflowError) as exc:
-            # Scanner notification remains available, but Robot handoff must
-            # fail closed when its frozen 1m execution coordinate cannot be
-            # proven from the Scanner source evidence.
-            result["robot_handoff_ready"] = False
-            result["robot_handoff_error"] = str(exc)
-
-        # =========================
-        # Confirmation
-        # =========================
-
-        confirmation = confirm_signal(
-            wedge_df,
-            result
-        )
-
-        if confirmation is None:
-
-            confirmation = {
-                "breakout": False,
-                "volume": False,
-                "volatility": False,
-                "breakout_score": 0,
-                "volume_score": 0,
-                "volatility_score": 0,
-                "freshness_score": 0,
-                "distance_score": 0,
-                "confirmation_score": 0,
-                "direction": "WAIT",
-                "confirmed": False
-            }
-
-        result["confirmation"] = confirmation
-
-        # =========================
-        # Score
-        # =========================
-
-        result["final_score"] = calculate_final_score(
-            result,
-            confirmation
-        )
-
-        # =========================
-        # Signal Quality
-        # =========================
-
-        result["quality"] = evaluate_quality(
-            result.get("pattern"),
-            result.get("geometry"),
-            confirmation,
-            result["final_score"],
-            containment_violations=(
-                result.get("detection", {})
-                .get("features", {})
-                .get("containment_violations")
-            )
-        )
-
-        # =========================
-        # Signal Filter
-        # =========================
-
-        result["signal"] = evaluate_signal(
-            result.get("quality"),
-            result["final_score"],
-            confirmation,
-            mode=MODE,
-            min_score=MIN_SCORE
-        )
-
-        # =========================
-        # TradingView Bridge
-        # =========================
-
-        result["tradingview"] = create_signal_payload(
-            symbol,
-            timeframe,
-            result
-        )
+        result = _complete_pattern_result(symbol, timeframe, wedge_df, result)
 
         # =========================
         # Chart
@@ -304,6 +194,7 @@ def analyze_symbol(symbol, *, timeframe=None):
             "lows": lows,
             "data": df,
             "wedge_decision_candles": wedge_df,
+            "ascending_result": ascending,
         }
 
     except Exception:
@@ -313,3 +204,145 @@ def analyze_symbol(symbol, *, timeframe=None):
         traceback.print_exc()
 
         raise
+
+
+def _ascending_result(symbol, timeframe, candles):
+    """Same closed M5 frame; legacy Wedge result remains independent."""
+    if timeframe != "5":
+        return None
+    try:
+        result = analyze_ascending(candles, len(candles)-1)
+        if not result or result.get("pattern") != "Ascending Triangle":
+            return None
+        return _complete_pattern_result(symbol, timeframe, candles, result)
+    except Exception as exc:
+        # A new family failure cannot suppress the existing Wedge path.
+        print(f"[ASCENDING ANALYSIS ERROR] {symbol}: {exc}")
+        return None
+
+
+def _complete_pattern_result(symbol, timeframe, wedge_df, result):
+    """Canonical source cursor, confirmation, quality and signal contract."""
+    current_index = len(wedge_df)-1
+    # Scanner geometry stays in its native timeframe for charting and
+    # provenance. Robot v0.1, however, evaluates the accepted frozen wedge
+    # on closed 1m candles. Build an exact affine 1m coordinate projection
+    # at the same source-candle timestamp instead of pretending a 5m
+    # geometry index is already a 1m index.
+    result["timeframe"] = timeframe
+    # A canonical Scanner Wedge is Robot-eligible on both 5m and 1m.
+    result["scanner_observational_only"] = False
+    result["scanner_source_timeframe"] = timeframe.strip()
+    # Identify a frozen formation by source-candle anchor timestamps,
+    # not moving dataframe indices or the current scan candle.
+    try:
+        geometry = result["geometry"]
+        anchor_indices = (
+            int(geometry[name]["anchor_index"])
+            for name in ("upper_line", "lower_line")
+        )
+        upper, lower = anchor_indices
+        if any(index < 0 or index >= len(wedge_df) for index in (upper, lower)):
+            raise ValueError("formation anchor outside source candles")
+        result["scanner_formation_id"] = (
+            f"{int(wedge_df.iloc[upper]['time'])}:{int(wedge_df.iloc[lower]['time'])}"
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        # Unknown identity cannot be used to create a new dedup namespace.
+        result["scanner_formation_id"] = None
+
+    try:
+        source_candle_time_ms = int(wedge_df.iloc[current_index]["time"])
+        result["scanner_source_candle_time_ms"] = source_candle_time_ms
+        result["robot_geometry"] = project_frozen_geometry_to_robot_1m(
+            result["geometry"],
+            source_timeframe=timeframe,
+        )
+        result["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
+            geometry_index=current_index,
+            source_candle_time_ms=source_candle_time_ms,
+            timeframe="1",
+        )
+        result["robot_handoff_ready"] = True
+    except (ScannerGeometryCursorError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        # Scanner notification remains available, but Robot handoff must
+        # fail closed when its frozen 1m execution coordinate cannot be
+        # proven from the Scanner source evidence.
+        result["robot_handoff_ready"] = False
+        result["robot_handoff_error"] = str(exc)
+
+    # =========================
+    # Confirmation
+    # =========================
+
+    confirmation = confirm_signal(
+        wedge_df,
+        result
+    )
+
+    if confirmation is None:
+
+        confirmation = {
+            "breakout": False,
+            "volume": False,
+            "volatility": False,
+            "breakout_score": 0,
+            "volume_score": 0,
+            "volatility_score": 0,
+            "freshness_score": 0,
+            "distance_score": 0,
+            "confirmation_score": 0,
+            "direction": "WAIT",
+            "confirmed": False
+        }
+
+    result["confirmation"] = confirmation
+
+    # =========================
+    # Score
+    # =========================
+
+    result["final_score"] = calculate_final_score(
+        result,
+        confirmation
+    )
+
+    # =========================
+    # Signal Quality
+    # =========================
+
+    result["quality"] = evaluate_quality(
+        result.get("pattern"),
+        result.get("geometry"),
+        confirmation,
+        result["final_score"],
+        containment_violations=(
+            result.get("detection", {})
+            .get("features", {})
+            .get("containment_violations")
+        )
+    )
+
+    # =========================
+    # Signal Filter
+    # =========================
+
+    result["signal"] = evaluate_signal(
+        result.get("quality"),
+        result["final_score"],
+        confirmation,
+        mode=MODE,
+        min_score=MIN_SCORE
+    )
+
+    # =========================
+    # TradingView Bridge
+    # =========================
+
+    result["tradingview"] = create_signal_payload(
+        symbol,
+        timeframe,
+        result
+    )
+
+    return result

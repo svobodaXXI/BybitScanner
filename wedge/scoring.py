@@ -68,7 +68,7 @@ def calculate_score(
         breakdown["structure"] = 40
 
 
-    elif pattern == "Triangle Compression":
+    elif pattern in ("Triangle Compression", "Ascending Triangle"):
 
         breakdown["structure"] = 30
 

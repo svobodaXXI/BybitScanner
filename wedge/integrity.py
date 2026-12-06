@@ -46,6 +46,10 @@ DIRECTIONAL_BOUNDARY_ROLES = {
         "upper": "EXCURSION",
         "lower": "STRICT"
     },
+    "Ascending Triangle": {
+        "upper": "STRICT",
+        "lower": "STRICT"
+    },
     "Triangle Compression": {
         "upper": "STRICT",
         "lower": "STRICT"

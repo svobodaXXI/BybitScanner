@@ -399,140 +399,174 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                             error_count += 1
                             print(f"{symbol:<15} {timeframe}m IKIGAI BOX WATCH ERROR: {watch_error}")
 
-                analysis = analysis_result.get("result")
+                # Preserve the ordinary result and its chart. A second family
+                # shares the complete signal/admission/delivery pipeline.
+                envelopes = [analysis_result]
+                if analysis_result.get("ascending_result") is not None:
+                    ascending_result = analysis_result["ascending_result"]
+                    points = ascending_result["geometry"]["candidate_points"]
+                    envelopes.append({**analysis_result, "result": ascending_result,
+                                      "highs": points["upper"], "lows": points["lower"]})
+                for candidate_envelope in envelopes:
+                    analysis = candidate_envelope.get("result")
 
-                if not analysis:
-                    print(f"{symbol:<15} {timeframe}m no wedge")
-                    continue
+                    if not analysis:
+                        print(f"{symbol:<15} {timeframe}m no wedge")
+                        continue
 
-                pattern = analysis.get("pattern")
+                    pattern = analysis.get("pattern")
 
-                score = analysis.get(
-                    "final_score",
-                    analysis.get("score", 0)
-                )
-
-                if pattern in (None, "", "No wedge", "Unknown"):
-                    print(f"{symbol:<15} {timeframe}m no wedge")
-                    continue
-
-                signal_decision = analysis.get("signal") or {}
-
-                # Trading Diary is an opt-in observational sink. Its failure must not
-                # change Scanner admission, notifications, or any trading behavior.
-                try:
-                    diary_observed_at_ms = int(time.time() * 1000)
-                    diary_result = record_scanner_diary_observation(
-                        symbol=symbol,
-                        analysis_result=analysis_result,
-                        timeframe=timeframe,
-                        scanner_mode=MODE,
-                        observed_at_ms=diary_observed_at_ms,
+                    score = analysis.get(
+                        "final_score",
+                        analysis.get("score", 0)
                     )
-                    if (
-                        diary_result.setup_instance_id is not None
-                        and diary_result.decision_event_id is not None
-                    ):
-                        record_scanner_p0_factors(
-                            setup_instance_id=diary_result.setup_instance_id,
-                            decision_event_id=diary_result.decision_event_id,
-                            analysis=analysis,
+
+                    if pattern in (None, "", "No wedge", "Unknown"):
+                        print(f"{symbol:<15} {timeframe}m no wedge")
+                        continue
+
+                    ascending = pattern == "Ascending Triangle"
+                    if ascending:
+                        from pattern_robot_integration import is_robot_executable_signal
+                        # No observation-only publication. Do not mark the signal
+                        # delivered or store it in memory without a native adapter.
+                        if (not analysis.get("scanner_formation_id")
+                                or not is_robot_executable_signal({**analysis, "symbol": symbol}, timeframe=timeframe)):
+                            print(f"{symbol:<15} {timeframe}m ASCENDING ROBOT HANDOFF UNAVAILABLE")
+                            continue
+
+                    signal_decision = analysis.get("signal") or {}
+
+                    # Trading Diary is an opt-in observational sink. Its failure must not
+                    # change Scanner admission, notifications, or any trading behavior.
+                    try:
+                        diary_observed_at_ms = int(time.time() * 1000)
+                        diary_result = record_scanner_diary_observation(
+                            symbol=symbol,
+                            analysis_result=candidate_envelope,
+                            timeframe=timeframe,
+                            scanner_mode=MODE,
                             observed_at_ms=diary_observed_at_ms,
                         )
-                except Exception as diary_error:
-                    print(
-                        f"{symbol:<15} {timeframe}m TRADING DIARY ERROR: "
-                        f"{str(diary_error)[:80]}"
+                        if (
+                            diary_result.setup_instance_id is not None
+                            and diary_result.decision_event_id is not None
+                        ):
+                            record_scanner_p0_factors(
+                                setup_instance_id=diary_result.setup_instance_id,
+                                decision_event_id=diary_result.decision_event_id,
+                                analysis=analysis,
+                                observed_at_ms=diary_observed_at_ms,
+                            )
+                    except Exception as diary_error:
+                        print(
+                            f"{symbol:<15} {timeframe}m TRADING DIARY ERROR: "
+                            f"{str(diary_error)[:80]}"
+                        )
+
+                    if not signal_decision.get("approved", False):
+                        telegram_sent = False
+
+                        if config.TELEGRAM_TEST_MODE and not ascending:
+                            telegram_sent = send_signal(
+                                {
+                                    **analysis,
+                                    "symbol": symbol,
+                                    "final_score": score
+                                },
+                                test_mode=True
+                            )
+
+                        print(
+                            f"{symbol:<15} {timeframe}m "
+                            f"{pattern:<20} "
+                            f"score={score} "
+                            f"signal=REJECTED "
+                            f"telegram="
+                            f"{'TEST' if telegram_sent else 'NO'}"
+                        )
+                        continue
+
+                    approved_pattern_count += 1
+
+                    signal = prepare_signal(
+                        symbol,
+                        analysis
                     )
 
-                if not signal_decision.get("approved", False):
+                    if not signal:
+                        print(
+                            f"{symbol:<15} {timeframe}m SIGNAL ADAPTER ERROR"
+                        )
+                        continue
+
+                    status = update_signal(
+                        signal
+                    )
+
                     telegram_sent = False
+
+                    telegram_payload = {
+                        **analysis,
+                        "_frozen_geometry_candles": candidate_envelope.get(
+                            "wedge_decision_candles", candidate_envelope.get("data")
+                        ),
+                        "symbol": symbol,
+                        "final_score": signal["score"]
+                    }
+                    if reversal_evidence is not None and not ascending:
+                        # Host stays the Wedge signal. Only validated
+                        # source/timeframe/direction evidence is attached; no
+                        # second candidate or change to STOP/TAKE/risk.
+                        telegram_payload = attach_auxiliary_reversal(
+                            {**telegram_payload, "timeframe": timeframe},
+                            reversal_evidence, now_ms=reversal_now_ms,
+                        )
+
+                    if ascending and (config.TELEGRAM_TEST_MODE or status in ("NEW", "STRENGTHENING")):
+                        # Render only after the legacy card was sent: both use
+                        # the existing chart path and exact same closed frame.
+                        from analyzer.charts import create_chart
+                        try:
+                            create_chart(candidate_envelope["wedge_decision_candles"],
+                                         candidate_envelope["highs"], candidate_envelope["lows"],
+                                         symbol, analysis)
+                        except Exception:
+                            # update_signal has already recorded NEW. A failed
+                            # render must not consume this candidate forever.
+                            if not config.TELEGRAM_TEST_MODE:
+                                record_telegram_delivery(signal, False)
+                            raise
 
                     if config.TELEGRAM_TEST_MODE:
                         telegram_sent = send_signal(
-                            {
-                                **analysis,
-                                "symbol": symbol,
-                                "final_score": score
-                            },
+                            telegram_payload,
                             test_mode=True
                         )
+
+                    elif status in (
+                        "NEW",
+                        "STRENGTHENING"
+                    ):
+                        telegram_sent = send_signal(
+                            telegram_payload
+                        )
+                        # The old update_signal() persisted NEW before Telegram
+                        # delivery; if Gateway failed, unchanged scores became
+                        # STABLE and the missed chart was never retried.
+                        record_telegram_delivery(signal, telegram_sent)
+
+                    if telegram_sent:
+                        sent_to_telegram_count += 1
 
                     print(
                         f"{symbol:<15} {timeframe}m "
                         f"{pattern:<20} "
                         f"score={score} "
-                        f"signal=REJECTED "
+                        f"signal={status} "
                         f"telegram="
-                        f"{'TEST' if telegram_sent else 'NO'}"
+                        f"{'SENT' if telegram_sent else 'NO'}"
                     )
-                    continue
-
-                approved_pattern_count += 1
-
-                signal = prepare_signal(
-                    symbol,
-                    analysis
-                )
-
-                if not signal:
-                    print(
-                        f"{symbol:<15} {timeframe}m SIGNAL ADAPTER ERROR"
-                    )
-                    continue
-
-                status = update_signal(
-                    signal
-                )
-
-                telegram_sent = False
-
-                telegram_payload = {
-                    **analysis,
-                    "_frozen_geometry_candles": analysis_result.get(
-                        "wedge_decision_candles", analysis_result.get("data")
-                    ),
-                    "symbol": symbol,
-                    "final_score": signal["score"]
-                }
-                if reversal_evidence is not None:
-                    # Host stays the Wedge signal. Only validated
-                    # source/timeframe/direction evidence is attached; no
-                    # second candidate or change to STOP/TAKE/risk.
-                    telegram_payload = attach_auxiliary_reversal(
-                        {**telegram_payload, "timeframe": timeframe},
-                        reversal_evidence, now_ms=reversal_now_ms,
-                    )
-
-                if config.TELEGRAM_TEST_MODE:
-                    telegram_sent = send_signal(
-                        telegram_payload,
-                        test_mode=True
-                    )
-
-                elif status in (
-                    "NEW",
-                    "STRENGTHENING"
-                ):
-                    telegram_sent = send_signal(
-                        telegram_payload
-                    )
-                    # The old update_signal() persisted NEW before Telegram
-                    # delivery; if Gateway failed, unchanged scores became
-                    # STABLE and the missed chart was never retried.
-                    record_telegram_delivery(signal, telegram_sent)
-
-                if telegram_sent:
-                    sent_to_telegram_count += 1
-
-                print(
-                    f"{symbol:<15} {timeframe}m "
-                    f"{pattern:<20} "
-                    f"score={score} "
-                    f"signal={status} "
-                    f"telegram="
-                    f"{'SENT' if telegram_sent else 'NO'}"
-                )
 
             except Exception as e:
                 error_count += 1
