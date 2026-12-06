@@ -1186,6 +1186,12 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
+        self._triangle_selected_recent_lease(ascending=False)
+
+    def test_ascending_native_uses_same_lease_and_long_only_receipt(self):
+        self._triangle_selected_recent_lease(ascending=True)
+
+    def _triangle_selected_recent_lease(self, *, ascending):
         from copy import deepcopy
         from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
@@ -1212,9 +1218,23 @@ class ObserverTests(unittest.TestCase):
                 "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
             },
         }
+        if ascending:
+            geometry.update(
+                geometry_family="ascending_triangle",
+                upper_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "ascending_triangle", "valid": True,
+                "first_wave_single": True, "resistance": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 91.0},
+                                       {"index": 92, "price": 101.0}],
+            }
         source_ms = 1_500_000
         record.signal_snapshot = {
-            "pattern": "Triangle Compression", "symbol": record.symbol.value,
+            "pattern": "Ascending Triangle" if ascending else "Triangle Compression",
+            "symbol": record.symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
             "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
@@ -1278,6 +1298,25 @@ class ObserverTests(unittest.TestCase):
                     detached["book_frames"] + ((received, gap),)}
                 self.assertIsNone(observer.get_pinned_triangle_recent(record))
                 snapshots[0] = detached
+                if ascending:
+                    self.assertEqual(results[0].pattern, "Ascending Triangle")
+                    self.assertEqual(record.robot_state["pattern"], "Ascending Triangle")
+                    self.assertEqual(observer._boundary_scope(record, now), ("LONG",))
+                    invalid = deepcopy(record)
+                    invalid.robot_state["direction"] = "SHORT"
+                    self.assertEqual(observer.get_triangle_recent(invalid), ())
+                    self.assertEqual(observer._boundary_scope(record, now+45*60_000), ())
+                    self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
+                    late = replace(detached["tape"]["prints"][-1], trade_id="ascending-return",
+                                   timestamp_ms=window[1]+1, received_at_ms=window[1]+1,
+                                   price=Decimal("100"))
+                    snapshots[0] = {**detached, "tape": {**detached["tape"],
+                        "prints": detached["tape"]["prints"] + (late,)}}
+                    self.assertEqual(observer.get_triangle_recent(record), ())
+                    self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                    observer.release_triangle_entry_pin()
+                    self.assertEqual(pins, [])
+                    return  # Shared Admission/owned execution integration is a separate gate.
                 # Same real geometry + exact observed flow + independent
                 # executable READY book, no candle-derived direction.
                 from robot_entry_limit import (

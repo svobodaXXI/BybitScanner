@@ -25,6 +25,7 @@ from robot_entry_flow_evidence import (
     canonical_host_breakout_known_at_ms, observe_post_breakout_impulse_timing,
     PatternImpulseTimingResearch,
 )
+from robot_state_machine import TRIANGLE_PATTERNS
 from terminal.domain.models import TradingAccountId
 from terminal.market_data.impulse_observation import ObservedPrint
 from terminal.market_data.liquidation_observation import (
@@ -518,7 +519,7 @@ class PatternFlowObserver:
             "IKIGAI_BOX",
         }
         if not self._capture_only and self._triangle_callback is not None:
-            allowed.add("Triangle Compression")
+            allowed.update(TRIANGLE_PATTERNS)
         # Prefer the exact canonical entry phase over earlier warm-up.
         chosen = None
         priority = None
@@ -552,11 +553,12 @@ class PatternFlowObserver:
                 "L-shape": ("L_SHAPE_WAITING_RETEST", "RETEST_DETECTED"),
                 "MIRROR": ("RETEST_DETECTED",),
                 "IKIGAI_BOX": ("BOX_ENTRY_READY",),
-                "Triangle Compression": ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"),
+                **{family: ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED")
+                   for family in TRIANGLE_PATTERNS},
             }
             if phase not in warmable[pattern]:
                 continue
-            triangle = pattern == "Triangle Compression"
+            triangle = pattern in TRIANGLE_PATTERNS
             if triangle and not self._triangle_scope(record, self._clock()):
                 continue
             breakout_ms = (
@@ -819,7 +821,7 @@ class PatternFlowObserver:
                 record.updated_at_ms) == key[:4]
 
     def _boundary_scope(self, record, now):
-        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+        if record.signal_snapshot.get("pattern") in TRIANGLE_PATTERNS:
             return self._triangle_scope(record, now)
         if record.signal_snapshot.get("pattern") == "L-shape":
             return (l_shape_recent_directions(record, decision_ms=now)
@@ -832,7 +834,7 @@ class PatternFlowObserver:
         return ()
 
     def _boundary_bounds(self, record, stamp):
-        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+        if record.signal_snapshot.get("pattern") in TRIANGLE_PATTERNS:
             return self._triangle_bounds(record, stamp)
         from robot_state_machine import wedge_flow_bounds
         return wedge_flow_bounds(record, stamp)
@@ -844,7 +846,7 @@ class PatternFlowObserver:
             return read_l_shape_flow_hosts
         if pattern == "MIRROR":
             return read_mirror_flow_hosts
-        return (read_triangle_flow_hosts if pattern == "Triangle Compression"
+        return (read_triangle_flow_hosts if pattern in TRIANGLE_PATTERNS
                 else read_wedge_flow_hosts)
 
     def _observe_selected_boundary(self, chosen, context):
@@ -1050,7 +1052,7 @@ class PatternFlowObserver:
             return False
         chosen, _, _ = selected
         pattern = chosen.signal_snapshot.get("pattern")
-        triangle = pattern == "Triangle Compression"
+        triangle = pattern in TRIANGLE_PATTERNS
         l_shape = pattern == "L-shape"
         mirror = pattern == "MIRROR"
         callback = (self._triangle_callback if triangle else self._l_shape_callback
@@ -1218,18 +1220,18 @@ class PatternFlowObserver:
 
     def _triangle_receipts_current(self, record, cached) -> tuple:
         # Keep the existing Triangle execution pin family-specific.
-        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+        if record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS:
             return ()
         return self._boundary_receipts_current(record, cached)
 
     def get_triangle_recent(self, record) -> tuple:
         """Live exact-host Triangle receipt, with no REST, DB writes or order authority."""
-        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+        if record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS:
             return ()
         return self._get_boundary_recent(record)
 
     def pin_triangle_recent_for_entry(self, record) -> bool:
-        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+        if record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS:
             return False
         return self._pin_boundary_recent_for_entry(record)
 
@@ -1289,7 +1291,7 @@ class PatternFlowObserver:
         return True
 
     def get_pinned_triangle_recent(self, record):
-        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+        if record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS:
             return None
         return self._get_pinned_boundary_recent(record)
 
@@ -1347,7 +1349,7 @@ class PatternFlowObserver:
         mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
             WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
         patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-            ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+            ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
         with self._lock:
             pin = self._boundary_entry_pin
         if pin is None:
@@ -1445,7 +1447,7 @@ class PatternFlowObserver:
             return False
 
     def release_triangle_entry_pin(self) -> None:
-        self._release_boundary_entry_pin(("Triangle Compression",))
+        self._release_boundary_entry_pin(TRIANGLE_PATTERNS)
 
     def release_wedge_entry_pin(self) -> None:
         self._release_boundary_entry_pin(("Falling Wedge", "Rising Wedge"))
