@@ -271,6 +271,53 @@ class HistoricalBoxMarketTests(TestCase):
                     self.assertEqual(outside["status_counts"]["ARCHIVE_OUTSIDE_FROZEN_ENVELOPE"],
                                      sweep["matching_cuts"])
 
+                    # Extend the same original synthetic source beyond the
+                    # decision; a later book can fill and a later SELL print
+                    # strictly through TAKE closes the existing virtual bracket.
+                    from research.simulator_v2.box_historical_market import (
+                        replay_first_archived_box_impulse,
+                    )
+                    frames.append({
+                        "topic": "orderbook.200.BTCUSDT", "type": "delta",
+                        "ts": BEGIN + 21_000, "cts": BEGIN + 21_000,
+                        "data": {"s": SYMBOL, "u": frames[-1]["data"]["u"] + 1,
+                                 "seq": frames[-1]["data"]["seq"] + 1,
+                                 "b": [["100", "10"]], "a": []},
+                    })
+                    payload = "".join(json.dumps(frame) + "\n" for frame in frames).encode()
+                    self.book.write_bytes(payload)
+                    book_sha = hashlib.sha256(payload).hexdigest()
+                    self.historical_cut(
+                        prints + [(22_000, "Sell", "89", "3")],
+                        book_sha=book_sha,
+                    )
+                    replay_args = {
+                        **args, "trade_sha256": hashlib.sha256(
+                            self.trade_path.read_bytes()).hexdigest(),
+                        "book_sha256": book_sha, "end_exclusive_ms": BEGIN + 23_000,
+                        **options, "initial_balance": D("1000"),
+                        "simulation_run_id": "archive_box_test",
+                    }
+                    replay = replay_first_archived_box_impulse(**replay_args)
+                    self.assertEqual(replay["status"], "VIRTUAL_CLOSED_CONDITIONAL")
+                    self.assertEqual(replay["exit_reason"], "TAKE_FILLED")
+                    entry_fill, exit_fill = replay["virtual_fills"]
+                    self.assertGreater(entry_fill["time_ms"], replay["decision_ms"])
+                    self.assertEqual(exit_fill["time_ms"], BEGIN + 22_000)
+                    self.assertEqual(exit_fill["price"], "90")
+                    expected = ((D(entry_fill["price"]) - D(exit_fill["price"])) * D("2")
+                                - D(entry_fill["fee"]) - D(exit_fill["fee"]))
+                    self.assertEqual(D(replay["closed_net_pnl_usdt"]), expected)
+                    self.assertIs(replay["actual_fill_proven"], False)
+                    self.assertIs(replay["historical_admission_proven"], False)
+                    self.assertIs(replay["loss_cap_exceeded"], False)
+                    rejected_replay = replay_first_archived_box_impulse(
+                        **{**replay_args, "remaining_loss_budget_usdt": D("1")})
+                    self.assertEqual(rejected_replay["status"],
+                                     "NO_SAMPLED_CONDITIONAL_TERMS_MATCH")
+                    self.assertEqual(rejected_replay["virtual_fills"], [])
+                    self.assertIsNone(rejected_replay["closed_net_pnl_usdt"])
+
     def test_event_sweep_sparse_tape_keeps_unknown_and_validates_book(self):
         path = write_archive(self.raw, [{
             "timestamp": str(D(BEGIN + 21_000) / 1000), "symbol": SYMBOL,
