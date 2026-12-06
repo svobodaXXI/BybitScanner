@@ -5539,7 +5539,14 @@ class PaperRuntime:
             raise RuntimeError("BE competing Robot candidate owner")
         if (
             self.store.load_active_paper_limits(self._paper_account_id, candidate.symbol)
-            or self.store.load_unresolved_paper_protection_obligations(self._paper_account_id)
+            # A peer's latched exit cannot compete for this owned position.
+            # The account-wide READY fence above still applies.
+            or any(
+                obligation.symbol == candidate.symbol
+                for obligation in self.store.load_unresolved_paper_protection_obligations(
+                    self._paper_account_id
+                )
+            )
             or any(
                 cmd.trading_account_id == self._paper_account_id and cmd.symbol == candidate.symbol
                 for cmd in self.store.load_unfinished_commands()
@@ -6051,7 +6058,14 @@ class PaperRuntime:
             ) or (
                 trade.direction == "SHORT" and projection.stop_loss > expected_stop
             )
-            or self.store.load_unresolved_paper_protection_obligations(self._paper_account_id)
+            # A peer's latched exit cannot compete for this owned position.
+            # The account-wide READY fence above still applies.
+            or any(
+                obligation.symbol == candidate.symbol
+                for obligation in self.store.load_unresolved_paper_protection_obligations(
+                    self._paper_account_id
+                )
+            )
             or active_robot_owner_candidate_ids(
                 self.store, self._paper_account_id, candidate.symbol,
                 excluding_candidate_id=candidate.candidate_id,
