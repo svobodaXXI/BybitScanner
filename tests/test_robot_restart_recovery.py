@@ -169,11 +169,17 @@ class RobotRestartRecoveryTests(unittest.TestCase):
         )
 
     def test_triangle_pending_entry_survives_apex_without_renewing_epoch(self):
+        self._triangle_pending_entry_recovery("Triangle Compression")
+
+    def test_ascending_pending_entry_survives_restart_long_only(self):
+        self._triangle_pending_entry_recovery("Ascending Triangle")
+
+    def _triangle_pending_entry_recovery(self, pattern):
         from robot_restart_recovery import RobotRestartError
         candidate = _candidate_with_state()
-        candidate["signal_snapshot"]["pattern"] = "Triangle Compression"
+        candidate["signal_snapshot"]["pattern"] = pattern
         candidate["robot_state"].update(
-            phase="TRIANGLE_IMPULSE_ENTRY", pattern="Triangle Compression", direction="LONG",
+            phase="TRIANGLE_IMPULSE_ENTRY", pattern=pattern, direction="LONG",
             execution={
                 "entry_mode": "TRIANGLE_IMPULSE_LIMIT_V1", "entry_admission_version": 7,
                 "limit_order_id": "paper-entry",
@@ -197,6 +203,12 @@ class RobotRestartRecoveryTests(unittest.TestCase):
         candidate["robot_state"]["execution"]["entry_admission_version"] = 8
         with self.assertRaisesRegex(RobotRestartError, "ownership is unproven"):
             recover()
+        if pattern == "Ascending Triangle":
+            candidate["robot_state"]["execution"]["entry_admission_version"] = 7
+            candidate["robot_state"]["direction"] = "SHORT"
+            candidate["robot_state"]["execution"]["triangle_impulse_intent"]["direction"] = "SHORT"
+            with self.assertRaisesRegex(RobotRestartError, "ownership is unproven"):
+                recover()
 
     def test_wedge_pending_entry_survives_restart_without_new_epoch_or_candle(self):
         from robot_restart_recovery import RobotRestartError
