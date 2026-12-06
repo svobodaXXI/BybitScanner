@@ -109,6 +109,7 @@ def evaluate_candidate_pair(
     atr_series=None,
     touch_cache=None,
     triangle_raw_pivots=None,
+    ascending_sequence=None,
 ):
     """
     Оценивает пару линий
@@ -279,6 +280,17 @@ def evaluate_candidate_pair(
     if pair_metrics is None:
         return None
 
+    if ascending_sequence is not None:
+        family = ascending_sequence.get("family")
+        if (not ascending_sequence.get("valid") or not (
+                (family == "ascending_triangle" and upper_slope == 0 and lower_slope > 0)
+                or (family == "descending_triangle" and upper_slope < 0 and lower_slope == 0))):
+            return None
+        pair_metrics["anchor_sequence"].update(ascending_sequence)
+        # A horizontal line has no finite two-slope ratio. Preserve the
+        # distinction from 0 without serializing non-standard JSON Infinity.
+        pair_metrics["slope_ratio"] = None
+
     # Preserve geometry only as evidence for an independently valid
     # replacement. The engine routes this pair out of admission.
     if triangle_outer_crossed:
@@ -335,7 +347,7 @@ def evaluate_candidate_pair(
             else "EXPLORATORY"
         )
 
-    elif anchor_family == "triangle":
+    elif anchor_family in ("triangle", "ascending_triangle", "descending_triangle"):
 
         geometry_mode = "EXPLORATORY"
 

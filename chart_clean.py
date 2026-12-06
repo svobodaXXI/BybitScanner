@@ -131,6 +131,12 @@ def build_chart_title(symbol, result):
         "Triangle Compression":
             'Треугольник',
 
+        "Ascending Triangle":
+            'Поджатие',
+
+        "Descending Triangle":
+            'Поджатие',
+
         "No wedge":
             'Клин не найден',
 
@@ -191,6 +197,9 @@ def build_chart_title(symbol, result):
     )
 
     arrow = WEDGE_GEOMETRY_ARROWS.get(pattern, "")
+    if pattern in ("Ascending Triangle", "Descending Triangle"):
+        # Fixed targeting side, independent of candle confirmation.
+        arrow = "↑" if pattern == "Ascending Triangle" else "↓"
     structure_line = f"{arrow} {structure_name}".strip()
     lines = [title_symbol_line, structure_line, f"Потенциал: {potential_name}"]
     if pattern in ("Falling Wedge", "Rising Wedge"):

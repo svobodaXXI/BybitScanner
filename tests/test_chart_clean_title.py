@@ -67,6 +67,24 @@ class ChartTitleTests(unittest.TestCase):
                 )
                 self.assertTrue(title.splitlines()[1].startswith(arrow))
 
+    def test_flat_triangle_header_preserves_targeting_side(self):
+        for pattern, expected, potential in (
+            ("Ascending Triangle", "↑ Поджатие", 2.29),
+            ("Descending Triangle", "↓ Поджатие", -2.29),
+        ):
+            for direction in ("WAIT", "LONG", "SHORT"):
+                with self.subTest(pattern=pattern, direction=direction):
+                    title = build_chart_title("BTCUSDT", self._result(
+                        pattern=pattern, timeframe="5",
+                        confirmation={"direction": direction},
+                        potential={"signed_percent": potential},
+                    ))
+                    self.assertEqual(title.splitlines(), [
+                        "BTCUSDT · 5м", expected,
+                        f"Потенциал: {potential:+.2f}%",
+                        "КАЧЕСТВО СТРУКТУРЫ: 82/100",
+                    ])
+
     def test_triangle_has_no_wedge_type_line(self):
         title = build_chart_title(
             "BTCUSDT", self._result(pattern="Triangle Compression", timeframe="5")
