@@ -213,6 +213,45 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
         self.assertEqual(len(snapshot["bars"]), 206)
         self.assertIsNone(core._ascending_result("TESTUSDT", "1", prefix, direction="SHORT"))
 
+    def test_short_cake_real_scanner_filter_and_frozen_targeting(self):
+        import json
+        from pathlib import Path
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        source = json.loads((Path(__file__).parent / "fixtures" / "l_shape_currency"
+                             / "CAKEUSDT_5m_window.json").read_text(encoding="utf-8"))
+        frame = pd.DataFrame(source["candles"])
+        # This archive carries OHLC only; do not fabricate volume confirmation.
+        frame["volume"] = float("nan")
+        cutoff = 125
+        prefix = frame.iloc[:cutoff+1].copy()
+        with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+            result = core._ascending_result("CAKEUSDT", "5", prefix, direction="SHORT")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["pattern"], "Descending Triangle")
+        self.assertTrue(result["robot_handoff_ready"])
+        self.assertFalse(result["scanner_observational_only"])
+        self.assertEqual(result["scanner_formation_id"],
+                         f"{int(prefix.iloc[91]['time'])}:{int(prefix.iloc[80]['time'])}")
+        self.assertEqual(result["scanner_source_candle_time_ms"], int(prefix.iloc[-1]["time"]))
+        self.assertEqual(result["scanner_geometry_cursor"]["geometry_index"], cutoff)
+        self.assertEqual(result["robot_geometry"]["lower_line"]["slope"], 0)
+        self.assertAlmostEqual(result["robot_geometry"]["lower_line"]["intercept"], 2.665)
+        self.assertFalse(result["confirmation"]["volume"])
+        snapshot = build_wedge_geometry_snapshot(
+            "short-cake-filter", "CAKEUSDT", "5", result["geometry"], frame,
+            now_ms=int(prefix.iloc[-1]["time"])+300_000)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot["bars"]), cutoff+1)
+        self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
+        print("DESCENDING_SCANNER_FILTER", json.dumps({
+            "symbol": "CAKEUSDT", "score": result["final_score"],
+            "quality": result["quality"]["quality"],
+            "signal_approved": result["signal"]["approved"],
+            "confirmation_direction": result["confirmation"]["direction"],
+            "formation_id": result["scanner_formation_id"],
+            "robot_handoff_ready": result["robot_handoff_ready"],
+        }, default=lambda value: value.item(), sort_keys=True))
+
     def test_fully_closed_latest_bar_is_retained(self):
         frame = _frame()
         cutoff = int(frame.iloc[-1]["time"]) + 5 * 60_000

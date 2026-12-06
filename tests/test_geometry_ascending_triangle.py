@@ -255,6 +255,10 @@ class AscendingTriangleTest(unittest.TestCase):
         winner = analyze_ascending_triangle(prefix, cutoff, _fresh, direction="SHORT")
         repeated = analyze_ascending_triangle(frame, cutoff, _fresh, direction="SHORT")
         self.assertEqual(winner is None, repeated is None)
+        self.assertIsNotNone(winner)
+        self.assertIsNotNone(repeated)
+        self.assertEqual((winner.upper_line["anchor_index"], winner.upper_line["second_index"],
+                          winner.lower_line["anchor_index"], winner.lower_line["second_index"]), expected)
         if winner is not None:
             self.assertEqual(winner.to_dict(), repeated.to_dict())
             self.assertTrue(winner.validation["valid"])
