@@ -957,6 +957,20 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
                 runtime.close()
 
 @pytest.mark.parametrize(("family", "phase", "reason", "case"), (
+    ("mirror", "RETEST_DETECTED", "ROBOT_STOPPED before L-shape entry submission", "valid"),
+    ("lshape", "RETEST_DETECTED", "ROBOT_STOPPED before L-shape entry submission", "valid"),
+    ("mirror", "RETEST_DETECTED", "ROBOT_STOPPED before L-shape entry submission", "intent"),
+    ("mirror", "WAITING_BREAKOUT", "ROBOT_STOPPED before L-shape entry submission", "wrong_phase"),
+    ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "valid"),
+    ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "intent"),
+    ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "bad_rr"),
+    ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "bad_rr_detail"),
+    ("lshape", "RETEST_DETECTED", "SKIPPED_POOR_RR", "cancelled_limit"),
+    ("double", "RETEST_DETECTED", "SKIPPED_POOR_RR", "valid"),
+    ("box", "BOX_ENTRY_READY", "ROBOT_STOPPED before Box impulse entry", "valid"),
+    ("box", "BOX_ENTRY_READY", "ROBOT_STOPPED before Box impulse entry", "intent"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "valid"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "foreign_source"),
     ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "valid"),
     ("mirror", "RETEST_DETECTED", "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY", "valid"),
     ("mirror", "RETEST_DETECTED", "L_SHAPE_STOP_REACHED_BEFORE_ENTRY", "valid"),
@@ -995,7 +1009,13 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
     from tests.test_stop_reentry_adapter import lshape, mirror, wedge
 
     account, symbol = TradingAccountId("paper"), Symbol("LABUSDT")
-    old_snapshot = {"mirror": mirror, "lshape": lshape, "wedge": wedge}[family]()
+    from tests.test_stop_reentry_box_handoff import compatible_retry_box_plan
+    old_snapshot = {"mirror": mirror, "lshape": lshape, "wedge": wedge,
+                    "double": lshape, "box": compatible_retry_box_plan}[family]()
+    if family == "double":
+        old_snapshot["pattern"] = "Double Top"
+    if family == "box":
+        old_snapshot["decision_time_ms"] = 600_000
     reserved_ms, retired_ms, now_ms = 1_100_000, 1_200_000, 1_320_000
     with SQLiteStore.open(tmp_path / "paper.sqlite3") as store:
         store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
@@ -1004,21 +1024,29 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
             account, mode="ROBOT_RUNNING", recovery_status="READY",
             reason=None, expected_version=runtime.version, updated_at_ms=3,
         )
-        first, created = store.create_robot_candidate(
-            candidate_id="first", trading_account_id=account,
-            symbol=symbol, status="APPROVED", signal_snapshot=old_snapshot,
-            approved_at_ms=reserved_ms, updated_at_ms=reserved_ms,
-        )
+        if family == "box":
+            source, _ = store.save_box_plan_only(snapshot=old_snapshot, created_at_ms=600_001)
+            first, created = store.handoff_box_plan_to_robot(
+                source.candidate_id, symbol=symbol,
+                expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=reserved_ms)
+        else:
+            first, created = store.create_robot_candidate(
+                candidate_id="first", trading_account_id=account,
+                symbol=symbol, status="APPROVED", signal_snapshot=old_snapshot,
+                approved_at_ms=reserved_ms, updated_at_ms=reserved_ms,
+            )
         assert created
         with store.robot_admission_transaction():
+            # Historical Double attempts exist but may no longer be proposed
+            # by the current adapter. Seed the historical reservation only.
             original = automatic_reentry_proposal(
-                store, account, candidate_id="first", symbol=symbol,
-                snapshot=old_snapshot, now_ms=reserved_ms,
+                store, account, candidate_id=first.candidate_id, symbol=symbol,
+                snapshot=lshape() if family == "double" else old_snapshot, now_ms=reserved_ms,
             )
             assert original is not None
             assert store.create_robot_reentry_campaign(
                 account=account, campaign_id=original.campaign_id,
-                first_candidate_id="first", direction=original.direction,
+                first_candidate_id=first.candidate_id, direction=original.direction,
                 frozen_thesis_sha256=original.frozen_thesis_sha256,
                 original_risk_budget_usdt=original.original_risk_budget_usdt,
                 reserved_risk_usdt=original.reserved_risk_usdt, reserved_at_ms=reserved_ms,
@@ -1028,7 +1056,18 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
             "stopped_without_entry_at_ms": retired_ms,
             "stopped_without_entry_reason": reason,
         }
-        state = {"phase": phase, "execution": execution}
+        if reason == "SKIPPED_POOR_RR":
+            execution["entry_rr_filter"] = {
+                "entry_price": "100", "stop_price": "99", "take_price": "101",
+                "rr": "3" if case == "bad_rr" else "0.9", "min_rr": "2",
+            }
+            if case == "bad_rr_detail":
+                execution["entry_rr_filter"]["order_id"] = "unknown"
+        if reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT":
+            del execution["stopped_without_entry_at_ms"]
+        state = {**(first.robot_state or {}), "phase": phase, "execution": execution}
+        if case == "foreign_source":
+            state["source_box_candidate_id"] = "foreign"
         if reason == "MIRROR_FIRST_RETEST_BEFORE_FILL" and case != "missing_retest":
             state["mirror_first_retest_event_ms"] = (
                 retired_ms + 1 if case == "future_retest" else retired_ms - 1
@@ -1038,7 +1077,7 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
         if case == "intent":
             execution["limit_order_id"] = "unresolved-intent"
         terminal = store.save_robot_candidate_state(
-            "first", status="EXPIRED" if case == "expired_status" else "INVALIDATED",
+            first.candidate_id, status="EXPIRED" if case == "expired_status" else "INVALIDATED",
             robot_state=state, expected_revision=first.state_revision, updated_at_ms=retired_ms,
         )
         if case in ("cancelled_limit", "active_limit"):
@@ -1086,8 +1125,8 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
                     reserved_risk_usdt=proposed.reserved_risk_usdt, reserved_at_ms=now_ms,
                 )
                 assert store.get_robot_reentry_attempt_index(account, "second") == 1
-        assert store.get_robot_candidate("first") == terminal
-        assert store.get_robot_reentry_attempt_index(account, "first") == 1
+        assert store.get_robot_candidate(first.candidate_id) == terminal
+        assert store.get_robot_reentry_attempt_index(account, first.candidate_id) == 1
         assert not store.load_executions_for_symbol(account, symbol)
 
 @pytest.mark.parametrize(("family", "case"), (
