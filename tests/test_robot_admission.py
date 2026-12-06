@@ -58,6 +58,54 @@ class RobotAdmissionGateTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_archived_cake_short_scanner_handoff_to_durable_targeting(self):
+        import json
+        from unittest.mock import patch
+        import pandas as pd
+        from analyzer import core
+        from pattern_robot_integration import is_robot_executable_signal
+        from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+        from terminal.application.robot_reentry_thesis import frozen_corridor
+
+        source = json.loads((Path(__file__).parent / "fixtures" / "l_shape_currency"
+                             / "CAKEUSDT_5m_window.json").read_text(encoding="utf-8"))
+        frame = pd.DataFrame(source["candles"]).iloc[:126].copy()
+        frame["volume"] = float("nan")
+        with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+            result = core._ascending_result("CAKEUSDT", "5", frame, direction="SHORT")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["pattern"], "Descending Triangle")
+        self.assertTrue(result["signal"]["approved"])
+        self.assertEqual(result["confirmation"]["direction"], "WAIT")
+        self.assertFalse(result["confirmation"]["volume"])
+        snapshot = {key: value for key, value in result.items()
+                    if key != "_frozen_geometry_candles"}
+        snapshot["symbol"] = "CAKEUSDT"
+        self.assertTrue(is_robot_executable_signal(snapshot, timeframe="5"))
+        self.assertIsNotNone(frozen_corridor(snapshot, triangle_direction="SHORT"))
+        self.assertIsNone(frozen_corridor(snapshot, triangle_direction="LONG"))
+        now = int(frame.iloc[-1]["time"]) + 300_000
+        account = TradingAccountId("paper")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidates, db = root / "candidates", root / "paper.sqlite3"
+            self._ready_database(db)
+            envelope = create_signal_snapshot(snapshot, timeframe="5",
+                                              store_dir=candidates, candidate_id="cake-short")
+            record, created = admit_robot_candidate(
+                "cake-short", database_path=db, store_dir=candidates, clock_ms=lambda: now)
+            self.assertTrue(created)
+            self.assertEqual(record.snapshot_sha256,
+                             candidate_snapshot_sha256(envelope["signal_snapshot"]))
+            self.assertEqual(record.status, "APPROVED")
+            self.assertEqual(record.robot_state["phase"], "WAITING_BREAKOUT")
+            self.assertIsNone(record.robot_state["direction"])
+            self.assertEqual(record.robot_state["entry_capital_stage"]["stage"],
+                             TARGETING_CAPITAL_STAGE)
+            with SQLiteStore.open(db) as store:
+                self.assertIsNone(store.get_robot_reentry_attempt_index(account, record.candidate_id))
+                self.assertEqual(store.load_active_paper_limits(account, record.symbol), ())
+
     def test_ascending_native_m5_admission_is_targeting_only(self):
         self._check_flat_triangle_native_m5_admission_is_targeting_only(descending=False)
 
