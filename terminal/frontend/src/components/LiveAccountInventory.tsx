@@ -36,6 +36,13 @@ const positionValue = (position: Record<string, unknown>) => {
   return Number.isFinite(value) ? value : 0;
 };
 
+const entryPositionValue = (position: Record<string, unknown>): number | null => {
+  const size = Math.abs(Number(position.size));
+  const price = Number(position.average_entry);
+  const value = size * price;
+  return size > 0 && price > 0 && Number.isFinite(value) ? value : null;
+};
+
 export function LiveAccountInventory({
   projection, activeAccountName, activeSymbol, onClose, onNavigate,
 }: {
@@ -58,7 +65,10 @@ export function LiveAccountInventory({
       });
   }, [activeSymbol, projection]);
   const activePositionPinned = positions.length > 1 && text(positions[0]?.position.symbol) === activeSymbol;
-  const totalPositionValue = positions.reduce((total, item) => total + positionValue(item.position), 0);
+  const mainEntryAmounts = projection?.environment === "MAINNET";
+  const displayedValues = positions.map(({ position }) =>
+    mainEntryAmounts ? entryPositionValue(position) : positionValue(position));
+  const totalPositionValue = totalWorkingVolumes(displayedValues);
   const engagedValues = positions.map(({ position }) =>
     mainPositionWorkingVolume(position, projection?.one_wv_usdt));
   const totalEngagedWv = totalWorkingVolumes(engagedValues);
@@ -72,7 +82,7 @@ export function LiveAccountInventory({
         {projection ? <div className="live-positions-summary" aria-label="Сводка активного счёта">
           <span>Wallet<strong>{formatUsdt(projection.wallet_balance_usdt)}</strong></span>
           <span>Equity<strong>{formatUsdt(projection.total_equity_usdt)}</strong></span>
-          <span><b className={workingVolumeTotalClass(totalEngagedWv)} aria-label="Всего рабочих объёмов">⚔ {formatWorkingVolume(totalEngagedWv)}</b><strong>{formatUsdt(totalPositionValue)} USDT</strong></span>
+          <span><b className={workingVolumeTotalClass(totalEngagedWv)} aria-label="Всего рабочих объёмов">⚔ {formatWorkingVolume(totalEngagedWv)}</b><strong>{totalPositionValue === null ? "—" : formatUsdt(totalPositionValue)} USDT</strong></span>
         </div> : null}
         <div className="live-positions-scroll">
           {!projection ? <p role="status">Позиции временно недоступны</p>
@@ -83,7 +93,7 @@ export function LiveAccountInventory({
                 const percent = positionPnlPercentFromEntryNotional(
                   Number(position.unrealized_pnl), Number(position.size), Number(position.average_entry),
                 );
-                const value = positionValue(position);
+                const value = displayedValues[index];
                 const navigate = () => symbol !== "—" && onNavigate(symbol);
                 return <article
                   className={`live-position-row ${normalizedSide.toLowerCase()} ${symbol === activeSymbol ? "active-symbol" : ""} ${index === 0 && activePositionPinned ? "active-separated" : ""}`}
@@ -98,7 +108,7 @@ export function LiveAccountInventory({
                   </span>
                   <span className="live-position-details">
                     Объём {text(position.size)} {baseAssetFromSymbol(symbol)}
-                    {positionValue(position) > 0 ? ` · ${formatUsdt(value)} USDT` : ""}
+                    {value === null ? " · — USDT" : value > 0 ? ` · ${formatUsdt(value)} USDT` : ""}
                     {` · ⚔ ${formatWorkingVolume(engagedValues[index])}`}
                   </span>
                   <span className="live-position-mark">

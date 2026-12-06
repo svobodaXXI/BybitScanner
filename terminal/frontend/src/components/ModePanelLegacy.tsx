@@ -372,6 +372,14 @@ export function ModePanel({
         && Number(position.size) > 0,
       )
     : undefined;
+  // The MAIN position badge shows the remaining position's entry notional,
+  // not its fluctuating mark value. Keep close-confirmation and sizing unchanged.
+  const mainEntryNotional = Number(mainPnlPosition?.size) * Number(mainPnlPosition?.average_entry);
+  const positionBadgeNotional = isMainPosition && accountWorkspaceProjection.environment === "MAINNET"
+    ? !mainPnlPosition ? "0"
+      : Number.isFinite(mainEntryNotional) && mainEntryNotional > 0
+        ? String(Math.round(mainEntryNotional)) : "—"
+    : engagedNotionalUsdt;
   const paperPercent = !isMainPosition && paperState?.ok && paperState.symbol === symbol
     ? positionPnlPercent(paperState.position_side, Number(paperState.average_entry), Number(sizingReferencePrice))
     : null;
@@ -1003,7 +1011,7 @@ export function ModePanel({
                 onTouchCancel={stopHoldTooltip}
                 onContextMenu={(event) => event.preventDefault()}
               >
-                <span className="paper-wv-amount">{engagedNotionalUsdt}</span>
+                <span className="paper-wv-amount">{positionBadgeNotional}</span>
                 <span className="paper-wv-currency">USDT</span>
               </span>
 
