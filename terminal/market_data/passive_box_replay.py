@@ -498,6 +498,20 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
         return None
 
 
+def _recent_print_transition(selected, *, symbol, start, end, decision_ms):
+    """Same local taker-window calculation before and after independent REST proof."""
+    midpoint = start + RECENT_BOX_WINDOW_MS // 2
+    windows = tuple(aggregate_taker_prints(
+        tuple(TakerPrint(symbol, p.trade_id, p.timestamp_ms,
+                         p.side, p.price, p.quantity)
+              for p in selected if left <= p.timestamp_ms < right),
+        symbol=symbol, start_ms=left, end_ms=right,
+    ) for left, right in ((start, midpoint), (midpoint, end)))
+    if any(w is None for w in windows):
+        return None
+    return compare_flow_windows(*windows, decision_ms=decision_ms)
+
+
 def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
                                 symbol, direction, window, decision_ms):
     """REST-bracketed exact print overlap + causal L200, no M1 dependency.
@@ -528,14 +542,9 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
         if audit.status != "EXACT_OVERLAP_MATCH":
             return None
         selected = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
-        midpoint = start + RECENT_BOX_WINDOW_MS // 2
-        windows = tuple(aggregate_taker_prints(
-            tuple(TakerPrint(symbol, p.trade_id, p.timestamp_ms,
-                             p.side, p.price, p.quantity)
-                  for p in selected if left <= p.timestamp_ms < right),
-            symbol=symbol, start_ms=left, end_ms=right,
-        ) for left, right in ((start, midpoint), (midpoint, end)))
-        if any(w is None for w in windows):
+        transition = _recent_print_transition(selected, symbol=symbol, start=start,
+                                              end=end, decision_ms=decision_ms)
+        if transition is None:
             return None
         result = _measure_l200_window(
             cursor, direction=direction, start=start, end=end,
@@ -553,7 +562,7 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
             pattern=record.signal_snapshot["pattern"], generation=cursor.generation,
             book_epoch=cursor.epoch, available_at_ms=decision_ms,
             absorption=result.observation,
-            print_transition=compare_flow_windows(*windows, decision_ms=decision_ms),
+            print_transition=transition,
             print_facts_sha256=digest, start_ms=start, end_ms=end,
             matched_prints=audit.matched_count,
         )
@@ -807,13 +816,17 @@ def join_mirror_recent_prints(record, snapshot, cursor, recent_response, *,
 
 
 def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
-    """Use only the already joined exact source; never infer a candle breakout.
+    """Exact source crossing from an independently matched receipt."""
+    return _boundary_crossing_facts(
+        snapshot, cursor, direction=joined.absorption.direction,
+        start=joined.start_ms, end=joined.end_ms, decision_ms=joined.available_at_ms,
+        transition=joined.print_transition, bounds_at_ms=bounds_at_ms,
+    )
 
-    bounds_at_ms is the owning adapter's frozen geometry query: (lower, upper)
-    as Decimals, or None outside the valid pre-apex geometry. This helper is
-    deliberately descriptive until that adapter and the canonical owner recheck
-    geometry identity, live lease, READY executable book and risk.
-    """
+
+def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
+                             decision_ms, transition, bounds_at_ms):
+    """Shared local crossing facts, without independently attested receipt authority."""
     try:
         if not callable(bounds_at_ms):
             return None
@@ -826,13 +839,12 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
                 raise ValueError("unproven frozen bounds")
             return lower, upper
 
-        direction = joined.absorption.direction
         long = direction == "LONG"
         side = "Buy" if long else "Sell"
         inside_at = first_outside = last_outside = None
         directional_count = 0
         for p in snapshot["tape"]["prints"]:
-            if not joined.start_ms <= p.timestamp_ms < joined.end_ms:
+            if not start <= p.timestamp_ms < end:
                 continue
             lower, upper = bounds(p.timestamp_ms)
             if lower <= p.price <= upper:
@@ -858,23 +870,22 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
 
         if first_outside is None or last_outside is None:
             return None
-        _, states = cursor.window(start=joined.start_ms, end=joined.end_ms,
-                                  decision=joined.available_at_ms)
+        _, states = cursor.window(start=start, end=end,
+                                  decision=decision_ms)
         if not states:
             return None
         book = states[-1]
         # An outside print alone is not enough: a strictly later complete
         # two-sided book must also have cleared the same frozen boundary.
         if (book.event_ms <= last_outside
-                or joined.end_ms - book.event_ms > 2000):
+                or end - book.event_ms > 2000):
             return None
         bid, ask = book.bids[0][0], book.asks[0][0]
         lower_book, upper_book = bounds(book.event_ms)
-        lower_end, upper_end = bounds(joined.end_ms)
+        lower_end, upper_end = bounds(end)
         if not (bid > max(upper_book, upper_end) if long
                 else ask < min(lower_book, lower_end)):
             return None
-        transition = joined.print_transition
         return BoundaryCrossingObservation(
             inside_at, first_outside, last_outside, directional_count,
             book.event_ms, book.available_at_ms, upper_end if long else lower_end,
@@ -883,6 +894,39 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
         return None
+
+
+def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
+                                      window, decision_ms, bounds_at_ms):
+    """Scheduling precheck ONLY: no certificate, no REST, no entry authorization.
+
+    A boundary entry already requires both the local acceleration and
+    crossing. Do not spend the shared REST pass on a window that cannot
+    satisfy those same necessary conditions. Final join still requires
+    independent exact overlap and all owner gates.
+    """
+    try:
+        if window is None:
+            return False
+        start, end = window
+        selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
+        transition = _recent_print_transition(selected, symbol=record.symbol.value,
+            start=start, end=end, decision_ms=decision_ms)
+        if transition is None:
+            return False
+        for direction in directions:
+            accelerating = (transition.buy_wave_accelerating if direction == "LONG"
+                            else transition.sell_wave_accelerating if direction == "SHORT" else False)
+            if accelerating is not True:
+                continue
+            crossing = _boundary_crossing_facts(snapshot, cursor, direction=direction,
+                start=start, end=end, decision_ms=decision_ms, transition=transition,
+                bounds_at_ms=bounds_at_ms)
+            if crossing is not None and crossing.wave_accelerating is True:
+                return True
+        return False
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return False
 
 
 def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,
