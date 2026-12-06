@@ -5886,7 +5886,8 @@ class SQLiteStore:
 
         # Exact pre-submit RR rejection: the five numeric diagnostics are
         # not trading intent. Do not accept missing/unknown fields.
-        if (pattern in ("L-shape", "MIRROR", "Double Top", "Double Bottom")
+        if (pattern in ("L-shape", "MIRROR", "Double Top", "Double Bottom",
+                        "Falling Wedge", "Rising Wedge")
                 and phase == "RETEST_DETECTED" and stamp_ok
                 and keys == two_fields | {"entry_rr_filter"}
                 and reason == "SKIPPED_POOR_RR"):
@@ -5902,6 +5903,30 @@ class SQLiteStore:
             return (all(value.is_finite() for value in values.values())
                     and all(values[key] > 0 for key in ("entry_price", "stop_price", "take_price", "min_rr"))
                     and values["rr"] < values["min_rr"])
+
+        # Historical MIRROR diagnostics are not an entry authorization.
+        # Only the exact observed pre-submit producer shapes qualify; the
+        # caller still proves the entire symbol journal and ownership.
+        if pattern == "MIRROR":
+            if (phase == "L_SHAPE_INVALIDATED"
+                    and keys == {"mirror_deferred_at_ms", "mirror_deferred_reason"}
+                    and execution["mirror_deferred_reason"] == "mirror_error:CandleSourceUnavailable"):
+                deferred_at = execution["mirror_deferred_at_ms"]
+                return type(deferred_at) is int and reserved_at_ms <= deferred_at <= candidate.updated_at_ms
+
+            if (phase == "RETEST_DETECTED" and keys == two_fields | {"mirror"}
+                    and stamp_ok
+                    and reason == "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid"):
+                decision = execution["mirror"]
+                if (not isinstance(decision, dict)
+                        or set(decision) != {"strategy_id", "decision", "mode", "reason", "decided_at_ms"}
+                        or decision["strategy_id"] != "MIRROR_RETEST"
+                        or decision["decision"] != "BLOCKED"
+                        or decision["mode"] != "STANDALONE"
+                        or decision["reason"] != "mirror_formation_stop_exceeds_1p5_percent_or_invalid"):
+                    return False
+                decided_at = decision["decided_at_ms"]
+                return type(decided_at) is int and reserved_at_ms <= decided_at <= stamp
 
         if pattern == "IKIGAI_BOX" and phase == "BOX_ENTRY_READY":
             native_stop = (keys == two_fields and stamp_ok
