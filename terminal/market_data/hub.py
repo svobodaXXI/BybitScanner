@@ -353,14 +353,19 @@ class MarketDataHub:
         *,
         connection_factory: Callable[..., object] = websocket.create_connection,
         reconnect_delay: float = 1.5,
+        flow_only_capacity: int = 1,
     ) -> None:
+        if type(flow_only_capacity) is not int or flow_only_capacity < 1:
+            raise ValueError("passive flow capacity must be a positive integer")
+        self._flow_only_capacity = flow_only_capacity
         self._instruments = instruments
         self._context_factory = context_factory
         self._connection_factory = connection_factory
         self._reconnect_delay = reconnect_delay
         self._contexts: dict[str, SymbolContext] = {}
-        # At most ONE opt-in, trade-only watch on the EXISTING WebSocket.
-        # It never enters list_contexts(), Workspace or protection coverage.
+        # Explicitly bounded passive watches on the EXISTING WebSocket.
+        # The default single research slot is unchanged. No passive watch
+        # enters list_contexts(), Workspace or protection coverage.
         self._flow_only: dict[str, _FlowOnlyContext] = {}
         # One explicit short Box handoff; never renewed or resubscribed.
         self._box_handoff: tuple[_FlowOnlyContext, int] | None = None
@@ -493,7 +498,7 @@ class MarketDataHub:
     def subscribe_flow_only(
         self, symbol: str, *, capture_book: bool = False,
     ) -> _FlowOnlyContext | SymbolContext | None:
-        """Owner-approved flow observer only: one bounded passive symbol.
+        """Owner-approved flow observer only: bounded passive symbols.
 
         Never call the full context_factory: it starts several REST/kline
         workers and creates the protected book buffer.
@@ -523,7 +528,8 @@ class MarketDataHub:
                     passive.capture_book = True
                 return passive
             self._expire_box_handoff()
-            if self._stop.is_set() or self._flow_only or self._box_handoff is not None:
+            if (self._stop.is_set() or len(self._flow_only) >= self._flow_only_capacity
+                    or self._box_handoff is not None):
                 return None
             passive = _FlowOnlyContext(normalized, capture_book=capture_book)
             self._flow_only[normalized] = passive

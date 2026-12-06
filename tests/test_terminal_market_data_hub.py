@@ -409,6 +409,61 @@ def test_flow_only_probe_uses_same_ws_no_book_and_no_protection_callback():
         hub.close()
 
 
+def test_bounded_passive_pool_isolates_two_native_sources_on_same_socket():
+    class Registry(_Registry):
+        def get(self, symbol):
+            return _Instrument(symbol)
+
+    ws = _WebSocket()
+    hub = MarketDataHub(Registry(), _context, connection_factory=lambda *_a, **_k: ws,
+                        flow_only_capacity=2)
+    try:
+        hub._ws = ws
+        btc = hub.subscribe_flow_only("BTCUSDT")
+        ong = hub.subscribe_flow_only("ONGUSDT")
+        assert btc is not None and ong is not None and btc is not ong
+        assert hub.subscribe_flow_only("ETHUSDT") is None
+        assert hub.subscribe_flow_only("BTCUSDT") is btc
+        assert hub.list_contexts() == ()
+        assert hub.list_flow_contexts() == (btc, ong)
+        assert len(ws.sent) == 2
+        for context in (btc, ong):
+            assert hub.promote_flow_research_book(context, rolling=True)
+        requests = tuple(ws.sent)
+        assert len(requests) == 4
+        assert {topic for request in requests for topic in request["args"]} == {
+            "publicTrade.BTCUSDT", "publicTrade.ONGUSDT",
+            "orderbook.200.BTCUSDT", "orderbook.200.ONGUSDT"}
+        assert len({request["req_id"] for request in requests}) == 4
+        for request in requests:
+            hub._dispatch({"op": "subscribe", "req_id": request["req_id"], "success": True})
+        for index, context in enumerate((btc, ong), start=1):
+            symbol = context.symbol
+            hub._dispatch({"topic": f"publicTrade.{symbol}", "data": [
+                {"i": f"trade-{index}", "s": symbol, "T": 1000, "seq": index,
+                 "S": "Buy", "p": "100", "v": "1"}]})
+            hub._dispatch({"topic": f"orderbook.200.{symbol}", "type": "snapshot",
+                "data": {"s": symbol, "u": index, "seq": index,
+                         "b": [["100", "1"]], "a": [["101", "1"]]}, "ts": 1000, "cts": 1000})
+        for index, context in enumerate((btc, ong), start=1):
+            snapshot = hub.private_passive_wedge_snapshot(context)
+            assert snapshot is not None
+            assert snapshot["tape"]["symbol"] == context.symbol
+            assert [p.trade_id for p in snapshot["tape"]["prints"]] == [f"trade-{index}"]
+            assert len(snapshot["book_frames"]) == 1
+            assert set(snapshot["subscription_acks"]) == {
+                f"publicTrade.{context.symbol}", f"orderbook.200.{context.symbol}"}
+        assert hub.release_flow_only("BTCUSDT")
+        assert hub.private_passive_wedge_snapshot(btc) is None
+        assert hub.private_passive_wedge_snapshot(ong) is not None
+        assert set(ws.sent[-1]["args"]) == {"publicTrade.BTCUSDT", "orderbook.200.BTCUSDT"}
+        assert hub.list_flow_contexts() == (ong,)
+        assert hub.list_contexts() == ()
+        assert hub.subscribe_flow_only("ETHUSDT") is not None
+    finally:
+        hub.close()
+
+
 def test_protection_upgrades_passive_source_without_duplicate_trade_or_unsubscribe():
     ws = _WebSocket()
     hub = MarketDataHub(_Registry(), _context, connection_factory=lambda *_a, **_k: ws)
