@@ -1538,6 +1538,9 @@ class ObserverTests(unittest.TestCase):
     def test_triangle_native_paper_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False)
 
+    def test_ascending_native_m5_admission_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, ascending=True)
+
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
         self._native_boundary_entry(wedge=True)
 
@@ -1571,7 +1574,7 @@ class ObserverTests(unittest.TestCase):
 
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
-                               retry_over_budget=False):
+                               retry_over_budget=False, ascending=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -1607,9 +1610,24 @@ class ObserverTests(unittest.TestCase):
                 upper_line={"slope": -2, "intercept": 303},
                 lower_line={"slope": -1, "intercept": 200},
                 apex={"index": 103, "price": 97, "valid_intersection": True})
+        if ascending:
+            geometry.update(
+                geometry_family="ascending_triangle",
+                upper_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "ascending_triangle", "valid": True,
+                "first_wave_single": True, "resistance": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 91.0},
+                                       {"index": 92, "price": 101.0}],
+            }
         source_ms = offset + 1_500_000
         snapshot = {
-            "pattern": "Falling Wedge" if wedge else "Triangle Compression", "symbol": symbol.value,
+            "pattern": ("Ascending Triangle" if ascending else
+                        "Falling Wedge" if wedge else "Triangle Compression"),
+            "symbol": symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
             "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
@@ -1700,7 +1718,29 @@ class ObserverTests(unittest.TestCase):
                     return owner.store.save_robot_candidate_state(
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
-                record = runtime.call(stage)
+                if ascending:
+                    from robot_candidate_store import create_signal_snapshot
+                    from terminal.application.robot_admission import admit_robot_candidate, RobotAdmissionRejected
+                    from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                    candidates = Path(temp) / "scanner-candidates"
+                    identity = "ascending-native-e2e"
+                    create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id=identity)
+                    create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id="ascending-duplicate")
+                    def admit(owner, candidate_id):
+                        with owner.store.robot_admission_transaction():
+                            return admit_robot_candidate(candidate_id, store_dir=candidates,
+                                transaction_store=owner.store, mark_legacy_approved=False,
+                                clock_ms=lambda: clock[0])
+                    record, created = runtime.call(lambda owner: admit(owner, identity))
+                    self.assertTrue(created)
+                    self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+                    self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)
+                    self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)))
+                    with self.assertRaises(RobotAdmissionRejected):
+                        runtime.call(lambda owner: admit(owner, "ascending-duplicate"))
+                else:
+                    record = runtime.call(stage)
                 from terminal.application.robot_portfolio import collect_portfolio_facts
                 def occupied(owner):
                     facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
@@ -1884,8 +1924,22 @@ class ObserverTests(unittest.TestCase):
                         with patch.object(owner._robot_breakout_monitor, "_get_closed_candle",
                                           side_effect=AssertionError("Triangle candle entry forbidden")):
                             self.assertFalse(owner._robot_breakout_monitor._advance_one(record))
+                    if ascending:
+                        receipt, = observer.get_triangle_recent(record)
+                        self.assertEqual(receipt.pattern, "Ascending Triangle")
+                        self.assertEqual(receipt.absorption.direction, "LONG")
+                        runtime.call(verify_no_candle_entry)
+                        self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)))
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                    if ascending:
+                        self.assertEqual(committed.signal_snapshot, record.signal_snapshot)
+                        self.assertEqual(committed.robot_state["pattern"], "Ascending Triangle")
+                        self.assertEqual(committed.robot_state["direction"], "LONG")
+                        self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)), 1)
+                        self.assertIsNone(runtime.call(commit))
                 order_id = committed.robot_state["execution"]["limit_order_id"]
                 self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
