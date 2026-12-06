@@ -69,9 +69,7 @@ def frozen_corridor(snapshot: Mapping[str, Any], *, triangle_direction: str | No
             # Direction is supplied only by the caller's proven native wave
             # (current candidate) or canonical STOP campaign (previous one).
             # The frozen two-sided geometry alone never chooses a side.
-            if (triangle_direction not in {"LONG", "SHORT"}
-                    or (pattern == robot_state_machine.ASCENDING_TRIANGLE_PATTERN
-                        and triangle_direction != "LONG")):
+            if triangle_direction not in robot_state_machine.triangle_pattern_directions(pattern):
                 return None
             geometry = snapshot.get("robot_geometry")
             if not isinstance(geometry, Mapping):

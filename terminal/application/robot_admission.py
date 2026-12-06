@@ -20,7 +20,7 @@ import time
 
 from robot_candidate_store import approve_candidate, load_candidate
 import robot_l_shape
-from robot_state_machine import ASCENDING_TRIANGLE_PATTERN, TRIANGLE_PATTERNS, is_supported_pattern
+from robot_state_machine import TRIANGLE_PATTERNS, is_supported_pattern, triangle_pattern_directions
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
 from terminal.persistence.source_terminal_events import (
     SourceTerminalEventError, load_terminal_identities, source_terminal_events_path,
@@ -178,8 +178,7 @@ def reserve_triangle_first_impulse(
         quote, intent = freeze_triangle_impulse_intent(
             record, receipt, book, ready_version=runtime.version,
             tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
-        if (record.signal_snapshot.get("pattern") == ASCENDING_TRIANGLE_PATTERN
-                and receipt.absorption.direction != "LONG"):
+        if receipt.absorption.direction not in triangle_pattern_directions(record.signal_snapshot.get("pattern")):
             return None
         proposal = triangle_first_impulse_campaign_proposal(
             store, PAPER_ACCOUNT_ID, record=record, receipt=receipt, intent=intent,

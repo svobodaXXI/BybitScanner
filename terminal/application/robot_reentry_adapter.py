@@ -395,8 +395,7 @@ def triangle_first_impulse_campaign_proposal(
         pattern = record.signal_snapshot["pattern"]
         if (record.trading_account_id != account or record.status != "APPROVED"
                 or pattern not in robot_state_machine.TRIANGLE_PATTERNS
-                or (pattern == robot_state_machine.ASCENDING_TRIANGLE_PATTERN
-                    and receipt.absorption.direction != "LONG")
+                or receipt.absorption.direction not in robot_state_machine.triangle_pattern_directions(pattern)
                 or type(now_ms) is not int
                 or not intent["decision_ms"] <= now_ms <= intent["expires_at_ms"]
                 or not triangle_impulse_intent_matches_source(

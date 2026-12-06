@@ -1191,7 +1191,10 @@ class ObserverTests(unittest.TestCase):
     def test_ascending_native_uses_same_lease_and_long_only_receipt(self):
         self._triangle_selected_recent_lease(ascending=True)
 
-    def _triangle_selected_recent_lease(self, *, ascending):
+    def test_descending_native_uses_same_lease_and_short_only_receipt(self):
+        self._triangle_selected_recent_lease(ascending=False, descending=True)
+
+    def _triangle_selected_recent_lease(self, *, ascending, descending=False):
         from copy import deepcopy
         from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
@@ -1231,9 +1234,30 @@ class ObserverTests(unittest.TestCase):
                 "first_wave_anchors": [{"index": 90, "price": 91.0},
                                        {"index": 92, "price": 101.0}],
             }
+        if descending:
+            geometry.update(
+                geometry_family="descending_triangle",
+                upper_line={"slope": -1.0, "intercept": 204.0},
+                lower_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "descending_triangle", "valid": True,
+                "first_wave_single": True, "support": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 111.0},
+                                       {"index": 92, "price": 101.0}],
+            }
+            geometry["touches"] = {
+                "lower_touch_points": [{"index": 99, "price": "101", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+            }
+        pattern = ("Descending Triangle" if descending else
+                   "Ascending Triangle" if ascending else "Triangle Compression")
+        direction = "SHORT" if descending else "LONG"
         source_ms = 1_500_000
         record.signal_snapshot = {
-            "pattern": "Ascending Triangle" if ascending else "Triangle Compression",
+            "pattern": pattern,
             "symbol": record.symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
@@ -1246,10 +1270,32 @@ class ObserverTests(unittest.TestCase):
         })
         self.assertIsNone(record.robot_state["direction"])
         self.assertEqual(triangle_flow_bounds(record, window[0]),
+                         (Decimal("101"), Decimal("103")) if descending else
                          (Decimal("99"), Decimal("101")))
         frames = deepcopy(original["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**original, "book_frames": frames}
+        if descending:
+            # Reflect every source fact, including the independent REST overlap.
+            # The production short-side join and observer remain unmodified.
+            def reflected_price(price):
+                return str(Decimal("202") - Decimal(price))
+            mirrored_frames = []
+            for stamp, frame in frames:
+                data = frame["data"]
+                mirrored_frames.append((stamp, {**frame, "data": {**data,
+                    "b": [[reflected_price(price), qty] for price, qty in data["a"]],
+                    "a": [[reflected_price(price), qty] for price, qty in data["b"]],
+                }}))
+            prints = tuple(replace(p, price=Decimal(reflected_price(p.price)),
+                                   side="Sell" if p.side == "Buy" else "Buy")
+                           for p in detached["tape"]["prints"])
+            detached = {**detached, "book_frames": tuple(mirrored_frames),
+                        "tape": {**detached["tape"], "prints": prints}}
+            recent = deepcopy(recent)
+            for row in recent["result"]["list"]:
+                row["price"] = reflected_price(row["price"])
+                row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
         snapshots = [detached]
         ctx = _Context(detached["tape"])
         calls, notifications, pins = [], [], []
@@ -1280,7 +1326,7 @@ class ObserverTests(unittest.TestCase):
                 self.assertTrue(observer.recent_once())
                 results = observer.get_triangle_recent(record)
                 self.assertEqual(len(results), 1)
-                self.assertEqual(results[0].absorption.direction, "LONG")
+                self.assertEqual(results[0].absorption.direction, direction)
                 self.assertFalse(results[0].trading_authorized)
                 self.assertEqual(notifications, [(record.candidate_id, 2)])
                 self.assertEqual(len(rest.requests), 1)
@@ -1298,18 +1344,18 @@ class ObserverTests(unittest.TestCase):
                     detached["book_frames"] + ((received, gap),)}
                 self.assertIsNone(observer.get_pinned_triangle_recent(record))
                 snapshots[0] = detached
-                if ascending:
-                    self.assertEqual(results[0].pattern, "Ascending Triangle")
-                    self.assertEqual(record.robot_state["pattern"], "Ascending Triangle")
-                    self.assertEqual(observer._boundary_scope(record, now), ("LONG",))
+                if ascending or descending:
+                    self.assertEqual(results[0].pattern, pattern)
+                    self.assertEqual(record.robot_state["pattern"], pattern)
+                    self.assertEqual(observer._boundary_scope(record, now), (direction,))
                     invalid = deepcopy(record)
-                    invalid.robot_state["direction"] = "SHORT"
+                    invalid.robot_state["direction"] = "LONG" if descending else "SHORT"
                     self.assertEqual(observer.get_triangle_recent(invalid), ())
                     self.assertEqual(observer._boundary_scope(record, now+45*60_000), ())
                     self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
-                    late = replace(detached["tape"]["prints"][-1], trade_id="ascending-return",
+                    late = replace(detached["tape"]["prints"][-1], trade_id="flat-triangle-return",
                                    timestamp_ms=window[1]+1, received_at_ms=window[1]+1,
-                                   price=Decimal("100"))
+                                   price=Decimal("102" if descending else "100"))
                     snapshots[0] = {**detached, "tape": {**detached["tape"],
                         "prints": detached["tape"]["prints"] + (late,)}}
                     self.assertEqual(observer.get_triangle_recent(record), ())

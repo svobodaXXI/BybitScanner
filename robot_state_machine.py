@@ -46,7 +46,19 @@ SUPPORTED_PATTERNS = frozenset(_PATTERN_DIRECTION)
 # Pure lifecycle only: executable capability remains unchanged until owner integration.
 TRIANGLE_PATTERN = "Triangle Compression"
 ASCENDING_TRIANGLE_PATTERN = "Ascending Triangle"
-TRIANGLE_PATTERNS = frozenset((TRIANGLE_PATTERN, ASCENDING_TRIANGLE_PATTERN))
+DESCENDING_TRIANGLE_PATTERN = "Descending Triangle"
+TRIANGLE_PATTERNS = frozenset((TRIANGLE_PATTERN, ASCENDING_TRIANGLE_PATTERN, DESCENDING_TRIANGLE_PATTERN))
+
+
+def triangle_pattern_directions(pattern: Any) -> tuple[str, ...]:
+    """Fixed native family side; symmetric Triangle remains bidirectional."""
+    if pattern == ASCENDING_TRIANGLE_PATTERN:
+        return (DIRECTION_LONG,)
+    if pattern == DESCENDING_TRIANGLE_PATTERN:
+        return (DIRECTION_SHORT,)
+    if pattern == TRIANGLE_PATTERN:
+        return (DIRECTION_LONG, DIRECTION_SHORT)
+    return ()
 
 
 class RobotStateMachineError(RuntimeError):
@@ -120,7 +132,7 @@ def _snapshot_geometry(signal_snapshot: Mapping[str, Any]) -> dict[str, Any]:
         ),
     }
     if pattern in TRIANGLE_PATTERNS:
-        if pattern == ASCENDING_TRIANGLE_PATTERN:
+        if pattern != TRIANGLE_PATTERN:
             _triangle_m5_projection(signal_snapshot)
         if frozen["upper_slope"] >= frozen["lower_slope"]:
             raise RobotStateMachineError("Triangle boundaries do not converge")
@@ -194,32 +206,39 @@ def initialize_state(
     }, last_event
 
 
-def _validate_ascending_geometry(native: Mapping[str, Any]) -> None:
-    """Check the existing native M5 family and first-wave geometry, not a TAKE rule."""
+def _validate_flat_triangle_geometry(native: Mapping[str, Any], pattern: str) -> None:
+    """Exact directional M5 first wave and frozen horizontal boundary, not a TAKE rule."""
     try:
-        if not isinstance(native, Mapping) or native.get("geometry_family") != "ascending_triangle":
+        ascending = pattern == ASCENDING_TRIANGLE_PATTERN
+        family = "ascending_triangle" if ascending else "descending_triangle"
+        level_key = "resistance" if ascending else "support"
+        if not isinstance(native, Mapping) or native.get("geometry_family") != family:
             raise ValueError("wrong family")
-        upper, lower = native["upper_line"], native["lower_line"]
+        flat = native["upper_line" if ascending else "lower_line"]
+        sloped = native["lower_line" if ascending else "upper_line"]
         seq = native["pair_metrics"]["anchor_sequence"]
-        resistance = _finite_number(seq["resistance"], "ascending.resistance")
-        height = _finite_number(seq["first_wave_height"], "ascending.first_wave_height")
+        level = _finite_number(seq[level_key], f"{family}.{level_key}")
+        height = _finite_number(seq["first_wave_height"], f"{family}.first_wave_height")
         first, second = seq["first_wave_anchors"]
-        i = _geometry_index(first["index"], "ascending.first_wave_start")
-        j = _geometry_index(second["index"], "ascending.first_wave_end")
+        i = _geometry_index(first["index"], f"{family}.first_wave_start")
+        j = _geometry_index(second["index"], f"{family}.first_wave_end")
         end = _geometry_index(native["current_index"])
-        a = _finite_number(first["price"], "ascending.first_wave_start_price")
-        b = _finite_number(second["price"], "ascending.first_wave_end_price")
-        if (seq.get("family") != "ascending_triangle" or seq.get("valid") is not True
+        a = _finite_number(first["price"], f"{family}.first_wave_start_price")
+        b = _finite_number(second["price"], f"{family}.first_wave_end_price")
+        slope = _finite_number(sloped["slope"], f"{family}.sloped_boundary")
+        if (seq.get("family") != family or seq.get("valid") is not True
                 or seq.get("first_wave_single") is not True
                 or not 0 <= i < j <= end
-                or not 0 < min(a, b) < max(a, b) <= resistance
+                or not 0 < min(a, b) < max(a, b)
+                or not (max(a, b) <= level if ascending else level <= min(a, b))
                 or height <= 0 or not math.isclose(height, abs(a-b), rel_tol=1e-9)
-                or _finite_number(upper["slope"], "ascending.upper_slope") != 0
-                or _finite_number(upper["intercept"], "ascending.upper_intercept") != resistance
-                or _finite_number(lower["slope"], "ascending.lower_slope") <= 0):
-            raise ValueError("invalid native ascending geometry")
+                or (not ascending and level-height <= 0)
+                or _finite_number(flat["slope"], f"{family}.flat_slope") != 0
+                or _finite_number(flat["intercept"], f"{family}.flat_intercept") != level
+                or not (slope > 0 if ascending else slope < 0)):
+            raise ValueError("invalid native flat triangle geometry")
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RobotStateMachineError) as exc:
-        raise RobotStateMachineError("Ascending Triangle requires exact native M5 geometry") from exc
+        raise RobotStateMachineError(f"{pattern} requires exact native M5 geometry") from exc
 
 
 def _triangle_m5_projection(snapshot: Mapping[str, Any]) -> dict[str, Any]:
@@ -234,8 +253,8 @@ def _triangle_m5_projection(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             or snapshot.get("robot_handoff_ready") is not True):
         raise RobotStateMachineError("Triangle requires proven M5 Scanner handoff")
     native = snapshot.get("geometry")
-    if snapshot.get("pattern") == ASCENDING_TRIANGLE_PATTERN:
-        _validate_ascending_geometry(native)
+    if snapshot.get("pattern") != TRIANGLE_PATTERN:
+        _validate_flat_triangle_geometry(native, snapshot["pattern"])
     source_ms = snapshot.get("scanner_source_candle_time_ms")
     try:
         if type(source_ms) is not int or source_ms <= 0 or source_ms % 300_000:
@@ -464,7 +483,7 @@ def _validate_state(signal_snapshot: Mapping[str, Any], state: Mapping[str, Any]
             if breakout is not None or phase not in (PHASE_WAITING_BREAKOUT, PHASE_EXPIRED_AT_APEX):
                 raise RobotStateMachineError("Triangle direction is not bound")
         else:
-            allowed = (DIRECTION_LONG,) if frozen["pattern"] == ASCENDING_TRIANGLE_PATTERN else (DIRECTION_LONG, DIRECTION_SHORT)
+            allowed = triangle_pattern_directions(frozen["pattern"])
             if direction not in allowed or phase == PHASE_WAITING_BREAKOUT:
                 raise RobotStateMachineError("Triangle direction is invalid")
             index = _geometry_index(breakout, "triangle.breakout_index")
@@ -564,9 +583,9 @@ def process_closed_candle(
             lower = boundary_price(signal_snapshot, side="lower", geometry_index=index)
             if not (upper > lower > 0):
                 raise RobotStateMachineError("Triangle boundaries are invalid")
-            direction = (DIRECTION_LONG if close > upper else
-                         DIRECTION_SHORT if close < lower and frozen["pattern"] == TRIANGLE_PATTERN
-                         else None)
+            allowed = triangle_pattern_directions(frozen["pattern"])
+            direction = (DIRECTION_LONG if close > upper and DIRECTION_LONG in allowed else
+                         DIRECTION_SHORT if close < lower and DIRECTION_SHORT in allowed else None)
             if direction is None:
                 new_state["last_event"] = EVENT_NO_TRANSITION
                 return new_state, EVENT_NO_TRANSITION
