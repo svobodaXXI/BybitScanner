@@ -313,5 +313,93 @@ class PatternFlowSourceTests(unittest.TestCase):
         )
 
 
+
+class NativeEntryPassPriorityTests(unittest.TestCase):
+    def test_native_box_window_reaches_callback_before_legacy_rest(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, _, recent, window, now = L200WindowTests().recent_fixture()
+        self.assertTrue(2000 <= now % 60000 <= 45000)
+        ctx = SimpleNamespace(symbol=record.symbol.value)
+        legacy_contexts = Mock(return_value=())
+        hub = SimpleNamespace(
+            list_contexts=legacy_contexts,
+            private_passive_wedge_snapshot=lambda context: detached,
+        )
+        rest = Mock()
+        rest.verify = True
+        rest.get.return_value = SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None, json=lambda: recent)
+        observer = PatternFlowObserver(
+            hub, rest, Path("unused"), clock_ms=lambda: now,
+            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"),
+        )
+        callback = Mock(return_value=False)
+        observer.bind_box_entry_callback(callback)
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=(record, 2, ctx)), patch(
+                    "terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                    return_value=((record, 2),)):
+                observer.once(include_recent=True)
+                callback.assert_called_once_with(record, 2)
+                self.assertEqual(rest.get.call_count, 1)
+                self.assertTrue(rest.get.call_args.args[0].endswith("/recent-trade"))
+                legacy_contexts.assert_not_called()
+                receipt = observer.get_box_recent(record)
+                self.assertIsNotNone(receipt)
+                self.assertEqual(receipt.end_ms, window[1])
+                self.assertFalse(receipt.trading_authorized)
+
+                # If no native REST request is possible, preserve legacy
+                # opportunity instead of turning source absence into a veto.
+                observer._last_recent_request_ms = None
+                callback.reset_mock()
+                rest.get.reset_mock()
+                with patch.object(observer, "recent_once", return_value=False) as no_native:
+                    observer.once(include_recent=True)
+                no_native.assert_called_once_with()
+                legacy_contexts.assert_called_once_with()
+                rest.get.assert_not_called()
+                callback.assert_not_called()
+        finally:
+            observer.close()
+
+    def test_failed_native_rest_still_consumes_one_pass_budget(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+        from tests.test_sustained_absorption import L200WindowTests
+
+        record, detached, _, _, _, now = L200WindowTests().recent_fixture()
+        ctx = SimpleNamespace(symbol=record.symbol.value)
+        legacy_contexts = Mock(return_value=())
+        hub = SimpleNamespace(list_contexts=legacy_contexts,
+                              private_passive_wedge_snapshot=lambda _: detached)
+        rest = Mock()
+        rest.verify = True
+        rest.get.side_effect = TimeoutError("native request failed")
+        observer = PatternFlowObserver(
+            hub, rest, Path("unused"), clock_ms=lambda: now,
+            get_candidates=lambda: (record,), box_capture_path=Path("unused-box.json"))
+        callback = Mock(return_value=False)
+        observer.bind_box_entry_callback(callback)
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=(record, 2, ctx)), patch(
+                    "terminal.market_data.pattern_flow_observer.read_box_capture_hosts",
+                    return_value=((record, 2),)):
+                observer.once(include_recent=True)
+            rest.get.assert_called_once()
+            legacy_contexts.assert_not_called()
+            callback.assert_not_called()
+            self.assertIsNone(observer.get_box_recent(record))
+        finally:
+            observer.close()
+
+
 if __name__ == "__main__":
     unittest.main()
