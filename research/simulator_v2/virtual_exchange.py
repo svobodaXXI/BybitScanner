@@ -11,8 +11,9 @@ queue evidence. Marketable OPEN uses taker fees; intrabar LIMIT uses maker fees.
 The legacy single-order seam remains for Wedge.  The native Robot seam may
 hold several already-owned GTC LIMITs for one symbol (Box P1..P4 and their
 paired exits); it still makes no strategy, sizing or protection decision.
-Full fills, one-way position, no leverage, depth, partial fills or real
-trading endpoints.
+Full fills, one-way position, no leverage, partial fills or real trading
+endpoints. Optional HISTORICAL_L2 mode reuses original archived books/trades
+for conditional single-bracket matching; no live queue or fill proof.
 Protected STOP/TAKE execute pessimistically on ambiguous closed M1 candles:
 STOP takes precedence over TAKE and gap STOP executes at OPEN. When entry and
 STOP hit in one bar, both receipts commit atomically. Intrabar TAKE on an
@@ -530,6 +531,8 @@ class VirtualExchange:
         ))
 
     def cancel_pending(self, order_id: str, *, cancelled_at_ms: int) -> None:
+        if self.execution_mode == "HISTORICAL_L2":
+            raise ValueError("historical cancellation requires a causal event-time contract")
         if (
             self._pending is None or self._pending[0].order_id != order_id
             or self._last_close_ms is None or cancelled_at_ms != self._last_close_ms
@@ -774,7 +777,7 @@ class VirtualExchange:
         )
 
     def on_historical_book(self, book: BookState) -> VirtualFill | None:
-        """Marketable protected LIMIT only after authenticated, time-ordered L2.
+        """Marketable protected LIMIT on caller-validated time-ordered L2.
 
         This does not claim resting queue priority. Book events never fill a
         passive LIMIT merely because the best bid/ask touches its price.
@@ -825,15 +828,14 @@ class VirtualExchange:
                     if next_pending_protection is None:
                         raise ValueError("unprotected L2 LIMIT entry is forbidden")
                     stop = next_pending_protection.stop_price
-                    if (price <= stop if request.side == "BUY" else price >= stop):
+                    if (book.best_bid[0] <= stop if request.side == "BUY"
+                            else book.best_ask[0] >= stop):
                         raise ValueError("historical entry at or beyond STOP is unproven")
                     receipt = self._l2_receipt(
                         request.order_id, event_at_ms=book.available_at_ms,
                         side=request.side, quantity=request.quantity,
                         price=price, fee_rate=self.taker_fee_rate, suffix="_fill",
                     )
-                    if next_pending_protection is None:
-                        raise ValueError("unprotected L2 LIMIT entry is forbidden")
                     self.account.append(receipt)
                     next_protection = next_pending_protection
                     next_pending = None
@@ -947,7 +949,9 @@ class VirtualExchange:
         No trade/bar HIGH/LOW touch can fill a resting LIMIT; price must be
         strictly through, on the actual aggressive side, after submission.
         STOP is a trade-price trigger and fills by fresh opposite book depth.
-        TAKE is conservative maker trade-through; no OHLC STOP-first shortcut.
+        TAKE is a full-size maker trade-through assumption; neither resting
+        entry nor TAKE establishes real queue priority or available fill size.
+        No OHLC STOP-first shortcut.
         """
         if not isinstance(trade, TakerPrint) or trade.symbol != self.account.symbol:
             raise ValueError("original same-symbol taker execution required")
