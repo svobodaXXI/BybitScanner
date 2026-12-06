@@ -131,6 +131,9 @@ def build_chart_title(symbol, result):
         "Triangle Compression":
             'Треугольник',
 
+        "Ascending Triangle":
+            'Поджатие',
+
         "No wedge":
             'Клин не найден',
 

@@ -54,6 +54,7 @@ PATTERN_LABELS_RU = {
     "Falling Wedge": "Клин",
     "Rising Wedge": "Клин",
     "Triangle Compression": "Треугольник",
+    "Ascending Triangle": "Поджатие",
     "No wedge": "Клин не найден",
     "Unknown": "Неизвестная структура",
 }

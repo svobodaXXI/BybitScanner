@@ -58,6 +58,29 @@ class GeometryProducerTests(unittest.TestCase):
         broken = {**GEOMETRY, "lower_line": {**GEOMETRY["lower_line"], "second_index": 2}}
         self.assertIsNone(self.build(broken))
 
+    def test_horizontal_resistance_uses_real_single_anchor(self):
+        geometry = {
+            "geometry_family": "ascending_triangle",
+            "pair_metrics": {"anchor_sequence": {
+                "family": "ascending_triangle", "valid": True, "resistance": 12,
+            }},
+            "upper_line": {"model": "horizontal", "anchor_index": 0,
+                           "anchor_price": 12, "second_index": 1, "second_price": 14,
+                           "slope": 0, "intercept": 12,
+                           "horizontal_contacts": [{"index": 0, "price": 12},
+                                                   {"index": 1, "price": 14}]},
+            "lower_line": GEOMETRY["lower_line"],
+        }
+        result = self.build(geometry)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["boundaries"][0], {
+            "boundary_id": "upper", "kind": "horizontal-ray",
+            "anchors": [{"bar_open_time_ms": 1000, "price": 12.0}],
+        })
+        self.assertEqual(result["boundaries"][1]["kind"], "ray")
+        geometry["upper_line"]["horizontal_contacts"][1]["price"] = 12
+        self.assertIsNone(self.build(geometry))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -88,3 +88,23 @@ class AscendingTriangleTest(unittest.TestCase):
         self.assertAlmostEqual(result["potential"]["geometric_target"], 130.3)
         self.assertEqual(result["potential"]["percent"], round(20.2/110.1*100, 2))
         self.assertIsNone(calculate_potential_move("Ascending Triangle", {"pair_metrics": {}}))
+
+    def test_real_native_snapshot_has_horizontal_resistance(self):
+        import json
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        candles = _candles(highs=(110, 109.9, 110.1))
+        candles["time"] = (np.arange(len(candles))+1)*300_000
+        result = analyze_ascending(candles, 205)
+        self.assertEqual(result["pattern"], "Ascending Triangle")
+        # A zero upper slope must not leak Infinity into durable JSON.
+        json.dumps(result, allow_nan=False, default=lambda value: value.item())
+        snapshot = build_wedge_geometry_snapshot(
+            "ascending-test", "TESTUSDT", "5", result["geometry"], candles,
+            now_ms=int(candles.iloc[205]["time"])+300_000,
+        )
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot["boundaries"][0]["kind"], "horizontal-ray")
+        self.assertEqual(snapshot["boundaries"][0]["anchors"], [
+            {"bar_open_time_ms": int(candles.iloc[100]["time"]), "price": 110.1},
+        ])
+        self.assertEqual(snapshot["boundaries"][1]["kind"], "ray")

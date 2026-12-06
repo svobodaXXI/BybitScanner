@@ -286,6 +286,9 @@ def evaluate_candidate_pair(
                 or upper_slope != 0 or lower_slope <= 0):
             return None
         pair_metrics["anchor_sequence"].update(ascending_sequence)
+        # A horizontal line has no finite two-slope ratio. Preserve the
+        # distinction from 0 without serializing non-standard JSON Infinity.
+        pair_metrics["slope_ratio"] = None
 
     # Preserve geometry only as evidence for an independently valid
     # replacement. The engine routes this pair out of admission.
