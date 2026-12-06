@@ -115,6 +115,70 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
         pd.testing.assert_frame_equal(decided, result["wedge_decision_candles"])
         chart.assert_not_called()  # rendered only on the ordinary delivery edge
 
+    def test_ascending_native_scanner_filter_and_frozen_targeting(self):
+        # Real detector, score, confirmation, filter and cursor. Only market
+        # input and configuration are controlled. Archived OHLC lacks volume,
+        # so NaN means unavailable, never a fabricated volume confirmation.
+        import json
+        from pathlib import Path
+        from tests.test_geometry_ascending_triangle import _candles
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+
+        synthetic = _candles()
+        synthetic["time"] = (pd.RangeIndex(len(synthetic))+1)*300_000
+        synthetic["volume"] = 1.0
+        cases = [("SYNTHETIC", synthetic, 205, True)]
+        root = Path(__file__).resolve().parent / "fixtures" / "geometry_gold"
+        for filename, cutoff in [
+            ("EIGENUSDT_5m_early_impulse_20261124.json", 137),
+            ("CLUSDT_5m_strict_lower_20261112.json", 192),
+        ]:
+            source = json.loads((root / filename).read_text(encoding="utf-8"))
+            if "ohlc_int" in source:
+                frame = pd.DataFrame(source["ohlc_int"], columns=["open","high","low","close"])
+            else:
+                frame = pd.DataFrame(source["candles"], columns=source["columns"])
+            frame[["open","high","low","close"]] /= source["price_scale"]
+            first_open = source.get("first_open_ms", source.get("first_open_time_ms"))
+            frame["time"] = first_open + pd.RangeIndex(len(frame))*300_000
+            frame["volume"] = float("nan")
+            cases.append((source["symbol"], frame, cutoff, False))
+
+        for symbol, frame, cutoff, synthetic_case in cases:
+            with self.subTest(symbol=symbol), patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+                prefix = frame.iloc[:cutoff+1].copy()
+                result = core._ascending_result(symbol, "5", prefix)
+                if synthetic_case:
+                    self.assertIsNotNone(result)
+                    self.assertTrue(result["signal"]["approved"])
+                    self.assertEqual(result["confirmation"]["direction"], "WAIT")
+                if result is None:
+                    print("ASCENDING_SCANNER_FILTER", json.dumps({
+                        "symbol": symbol, "geometry_classified": False,
+                    }))
+                    continue
+                self.assertEqual(result["pattern"], "Ascending Triangle")
+                self.assertTrue(result["robot_handoff_ready"])
+                self.assertFalse(result["scanner_observational_only"])
+                self.assertIsNotNone(result["scanner_formation_id"])
+                self.assertEqual(result["scanner_source_candle_time_ms"], int(prefix.iloc[-1]["time"]))
+                self.assertEqual(result["robot_geometry"]["upper_line"]["slope"], 0)
+                self.assertEqual(result["scanner_geometry_cursor"]["geometry_index"], cutoff)
+                self.assertIsNotNone(build_wedge_geometry_snapshot(
+                    "scanner-filter", symbol, "5", result["geometry"], prefix,
+                    now_ms=int(prefix.iloc[-1]["time"])+300_000))
+                if not synthetic_case:
+                    self.assertFalse(result["confirmation"]["volume"])
+                print("ASCENDING_SCANNER_FILTER", json.dumps({
+                    "symbol": symbol, "geometry_classified": True,
+                    "volume_available": synthetic_case, "score": result["final_score"],
+                    "quality": result["quality"]["quality"],
+                    "signal_approved": result["signal"]["approved"],
+                    "confirmation_direction": result["confirmation"]["direction"],
+                    "formation_id": result["scanner_formation_id"],
+                    "robot_handoff_ready": result["robot_handoff_ready"],
+                }, default=lambda value: value.item(), sort_keys=True))
+
     def test_fully_closed_latest_bar_is_retained(self):
         frame = _frame()
         cutoff = int(frame.iloc[-1]["time"]) + 5 * 60_000
