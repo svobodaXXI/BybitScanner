@@ -290,3 +290,79 @@ class OpenInterestPaperTests(TestCase):
             )
         with self.assertRaises(ValueError):
             permits_paper_entry("LONG", flow, oi_mode="ANY", oi=rising)
+
+class RelativePrintActivityTests(TestCase):
+    def measure(self, rows, *, decision=20000):
+        from robot_entry_flow_evidence import TakerPrint, measure_recent_print_activity
+        prints = tuple(TakerPrint("ICNTUSDT", str(i), ts, side, D(price), D(size))
+                       for i, (ts, side, price, size) in enumerate(rows))
+        return measure_recent_print_activity(
+            prints, symbol="ICNTUSDT", start_ms=0, end_ms=20000,
+            decision_ms=decision)
+
+    def test_median_reference_excludes_current_and_robust_to_prior_spike(self):
+        rows = [(100, "Buy", "1", "10"), (200, "Sell", "1", "10"),
+                (5100, "Buy", "1", "1000"), (5200, "Sell", "1", "10"),
+                (10100, "Buy", "1", "10"), (10200, "Sell", "1", "10"),
+                (15100, "Buy", "1", "20"), (15200, "Buy", "1", "20"),
+                (15300, "Buy", "1", "20"), (15400, "Sell", "1", "10")]
+        result = self.measure(rows)
+        self.assertEqual(result.window_ms, 5000)
+        self.assertEqual(result.total.prints_per_second, D("0.8"))
+        self.assertEqual(result.total.notional_per_second, D("14"))
+        self.assertEqual(result.total.count_ratio, D("2"))
+        self.assertEqual(result.total.notional_ratio, D("3.5"))
+        self.assertEqual(result.buy.count_ratio, D("3"))
+        self.assertEqual(result.buy.notional_ratio, D("6"))
+        self.assertEqual(result.sell.notional_ratio, D("1"))
+        self.assertEqual(result.current_delta_fraction, D("50") / D("70"))
+        self.assertEqual(result.current_price_change_bps, D("0"))
+        self.assertEqual(result.known_at_ms, 20000)
+
+    def test_new_side_with_zero_reference_has_unknown_ratio(self):
+        rows = [(100, "Sell", "1", "10"), (5100, "Sell", "1", "10"),
+                (10100, "Sell", "1", "10"), (15100, "Buy", "1", "40"),
+                (15200, "Buy", "1.1", "40")]
+        result = self.measure(rows)
+        self.assertEqual(result.buy.prints_per_second, D("0.4"))
+        self.assertIsNone(result.buy.count_ratio)
+        self.assertIsNone(result.buy.notional_ratio)
+        self.assertEqual(result.sell.count_ratio, D("0"))
+        self.assertEqual(result.current_price_change_bps, D("1000"))
+        mirrored = self.measure([(t, "Sell" if side == "Buy" else "Buy", p, s)
+                                 for t, side, p, s in rows])
+        self.assertEqual(result.buy, mirrored.sell)
+        self.assertEqual(result.sell, mirrored.buy)
+        self.assertEqual(result.current_delta_fraction, -mirrored.current_delta_fraction)
+
+    def test_tied_endpoint_prices_do_not_invent_response(self):
+        baseline = [(100, "Buy", "1", "10"), (5100, "Buy", "1", "10"),
+                    (10100, "Buy", "1", "10")]
+        first = (15100, "Buy", "1", "10")
+        tied = (15100, "Buy", "1.1", "10")
+        last = (15200, "Buy", "1.05", "10")
+        one = self.measure(baseline + [first, tied, last])
+        two = self.measure(baseline + [tied, first, last])
+        self.assertIsNone(one.current_price_change_bps)
+        self.assertEqual(one, two)
+        self.assertEqual(one.total.count_ratio, D("3"))
+        closing_tie = self.measure(baseline + [first, last, (15200, "Buy", "1.2", "10")])
+        self.assertIsNone(closing_tie.current_price_change_bps)
+        same_price = self.measure(baseline + [first, first, last])
+        self.assertEqual(same_price.current_price_change_bps, D("500"))
+
+    def test_missing_window_future_and_duplicate_are_not_invented(self):
+        rows = [(100, "Buy", "1", "10"), (10100, "Buy", "1", "10"),
+                (15100, "Buy", "1", "10")]
+        self.assertIsNone(self.measure(rows))
+        with self.assertRaises(ValueError):
+            self.measure(rows, decision=19999)
+        with self.assertRaises(ValueError):
+            self.measure(rows + [(20000, "Buy", "1", "10")])
+        from robot_entry_flow_evidence import TakerPrint, measure_recent_print_activity
+        p = TakerPrint("ICNTUSDT", "duplicate", 100, "Buy", D("1"), D("1"))
+        with self.assertRaises(ValueError):
+            measure_recent_print_activity((p, p), symbol="ICNTUSDT",
+                                          start_ms=0, end_ms=20000,
+                                          decision_ms=20000)
+
