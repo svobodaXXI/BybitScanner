@@ -383,6 +383,7 @@ class PortfolioTests(unittest.TestCase):
             finally:
                 runtime.close()
 
+    @patch.dict("os.environ", {"BYBITSCANNER_MIRROR_RETEST_ROBOT": "1"})
     def test_linked_box_shares_only_a_funded_wedge_reservation(self):
         from terminal.application.robot_autopilot import evaluate_auto_admission
         from terminal.application.robot_autopilot_shadow import _Candidate, _fresh_facts

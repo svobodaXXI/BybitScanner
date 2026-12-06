@@ -507,6 +507,12 @@ def linked_mirror_parent_candidate(
     exposure, and only when no other active idea competes for the symbol.
     Every other case stays on the normal SYMBOL_OWNED path.
     """
+    # Linked Box admission is part of the existing MIRROR_RETEST overlay.
+    # OFF must not bypass ordinary symbol ownership or reserve a shared RO.
+    from mirror_retest_robot import mirror_robot_enabled
+
+    if not mirror_robot_enabled():
+        return None
     normalized = str(direction).strip().upper()
     if normalized not in {"LONG", "SHORT"}:
         return None
