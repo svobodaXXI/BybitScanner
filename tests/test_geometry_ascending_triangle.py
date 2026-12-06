@@ -190,6 +190,11 @@ class AscendingTriangleTest(unittest.TestCase):
             current_index=cutoff, candles=prefix, ascending_sequence=seq)
         winner = analyze_ascending_triangle(prefix, cutoff, _fresh, direction="SHORT")
         repeated = analyze_ascending_triangle(frame, cutoff, _fresh, direction="SHORT")
+        # Freeze the actual archived rejection, not just candidate construction.
+        self.assertIsNotNone(evaluated)
+        self.assertEqual(evaluated.validation["failed_checks"], ["slopes"])
+        self.assertIsNone(winner)
+        self.assertIsNone(repeated)
         self.assertEqual(winner is None, repeated is None)
         if winner is not None:
             self.assertEqual(winner.to_dict(), repeated.to_dict())
@@ -207,6 +212,64 @@ class AscendingTriangleTest(unittest.TestCase):
         print("DESCENDING_REAL_M5", json.dumps({
             "symbol": source["symbol"], "decision_index": cutoff,
             "constructed_anchors": identity, "support": seq["support"],
+            "first_wave_height": seq["first_wave_height"],
+            "pair_validation": evaluated.validation if evaluated is not None else None,
+            "admitted_geometry": winner is not None,
+            "winner_start": winner.start_index if winner is not None else None,
+        }, default=lambda value: value.item(), sort_keys=True))
+
+    def test_short_archived_cake_closed_prefix(self):
+        """Real archived OHLC at an earlier causal cutoff; not a trade receipt."""
+        import json
+        from pathlib import Path
+        from geometry.evaluation import evaluate_candidate_pair
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+
+        path = (Path(__file__).parent / "fixtures" / "l_shape_currency"
+                / "CAKEUSDT_5m_window.json")
+        source = json.loads(path.read_text(encoding="utf-8"))
+        frame = pd.DataFrame(source["candles"])
+        cutoff = 125
+        prefix = frame.iloc[:cutoff+1].copy()
+        span = round(len(prefix)*0.60)
+        def candidates(candles):
+            return list(build_ascending_triangle_pairs(
+                candles, cutoff, span, direction="SHORT"))
+        def identity(pair):
+            u, l = pair[:2]
+            return (u["anchor_index"], u["second_index"],
+                    l["anchor_index"], l["second_index"])
+        pairs = candidates(prefix)
+        self.assertEqual([identity(p) for p in pairs],
+                         [identity(p) for p in candidates(frame)])
+        expected = (91, 122, 80, 117)
+        self.assertIn(expected, [identity(p) for p in pairs])
+        upper, lower, highs, lows, seq = next(
+            p for p in pairs if identity(p) == expected)
+        self.assertAlmostEqual(seq["support"], 2.665)
+        self.assertAlmostEqual(seq["first_wave_height"], 0.061)
+        self.assertEqual([p["index"] for p in seq["first_wave_anchors"]], [80, 91])
+        evaluated = evaluate_candidate_pair(
+            upper, lower, highs=highs, lows=lows,
+            current_index=cutoff, candles=prefix, ascending_sequence=seq)
+        winner = analyze_ascending_triangle(prefix, cutoff, _fresh, direction="SHORT")
+        repeated = analyze_ascending_triangle(frame, cutoff, _fresh, direction="SHORT")
+        self.assertEqual(winner is None, repeated is None)
+        if winner is not None:
+            self.assertEqual(winner.to_dict(), repeated.to_dict())
+            self.assertTrue(winner.validation["valid"])
+            result = analyze_ascending(prefix, cutoff, direction="SHORT")
+            self.assertEqual(result["pattern"], "Descending Triangle")
+            self.assertLess(result["potential"]["signed_percent"], 0)
+            snapshot = build_wedge_geometry_snapshot(
+                "short-real-cake", source["symbol"], "5", result["geometry"], frame,
+                now_ms=int(prefix.iloc[-1]["time"])+300_000)
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(len(snapshot["bars"]), cutoff+1)
+            self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
+        print("DESCENDING_REAL_M5_CAKE", json.dumps({
+            "symbol": source["symbol"], "decision_index": cutoff,
+            "constructed_anchors": expected, "support": seq["support"],
             "first_wave_height": seq["first_wave_height"],
             "pair_validation": evaluated.validation if evaluated is not None else None,
             "admitted_geometry": winner is not None,
