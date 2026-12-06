@@ -379,7 +379,7 @@ class RecentPrintActivity:
     buy: RelativePrintRate
     sell: RelativePrintRate
     current_delta_fraction: Decimal | None
-    current_price_change_bps: Decimal
+    current_price_change_bps: Decimal | None
 
 
 def measure_recent_print_activity(
@@ -395,6 +395,8 @@ def measure_recent_print_activity(
     observed silence does not certify exchange completeness. A zero
     directional reference gives no ratio, not infinity or a fabricated
     epsilon. This is a local reference, not a long-term ticker normal.
+    Different prices at either endpoint millisecond leave price response
+    unknown; timestamp ties never establish exchange execution order.
     No threshold, trading authority, extra subscriptions or state.
     """
     if (type(decision_ms) is not int or type(start_ms) is not int
@@ -430,10 +432,15 @@ def measure_recent_print_activity(
     current = aggregate_taker_prints(tuple(groups[-1]), symbol=symbol,
                                      start_ms=end_ms-width, end_ms=end_ms)
     assert current is not None
+    latest = groups[-1]
+    open_prices = {p.price for p in latest if p.event_ms == latest[0].event_ms}
+    close_prices = {p.price for p in latest if p.event_ms == latest[-1].event_ms}
+    price_change = (current.price_change_bps
+                    if len(open_prices) == len(close_prices) == 1 else None)
     return RecentPrintActivity(
         symbol, start_ms, end_ms, decision_ms, width,
         rate(None), rate("Buy"), rate("Sell"),
-        current.delta_fraction, current.price_change_bps,
+        current.delta_fraction, price_change,
     )
 
 

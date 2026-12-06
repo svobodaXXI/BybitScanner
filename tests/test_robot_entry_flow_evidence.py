@@ -335,6 +335,22 @@ class RelativePrintActivityTests(TestCase):
         self.assertEqual(result.sell, mirrored.buy)
         self.assertEqual(result.current_delta_fraction, -mirrored.current_delta_fraction)
 
+    def test_tied_endpoint_prices_do_not_invent_response(self):
+        baseline = [(100, "Buy", "1", "10"), (5100, "Buy", "1", "10"),
+                    (10100, "Buy", "1", "10")]
+        first = (15100, "Buy", "1", "10")
+        tied = (15100, "Buy", "1.1", "10")
+        last = (15200, "Buy", "1.05", "10")
+        one = self.measure(baseline + [first, tied, last])
+        two = self.measure(baseline + [tied, first, last])
+        self.assertIsNone(one.current_price_change_bps)
+        self.assertEqual(one, two)
+        self.assertEqual(one.total.count_ratio, D("3"))
+        closing_tie = self.measure(baseline + [first, last, (15200, "Buy", "1.2", "10")])
+        self.assertIsNone(closing_tie.current_price_change_bps)
+        same_price = self.measure(baseline + [first, first, last])
+        self.assertEqual(same_price.current_price_change_bps, D("500"))
+
     def test_missing_window_future_and_duplicate_are_not_invented(self):
         rows = [(100, "Buy", "1", "10"), (10100, "Buy", "1", "10"),
                 (15100, "Buy", "1", "10")]
