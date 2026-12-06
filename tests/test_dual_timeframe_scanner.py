@@ -53,7 +53,8 @@ class DualTimeframeScannerContractTests(unittest.TestCase):
                   "result": legacy, "ascending_result": ascending,
                   "highs": ["legacy high"], "lows": ["legacy low"]}
         for executable in (False, True):
-            with self.subTest(executable=executable), (
+            with (
+                self.subTest(executable=executable),
                 patch.object(main, "MAX_SYMBOLS", None),
                 patch.object(main.config, "TELEGRAM_TEST_MODE", False),
                 patch.object(main, "get_symbols", return_value=["AAAUSDT"]),
