@@ -86,6 +86,35 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
         self.assertEqual(result["result"]["scanner_source_candle_time_ms"],
                          int(decided.iloc[-1]["time"]))
 
+
+    def test_equal_high_family_uses_closed_m5_even_without_legacy_pivots(self):
+        frame = _frame()
+        geometry = {"upper_line": {"anchor_index": 10},
+                    "lower_line": {"anchor_index": 20}}
+        with patch.object(core, "load_candles", return_value=frame), \
+             patch.object(core, "find_pivots", return_value=([], [])), \
+             patch.object(core, "analyze_ascending", return_value={
+                 "pattern": "Ascending Triangle", "geometry": geometry,
+             }) as ascending, \
+             patch.object(core, "confirm_signal", return_value={}), \
+             patch.object(core, "calculate_final_score", return_value=70), \
+             patch.object(core, "evaluate_quality", return_value={}), \
+             patch.object(core, "evaluate_signal", return_value={"approved": True}), \
+             patch.object(core, "create_signal_payload", return_value={}), \
+             patch.object(core, "project_frozen_geometry_to_robot_1m", return_value={}), \
+             patch.object(core, "build_scanner_geometry_cursor_anchor", return_value={}), \
+             patch.object(core, "create_chart") as chart, \
+             patch.object(core.time, "time_ns", return_value=NOW_MS * 1_000_000):
+            result = core.analyze_symbol("TESTUSDT", timeframe="5")
+        self.assertIsNone(result["result"])
+        self.assertEqual(result["ascending_result"]["pattern"], "Ascending Triangle")
+        self.assertTrue(result["ascending_result"]["robot_handoff_ready"])
+        self.assertFalse(result["ascending_result"]["scanner_observational_only"])
+        decided, index = ascending.call_args.args
+        self.assertEqual(index, 58)
+        pd.testing.assert_frame_equal(decided, result["wedge_decision_candles"])
+        chart.assert_not_called()  # rendered only on the ordinary delivery edge
+
     def test_fully_closed_latest_bar_is_retained(self):
         frame = _frame()
         cutoff = int(frame.iloc[-1]["time"]) + 5 * 60_000
