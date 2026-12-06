@@ -598,14 +598,15 @@ def _triangle_recent_symbol(record, direction, decision_ms):
     the same detached source. An already bound opposite direction is rejected.
     """
     try:
-        from robot_state_machine import STATE_VERSION
+        from robot_state_machine import STATE_VERSION, TRIANGLE_PATTERNS, ASCENDING_TRIANGLE_PATTERN, triangle_flow_bounds
         snapshot, state = record.signal_snapshot, record.robot_state
         symbol = record.symbol.value
         phase = state["phase"]
         if (type(decision_ms) is not int or direction not in ("LONG", "SHORT")
                 or record.status != "APPROVED"
                 or record.trading_account_id.value != "paper"
-                or snapshot["pattern"] != "Triangle Compression"
+                or snapshot["pattern"] not in TRIANGLE_PATTERNS
+                or (snapshot["pattern"] == ASCENDING_TRIANGLE_PATTERN and direction != "LONG")
                 or snapshot.get("symbol", symbol) != symbol
                 or state["pattern"] != snapshot["pattern"]
                 or state["state_version"] != STATE_VERSION
@@ -623,6 +624,9 @@ def _triangle_recent_symbol(record, direction, decision_ms):
                 or type(record.approved_at_ms) is not int
                 or type(record.updated_at_ms) is not int
                 or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
+            return None
+        if (snapshot["pattern"] == ASCENDING_TRIANGLE_PATTERN
+                and triangle_flow_bounds(record, decision_ms) is None):
             return None
         return symbol
     except (AttributeError, KeyError, TypeError, ValueError):
