@@ -457,6 +457,64 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_open_wedge_management_progress_across_minutes_with_native_ready(self):
+        # Seven stable OPEN hosts exceed the six existing closed-M1 turns.
+        # Test scheduling in isolation; exact source certification is covered
+        # separately by the real fading-source and native entry regressions.
+        clock = [PatternFlowSourceTests.CLOSE + 5_000]
+        hosts, contexts = [], []
+        for i in range(7):
+            host = _candidate(phase="OPEN")
+            host.status = "OPEN"
+            host.candidate_id = f"open-{i}"
+            host.symbol = SimpleNamespace(value=f"COIN{i}USDT")
+            context = _Context({})
+            context.symbol = host.symbol.value
+            def snapshot():
+                closed = clock[0] // 60_000 * 60_000
+                return {"generation": 0, "invalid_frames": 0, "prints": (
+                    SimpleNamespace(trade_id="previous", timestamp_ms=closed - 90_000),
+                    SimpleNamespace(trade_id="current", timestamp_ms=closed - 30_000),
+                )}
+            context.impulse_observation = SimpleNamespace(snapshot=snapshot)
+            hosts.append(host)
+            contexts.append(context)
+        native = _candidate()
+        native.candidate_id = "native-ready"
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: tuple(contexts)),
+            _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(hosts) + (native,),
+        )
+        observer._boundary_selected = (native,)
+        def native_turn():
+            observer._last_recent_request_ms = clock[0]
+            return 0
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=None), patch.object(
+                    observer, "recent_once", side_effect=native_turn) as native_pass, patch(
+                    "terminal.market_data.pattern_flow_observer.certified_snapshot",
+                    return_value=None):
+                start = PatternFlowSourceTests.CLOSE
+                for offset in (5_000, 13_000, 21_000, 29_000, 37_000, 45_000):
+                    clock[0] = start + offset
+                    observer.once(include_recent=True)
+                first = [params["symbol"] for url, params in observer._rest.requests
+                         if url.endswith("/recent-trade")]
+                self.assertEqual(first, [host.symbol.value for host in hosts[:6]])
+                self.assertEqual(len(observer._rest.requests), 18)
+                clock[0] = start + 53_000
+                observer.once(include_recent=True)
+                native_pass.assert_called_once()
+                clock[0] = start + 65_000
+                observer.once(include_recent=True)
+                self.assertEqual(observer._rest.requests[-3][1]["symbol"],
+                                 hosts[6].symbol.value)
+                self.assertEqual(len(observer._rest.requests), 21)
+        finally:
+            observer._boundary_selected = None
+            observer.close()
+
     def test_open_wedge_certifies_source_only_fade_on_same_candidate(self):
         """Open trade gets completed source facts, not a fresh trade signal."""
         observed, recent, previous, current = PatternFlowSourceTests.fading_source()

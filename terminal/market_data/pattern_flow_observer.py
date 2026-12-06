@@ -386,6 +386,8 @@ class PatternFlowObserver:
         # Never let a reconnect, release or same-symbol replacement reuse it.
         self._receipts: dict[str, tuple[CandidateBoundFlowEvidence, object, int]] = {}
         self._attempted: set[tuple[str, int, int]] = set()
+        # Preserve management progress across minute fences; one cursor, not a new budget.
+        self._last_management_attempt: str | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="robot-pattern-flow-readonly", daemon=True,
@@ -2570,6 +2572,18 @@ class PatternFlowObserver:
                 if record.symbol.value in contexts:
                     eligible.append(record)
 
+        # Rotate only OPEN Wedge slots; preserve the relative position of
+        # other legacy candidates and the existing per-window attempt fence.
+        # A stable cohort larger than the per-minute capacity must not reset
+        # to its earliest members every minute.
+        last = self._last_management_attempt
+        management = iter(sorted(
+            (record for record in eligible if _open_wedge_flow_scope(record)),
+            key=lambda record: (last is not None and record.candidate_id <= last,
+                                record.candidate_id),
+        ))
+        eligible = [next(management) if _open_wedge_flow_scope(record) else record
+                    for record in eligible]
         attempts = 0
         for record in eligible:
             if self._stop.is_set() or attempts >= MAX_CANDIDATES_PER_PASS:
@@ -2579,6 +2593,8 @@ class PatternFlowObserver:
                 continue
             self._attempted = {k for k in self._attempted if k[2] >= closed - 60_000}
             self._attempted.add(key)
+            if _open_wedge_flow_scope(record):
+                self._last_management_attempt = record.candidate_id
             attempts += 1
             def outcome(reason: str) -> None:
                 # One attempt per candidate/revision/window, fixed codes only.
