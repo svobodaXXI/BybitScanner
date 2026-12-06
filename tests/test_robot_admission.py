@@ -58,6 +58,50 @@ class RobotAdmissionGateTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_ascending_native_m5_admission_is_targeting_only(self):
+        from copy import deepcopy
+        from pattern_robot_integration import is_robot_executable_signal
+        from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+        from terminal.application.robot_reentry_thesis import frozen_corridor
+        from tests.test_robot_state_machine import AscendingNativeTargetingTests
+
+        candidate, _, now = AscendingNativeTargetingTests().fixture()
+        snapshot = candidate["signal_snapshot"]
+        account = TradingAccountId("paper")
+        self.assertTrue(is_robot_executable_signal(snapshot, timeframe="5"))
+        self.assertFalse(is_robot_executable_signal(snapshot, timeframe="1"))
+        self.assertIsNotNone(frozen_corridor(snapshot, triangle_direction="LONG"))
+        self.assertIsNone(frozen_corridor(snapshot, triangle_direction="SHORT"))
+        invalid = deepcopy(snapshot)
+        invalid["geometry"]["pair_metrics"]["anchor_sequence"]["first_wave_single"] = False
+        self.assertFalse(is_robot_executable_signal(invalid, timeframe="5"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            candidates, db = root / "candidates", root / "paper.sqlite3"
+            self._ready_database(db)
+            for identity in ("ascending", "duplicate", "stale"):
+                create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates,
+                                       candidate_id=identity)
+            with self.assertRaises(RobotAdmissionRejected):
+                admit_robot_candidate("stale", database_path=db, store_dir=candidates,
+                                      clock_ms=lambda: now + 45 * 60_000)
+            record, created = admit_robot_candidate(
+                "ascending", database_path=db, store_dir=candidates, clock_ms=lambda: now,
+            )
+            self.assertTrue(created)
+            self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+            self.assertEqual(record.robot_state["phase"], "WAITING_BREAKOUT")
+            self.assertIsNone(record.robot_state["direction"])
+            self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)
+            with self.assertRaises(RobotAdmissionRejected):
+                admit_robot_candidate("duplicate", database_path=db, store_dir=candidates,
+                                      clock_ms=lambda: now)
+            with SQLiteStore.open(db) as store:
+                self.assertIsNone(store.get_robot_reentry_attempt_index(account, record.candidate_id))
+                self.assertEqual(store.load_active_paper_limits(account, record.symbol), ())
+                self.assertIsNone(store.get_robot_candidate("stale"))
+                self.assertIsNone(store.get_robot_candidate("duplicate"))
+
     def test_terminal_emergency_quarantine_is_durable_and_symbol_scoped(self):
         """An INVALIDATED label alone cannot erase a still-unknown close."""
         with tempfile.TemporaryDirectory() as tmp:
