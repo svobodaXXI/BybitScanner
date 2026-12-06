@@ -6,6 +6,24 @@ export function readWorkingVolume(value: unknown): number | null {
   return Number.isFinite(numeric) && numeric >= 0 ? numeric : null;
 }
 
+/** Entry notional of the remaining open MAIN quantity, independent of mark. */
+export function mainPositionEntryNotional(position: Record<string, unknown>): number | null {
+  const size = Math.abs(Number(position.size));
+  const price = readWorkingVolume(position.average_entry);
+  if (!Number.isFinite(size) || size <= 0 || price === null || price <= 0) return null;
+  const value = size * price;
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** MAIN UI swords use the same entry notional as the displayed USDT amount. */
+export function mainEntryWorkingVolume(position: Record<string, unknown>, oneWvUsdt: unknown): number | null {
+  const entry = mainPositionEntryNotional(position);
+  const unit = readWorkingVolume(oneWvUsdt);
+  if (entry === null || unit === null || unit <= 0) return null;
+  const value = entry / unit;
+  return Number.isFinite(value) ? value : null;
+}
+
 export function mainPositionWorkingVolume(
   position: Record<string, unknown>, oneWvUsdt: unknown,
 ): number | null {
