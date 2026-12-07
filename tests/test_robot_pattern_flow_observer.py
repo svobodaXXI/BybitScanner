@@ -130,6 +130,8 @@ class ObserverTests(unittest.TestCase):
         hub = SimpleNamespace(flow_only_capacity=2, subscribe_flow_only=subscribe,
             release_flow_only=release, promote_flow_research_book=lambda ctx, rolling=False: True,
             private_passive_wedge_snapshot=lambda ctx: snapshots[ctx.symbol],
+            retain_box_flow_for_promotion=lambda ctx, expires_at_ms: True,
+            release_box_flow_handoff=lambda ctx: None,
             list_contexts=lambda: ())
         records = [later, first]  # colder source has first policy priority
         clock = [now]
@@ -156,6 +158,22 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(len(rest.requests), 1)
                     self.assertEqual(rest.requests[0][1]["symbol"], "ETHUSDT")
                     self.assertEqual(observer._native_pool_last, later.candidate_id)
+                    self.assertTrue(observer.pin_box_recent_for_entry(later))
+                    pin = observer._box_entry_pin
+                    # The pinned host may change revision or leave the selected
+                    # cohort during promotion. Do not release its original source.
+                    records[:] = [first]
+                    identity, context, _ = observer._native_pool["BTCUSDT"]
+                    observer._native_pool["BTCUSDT"] = identity, context, None
+                    self.assertIsNone(observer._sync_flow_probe(tuple(records)))
+                    self.assertIsNotNone(observer._native_pool["BTCUSDT"][2])
+                    self.assertIs(observer._box_entry_pin, pin)
+                    self.assertIsNotNone(observer.get_pinned_box_recent(later))
+                    self.assertEqual(released, [])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(callbacks, [(later.candidate_id, 2)])
+                    observer.release_box_entry_pin()
+                    records[:] = [later, first]
                     chosen = observer._sync_flow_probe(tuple(records))
                     self.assertEqual(chosen[0].candidate_id, first.candidate_id)
                     self.assertEqual(len(rest.requests), 1)

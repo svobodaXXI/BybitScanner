@@ -522,10 +522,17 @@ class PatternFlowObserver:
             with self._lock:
                 boundary_pin = self._boundary_entry_pin
                 box_pin = self._box_entry_pin
-            if ((boundary_pin is not None and
-                 now <= boundary_pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS)
-                    or (box_pin is not None and
-                        now <= box_pin[0].end_ms + RECENT_BOX_MAX_AGE_MS)):
+            pinned_context = None
+            if (boundary_pin is not None
+                    and now <= boundary_pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS):
+                pinned_context = boundary_pin[1][1]
+            elif box_pin is not None and now <= box_pin[0].end_ms + RECENT_BOX_MAX_AGE_MS:
+                pinned_context = box_pin[1]
+            if pinned_context is not None:
+                if self._native_monitor_selector is not None:
+                    # Keep already owned peer cursors current without rotating
+                    # leases, publishing a second receipt or renewing the pin.
+                    self._sync_native_pool(candidates, now, pinned_context=pinned_context)
                 return None
         if native and self._native_monitor_selector is not None:
             return self._sync_native_pool(candidates, now)
@@ -704,7 +711,7 @@ class PatternFlowObserver:
         self._stop_box_liquidations()
         return None
 
-    def _sync_native_pool(self, candidates: tuple, now: int) -> tuple | None:
+    def _sync_native_pool(self, candidates: tuple, now: int, *, pinned_context=None) -> tuple | None:
         """Warm selected sources independently; use one existing REST/owner pass.
 
         Cohort selection is external to this observer. No implicit admission,
@@ -730,17 +737,23 @@ class PatternFlowObserver:
                    and (record.robot_state or {}).get("phase") == "BOX_ENTRY_READY")
             if symbol not in selected and (box or self._boundary_scope(record, now)):
                 selected[symbol] = record, box
-        for symbol in tuple(self._native_pool):
-            previous = self._native_pool[symbol]
-            record = selected.get(symbol, (None, False))[0]
-            if record is None or not self._same_recent_host(record, previous[0]):
-                self._hub.release_flow_only(symbol)
-                del self._native_pool[symbol]
+        if pinned_context is None:
+            for symbol in tuple(self._native_pool):
+                previous = self._native_pool[symbol]
+                record = selected.get(symbol, (None, False))[0]
+                if record is None or not self._same_recent_host(record, previous[0]):
+                    self._hub.release_flow_only(symbol)
+                    del self._native_pool[symbol]
         ready = []
         for symbol, (record, box) in selected.items():
             previous = self._native_pool.get(symbol)
+            if pinned_context is not None and (
+                    symbol == pinned_context.symbol or previous is None
+                    or not self._same_recent_host(record, previous[0])):
+                continue
             try:
-                context = self._hub.subscribe_flow_only(symbol)
+                context = (previous[1] if pinned_context is not None
+                           else self._hub.subscribe_flow_only(symbol))
                 if context is None:
                     continue
                 identity = (record.candidate_id, record.state_revision,
@@ -756,7 +769,7 @@ class PatternFlowObserver:
                 detached = self._hub.private_passive_wedge_snapshot(context)
                 checkpoint = self._native_cursor_checkpoint(lease, detached, cached, decision=now)
                 self._native_pool[symbol] = identity, context, checkpoint
-                if checkpoint is None:
+                if checkpoint is None or pinned_context is not None:
                     continue
                 host, _, _ = lease
                 cursor = checkpoint[2]
@@ -787,6 +800,8 @@ class PatternFlowObserver:
                 ready.append((lease, checkpoint, box))
             except Exception:
                 continue  # Unproven source cannot consume a native request.
+        if pinned_context is not None:
+            return None  # No second handoff or REST attempt while the pin lives.
         if not ready:
             self._stop_box_liquidations()
             return None
