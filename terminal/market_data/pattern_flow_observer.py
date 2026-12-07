@@ -797,7 +797,8 @@ class PatternFlowObserver:
                      if item[0][0].candidate_id == self._native_pool_last), -1)
         lease, checkpoint, box = ready[(last + 1) % len(ready)]
         host, epoch, context = lease
-        self._native_pool_last = host.candidate_id
+        # Selection only warms the source. Advance the turn only when a
+        # native REST attempt actually consumes the shared request slot.
         self._clear_box_cursor()
         self._box_cursor = checkpoint
         self._boundary_selected = None if box else lease
@@ -1226,6 +1227,8 @@ class PatternFlowObserver:
             prints = self._window_prints(detached, start, end)
             witness, epoch = cursor.last, detached["book_epoch"]
             acks = detached["subscription_acks"]
+            if self._native_monitor_selector is not None:
+                self._native_pool_last = host.candidate_id
             recent = self._json("/v5/market/recent-trade", params={
                 "category": "linear", "symbol": host.symbol.value, "limit": 1000,
             })
@@ -1638,6 +1641,8 @@ class PatternFlowObserver:
             prints = self._window_prints(detached, start, end)
             witness, epoch = cursor.last, detached["book_epoch"]
             acks = detached["subscription_acks"]
+            if self._native_monitor_selector is not None:
+                self._native_pool_last = host.candidate_id
             recent = self._json("/v5/market/recent-trade", params={
                 "category": "linear", "symbol": host.symbol.value, "limit": 1000,
             })

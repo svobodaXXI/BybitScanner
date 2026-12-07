@@ -74,7 +74,10 @@ class ObserverTests(unittest.TestCase):
     def test_selected_native_pool_skips_complete_nonaccelerating_box_window(self):
         self._selected_native_pool_ready_peer(competing_flat=True)
 
-    def _selected_native_pool_ready_peer(self, *, competing_flat):
+    def test_selected_native_pool_turn_advances_only_after_rest_attempt(self):
+        self._selected_native_pool_ready_peer(competing_flat=False, both_ready=True)
+
+    def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False):
         from copy import deepcopy
         from dataclasses import replace
         from terminal.market_data.passive_box_replay import (
@@ -85,7 +88,7 @@ class ObserverTests(unittest.TestCase):
         fixture = L200WindowTests()
         first, source1, _, recent1, _, now = fixture.recent_fixture()
         later, raw2, _, recent2, window2, next_now = fixture.recent_fixture(
-            day_offset=0 if competing_flat else 8000)
+            day_offset=0 if competing_flat or both_ready else 8000)
         later.candidate_id = "box-robot-2"
         later.symbol = SimpleNamespace(value="ETHUSDT")
         later.signal_snapshot["identity"]["symbol"] = "ETHUSDT"
@@ -111,6 +114,8 @@ class ObserverTests(unittest.TestCase):
             for row in recent2["result"]["list"]:
                 row["price"] = "100"
             cold = source2
+        elif both_ready:
+            cold = source2
         else:
             self.assertLess(len(cold["book_frames"]), len(source2["book_frames"]))
         contexts = {symbol: SimpleNamespace(symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")}
@@ -128,7 +133,7 @@ class ObserverTests(unittest.TestCase):
             list_contexts=lambda: ())
         records = [later, first]  # colder source has first policy priority
         clock = [now]
-        rest = _REST(recent1, None, None)
+        rest = _REST(recent2 if both_ready else recent1, None, None)
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: clock[0],
             get_candidates=lambda: tuple(records), box_capture_path=Path("unused-box.json"))
         observer.bind_box_entry_callback(lambda host, epoch: callbacks.append((host.candidate_id, epoch)))
@@ -138,6 +143,24 @@ class ObserverTests(unittest.TestCase):
         try:
             with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
                     observer, "_save_box_capture"):
+                if both_ready:
+                    # Warming or a deferred native turn must not count as a
+                    # REST attempt (for example when OPEN management wins).
+                    for _ in range(2):
+                        chosen = observer._sync_flow_probe(tuple(records))
+                        self.assertEqual(chosen[0].candidate_id, later.candidate_id)
+                    self.assertIsNone(observer._native_pool_last)
+                    self.assertEqual(rest.requests, [])
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    self.assertEqual(callbacks, [(later.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(rest.requests[0][1]["symbol"], "ETHUSDT")
+                    self.assertEqual(observer._native_pool_last, later.candidate_id)
+                    chosen = observer._sync_flow_probe(tuple(records))
+                    self.assertEqual(chosen[0].candidate_id, first.candidate_id)
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(released, [])
+                    return
                 self.assertEqual(observer.once(include_recent=True), 0)
                 self.assertEqual(callbacks, [(first.candidate_id, 2)])
                 self.assertEqual(leases, {"BTCUSDT", "ETHUSDT"})
