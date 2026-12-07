@@ -142,9 +142,11 @@ class ObserverTests(unittest.TestCase):
         observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
         def hosts(_db, _now, *, candidate_id=None):
             return tuple((record, 2) for record in records if record.candidate_id == candidate_id)
+        archive_turns = []
         try:
             with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
-                    observer, "_save_box_capture"):
+                    observer, "_save_box_capture", side_effect=lambda *args: archive_turns.append(
+                        (len(rest.requests), len(callbacks)))):
                 if both_ready:
                     # Warming or a deferred native turn must not count as a
                     # REST attempt (for example when OPEN management wins).
@@ -153,9 +155,12 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(chosen[0].candidate_id, later.candidate_id)
                     self.assertIsNone(observer._native_pool_last)
                     self.assertEqual(rest.requests, [])
+                    self.assertEqual(archive_turns, [])
                     self.assertEqual(observer.once(include_recent=True), 0)
                     self.assertEqual(callbacks, [(later.candidate_id, 2)])
                     self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(archive_turns, [(1, 1)],
+                                     "archive must follow REST and owner notification")
                     self.assertEqual(rest.requests[0][1]["symbol"], "ETHUSDT")
                     self.assertEqual(observer._native_pool_last, later.candidate_id)
                     self.assertTrue(observer.pin_box_recent_for_entry(later))

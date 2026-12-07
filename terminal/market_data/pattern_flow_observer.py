@@ -819,12 +819,10 @@ class PatternFlowObserver:
         self._boundary_selected = None if box else lease
         if box:
             self._sync_box_liquidations(host, epoch, context)
-            self._save_box_capture(host, epoch, context)
         else:
             self._stop_box_liquidations()
-            if self._wedge_capture_path is not None and host.signal_snapshot.get("pattern") in (
-                    "Falling Wedge", "Rising Wedge"):
-                self._save_wedge_capture(host, context)
+        # The selected source is ready for its existing trading pass. The
+        # optional archive must not consume the short certificate's lifetime.
         return lease
 
     def _box_capture_target(self, record, *, liquidation_join: bool = False) -> Path | None:
@@ -2522,50 +2520,62 @@ class PatternFlowObserver:
 
         candidates = tuple(self._get_candidates())
         selected = self._sync_flow_probe(candidates)
-        selected_box = selected if self._boundary_selected is None else None
-        # Keep the cursor warm even when the once-per-M1 REST attempt has
-        # already happened. No added REST requests or owner-thread work.
-        if selected is not None:
-            try:
-                detached = self._hub.private_passive_wedge_snapshot(selected[2])
-                self._advance_box_cursor(selected, detached, decision=self._clock())
-            except Exception:
+        try:
+            selected_box = selected if self._boundary_selected is None else None
+            # Keep the cursor warm even when the once-per-M1 REST attempt has
+            # already happened. No added REST requests or owner-thread work.
+            if selected is not None:
+                try:
+                    detached = self._hub.private_passive_wedge_snapshot(selected[2])
+                    self._advance_box_cursor(selected, detached, decision=self._clock())
+                except Exception:
+                    self._clear_box_cursor()
+            else:
                 self._clear_box_cursor()
-        else:
-            self._clear_box_cursor()
-        native_attempt = include_recent and (
-            self._boundary_selected is not None
-            or (selected_box is not None and self._box_entry_callback is not None)
-        )
-        if native_attempt and legacy_window:
-            # Existing OPEN Wedge FADING serves actual position management,
-            # not another entry. Give an unattempted management host the
-            # existing closed-M1 pass before competing native entry. The
-            # original per-host/revision/window attempt fence remains binding.
-            management = tuple(record for record in candidates
-                if _open_wedge_flow_scope(record)
-                and (record.candidate_id, record.state_revision, closed) not in self._attempted)
-            if management:
-                count = self._certify_closed_window(management, closed, selected_box)
-                if previous_request != self._last_recent_request_ms:
-                    return count
-        if native_attempt:
-            # The native 20s certificate expires much sooner than a legacy
-            # closed-M1 observation. Even an unsuccessful native REST read
-            # consumes this pass's existing recent-trade budget. If the
-            # source is not yet ready and no read occurred, allow legacy.
-            self.recent_once()
-            if previous_request != self._last_recent_request_ms:
-                return 0
-        if not legacy_window:
-            if include_recent and not native_attempt:
+            native_attempt = include_recent and (
+                self._boundary_selected is not None
+                or (selected_box is not None and self._box_entry_callback is not None)
+            )
+            if native_attempt and legacy_window:
+                # Existing OPEN Wedge FADING serves actual position management,
+                # not another entry. Give an unattempted management host the
+                # existing closed-M1 pass before competing native entry. The
+                # original per-host/revision/window attempt fence remains binding.
+                management = tuple(record for record in candidates
+                    if _open_wedge_flow_scope(record)
+                    and (record.candidate_id, record.state_revision, closed) not in self._attempted)
+                if management:
+                    count = self._certify_closed_window(management, closed, selected_box)
+                    if previous_request != self._last_recent_request_ms:
+                        return count
+            if native_attempt:
+                # The native 20s certificate expires much sooner than a legacy
+                # closed-M1 observation. Even an unsuccessful native REST read
+                # consumes this pass's existing recent-trade budget. If the
+                # source is not yet ready and no read occurred, allow legacy.
                 self.recent_once()
-            return 0
-        count = self._certify_closed_window(candidates, closed, selected_box)
-        if (include_recent and not native_attempt
-                and previous_request == self._last_recent_request_ms):
-            self.recent_once()
-        return count
+                if previous_request != self._last_recent_request_ms:
+                    return 0
+            if not legacy_window:
+                if include_recent and not native_attempt:
+                    self.recent_once()
+                return 0
+            count = self._certify_closed_window(candidates, closed, selected_box)
+            if (include_recent and not native_attempt
+                    and previous_request == self._last_recent_request_ms):
+                self.recent_once()
+            return count
+        finally:
+            # Preserve the same optional archive validation and bounded writer,
+            # but only after the selected pool member's trading/management pass.
+            if (self._native_monitor_selector is not None and selected is not None
+                    and not self._stop.is_set()):
+                host, epoch, context = selected
+                if host.signal_snapshot.get("pattern") == "IKIGAI_BOX":
+                    self._save_box_capture(host, epoch, context)
+                elif host.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge"):
+                    self._save_wedge_capture(host, context)
+
 
     def _certify_closed_window(self, candidates, closed, selected_box) -> int:
         """Existing bounded legacy certification; no independent REST loop."""
