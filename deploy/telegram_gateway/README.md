@@ -51,6 +51,14 @@ VPS endpoint: `https://bybitscanner-gateway.svoboda21vekaru.workers.dev`. A time
   resource limits; real polling and photo delivery remain runtime acceptance
   gates.
 
+## Recovery invariants (unchanged)
+
+- VPS machine-local `/etc/bybitscanner/paper.env` retains `BYBITSCANNER_TELEGRAM_GATEWAY_URL` and private `BYBITSCANNER_TELEGRAM_GATEWAY_SECRET`; never print or screenshot secret values. For direct route diagnosis use `curl --noproxy '*'`; do not revive the old Windows SOCKS route.
+- The Gateway is not a trading authority. Preserve Admission, reconciliation, STOP/TAKE, PAPER/LIVE and current protected runtime. `bybitscanner-paper-start.service` is not a Telegram-only health command: resolve its actual entrypoint and obtain separate owner authorization for any runtime transition.
+- Use one bounded, separately authorized acceptance operation for text/photo and safe callbacks, with truthful per-stage results. Never automatically replay a confirmed photo or a sealed one-shot delivery; no synthetic orders, SQL edits, or trading restart as a transport test.
+- Batch necessary Gateway changes into one approved deployment; if the deployed Worker already supports the required contract, do not redeploy. Keep required CI and release gates. Do not treat GitHub merge or public health as real Telegram acceptance.
+- Suspected exposed credentials require separate owner-controlled handling; do not print secret values or claim the historical exposure resolved without evidence.
+
 ---
 
 # Telegram Gateway — минимальный маршрут (#684)
