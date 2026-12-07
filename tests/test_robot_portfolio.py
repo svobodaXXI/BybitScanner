@@ -295,6 +295,48 @@ class PortfolioTests(unittest.TestCase):
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
 
+
+    def test_native_monitor_selection_reuses_proven_capital_and_exact_near_entry(self):
+        from terminal.application.robot_portfolio import select_native_monitor_candidates
+
+        def target(ref, symbol, stamp):
+            record, _ = self.store.create_robot_candidate(
+                candidate_id=ref, trading_account_id=ACCOUNT, symbol=Symbol(symbol),
+                status="APPROVED", signal_snapshot={"pattern": "Triangle Compression",
+                "symbol": symbol}, approved_at_ms=stamp, updated_at_ms=stamp)
+            return self.store.save_robot_candidate_state(
+                ref, status="APPROVED", expected_revision=record.state_revision,
+                updated_at_ms=stamp, robot_state={
+                    "pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                    "entry_capital_stage": {"stage": TARGETING_CAPITAL_STAGE,
+                                            "snapshot_sha256": record.snapshot_sha256},
+                })
+
+        first = target("first", "FIRSTUSDT", 10)
+        near = target("near", "NEARUSDT", 20)
+        blocked = target("blocked", "BLOCKEDUSDT", 30)
+        self.limit("foreign", "BLOCKEDUSDT")
+        records = (blocked, near, first)
+        facts = self.facts()
+        self.assertTrue(facts["available"])
+        self.assertEqual(select_native_monitor_candidates(records, facts), ("first", "near"))
+        evidence = (near.candidate_id, near.state_revision, near.snapshot_sha256)
+        self.assertEqual(select_native_monitor_candidates(
+            records, facts, near_entry=(evidence,)), ("near", "first"))
+        self.assertEqual(select_native_monitor_candidates(
+            records, facts, near_entry=(("near", near.state_revision + 1,
+                                         near.snapshot_sha256),)), ("first", "near"))
+        self.assertEqual(select_native_monitor_candidates(
+            (replace(first, state_revision=first.state_revision + 1), near), facts), ("near",))
+        self.assertEqual(select_native_monitor_candidates(records, {"available": False}), ())
+        # Match the existing exact-cap staging policy; no new entry permission.
+        self.assertEqual(select_native_monitor_candidates(
+            records, {**facts, "open_exposure_usdt": "4750"}), ("first", "near"))
+        self.assertEqual(select_native_monitor_candidates(
+            records, {**facts, "open_exposure_usdt": "4750.01"}), ())
+        self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
+        self.assertEqual(self.store.get_robot_candidate(near.candidate_id), near)
+
     def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
         from types import SimpleNamespace
         from terminal.application.robot_portfolio import stage_native_box_targeting
