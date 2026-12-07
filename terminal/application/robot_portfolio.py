@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
+from pathlib import Path
 from typing import Iterable
 
 from terminal.domain.models import Category, PositionKey, TradingAccountId
@@ -244,6 +245,57 @@ def select_native_monitor_candidates(
                          record.candidate_id))
     # No raw pattern score or speculative time-to-entry is comparable yet.
     return tuple(candidate_id for _, _, candidate_id in sorted(eligible))
+
+
+
+def read_native_monitor_selection(
+    database_path: Path, records: Iterable[RobotCandidateRecord], *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """One off-owner query-only snapshot per cohort, never one per lease.
+
+    Match the observer's records against the durable snapshot before applying
+    the existing physical-capital proof. The result is a scheduling hint;
+    execution still rechecks the owner transaction and fresh native receipt.
+    No cache, schema initialization, write lock or runtime mutation.
+    """
+    requested = tuple(record for record in records
+                      if record.trading_account_id.value == "paper"
+                      and record.status == "APPROVED")
+    if not requested:
+        return ()
+    account = TradingAccountId("paper")
+    path = Path(database_path)
+    try:
+        connection = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True,
+            timeout=1, isolation_level=None,
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            store = SQLiteStore(connection, path, 1000)
+            with store.read_snapshot():
+                runtime = store.get_robot_runtime_state(account)
+                if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                        or runtime.recovery_status != "READY"):
+                    return ()
+                current = {record.candidate_id: record for record in
+                           store.load_robot_candidates_by_status(account, ("APPROVED",))}
+                matching = tuple(record for record in requested
+                                 if current.get(record.candidate_id) == record)
+                if not matching:
+                    return ()
+                facts = collect_portfolio_facts(
+                    store, account, auto_decisions=(),
+                    robot_candidates=store.load_robot_candidates_for_portfolio(
+                        account, plan_only_status="BOX_PLAN_ONLY"))
+                return select_native_monitor_candidates(
+                    matching, facts, near_entry=near_entry)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, PersistenceError, ValueError, TypeError, KeyError):
+        return ()
 
 
 def collect_portfolio_facts(
