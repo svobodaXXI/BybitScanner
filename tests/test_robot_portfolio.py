@@ -295,6 +295,83 @@ class PortfolioTests(unittest.TestCase):
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
 
+
+    def test_native_monitor_selection_reuses_proven_capital_and_exact_near_entry(self):
+        from terminal.application.robot_portfolio import select_native_monitor_candidates
+
+        def target(ref, symbol, stamp):
+            record, _ = self.store.create_robot_candidate(
+                candidate_id=ref, trading_account_id=ACCOUNT, symbol=Symbol(symbol),
+                status="APPROVED", signal_snapshot={"pattern": "Triangle Compression",
+                "symbol": symbol}, approved_at_ms=stamp, updated_at_ms=stamp)
+            return self.store.save_robot_candidate_state(
+                ref, status="APPROVED", expected_revision=record.state_revision,
+                updated_at_ms=stamp, robot_state={
+                    "pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                    "entry_capital_stage": {"stage": TARGETING_CAPITAL_STAGE,
+                                            "snapshot_sha256": record.snapshot_sha256},
+                })
+
+        first = target("first", "FIRSTUSDT", 10)
+        near = target("near", "NEARUSDT", 20)
+        blocked = target("blocked", "BLOCKEDUSDT", 30)
+        self.limit("foreign", "BLOCKEDUSDT")
+        records = (blocked, near, first)
+        facts = self.facts()
+        self.assertTrue(facts["available"])
+        self.assertEqual(select_native_monitor_candidates(records, facts), ("first", "near"))
+        evidence = (near.candidate_id, near.state_revision, near.snapshot_sha256)
+        self.assertEqual(select_native_monitor_candidates(
+            records, facts, near_entry=(evidence,)), ("near", "first"))
+        self.assertEqual(select_native_monitor_candidates(
+            records, facts, near_entry=(("near", near.state_revision + 1,
+                                         near.snapshot_sha256),)), ("first", "near"))
+        self.assertEqual(select_native_monitor_candidates(
+            (replace(first, state_revision=first.state_revision + 1), near), facts), ("near",))
+        self.assertEqual(select_native_monitor_candidates(records, {"available": False}), ())
+        # Match the existing exact-cap staging policy; no new entry permission.
+        self.assertEqual(select_native_monitor_candidates(
+            records, {**facts, "open_exposure_usdt": "4750"}), ("first", "near"))
+        self.assertEqual(select_native_monitor_candidates(
+            records, {**facts, "open_exposure_usdt": "4750.01"}), ())
+        self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
+        self.assertEqual(self.store.get_robot_candidate(near.candidate_id), near)
+
+    def test_native_monitor_snapshot_rechecks_observer_records_without_writes(self):
+        from terminal.application.robot_portfolio import read_native_monitor_selection
+
+        first, _ = self.store.create_robot_candidate(
+            candidate_id="first", trading_account_id=ACCOUNT, symbol=Symbol("FIRSTUSDT"),
+            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression", "symbol": "FIRSTUSDT"},
+            approved_at_ms=10, updated_at_ms=10)
+        second, _ = self.store.create_robot_candidate(
+            candidate_id="second", trading_account_id=ACCOUNT, symbol=Symbol("SECONDUSDT"),
+            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression", "symbol": "SECONDUSDT"},
+            approved_at_ms=20, updated_at_ms=20)
+        records = (second, first)
+        before = self.db.footprint()
+        self.assertEqual(read_native_monitor_selection(self.store.path, records),
+                         ("first", "second"))
+        self.assertEqual(self.db.footprint(), before)
+        self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
+        self.assertEqual(read_native_monitor_selection(
+            self.root / "missing.sqlite3", records), ())
+        self.assertFalse((self.root / "missing.sqlite3").exists())
+
+        changed = self.store.save_robot_candidate_state(
+            second.candidate_id, status="APPROVED", robot_state={"phase": "WAITING_BREAKOUT"},
+            expected_revision=second.state_revision, updated_at_ms=21)
+        self.assertEqual(read_native_monitor_selection(self.store.path, records), ("first",))
+        self.assertEqual(read_native_monitor_selection(
+            self.store.path, (changed, first),
+            near_entry=((changed.candidate_id, changed.state_revision,
+                         changed.snapshot_sha256),)), ("second", "first"))
+        state = self.store.get_robot_runtime_state(ACCOUNT)
+        self.store.update_robot_runtime_state(
+            ACCOUNT, mode="ROBOT_STOPPED", recovery_status="ROBOT_STOPPED", reason=None,
+            expected_version=state.version, updated_at_ms=1002)
+        self.assertEqual(read_native_monitor_selection(self.store.path, (first, changed)), ())
+
     def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
         from types import SimpleNamespace
         from terminal.application.robot_portfolio import stage_native_box_targeting

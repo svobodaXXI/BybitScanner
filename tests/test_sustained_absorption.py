@@ -640,7 +640,9 @@ class L200WindowTests(unittest.TestCase):
 
     def test_triangle_boundary_crossing_needs_directional_print_and_later_book(self):
         from robot_state_machine import STATE_VERSION
-        from terminal.market_data.passive_box_replay import join_triangle_recent_prints
+        from terminal.market_data.passive_box_replay import (
+            join_triangle_recent_prints, native_boundary_window_actionable,
+        )
         from copy import deepcopy
         record, snapshot, _, recent, window, now = self.recent_fixture()
         record.signal_snapshot = {"pattern": "Triangle Compression",
@@ -648,6 +650,13 @@ class L200WindowTests(unittest.TestCase):
         record.robot_state = {"pattern": "Triangle Compression",
                               "phase": "WAITING_BREAKOUT", "direction": None,
                               "state_version": STATE_VERSION}
+
+        def precheck(source, direction, bounds):
+            cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+            self.assertTrue(cursor.advance(source["book_frames"], decision=now))
+            return native_boundary_window_actionable(
+                record, source, cursor, directions=(direction,), window=window,
+                decision_ms=now, bounds_at_ms=bounds)
 
         def join(source, response, direction, bounds):
             cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
@@ -661,11 +670,15 @@ class L200WindowTests(unittest.TestCase):
 
         bounds = lambda _: (D("99"), D("101"))
         self.assertIsNone(join(snapshot, recent, "LONG", bounds))
+        self.assertFalse(precheck(snapshot, "LONG", bounds))
         frames = deepcopy(snapshot["book_frames"])
         # First new bid above 101 follows the directional buy print at 18.5s.
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         source = {**snapshot, "book_frames": frames}
         crossing = join(source, recent, "LONG", bounds)
+        self.assertTrue(precheck(source, "LONG", bounds))
+        self.assertFalse(precheck(source, "SHORT", bounds))
+        self.assertFalse(precheck(source, "LONG", lambda _: None))
         self.assertIsNotNone(crossing)
         self.assertEqual(crossing.boundary_at_end, D("101"))
         self.assertEqual(crossing.best_bid, D("101.5"))
@@ -704,6 +717,8 @@ class L200WindowTests(unittest.TestCase):
         short = join(mirrored, mirrored_response, "SHORT",
                      lambda _: (D("101"), D("103")))
         self.assertIsNotNone(short)
+        self.assertTrue(precheck(mirrored, "SHORT", lambda _: (D("101"), D("103"))))
+        self.assertFalse(precheck(mirrored, "LONG", lambda _: (D("101"), D("103"))))
         self.assertEqual(short.best_ask, D("100.5"))
         self.assertEqual(short.outside_print_at_ms, crossing.outside_print_at_ms)
         self.assertTrue(short.wave_accelerating)

@@ -68,6 +68,275 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_paper_native_flow_composition_preserves_capture_only_and_binds_capital_reader(self):
+        import terminal.runtime.paper_http_server as server
+        from terminal.application import robot_portfolio
+        calls = []
+        rest = _REST({}, {}, {})
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                server, "create_bybit_rest_session", return_value=rest), patch.object(
+                robot_portfolio, "read_native_monitor_selection",
+                side_effect=lambda path, records: calls.append((path, records)) or ("approved",)):
+            path = Path(directory) / "paper.sqlite3"
+            for enabled in (False, True):
+                hub = server._paper_flow_hub(SimpleNamespace(), enabled=enabled)
+                self.assertEqual(hub.flow_only_capacity, 2 if enabled else 1)
+                if not enabled:
+                    self.assertIsNone(server._paper_flow_observer(
+                        hub, path, enabled=False, wedge_capture=False, box_capture=False))
+                observer = server._paper_flow_observer(
+                    hub, path, enabled=enabled, wedge_capture=True, box_capture=False)
+                try:
+                    self.assertIs(observer._capture_only, not enabled)
+                    if enabled:
+                        records = (object(),)
+                        self.assertEqual(observer._native_monitor_selector(records), ("approved",))
+                        self.assertEqual(calls, [(path, records)])
+                    else:
+                        self.assertIsNone(observer._native_monitor_selector)
+                        self.assertEqual(calls, [])
+                finally:
+                    observer.close()
+
+    def test_native_pool_preserves_open_management_without_protected_context(self):
+        opened, entry = _candidate(phase="OPEN"), _candidate()
+        opened.status = "OPEN"
+        opened.candidate_id = "open"
+        opened.symbol = SimpleNamespace(value="ETHUSDT")
+        for record in (opened, entry):
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+        protected = []
+        subscribed = []
+        released = []
+        hub = SimpleNamespace(
+            flow_only_capacity=2,
+            list_contexts=lambda: tuple(protected),
+            subscribe_flow_only=lambda symbol: subscribed.append(symbol) or SimpleNamespace(symbol=symbol),
+            release_flow_only=lambda symbol: released.append(symbol),
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: 240_000,
+            get_candidates=lambda: (opened, entry),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: (entry.candidate_id,))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None) as native:
+                assert observer._sync_native_pool((opened, entry), 240_000) is None
+                assert subscribed == ["ETHUSDT", "BTCUSDT"]
+                assert native.call_count == 1
+                assert native.call_args.args[0] is entry
+                protected.append(SimpleNamespace(symbol="ETHUSDT"))
+                subscribed.clear()
+                assert observer._sync_native_pool((opened, entry), 240_000) is None
+                assert subscribed == ["BTCUSDT"]
+                assert released == ["ETHUSDT"]
+        finally:
+            observer.close()
+
+
+    def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
+        clock = [180_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: ()), _REST({}, {}, {}),
+            "unused", clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        delays = []
+        def wait(delay):
+            delays.append(delay)
+            return len(delays) == 3
+        def work(*, include_recent):
+            self.assertTrue(include_recent)
+            if len(delays) == 1:
+                observer._last_recent_request_ms = 181_000
+                clock[0] = 183_000
+            else:
+                observer._last_recent_request_ms = 189_000
+                clock[0] = 198_000
+        try:
+            with patch.object(observer._stop, "wait", side_effect=wait), patch.object(
+                    observer, "once", side_effect=work), patch(
+                    "terminal.market_data.pattern_flow_observer.time.monotonic",
+                    side_effect=(0, 3, 9, 18)):
+                observer._run()
+            self.assertEqual(delays, [8.0, 6.0, 8.0])
+            # An independently called legacy pass also obeys the shared
+            # request interval in pool mode, before even reading contexts.
+            clock[0] = 196_999
+            with patch.object(observer._hub, "list_contexts", side_effect=AssertionError):
+                self.assertEqual(observer._certify_closed_window((), 180_000, None), 0)
+            self.assertEqual(observer._attempted, set())
+            self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_selected_native_pool_warms_independently_and_serves_ready_peer(self):
+        self._selected_native_pool_ready_peer(competing_flat=False)
+
+    def test_selected_native_pool_skips_complete_nonaccelerating_box_window(self):
+        self._selected_native_pool_ready_peer(competing_flat=True)
+
+    def test_selected_native_pool_turn_advances_only_after_rest_attempt(self):
+        self._selected_native_pool_ready_peer(competing_flat=False, both_ready=True)
+
+    def test_selected_native_pool_accepts_receipts_arriving_during_detach(self):
+        self._selected_native_pool_ready_peer(
+            competing_flat=False, both_ready=True, clock_during_detach=True)
+
+    def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False,
+                                         clock_during_detach=False):
+        from copy import deepcopy
+        from dataclasses import replace
+        from terminal.market_data.passive_box_replay import (
+            recent_box_window, native_fixed_window_actionable,
+        )
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        first, source1, _, recent1, _, now = fixture.recent_fixture()
+        later, raw2, _, recent2, window2, next_now = fixture.recent_fixture(
+            day_offset=0 if competing_flat or both_ready else 8000)
+        later.candidate_id = "box-robot-2"
+        later.symbol = SimpleNamespace(value="ETHUSDT")
+        later.signal_snapshot["identity"]["symbol"] = "ETHUSDT"
+        later.snapshot_sha256 = "b" * 64
+        source2 = deepcopy(raw2)
+        source2["tape"]["symbol"] = "ETHUSDT"
+        source2["subscription_acks"] = {key.replace("BTCUSDT", "ETHUSDT"): value
+                                        for key, value in source2["subscription_acks"].items()}
+        for _, frame in source2["book_frames"]:
+            frame["topic"] = frame["topic"].replace("BTCUSDT", "ETHUSDT")
+            frame["data"]["s"] = "ETHUSDT"
+        for row in recent2["result"]["list"]:
+            row["symbol"] = "ETHUSDT"
+        cold = {**source2, "book_frames": tuple(row for row in source2["book_frames"] if row[0] <= now),
+                "tape": {**source2["tape"], "prints": tuple(p for p in source2["tape"]["prints"]
+                                                         if p.received_at_ms <= now)}}
+        self.assertTrue(cold["book_frames"])
+        if competing_flat:
+            # Complete, fresh, independently bracketable window, but no
+            # price progression in the intended LONG direction.
+            source2["tape"]["prints"] = tuple(
+                replace(print_, price=Decimal("100")) for print_ in source2["tape"]["prints"])
+            for row in recent2["result"]["list"]:
+                row["price"] = "100"
+            cold = source2
+        elif both_ready:
+            cold = source2
+        else:
+            self.assertLess(len(cold["book_frames"]), len(source2["book_frames"]))
+        contexts = {symbol: SimpleNamespace(symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")}
+        snapshots = {"BTCUSDT": source1, "ETHUSDT": cold}
+        leases, released, callbacks = set(), [], []
+        clock = [now]
+        if clock_during_detach:
+            clock[0] = max(received for received, _ in source2["book_frames"]) - 1
+            self.assertLess(clock[0], now)
+        def detach(ctx):
+            if clock_during_detach:
+                # The first snapshot contains a receipt that arrived during
+                # this pass, after the initial cohort decision timestamp.
+                clock[0] = now
+            return snapshots[ctx.symbol]
+        def subscribe(symbol):
+            leases.add(symbol)
+            return contexts[symbol]
+        def release(symbol):
+            released.append(symbol)
+            leases.discard(symbol)
+        hub = SimpleNamespace(flow_only_capacity=2, subscribe_flow_only=subscribe,
+            release_flow_only=release, promote_flow_research_book=lambda ctx, rolling=False: True,
+            private_passive_wedge_snapshot=detach,
+            retain_box_flow_for_promotion=lambda ctx, expires_at_ms: True,
+            release_box_flow_handoff=lambda ctx: None,
+            list_contexts=lambda: ())
+        records = [later, first]  # colder source has first policy priority
+        rest = _REST(recent2 if both_ready else recent1, None, None)
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records), box_capture_path=Path("unused-box.json"))
+        observer.bind_box_entry_callback(lambda host, epoch: callbacks.append((host.candidate_id, epoch)))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        def hosts(_db, _now, *, candidate_id=None):
+            return tuple((record, 2) for record in records if record.candidate_id == candidate_id)
+        archive_turns = []
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
+                    observer, "_save_box_capture", side_effect=lambda *args: archive_turns.append(
+                        (len(rest.requests), len(callbacks)))):
+                if both_ready:
+                    # Warming or a deferred native turn must not count as a
+                    # REST attempt (for example when OPEN management wins).
+                    for _ in range(2):
+                        chosen = observer._sync_flow_probe(tuple(records))
+                        self.assertEqual(chosen[0].candidate_id, later.candidate_id)
+                    self.assertIsNone(observer._native_pool_last)
+                    self.assertEqual(rest.requests, [])
+                    self.assertEqual(archive_turns, [])
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    self.assertEqual(callbacks, [(later.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(archive_turns, [(1, 1)],
+                                     "archive must follow REST and owner notification")
+                    self.assertEqual(rest.requests[0][1]["symbol"], "ETHUSDT")
+                    self.assertEqual(observer._native_pool_last, later.candidate_id)
+                    self.assertTrue(observer.pin_box_recent_for_entry(later))
+                    pin = observer._box_entry_pin
+                    # The pinned host may change revision or leave the selected
+                    # cohort during promotion. Do not release its original source.
+                    records[:] = [first]
+                    identity, context, _ = observer._native_pool["BTCUSDT"]
+                    observer._native_pool["BTCUSDT"] = identity, context, None
+                    self.assertIsNone(observer._sync_flow_probe(tuple(records)))
+                    self.assertIsNotNone(observer._native_pool["BTCUSDT"][2])
+                    self.assertIs(observer._box_entry_pin, pin)
+                    self.assertIsNotNone(observer.get_pinned_box_recent(later))
+                    self.assertEqual(released, [])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(callbacks, [(later.candidate_id, 2)])
+                    observer.release_box_entry_pin()
+                    records[:] = [later, first]
+                    chosen = observer._sync_flow_probe(tuple(records))
+                    self.assertEqual(chosen[0].candidate_id, first.candidate_id)
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(released, [])
+                    return
+                self.assertEqual(observer.once(include_recent=True), 0)
+                self.assertEqual(callbacks, [(first.candidate_id, 2)])
+                self.assertEqual(leases, {"BTCUSDT", "ETHUSDT"})
+                self.assertEqual(released, [])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertIsNotNone(observer.get_box_recent(first))
+                self.assertIsNone(observer.get_box_recent(later))
+                cursor = observer._native_pool["ETHUSDT"][2][2]
+                if competing_flat:
+                    # Prove the peer was skipped by the existing necessary
+                    # impulse predicate, NOT because it lacked source data.
+                    self.assertEqual(recent_box_window(later, source2, cursor, decision_ms=now), window2)
+                    self.assertFalse(native_fixed_window_actionable(
+                        later, source2, window=window2, decision_ms=now))
+                    self.assertEqual(rest.requests[0][1]["symbol"], "BTCUSDT")
+                else:
+                    snapshots["ETHUSDT"] = source2
+                    clock[0] = next_now
+                    rest.recent = recent2
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    self.assertEqual(callbacks, [(first.candidate_id, 2), (later.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 2)
+                    self.assertEqual(rest.requests[-1][1]["symbol"], "ETHUSDT")
+                    self.assertIs(observer._native_pool["ETHUSDT"][2][2], cursor)
+                    self.assertEqual(released, [])
+                    self.assertIsNotNone(observer.get_box_recent(later))
+                    self.assertIsNone(observer.get_box_recent(first))
+                records[:] = [later]
+                observer.once()
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(leases, {"ETHUSDT"})
+        finally:
+            observer.close()
+        self.assertEqual(leases, set())
+
     def test_capture_only_wedge_subscribes_without_robot_or_rest_evidence(self):
         """Independent Wedge diagnostic never certifies or changes admission."""
         requests = []
@@ -350,6 +619,64 @@ class ObserverTests(unittest.TestCase):
             )
             self.assertEqual(rest.requests, [])
         finally:
+            observer.close()
+
+    def test_open_wedge_management_progress_across_minutes_with_native_ready(self):
+        # Seven stable OPEN hosts exceed the six existing closed-M1 turns.
+        # Test scheduling in isolation; exact source certification is covered
+        # separately by the real fading-source and native entry regressions.
+        clock = [PatternFlowSourceTests.CLOSE + 5_000]
+        hosts, contexts = [], []
+        for i in range(7):
+            host = _candidate(phase="OPEN")
+            host.status = "OPEN"
+            host.candidate_id = f"open-{i}"
+            host.symbol = SimpleNamespace(value=f"COIN{i}USDT")
+            context = _Context({})
+            context.symbol = host.symbol.value
+            def snapshot():
+                closed = clock[0] // 60_000 * 60_000
+                return {"generation": 0, "invalid_frames": 0, "prints": (
+                    SimpleNamespace(trade_id="previous", timestamp_ms=closed - 90_000),
+                    SimpleNamespace(trade_id="current", timestamp_ms=closed - 30_000),
+                )}
+            context.impulse_observation = SimpleNamespace(snapshot=snapshot)
+            hosts.append(host)
+            contexts.append(context)
+        native = _candidate()
+        native.candidate_id = "native-ready"
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: tuple(contexts)),
+            _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(hosts) + (native,),
+        )
+        observer._boundary_selected = (native,)
+        def native_turn():
+            observer._last_recent_request_ms = clock[0]
+            return 0
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=None), patch.object(
+                    observer, "recent_once", side_effect=native_turn) as native_pass, patch(
+                    "terminal.market_data.pattern_flow_observer.certified_snapshot",
+                    return_value=None):
+                start = PatternFlowSourceTests.CLOSE
+                for offset in (5_000, 13_000, 21_000, 29_000, 37_000, 45_000):
+                    clock[0] = start + offset
+                    observer.once(include_recent=True)
+                first = [params["symbol"] for url, params in observer._rest.requests
+                         if url.endswith("/recent-trade")]
+                self.assertEqual(first, [host.symbol.value for host in hosts[:6]])
+                self.assertEqual(len(observer._rest.requests), 18)
+                clock[0] = start + 53_000
+                observer.once(include_recent=True)
+                native_pass.assert_called_once()
+                clock[0] = start + 65_000
+                observer.once(include_recent=True)
+                self.assertEqual(observer._rest.requests[-3][1]["symbol"],
+                                 hosts[6].symbol.value)
+                self.assertEqual(len(observer._rest.requests), 21)
+        finally:
+            observer._boundary_selected = None
             observer.close()
 
     def test_open_wedge_certifies_source_only_fade_on_same_candidate(self):
@@ -2883,6 +3210,7 @@ class ObserverTests(unittest.TestCase):
         clock_time[0] = PatternFlowSourceTests.CLOSE + 120_001
         self.assertIsNone(observer.get(_candidate()))
         observer.close()
+
 
 
 if __name__ == "__main__":
