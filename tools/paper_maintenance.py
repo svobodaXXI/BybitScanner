@@ -2087,6 +2087,28 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
     return "READY: exact HEAD, PAPER-only, Robot, Scanner, PAPER_AUTO, reentry and protection confirmed"
 
 
+def _sealed_degraded_core(*, root: Path, env_file: Path | None,
+                          target: str, report: dict) -> bool:
+    """Current component proof AND historical ordinary release entitlement.
+
+    The receipt is never a substitute for live protection/Robot readiness.
+    """
+    if report != {"paper_core": "READY", "telegram": "NOT_READY"}:
+        return False
+    from tools.runtime_intent import expected_database_identity
+    from tools.vps_gitless_release_activate import ActivationBlocked, TRANSACTIONS
+    from tools.vps_release_identity import ReleaseIdentityBlocked, verify_release
+
+    try:
+        identity = expected_database_identity(root, _environment(env_file))
+        return (verify_release(root) == target
+                and _ordinary_core_frozen_receipt(TRANSACTIONS, target, uid=0)
+                and _telegram_degraded_owner(root, identity))
+    except (ActivationBlocked, ReleaseIdentityBlocked, OSError, ValueError,
+            TypeError, sqlite3.Error):
+        return False
+
+
 def _paper_update_readiness(*, root: Path, env_file: Path | None,
                             target: str) -> str:
     """Full proof first; accept only the explicitly proven transport degradation."""
@@ -2097,14 +2119,8 @@ def _paper_update_readiness(*, root: Path, env_file: Path | None,
     )
     if proof.startswith("READY:"):
         return proof
-    if report == {"paper_core": "READY", "telegram": "NOT_READY"}:
-        from tools.runtime_intent import expected_database_identity
-        try:
-            identity = expected_database_identity(root, _environment(env_file))
-            if _telegram_degraded_owner(root, identity):
-                return _CORE_RUNNING
-        except (OSError, ValueError, TypeError, sqlite3.Error):
-            pass
+    if _sealed_degraded_core(root=root, env_file=env_file, target=target, report=report):
+        return _CORE_RUNNING
     return proof
 
 
@@ -4208,13 +4224,24 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
             except (ReleaseIdentityBlocked, OSError):
                 installed = None
             if installed == args.sha:
+                components = {}
                 observed = _paper_full_readiness(
                     root=REPO, env_file=args.env_file, target=args.sha,
-                    require_gitless_telegram=True,
+                    require_gitless_telegram=True, component_report=components,
                 )
                 if observed.startswith("READY:"):
                     print("READY: exact installed Gitless PAPER already running; no mutation")
                     return 0
+                if components.get("paper_core") == "READY":
+                    # Never route a healthy trading owner into incident
+                    # recovery merely because its Telegram proof failed.
+                    if _owner_update_and_start and _sealed_degraded_core(
+                            root=REPO, env_file=args.env_file, target=args.sha,
+                            report=components):
+                        print(_CORE_RUNNING + "; no mutation")
+                        return 0
+                    print(observed + "; PAPER core preserved; no mutation")
+                    return 2
                 # A degraded but live PAPER owner must not be mistaken for a
                 # stopped EDITOR_ONLY state. In particular REQUIRED with
                 # PAPER_AUTO still configured is closed admission, not READY.
