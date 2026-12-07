@@ -5288,5 +5288,67 @@ class ImpulseEarlyWedgeResearchOwnerTests(unittest.TestCase):
         self.assertEqual(saved, [])
 
 
+
+class NativeEntryPassInterleaveTests(unittest.TestCase):
+    def test_native_entry_between_steps_skips_stale_record_and_preserves_idle_guard(self):
+        import threading
+
+        monitor = object.__new__(RobotBreakoutMonitor)
+        monitor._tick_pass_lock = threading.Lock()
+        monitor._tick_lock = threading.Lock()
+        monitor._started = True
+        monitor._stop = threading.Event()
+        monitor._account_id = ACCOUNT_ID
+        monitor._box_impulse_paper_enabled = True
+        monitor._wedge_native_first_entry = False
+        peer = SimpleNamespace(candidate_id="peer", status="APPROVED",
+                               trading_account_id=ACCOUNT_ID,
+                               signal_snapshot={"pattern": "Triangle Compression"},
+                               robot_state={}, state_revision=1)
+        host = SimpleNamespace(candidate_id="box", status="APPROVED",
+                               trading_account_id=ACCOUNT_ID,
+                               signal_snapshot={"pattern": "IKIGAI_BOX"},
+                               robot_state={"phase": "BOX_ENTRY_READY"}, state_revision=1)
+        current = {row.candidate_id: row for row in (peer, host)}
+        handoffs = []
+
+        def commit(record, epoch):
+            handoffs.append((record.candidate_id, epoch))
+            current[record.candidate_id] = SimpleNamespace(
+                **{**vars(record), "state_revision": 2})
+            return current[record.candidate_id]
+
+        monitor._action_executor = SimpleNamespace(box_impulse_entry=commit)
+        steps = []
+
+        def advance(record):
+            steps.append(record.candidate_id)
+            # Even a valid handoff cannot interleave with an active step.
+            self.assertFalse(monitor.on_box_impulse_observation(host, 7))
+            return True
+
+        monitor._advance_one = advance
+
+        def candidates(*_):
+            yield peer
+            # The complete pass remains non-idle even between action locks.
+            with self.assertRaisesRegex(RuntimeError, "robot_entry_tick_busy"):
+                with monitor.shutdown_idle_guard():
+                    self.fail("shutdown interleaved with pass")
+            self.assertTrue(monitor.on_box_impulse_observation(host, 7))
+            yield host
+
+        monitor._store = lambda: SimpleNamespace(
+            load_robot_candidates_by_status=candidates,
+            get_robot_candidate=current.get,
+        )
+        self.assertEqual(monitor.tick(), ("peer",))
+        self.assertEqual(steps, ["peer"])
+        self.assertEqual(handoffs, [("box", 7)])
+        with monitor.shutdown_idle_guard():
+            self.assertFalse(monitor.on_box_impulse_observation(host, 7))
+        self.assertEqual(handoffs, [("box", 7)])
+
+
 if __name__ == "__main__":
     unittest.main()

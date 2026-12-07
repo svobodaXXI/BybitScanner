@@ -341,6 +341,7 @@ class RobotBreakoutMonitor:
         self._wedge_native_first_entry = False
         self._l_shape_native_first_entry = False
         self._mirror_native_first_entry = False
+        self._tick_pass_lock = threading.Lock()
         self._tick_lock = threading.Lock()
 
     def _store(self) -> SQLiteStore:
@@ -691,17 +692,22 @@ class RobotBreakoutMonitor:
 
     @contextmanager
     def shutdown_idle_guard(self):
-        """Exclude an in-flight pre-entry tick; called outside the PAPER owner thread."""
-        if not self._tick_lock.acquire(blocking=False):
+        """Exclude the whole pass AND any native handoff, outside the PAPER owner."""
+        if not self._tick_pass_lock.acquire(blocking=False):
             raise RuntimeError("robot_entry_tick_busy")
         try:
-            yield
+            if not self._tick_lock.acquire(blocking=False):
+                raise RuntimeError("robot_entry_tick_busy")
+            try:
+                yield
+            finally:
+                self._tick_lock.release()
         finally:
-            self._tick_lock.release()
+            self._tick_pass_lock.release()
 
     def tick(self) -> tuple[str, ...]:
-        """Advance every durable APPROVED candidate by at most one step."""
-        with self._tick_lock:
+        """One serialized pass; native entry may run between complete candidate steps."""
+        with self._tick_pass_lock:
             return self._tick()
 
     def _tick(self) -> tuple[str, ...]:
@@ -709,51 +715,56 @@ class RobotBreakoutMonitor:
         for record in self._store().load_robot_candidates_by_status(
             self._account_id, ("APPROVED", "OPEN"),
         ):
-            try:
-                if record.status == "OPEN":
-                    if (
-                        record.robot_state is not None
-                        and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
-                        and record.robot_state.get("phase") == "BOX_ENTRY_READY"
-                        and (
-                            self._advance_owned_box_impulse(record)
-                            if (record.robot_state.get("execution") or {}).get("entry_mode")
-                                == BOX_IMPULSE_LIMIT_MODE
-                            else self._advance_mirror_box(record)
-                            or self._sync_box_trade(
-                                record, record.robot_state.get("execution") or {},
-                            )
-                        )
-                    ):
-                        advanced.append(record.candidate_id)
-                    if (
-                        self._wedge_be_auto_paper_enabled
-                        and record.robot_state is not None
-                        and record.signal_snapshot.get("pattern")
-                        in ("Falling Wedge", "Rising Wedge")
-                        and self._advance_open_wedge_be(record)
-                    ):
-                        advanced.append(record.candidate_id)
+            # Keep each complete action serialized with native handoff. A
+            # callback may have changed a later record since enumeration.
+            with self._tick_lock:
+                if self._store().get_robot_candidate(record.candidate_id) != record:
                     continue
-                if (self._wedge_native_first_entry
-                        and record.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")
-                        and (record.robot_state or {}).get("phase") == "WAITING_BREAKOUT"
-                        and (record.robot_state or {}).get("execution") in (None, {})
-                        and "entry_capital_stage" not in (record.robot_state or {})):
-                    from terminal.application.robot_portfolio import stage_native_wedge_targeting
-                    if stage_native_wedge_targeting(
-                            self._store(), self._account_id, record, now_ms=self._now_ms()) is not None:
+                try:
+                    if record.status == "OPEN":
+                        if (
+                            record.robot_state is not None
+                            and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                            and record.robot_state.get("phase") == "BOX_ENTRY_READY"
+                            and (
+                                self._advance_owned_box_impulse(record)
+                                if (record.robot_state.get("execution") or {}).get("entry_mode")
+                                    == BOX_IMPULSE_LIMIT_MODE
+                                else self._advance_mirror_box(record)
+                                or self._sync_box_trade(
+                                    record, record.robot_state.get("execution") or {},
+                                )
+                            )
+                        ):
+                            advanced.append(record.candidate_id)
+                        if (
+                            self._wedge_be_auto_paper_enabled
+                            and record.robot_state is not None
+                            and record.signal_snapshot.get("pattern")
+                            in ("Falling Wedge", "Rising Wedge")
+                            and self._advance_open_wedge_be(record)
+                        ):
+                            advanced.append(record.candidate_id)
+                        continue
+                    if (self._wedge_native_first_entry
+                            and record.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")
+                            and (record.robot_state or {}).get("phase") == "WAITING_BREAKOUT"
+                            and (record.robot_state or {}).get("execution") in (None, {})
+                            and "entry_capital_stage" not in (record.robot_state or {})):
+                        from terminal.application.robot_portfolio import stage_native_wedge_targeting
+                        if stage_native_wedge_targeting(
+                                self._store(), self._account_id, record, now_ms=self._now_ms()) is not None:
+                            advanced.append(record.candidate_id)
+                            continue  # receipt must bind the new revision
+                    if self._advance_one(record):
                         advanced.append(record.candidate_id)
-                        continue  # receipt must bind the new revision
-                if self._advance_one(record):
-                    advanced.append(record.candidate_id)
-            except Exception as error:
-                print(
-                    "[ROBOT CANDIDATE ERROR] "
-                    f"candidate_id={record.candidate_id} error={error}"
-                )
-                self._record_execution_error(record, error)
-                continue
+                except Exception as error:
+                    print(
+                        "[ROBOT CANDIDATE ERROR] "
+                        f"candidate_id={record.candidate_id} error={error}"
+                    )
+                    self._record_execution_error(record, error)
+                    continue
         return tuple(advanced)
 
     def _advance_open_wedge_be(self, record: RobotCandidateRecord) -> bool:
