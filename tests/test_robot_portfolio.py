@@ -342,11 +342,11 @@ class PortfolioTests(unittest.TestCase):
 
         first, _ = self.store.create_robot_candidate(
             candidate_id="first", trading_account_id=ACCOUNT, symbol=Symbol("FIRSTUSDT"),
-            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression"},
+            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression", "symbol": "FIRSTUSDT"},
             approved_at_ms=10, updated_at_ms=10)
         second, _ = self.store.create_robot_candidate(
             candidate_id="second", trading_account_id=ACCOUNT, symbol=Symbol("SECONDUSDT"),
-            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression"},
+            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression", "symbol": "SECONDUSDT"},
             approved_at_ms=20, updated_at_ms=20)
         records = (second, first)
         before = self.db.footprint()
