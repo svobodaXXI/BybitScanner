@@ -583,11 +583,19 @@ def verify_start(target: str) -> int:
         if verify_release(root) != target:
             print("POSTCHECK=BLOCKED_SHA_MISMATCH")
             return 2
+        components = {}
         proof = _paper_full_readiness(
             root=root, env_file=Path("/etc/bybitscanner/paper.env"),
             target=target, require_gitless_telegram=True,
+            component_report=components,
         )
         print("INSTALLED_SHA=" + target)
+        # Separate observations; the legacy full acceptance gate is unchanged.
+        print("PAPER_CORE_READINESS=" + (
+            "READY" if components.get("paper_core") == "READY" else "UNPROVEN"))
+        print("TELEGRAM_READINESS=" + (
+            components["telegram"] if components.get("telegram") in ("READY", "NOT_READY")
+            else "UNPROVEN"))
         if proof.startswith("READY:"):
             print("POSTCHECK=VERIFIED_PAPER_READY")
             return 0
