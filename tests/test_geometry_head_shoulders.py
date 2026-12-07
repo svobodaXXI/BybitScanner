@@ -1,10 +1,14 @@
 import json
+from copy import deepcopy
 from pathlib import Path
 import unittest
 
 import pandas as pd
 
-from geometry.head_shoulders import evaluate_head_shoulders, find_head_shoulders
+from geometry.head_shoulders import (
+    evaluate_head_shoulders, find_head_shoulders, build_head_shoulders_snapshot,
+)
+from signal_geometry_snapshot import validate_snapshot
 from geometry.swing_segments import swing_segments
 
 
@@ -128,3 +132,52 @@ class HeadShouldersGeometryTests(unittest.TestCase):
         lows = [p(11, 100, "low"), p(20, 99, "low"), p(25, 101, "low")]
         self.assertEqual([[p["index"] for _, p in seg]
                           for seg in swing_segments(highs, lows)], [[7, 11, 15], [25, 30]])
+
+
+    def test_native_frozen_snapshot_all_six(self):
+        for direction in ("SHORT", "LONG"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, _ = synthetic(direction, slope)
+                    frame["time"] = [i*300000 for i in range(len(frame))]
+                    g = find_head_shoulders(frame, 53, max_span=40)
+                    self.assertIsNotNone(g)
+                    def build(f=frame, geom=g, now=54*300000, tf="5"):
+                        return build_head_shoulders_snapshot(
+                            "hs-source", "TESTUSDT", tf, geom, f, now_ms=now)
+                    snapshot = build()
+                    self.assertIsNotNone(snapshot)
+                    self.assertEqual(len(snapshot["bars"]), 54)
+                    self.assertEqual(len(snapshot["boundaries"]), 5)
+                    neck = snapshot["boundaries"][0]
+                    self.assertEqual(neck["kind"], "ray")
+                    self.assertEqual(neck["anchors"], [
+                        dict(bar_open_time_ms=g["anchors"][i]["index"]*300000,
+                             price=g["anchors"][i]["price"]) for i in (1, 3)])
+                    for i, segment in enumerate(snapshot["boundaries"][1:]):
+                        self.assertEqual(segment["kind"], "segment")
+                        self.assertEqual(segment["anchors"], [
+                            dict(bar_open_time_ms=g["anchors"][j]["index"]*300000,
+                                 price=g["anchors"][j]["price"]) for j in (i, i+1)])
+                    encoded, digest = validate_snapshot(
+                        snapshot, candidate_id="hs-source", symbol="TESTUSDT", timeframe="5")
+                    self.assertTrue(encoded)
+                    self.assertEqual(len(digest), 64)
+                    with self.assertRaises(ValueError):
+                        validate_snapshot(snapshot, candidate_id="wrong",
+                                          symbol="TESTUSDT", timeframe="5")
+                    self.assertEqual(snapshot, build(frame.iloc[:54]))
+                    changed = frame.copy()
+                    changed.loc[54:, ["open","high","low","close"]] = float("nan")
+                    self.assertEqual(snapshot, build(changed))
+                    self.assertIsNone(build(now=54*300000-1))
+                    self.assertIsNone(build(tf="1"))
+                    bad = frame.copy()
+                    bad.loc[20, "time"] += 300000
+                    self.assertIsNone(build(bad))
+                    bad = deepcopy(g)
+                    bad["neckline"]["slope"] += 1
+                    self.assertIsNone(build(geom=bad))
+                    bad = deepcopy(g)
+                    bad["anchors"][2]["price"] += 1
+                    self.assertIsNone(build(geom=bad))

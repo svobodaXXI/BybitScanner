@@ -133,3 +133,53 @@ def find_head_shoulders(candles, current_index, *, max_span):
     except (TypeError, ValueError, KeyError, ArithmeticError, IndexError):
         return None
     return None
+
+
+def build_head_shoulders_snapshot(signal_id, symbol, timeframe, geometry, candles, *, now_ms):
+    """Use the existing Editor snapshot schema for exact native M5 evidence.
+
+    No live reconstruction, target/stop policy or admission authority. Require
+    the exact geometry of the newly confirmed closed source prefix.
+    """
+    from signal_geometry_snapshot import validate_snapshot
+
+    if (str(timeframe) != "5" or type(now_ms) is not int
+            or not isinstance(signal_id, str) or not signal_id
+            or not isinstance(symbol, str) or not symbol
+            or not isinstance(geometry, dict)):
+        return None
+    try:
+        end = geometry["current_index"]
+        anchors = geometry["anchors"]
+        if (type(end) is not int or not 0 <= end < len(candles)
+                or anchors[-1]["index"] + PIVOT_RIGHT != end):
+            return None
+        # The producer may only freeze the detector's exact, consecutive
+        # anchors on the same closed candles; do not refit a supplied ray.
+        if evaluate_head_shoulders(candles, end, anchors,
+                                   direction=geometry["direction"]) != geometry:
+            return None
+        bars = []
+        for row in candles.iloc[:end + 1].itertuples(index=False):
+            timestamp = int(row.time)
+            if (isinstance(row.time, bool) or timestamp != row.time
+                    or timestamp < 0 or timestamp % 300000
+                    or timestamp + 300000 > now_ms
+                    or (bars and timestamp - bars[-1]["open_time_ms"] != 300000)):
+                return None
+            bars.append(dict(open_time_ms=timestamp, open=float(row.open),
+                             high=float(row.high), low=float(row.low), close=float(row.close)))
+        def source_anchor(point):
+            return dict(bar_open_time_ms=bars[point["index"]]["open_time_ms"],
+                        price=float(point["price"]))
+        points = [source_anchor(p) for p in anchors]
+        boundaries = [dict(boundary_id="head_shoulders_neckline", kind="ray",
+                           anchors=[points[1], points[3]])]
+        boundaries.extend(dict(boundary_id=f"head_shoulders_leg_{i+1}", kind="segment",
+                               anchors=[points[i], points[i+1]]) for i in range(4))
+        payload = dict(schema_version=1, signal_id=signal_id, symbol=symbol,
+                       timeframe="5", bars=bars, boundaries=boundaries)
+        validate_snapshot(payload, candidate_id=signal_id, symbol=symbol, timeframe="5")
+        return payload
+    except (TypeError, ValueError, KeyError, ArithmeticError, IndexError, AttributeError):
+        return None
