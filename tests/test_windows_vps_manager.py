@@ -1299,6 +1299,14 @@ class StartReceiptWindowsTests(unittest.TestCase):
                 "INSTALLED_SHA=" + target + "\n")
         for suffix, code, expected in (
             ("POSTCHECK=VERIFIED_PAPER_READY\n", 0, "success"),
+            ("PAPER_CORE_READINESS=READY\nTELEGRAM_READINESS=NOT_READY\n"
+             "POSTCHECK=VERIFIED_PAPER_CORE_ONLY\n", 0, "degraded"),
+            ("POSTCHECK=VERIFIED_PAPER_CORE_ONLY\n", 0, "unproven"),
+            ("PAPER_CORE_READINESS=READY\nTELEGRAM_READINESS=READY\n"
+             "POSTCHECK=VERIFIED_PAPER_CORE_ONLY\n", 0, "unproven"),
+            ("PAPER_CORE_READINESS=READY\nTELEGRAM_READINESS=NOT_READY\n"
+             "POSTCHECK=VERIFIED_PAPER_CORE_ONLY\nPOSTCHECK=VERIFIED_PAPER_READY\n",
+             0, "unproven"),
             ("POSTCHECK=BLOCKED_PAPER_READINESS\n", 2, "unproven"),
             ("", 0, "unproven"),
             ("POSTCHECK=VERIFIED_EDITOR_ONLY\n", 0, "unproven"),
