@@ -1,6 +1,6 @@
 """Five-anchor H&S geometry primitive (#1640), not a Scanner signal.
 
-The caller supplies one ordered consecutive swing tuple on a closed prefix.
+Find the latest five consecutive swings on a closed prefix, or validate a supplied tuple.
 Reuses existing pivot provenance and anchor-line fitting. Reversal context,
 locality, shoulder similarity, signal publication and execution are separate
 unfinished integration requirements. No order or TAKE authority.
@@ -10,9 +10,10 @@ from math import isfinite
 
 from .triangle_boundaries import PIVOT_RIGHT, local_alternation_pivots
 from .trendline import fit_anchor_trendline
+from .swing_segments import swing_segments
 
 
-def evaluate_head_shoulders(candles, current_index, anchors, *, direction):
+def _evaluate_head_shoulders(candles, current_index, anchors, *, direction, pivots=None):
     """Validate supplied native five-swing geometry; return metrics or None."""
     if direction not in ("SHORT", "LONG") or type(current_index) is not int:
         return None
@@ -41,7 +42,8 @@ def evaluate_head_shoulders(candles, current_index, anchors, *, direction):
                for row in rows):
             return None
         prices = [Fraction(str(float(p["price"]))) for p in anchors]
-        highs, lows = local_alternation_pivots(frame, current_index, include_equal=True)
+        highs, lows = (pivots if pivots is not None else
+                       local_alternation_pivots(frame, current_index, include_equal=True))
         native = {
             side: {p["index"]: Fraction(str(float(p["price"]))) for p in points}
             for side, points in (("high", highs), ("low", lows))
@@ -49,6 +51,12 @@ def evaluate_head_shoulders(candles, current_index, anchors, *, direction):
         if any(native[side].get(i) != price or i in native[
                 "low" if side == "high" else "high"]
                 for i, side, price in zip(indices, sides, prices)):
+            return None
+        # A supplied tuple must be consecutive in one unambiguous segment,
+        # not a selection of otherwise genuine but skipped intermediate swings.
+        if not any([point["index"] for _, point in segment[start:start + 5]] == indices
+                   for segment in swing_segments(highs, lows)
+                   for start in range(len(segment) - 4)):
             return None
         # Exact anchored rational comparisons avoid a rounded neckline making
         # an equal contact look like a breach.
@@ -85,3 +93,43 @@ def evaluate_head_shoulders(candles, current_index, anchors, *, direction):
         }
     except (TypeError, ValueError, KeyError, ArithmeticError, IndexError):
         return None
+
+
+def evaluate_head_shoulders(candles, current_index, anchors, *, direction):
+    """Validate supplied consecutive native anchors against their closed prefix."""
+    return _evaluate_head_shoulders(candles, current_index, anchors, direction=direction)
+
+
+def find_head_shoulders(candles, current_index, *, max_span):
+    """Latest newly confirmed five-swing candidate; no historical rediscovery.
+
+    max_span is supplied by the owning geometry context, not a new pattern
+    threshold. A caller must still establish trend, similarity and delivery
+    policy. This is geometry only; never authorizes a signal or order.
+    """
+    if (type(current_index) is not int or type(max_span) is not int
+            or max_span <= 0 or candles is None
+            or not 0 <= current_index < len(candles)
+            or not {"open", "high", "low", "close"}.issubset(candles.columns)):
+        return None
+    frame = candles.iloc[:current_index + 1]
+    try:
+        # Pivot routine drops missing values; refuse them before index identity
+        # can shift. Full physical OHLC validation remains in the evaluator.
+        if frame[["open", "high", "low", "close"]].isna().any().any():
+            return None
+        pivots = local_alternation_pivots(frame, current_index, include_equal=True)
+        for segment in swing_segments(*pivots):
+            if len(segment) < 5:
+                continue
+            tail = segment[-5:]
+            anchors = [point for _, point in tail]
+            if (anchors[-1]["index"] + PIVOT_RIGHT != current_index
+                    or anchors[-1]["index"] - anchors[0]["index"] > max_span):
+                continue
+            direction = "SHORT" if tail[0][0] == "high" else "LONG"
+            return _evaluate_head_shoulders(frame, current_index, anchors,
+                                            direction=direction, pivots=pivots)
+    except (TypeError, ValueError, KeyError, ArithmeticError, IndexError):
+        return None
+    return None

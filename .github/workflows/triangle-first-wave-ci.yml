@@ -5,6 +5,7 @@ on:
     paths:
       - "pivots.py"
       - "geometry/head_shoulders.py"
+      - "geometry/swing_segments.py"
       - "tests/test_geometry_head_shoulders.py"
       - "tests/test_geometry_universal_wedge_anchor.py"
       - "geometry/pair_metrics.py"

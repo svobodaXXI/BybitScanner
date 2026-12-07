@@ -4,7 +4,8 @@ import unittest
 
 import pandas as pd
 
-from geometry.head_shoulders import evaluate_head_shoulders
+from geometry.head_shoulders import evaluate_head_shoulders, find_head_shoulders
+from geometry.swing_segments import swing_segments
 
 
 def synthetic(direction, slope):
@@ -100,5 +101,30 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                 g = evaluate_head_shoulders(frame, cutoff, anchors, direction=direction)
                 self.assertIsNotNone(g)
                 self.assertAlmostEqual(g["head_height"], height)
+                self.assertEqual(find_head_shoulders(frame, cutoff, max_span=indices[-1]-indices[0]), g)
                 self.assertEqual(g, evaluate_head_shoulders(
                     frame.iloc[:cutoff+1], cutoff, anchors, direction=direction))
+
+
+    def test_find_latest_all_six_and_no_rediscovery(self):
+        for direction in ("SHORT", "LONG"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, anchors = synthetic(direction, slope)
+                    expected = evaluate_head_shoulders(frame, 53, anchors, direction=direction)
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(find_head_shoulders(frame, 53, max_span=40), expected)
+                    self.assertIsNone(find_head_shoulders(frame, 52, max_span=40))
+                    self.assertIsNone(find_head_shoulders(frame, 54, max_span=40))
+                    self.assertIsNone(find_head_shoulders(frame, 53, max_span=39))
+                    frame.loc[54:, ["open", "high", "low", "close"]] = float("nan")
+                    self.assertEqual(find_head_shoulders(frame, 53, max_span=40), expected)
+
+    def test_shared_segmentation_same_side_and_ambiguous_bar(self):
+        def p(i, price, side):
+            return dict(index=i, price=price, type=side)
+        highs = [p(3, 110, "high"), p(7, 111, "high"),
+                 p(15, 120, "high"), p(20, 118, "high"), p(30, 115, "high")]
+        lows = [p(11, 100, "low"), p(20, 99, "low"), p(25, 101, "low")]
+        self.assertEqual([[p["index"] for _, p in seg]
+                          for seg in swing_segments(highs, lows)], [[7, 11, 15], [25, 30]])
