@@ -2583,6 +2583,10 @@ class PatternFlowObserver:
 
     def _certify_closed_window(self, candidates, closed, selected_box) -> int:
         """Existing bounded legacy certification; no independent REST loop."""
+        if (self._native_monitor_selector is not None
+                and self._last_recent_request_ms is not None
+                and self._clock() - self._last_recent_request_ms < 8_000):
+            return 0  # Do not consume a host attempt before its shared slot is due.
         list_contexts = getattr(
             self._hub, "list_flow_contexts", self._hub.list_contexts,
         )
@@ -2750,9 +2754,26 @@ class PatternFlowObserver:
         return 0
 
     def _run(self) -> None:
-        while not self._stop.wait(8):
+        delay = 8.0
+        while not self._stop.wait(delay):
+            started = time.monotonic()
+            delay = 8.0
             try:
                 self.once(include_recent=True)
+                if self._native_monitor_selector is not None:
+                    elapsed = time.monotonic() - started
+                    if 0 <= elapsed < 8.0:
+                        # Keep the original nominal pass cadence, not eight
+                        # seconds PLUS work. The shared REST slot may be later.
+                        delay = 8.0 - elapsed
+                        if self._last_recent_request_ms is not None:
+                            age = self._clock() - self._last_recent_request_ms
+                            if age < 0:
+                                delay = 8.0
+                            else:
+                                delay = max(delay, (8_000 - age) / 1000)
+                    # An overrun or failed pass retains the full idle delay;
+                    # never accumulate missed turns or run a catch-up burst.
             except Exception as error:
                 LOGGER.warning(
                     "Pattern flow observer skipped: %s", type(error).__name__,

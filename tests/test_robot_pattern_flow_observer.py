@@ -68,6 +68,42 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
+        clock = [180_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: ()), _REST({}, {}, {}),
+            "unused", clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        delays = []
+        def wait(delay):
+            delays.append(delay)
+            return len(delays) == 3
+        def work(*, include_recent):
+            self.assertTrue(include_recent)
+            if len(delays) == 1:
+                observer._last_recent_request_ms = 181_000
+                clock[0] = 183_000
+            else:
+                observer._last_recent_request_ms = 189_000
+                clock[0] = 198_000
+        try:
+            with patch.object(observer._stop, "wait", side_effect=wait), patch.object(
+                    observer, "once", side_effect=work), patch(
+                    "terminal.market_data.pattern_flow_observer.time.monotonic",
+                    side_effect=(0, 3, 9, 18)):
+                observer._run()
+            self.assertEqual(delays, [8.0, 6.0, 8.0])
+            # An independently called legacy pass also obeys the shared
+            # request interval in pool mode, before even reading contexts.
+            clock[0] = 196_999
+            with patch.object(observer._hub, "list_contexts", side_effect=AssertionError):
+                self.assertEqual(observer._certify_closed_window((), 180_000, None), 0)
+            self.assertEqual(observer._attempted, set())
+            self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
     def test_selected_native_pool_warms_independently_and_serves_ready_peer(self):
         self._selected_native_pool_ready_peer(competing_flat=False)
 
