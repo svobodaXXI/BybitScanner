@@ -217,6 +217,11 @@ def test_bounded_cycle_ignores_unsigned_and_replayed_requests(durable_context):
 def test_fixed_github_transport_no_redirect_or_dynamic_endpoint(context):
     from tools.github_diagnostic_transport import (
         GitHubDiagnosticTransport, REQUEST_MARKER, RESPONSE_MARKER, ISSUE_URL)
+    from tools.github_status_reporter import ISSUE_URL as STATUS_URL
+    from tools.github_diagnostic_issuer import ISSUE_URL as ISSUER_URL
+    assert ISSUE_URL == ISSUER_URL == "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1653/comments"
+    assert STATUS_URL == "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"
+    assert STATUS_URL != ISSUE_URL
     _, wire, kw, _, _, _, _, _ = context
     signed = protocol.process_request(wire, **kw)
     calls = []
@@ -381,6 +386,7 @@ def test_issuer_accepts_opaque_actions_credentials(monkeypatch, token):
     class Opener:
         def open(self, request, timeout):
             assert request.get_header("Authorization") == "Bearer " + token
+            assert request.full_url == "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1653/comments"
             calls.append(True)
             return Response()
     monkeypatch.setattr(module, "build_opener", lambda *args: Opener())
@@ -604,6 +610,7 @@ def test_read_pin_status_is_read_only(tmp_path, context, case, expected):
     ("update", "VERIFIED_EDITOR_ONLY"),
     ("start", "VERIFIED_PAPER_READY"),
     ("update-and-start", "VERIFIED_PAPER_READY"),
+    ("update-and-start", "VERIFIED_PAPER_CORE_ONLY"),
     ("start", "BLOCKED"),
     ("start", "NOT_APPLICABLE"),  # legacy journal receipt, not readiness
 ])
@@ -681,6 +688,10 @@ def test_owner_status_rejects_invalid_request_before_reservation(context, change
     ("start", "FINISHED_OK", "VERIFIED_EDITOR_ONLY"),
     ("start", "RUNNING", "VERIFIED_PAPER_READY"),
     ("update-and-start", "FAILED", "VERIFIED_PAPER_READY"),
+    ("update", "FINISHED_OK", "VERIFIED_PAPER_CORE_ONLY"),
+    ("stop", "FINISHED_OK", "VERIFIED_PAPER_CORE_ONLY"),
+    ("update-and-start", "RUNNING", "VERIFIED_PAPER_CORE_ONLY"),
+    ("update-and-start", "FAILED", "VERIFIED_PAPER_CORE_ONLY"),
 ])
 def test_signed_start_postcheck_cannot_escape_action_and_lifecycle(action, state, postcheck):
     identity = dict(owner_request_id="c" * 32, owner_action=action, target_sha="d" * 40)

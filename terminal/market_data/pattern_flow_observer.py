@@ -725,6 +725,21 @@ class PatternFlowObserver:
         by_id = {record.candidate_id: record for record in candidates
                  if record.status == "APPROVED"}
         selected = {}
+        # OPEN Wedge management normally uses its protected full context.
+        # If absent, preserve the legacy passive source opportunity ahead of
+        # new entries. This never grants a native entry receipt.
+        open_hosts = tuple(r for r in candidates if _open_wedge_flow_scope(r))
+        if open_hosts:
+            protected = {context.symbol for context in self._hub.list_contexts()}
+            last = self._last_management_attempt
+            missing = sorted(
+                (r for r in open_hosts if r.symbol.value not in protected),
+                key=lambda r: (last is not None and r.candidate_id <= last,
+                               r.candidate_id),
+            )
+            if missing:
+                record = missing[0]
+                selected[record.symbol.value] = record, False
         for identity in ids:
             if len(selected) >= capacity:
                 break
@@ -762,6 +777,8 @@ class PatternFlowObserver:
                 # Record ownership before promotion so a failed ACK/read is
                 # still released when the candidate leaves the selected cohort.
                 self._native_pool[symbol] = identity, context, None
+                if _open_wedge_flow_scope(record):
+                    continue  # Existing closed-M1 management path only.
                 lease = (self._resolve_selected_box(record, context) if box
                          else self._observe_selected_boundary(record, context))
                 if lease is None:

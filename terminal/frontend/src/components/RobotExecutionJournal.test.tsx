@@ -27,6 +27,39 @@ describe("read-only execution facts under the Robot chart", () => {
     rerender(<RobotExecutionJournal selectedTradeId={null} markers={null} />);
     expect(screen.getByText("Выберите открытую позицию робота.")).toBeInTheDocument();
   });
+  it("keeps unavailable execution evidence visible beside geometry observations", () => {
+    const at = Date.UTC(2026, 10, 9, 12);
+    const boundary = { boundary_id: "control", kind: "ray" as const, anchors: [
+      { bar_open_time_ms: at - 600000, price: 99 },
+      { bar_open_time_ms: at - 300000, price: 100 },
+    ] };
+    const revisions = [{
+      revision: 1, event_time_ms: at, source_trade_id: "robot-btc",
+      reason: "CONTROL_CONTACT" as const, previous_extreme: "100", trigger_price: "101",
+      previous_boundary: boundary, current_boundary: boundary,
+    }];
+    const { rerender } = render(<RobotExecutionJournal selectedTradeId="robot-btc" markers={null} revisions={revisions} />);
+    expect(screen.getByText("Данные исполнений недоступны.")).toBeInTheDocument();
+    expect(screen.getByText(/Паттерн перестроен/)).toBeInTheDocument();
+    rerender(<RobotExecutionJournal selectedTradeId="robot-btc" markers={[]} revisions={revisions} />);
+    expect(screen.getByText("Подтверждённых исполнений пока нет.")).toBeInTheDocument();
+    expect(screen.queryByText("Данные исполнений недоступны.")).toBeNull();
+    rerender(<RobotExecutionJournal selectedTradeId={null} markers={null} revisions={revisions} />);
+    expect(screen.queryByText(/Паттерн перестроен/)).toBeNull();
+  });
+
+  it("discloses truncation of available events without claiming full chronology", () => {
+    const at = Date.UTC(2026, 10, 9, 12);
+    const markers = Array.from({ length: 17 }, (_, i) => ({
+      time_ms: at + i * 1000, price: String(100 + i), side: "Buy" as const, filled: true,
+    }));
+    const { container } = render(<RobotExecutionJournal selectedTradeId="robot-btc" markers={markers} />);
+    expect(screen.getByText("Показаны последние 16 из 17 доступных событий.")).toBeInTheDocument();
+    expect(container.querySelectorAll("time")).toHaveLength(16);
+    expect(screen.queryByText("Buy исполнено · 100 USDT")).toBeNull();
+    expect(screen.getByText("Buy исполнено · 116 USDT")).toBeInTheDocument();
+  });
+
   it("rejects malformed execution timestamps and prices without creating journal events", () => {
     const at = Date.UTC(2026, 10, 9, 12);
     const { container } = render(<RobotExecutionJournal selectedTradeId="robot-btc" markers={[
@@ -38,6 +71,7 @@ describe("read-only execution facts under the Robot chart", () => {
     expect(container.querySelectorAll("time")).toHaveLength(1);
     expect(screen.getByText("Sell исполнено · 101 USDT")).toBeInTheDocument();
     expect(screen.queryByText(/Infinity|-5 USDT/)).toBeNull();
+    expect(screen.getByText("Часть данных исполнений не подтверждена.")).toBeInTheDocument();
   });
 
 

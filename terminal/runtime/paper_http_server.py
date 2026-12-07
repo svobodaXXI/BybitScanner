@@ -5700,6 +5700,39 @@ def _route_console_text_to_log_queue() -> None:
     sys.stderr = _QueuedConsoleText("console.stderr", logging.WARNING)
 
 
+def _paper_flow_hub(instruments, *, enabled: bool):
+    # The smallest already tested concurrent native pool. This is a source
+    # capacity, not a reservation or exposure limit. Capture-only stays at one.
+    return MarketDataHub(
+        instruments, create_symbol_context,
+        connection_factory=create_bybit_websocket_connection,
+        flow_only_capacity=2 if enabled else 1,
+    )
+
+
+def _paper_flow_observer(hub, database_path, *, enabled: bool,
+                         wedge_capture: bool, box_capture: bool):
+    from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+    if not (enabled or wedge_capture or box_capture):
+        return None
+    observer = PatternFlowObserver(
+        hub, create_bybit_rest_session(), database_path,
+        wedge_capture_path=(database_path.with_suffix(".wedge-pre-breakout.json")
+                            if wedge_capture else None),
+        box_capture_path=(database_path.with_suffix(".box-l2-passive.json")
+                          if box_capture else None),
+        capture_only=not enabled,
+    )
+    if enabled:
+        from terminal.application.robot_portfolio import read_native_monitor_selection
+        # One fresh query-only capital snapshot per observer pass, not per
+        # lease. No unproven ETA or score is passed as near-entry evidence.
+        observer.bind_native_monitor_selection(
+            lambda candidates: read_native_monitor_selection(database_path, candidates),
+        )
+    return observer
+
+
 def main() -> None:
     _install_console_log_queue(
         os.environ.get("BYBITSCANNER_LOG_LEVEL", "INFO").upper(),
@@ -5721,11 +5754,11 @@ def main() -> None:
         instruments = InstrumentRegistry(rest_session)
         instruments.refresh()
         instrument_snapshot = instruments.get("ONGUSDT")
-        hub = MarketDataHub(
-            instruments,
-            create_symbol_context,
-            connection_factory=create_bybit_websocket_connection,
+        from terminal.market_data.pattern_flow_observer import (
+            pattern_flow_enabled, impulse_early_paper_enabled,
         )
+        robot_pattern_flow_enabled = pattern_flow_enabled()
+        hub = _paper_flow_hub(instruments, enabled=robot_pattern_flow_enabled)
         initial_market = hub.subscribe("ONGUSDT")
         hub.start()
         book_provider = LiveOrderBookProvider(
@@ -5734,9 +5767,6 @@ def main() -> None:
             hub=hub,
         )
         # Independent opt-ins: passive source alone does NOT enable new entries.
-        from terminal.market_data.pattern_flow_observer import (
-            PatternFlowObserver, pattern_flow_enabled, impulse_early_paper_enabled,
-        )
         runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
             database_path,
             book_provider=book_provider,
@@ -5797,33 +5827,18 @@ def main() -> None:
         # DEFAULT OFF: even passive flow evidence can DEFER a real entry.
         # It must never alter PAPER decisions without an independent,
         # owner-approved activation. OFF creates no session/thread/DB reads.
-        pattern_flow_observer = None
-        robot_pattern_flow_enabled = pattern_flow_enabled()
-        wedge_capture_enabled = os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1"
-        box_passive_capture_enabled = (
-            os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1"
+        pattern_flow_observer = _paper_flow_observer(
+            hub, database_path, enabled=robot_pattern_flow_enabled,
+            wedge_capture=os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1",
+            box_capture=os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1",
         )
-        if robot_pattern_flow_enabled or wedge_capture_enabled or box_passive_capture_enabled:
-            pattern_flow_observer = PatternFlowObserver(
-                hub, create_bybit_rest_session(), database_path,
-                wedge_capture_path=(
-                    database_path.with_suffix(".wedge-pre-breakout.json")
-                    if wedge_capture_enabled else None
-                ),
-                box_capture_path=(
-                    database_path.with_suffix(".box-l2-passive.json")
-                    if box_passive_capture_enabled else None
-                ),
-                capture_only=not robot_pattern_flow_enabled,
-            )
-            if robot_pattern_flow_enabled:
-                # Only the existing owner-approved Robot-flow gate may bind
-                # advisory source evidence into live PAPER decisions.
-                runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
-                    pattern_flow_observer.get,
-                    box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
-                    box_impulse_observer=pattern_flow_observer,
-                ))
+        if robot_pattern_flow_enabled:
+            # The existing PAPER gate and canonical owner binding are unchanged.
+            runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
+                pattern_flow_observer.get,
+                box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
+                box_impulse_observer=pattern_flow_observer,
+            ))
         # One canonical Robot-start request also binds optional PRIVATE Box
         # inspection; no extra owner RPC, capture, subscription or public API.
         from terminal.market_data.private_box_host_evidence import PrivateBoxCapture

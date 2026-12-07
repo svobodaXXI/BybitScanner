@@ -23,6 +23,66 @@ from tests.test_terminal_paper_runtime import (
 )
 
 
+
+def _assert_two_r_unprofitable_depth_does_not_dispatch(case, direction, book, dispatch):
+    """Actual isolated owner, not a mock of the MARKET fill or protection."""
+    from dataclasses import replace
+    from terminal.domain.models import Price, Quantity
+    from terminal.market_data.models import PriceLevel
+
+    trade = case.runtime.store.get_robot_trade(case.trade_id)
+    position = case.runtime.store.get_position_projection(case.key)
+    protection = case.runtime.store.get_protection_projection(case.key)
+    instrument = case.runtime._instrument_provider(case.symbol.value)
+    before = case.runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    case.assertEqual(len(before), 1)
+    partial = (position.quantity.value * Decimal("0.25") / instrument.quantity_step
+               ).to_integral_value(rounding="ROUND_FLOOR") * instrument.quantity_step
+    case.assertGreater(partial, Decimal(0))
+    long = direction == "LONG"
+    best = (book.bids if long else book.asks)[0].price.value
+    loss_level = protection.stop_loss + (instrument.tick_size if long else -instrument.tick_size)
+    sign = Decimal(1) if long else Decimal(-1)
+    case.assertGreaterEqual(sign * (best - trade.average_entry),
+                            2 * abs(trade.average_entry - trade.stop_price))
+    case.assertGreater(sign * (loss_level - protection.stop_loss), Decimal(0))
+    tiny = partial / 10
+    levels = (PriceLevel(Price(best), Quantity(tiny)),
+              PriceLevel(Price(loss_level), Quantity(partial)))
+    thin = replace(book, **({"bids": levels} if long else {"asks": levels}),
+                   available_depth=len(levels))
+    expected_vwap = (best * tiny + loss_level * (partial - tiny)) / partial
+    case.assertLess(sign * (expected_vwap - trade.average_entry), Decimal(0))
+
+    insufficient = replace(book, **({"bids": levels[:1]} if long else {"asks": levels[:1]}),
+                           available_depth=1)
+    result = dispatch(insufficient)
+    case.assertEqual(result.status, CommandResultStatus.BLOCKED)
+    case.assertEqual(result.reason_code, "be_two_r_unproven")
+    case.assertEqual(case.runtime.store.load_executions_for_symbol(case.account, case.symbol), before)
+    case.assertNotIn("wedge_be_partial_intent",
+                     case.runtime.store.get_robot_candidate(case.candidate_id).robot_state["execution"])
+    case.assertEqual(case.runtime.store.get_position_projection(case.key), position)
+    case.assertEqual(case.runtime.store.get_protection_projection(case.key), protection)
+
+    result = dispatch(thin)
+    after = case.runtime.store.load_executions_for_symbol(case.account, case.symbol)
+    actual = case.runtime.store.get_robot_candidate(case.candidate_id).robot_state["execution"]
+    net = None
+    if len(after) == len(before) + 1:
+        fill = after[-1]
+        net = (sign * (fill.price.value - trade.average_entry) * fill.quantity.value
+               - before[0].fee * fill.quantity.value / position.quantity.value - fill.fee)
+    case.assertEqual(
+        (result.status, len(after), "wedge_be_partial_intent" in actual),
+        (CommandResultStatus.BLOCKED, len(before), False),
+        f"{direction}: same-book unprofitable partial, expected VWAP={expected_vwap}, "
+        f"actual partial net={net}, reason={result.reason_code}",
+    )
+    case.assertEqual(case.runtime.store.get_position_projection(case.key), position)
+    case.assertEqual(case.runtime.store.get_protection_projection(case.key), protection)
+
+
 def _assert_synthetic_catapult_preview_then_explicit_owner_close(case, direction):
     """Research preview is inert; separate simulated operator closes via native PAPER.
 
@@ -380,6 +440,16 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
     _assert_historical_autonomous_exit_keys(
         case, (previous[1].dedup_key,) if unknown else (previous[1].dedup_key, *new_keys),
     )
+    if sufficient:
+        from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+        snapshot = load_paper_source_snapshot(case.db.resolve(), include_wedge_evidence=True)
+        proof = snapshot.robot_be_stops[previous[1].dedup_key]
+        case.assertEqual(proof, {
+            "kind": "NO_CHANGE",
+            "partial_execution_id": previous[1].dedup_key.exec_id.value,
+            "occurred_at_ms": record.robot_state["execution"]["wedge_be_stop_sufficient"]["observed_at_ms"],
+            "stop_price": str(protection.stop_loss),
+        })
 
 
 def _assert_partial_then_close_all(case, direction, *, book, split=False):
@@ -980,6 +1050,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         fills = self.runtime.store.load_executions_for_symbol(self.account, self.symbol)
         self.assertEqual(len(fills), before + 2)
         snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        self.assertEqual(snapshot.robot_partial_reasons[fills[1].dedup_key], "IMPULSE_FADE")
         proof = snapshot.robot_be_stops[fills[1].dedup_key]
         self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
         self.assertEqual(Decimal(proof["previous_stop"]), self.fixture_stop)
@@ -1156,6 +1227,167 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
 
     def test_synthetic_full_exit_preview_then_explicit_paper_owner_close_long(self):
         _assert_synthetic_catapult_preview_then_explicit_owner_close(self, "LONG")
+
+    def _open_peer_for_obligation_test(self):
+        peer = Symbol("ETHUSDT")
+        peer_id = "wedge-be-peer"
+        peer_trade = "robot-trade-wedge-be-peer"
+        _open_robot_position_with_confirmed_protection(
+            self.runtime, symbol=peer.value,
+            entry_price=Decimal("64250.5"), stop_price=self.fixture_stop,
+            take_price=self.fixture_take, trade_id=peer_trade, candidate_id=peer_id,
+        )
+        record = self.runtime.store.get_robot_candidate(peer_id)
+        fills = self.runtime.store.load_executions_for_symbol(self.account, peer)
+        self.assertEqual(len(fills), 1)
+        self.runtime.store.save_robot_candidate_state(
+            peer_id, status="OPEN",
+            robot_state={"phase": "OPEN", "direction": "LONG",
+                         "execution": {"limit_order_id": fills[0].order_id.value}},
+            expected_revision=record.state_revision,
+            updated_at_ms=int(time.time() * 1000),
+        )
+        return peer, peer_trade
+
+    def _latch_peer_stop_without_depth(self, peer, peer_trade):
+        from dataclasses import replace
+        from terminal.domain.models import Quantity
+        key = PositionKey(self.account, Category.LINEAR, peer, 0)
+        position = self.runtime.store.get_position_projection(key)
+        book = _crossing_book(peer.value, bid="63999.5", ask="64000")
+        thin = replace(book, bids=(replace(book.bids[0],
+                       quantity=Quantity(position.quantity.value / 10)),))
+        result = self.runtime.evaluate_robot_protection_crossing(
+            peer.value, thin, event_id="peer-stop-no-depth",
+            received_at_ms=thin.received_at_ms,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.status, "DISPATCHING")
+        self.assertEqual(result.trade_id, peer_trade)
+        self.assertEqual(self.runtime.store.get_position_projection(key), position)
+        self.assertEqual(
+            self.runtime.store.get_robot_runtime_state(self.account).recovery_status, "READY")
+        return result
+
+    def _assert_peer_stop_preserved_and_resumes(self, peer, obligation):
+        self.assertEqual(
+            self.runtime.store.get_paper_protection_obligation_for_trade(obligation.trade_id),
+            obligation,
+        )
+        book = _crossing_book(peer.value, bid="63999.5", ask="64000")
+        result = self.runtime.evaluate_robot_protection_crossing(
+            peer.value, book, event_id="peer-stop-retry",
+            received_at_ms=book.received_at_ms,
+        )
+        self.assertEqual(result.status, "RESOLVED")
+        self.assertEqual(result.obligation_id, obligation.obligation_id)
+        self.assertEqual(result.exec_id, obligation.exec_id)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, peer)), 2)
+
+    def test_peer_pending_stop_does_not_block_independent_partial(self):
+        peer, peer_trade = self._open_peer_for_obligation_test()
+        obligation = self._latch_peer_stop_without_depth(peer, peer_trade)
+        before = self.runtime.store.get_position_projection(self.key)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        result = self.run_partial(
+            book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"))
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        after = self.runtime.store.get_position_projection(self.key)
+        self.assertLess(after.quantity.value, before.quantity.value)
+        self.assertGreater(after.quantity.value, Decimal(0))
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protection)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(
+            self.account, self.symbol)), 2)
+        self._assert_peer_stop_preserved_and_resumes(peer, obligation)
+
+    def test_peer_pending_stop_does_not_block_independent_be_amendment(self):
+        peer, peer_trade = self._open_peer_for_obligation_test()
+        self.assertEqual(self.run_partial(
+            book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5")
+        ).status, CommandResultStatus.COMPLETED)
+        obligation = self._latch_peer_stop_without_depth(peer, peer_trade)
+        position = self.runtime.store.get_position_projection(self.key)
+        before = self.runtime.store.get_protection_projection(self.key)
+        result = self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id,
+            book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+            worst_case_slippage_ticks=2,
+        )
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        after = self.runtime.store.get_protection_projection(self.key)
+        self.assertGreater(after.stop_loss, before.stop_loss)
+        self.assertEqual(after.take_profit, before.take_profit)
+        self.assertEqual(self.runtime.store.get_position_projection(self.key), position)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(
+            self.account, self.symbol)), 2)
+        self._assert_peer_stop_preserved_and_resumes(peer, obligation)
+
+    def test_own_pending_stop_still_blocks_partial(self):
+        obligation = self._latch_peer_stop_without_depth(self.symbol, self.trade_id)
+        position = self.runtime.store.get_position_projection(self.key)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        with self.assertRaisesRegex(RuntimeError, "BE active LIMIT, obligation or unresolved command"):
+            self.run_partial(book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"))
+        self.assertEqual(self.runtime.store.get_position_projection(self.key), position)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protection)
+        self.assertNotIn("wedge_be_partial_intent",
+                         self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"])
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+        self._assert_peer_stop_preserved_and_resumes(self.symbol, obligation)
+
+    def test_own_pending_stop_still_blocks_be_amendment(self):
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        obligation = self._latch_peer_stop_without_depth(self.symbol, self.trade_id)
+        position = self.runtime.store.get_position_projection(self.key)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        with self.assertRaisesRegex(RuntimeError, "BE remainder or live protection unproven"):
+            self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id,
+                book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                worst_case_slippage_ticks=2,
+            )
+        self.assertEqual(self.runtime.store.get_position_projection(self.key), position)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protection)
+        self.assertNotIn("wedge_be_stop_intent",
+                         self.runtime.store.get_robot_candidate(self.candidate_id).robot_state["execution"])
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, self.symbol)), 2)
+        self.assertEqual(self.runtime.store.get_paper_protection_obligation_for_trade(self.trade_id),
+                         obligation)
+        book = _crossing_book(self.symbol.value, bid="63999.5", ask="64000")
+        result = self.runtime.evaluate_robot_protection_crossing(
+            self.symbol.value, book, event_id="own-stop-retry",
+            received_at_ms=book.received_at_ms,
+        )
+        self.assertEqual(result.status, "RESOLVED")
+        self.assertEqual(result.exec_id, obligation.exec_id)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, self.symbol)), 3)
+
+    def test_global_required_still_blocks_both_be_actions(self):
+        _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="RECONCILIATION_REQUIRED")
+        before = self.runtime.store.get_robot_candidate(self.candidate_id)
+        with self.assertRaisesRegex(RuntimeError, "BE Robot not READY"):
+            self.run_partial()
+        self.assertEqual(self.runtime.store.get_robot_candidate(self.candidate_id), before)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+        _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="RECONCILIATION_REQUIRED")
+        before = self.runtime.store.get_robot_candidate(self.candidate_id)
+        protection = self.runtime.store.get_protection_projection(self.key)
+        with self.assertRaisesRegex(RuntimeError, "BE STOP mutation requires READY PAPER Robot"):
+            self.runtime._robot_wedge_be_reconcile_partial(
+                self.candidate_id,
+                book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+                worst_case_slippage_ticks=2,
+            )
+        self.assertEqual(self.runtime.store.get_robot_candidate(self.candidate_id), before)
+        self.assertEqual(self.runtime.store.get_protection_projection(self.key), protection)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, self.symbol)), 2)
+
+    def test_two_r_long_unprofitable_depth_blocks_before_intent(self):
+        _assert_two_r_unprofitable_depth_does_not_dispatch(
+            self, "LONG", self.book, lambda book: self.run_partial(book=book),
+        )
 
     def test_exact_reduce_only_partial_preserves_stop_take_and_trade(self):
         initial = len(self.runtime.store.load_executions())
@@ -1389,6 +1621,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(len(fills), before + 2)
         from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
         snapshot = load_paper_source_snapshot(self.db.resolve(), include_wedge_evidence=True)
+        self.assertEqual(snapshot.robot_partial_reasons[fills[1].dedup_key], "PLUS_TWO_R")
         proof = snapshot.robot_be_stops[fills[1].dedup_key]
         self.assertEqual(proof["partial_execution_id"], fills[1].dedup_key.exec_id.value)
         self.assertEqual(Decimal(proof["stop_price"]), protection.stop_loss)
@@ -2045,6 +2278,11 @@ class RobotBeShortOwnerPaperTests(unittest.TestCase):
                 self.account, self.symbol,
             )),
             before + 2,
+        )
+
+    def test_two_r_short_unprofitable_depth_blocks_before_intent(self):
+        _assert_two_r_unprofitable_depth_does_not_dispatch(
+            self, "SHORT", self._book(), lambda book: self._partial(book=book),
         )
 
     def test_short_retraced_quote_does_not_latch_or_execute(self):

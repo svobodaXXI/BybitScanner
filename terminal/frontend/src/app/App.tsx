@@ -24,6 +24,7 @@ import {
   matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming,
   type WorkspaceSemanticFailure,
   matchesColdLaunchSnapshot, coldLaunchTimingText, type ColdLaunchTiming,
+  LOGIN_TIMING_KEY, recentLoginTimingText,
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
 import { parseSignalWorkspaceLink, type SignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
@@ -340,7 +341,13 @@ export function App() {
     if (!launchLink || launchLink.mode === "EDITOR") return null;
     const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
     const bootAt = performance.now();
+    let recentLogin: string | null = null;
+    try {
+      if (navigation?.type === "navigate")
+        recentLogin = recentLoginTimingText(sessionStorage.getItem(LOGIN_TIMING_KEY), performance.timeOrigin);
+    } catch { /* Optional diagnostics must not block launch. */ }
     return {
+      recentLogin,
       symbol: launchLink.symbol, interval: BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe],
       mode: launchLink.mode,
       bootAt,
@@ -349,6 +356,9 @@ export function App() {
       activation: "pending",
     };
   });
+  useEffect(() => {
+    try { sessionStorage.removeItem(LOGIN_TIMING_KEY); } catch { /* Optional diagnostics. */ }
+  }, []);
   const coldTiming = useRef(coldLaunch);
   const [coldOutput, setColdOutput] = useState<string | null>(() => coldLaunch ? coldLaunchTimingText(coldLaunch) : null);
   const [positionSide, setPositionSide] = useState<"Long" | "Short" | "Flat">("Flat");

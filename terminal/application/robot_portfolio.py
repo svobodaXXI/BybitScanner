@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
+from pathlib import Path
 from typing import Iterable
 
 from terminal.domain.models import Category, PositionKey, TradingAccountId
@@ -163,8 +164,14 @@ def entry_capital_available(store, account, *, candidate_id, expected_revision):
     facts = collect_portfolio_facts(store, account, auto_decisions=(),
         robot_candidates=store.load_robot_candidates_for_portfolio(
             account, plan_only_status="BOX_PLAN_ONLY"))
+    return _entry_capital_from_facts(record, facts)
+
+
+def _entry_capital_from_facts(record, facts):
+    """Same monetary/ownership predicate for execution and source selection."""
     if not paper_open_exposure_ready(facts):
         return False
+    candidate_id = record.candidate_id
     reservations = facts["reservations"]
     own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
     if own:
@@ -195,6 +202,100 @@ def paper_open_exposure_ready(facts):
         return _number(value) <= Decimal(CAP_RO * RO_USDT)
     except (ValueError, ArithmeticError):
         return False
+
+
+
+def select_native_monitor_candidates(
+    records: Iterable[RobotCandidateRecord], facts: dict, *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """Order currently eligible source hosts, not orders or capital reservations.
+
+    The caller supplies one consistent authoritative PAPER portfolio snapshot
+    (not stored audit facts or a cross-transaction cache). Near-entry identities
+    are independently proven by the native source owner for this exact
+    candidate/revision/digest; stale or absent evidence cannot change priority.
+    Return the ordered cohort, not a transport quota: the observer applies its
+    own existing native scope and measured subscription capacity. At the exact
+    exposure cap staging is still permitted by the canonical contract; the
+    atomic fill gate alone decides the post-fill ceiling.
+    """
+    if not paper_open_exposure_ready(facts):
+        return ()
+    views = {}
+    for view in (*facts.get("robot_ideas", ()), *facts.get("targeting_ideas", ())):
+        key = view["candidate_id"]
+        if key in views:
+            return ()  # inconsistent snapshot
+        views[key] = view
+    priority = set(near_entry)
+    eligible = []
+    for record in records:
+        if record.trading_account_id.value != "paper" or record.status != "APPROVED":
+            continue
+        view = views.get(record.candidate_id)
+        if (view is None or view["symbol"] != record.symbol.value
+                or view["status"] != record.status
+                or view["revision"] != record.state_revision):
+            continue
+        if not _entry_capital_from_facts(record, facts):
+            continue
+        identity = (record.candidate_id, record.state_revision, record.snapshot_sha256)
+        eligible.append((identity not in priority, record.approved_at_ms,
+                         record.candidate_id))
+    # No raw pattern score or speculative time-to-entry is comparable yet.
+    return tuple(candidate_id for _, _, candidate_id in sorted(eligible))
+
+
+
+def read_native_monitor_selection(
+    database_path: Path, records: Iterable[RobotCandidateRecord], *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """One off-owner query-only snapshot per cohort, never one per lease.
+
+    Match the observer's records against the durable snapshot before applying
+    the existing physical-capital proof. The result is a scheduling hint;
+    execution still rechecks the owner transaction and fresh native receipt.
+    No cache, schema initialization, write lock or runtime mutation.
+    """
+    requested = tuple(record for record in records
+                      if record.trading_account_id.value == "paper"
+                      and record.status == "APPROVED")
+    if not requested:
+        return ()
+    account = TradingAccountId("paper")
+    path = Path(database_path)
+    try:
+        connection = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True,
+            timeout=1, isolation_level=None,
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            store = SQLiteStore(connection, path, 1000)
+            with store.read_snapshot():
+                runtime = store.get_robot_runtime_state(account)
+                if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                        or runtime.recovery_status != "READY"):
+                    return ()
+                current = {record.candidate_id: record for record in
+                           store.load_robot_candidates_by_status(account, ("APPROVED",))}
+                matching = tuple(record for record in requested
+                                 if current.get(record.candidate_id) == record)
+                if not matching:
+                    return ()
+                facts = collect_portfolio_facts(
+                    store, account, auto_decisions=(),
+                    robot_candidates=store.load_robot_candidates_for_portfolio(
+                        account, plan_only_status="BOX_PLAN_ONLY"))
+                return select_native_monitor_candidates(
+                    matching, facts, near_entry=near_entry)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, PersistenceError, ValueError, TypeError, KeyError):
+        return ()
 
 
 def collect_portfolio_facts(

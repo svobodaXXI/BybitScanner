@@ -78,25 +78,115 @@ def _editor_backend_ready(target: str, database_identity: str) -> bool:
         return False
 
 
-def _editor_telegram_ready(database_identity: str) -> bool:
+def _editor_telegram_status(database_identity: str) -> str:
+    """Distinguish a known same-DB non-ready worker from unknown identity.
+
+    This is a health observation, not process ownership or delivery proof.
+    A transport failure must not be reported as a successful Telegram check.
+    """
     from tools.runtime_intent import http_get
 
     try:
         response = http_get("http://127.0.0.1:8766/health", 3)
-        if response.status != 200:
-            return False
         body = response.json()
-        return (isinstance(body, dict)
-                and body.get("component") == "telegram_monitoring"
-                and body.get("status") == "ready"
-                and body.get("database_identity") == database_identity)
+        if (not isinstance(body, dict)
+                or body.get("component") != "telegram_monitoring"
+                or not isinstance(database_identity, str)
+                or not database_identity
+                or body.get("database_identity") != database_identity):
+            return "UNPROVEN"
+        if response.status == 200 and body.get("status") == "ready":
+            return "READY"
+        if response.status == 503 and body.get("status") == "not_ready":
+            return "NOT_READY"
     except Exception:
-        return False
+        pass
+    return "UNPROVEN"
+
+
+def _editor_telegram_ready(database_identity: str) -> bool:
+    return _editor_telegram_status(database_identity) == "READY"
 
 
 def _editor_runtime_ready(target: str, database_identity: str) -> bool:
     return (_editor_backend_ready(target, database_identity)
             and _editor_telegram_ready(database_identity))
+
+
+def _telegram_degraded_owner(root: Path, database_identity: str) -> bool:
+    """Prove the installed, single local worker even when its polling is down.
+
+    Only an exact same-DB 503 qualifies. An absent, foreign, malformed,
+    ambiguous or unreachable worker is not an independently proven owner.
+    No start/restart or external API call is performed here.
+    """
+    from tools.vps_release_resume import UNIT_DIR, _verify_reviewed_dropins
+
+    unit = "bybitscanner-telegram.service"
+
+    def state() -> dict:
+        reply = subprocess.run(
+            ["systemctl", "show", unit, "--no-pager",
+             "--property=LoadState,ActiveState,SubState,MainPID,FragmentPath,DropInPaths,InvocationID"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if reply.returncode != 0:
+            raise ValueError("telegram_systemd_unproven")
+        fields = {}
+        for line in reply.stdout.splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key in fields:
+                raise ValueError("telegram_systemd_ambiguous")
+            fields[key] = value
+        return fields
+
+    try:
+        before = state()
+        pid = before.get("MainPID", "")
+        installed = UNIT_DIR / unit
+        if (before.get("LoadState") != "loaded"
+                or before.get("ActiveState") != "active"
+                or before.get("SubState") != "running"
+                or not pid.isascii() or not pid.isdecimal() or int(pid) <= 0
+                or re.fullmatch(r"[0-9a-f]{32}", before.get("InvocationID", "")) is None
+                or before.get("FragmentPath") != str(installed)
+                or installed.is_symlink() or not installed.is_file()
+                or installed.read_bytes() != (root / "deploy/systemd" / unit).read_bytes()):
+            return False
+        _verify_reviewed_dropins(unit, before.get("DropInPaths", ""))
+        process = Path("/proc") / pid
+        if (process.joinpath("cwd").resolve(strict=True) != root.resolve(strict=True)
+                or process.joinpath("cmdline").read_bytes().split(b"\0")[:-1]
+                != [os.fsencode(root / "venv/bin/python"),
+                    os.fsencode(root / "telegram_monitoring.py")]):
+            return False
+        listeners = subprocess.run(
+            ["ss", "-H", "-ltnp", "sport = :8766"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        lines = listeners.stdout.strip().splitlines()
+        if (listeners.returncode != 0 or len(lines) != 1
+                or len(lines[0].split()) < 6
+                or lines[0].split()[3] != "127.0.0.1:8766"
+                or re.findall(r"pid=(\d+)", lines[0]) != [pid]):
+            return False
+        return (_editor_telegram_status(database_identity) == "NOT_READY"
+                and state() == before)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return False
+
+
+_CORE_FROZEN = "READY: PAPER_CORE_FROZEN; TELEGRAM_NOT_READY"
+_CORE_RUNNING = "READY: PAPER_CORE_RUNNING; TELEGRAM_NOT_READY"
+
+
+def _editor_core_frozen(target: str, identity: str, *, root: Path,
+                        env_file: Path | None) -> bool:
+    """Ordinary owner update only: no incident reconciliation on a 503."""
+    return (_editor_backend_ready(target, identity)
+            and _editor_robot_state(root, env_file) == ("ROBOT_STOPPED", "ROBOT_STOPPED")
+            and _paper_start_quiescent(root, env_file)
+            and _telegram_degraded_owner(root, identity))
 
 
 def _resume_missing_telegram(
@@ -155,6 +245,7 @@ def resume_installed_release(
     runner=subprocess.run, resume_proof=None, freeze_proof=None,
     runtime_ready=None, readiness_wait_seconds: float = 8.0,
     clock=time.monotonic, sleep=time.sleep,
+    allow_degraded_telegram: bool = False,
 ) -> str:
     """Resume a VERIFIED, already-installed Gitless release without STOP/deploy.
 
@@ -183,6 +274,18 @@ def resume_installed_release(
             except (ReleaseIdentityBlocked, OSError):
                 return "BLOCKED: installed_release_content_unproven"
         return "READY: exact installed PAPER release, Telegram and EDITOR_ONLY already proven; no mutation"
+    def degraded() -> bool:
+        if not allow_degraded_telegram or runtime_ready is not None:
+            return False
+        from tools.vps_release_identity import ReleaseIdentityBlocked, verify_release
+        try:
+            return (verify_release(root) == target
+                    and _editor_core_frozen(target, identity, root=root, env_file=env_file))
+        except (ReleaseIdentityBlocked, OSError, ValueError, sqlite3.Error):
+            return False
+
+    if degraded():
+        return _CORE_FROZEN
     # If the backend was started before a transport failure, do not restart
     # it or re-run STOP. Recover only a proven-absent worker, one time.
     if runtime_ready is None and _editor_backend_ready(target, identity):
@@ -227,6 +330,8 @@ def resume_installed_release(
     while not probe(target, identity):
         remaining = deadline - clock()
         if remaining <= 0:
+            if degraded():
+                return _CORE_FROZEN
             return "BLOCKED: EDITOR_ONLY_postconditions_unproven; no Scanner or PAPER_AUTO requested"
         sleep(min(0.5, remaining))
     return "READY: exact installed PAPER release, Telegram and EDITOR_ONLY proven; no Scanner/PAPER_AUTO start"
@@ -358,6 +463,48 @@ def _proven_stopped_backend_handoff_to(
     except (ActivationBlocked, PartialStopBlocked, RecoveryBlocked, ReleaseIdentityBlocked,
             OSError, ValueError, TypeError, KeyError):
         return False
+
+
+def _ordinary_core_frozen_receipt(journal_root: Path, target: str, *, uid: int,
+                                  record: bool = False) -> bool:
+    """A distinct completion receipt for an ordinary, confirmed STOP/install.
+
+    It never stands in for editor-ready in an exceptional recovery. Historical
+    verification attests a sealed transaction, not current runtime readiness.
+    """
+    from tools.vps_gitless_release_activate import (
+        ActivationBlocked, _manifest, _sync_directory, _trusted_file,
+    )
+
+    journal = journal_root / target
+    receipt = journal / "paper-core-frozen"
+    if not record and not receipt.exists() and not receipt.is_symlink():
+        return False
+    if (re.fullmatch(r"[0-9a-f]{40}", target) is None
+            or not journal.is_dir() or journal.is_symlink()
+            or journal.stat().st_uid != uid or journal.stat().st_mode & 0o077):
+        raise ActivationBlocked("untrusted_core_completion_transaction")
+    old = _manifest(_trusted_file(journal / "old.json", uid))
+    installed = _manifest(_trusted_file(journal / "target.json", uid))
+    _trusted_file(journal / "units.json", uid)
+    if (installed["build_sha"] != target or old["build_sha"] == target
+            or not _confirmed_stop_receipt(
+                journal_root, target, old["build_sha"], uid=uid)):
+        raise ActivationBlocked("core_completion_requires_ordinary_confirmed_stop")
+    payload = ("PAPER_CORE_FROZEN_TELEGRAM_NOT_READY:" + target + "\n").encode("ascii")
+    if receipt.exists() or receipt.is_symlink():
+        if _trusted_file(receipt, uid) != payload:
+            raise ActivationBlocked("core_completion_receipt_mismatch")
+        return True
+    if not record:
+        return False
+    fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(journal)
+    return True
 
 
 def _complete_stop_intent(journal_root: Path, target: str, *, uid: int) -> None:
@@ -561,6 +708,8 @@ def _record_one_shot_stop_intent(
                     raise ActivationBlocked("untrusted_completed_release_transaction")
                 if _trusted_file(completed, uid) != previous.encode("ascii"):
                     raise ActivationBlocked("completed_release_receipt_mismatch")
+                continue
+            if _ordinary_core_frozen_receipt(journal_root, previous, uid=uid):
                 continue
             if _proven_prior_exceptional_completion(
                 journal_root, previous, root=root, uid=uid,
@@ -1017,6 +1166,7 @@ def deploy_staged_editor_only(
     confirmed_stop_only: bool = False,
     require_paper_preset: bool = False,
     auto_prepare_paused: bool = False,
+    allow_degraded_telegram: bool = False,
 ) -> str:
     """Single bounded intent: preflight -> canonical STOP -> Gitless switch -> Editor.
 
@@ -1057,6 +1207,15 @@ def deploy_staged_editor_only(
     journal_root = transactions or TRANSACTIONS
     journal = journal_root / target
 
+    # The degraded path is deliberately unavailable to exceptional handoffs
+    # or generic legacy invocations of the Editor-only installer.
+    if allow_degraded_telegram and (
+        not auto_prepare_paused or not require_paper_preset
+        or confirmed_stop_only or dual_orphan_handoff
+        or proven_one_flat_orphan_handoff or take_closed_approved_handoff
+        or resume is not None or installer is not None or stop is not None
+    ):
+        return "BLOCKED: degraded_telegram_requires_ordinary_owner_update"
     resume_action = resume or resume_installed_release
     install_action = installer or activate_staged_release
     if frontend_bundle is not None:
@@ -1117,11 +1276,26 @@ def deploy_staged_editor_only(
         return observed
 
     def finish_resume() -> str:
-        observed = resume_action(target, root=root, env_file=env_file)
+        observed = resume_action(
+            target, root=root, env_file=env_file,
+            **({"allow_degraded_telegram": True} if allow_degraded_telegram else {}),
+        )
         if isinstance(observed, str) and observed.startswith("READY:"):
-            # This receipt attests EDITOR_ONLY, not the separate static UI.
-            # A failed frontend publication must not strand a ready Backend.
-            _complete_stop_intent(journal_root, target, uid=trusted_uid)
+            # Distinct frozen-core receipt; do not mint editor-ready on HTTP 503.
+            if observed == _CORE_FROZEN:
+                if not allow_degraded_telegram:
+                    return "BLOCKED: unexpected_degraded_editor_result"
+                try:
+                    identity = _durable_editor_freeze(root, env_file)
+                    if (verify_release(root, manifest_path) != target
+                            or not _editor_core_frozen(target, identity, root=root, env_file=env_file)
+                            or not _ordinary_core_frozen_receipt(
+                                journal_root, target, uid=trusted_uid, record=True)):
+                        return "BLOCKED: core_frozen_receipt_unproven"
+                except (ActivationBlocked, ReleaseIdentityBlocked, OSError, ValueError, sqlite3.Error):
+                    return "BLOCKED: core_frozen_receipt_unproven"
+            else:
+                _complete_stop_intent(journal_root, target, uid=trusted_uid)
             return finish_frontend(observed)
         return observed
 
@@ -1148,7 +1322,8 @@ def deploy_staged_editor_only(
             prior_done = prior / "editor-ready"
             if (prior.is_dir() and not prior.is_symlink()
                     and not prior_done.exists() and not prior_done.is_symlink()
-                    and (journal_root / (".stop-invoked-" + current)).is_file()):
+                    and (journal_root / (".stop-invoked-" + current)).is_file()
+                    and not _ordinary_core_frozen_receipt(journal_root, current, uid=trusted_uid)):
                 from tools.vps_gitless_release_activate import _manifest, _trusted_file
                 previous = _manifest(_trusted_file(prior / "old.json", trusted_uid))
                 installed = _manifest(_trusted_file(prior / "target.json", trusted_uid))
@@ -1827,9 +2002,12 @@ def _impulse_preset_blocker(env, target: str) -> str | None:
 
 def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
                           target: str | None = None,
-                          require_gitless_telegram: bool = False) -> str:
+                          require_gitless_telegram: bool = False,
+                          component_report: dict[str, str] | None = None) -> str:
     # The oneshot says only that startup was requested; do not report READY
     # unless the PAPER backend has independently proven its safety.
+    if component_report is not None:
+        component_report.update(paper_core="UNPROVEN", telegram="UNPROVEN")
     from tools.runtime_intent import Unreachable, expected_database_identity, http_get
     try:
         health = http_get("http://127.0.0.1:8765/api/health", 5)
@@ -1866,8 +2044,6 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
         expected = expected_database_identity(root, env)
         if h.get("database_identity") != expected:
             return identity_block
-        if require_gitless_telegram and not _editor_telegram_ready(expected):
-            return identity_block
         if target is not None:
             preset = _impulse_preset_blocker(_release_preset_environment(root, env), target)
             if preset is not None:
@@ -1894,7 +2070,58 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
                 raise ValueError("STOP reentry is not enabled")
     except Exception:
         return "BLOCKED: PAPER core started but Robot READY/reentry not proven"
+    # Only after all canonical trading safety proofs have succeeded may the
+    # read-only status identify an independent PAPER core as READY. The
+    # existing full-release gate still rejects non-ready/unknown Telegram.
+    if component_report is not None:
+        component_report["paper_core"] = "READY"
+    if require_gitless_telegram:
+        if component_report is None:
+            if not _editor_telegram_ready(expected):
+                return identity_block
+        else:
+            status = _editor_telegram_status(expected)
+            component_report["telegram"] = status
+            if status != "READY":
+                return identity_block
     return "READY: exact HEAD, PAPER-only, Robot, Scanner, PAPER_AUTO, reentry and protection confirmed"
+
+
+def _sealed_degraded_core(*, root: Path, env_file: Path | None,
+                          target: str, report: dict) -> bool:
+    """Current component proof AND historical ordinary release entitlement.
+
+    The receipt is never a substitute for live protection/Robot readiness.
+    """
+    if report != {"paper_core": "READY", "telegram": "NOT_READY"}:
+        return False
+    from tools.runtime_intent import expected_database_identity
+    from tools.vps_gitless_release_activate import ActivationBlocked, TRANSACTIONS
+    from tools.vps_release_identity import ReleaseIdentityBlocked, verify_release
+
+    try:
+        identity = expected_database_identity(root, _environment(env_file))
+        return (verify_release(root) == target
+                and _ordinary_core_frozen_receipt(TRANSACTIONS, target, uid=0)
+                and _telegram_degraded_owner(root, identity))
+    except (ActivationBlocked, ReleaseIdentityBlocked, OSError, ValueError,
+            TypeError, sqlite3.Error):
+        return False
+
+
+def _paper_update_readiness(*, root: Path, env_file: Path | None,
+                            target: str) -> str:
+    """Full proof first; accept only the explicitly proven transport degradation."""
+    report = {}
+    proof = _paper_full_readiness(
+        root=root, env_file=env_file, target=target,
+        require_gitless_telegram=True, component_report=report,
+    )
+    if proof.startswith("READY:"):
+        return proof
+    if _sealed_degraded_core(root=root, env_file=env_file, target=target, report=report):
+        return _CORE_RUNNING
+    return proof
 
 
 def _paper_start_quiescence_blocker(root: Path, env_file: Path | None) -> str | None:
@@ -1981,6 +2208,7 @@ def _editor_robot_state(root: Path, env_file: Path | None) -> tuple[str, str] | 
 def _resume_stopped_editor_paper(
     target: str, identity: str, *, root: Path, env_file: Path | None,
     wait_seconds: float = 8.0, clock=time.monotonic, sleep=time.sleep,
+    allow_degraded_telegram: bool = False,
 ) -> str:
     """Allow bounded read-only settling, then one existing guarded START.
 
@@ -1994,9 +2222,14 @@ def _resume_stopped_editor_paper(
         blocker = _paper_start_quiescence_blocker(root, env_file)
         if blocker is None:
             if (_durable_editor_freeze(root, env_file) != identity
-                    or not _editor_runtime_ready(target, identity)):
+                    or not (_editor_runtime_ready(target, identity)
+                            or (allow_degraded_telegram and _editor_core_frozen(
+                                target, identity, root=root, env_file=env_file)))):
                 return "BLOCKED: editor_stopped_identity_or_freeze_changed; START_not_attempted"
-            return _start_active_stopped_paper(target, root=root, env_file=env_file)
+            return _start_active_stopped_paper(
+                target, root=root, env_file=env_file,
+                **({"allow_degraded_telegram": True} if allow_degraded_telegram else {}),
+            )
         remaining = deadline - clock()
         if remaining <= 0:
             return "BLOCKED: editor_stopped_quiescence:" + blocker + "; START_not_attempted"
@@ -2272,6 +2505,7 @@ def _editor_reconcile_once(
 def start_installed_paper_from_editor(
     target: str, *, root: Path = REPO, env_file: Path | None = None,
     runner=subprocess.run, editor_status: str,
+    allow_degraded_telegram: bool = False,
 ) -> str:
     """Use existing owner PAPER oneshot only after verified Editor recovery."""
     if not editor_status.startswith("READY:"):
@@ -2282,7 +2516,13 @@ def start_installed_paper_from_editor(
         if verify_release(root) != target:
             return "BLOCKED: installed_release_differs_from_approved_target"
         identity = _durable_editor_freeze(root, env_file)
-        if not _editor_runtime_ready(target, identity):
+        if editor_status == _CORE_FROZEN:
+            from tools.vps_gitless_release_activate import TRANSACTIONS
+            if (not allow_degraded_telegram
+                    or not _ordinary_core_frozen_receipt(TRANSACTIONS, target, uid=0)
+                    or not _editor_core_frozen(target, identity, root=root, env_file=env_file)):
+                return "BLOCKED: degraded_core_start_proof_unproven"
+        elif not _editor_runtime_ready(target, identity):
             return "BLOCKED: editor_only_runtime_not_proven"
         preset = _impulse_preset_blocker(
             _release_preset_environment(root, _environment(env_file)), target)
@@ -2292,7 +2532,11 @@ def start_installed_paper_from_editor(
         if state == ("ROBOT_STOPPED", "ROBOT_STOPPED"):
             return _resume_stopped_editor_paper(
                 target, identity, root=root, env_file=env_file,
+                **({"allow_degraded_telegram": True}
+                   if editor_status == _CORE_FROZEN else {}),
             )
+        if editor_status == _CORE_FROZEN:
+            return "BLOCKED: degraded_core_requires_stopped_Robot"
         if state not in (
             ("ROBOT_RUNNING", "PAUSED"), ("ROBOT_RUNNING", "READY"),
             ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED"),
@@ -2345,6 +2589,7 @@ def start_installed_paper_from_editor(
 def _start_active_stopped_paper(
     target: str, *, root: Path, env_file: Path | None,
     trusted_uid: int = 0,
+    allow_degraded_telegram: bool = False,
 ) -> str:
     """Owner START for an already-live exact PAPER backend with a stopped Robot.
 
@@ -2413,7 +2658,10 @@ def _start_active_stopped_paper(
                 or _active_required_flat_proof(db) != expected_state
                 or get("/api/scanner/status").get("mode") != "SCANNER_STOPPED"
                 or get("/api/robot/autopilot").get("mode") != "OFF"
-                or not _editor_telegram_ready(identity)):
+                or not (_editor_telegram_ready(identity)
+                        or (allow_degraded_telegram
+                            and _ordinary_core_frozen_receipt(TRANSACTIONS, target, uid=trusted_uid)
+                            and _telegram_degraded_owner(root, identity)))):
             return "BLOCKED: active_stopped_PAPER_ownership_or_editor_unproven; no_mutation"
 
         protection = get("/api/robot/protection-health")
@@ -2474,7 +2722,9 @@ def _start_active_stopped_paper(
             except Exception:
                 return None
 
-        if not backend_same():
+        if (not backend_same()
+                or (allow_degraded_telegram and not (
+                    _editor_telegram_ready(identity) or _telegram_degraded_owner(root, identity)))):
             return "BLOCKED: active_stopped_PAPER_backend_changed_before_Robot; no_replay"
         robot = post_intent("ROBOT")
         if (robot is None or robot.get("intent") != "ROBOT"
@@ -2490,6 +2740,8 @@ def _start_active_stopped_paper(
         if not backend_same():
             return "BLOCKED: active_stopped_PAPER_backend_changed_before_AUTO; no_replay"
         enable_from_authorized_start(env)
+        if allow_degraded_telegram:
+            return _paper_update_readiness(root=root, env_file=env_file, target=target)
         return _paper_full_readiness(
             root=root, env_file=env_file, target=target,
             require_gitless_telegram=True,
@@ -3972,13 +4224,24 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
             except (ReleaseIdentityBlocked, OSError):
                 installed = None
             if installed == args.sha:
+                components = {}
                 observed = _paper_full_readiness(
                     root=REPO, env_file=args.env_file, target=args.sha,
-                    require_gitless_telegram=True,
+                    require_gitless_telegram=True, component_report=components,
                 )
                 if observed.startswith("READY:"):
                     print("READY: exact installed Gitless PAPER already running; no mutation")
                     return 0
+                if components.get("paper_core") == "READY":
+                    # Never route a healthy trading owner into incident
+                    # recovery merely because its Telegram proof failed.
+                    if _owner_update_and_start and _sealed_degraded_core(
+                            root=REPO, env_file=args.env_file, target=args.sha,
+                            report=components):
+                        print(_CORE_RUNNING + "; no mutation")
+                        return 0
+                    print(observed + "; PAPER core preserved; no mutation")
+                    return 2
                 # A degraded but live PAPER owner must not be mistaken for a
                 # stopped EDITOR_ONLY state. In particular REQUIRED with
                 # PAPER_AUTO still configured is closed admission, not READY.
@@ -4058,6 +4321,7 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
             confirmed_stop_only=args.continue_confirmed_stop_only,
             require_paper_preset=args.start_paper_after_editor,
             auto_prepare_paused=_owner_update_and_start,
+            **({"allow_degraded_telegram": True} if _owner_update_and_start else {}),
         )
     elif args.resume_installed_editor_only:
         status = resume_installed_release(args.sha, root=REPO, env_file=args.env_file)
@@ -4095,6 +4359,7 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
     if args.start_paper_after_editor and status.startswith("READY:"):
         status = start_installed_paper_from_editor(
             args.sha, root=REPO, env_file=args.env_file, editor_status=status,
+            **({"allow_degraded_telegram": True} if _owner_update_and_start else {}),
         )
     print(status)
     return 0 if status.startswith("READY:") else 2

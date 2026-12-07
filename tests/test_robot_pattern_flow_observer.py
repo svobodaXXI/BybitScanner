@@ -3144,5 +3144,43 @@ class ObserverTests(unittest.TestCase):
         observer.close()
 
 
+def test_native_pool_preserves_open_management_without_protected_context():
+    opened, entry = _candidate(phase="OPEN"), _candidate()
+    opened.status = "OPEN"
+    opened.candidate_id = "open"
+    opened.symbol = SimpleNamespace(value="ETHUSDT")
+    for record in (opened, entry):
+        record.snapshot_sha256 = "a" * 64
+        record.updated_at_ms = 180_000
+    protected = []
+    subscribed = []
+    released = []
+    hub = SimpleNamespace(
+        flow_only_capacity=2,
+        list_contexts=lambda: tuple(protected),
+        subscribe_flow_only=lambda symbol: subscribed.append(symbol) or SimpleNamespace(symbol=symbol),
+        release_flow_only=lambda symbol: released.append(symbol),
+    )
+    observer = PatternFlowObserver(
+        hub, _REST({}, {}, {}), "unused", clock_ms=lambda: 240_000,
+        get_candidates=lambda: (opened, entry),
+    )
+    observer.bind_native_monitor_selection(lambda candidates: (entry.candidate_id,))
+    try:
+        with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                observer, "_observe_selected_boundary", return_value=None) as native:
+            assert observer._sync_native_pool((opened, entry), 240_000) is None
+            assert subscribed == ["ETHUSDT", "BTCUSDT"]
+            assert native.call_count == 1
+            assert native.call_args.args[0] is entry
+            protected.append(SimpleNamespace(symbol="ETHUSDT"))
+            subscribed.clear()
+            assert observer._sync_native_pool((opened, entry), 240_000) is None
+            assert subscribed == ["BTCUSDT"]
+            assert released == ["ETHUSDT"]
+    finally:
+        observer.close()
+
+
 if __name__ == "__main__":
     unittest.main()
