@@ -13,6 +13,31 @@ from .trendline import fit_anchor_trendline
 from .swing_segments import swing_segments
 
 
+def _preceding_trend_context(previous, left_shoulder, shoulder_side, sign):
+    """Descriptive causal evidence; not an admission threshold.
+
+    Compare the last two preceding extrema on each side in the same
+    unambiguous segment and the left shoulder against the previous same-side
+    extremum. Missing context is UNKNOWN, not a fabricated adverse trend.
+    """
+    same = [p for side, p in previous if side == shoulder_side][-2:]
+    opposite = [p for side, p in previous if side != shoulder_side][-2:]
+    evidence = sorted(same + opposite, key=lambda p: p["index"])
+    status = "UNKNOWN"
+    if len(same) == len(opposite) == 2:
+        movements = (
+            float(same[1]["price"]) - float(same[0]["price"]),
+            float(opposite[1]["price"]) - float(opposite[0]["price"]),
+            float(left_shoulder["price"]) - float(same[1]["price"]),
+        )
+        status = "ALIGNED" if all(sign * value > 0 for value in movements) else "MIXED"
+    return {
+        "status": status,
+        "anchors": [{"index": p["index"], "price": float(p["price"]), "type": p["type"]}
+                    for p in evidence],
+    }
+
+
 def _evaluate_head_shoulders(candles, current_index, anchors, *, direction, pivots=None):
     """Validate supplied native five-swing geometry; return metrics or None."""
     if direction not in ("SHORT", "LONG") or type(current_index) is not int:
@@ -54,10 +79,14 @@ def _evaluate_head_shoulders(candles, current_index, anchors, *, direction, pivo
             return None
         # A supplied tuple must be consecutive in one unambiguous segment,
         # not a selection of otherwise genuine but skipped intermediate swings.
-        if not any([point["index"] for _, point in segment[start:start + 5]] == indices
+        matches = [(segment, start)
                    for segment in swing_segments(highs, lows)
-                   for start in range(len(segment) - 4)):
+                   for start in range(len(segment) - 4)
+                   if [point["index"] for _, point in segment[start:start + 5]] == indices]
+        if len(matches) != 1:
             return None
+        segment, start = matches[0]
+        prior = _preceding_trend_context(segment[:start], anchors[0], sides[0], sign)
         # Exact anchored rational comparisons avoid a rounded neckline making
         # an equal contact look like a breach.
         a, b = indices[1], indices[3]
@@ -90,6 +119,7 @@ def _evaluate_head_shoulders(candles, current_index, anchors, *, direction, pivo
             "left_span": indices[2] - indices[0],
             "right_span": indices[4] - indices[2],
             "current_index": current_index,
+            "preceding_trend_context": prior,
         }
     except (TypeError, ValueError, KeyError, ArithmeticError, IndexError):
         return None

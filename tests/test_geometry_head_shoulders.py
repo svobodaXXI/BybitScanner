@@ -225,3 +225,37 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                                      head_shoulders_neckline_price(shifted_source, as_of))
                     self.assertIsNone(build_head_shoulders_source(
                         "source-test", "TESTUSDT", "1", g, frame, now_ms=as_of))
+
+
+    def test_native_archived_preceding_trend_context(self):
+        root = Path(__file__).parent / "fixtures" / "geometry_gold"
+        cases = [
+            ("PENGSTOCKUSDT_5m_upper_ray_20261125.json", 97,
+             [70,79,84,91,94], [44,47,49,58], "SHORT"),
+            ("USUALUSDT_5m_adjacent_boundary_20261125.json", 180,
+             [160,162,167,175,177], [136,143,149,154], "LONG"),
+            ("ORCAUSDT_5m_strict_contact_20261106.json", 104,
+             [76,79,90,100,101], [53,58,66,70], "SHORT"),
+        ]
+        for name, cutoff, indices, prior_indices, direction in cases:
+            with self.subTest(name=name):
+                obj = json.loads((root / name).read_text())
+                frame = pd.DataFrame(obj.get("ohlc_int", obj.get("candles")), columns=obj["columns"])
+                if obj.get("price_scale"):
+                    frame[["open","high","low","close"]] /= obj["price_scale"]
+                g = find_head_shoulders(frame, cutoff, max_span=round((cutoff+1)*.6))
+                self.assertIsNotNone(g)
+                self.assertEqual(g["direction"], direction)
+                self.assertEqual([p["index"] for p in g["anchors"]], indices)
+                context = g["preceding_trend_context"]
+                self.assertEqual(context["status"], "ALIGNED")
+                self.assertEqual([p["index"] for p in context["anchors"]], prior_indices)
+                self.assertEqual(g, find_head_shoulders(
+                    frame.iloc[:cutoff+1], cutoff, max_span=round((cutoff+1)*.6)))
+
+    def test_missing_trend_context_is_not_manufactured(self):
+        for direction in ("SHORT", "LONG"):
+            frame, anchors = synthetic(direction, 0)
+            g = evaluate_head_shoulders(frame, 53, anchors, direction=direction)
+            self.assertIsNotNone(g)
+            self.assertEqual(g["preceding_trend_context"], {"status": "UNKNOWN", "anchors": []})
