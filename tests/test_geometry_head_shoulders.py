@@ -7,8 +7,10 @@ import pandas as pd
 
 from geometry.head_shoulders import (
     evaluate_head_shoulders, find_head_shoulders, build_head_shoulders_snapshot,
+    build_head_shoulders_source, head_shoulders_neckline_price,
 )
 from signal_geometry_snapshot import validate_snapshot
+from scanner_geometry_cursor import project_latest_geometry_index
 from geometry.swing_segments import swing_segments
 
 
@@ -181,3 +183,45 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                     bad = deepcopy(g)
                     bad["anchors"][2]["price"] += 1
                     self.assertIsNone(build(geom=bad))
+
+
+    def test_source_identity_and_one_neckline_timestamp_projection(self):
+        for direction in ("SHORT", "LONG"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, _ = synthetic(direction, slope)
+                    frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+                    cutoff = 53
+                    as_of = int(frame.iloc[cutoff]["time"]) + 300000
+                    g = find_head_shoulders(frame, cutoff, max_span=40)
+                    source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", g, frame, now_ms=as_of)
+                    self.assertIsNotNone(source)
+                    self.assertEqual(source["scanner_formation_id"], ":".join(
+                        str(int(frame.iloc[i]["time"])) for i in (10,20,30,40,50)))
+                    self.assertEqual(source["pattern"], "Head and Shoulders" if direction == "SHORT"
+                                     else "Inverse Head and Shoulders")
+                    self.assertNotIn("robot_handoff_ready", source)
+                    self.assertNotIn("signal", source)
+                    self.assertNotIn("apex", source["geometry"])
+                    self.assertNotIn("upper_line", source["geometry"])
+                    self.assertNotIn("lower_line", source["geometry"])
+                    source_time = source["scanner_source_candle_time_ms"]
+                    for elapsed in (0, 60000, 300000, 900000):
+                        at = source_time + elapsed
+                        self.assertEqual(project_latest_geometry_index(
+                            source, latest_closed_candle_time_ms=at), cutoff+elapsed//60000)
+                        self.assertAlmostEqual(head_shoulders_neckline_price(source, at),
+                            150+slope*(cutoff-20+elapsed/300000))
+                    self.assertIsNone(head_shoulders_neckline_price(source, source_time-100*300000))
+                    shifted = frame.iloc[2:].reset_index(drop=True)
+                    shifted_g = find_head_shoulders(shifted, cutoff-2, max_span=40)
+                    shifted_source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", shifted_g, shifted, now_ms=as_of)
+                    self.assertIsNotNone(shifted_source)
+                    self.assertEqual(source["scanner_formation_id"], shifted_source["scanner_formation_id"])
+                    self.assertEqual(source_time, shifted_source["scanner_source_candle_time_ms"])
+                    self.assertEqual(head_shoulders_neckline_price(source, as_of),
+                                     head_shoulders_neckline_price(shifted_source, as_of))
+                    self.assertIsNone(build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "1", g, frame, now_ms=as_of))

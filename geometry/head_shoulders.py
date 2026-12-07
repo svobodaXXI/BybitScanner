@@ -183,3 +183,71 @@ def build_head_shoulders_snapshot(signal_id, symbol, timeframe, geometry, candle
         return payload
     except (TypeError, ValueError, KeyError, ArithmeticError, IndexError, AttributeError):
         return None
+
+
+def build_head_shoulders_source(signal_id, symbol, timeframe, geometry, candles, *, now_ms):
+    """Native source facts for the existing Scanner-to-Robot handoff.
+
+    The one-neckline family has no wedge apex. This adapter does not invent
+    a second line or mark a signal approved/executable. Quality and trading
+    owners must complete the common capability, admission and lifecycle path.
+    """
+    from copy import deepcopy
+    from scanner_geometry_cursor import (
+        ScannerGeometryCursorError, build_scanner_geometry_cursor_anchor,
+    )
+
+    snapshot = build_head_shoulders_snapshot(
+        signal_id, symbol, timeframe, geometry, candles, now_ms=now_ms)
+    if snapshot is None:
+        return None
+    try:
+        index = geometry["current_index"]
+        source_time = snapshot["bars"][-1]["open_time_ms"]
+        anchor_times = [snapshot["bars"][p["index"]]["open_time_ms"]
+                        for p in geometry["anchors"]]
+        direction = geometry["direction"]
+        return {
+            "symbol": symbol,
+            "pattern": "Head and Shoulders" if direction == "SHORT"
+                       else "Inverse Head and Shoulders",
+            "timeframe": "5",
+            "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": source_time,
+            "scanner_formation_id": ":".join(map(str, anchor_times)),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=index, source_candle_time_ms=source_time, timeframe="1"),
+            "geometry": deepcopy(geometry),
+            "geometry_snapshot": snapshot,
+        }
+    except (ScannerGeometryCursorError, KeyError, TypeError, ValueError, IndexError):
+        return None
+
+
+def head_shoulders_neckline_price(source, at_ms):
+    """Exact source-ray price in timestamp coordinates, never a refit.
+
+    The timestamp must not predate the second neckline contact. Caller owns
+    the executable event, freshness, and expiration checks.
+    """
+    try:
+        if type(at_ms) is not int:
+            return None
+        snapshot = source["geometry_snapshot"]
+        ray = snapshot["boundaries"][0]
+        if ray["boundary_id"] != "head_shoulders_neckline" or ray["kind"] != "ray":
+            return None
+        a, b = ray["anchors"]
+        start, end = a["bar_open_time_ms"], b["bar_open_time_ms"]
+        if (type(start) is not int or type(end) is not int
+                or not 0 <= start < end <= at_ms
+                or (end-start) % 300000):
+            return None
+        p, q = (Fraction(str(x["price"])) for x in (a, b))
+        if p <= 0 or q <= 0:
+            return None
+        price = p + (q-p) * Fraction(at_ms-start, end-start)
+        value = float(price)
+        return value if value > 0 and isfinite(value) else None
+    except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
