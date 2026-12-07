@@ -3453,6 +3453,62 @@ def test_full_gitless_readiness_requires_same_db_telegram(monkeypatch, tmp_path)
     assert maintenance._paper_full_readiness(**args).startswith("READY:")
 
 
+@pytest.mark.parametrize("http_status, worker_status, same_identity, expected", (
+    (200, "ready", True, "READY"),
+    (503, "not_ready", True, "NOT_READY"),
+    (503, "not_ready", False, "UNPROVEN"),
+    (200, "ready", False, "UNPROVEN"),
+    (503, "ready", True, "UNPROVEN"),
+    (200, "not_ready", True, "UNPROVEN"),
+    (500, "not_ready", True, "UNPROVEN"),
+))
+def test_release_component_status_does_not_conflate_core_with_telegram(
+    monkeypatch, tmp_path, http_status, worker_status, same_identity, expected,
+):
+    from tools import paper_maintenance as maintenance, runtime_intent
+
+    target, identity = "a" * 40, "d" * 64
+    monkeypatch.setattr(runtime_intent, "expected_database_identity",
+                        lambda *_args, **_kw: identity)
+    calls = []
+    payloads = {
+        "/api/health": dict(ok=True, component="paper_backend", mode="paper",
+                            paper_live_safe=True, robot_admission_ready=True,
+                            scanner_acceptance_ready=True, build_sha=target,
+                            database_identity=identity),
+        "/api/robot/protection-health": dict(ok=True, healthy=True),
+        "/api/scanner/status": dict(ok=True, mode="SCANNER_RUNNING"),
+        "/api/robot/autopilot": dict(ok=True, mode="PAPER_AUTO",
+                                    trading_account_id={"value": "paper"}),
+    }
+
+    def get(url, _timeout):
+        calls.append(url)
+        if url.endswith(":8766/health"):
+            payload = dict(component="telegram_monitoring", status=worker_status,
+                           database_identity=identity if same_identity else "c" * 64)
+            return SimpleNamespace(status=http_status, json=lambda: payload)
+        payload = next(value for path, value in payloads.items() if url.endswith(path))
+        return SimpleNamespace(status=200, json=lambda: payload)
+
+    monkeypatch.setattr(runtime_intent, "http_get", get)
+    report = {}
+    args = dict(root=tmp_path, env_file=None, target=target,
+                require_gitless_telegram=True, component_report=report)
+    result = maintenance._paper_full_readiness(**args, readiness=lambda: True)
+    assert report == dict(paper_core="READY", telegram=expected)
+    assert result.startswith("READY:") == (expected == "READY")
+    assert sum(url.endswith(":8766/health") for url in calls) == 1
+
+    # A Telegram outage must never conceal failure of the canonical durable
+    # Robot gate or turn it into trading readiness.
+    calls.clear()
+    result = maintenance._paper_full_readiness(**args, readiness=lambda: False)
+    assert result.startswith("BLOCKED:")
+    assert report == dict(paper_core="UNPROVEN", telegram="UNPROVEN")
+    assert not any(url.endswith(":8766/health") for url in calls)
+
+
 def test_full_gitless_readiness_rejects_wrong_backend_db_even_with_telegram(monkeypatch, tmp_path):
     import tools.paper_maintenance as maintenance
     import tools.runtime_intent as runtime_intent
