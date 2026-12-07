@@ -524,7 +524,8 @@ def test_passive_pool_retained_handoff_preserves_peer_and_protected_ingress():
             assert hub.private_passive_wedge_snapshot(btc) is None
             assert hub.private_passive_wedge_snapshot(ong) is not None
             assert ws.sent[-1]["args"] == ["orderbook.200.BTCUSDT"]
-            assert hub.list_contexts() == (protected, promoted)
+            # The hub enumerates full contexts in symbol order, not creation order.
+            assert hub.list_contexts() == (promoted, protected)
             assert hub.subscribe_flow_only("XRPUSDT") is not None
     finally:
         hub.close()
