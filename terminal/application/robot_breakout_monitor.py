@@ -718,7 +718,17 @@ class RobotBreakoutMonitor:
             # Keep each complete action serialized with native handoff. A
             # callback may have changed a later record since enumeration.
             with self._tick_lock:
-                if self._store().get_robot_candidate(record.candidate_id) != record:
+                try:
+                    fresh = self._store().get_robot_candidate(record.candidate_id)
+                except Exception as error:
+                    # An unavailable fresh read cannot authorize work or prove
+                    # a candidate fault. Preserve the rest of the monitor pass.
+                    print(
+                        "[ROBOT CANDIDATE READ ERROR] "
+                        f"candidate_id={record.candidate_id} error={type(error).__name__}"
+                    )
+                    continue
+                if fresh != record:
                     continue
                 try:
                     if record.status == "OPEN":

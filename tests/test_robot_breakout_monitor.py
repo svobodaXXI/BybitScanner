@@ -5350,5 +5350,35 @@ class NativeEntryPassInterleaveTests(unittest.TestCase):
         self.assertEqual(handoffs, [("box", 7)])
 
 
+    def test_failed_fresh_read_does_not_abort_peer_step_or_record_execution_fault(self):
+        import threading
+
+        monitor = object.__new__(RobotBreakoutMonitor)
+        monitor._tick_pass_lock = threading.Lock()
+        monitor._tick_lock = threading.Lock()
+        monitor._wedge_native_first_entry = False
+        monitor._account_id = ACCOUNT_ID
+        first = SimpleNamespace(candidate_id="first", status="APPROVED",
+                                signal_snapshot={}, robot_state={})
+        peer = SimpleNamespace(candidate_id="peer", status="APPROVED",
+                               signal_snapshot={}, robot_state={})
+
+        def read(candidate_id):
+            if candidate_id == first.candidate_id:
+                raise RuntimeError("fresh read unavailable")
+            return peer
+
+        monitor._store = lambda: SimpleNamespace(
+            load_robot_candidates_by_status=lambda *_: (first, peer),
+            get_robot_candidate=read,
+        )
+        monitor._advance_one = Mock(return_value=True)
+        monitor._record_execution_error = Mock()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(monitor.tick(), ("peer",))
+        monitor._advance_one.assert_called_once_with(peer)
+        monitor._record_execution_error.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
