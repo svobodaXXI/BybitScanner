@@ -337,6 +337,41 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
         self.assertEqual(self.store.get_robot_candidate(near.candidate_id), near)
 
+    def test_native_monitor_snapshot_rechecks_observer_records_without_writes(self):
+        from terminal.application.robot_portfolio import read_native_monitor_selection
+
+        first, _ = self.store.create_robot_candidate(
+            candidate_id="first", trading_account_id=ACCOUNT, symbol=Symbol("FIRSTUSDT"),
+            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression"},
+            approved_at_ms=10, updated_at_ms=10)
+        second, _ = self.store.create_robot_candidate(
+            candidate_id="second", trading_account_id=ACCOUNT, symbol=Symbol("SECONDUSDT"),
+            status="APPROVED", signal_snapshot={"pattern": "Triangle Compression"},
+            approved_at_ms=20, updated_at_ms=20)
+        records = (second, first)
+        before = self.db.footprint()
+        self.assertEqual(read_native_monitor_selection(self.store.path, records),
+                         ("first", "second"))
+        self.assertEqual(self.db.footprint(), before)
+        self.assertEqual(self.store.get_robot_candidate(first.candidate_id), first)
+        self.assertEqual(read_native_monitor_selection(
+            self.root / "missing.sqlite3", records), ())
+        self.assertFalse((self.root / "missing.sqlite3").exists())
+
+        changed = self.store.save_robot_candidate_state(
+            second.candidate_id, status="APPROVED", robot_state={"phase": "WAITING_BREAKOUT"},
+            expected_revision=second.state_revision, updated_at_ms=21)
+        self.assertEqual(read_native_monitor_selection(self.store.path, records), ("first",))
+        self.assertEqual(read_native_monitor_selection(
+            self.store.path, (changed, first),
+            near_entry=((changed.candidate_id, changed.state_revision,
+                         changed.snapshot_sha256),)), ("second", "first"))
+        state = self.store.get_robot_runtime_state(ACCOUNT)
+        self.store.update_robot_runtime_state(
+            ACCOUNT, mode="ROBOT_STOPPED", recovery_status="ROBOT_STOPPED", reason=None,
+            expected_version=state.version, updated_at_ms=1002)
+        self.assertEqual(read_native_monitor_selection(self.store.path, (first, changed)), ())
+
     def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
         from types import SimpleNamespace
         from terminal.application.robot_portfolio import stage_native_box_targeting
