@@ -1,4 +1,4 @@
-"""Read-only, PUBLIC and deliberately coarse VPS/PAPER status -> GitHub Issue #1212.
+"""Read-only, PUBLIC and deliberately coarse VPS/PAPER status -> GitHub Issue #1654 (archive #1212).
 
 One short-lived run from a separately authorized systemd timer; never imported by
 the trading owner. GitHub is observation only, never runtime/trading authority.
@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
-ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1212/comments"
+ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"
 BACKEND = "http://127.0.0.1:8765"
 TELEGRAM = "http://127.0.0.1:8766"
 TOKEN_FILE = Path("/etc/bybitscanner/github-status.token")
