@@ -138,7 +138,11 @@ class SafetyEnvTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in env.items() if vps_check.SECRET_KEY.search(k) and v}, {})
         self.assertTrue(env["BYBITSCANNER_PAPER_DB"].startswith(vps_check.STATE_DIR.as_posix() + "/"))
         self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
-        self.assertEqual(env["BYBITSCANNER_MIRROR_STANDALONE_ROBOT"], "1")
+        for key in ("BYBITSCANNER_MIRROR_OBSERVATION",
+                    "BYBITSCANNER_MIRROR_STANDALONE_ROBOT",
+                    "BYBITSCANNER_MIRROR_RETEST_ROBOT",
+                    "BYBITSCANNER_MIRROR_LIQUIDITY_OBSERVATION"):
+            self.assertEqual(env[key], "0", key)
 
     def test_paper_db_identity_is_the_bootstrap_identity_and_an_existing_db_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

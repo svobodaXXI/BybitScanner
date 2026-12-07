@@ -47,12 +47,14 @@ from .evaluation import (
 )
 
 from .touches import _atr_series
+from .envelope_metrics import evaluate_strict_wedge_wicks
 from .pair_metrics import _triangle_impulse_leg, first_wave_extension_valid
 from .wedge_boundaries import (
     build_strict_wedge_support_lines, is_strict_wedge_support, strict_support_pair_allowed,
     build_wedge_hull_support_lines, wedge_hull_pair_allowed, prefer_recovered_wedge_hulls,
     restrict_recovered_strict_contacts, control_anchor_pair_allowed,
-    prefer_mandatory_control_contacts,
+    prefer_mandatory_control_contacts, build_control_outer_lines,
+    recover_non_strict_full_span, non_strict_full_span_pair_allowed,
 )
 
 from .ranking import (
@@ -286,6 +288,71 @@ def _preserve_corrective_episode(candidates, candles):
             if i not in tails or tails[i] not in owners]
 
 
+def _preserve_triangle_episode(candidates, candles):
+    """Retain an admitted triangle over a nested tail of its first wave.
+
+    Require the identical opposite boundary, a chronologically earlier
+    confirmed first side and its wick-clean outer contour through END.
+    A later contact outside that completed contour cannot redefine it as
+    a wedge with the same START. Independent episodes still compete using
+    the existing ranking; no validation or freshness gate is changed.
+    """
+    if candles is None:
+        return candidates
+
+    def ray_key(line):
+        return tuple(line.get(k) for k in
+                     ("anchor_index", "second_index", "anchor_price", "slope", "intercept"))
+
+    removed = set()
+    for owner in candidates:
+        g = owner["geometry"]
+        seq = g.pair_metrics.get("anchor_sequence") or {}
+        if not (owner["fresh"] and seq.get("valid") and seq.get("family") == "triangle"):
+            continue
+        a, b = seq.get("primary_anchor"), seq.get("secondary_anchor")
+        if a is None or b is None or not a < b:
+            continue
+        upper_first = g.upper_line.get("anchor_index") == a
+        first, opposite = ((g.upper_line, g.lower_line) if upper_first
+                           else (g.lower_line, g.upper_line))
+        side = "upper" if upper_first else "lower"
+        contact, end = first.get("second_index"), g.end_index
+        if (opposite.get("anchor_index") != b or contact is None or end is None
+                or not b < contact <= end
+                or evaluate_strict_wedge_wicks(first, candles, side, end, len(candles)-1) != []):
+            continue
+        for i, rival in enumerate(candidates):
+            if rival is owner or not rival["fresh"]:
+                continue
+            h = rival["geometry"]
+            hs = h.pair_metrics.get("anchor_sequence") or {}
+            if not hs.get("valid") or hs.get("family") not in ("triangle", "rising", "falling"):
+                continue
+            rf, ro = ((h.upper_line, h.lower_line) if upper_first
+                      else (h.lower_line, h.upper_line))
+            if ray_key(ro) != ray_key(opposite):
+                continue
+            start, second = rf.get("anchor_index"), rf.get("second_index")
+            if start is None or second is None:
+                continue
+            # The competing ray starts inside the already owned first wave
+            # and ends no later than its established outer contact.
+            nested = b < start < second <= contact and hs.get("primary_anchor") == b
+            # The same frozen START is reclassified using a later breakout
+            # contact, not a new independent first wave.
+            breakout = False
+            if (start == a and end < second < len(candles)
+                    and hs.get("primary_anchor") == a
+                    and hs.get("family") in ("rising", "falling")):
+                breaches = evaluate_strict_wedge_wicks(first, candles, side, second, len(candles)-1)
+                breakout = breaches is not None and second in breaches
+            if nested or breakout:
+                removed.add(i)
+
+    return [candidate for i, candidate in enumerate(candidates) if i not in removed]
+
+
 def _pivot_keys(points):
     return {(point["index"], float(point["price"])) for point in points}
 
@@ -501,6 +568,10 @@ def analyze_geometry(
     strict_upper, strict_lower = build_strict_wedge_support_lines(
         highs, lows, upper_candidates, lower_candidates, candles, current_index
     )
+    control_upper, control_lower = build_control_outer_lines(
+        highs, lows, upper_candidates, lower_candidates, strict_upper, strict_lower,
+        candles, current_index
+    )
     hull_upper, hull_lower = build_wedge_hull_support_lines(
         highs, lows, upper_candidates, lower_candidates, candles, current_index
     )
@@ -513,7 +584,8 @@ def analyze_geometry(
     # price filter. Its candidate pair must use the SAME structural pivot
     # context in both the early chronology gate and the full evaluator.
     # Do not replace the global pivots or change ordinary pairs.
-    local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    local_highs, local_lows, triangle_raw_pivots = local_alternation_pivots(
+        candles, current_index, return_raw=True)
     local_keys = (_pivot_keys(local_highs), _pivot_keys(local_lows))
     global_keys = (set(), set())
     recovered_upper, recovered_lower = [], []
@@ -530,9 +602,11 @@ def analyze_geometry(
     if candles is not None:
         short_upper = build_short_extension_lines(highs, "high", current_index, candles)
         short_lower = build_short_extension_lines(lows, "low", current_index, candles)
-    upper_candidates = upper_candidates + short_upper + triangle_upper + strict_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
+    span_upper = recover_non_strict_full_span(short_upper, upper_candidates, "upper", candles, current_index)
+    span_lower = recover_non_strict_full_span(short_lower, lower_candidates, "lower", candles, current_index)
+    upper_candidates = upper_candidates + span_upper + short_upper + triangle_upper + strict_upper + control_upper + hull_upper + [u for u,l in wick_pairs] + recovered_upper
 
-    lower_candidates = lower_candidates + short_lower + triangle_lower + strict_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
+    lower_candidates = lower_candidates + span_lower + short_lower + triangle_lower + strict_lower + control_lower + hull_lower + [l for u,l in wick_pairs] + recovered_lower
 
     if (
         not upper_candidates
@@ -547,6 +621,7 @@ def analyze_geometry(
 
     ranked_candidates = []
     countertrend_comparisons = []
+    rejected_triangle_comparisons = []
     distant_apex_candidates = []
 
     # ATR(14) depends on the CLOSED candle window, not on the candidate
@@ -615,8 +690,29 @@ def analyze_geometry(
                         or not first_wave_extension_valid(ul, ll, pair_highs, pair_lows)):
                     continue
 
+            span_contact = next((c.get("wedge_full_span_contact")
+                                 for c in (upper_candidate, lower_candidate)
+                                 if isinstance(c, dict) and c.get("wedge_full_span_contact")), None)
+            if span_contact and (uses_recovery or not non_strict_full_span_pair_allowed(
+                    upper_candidate, lower_candidate, candles, current_index)):
+                continue
             if not strict_support_pair_allowed(upper_candidate, lower_candidate):
                 continue
+            plateau_support = next((c.get("strict_wedge_plateau_span_support")
+                                    for c in (upper_candidate, lower_candidate)
+                                    if isinstance(c, dict) and c.get("strict_wedge_plateau_span_support") is not None), None)
+            if plateau_support is not None:
+                # A missing raw support is not permission to combine
+                # unrelated recovery paths or waive the impulse gate.
+                if uses_recovery or short_up or short_low or any(
+                    c.get("triangle_only") or c.get("wedge_hull_support")
+                    or c.get("strict_wedge_control_contact") is not None
+                    or c.get("strict_wedge_same_swing_contact") is not None
+                    for c in (upper_candidate, lower_candidate)
+                ) or not _recovered_impulse_valid(
+                    upper_candidate["line"], lower_candidate["line"], pair_highs, pair_lows
+                ):
+                    continue
             control_contact = next((c.get("strict_wedge_control_contact")
                                     for c in (upper_candidate, lower_candidate)
                                     if isinstance(c, dict) and c.get("strict_wedge_control_contact") is not None), None)
@@ -660,6 +756,7 @@ def analyze_geometry(
                 lows=pair_lows,
                 current_index=current_index,
                 candles=candles,
+                triangle_raw_pivots=triangle_raw_pivots,
                 **atr_kwargs
             )
 
@@ -667,6 +764,10 @@ def analyze_geometry(
                 continue
             if control_contact is not None:
                 geometry.pair_metrics["strict_wedge_control_contact"] = control_contact
+                outer = next((c.get("strict_wedge_control_outer") for c in
+                              (upper_candidate, lower_candidate) if c.get("strict_wedge_control_outer")), None)
+                if outer:
+                    geometry.pair_metrics["strict_wedge_control_outer"] = outer
 
             # Carry the origin of the additional pair into cached/replayed
             # evaluations, so recovery cannot be reclassified as stale
@@ -784,6 +885,18 @@ def analyze_geometry(
                 if not comparison_only:
                     continue
 
+            # A structurally rejected triangle is never admitted to the
+            # ranking or stale fallback. Keep a fresh, otherwise valid
+            # episode only as a witness for the existing hull correction.
+            if geometry.pair_metrics.get("triangle_outer_extreme_crossed"):
+                if not comparison_only and not distant_apex and _is_candidate_fresh(
+                        geometry, freshness_predicate):
+                    rejected_triangle_comparisons.append(dict(
+                        geometry=geometry, fresh=True, mode_priority=0,
+                        strict_wick_exception=False,
+                        body_breaches=_body_zone_breach_count(geometry)))
+                continue
+
             #
             # 5. Geometry Ranking
             #
@@ -824,6 +937,19 @@ def analyze_geometry(
             if control_contact is not None and (comparison_only or distant_apex
                     or not _is_candidate_fresh(geometry, freshness_predicate)):
                 continue
+
+            if span_contact:
+                if (comparison_only or distant_apex or mode_priority != 1
+                        or pair_metrics.get("strict_wick_exception_index") is not None
+                        or (pair_metrics.get("anchor_sequence") or {}).get("extended_first_wave")
+                        or not _is_candidate_fresh(geometry, freshness_predicate)):
+                    continue
+                pair_metrics["wedge_full_span_contact"] = span_contact
+            if plateau_support is not None:
+                if (comparison_only or distant_apex or mode_priority != 1
+                        or not _is_candidate_fresh(geometry, freshness_predicate)):
+                    continue
+                pair_metrics["strict_wedge_plateau_span_support"] = plateau_support
 
             (countertrend_comparisons if comparison_only else distant_apex_candidates
              if distant_apex else ranked_candidates).append(
@@ -885,8 +1011,10 @@ def analyze_geometry(
     else:
         # Resolve proven same-episode ownership before comparing fit quality.
         eligible_candidates = _preserve_corrective_episode(eligible_candidates, candles)
+        eligible_candidates = _preserve_triangle_episode(eligible_candidates, candles)
         eligible_candidates = prefer_recovered_wedge_hulls(
-            eligible_candidates, candles, comparison_only=countertrend_comparisons
+            eligible_candidates, candles, comparison_only=countertrend_comparisons,
+            rejected_triangles=rejected_triangle_comparisons
         )
 
     best_geometry = None

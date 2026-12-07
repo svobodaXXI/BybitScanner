@@ -126,12 +126,34 @@ export function navigationTimingText(timing: WorkspaceNavigationTiming, frameAt?
 /** Cold document launch only: browser navigation, not the Telegram button tap.
  * Measurements are local diagnostics and confer no trading readiness.
  */
+export const LOGIN_TIMING_KEY = "bybitscanner.login-timing.v1";
+
+/** Recent, successful login document only; not a tap-to-chart or failure measurement. */
+export function recentLoginTimingText(raw: string | null, navigationAt: number): string | null {
+  if (!raw || !Number.isFinite(navigationAt)) return null;
+  try {
+    const value = record(JSON.parse(raw));
+    if (!value) return null;
+    const valid = (n: unknown): n is number =>
+      typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 300000;
+    const { response, tls, boot, auth, redirectAt } = value;
+    if (typeof redirectAt !== "number" || !Number.isFinite(redirectAt)
+      || navigationAt < redirectAt - 1 || navigationAt - redirectAt > 120000
+      || !valid(auth) || !(response === null || valid(response))
+      || !(tls === null || valid(tls)) || !(boot === null || valid(boot))
+      || (response === null) !== (boot === null)) return null;
+    const ms = (n: number | null) => n === null ? "—" : String(Math.round(n));
+    return `пред. /login: ответ ${ms(response)} мс, TLS ${ms(tls)} мс, boot +${ms(boot)} мс, auth ${ms(auth)} мс`;
+  } catch { return null; }
+}
+
 export interface ColdLaunchTiming {
   symbol: string;
   interval: string;
   mode: "TERMINAL" | "AUTOPILOT";
   bootAt: number;
   responseAt: number | null;
+  recentLogin?: string | null;
   activation: "pending" | "not-required" | "ack" | "failed";
   requestAt?: number;
   ackAt?: number;
@@ -159,7 +181,8 @@ export function coldLaunchTimingText(timing: ColdLaunchTiming, frameAt?: number)
     : timing.activation === "failed" ? "ошибка ACK"
     : timing.activation === "not-required" ? "без смены тикера"
     : `ACK ${ms(timing.ackAt! - timing.requestAt!)} мс`;
-  const prefix = `Запуск ${timing.symbol} · ${timing.interval} · ${boot} · ${ack}`;
+  const prefix = `Запуск ${timing.symbol} · ${timing.interval} · ${boot} · ${ack}`
+    + (timing.recentLogin ? ` · ${timing.recentLogin}` : "");
   if (timing.snapshotAt === undefined) return prefix;
   const data = `${prefix} · снимок ${ms(timing.snapshotAt)} мс`;
   return frameAt === undefined ? data : `${data} · кадр +${ms(frameAt - timing.snapshotAt)} мс · всего от навигации ${ms(frameAt)} мс`;

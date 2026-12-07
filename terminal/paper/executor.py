@@ -37,6 +37,10 @@ class PaperBookStale(RuntimeError):
     pass
 
 
+class PaperOpenExposureBlocked(RuntimeError):
+    """Definitive simulator no-fill, not an ambiguous exchange submission."""
+
+
 @dataclass(frozen=True, slots=True)
 class PaperMarketExecutionResult:
     match: PaperMarketMatch
@@ -122,6 +126,9 @@ class PaperMarketExecutor:
         )
 
         apply_result = self.execution_engine.apply_paper_execution(event)
+        if apply_result in (ExecutionApplyResult.PAPER_EXPOSURE_CAP,
+                            ExecutionApplyResult.PAPER_EXPOSURE_UNAVAILABLE):
+            raise PaperOpenExposureBlocked(apply_result.value)
 
         return PaperMarketExecutionResult(
             match=match,

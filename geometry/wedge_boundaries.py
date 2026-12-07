@@ -6,7 +6,7 @@ generator. Global structural pivots and first-anchor selection stay intact.
 These alternatives are not usable for triangles or the non-strict side.
 """
 from .candidate import DEFAULT_MIN_LINE_SPAN, build_candidate_lines
-from pivots import find_pivots
+from pivots import find_pivots, confirmed_equal_extrema
 from .triangle_boundaries import (
     anchor_order_possible, _alternation_filter, PIVOT_LEFT, PIVOT_RIGHT,
 )
@@ -27,6 +27,43 @@ def _same_swing_outer_contacts(raw, local, opposite_raw, side):
         if (point["price"] > last["price"] if side == "upper"
                 else point["price"] < last["price"]):
             yield point
+
+
+def _extend_plateau_support(candidate, points, raw, side):
+    """Recover one filtered real support of an already confirmed plateau ray.
+
+    Only the existing minimum full support span may be missing. Neither
+    anchor moves, and the added point must be on the contained side of
+    the immutable ray. No change to global pivots or normal confirmation
+    tolerances. The engine still evaluates the entire pair through END.
+    """
+    from .trendline import calculate_price
+    from .candidate import DEFAULT_TOLERANCE_PERCENT, _error_percent
+
+    a, b = candidate["anchor_index"], candidate["second_index"]
+    last = candidate["points"][-1]["index"]
+    if candidate["structure_span"] >= DEFAULT_MIN_LINE_SPAN:
+        return None
+    local_indices = {p["index"] for p in points}
+    original_support = {p["index"] for p in candidate["points"]}
+    for p in raw:
+        i = p["index"]
+        if i in local_indices or i <= last or i-a < DEFAULT_MIN_LINE_SPAN:
+            continue
+        price = calculate_price(candidate["line"], i)
+        if price is None or (p["price"] > price if side=="upper" else p["price"] < price):
+            continue
+        error = _error_percent(p["price"], price)
+        if error is None or error > DEFAULT_TOLERANCE_PERCENT:
+            continue
+        augmented = sorted([*points,p], key=lambda q:q["index"])
+        for c in build_candidate_lines(augmented,min_line_span=1):
+            if ((c["anchor_index"],c["second_index"]) == (a,b)
+                    and {q["index"] for q in c["points"]} == original_support | {i}
+                    and c["structure_span"] >= DEFAULT_MIN_LINE_SPAN):
+                c["strict_wedge_plateau_span_support"] = i
+                return c
+    return None
 
 
 def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current_index):
@@ -64,6 +101,27 @@ def build_strict_wedge_support_lines(highs, lows, upper, lower, candles, current
             c["strict_wedge_support"] = side
             seen.add(key)
             extra.append(c)
+        # Equal-price turns supply the actual second contact only.
+        # Do not let a new plateau silently extend the support of an
+        # unrelated existing ray (AEVO historical negative control).
+        col = "high" if side == "upper" else "low"
+        for point in confirmed_equal_extrema(frame[col].to_numpy(dtype=float), col,
+                                             PIVOT_LEFT, PIVOT_RIGHT):
+            points = sorted([*local, point], key=lambda p:p["index"])
+            for c in build_candidate_lines(points, min_line_span=1):
+                key = (c["anchor_index"], c["second_index"])
+                if key in seen or key[0] not in structural or key[1] != point["index"]:
+                    continue
+                slope = c["line"]["slope"]
+                if not (slope < 0 if side == "upper" else slope > 0):
+                    continue
+                if c["structure_span"] < DEFAULT_MIN_LINE_SPAN:
+                    c = _extend_plateau_support(c, points, raw, side)
+                    if c is None:
+                        continue
+                c["strict_wedge_support"] = side
+                seen.add(key)
+                extra.append(c)
         # Recover only a missing secondary contact. Each candidate receives
         # one omitted point; other pivots and all normal support gates stay.
         for point in _same_swing_outer_contacts(raw, local, opposite_raw, side):
@@ -142,6 +200,7 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
     if candles is None or current_index is None:
         return [], []
     result = []
+    raw_pivots = None
     for side, points, existing in (("upper", highs, upper), ("lower", lows, lower)):
         seen = {(c["anchor_index"], c["second_index"]) for c in existing
                 if isinstance(c, dict) and "second_index" in c}
@@ -172,8 +231,158 @@ def build_wedge_hull_support_lines(highs, lows, upper, lower, candles, current_i
                 c["wedge_hull_support"] = side
             seen.add(key)
             extra.append(c)
+        # A local alternating swing may restore exactly one missing
+        # ordinary confirmation of an existing two-contact hull. Keep
+        # legacy hulls intact: the new alternative needs its own proof.
+        if not any(c.get("wedge_hull_support") == side for c in extra):
+            result.append(extra)
+            continue
+        if raw_pivots is None:
+            raw_pivots = find_pivots(
+                candles.iloc[:current_index+1].reset_index(drop=True).copy(),
+                left=PIVOT_LEFT, right=PIVOT_RIGHT, min_change=0)
+        raw_highs, raw_lows = raw_pivots
+        raw, opposite_raw = ((raw_highs, raw_lows) if side == "upper"
+                             else (raw_lows, raw_highs))
+        local = _alternation_filter(raw, opposite_raw)
+        global_indices = {p["index"] for p in points}
+        recovered_lines = {(c["anchor_index"], c["second_index"]): c
+                           for c in build_candidate_lines(local)}
+        restored = []
+        for c in extra:
+            if c.get("wedge_hull_support") != side:
+                continue
+            key = (c["anchor_index"], c["second_index"])
+            recovered = recovered_lines.get(key)
+            if recovered is None:
+                continue
+            base_points = {p["index"] for p in c["points"]}
+            support = {p["index"] for p in recovered["points"]}
+            omitted = support - base_points
+            if len(omitted) != 1 or omitted & global_indices or not base_points <= support:
+                continue
+            contact = next(iter(omitted))
+            if not key[0] < contact < key[1]:
+                continue
+            restored.append(dict(recovered, wedge_hull_support=side,
+                                 wedge_hull_local_confirmation=contact))
+        extra.extend(restored)
         result.append(extra)
     return result[0], result[1]
+
+
+def build_control_outer_lines(highs, lows, upper, lower, strict_upper,
+                              strict_lower, candles, current_index):
+    """Tight enclosing strict ray when a confirmed control ray is impossible.
+
+    Reuse a later-contact candidate's first anchor and the opposite
+    boundary's confirmed point 2. A closed wick is a geometric contact,
+    not a structural pivot. Independent real-pivot support is mandatory.
+    The existing same-episode selector still requires an admitted predecessor.
+    """
+    import math
+    from .candidate import DEFAULT_TOLERANCE_PERCENT, _error_percent, _calculate_absolute_errors
+    from .trendline import fit_anchor_trendline, calculate_price
+
+    if candles is None or current_index is None or not 0 <= current_index < len(candles):
+        return [], []
+    frame = candles.iloc[:current_index+1]
+
+    def complete_line(candidate):
+        # Legacy evaluators may supply slope/intercept-only candidates.
+        # They retain their normal evaluation path, but cannot attest
+        # this source-dependent recovery without explicit anchor evidence.
+        if not isinstance(candidate, dict):
+            return False
+        line = candidate.get("line")
+        points = candidate.get("points")
+        return (isinstance(line, dict) and bool(points)
+                and all(line.get(k) is not None for k in (
+                    "anchor_index", "second_index", "anchor_price",
+                    "second_price", "slope"))
+                and type(line["anchor_index"]) is int
+                and type(line["second_index"]) is int
+                and 0 <= line["anchor_index"] < line["second_index"] <= current_index-PIVOT_RIGHT)
+
+    result = []
+    for side, col, sign, pivots, originals, opposite in (
+        ("upper", "high", 1, highs, upper+strict_upper, lower),
+        ("lower", "low", -1, lows, lower+strict_lower, upper),
+    ):
+        extra, seen = [], set()
+        for old in originals:
+            if not complete_line(old) or old.get("strict_wedge_same_swing_contact") is not None:
+                continue
+            line = old["line"]
+            a, later = line["anchor_index"], line["second_index"]
+            if sign*line["slope"] >= 0 or old["points"][-1]["index"] != later:
+                continue
+            if a < 0 or later > current_index-PIVOT_RIGHT:
+                continue
+            price = float(line["anchor_price"])
+            if not math.isfinite(price) or price <= 0 or float(frame[col].iloc[a]) != price:
+                continue
+            for other in opposite:
+                if not complete_line(other):
+                    continue
+                ol = other["line"]
+                b, end = ol["anchor_index"], ol["second_index"]
+                if not (a < b < end < later and end == other["points"][-1]["index"]):
+                    continue
+                if not (line["slope"] < ol["slope"] < 0 if sign==1 else 0 < ol["slope"] < line["slope"]):
+                    continue
+                prior = [p for p in pivots if a < p["index"] < end]
+                if len(prior) < 2:
+                    continue
+                control = max(prior,key=lambda p:p["index"])
+                k = control["index"]
+                if not any(p["index"] == k and p["price"] == control["price"] for p in old["points"]):
+                    continue
+                key = (a,b,end,k,float(ol["anchor_price"]),float(ol["second_price"]))
+                if key in seen:
+                    continue
+                direct = fit_anchor_trendline([{"index":a,"price":price},control])
+                breaches = evaluate_strict_wedge_wicks(direct,frame,side,end,current_index)
+                if not breaches or not any(p["index"] < k and p["index"] in breaches for p in prior):
+                    continue
+                values = frame[col].iloc[a+1:end+1].to_numpy(dtype=float)
+                if not all(math.isfinite(x) and x > 0 for x in values):
+                    continue
+                offset = max(range(1,len(values)+1),key=lambda j:sign*(values[j-1]-price)/j)
+                contact_index = a+offset
+                if not (k < contact_index < end and offset >= DEFAULT_MIN_LINE_SPAN
+                        and contact_index not in {p["index"] for p in pivots}):
+                    continue
+                anchor = {"index":a,"price":price,"type":col}
+                contact = {"index":contact_index,"price":float(values[offset-1]),
+                           "type":col,"contact_kind":"CLOSED_WICK_NOT_CONFIRMED_PIVOT"}
+                ray = fit_anchor_trendline([anchor,contact])
+                if ray is None or sign*ray["slope"] >= 0:
+                    continue
+                errors = [(p,_error_percent(float(p["price"]),calculate_price(ray,p["index"]))) for p in prior]
+                support = [p for p,e in errors if e is not None and e <= DEFAULT_TOLERANCE_PERCENT]
+                if (len(support)<2 or control not in support
+                        or not any(p["index"] in breaches and p["index"]<k for p in support)):
+                    continue
+                points = [anchor,*support,contact]
+                absolute = _calculate_absolute_errors(ray,points)
+                ray.update(points=len(points),confirmations=len(support),
+                           error_mean=sum(absolute)/len(absolute),error_max=max(absolute),
+                           structure_span=offset,support_ratio=len(support)/len(prior),
+                           confirmation_error_percent=sum(e for _,e in errors if e is not None)/len(errors),
+                           contact_kind=contact["contact_kind"])
+                candidate = dict(points=points,line=ray,anchor_index=a,second_index=contact_index,
+                    confirmations=len(support),support_ratio=len(support)/len(prior),structure_span=offset,
+                    strict_wedge_support=side,strict_wedge_control_contact=k,
+                    strict_wedge_control_outer={"price":float(control["price"]),
+                        "opposite":(b,float(ol["anchor_price"]),end,float(ol["second_price"])),
+                        "earlier_obstruction":tuple(p["index"] for p in support if p["index"]<k and p["index"] in breaches)})
+                pair = (candidate,other) if sign==1 else (other,candidate)
+                if control_anchor_pair_allowed(*pair,highs,lows,frame,current_index):
+                    seen.add(key)
+                    extra.append(candidate)
+        result.append(extra)
+    return result[0],result[1]
 
 
 def control_anchor_pair_allowed(upper, lower, highs, lows, candles, current_index):
@@ -198,9 +407,15 @@ def control_anchor_pair_allowed(upper, lower, highs, lows, candles, current_inde
         return False
     start = min(ul["anchor_index"], ll["anchor_index"])
     end = other["points"][-1]["index"]
+    outer = strict.get("strict_wedge_control_outer")
     if not (start <= strict["anchor_index"] < control < end <= current_index
             and end == other["second_index"]
-            and strict["points"][-1]["index"] == control):
+            and strict["points"][-1]["index"] == (strict["second_index"] if outer else control)):
+        return False
+    if outer and (tuple(outer["opposite"]) != (other["anchor_index"],other["line"]["anchor_price"],
+                                              other["second_index"],other["line"]["second_price"])
+                  or not control < strict["second_index"] < end
+                  or not outer.get("earlier_obstruction")):
         return False
     earlier = [p for p in pivots if start <= p["index"] < end]
     if not earlier or max(earlier, key=lambda p:p["index"])["index"] != control:
@@ -265,12 +480,69 @@ def prefer_mandatory_control_contacts(candidates):
                     or pm.get("countertrend_apex_recovery") or pm.get("short_extension_contact")):
                 continue
             side = "upper" if family == "falling" else "lower"
-            if not any(point["index"] == control and point["price"] == strict["second_price"]
+            outer = g.pair_metrics.get("strict_wedge_control_outer")
+            price = outer["price"] if outer else strict["second_price"]
+            if not any(point["index"] == control and point["price"] == price
                        for point in og.candidate_points.get(side, ())):
                 continue
             drop.discard(i)
             drop.add(j)
     return [c for i,c in enumerate(candidates) if i not in drop]
+
+
+def recover_non_strict_full_span(short_lines, ordinary, side, candles, current_index):
+    """Reuse a real short outer contact only once its full support spans 30 bars.
+
+    The ordinary later-contact ray must start at the same pivot, include the
+    earlier contact in its support and actually cross that confirmed wick.
+    No extra pivots, tolerance change or relaxation of the full support span.
+    """
+    if candles is None or current_index is None:
+        return []
+    result = []
+    for c in short_lines:
+        slope = c["line"]["slope"]
+        if not (slope > 0 if side == "upper" else slope < 0):
+            continue
+        if (c["confirmations"] < 2 or c["structure_span"] < DEFAULT_MIN_LINE_SPAN
+                or c["points"][-1]["index"] <= c["second_index"]):
+            continue
+        for old in ordinary:
+            if (old.get("anchor_index") != c["anchor_index"]
+                    or old.get("second_index", -1) <= c["second_index"]
+                    or not any(p["index"] == c["second_index"]
+                               for p in old.get("points", ()))):
+                continue
+            breaches = evaluate_strict_wedge_wicks(
+                old["line"], candles, side, old["points"][-1]["index"], current_index)
+            if breaches is None or c["second_index"] not in breaches:
+                continue
+            alternative = dict(c, wedge_full_span_contact=side)
+            alternative.pop("short_extension_contact", None)
+            result.append(alternative)
+            break
+    return result
+
+
+def non_strict_full_span_pair_allowed(upper, lower, candles, current_index):
+    up, low = upper.get("wedge_full_span_contact"), lower.get("wedge_full_span_contact")
+    if not up and not low:
+        return True
+    if (up and low) or candles is None or current_index is None:
+        return False
+    strict = lower if up else upper
+    if any(strict.get(k) for k in (
+            "triangle_only", "recovered_structural_start", "short_extension_contact",
+            "wedge_hull_support", "strict_wedge_control_contact",
+            "strict_wedge_control_outer", "strict_wedge_plateau_span_support",
+            "strict_wedge_same_swing_contact")):
+        return False
+    us, ls = upper["line"]["slope"], lower["line"]["slope"]
+    if not (0 < us < ls if up else us < ls < 0):
+        return False
+    end = max(upper["points"][-1]["index"], lower["points"][-1]["index"])
+    return all(evaluate_strict_wedge_wicks(c["line"], candles, side, end, current_index) == []
+               for c, side in ((upper, "upper"), (lower, "lower")))
 
 
 def wedge_hull_pair_allowed(upper, lower, highs, lows, candles, current_index):
@@ -301,7 +573,7 @@ def wedge_hull_pair_allowed(upper, lower, highs, lows, candles, current_index):
             and evaluate_strict_wedge_wicks(ll, candles, "lower", end, current_index) == [])
 
 
-def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
+def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=(), rejected_triangles=()):
     """Replace only a proven defective competing boundary of the same episode.
 
     A recovered hull must share both strict contacts, the other second
@@ -354,6 +626,49 @@ def prefer_recovered_wedge_hulls(candidates, candles, comparison_only=()):
         if d is None or not candidate["fresh"] or candidate["strict_wick_exception"]:
             continue
         g, pm, seq, strict, other, key = d
+        # A recovered ordinary local confirmation can also replace a
+        # malformed triangle with the same first anchors, unchanged strict
+        # ray and END. Require actual confirmed outer contact obstructing
+        # its old ray, not just better score or another pattern family.
+        recovered = pm.get("wedge_hull_local_confirmation")
+        if (recovered is not None and candidate["mode_priority"] == 1
+                and all(evaluate_strict_wedge_wicks(getattr(g, side + "_line"),
+                            candles, side, g.end_index, g.current_index) == []
+                        for side in ("upper", "lower"))):
+            side = pm["wedge_hull_support"]
+            col = "high" if side == "upper" else "low"
+            other_key = (other["anchor_index"], other["anchor_price"])
+            strict_key = tuple(strict[k] for k in (
+                "anchor_index", "anchor_price", "second_index", "second_price"))
+            witnesses = list(enumerate(candidates)) + [(None, old) for old in rejected_triangles]
+            for j, old in witnesses:
+                og = old["geometry"]
+                opm = og.pair_metrics
+                os = opm.get("anchor_sequence") or {}
+                if (j == i or not old["fresh"] or os.get("family") != "triangle"
+                        or not os.get("valid") or og.end_index != g.end_index
+                        or og.start_index != g.start_index
+                        or candidate["body_breaches"] > old["body_breaches"]
+                        or opm.get("recovered_structural_start")
+                        or opm.get("triangle_closed_wick") or os.get("extended_first_wave")):
+                    continue
+                old_other = getattr(og, side + "_line")
+                old_strict = og.lower_line if side == "upper" else og.upper_line
+                if ((old_other["anchor_index"],old_other["anchor_price"]) != other_key
+                        or tuple(old_strict[k] for k in (
+                            "anchor_index", "anchor_price", "second_index", "second_price")) != strict_key
+                        or not old_other["second_index"] < other["second_index"] <= g.end_index):
+                    continue
+                breaches = evaluate_strict_wedge_wicks(old_other, candles, side,
+                                                        g.end_index, g.current_index)
+                if (breaches is not None and recovered in breaches
+                        and other["second_index"] in breaches
+                        and float(candles[col].iloc[other["second_index"]]) == other["second_price"]):
+                    drop.discard(i)
+                    if j is not None:
+                        drop.add(j)
+        if recovered is not None:
+            continue
         if (seq.get("primary_anchor") != strict.get("anchor_index")
                 or seq.get("secondary_anchor") != other.get("anchor_index")):
             continue

@@ -153,6 +153,23 @@ def evaluate_auto_admission(
     portfolio = facts.portfolio_facts
     if not portfolio or portfolio.get("available") is not True:
         return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+    if facts.autopilot_mode == "PAPER_AUTO":
+        # Owner 04.12: the 19 RO ceiling measures executed positions only.
+        # Pending orders and ideas continue to prove ownership/commitments.
+        # The atomic fill gate, not this staging decision, enforces new exposure.
+        from terminal.application.robot_portfolio import CAP_RO, RO_USDT
+        value = portfolio.get("open_exposure_usdt")
+        if not isinstance(value, str):
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+        try:
+            exposure = Decimal(value)
+        except (ValueError, ArithmeticError):
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+        if not exposure.is_finite() or exposure < 0:
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+        if exposure > CAP_RO * RO_USDT:
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_AGGREGATE_CAP)
+        return RobotAutoAdmissionResult(OUTCOME_ALLOW, REASON_ELIGIBLE)
     occupied = portfolio.get("occupied_ro")
     new_reserve = portfolio.get("new_reserve_ro", 1)
     if (type(occupied) is not int or occupied < 0

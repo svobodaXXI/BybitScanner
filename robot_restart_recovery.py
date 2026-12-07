@@ -109,6 +109,47 @@ def reconcile_restart(
                 )
             )
             continue
+        if state.get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+            wedge = state.get("phase") == "WEDGE_IMPULSE_ENTRY"
+            l_shape = state.get("phase") == "L_SHAPE_IMPULSE_ENTRY"
+            mirror = state.get("phase") == "MIRROR_IMPULSE_ENTRY"
+            pattern = snapshot.get("pattern")
+            mode = "MIRROR_IMPULSE_LIMIT_V1" if mirror else "L_SHAPE_IMPULSE_LIMIT_V1" if l_shape else (
+                "WEDGE_IMPULSE_LIMIT_V1" if wedge else "TRIANGLE_IMPULSE_LIMIT_V1")
+            if (pattern not in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
+                    ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
+                    or ((l_shape or mirror) and robot_l_shape.frozen_terms(snapshot).direction != state.get("direction"))
+                    or state.get("pattern") != pattern
+                    or (wedge and state.get("direction") !=
+                        {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[pattern])):
+                raise RobotRestartError("Boundary pending entry ownership is unproven")
+            # Preserve ownership even beyond apex. Live flow cannot survive a
+            # process restart; the native matcher rejects the old READY epoch,
+            # and the owner cancels or finalizes the exact existing order.
+            execution = state.get("execution") or {}
+            intent = execution.get("mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+                "wedge_impulse_intent" if wedge else "triangle_impulse_intent") if isinstance(execution, Mapping) else None
+            if (not isinstance(intent, Mapping)
+                    or execution.get("entry_mode") != mode
+                    or intent.get("version") != mode
+                    or intent.get("candidate_id") != candidate_id
+                    or intent.get("direction") not in {"LONG", "SHORT"}
+                    or intent.get("direction") != state.get("direction")
+                    or not isinstance(intent.get("order_id"), str)
+                    or not intent["order_id"]
+                    or intent["order_id"] != execution.get("limit_order_id")
+                    or not isinstance(intent.get("client_action_id"), str)
+                    or not intent["client_action_id"]
+                    or type(intent.get("entry_admission_version")) is not int
+                    or intent["entry_admission_version"] != execution.get("entry_admission_version")):
+                raise RobotRestartError("Triangle pending entry ownership is unproven")
+            decisions.append(RestartDecision(
+                RESUME_WAITING, candidate_id=candidate_id,
+                reason=("MIRROR_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if mirror else "L_SHAPE_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if l_shape else
+                        "WEDGE_IMPULSE_ENTRY_RETAINED_FOR_OWNER" if wedge else
+                        "TRIANGLE_IMPULSE_ENTRY_RETAINED_FOR_OWNER"), state=state,
+            ))
+            continue
         if robot_l_shape.is_l_shape_snapshot(snapshot):
             robot_l_shape.frozen_terms(snapshot)
             if state.get("phase") not in {

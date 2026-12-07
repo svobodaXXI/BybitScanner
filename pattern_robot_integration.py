@@ -105,6 +105,20 @@ def is_robot_executable_signal(
             and signal_snapshot.get("robot_handoff_ready") is True
         )
 
+    if pattern == "Triangle Compression":
+        # M5 Scanner provenance is targeting only; the PAPER owner later
+        # binds direction/risk to an independent fresh intrabar impulse.
+        from robot_state_machine import initialize_triangle_from_m5, RobotStateMachineError, PHASE_WAITING_BREAKOUT
+        if normalized_timeframe != "5":
+            return False
+        try:
+            state, _ = initialize_triangle_from_m5({
+                "status": "APPROVED", "signal_snapshot": signal_snapshot,
+            })
+            return state["phase"] == PHASE_WAITING_BREAKOUT
+        except (RobotStateMachineError, TypeError, KeyError, ValueError, ArithmeticError):
+            return False
+
     if not is_supported_pattern(pattern):
         return False
 

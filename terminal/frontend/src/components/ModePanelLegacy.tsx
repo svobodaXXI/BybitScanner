@@ -15,6 +15,7 @@ import {
   positionPnlPercentFromEntryNotional,
 } from "../marketData/positionPnl";
 import { baseAssetFromSymbol } from "../marketData/symbol";
+import { mainPositionWorkingVolume, mainPositionEntryNotional, mainEntryWorkingVolume, formatWorkingVolume } from "../marketData/positionWorkingVolume";
 import { TradingControlButton } from "../interactions/useTradingControlActivation";
 import { useTradingNumericInputFocusPolicy } from "../interactions/tradingNumericInput";
 import {
@@ -35,7 +36,7 @@ import { createLiveMarketAction, executeLiveMarketCommand } from "../orders/live
 import { PaperFullCloseSubmissionController } from "../orders/paperFullCloseSubmission";
 import { LiveFullCloseSubmissionController } from "../orders/liveFullCloseSubmission";
 import { OpenPositionsOverlay } from "./OpenPositionsOverlay";
-import { DiaryOverlay } from "./DiaryOverlay";
+import { LazyDiaryOverlay } from "./LazyDiaryOverlay";
 import { AccountMenu } from "./AccountMenu";
 import type { AccountMode, ModeAccountDescriptor } from "../accountWorkspace/modeAccountSelection";
 import { LiveAccountInventory } from "./LiveAccountInventory";
@@ -103,6 +104,7 @@ export function ModePanel({
   modeAccountError = null,
   mutationsAllowed = true,
   liveMarketAllowed = false,
+  liveMarketGesture = null,
   liveLimitAllowed = false,
   liveProtectionAllowed = false,
   refreshMain = async () => { throw new Error("independent_main_refresh_missing"); },
@@ -161,6 +163,7 @@ export function ModePanel({
   modeAccountError?: string | null;
   mutationsAllowed?: boolean;
   liveMarketAllowed?: boolean;
+  liveMarketGesture?: LiveMarketCommandRequest | null;
   liveLimitAllowed?: boolean;
   liveProtectionAllowed?: boolean;
   refreshMain?: () => Promise<void>;
@@ -193,8 +196,8 @@ export function ModePanel({
   const liveCancelPending = useRef<{ authorityKey: string; token: symbol } | null>(null);
   const cancelAuthority = useRef({ projection: accountWorkspaceProjection, allowed: liveLimitAllowed });
   cancelAuthority.current = { projection: accountWorkspaceProjection, allowed: liveLimitAllowed };
-  const marketAuthority = useRef({ projection: accountWorkspaceProjection, allowed: liveMarketAllowed });
-  marketAuthority.current = { projection: accountWorkspaceProjection, allowed: liveMarketAllowed };
+  const marketAuthority = useRef({ projection: accountWorkspaceProjection, allowed: liveMarketAllowed, mode, symbol });
+  marketAuthority.current = { projection: accountWorkspaceProjection, allowed: liveMarketAllowed, mode, symbol };
   const liveMutationEnvelopeAllowed = liveMarketAllowed || liveLimitAllowed || liveProtectionAllowed;
   const liveFullCloseAllowed = liveMutationEnvelopeAllowed
     && accountWorkspaceProjection?.provider === "BYBIT"
@@ -237,6 +240,7 @@ export function ModePanel({
   const [liveConfirmation, setLiveConfirmation] = useState<LiveMarketCommandRequest | null>(null);
   const [liveConfirmationSubmitting, setLiveConfirmationSubmitting] = useState(false);
   const liveDispatchActionIdRef = useRef<string | null>(null);
+  const lastMarketGestureId = useRef<string | null>(null);
   const paperFullCloseSubmissionController = useRef(new PaperFullCloseSubmissionController());
   const liveFullCloseSubmissionController = useRef(new LiveFullCloseSubmissionController());
 
@@ -245,10 +249,25 @@ export function ModePanel({
     setLiveConfirmationSubmitting(false);
     liveDispatchActionIdRef.current = null;
   }, [
+    mode,
+    symbol,
     accountWorkspaceProjection?.account_id,
     accountWorkspaceProjection?.session_generation,
     liveMarketAllowed,
   ]);
+
+  useEffect(() => {
+    const action = liveMarketGesture;
+    if (!action || lastMarketGestureId.current === action.client_action_id) return;
+    lastMarketGestureId.current = action.client_action_id;
+    if (mode !== "TERMINAL" || !liveMarketAllowed ||
+        accountWorkspaceProjection?.provider !== "BYBIT" ||
+        accountWorkspaceProjection.account_id !== action.account_id ||
+        accountWorkspaceProjection.session_generation !== action.session_generation ||
+        symbol !== action.symbol || liveConfirmationSubmitting) return;
+    setLiveConfirmation(current => current ?? action);
+  }, [liveMarketGesture, mode, symbol, liveMarketAllowed,
+      accountWorkspaceProjection, liveConfirmationSubmitting]);
 
   useEffect(() => {
     paperFullCloseSubmissionController.current.clear();
@@ -311,7 +330,7 @@ export function ModePanel({
           ? quantity * reference
           : 0;
         const liveOneWv = accountWorkspaceProjection?.one_wv_usdt ?? "0";
-        const liveOneWvNumber = Number(liveOneWv);
+        const liveEngagedWv = livePosition ? mainPositionWorkingVolume(livePosition, liveOneWv) : null;
         setPositionSide(liveSide);
         setPositionSymbol(livePosition ? symbol : "");
         onPositionSideChange(liveSide);
@@ -320,11 +339,7 @@ export function ModePanel({
         setPositionQuantity(liveQuantity);
         setEngagedNotionalUsdt(String(Math.round(notional)));
         setOneWvUsdt(liveOneWv);
-        setEngagedWorkingVolume(
-          liveSide !== "Flat" && Number.isFinite(liveOneWvNumber) && liveOneWvNumber > 0
-            ? (notional / liveOneWvNumber).toFixed(1)
-            : null,
-        );
+        setEngagedWorkingVolume(liveEngagedWv === null ? null : formatWorkingVolume(liveEngagedWv));
       }
   }, [
     accountWorkspaceProjection,
@@ -357,6 +372,18 @@ export function ModePanel({
         && Number(position.size) > 0,
       )
     : undefined;
+  // The MAIN position badge shows the remaining position's entry notional,
+  // not its fluctuating mark value. Keep close-confirmation and sizing unchanged.
+  const mainEntryNotional = mainPnlPosition ? mainPositionEntryNotional(mainPnlPosition) : null;
+  const mainEntryDisplay = isMainPosition && accountWorkspaceProjection.environment === "MAINNET";
+  const positionBadgeWv = mainEntryDisplay
+    ? formatWorkingVolume(mainPnlPosition ? mainEntryWorkingVolume(mainPnlPosition, accountWorkspaceProjection.one_wv_usdt) : null)
+    : engagedWorkingVolume ?? "—";
+  const positionBadgeNotional = mainEntryDisplay
+    ? !mainPnlPosition ? "0"
+      : mainEntryNotional !== null
+        ? String(Math.round(mainEntryNotional)) : "—"
+    : engagedNotionalUsdt;
   const paperPercent = !isMainPosition && paperState?.ok && paperState.symbol === symbol
     ? positionPnlPercent(paperState.position_side, Number(paperState.average_entry), Number(sizingReferencePrice))
     : null;
@@ -560,6 +587,7 @@ export function ModePanel({
   };
 
   const beginMarket = (side: MarketSide, amount: string) => {
+    if (mode !== "TERMINAL" || liveConfirmation || liveConfirmationSubmitting) return;
     if (mutationsAllowed) {
       void submitPaperMarket(side, amount);
       return;
@@ -587,6 +615,8 @@ export function ModePanel({
     const projection = current.projection;
     if (
       !current.allowed
+      || current.mode !== "TERMINAL"
+      || current.symbol !== action.symbol
       || projection?.provider !== "BYBIT"
       || projection.account_id !== action.account_id
       || projection.session_generation !== action.session_generation
@@ -604,7 +634,8 @@ export function ModePanel({
       currentAuthority: () => {
         const latest = marketAuthority.current;
         const currentProjection = latest.projection;
-        return latest.allowed && currentProjection?.provider === "BYBIT"
+        return latest.allowed && latest.mode === "TERMINAL" && latest.symbol === action.symbol
+          && currentProjection?.provider === "BYBIT"
           ? {
               accountId: currentProjection.account_id,
               sessionGeneration: currentProjection.session_generation,
@@ -613,11 +644,13 @@ export function ModePanel({
       },
     });
     } catch {
+      if (liveDispatchActionIdRef.current !== action.client_action_id) return;
       setLiveConfirmation(null);
       setLiveConfirmationSubmitting(false);
       setExecutionStatus("LIVE outcome unknown — check Bybit; do not retry");
       return;
     }
+    if (liveDispatchActionIdRef.current !== action.client_action_id) return;
     if (!result) {
       setLiveConfirmation(null);
       setLiveConfirmationSubmitting(false);
@@ -629,7 +662,9 @@ export function ModePanel({
     if (result.status === "accepted_pending") {
       try { await refreshMain(); } catch { /* exchange ACK is not fill proof */ }
     }
-    setExecutionStatus(result.status === "unknown"
+    setExecutionStatus(result.status === "blocked" && result.reason_code === "main_reconciliation_required"
+      ? "MAIN: предыдущая команда требует сверки. Новый ордер не отправлен."
+      : result.status === "unknown"
       ? "LIVE result ambiguous — reconciling; do not retry"
       : result.status === "accepted_pending" ? "LIVE accepted — awaiting REST evidence"
       : `LIVE ${result.status}: ${result.reason_code}`);
@@ -918,7 +953,7 @@ export function ModePanel({
                   onTouchCancel={stopHoldTooltip}
                   onContextMenu={(event) => event.preventDefault()}
                 >
-                  {"⚔️"} {engagedWorkingVolume ?? "—"}
+                  {"⚔️"} {positionBadgeWv}
                 </span>
 
                 {positionSide !== "Flat" ? (
@@ -980,7 +1015,7 @@ export function ModePanel({
                 onTouchCancel={stopHoldTooltip}
                 onContextMenu={(event) => event.preventDefault()}
               >
-                <span className="paper-wv-amount">{engagedNotionalUsdt}</span>
+                <span className="paper-wv-amount">{positionBadgeNotional}</span>
                 <span className="paper-wv-currency">USDT</span>
               </span>
 
@@ -1264,7 +1299,7 @@ export function ModePanel({
           ) : null}
 
           {diaryVisible ? (
-            <DiaryOverlay
+            <LazyDiaryOverlay
               initialSection="FINREZ"
               accountMenu={{
                 workspaceProjection: accountWorkspaceProjection,
@@ -1435,7 +1470,7 @@ export function ModePanel({
                 <button type="button" disabled={liveConfirmationSubmitting || !liveMarketAllowed} onClick={() => void confirmLiveMarket()}>
                   {liveConfirmationSubmitting ? "LIVE MARKET SUBMITTING" : "CONFIRM LIVE MARKET"}
                 </button>
-                <button type="button" onClick={() => setLiveConfirmation(null)}>CANCEL</button>
+                <button type="button" disabled={liveConfirmationSubmitting} onClick={() => setLiveConfirmation(null)}>CANCEL</button>
               </div>
             </div>
           ) : null}

@@ -17,15 +17,17 @@ vi.mock("../components/AccountMenu", () => ({ AccountMenu: () => null }));
 vi.mock("../components/DomPanel", () => ({
   DomPanel: ({ fastLimitActive, onFastLimitPriceSelect }: { fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) =>
     <div data-testid="dom-panel"><button type="button" disabled={!fastLimitActive}
-      onClick={() => onFastLimitPriceSelect?.("102")}>Choose DOM price</button></div>,
+      onClick={() => onFastLimitPriceSelect?.("98")}>Choose DOM price</button><button type="button" disabled={!fastLimitActive}
+      onClick={() => onFastLimitPriceSelect?.("102")}>Choose crossing DOM price</button></div>,
 }));
 vi.mock("../components/ModePanel", () => ({
-  ModePanel: ({ mode, onModeChange, onFastLimitHoldChange, liveLimitAllowed }: { mode: "TERMINAL" | "AUTOPILOT" | "EDITOR"; onModeChange: (mode: "TERMINAL" | "AUTOPILOT" | "EDITOR") => void; onFastLimitHoldChange?: (intent: { side: "Buy"; volumeUsdt: string }) => void; liveLimitAllowed?: boolean }) => (
+  ModePanel: ({ mode, onModeChange, onFastLimitHoldChange, liveLimitAllowed, liveMarketGesture }: { mode: "TERMINAL" | "AUTOPILOT" | "EDITOR"; onModeChange: (mode: "TERMINAL" | "AUTOPILOT" | "EDITOR") => void; onFastLimitHoldChange?: (intent: { side: "Buy"; volumeUsdt: string }) => void; liveLimitAllowed?: boolean; liveMarketGesture?: { symbol: string; side: string; volume: { amount: string } } | null }) => (
     <div><span data-testid="active-workspace-mode">{mode}</span>
       <button onClick={() => onModeChange("TERMINAL")} type="button">Open Terminal</button>
       <button onClick={() => onModeChange("AUTOPILOT")} type="button">Open Autopilot</button>
       <button onClick={() => onModeChange("EDITOR")} type="button">Open Editor</button>
       <button disabled={!liveLimitAllowed} onClick={() => onFastLimitHoldChange?.({ side: "Buy", volumeUsdt: "10" })} type="button">Hold MAIN buy</button>
+      {liveMarketGesture && <span data-testid="market-gesture">{liveMarketGesture.side} {liveMarketGesture.symbol} {liveMarketGesture.volume.amount}</span>}
     </div>
   ),
 }));
@@ -43,11 +45,12 @@ vi.mock("../telegram/TelegramMiniAppBridge", () => ({
   TelegramMiniAppBridge: () => null,
 }));
 vi.mock("../components/ChartPanel", () => ({
-  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void }) => (
+  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm, fastLimitActive, onFastLimitPriceSelect }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void; fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) => (
     <div data-testid="chart-region">
       {workspaceControls as ReactNode}
       <span data-testid="active-limit-count">{activeLimitOrders.length}</span>
       <span data-testid="source-line-count">{referenceDrawings.length}</span>
+      <button type="button" disabled={!fastLimitActive} onClick={() => onFastLimitPriceSelect?.("102")}>Choose crossing chart price</button>
       {pendingLimitDraft && <button type="button" onClick={() => onPendingLimitConfirm?.(pendingLimitDraft.draftId)}>{`Confirm ${pendingLimitDraft.origin} ${pendingLimitDraft.price}`}</button>}
     </div>
   ),
@@ -438,20 +441,32 @@ it("MAIN DOM creates a confirmed Limit only and discards it on workspace change"
   render(<App />);
   const hold = screen.getByRole("button", { name: "Hold MAIN buy" });
   await waitFor(() => expect(hold).toBeEnabled());
+  for (const gesture of ["Choose crossing DOM price", "Choose crossing chart price"]) {
+    fireEvent.click(hold);
+    fireEvent.click(screen.getByRole("button", { name: gesture }));
+    expect(screen.getByTestId("market-gesture")).toHaveTextContent("Buy BTCUSDT 10");
+    expect(screen.queryByRole("button", { name: /Confirm (dom|chart)-fast/ })).toBeNull();
+    expect(tradeCalls()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+    expect(screen.queryByTestId("market-gesture")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+    await waitFor(() => expect(hold).toBeEnabled());
+    expect(screen.queryByTestId("market-gesture")).toBeNull();
+  }
   fireEvent.click(hold);
   fireEvent.click(screen.getByRole("button", { name: "Choose DOM price" }));
-  const confirm = screen.getByRole("button", { name: "Confirm dom-fast 102" });
+  const confirm = screen.getByRole("button", { name: "Confirm dom-fast 98" });
   expect(tradeCalls()).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
-  expect(screen.queryByRole("button", { name: "Confirm dom-fast 102" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Confirm dom-fast 98" })).toBeNull();
   fireEvent.click(confirm);
   fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
   await waitFor(() => expect(hold).toBeEnabled());
-  expect(screen.queryByRole("button", { name: "Confirm dom-fast 102" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Confirm dom-fast 98" })).toBeNull();
   expect(tradeCalls()).toHaveLength(0);
   fireEvent.click(hold);
   fireEvent.click(screen.getByRole("button", { name: "Choose DOM price" }));
-  fireEvent.click(screen.getByRole("button", { name: "Confirm dom-fast 102" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm dom-fast 98" }));
   await waitFor(() => expect(tradeCalls()).toHaveLength(1));
   const [[url, options]] = tradeCalls();
   expect(url).toBe("/api/manual-main/trade/limit");

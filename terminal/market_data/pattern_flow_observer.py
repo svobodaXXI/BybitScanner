@@ -36,8 +36,12 @@ from terminal.market_data.private_box_host_evidence import inspect_private_box_r
 from terminal.market_data.impulse_producer import certified_snapshot
 from terminal.market_data.passive_box_replay import (
     BoxL200PrintJoin, BoxRecentPrintJoin, L200BookCursor,
-    RECENT_BOX_MAX_AGE_MS, join_box_l200_certified_prints,
+    RECENT_BOX_MAX_AGE_MS, RECENT_BOX_WINDOW_MS, join_box_l200_certified_prints,
     recent_box_window, join_box_recent_prints,
+    recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
+    recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
+    recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
+    recent_mirror_window, join_mirror_recent_prints, mirror_recent_directions,
 )
 from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -46,6 +50,9 @@ LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://api.bybit.com"
 _PAPER = TradingAccountId("paper")
 MAX_CANDIDATES_PER_PASS = 1
+# One complete 20s recent window plus two existing 8s observer passes.
+# Rotation is scheduling only, not a shorter market-evidence requirement.
+NATIVE_PROBE_TURN_MS = RECENT_BOX_WINDOW_MS + 2 * 8_000
 BOX_ARCHIVE_SLOTS = 16
 BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
@@ -218,6 +225,50 @@ def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: st
         connection.close()
 
 
+def read_triangle_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=triangle_recent_directions)
+
+
+def read_wedge_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=wedge_recent_directions)
+
+
+def read_l_shape_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=l_shape_recent_directions)
+
+
+def read_mirror_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=mirror_recent_directions)
+
+
+def _read_boundary_flow_hosts(database_path, now_ms, *, candidate_id, directions):
+    """Exact approved PAPER host and READY epoch from a query-only snapshot."""
+    path = Path(database_path)
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro", uri=True,
+        timeout=1, isolation_level=None,
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        store = SQLiteStore(connection, path, 1000)
+        with store.read_snapshot():
+            runtime = store.get_robot_runtime_state(_PAPER)
+            if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                    or runtime.recovery_status != "READY"):
+                return ()
+            record = store.get_robot_candidate(candidate_id)
+            if record is None or not directions(record, decision_ms=now_ms):
+                return ()
+            return ((record, runtime.version),)
+    finally:
+        connection.close()
+
+
 def _open_wedge_flow_scope(record) -> bool:
     """Causal OPEN source observation only; no authority over its actual trade."""
     try:
@@ -340,6 +391,7 @@ class PatternFlowObserver:
         )
         self._started = False
         self._flow_probe_symbol: str | None = None
+        self._native_probe_turn: tuple | None = None
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
         self._box_capture_path = box_capture_path
@@ -363,6 +415,17 @@ class PatternFlowObserver:
         self._box_recent: tuple | None = None
         self._box_entry_pin: tuple | None = None
         self._box_entry_callback = None
+        # The Triangle adapter binds its canonical frozen geometry before start.
+        # This is the same single observer/lease and REST cadence, not a new
+        # subscription worker or an independent trading policy.
+        self._triangle_bounds = None
+        self._triangle_callback = None
+        self._wedge_callback = None
+        self._l_shape_callback = None
+        self._mirror_callback = None
+        self._boundary_selected: tuple | None = None
+        self._boundary_recent: tuple | None = None
+        self._boundary_entry_pin: tuple | None = None
         self._last_recent_request_ms: int | None = None
 
     def bind_box_entry_callback(self, callback) -> None:
@@ -373,8 +436,47 @@ class PatternFlowObserver:
             raise TypeError("Box entry callback must be callable")
         self._box_entry_callback = callback
 
+    def bind_triangle_flow(self, bounds_at_ms, callback) -> None:
+        """Bind the existing Triangle owner adapter before observer startup.
+
+        bounds_at_ms(record, event_ms) returns canonical frozen (lower, upper)
+        Decimals or None; callback(record, READY epoch) only notifies the owner.
+        No order can be created or authorized by this source.
+        """
+        if self._started or self._capture_only or self._triangle_callback is not None:
+            raise RuntimeError("Triangle flow cannot be bound")
+        if not callable(bounds_at_ms) or not callable(callback):
+            raise TypeError("Triangle geometry and owner callback required")
+        self._triangle_bounds = bounds_at_ms
+        self._triangle_callback = callback
+
+    def bind_wedge_flow(self, callback) -> None:
+        """Bind the owner notification only; no order authority in the source."""
+        if self._started or self._capture_only or self._wedge_callback is not None:
+            raise RuntimeError("Wedge flow cannot be bound")
+        if not callable(callback):
+            raise TypeError("Wedge owner callback required")
+        self._wedge_callback = callback
+
+    def bind_l_shape_flow(self, callback) -> None:
+        """Bind the owner notification on the same selected recent-flow lease."""
+        if self._started or self._capture_only or self._l_shape_callback is not None:
+            raise RuntimeError("L-shape flow cannot be bound")
+        if not callable(callback):
+            raise TypeError("L-shape owner callback required")
+        self._l_shape_callback = callback
+
+    def bind_mirror_flow(self, callback) -> None:
+        """Bind MIRROR to the same selected lease, not an order executor."""
+        if self._started or self._capture_only or self._mirror_callback is not None:
+            raise RuntimeError("MIRROR flow cannot be bound")
+        if not callable(callback):
+            raise TypeError("MIRROR owner callback required")
+        self._mirror_callback = callback
+
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
+        self._boundary_selected = None
         self._clear_box_cursor()
         self._stop_box_liquidations()
         if self._capture_only:
@@ -395,13 +497,32 @@ class PatternFlowObserver:
         release = getattr(self._hub, "release_flow_only", None)
         if subscribe is None or release is None:
             return
+        self._boundary_selected = None
+        native = not self._capture_only and any(callback is not None for callback in (
+            self._box_entry_callback, self._triangle_callback, self._wedge_callback,
+            self._l_shape_callback, self._mirror_callback))
+        now = self._clock()
+        if native:
+            # Never rotate the passive source during its original protected
+            # handoff. The matcher and owner still control its actual expiry.
+            with self._lock:
+                boundary_pin = self._boundary_entry_pin
+                box_pin = self._box_entry_pin
+            if ((boundary_pin is not None and
+                 now <= boundary_pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS)
+                    or (box_pin is not None and
+                        now <= box_pin[0].end_ms + RECENT_BOX_MAX_AGE_MS)):
+                return None
         allowed = {
             "Falling Wedge", "Rising Wedge", "L-shape", "MIRROR",
             "IKIGAI_BOX",
         }
+        if not self._capture_only and self._triangle_callback is not None:
+            allowed.add("Triangle Compression")
         # Prefer the exact canonical entry phase over earlier warm-up.
         chosen = None
         priority = None
+        ranked = []
         for record in candidates:
             if self._capture_only:
                 # Record only approved, still pre-breakout Wedges. Never
@@ -430,9 +551,13 @@ class PatternFlowObserver:
                 "Rising Wedge": ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED", "OPEN"),
                 "L-shape": ("L_SHAPE_WAITING_RETEST", "RETEST_DETECTED"),
                 "MIRROR": ("RETEST_DETECTED",),
-                "IKIGAI_BOX": ("BOX_ENTRY_READY",)
+                "IKIGAI_BOX": ("BOX_ENTRY_READY",),
+                "Triangle Compression": ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"),
             }
             if phase not in warmable[pattern]:
+                continue
+            triangle = pattern == "Triangle Compression"
+            if triangle and not self._triangle_scope(record, self._clock()):
                 continue
             breakout_ms = (
                 canonical_host_breakout_known_at_ms(record)
@@ -441,14 +566,41 @@ class PatternFlowObserver:
                 and phase == "WAITING_RETEST" else None
             )
             early = breakout_ms is not None and breakout_ms <= self._clock()
+            native_scope = native and bool(self._boundary_scope(record, now))
             score = (
                 -2 if _open_wedge_flow_scope(record)
                 else -1 if early
-                else 0 if existing_pattern_entry_scope(record) is not None else 1,
+                else 0 if triangle or native_scope or existing_pattern_entry_scope(record) is not None else 1,
                 str(record.candidate_id),
             )
+            if native:
+                ranked.append((score, record))
             if priority is None or score < priority:
                 chosen, priority = record, score
+        # Preserve OPEN Wedge fade and proven early-Wedge priority. At an
+        # approved equal-priority tier, the lexical first candidate must
+        # not monopolize the one shared passive lease indefinitely.
+        if native and chosen is not None and priority[0] >= 0:
+            tier = priority[0]
+            peers = sorted(
+                ((score[1], record.symbol.value, record) for score, record in ranked
+                 if score[0] == tier),
+                key=lambda item: item[:2],
+            )
+            previous = self._native_probe_turn
+            current = None
+            if previous is not None and previous[0] == tier:
+                current = next((item for item in peers if item[:2] == previous[1]), None)
+            if (current is not None and
+                    0 <= now - previous[2] < NATIVE_PROBE_TURN_MS):
+                chosen = current[2]
+            else:
+                after = previous[1] if previous is not None and previous[0] == tier else None
+                next_host = next((item for item in peers if after is None or item[:2] > after), peers[0])
+                chosen = next_host[2]
+                self._native_probe_turn = (tier, next_host[:2], now)
+        elif native:
+            self._native_probe_turn = None
         box_epoch = None
         # Existing Wedge/trading flow always wins. A Box may use only the
         # idle capture-only slot, and the original protected Box witness
@@ -521,6 +673,10 @@ class PatternFlowObserver:
                             # Optional L2 failure must not block trading flow.
                             pass
                 if not self._capture_only:
+                    if self._boundary_scope(chosen, self._clock()):
+                        self._stop_box_liquidations()
+                        self._boundary_selected = self._observe_selected_boundary(chosen, context)
+                        return self._boundary_selected
                     selected = self._observe_selected_box(chosen, context)
                     if selected is None:
                         self._stop_box_liquidations()
@@ -641,11 +797,88 @@ class PatternFlowObserver:
             # An optional research failure must not interrupt trading flow.
             return
 
+    def _triangle_scope(self, record, now):
+        if self._triangle_bounds is None:
+            return ()
+        try:
+            directions = triangle_recent_directions(record, decision_ms=now)
+            if not directions:
+                return ()
+            lower, upper = self._triangle_bounds(record, now)
+            if (not isinstance(lower, Decimal) or not isinstance(upper, Decimal)
+                    or not lower.is_finite() or not upper.is_finite()
+                    or not 0 < lower < upper):
+                return ()
+            return directions
+        except Exception:
+            return ()
+
+    @staticmethod
+    def _same_recent_host(record, key):
+        return (record.candidate_id, record.state_revision, record.snapshot_sha256,
+                record.updated_at_ms) == key[:4]
+
+    def _boundary_scope(self, record, now):
+        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            return self._triangle_scope(record, now)
+        if record.signal_snapshot.get("pattern") == "L-shape":
+            return (l_shape_recent_directions(record, decision_ms=now)
+                    if self._l_shape_callback is not None else ())
+        if record.signal_snapshot.get("pattern") == "MIRROR":
+            return (mirror_recent_directions(record, decision_ms=now)
+                    if self._mirror_callback is not None else ())
+        if self._wedge_callback is not None:
+            return wedge_recent_directions(record, decision_ms=now)
+        return ()
+
+    def _boundary_bounds(self, record, stamp):
+        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            return self._triangle_bounds(record, stamp)
+        from robot_state_machine import wedge_flow_bounds
+        return wedge_flow_bounds(record, stamp)
+
+    @staticmethod
+    def _boundary_reader(record):
+        pattern = record.signal_snapshot.get("pattern")
+        if pattern == "L-shape":
+            return read_l_shape_flow_hosts
+        if pattern == "MIRROR":
+            return read_mirror_flow_hosts
+        return (read_triangle_flow_hosts if pattern == "Triangle Compression"
+                else read_wedge_flow_hosts)
+
+    def _observe_selected_boundary(self, chosen, context):
+        if not self._boundary_scope(chosen, self._clock()):
+            return None
+        try:
+            for host, epoch in self._boundary_reader(chosen)(
+                    self._db_path, self._clock(), candidate_id=chosen.candidate_id):
+                key = (chosen.candidate_id, chosen.state_revision,
+                       chosen.snapshot_sha256, chosen.updated_at_ms)
+                if (host.symbol == chosen.symbol and self._same_recent_host(host, key)
+                        and self._boundary_scope(host, self._clock())
+                        and self._hub.promote_flow_research_book(context, rolling=True)):
+                    return host, epoch, context
+        except Exception:
+            return None
+        return None
+
+    def _current_boundary_host(self, key, selected):
+        for host, epoch in self._boundary_reader(selected)(
+                self._db_path, self._clock(), candidate_id=key[0]):
+            if (host.signal_snapshot.get("pattern") == selected.signal_snapshot.get("pattern")
+                    and self._same_recent_host(host, key) and epoch == key[4]
+                    and self._boundary_scope(host, self._clock())):
+                return host, epoch
+        return None
+
     def _clear_box_cursor(self) -> None:
+        # A single cursor follows the chosen Box or boundary-flow lease.
         self._box_cursor = None
         with self._lock:
             self._box_l200 = None
             self._box_recent = None
+            self._boundary_recent = None
 
     def _advance_box_cursor(self, selected, detached, *, decision: int) -> L200BookCursor | None:
         """Observer-thread checkpoint; raw ingress remains a bounded deque."""
@@ -809,6 +1042,431 @@ class PatternFlowObserver:
                 and any(row is witness for row in snapshot["book_frames"])
                 and PatternFlowObserver._window_prints(snapshot, start, end) == prints)
 
+    def _recent_boundary_once(self) -> bool:
+        """One exact overlap request for the already selected boundary lease."""
+        cached = self._box_cursor
+        selected = self._boundary_selected
+        if cached is None or selected is None or self._stop.is_set():
+            return False
+        chosen, _, _ = selected
+        pattern = chosen.signal_snapshot.get("pattern")
+        triangle = pattern == "Triangle Compression"
+        l_shape = pattern == "L-shape"
+        mirror = pattern == "MIRROR"
+        callback = (self._triangle_callback if triangle else self._l_shape_callback
+                    if l_shape else self._mirror_callback if mirror else self._wedge_callback)
+        if callback is None:
+            return False
+        key, context, _ = cached
+        try:
+            now = self._clock()
+            if (self._last_recent_request_ms is not None
+                    and now - self._last_recent_request_ms < 8_000):
+                return False
+            host_and_epoch = self._current_boundary_host(key, chosen)
+            if host_and_epoch is None:
+                self._clear_box_cursor()
+                return False
+            host, ready_epoch = host_and_epoch
+            selected = host, ready_epoch, context
+            detached = self._hub.private_passive_wedge_snapshot(context)
+            cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
+            if cursor is None:
+                return False
+            directions = self._boundary_scope(host, self._clock())
+            if not directions:
+                return False
+            window = (
+                recent_triangle_window(host, detached, cursor, direction=directions[0],
+                                       decision_ms=self._clock())
+                if triangle else recent_l_shape_window(
+                    host, detached, cursor, decision_ms=self._clock())
+                if l_shape else recent_mirror_window(
+                    host, detached, cursor, decision_ms=self._clock())
+                if mirror else recent_wedge_window(
+                    host, detached, cursor, decision_ms=self._clock())
+            )
+            if window is None:
+                return False
+            start, end = window
+            prints = self._window_prints(detached, start, end)
+            witness, epoch = cursor.last, detached["book_epoch"]
+            acks = detached["subscription_acks"]
+            recent = self._json("/v5/market/recent-trade", params={
+                "category": "linear", "symbol": host.symbol.value, "limit": 1000,
+            })
+            decision = self._clock()
+            if triangle:
+                joined = tuple(join_triangle_recent_prints(
+                    host, detached, cursor, recent, direction=direction,
+                    window=window, decision_ms=decision,
+                    bounds_at_ms=lambda stamp: self._triangle_bounds(host, stamp),
+                ) for direction in directions)
+            elif l_shape:
+                joined = (join_l_shape_recent_prints(
+                    host, detached, cursor, recent, window=window, decision_ms=decision),)
+            elif mirror:
+                joined = (join_mirror_recent_prints(
+                    host, detached, cursor, recent, window=window, decision_ms=decision),)
+            else:
+                joined = (join_wedge_recent_prints(
+                    host, detached, cursor, recent, window=window, decision_ms=decision),)
+            results = tuple(result for result in joined
+                            if result is not None and (l_shape or mirror or result.boundary_crossing is not None))
+            if not results or self._stop.is_set():
+                return False
+            if (self._current_boundary_host(key, chosen) is None
+                    or not self._recent_source_matches(
+                        self._hub.private_passive_wedge_snapshot(context),
+                        generation=cursor.generation, epoch=epoch, acks=acks, witness=witness,
+                        start=start, end=end, prints=prints)):
+                self._clear_box_cursor()
+                return False
+            if self._clock() > end + RECENT_BOX_MAX_AGE_MS:
+                return False
+            with self._lock:
+                if self._stop.is_set():
+                    return False
+                self._boundary_recent = (results, context, key[:5], epoch, acks, witness, prints)
+            # Notify only while the same exact receipt is still usable.
+            if not self._get_boundary_recent(host):
+                return False
+            try:
+                callback(host, ready_epoch)
+            except Exception as error:
+                LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)
+            return True
+        except Exception as error:
+            LOGGER.debug("Boundary recent source unavailable: %s", type(error).__name__)
+            return False
+
+    def _boundary_receipts_current(self, record, cached) -> tuple:
+        """Check original host and native live tail on one retained lease."""
+        if cached is None or self._stop.is_set():
+            return ()
+        results, context, key, epoch, acks, witness, prints = cached
+        try:
+            now = self._clock()
+            directions = self._boundary_scope(record, now)
+            if not directions or not self._same_recent_host(record, key):
+                return ()
+            current = self._hub.private_passive_wedge_snapshot(context)
+            valid = []
+            for result in results:
+                direction = result.absorption.direction
+                if (result.candidate_id != record.candidate_id
+                        or result.symbol != record.symbol.value
+                        or result.pattern != record.signal_snapshot.get("pattern")
+                        or direction not in directions
+                        or not result.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS
+                        or not self._recent_source_matches(
+                            current, generation=result.generation, epoch=epoch, acks=acks,
+                            witness=witness, start=result.start_ms, end=result.end_ms, prints=prints)
+                        or not self._recent_native_tail_current(
+                            current, witness=witness, symbol=result.symbol, now=now)):
+                    continue
+                # A known later print back inside/opposite invalidates the
+                # crossing. Do not ignore a late source fact or invent a new one.
+                returned = False
+                for p in current["tape"]["prints"]:
+                    if p.timestamp_ms < result.end_ms:
+                        continue
+                    if result.pattern in ("L-shape", "MIRROR"):
+                        from robot_l_shape import frozen_terms
+                        terms = frozen_terms(record.signal_snapshot)
+                        if (not p.timestamp_ms <= p.received_at_ms <= now
+                                or not (terms.reference < p.price < terms.target
+                                        if direction == "LONG"
+                                        else terms.target < p.price < terms.reference)):
+                            returned = True
+                            break
+                        continue
+                    lower, upper = self._boundary_bounds(record, p.timestamp_ms)
+                    if (not p.timestamp_ms <= p.received_at_ms <= now
+                            or not isinstance(lower, Decimal) or not isinstance(upper, Decimal)
+                            or not lower.is_finite() or not upper.is_finite()
+                            or not 0 < lower < upper
+                            or (p.price <= upper if direction == "LONG" else p.price >= lower)):
+                        returned = True
+                        break
+                if not returned:
+                    valid.append(result)
+            return tuple(valid)
+        except Exception:
+            return ()
+
+    def _get_boundary_recent(self, record) -> tuple:
+        with self._lock:
+            cached = self._boundary_recent
+        return self._boundary_receipts_current(record, cached)
+
+    def get_wedge_recent(self, record) -> tuple:
+        """Live Wedge receipt; no REST, DB writes or order authority."""
+        if record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge"):
+            return ()
+        return self._get_boundary_recent(record)
+
+    def get_l_shape_recent(self, record) -> tuple:
+        if record.signal_snapshot.get("pattern") != "L-shape":
+            return ()
+        return self._get_boundary_recent(record)
+
+    def get_mirror_recent(self, record) -> tuple:
+        if record.signal_snapshot.get("pattern") != "MIRROR":
+            return ()
+        return self._get_boundary_recent(record)
+
+    def _triangle_receipts_current(self, record, cached) -> tuple:
+        # Keep the existing Triangle execution pin family-specific.
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return ()
+        return self._boundary_receipts_current(record, cached)
+
+    def get_triangle_recent(self, record) -> tuple:
+        """Live exact-host Triangle receipt, with no REST, DB writes or order authority."""
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return ()
+        return self._get_boundary_recent(record)
+
+    def pin_triangle_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def pin_wedge_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge"):
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def pin_l_shape_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") != "L-shape":
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def pin_mirror_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") != "MIRROR":
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def _pin_boundary_recent_for_entry(self, record) -> bool:
+        """Retain one original directional wave through protected promotion.
+
+        Reuse the same hub lease as Box. Ambiguous direction, stale tail or an
+        existing pin cannot create another order or extend the wave deadline.
+        """
+        with self._lock:
+            cached = self._boundary_recent
+            if self._boundary_entry_pin is not None or self._box_entry_pin is not None:
+                return False
+        results = self._boundary_receipts_current(record, cached)
+        if len(results) != 1:
+            return False
+        result, = results
+        if result.pattern in ("L-shape", "MIRROR"):
+            # The Scanner already found the setup. Do not require a fictitious
+            # second breakout; the quote owner still checks live price and risk.
+            wave = (result.print_transition.buy_wave_accelerating
+                    if result.absorption.direction == "LONG"
+                    else result.print_transition.sell_wave_accelerating)
+        else:
+            wave = result.boundary_crossing.wave_accelerating
+        if wave is not True:
+            return False
+        _, context, *rest = cached
+        pinned = ((result,), context, *rest)
+        if not self._hub.retain_box_flow_for_promotion(
+                context, expires_at_ms=result.end_ms + RECENT_BOX_MAX_AGE_MS):
+            return False
+        if self._boundary_receipts_current(record, pinned) != (result,):
+            self._hub.release_box_flow_handoff(context)
+            return False
+        # Freeze the original host too: after the canonical owner persists an
+        # intent its revision changes, but the live source must remain the SAME.
+        from copy import deepcopy
+        original = deepcopy(record)
+        with self._lock:
+            self._boundary_entry_pin = (original, pinned)
+        return True
+
+    def get_pinned_triangle_recent(self, record):
+        if record.signal_snapshot.get("pattern") != "Triangle Compression":
+            return None
+        return self._get_pinned_boundary_recent(record)
+
+    def get_pinned_wedge_recent(self, record):
+        if record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge"):
+            return None
+        return self._get_pinned_boundary_recent(record)
+
+    def get_pinned_l_shape_recent(self, record):
+        if record.signal_snapshot.get("pattern") != "L-shape":
+            return None
+        return self._get_pinned_boundary_recent(record)
+
+    def get_pinned_mirror_recent(self, record):
+        if record.signal_snapshot.get("pattern") != "MIRROR":
+            return None
+        return self._get_pinned_boundary_recent(record)
+
+    def _get_pinned_boundary_recent(self, record):
+        """One original pre-commit receipt, including after planned promotion."""
+        with self._lock:
+            pin = self._boundary_entry_pin
+        if pin is None:
+            return None
+        original, cached = pin
+        if (record.signal_snapshot != original.signal_snapshot
+                or record.symbol != original.symbol
+                or not self._same_recent_host(record, cached[2])):
+            return None
+        results = self._boundary_receipts_current(original, cached)
+        return results[0] if len(results) == 1 else None
+
+    def triangle_impulse_source_current(self, record, *, ready_version) -> bool:
+        return self._boundary_impulse_source_current(record, ready_version=ready_version, wedge=False)
+
+    def wedge_impulse_source_current(self, record, *, ready_version) -> bool:
+        return self._boundary_impulse_source_current(record, ready_version=ready_version, wedge=True)
+
+    def l_shape_impulse_source_current(self, record, *, ready_version) -> bool:
+        return self._boundary_impulse_source_current(
+            record, ready_version=ready_version, wedge=False, l_shape=True)
+
+    def mirror_impulse_source_current(self, record, *, ready_version) -> bool:
+        return self._boundary_impulse_source_current(
+            record, ready_version=ready_version, wedge=False, mirror=True)
+
+    def _boundary_impulse_source_current(self, record, *, ready_version, wedge, l_shape=False, mirror=False) -> bool:
+        """Check committed entry against its ORIGINAL pin, never a new wave."""
+        from robot_entry_limit import (
+            TRIANGLE_IMPULSE_LIMIT_MODE, WEDGE_IMPULSE_LIMIT_MODE,
+            triangle_impulse_intent_matches_source, wedge_impulse_intent_matches_source,
+            L_SHAPE_IMPULSE_LIMIT_MODE, l_shape_impulse_intent_matches_source,
+            MIRROR_IMPULSE_LIMIT_MODE, mirror_impulse_intent_matches_source,
+        )
+        mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
+        patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
+            ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+        with self._lock:
+            pin = self._boundary_entry_pin
+        if pin is None:
+            return False
+        original, cached = pin
+        try:
+            execution = record.robot_state["execution"]
+            intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+                               "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+            if (original.signal_snapshot.get("pattern") not in patterns
+                    or record.status not in {"APPROVED", "OPEN"}
+                    or record.trading_account_id.value != "paper"
+                    or record.candidate_id != original.candidate_id
+                    or record.snapshot_sha256 != original.snapshot_sha256
+                    or record.signal_snapshot != original.signal_snapshot
+                    or record.symbol != original.symbol
+                    or record.state_revision <= original.state_revision
+                    or execution["entry_mode"] != mode
+                    or record.robot_state["direction"] != intent["direction"]
+                    or ready_version != cached[2][4]
+                    or execution["entry_admission_version"] != ready_version
+                    or self._clock() > intent["expires_at_ms"]):
+                return False
+            results = self._boundary_receipts_current(original, cached)
+            validator = (mirror_impulse_intent_matches_source if mirror else l_shape_impulse_intent_matches_source if l_shape else
+                         wedge_impulse_intent_matches_source if wedge else triangle_impulse_intent_matches_source)
+            return len(results) == 1 and validator(
+                intent, original, results[0], ready_version=ready_version)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return False
+
+    def triangle_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        return self._boundary_impulse_event_valid(
+            record, book, ready_version=ready_version, now_ms=now_ms, wedge=False)
+
+    def wedge_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        return self._boundary_impulse_event_valid(
+            record, book, ready_version=ready_version, now_ms=now_ms, wedge=True)
+
+    def l_shape_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        return self._boundary_impulse_event_valid(
+            record, book, ready_version=ready_version, now_ms=now_ms, wedge=False, l_shape=True)
+
+    def mirror_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        return self._boundary_impulse_event_valid(
+            record, book, ready_version=ready_version, now_ms=now_ms, wedge=False, mirror=True)
+
+    def _boundary_impulse_event_valid(self, record, book, *, ready_version, now_ms, wedge, l_shape=False, mirror=False) -> bool:
+        """Check original wave AND executable event against frozen live bounds."""
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook
+        try:
+            if not self._boundary_impulse_source_current(
+                    record, ready_version=ready_version, wedge=wedge, l_shape=l_shape, mirror=mirror):
+                return False
+            with self._lock:
+                pin = self._boundary_entry_pin
+            if pin is None:
+                return False
+            original, _ = pin
+            intent = record.robot_state["execution"]["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+            if (not isinstance(book, NormalizedOrderBook)
+                    or book.symbol != record.symbol or book.health is not BookHealth.READY
+                    or not book.bids or not book.asks
+                    or type(now_ms) is not int or type(book.received_at_ms) is not int
+                    or not intent["decision_ms"] <= book.received_at_ms <= now_ms <= intent["expires_at_ms"]
+                    or now_ms - book.received_at_ms > 1000):
+                return False
+            for stamp in (book.source_event_at_ms, book.source_matching_engine_cts_ms):
+                if stamp is not None and (type(stamp) is not int
+                        or not intent["flow_end_ms"] <= stamp <= now_ms):
+                    return False
+            if l_shape or mirror:
+                from robot_l_shape import frozen_terms
+                terms = frozen_terms(original.signal_snapshot)
+                bid, ask = book.bids[0].price.value, book.asks[0].price.value
+                stop, take = Decimal(intent["stop_price"]), Decimal(intent["take_price"])
+                if terms.direction != intent["direction"] or not 0 < bid < ask:
+                    return False
+                return (max(terms.reference, stop) < bid < ask < take
+                        if terms.direction == "LONG"
+                        else take < bid < ask < min(terms.reference, stop))
+            at_event = self._boundary_bounds(original, book.received_at_ms)
+            current = self._boundary_bounds(original, now_ms)
+            if at_event is None or current is None:
+                return False
+            bid, ask = book.bids[0].price.value, book.asks[0].price.value
+            stop, take = Decimal(intent["stop_price"]), Decimal(intent["take_price"])
+            if not 0 < bid < ask:
+                return False
+            if intent["direction"] == "LONG":
+                return max(at_event[1], current[1], stop) < bid < ask < take
+            return take < bid < ask < min(at_event[0], current[0], stop)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+            return False
+
+    def release_triangle_entry_pin(self) -> None:
+        self._release_boundary_entry_pin(("Triangle Compression",))
+
+    def release_wedge_entry_pin(self) -> None:
+        self._release_boundary_entry_pin(("Falling Wedge", "Rising Wedge"))
+
+    def release_l_shape_entry_pin(self) -> None:
+        self._release_boundary_entry_pin(("L-shape",))
+
+    def release_mirror_entry_pin(self) -> None:
+        self._release_boundary_entry_pin(("MIRROR",))
+
+    def _release_boundary_entry_pin(self, patterns=None) -> None:
+        """Release only the selected passive handoff, never protected coverage."""
+        with self._lock:
+            pin = self._boundary_entry_pin
+            if (pin is not None and patterns is not None
+                    and pin[0].signal_snapshot.get("pattern") not in patterns):
+                return
+            self._boundary_entry_pin = None
+        if pin is not None:
+            self._hub.release_box_flow_handoff(pin[1][1])
+
     def recent_once(self) -> bool:
         """One short-window read on the already selected opt-in Box lease.
 
@@ -816,6 +1474,8 @@ class PatternFlowObserver:
         The existing eight-second observer loop is the only caller. Reuse the
         existing recent-trade request cadence fence; never queue catch-up reads.
         """
+        if self._boundary_selected is not None:
+            return self._recent_boundary_once()
         if self._capture_only or self._box_capture_path is None or self._stop.is_set():
             return False
         cached = self._box_cursor
@@ -1049,13 +1709,22 @@ class PatternFlowObserver:
                 end=result.end_ms, prints=prints,
             ):
                 return False
+            return self._recent_native_tail_current(
+                current, witness=witness, symbol=result.absorption.symbol, now=now)
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, StopIteration):
+            return False
+
+    @staticmethod
+    def _recent_native_tail_current(current, *, witness, symbol, now) -> bool:
+        """Shared native L200 tail check for the original pinned wave."""
+        try:
             frames = current["book_frames"]
             first = next(i for i, row in enumerate(frames) if row is witness)
             prior = None
             for received, frame in frames[first:]:
                 ids = _vendor_id(frame)
-                if (ids is None or frame.get("topic") != f"orderbook.200.{result.absorption.symbol}"
-                        or frame["data"].get("s") != result.absorption.symbol
+                if (ids is None or frame.get("topic") != f"orderbook.200.{symbol}"
+                        or frame["data"].get("s") != symbol
                         or type(received) is not int):
                     return False
                 u, seq, cts, stamp = ids
@@ -1081,6 +1750,8 @@ class PatternFlowObserver:
         result = self.get_box_recent(record)
         with self._lock:
             cached = self._box_recent
+            if self._boundary_entry_pin is not None:
+                return False
         if result is None or cached is None or cached[0] is not result:
             return False
         if not self._pinned_box_source_current(cached):
@@ -1464,6 +2135,7 @@ class PatternFlowObserver:
             self._flow_probe_symbol = None
         # Never close a requests.Session while the observer is still using it.
         if not self._thread.is_alive():
+            self._release_boundary_entry_pin()
             self._rest.close()
 
     def early_preview(self, record) -> EarlyPatternFlowPreview | None:
@@ -1652,11 +2324,24 @@ class PatternFlowObserver:
             now_ms=self._clock(),
         )
 
-    def once(self) -> int:
-        """At most one existing approved Robot pattern per M1; zero owner/DB writes."""
+    def once(self, *, include_recent: bool = False) -> int:
+        """One bounded observer pass; return legacy certification count.
+
+        A due OPEN Wedge management certificate gets one existing closed-M1
+        opportunity before native entry. Otherwise the native entry uses the
+        existing recent-trade budget first. Legacy-only callers are unchanged.
+        """
+        previous_request = self._last_recent_request_ms
         now = self._clock()
         if type(now) is not int or now < 180_000:
             return 0
+        # A committed handoff is never renewed. After its original expiry,
+        # release only the passive retained source; protected coverage owns
+        # cancellation/fill/STOP/TAKE independently.
+        with self._lock:
+            pin = self._boundary_entry_pin
+        if pin is not None and now > pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS:
+            self._release_boundary_entry_pin()
         if self._capture_only:
             # Diagnostic topic/files only: no REST reads, certification,
             # cached entry evidence or Robot binding.
@@ -1670,27 +2355,75 @@ class PatternFlowObserver:
                 cid: cached for cid, cached in self._receipts.items()
                 if 0 <= now - cached[0].closed_at_ms <= 120_000
             }
-        if not 2_000 <= now - closed <= 45_000:
+        legacy_window = 2_000 <= now - closed <= 45_000
+        if (not legacy_window and not any(callback is not None for callback in (
+                self._box_entry_callback, self._triangle_callback, self._wedge_callback,
+                self._l_shape_callback, self._mirror_callback))):
+            if include_recent:
+                self.recent_once()
             return 0
 
         candidates = tuple(self._get_candidates())
-        selected_box = self._sync_flow_probe(candidates)
+        selected = self._sync_flow_probe(candidates)
+        selected_box = selected if self._boundary_selected is None else None
         # Keep the cursor warm even when the once-per-M1 REST attempt has
         # already happened. No added REST requests or owner-thread work.
-        if selected_box is not None:
+        if selected is not None:
             try:
-                detached = self._hub.private_passive_wedge_snapshot(selected_box[2])
-                self._advance_box_cursor(selected_box, detached, decision=self._clock())
+                detached = self._hub.private_passive_wedge_snapshot(selected[2])
+                self._advance_box_cursor(selected, detached, decision=self._clock())
             except Exception:
                 self._clear_box_cursor()
         else:
             self._clear_box_cursor()
+        native_attempt = include_recent and (
+            self._boundary_selected is not None
+            or (selected_box is not None and self._box_entry_callback is not None)
+        )
+        if native_attempt and legacy_window:
+            # Existing OPEN Wedge FADING serves actual position management,
+            # not another entry. Give an unattempted management host the
+            # existing closed-M1 pass before competing native entry. The
+            # original per-host/revision/window attempt fence remains binding.
+            management = tuple(record for record in candidates
+                if _open_wedge_flow_scope(record)
+                and (record.candidate_id, record.state_revision, closed) not in self._attempted)
+            if management:
+                count = self._certify_closed_window(management, closed, selected_box)
+                if previous_request != self._last_recent_request_ms:
+                    return count
+        if native_attempt:
+            # The native 20s certificate expires much sooner than a legacy
+            # closed-M1 observation. Even an unsuccessful native REST read
+            # consumes this pass's existing recent-trade budget. If the
+            # source is not yet ready and no read occurred, allow legacy.
+            self.recent_once()
+            if previous_request != self._last_recent_request_ms:
+                return 0
+        if not legacy_window:
+            if include_recent and not native_attempt:
+                self.recent_once()
+            return 0
+        count = self._certify_closed_window(candidates, closed, selected_box)
+        if (include_recent and not native_attempt
+                and previous_request == self._last_recent_request_ms):
+            self.recent_once()
+        return count
+
+    def _certify_closed_window(self, candidates, closed, selected_box) -> int:
+        """Existing bounded legacy certification; no independent REST loop."""
         list_contexts = getattr(
             self._hub, "list_flow_contexts", self._hub.list_contexts,
         )
         contexts = {context.symbol: context for context in list_contexts()}
         eligible = []
         for record in candidates:
+            # The selected native L-shape/MIRROR host uses recent overlap, not an
+            # additional pair of closed-minute REST requests.
+            if (self._boundary_selected is not None
+                    and self._boundary_selected[0].candidate_id == record.candidate_id
+                    and record.signal_snapshot.get("pattern") in ("L-shape", "MIRROR")):
+                continue
             # Also observe a PROVEN host breakout before the old retest
             # entry phase, without changing its Robot order authorization.
             # No guessed Box/foreign breakout timestamps are admitted.
@@ -1834,12 +2567,7 @@ class PatternFlowObserver:
     def _run(self) -> None:
         while not self._stop.wait(8):
             try:
-                previous_request = self._last_recent_request_ms
-                self.once()
-                # Preserve legacy closed-M1 priority and avoid a second
-                # recent-trade request in the same observer pass.
-                if previous_request == self._last_recent_request_ms:
-                    self.recent_once()
+                self.once(include_recent=True)
             except Exception as error:
                 LOGGER.warning(
                     "Pattern flow observer skipped: %s", type(error).__name__,
