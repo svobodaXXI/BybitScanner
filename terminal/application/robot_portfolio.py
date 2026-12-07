@@ -163,8 +163,14 @@ def entry_capital_available(store, account, *, candidate_id, expected_revision):
     facts = collect_portfolio_facts(store, account, auto_decisions=(),
         robot_candidates=store.load_robot_candidates_for_portfolio(
             account, plan_only_status="BOX_PLAN_ONLY"))
+    return _entry_capital_from_facts(record, facts)
+
+
+def _entry_capital_from_facts(record, facts):
+    """Same monetary/ownership predicate for execution and source selection."""
     if not paper_open_exposure_ready(facts):
         return False
+    candidate_id = record.candidate_id
     reservations = facts["reservations"]
     own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
     if own:
@@ -195,6 +201,49 @@ def paper_open_exposure_ready(facts):
         return _number(value) <= Decimal(CAP_RO * RO_USDT)
     except (ValueError, ArithmeticError):
         return False
+
+
+
+def select_native_monitor_candidates(
+    records: Iterable[RobotCandidateRecord], facts: dict, *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """Order currently eligible source hosts, not orders or capital reservations.
+
+    The caller supplies one consistent authoritative PAPER portfolio snapshot
+    (not stored audit facts or a cross-transaction cache). Near-entry identities
+    are independently proven by the native source owner for this exact
+    candidate/revision/digest; stale or absent evidence cannot change priority.
+    Return the ordered cohort, not a transport quota: the observer applies its
+    own existing native scope and measured subscription capacity. At the exact
+    exposure cap staging is still permitted by the canonical contract; the
+    atomic fill gate alone decides the post-fill ceiling.
+    """
+    if not paper_open_exposure_ready(facts):
+        return ()
+    views = {}
+    for view in (*facts.get("robot_ideas", ()), *facts.get("targeting_ideas", ())):
+        key = view["candidate_id"]
+        if key in views:
+            return ()  # inconsistent snapshot
+        views[key] = view
+    priority = set(near_entry)
+    eligible = []
+    for record in records:
+        if record.trading_account_id.value != "paper" or record.status != "APPROVED":
+            continue
+        view = views.get(record.candidate_id)
+        if (view is None or view["symbol"] != record.symbol.value
+                or view["status"] != record.status
+                or view["revision"] != record.state_revision):
+            continue
+        if not _entry_capital_from_facts(record, facts):
+            continue
+        identity = (record.candidate_id, record.state_revision, record.snapshot_sha256)
+        eligible.append((identity not in priority, record.approved_at_ms,
+                         record.candidate_id))
+    # No raw pattern score or speculative time-to-entry is comparable yet.
+    return tuple(candidate_id for _, _, candidate_id in sorted(eligible))
 
 
 def collect_portfolio_facts(
