@@ -499,6 +499,19 @@ class StartReceiptOwnerTests(unittest.TestCase):
             with redirect_stdout(StringIO()) as receipt:
                 assert control.verify_start(SHA) == 2
             assert "POSTCHECK=BLOCKED_PAPER_READINESS" in receipt.getvalue()
+            def core_only(**kwargs):
+                kwargs["component_report"].update(
+                    paper_core="READY", telegram="NOT_READY")
+                return "BLOCKED: Gitless_PAPER_Telegram_or_database_identity_unproven"
+
+            readiness.side_effect = core_only
+            with redirect_stdout(StringIO()) as receipt:
+                assert control.verify_start(SHA) == 2
+            assert "PAPER_CORE_READINESS=READY" in receipt.getvalue()
+            assert "TELEGRAM_READINESS=NOT_READY" in receipt.getvalue()
+            assert "POSTCHECK=BLOCKED_PAPER_READINESS" in receipt.getvalue()
+            assert "POSTCHECK=VERIFIED_PAPER_READY" not in receipt.getvalue()
+            readiness.side_effect = None
             readiness.reset_mock()
             identity.return_value = "c" * 40
             assert control.verify_start(SHA) == 2
