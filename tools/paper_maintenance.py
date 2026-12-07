@@ -78,20 +78,34 @@ def _editor_backend_ready(target: str, database_identity: str) -> bool:
         return False
 
 
-def _editor_telegram_ready(database_identity: str) -> bool:
+def _editor_telegram_status(database_identity: str) -> str:
+    """Distinguish a known same-DB non-ready worker from unknown identity.
+
+    This is a health observation, not process ownership or delivery proof.
+    A transport failure must not be reported as a successful Telegram check.
+    """
     from tools.runtime_intent import http_get
 
     try:
         response = http_get("http://127.0.0.1:8766/health", 3)
-        if response.status != 200:
-            return False
         body = response.json()
-        return (isinstance(body, dict)
-                and body.get("component") == "telegram_monitoring"
-                and body.get("status") == "ready"
-                and body.get("database_identity") == database_identity)
+        if (not isinstance(body, dict)
+                or body.get("component") != "telegram_monitoring"
+                or not isinstance(database_identity, str)
+                or not database_identity
+                or body.get("database_identity") != database_identity):
+            return "UNPROVEN"
+        if response.status == 200 and body.get("status") == "ready":
+            return "READY"
+        if response.status == 503 and body.get("status") == "not_ready":
+            return "NOT_READY"
     except Exception:
-        return False
+        pass
+    return "UNPROVEN"
+
+
+def _editor_telegram_ready(database_identity: str) -> bool:
+    return _editor_telegram_status(database_identity) == "READY"
 
 
 def _editor_runtime_ready(target: str, database_identity: str) -> bool:
@@ -1827,9 +1841,12 @@ def _impulse_preset_blocker(env, target: str) -> str | None:
 
 def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
                           target: str | None = None,
-                          require_gitless_telegram: bool = False) -> str:
+                          require_gitless_telegram: bool = False,
+                          component_report: dict[str, str] | None = None) -> str:
     # The oneshot says only that startup was requested; do not report READY
     # unless the PAPER backend has independently proven its safety.
+    if component_report is not None:
+        component_report.update(paper_core="UNPROVEN", telegram="UNPROVEN")
     from tools.runtime_intent import Unreachable, expected_database_identity, http_get
     try:
         health = http_get("http://127.0.0.1:8765/api/health", 5)
@@ -1866,8 +1883,6 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
         expected = expected_database_identity(root, env)
         if h.get("database_identity") != expected:
             return identity_block
-        if require_gitless_telegram and not _editor_telegram_ready(expected):
-            return identity_block
         if target is not None:
             preset = _impulse_preset_blocker(_release_preset_environment(root, env), target)
             if preset is not None:
@@ -1894,6 +1909,20 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
                 raise ValueError("STOP reentry is not enabled")
     except Exception:
         return "BLOCKED: PAPER core started but Robot READY/reentry not proven"
+    # Only after all canonical trading safety proofs have succeeded may the
+    # read-only status identify an independent PAPER core as READY. The
+    # existing full-release gate still rejects non-ready/unknown Telegram.
+    if component_report is not None:
+        component_report["paper_core"] = "READY"
+    if require_gitless_telegram:
+        if component_report is None:
+            if not _editor_telegram_ready(expected):
+                return identity_block
+        else:
+            status = _editor_telegram_status(expected)
+            component_report["telegram"] = status
+            if status != "READY":
+                return identity_block
     return "READY: exact HEAD, PAPER-only, Robot, Scanner, PAPER_AUTO, reentry and protection confirmed"
 
 
