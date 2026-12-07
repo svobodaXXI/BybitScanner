@@ -626,7 +626,7 @@ def test_be_not_read_without_paper_safety_gate(tmp_path):
                        now_ms=1_800_000_000_000, be_watch=wedge_breakeven_watch) == 0
     assert calls == [BACKEND + "/api/health"]
     assert len(bodies) == 1
-    assert BE_EVIDENCE_PATH not in calls
+    assert BACKEND + BE_EVIDENCE_PATH not in calls
 
 
 def test_rotated_status_endpoint_is_fixed_and_separate(monkeypatch):
@@ -659,7 +659,7 @@ def test_be_oscillation_is_bounded_across_restarts_but_confirmation_immediate(tm
     for i in range(10):
         rc, bodies, calls = _be_outputs(tmp_path, _be_proof("UNKNOWN" if i % 2 else "NONE"),
                                         now=start + i * 35_000)
-        assert rc == 0 and BE_EVIDENCE_PATH in calls
+        assert rc == 0 and BACKEND + BE_EVIDENCE_PATH in calls
         proof = [b for b in bodies if b.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1")]
         assert len(proof) == (1 if i == 0 else 0)
     rc, bodies, _ = _be_outputs(tmp_path, _be_proof("UNKNOWN"), now=start - 1000)
