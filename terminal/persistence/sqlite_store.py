@@ -6494,8 +6494,13 @@ class SQLiteStore:
         """
         self._assert_owner()
         account = trading_account_id.value
+        # The same narrow lineage list is consumed by reachability and the
+        # snapshot projection. Materialize it once per statement rather than
+        # reparse every non-plan snapshot twice. Older SQLite keeps the exact
+        # original query; no persistent cache or change to the read set.
+        materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
         text = self._connection.execute(
-            """WITH named_sources(candidate_id) AS (
+            f"""WITH named_sources(candidate_id) AS {materialized}(
                    SELECT json_extract(signal_snapshot_json, '$.source_box_candidate_id')
                    FROM robot_candidates
                    WHERE trading_account_id=? AND (status < ? OR status > ?)),
