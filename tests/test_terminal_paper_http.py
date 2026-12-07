@@ -3605,34 +3605,3 @@ def test_runtime_shutdown_seals_only_on_complete_evidence():
         assert ended.wait(3)
     finally:
         server.server_close()
-
-
-def test_paper_native_flow_composition_preserves_capture_only_and_binds_capital_reader(monkeypatch, tmp_path):
-    import terminal.runtime.paper_http_server as server
-    from terminal.application import robot_portfolio
-    calls = []
-    rest = SimpleNamespace(close=lambda: None)
-    monkeypatch.setattr(server, "create_bybit_rest_session", lambda: rest)
-    monkeypatch.setattr(robot_portfolio, "read_native_monitor_selection",
-                        lambda path, records: calls.append((path, records)) or ("approved",))
-    path = tmp_path / "paper.sqlite3"
-    registry = _CoverageRegistry(["BTCUSDT", "ETHUSDT"])
-    for enabled in (False, True):
-        hub = server._paper_flow_hub(registry, enabled=enabled)
-        assert hub.flow_only_capacity == (2 if enabled else 1)
-        if not enabled:
-            assert server._paper_flow_observer(
-                hub, path, enabled=False, wedge_capture=False, box_capture=False) is None
-        observer = server._paper_flow_observer(
-            hub, path, enabled=enabled, wedge_capture=True, box_capture=False)
-        try:
-            assert observer._capture_only is (not enabled)
-            if enabled:
-                records = (object(),)
-                assert observer._native_monitor_selector(records) == ("approved",)
-                assert calls == [(path, records)]
-            else:
-                assert observer._native_monitor_selector is None
-                assert calls == []
-        finally:
-            observer.close()
