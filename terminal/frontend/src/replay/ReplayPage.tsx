@@ -11,7 +11,7 @@ import {
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
@@ -695,7 +695,11 @@ export function ReplayPage() {
         executionId: item.execution_id,
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
-        summary: (item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
+        summary: (item.robot_exit_action === "WEDGE_PARTIAL"
+          ? item.robot_partial_reason === "PLUS_TWO_R" ? "Частичная фиксация по +2R"
+            : item.robot_partial_reason === "IMPULSE_FADE" ? "Частичная фиксация при затухании импульса"
+              : "Автоматическая частичная фиксация · причина неизвестна"
+          : item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
           (item.allocation_role === "OPEN" && paperCampaignVisible.attemptIndex !== undefined
             ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
           (item.allocation_role === "CLOSE" && !item.robot_exit_action
@@ -747,8 +751,17 @@ export function ReplayPage() {
         details: "Уровень " + stop.previous_stop + " → " + stop.stop_price,
         provenance: "action_id " + stop.action_id + " · partial execution_id " + stop.partial_execution_id,
       }] : [];
-    return [...signalEvents, ...executions, ...stopEvents, ...observations, ...revisions].sort((a, b) =>
-      a.timeMs - b.timeMs || a.id.localeCompare(b.id));
+    const sufficient = paperFacts.robot_breakeven_stop_unchanged;
+    const sufficientEvents = sufficient && sufficient.occurred_at_ms <= shown.lastTimeMs &&
+      visibleExecutionIds.has(sufficient.partial_execution_id) ? [{
+        id: "stop:unchanged:" + sufficient.partial_execution_id,
+        timeMs: sufficient.occurred_at_ms,
+        category: "PAPER · подтверждённое решение по защите",
+        summary: "STOP уже достаточен для безубытка — перенос не потребовался",
+        details: "Уровень " + sufficient.stop_price + " · не факт итогового безубыточного выхода",
+        provenance: "NO_CHANGE · partial execution_id " + sufficient.partial_execution_id,
+      }] : [];
+    return orderPaperTimeline([...signalEvents, ...executions, ...stopEvents, ...sufficientEvents, ...observations, ...revisions], paperFacts);
   }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
   const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),

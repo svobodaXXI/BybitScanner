@@ -6,16 +6,73 @@ Robot-entry/protection attestations; ambiguous/LEGACY/external evidence is unkno
 from __future__ import annotations
 
 import sqlite3
+import re
+from decimal import Decimal
 from pathlib import Path
+from typing import Mapping
 
 from terminal.domain.models import Category, ExecutionDedupKey, ExecutionId, Origin, TradingAccountId
 from .scoped_statistics_archive import StatisticsScopeError
+
+
+def _historical_partial_reason(reader, trade_id, key):
+    """Classify only the exact partial key already attested by the caller.
+
+    This is persisted decision provenance, not a reconstruction of M1 or prints.
+    A corrupt fade receipt must never fall back to the ordinary +2R label.
+    """
+    try:
+        trade = reader.get_robot_trade(trade_id)
+        candidate = reader.get_robot_candidate(trade.candidate_id)
+        execution = candidate.robot_state["execution"]
+        intent = execution["wedge_be_partial_intent"]
+        fill = reader.get_execution(key)
+        trigger = intent["trigger_candle_end_ms"]
+        price = Decimal(intent["executable_price"])
+        quantity = Decimal(intent["partial_quantity"])
+        if (fill is None or key.exec_id.value != "paper-exec-" + intent["order_link_id"]
+                or fill.quantity.value != quantity
+                or type(trigger) is not int
+                or not trade.entry_time_ms < trigger < fill.exchange_timestamp_ms
+                or not price.is_finite() or price <= 0):
+            return None
+        if "wedge_be_fade_source" in execution:
+            receipt = execution["wedge_be_fade_source"]
+            if (not isinstance(receipt, Mapping)
+                    or set(receipt) != {"version", "candidate_id", "source_revision",
+                                        "source_sha256", "closed_at_ms", "decision_ms",
+                                        "partial_quantity", "estimated_partial_net_usdt"}
+                    or type(receipt["version"]) is not int or receipt["version"] != 1
+                    or receipt["candidate_id"] != candidate.candidate_id
+                    or type(receipt["source_revision"]) is not int
+                    or not 0 <= receipt["source_revision"] < candidate.state_revision
+                    or not isinstance(receipt["source_sha256"], str)
+                    or not re.fullmatch(r"[a-fA-F0-9]{64}", receipt["source_sha256"])
+                    or type(receipt["closed_at_ms"]) is not int
+                    or receipt["closed_at_ms"] != trigger
+                    or type(receipt["decision_ms"]) is not int
+                    or not trigger <= receipt["decision_ms"] <= fill.exchange_timestamp_ms
+                    or trigger - 120_000 <= trade.entry_time_ms
+                    or Decimal(receipt["partial_quantity"]) != quantity):
+                return None
+            net = Decimal(receipt["estimated_partial_net_usdt"])
+            return "IMPULSE_FADE" if net.is_finite() and net > 0 else None
+        risk = abs(trade.average_entry - trade.stop_price)
+        if risk.is_finite() and risk > 0 and (
+            (trade.direction == "LONG" and price >= trade.average_entry + 2 * risk)
+            or (trade.direction == "SHORT" and price <= trade.average_entry - 2 * risk)
+        ):
+            return "PLUS_TWO_R"
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        pass
+    return None
 
 
 def load_order_origins_from_connection(
     connection: sqlite3.Connection, *, account_id: str,
     verified_exit_actions: dict[ExecutionDedupKey, str] | None = None,
     verified_be_stops: dict[ExecutionDedupKey, dict] | None = None,
+    verified_partial_reasons: dict[ExecutionDedupKey, str] | None = None,
 ) -> dict[ExecutionDedupKey, Origin]:
     """Use the CALLER'S read transaction, so fills and origins share one snapshot."""
     if not isinstance(account_id, str) or not account_id.strip() or account_id != account_id.strip():
@@ -216,13 +273,20 @@ def load_order_origins_from_connection(
                         if trade["exit_reason"] == "CATAPULT_FULL" and index == len(keys) - 1:
                             action = "CATAPULT_REMAINDER" if len(keys) == 2 else "CATAPULT_FULL"
                         claims[key] = action
+                        if action == "WEDGE_PARTIAL" and verified_partial_reasons is not None:
+                            reason = _historical_partial_reason(reader, trade["trade_id"], key)
+                            if reason is not None:
+                                verified_partial_reasons[key] = reason
                         if action == "WEDGE_PARTIAL" and verified_be_stops is not None:
                             from terminal.application.robot_breakeven_evidence import (
                                 load_confirmed_historical_wedge_breakeven_stop,
+                                load_confirmed_historical_wedge_sufficient_stop,
                             )
                             stop = load_confirmed_historical_wedge_breakeven_stop(
                                 connection, reader, trade["trade_id"],
                             )
+                            if stop is None:
+                                stop = load_confirmed_historical_wedge_sufficient_stop(reader, trade["trade_id"])
                             if stop is not None and stop["partial_execution_id"] == key.exec_id.value:
                                 verified_be_stops[key] = stop
                 for key in claims:
