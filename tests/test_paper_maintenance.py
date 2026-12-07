@@ -5149,8 +5149,9 @@ def test_legacy_unsealed_paused_successor_only_retires_prior_after_editor_ready(
     )
 
 
+@pytest.mark.parametrize("transport", ("ready", "degraded", "unsealed"))
 def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, transport,
 ):
     """Live Backend + clean STOPPED Robot is resumed without systemctl/STOP."""
     import os
@@ -5190,9 +5191,15 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
         maintenance, "_active_required_flat_proof",
         lambda *_: ("ROBOT_STOPPED", "ROBOT_STOPPED", None),
     )
-    monkeypatch.setattr(maintenance, "_editor_telegram_ready", lambda *_: True)
+    monkeypatch.setattr(maintenance, "_editor_telegram_ready",
+                        lambda *_: transport == "ready")
+    monkeypatch.setattr(maintenance, "_telegram_degraded_owner", lambda *_: True)
+    monkeypatch.setattr(maintenance, "_ordinary_core_frozen_receipt",
+                        lambda *_a, **_kw: transport == "degraded")
     monkeypatch.setattr(maintenance, "_paper_full_readiness",
                         lambda **_kw: "READY: full PAPER verified")
+    monkeypatch.setattr(maintenance, "_paper_update_readiness",
+                        lambda **_kw: maintenance._CORE_RUNNING)
     monkeypatch.setattr(shutdown, "_database_path", lambda *_: db)
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(intent, "expected_database_identity", lambda *_: identity)
@@ -5244,8 +5251,15 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
 
     result = maintenance._start_active_stopped_paper(
         target, root=tmp_path, env_file=None, trusted_uid=os.geteuid(),
+        allow_degraded_telegram=transport != "ready",
     )
-    assert result == "READY: full PAPER verified"
+    if transport == "unsealed":
+        assert result.startswith("BLOCKED:")
+        assert steps == []
+        assert not list(journal.glob(".robot-stopped-start-*"))
+        return
+    assert result == (maintenance._CORE_RUNNING if transport == "degraded"
+                      else "READY: full PAPER verified")
     assert steps == ["ROBOT", "SCANNER", "PAPER_AUTO"]
     assert len(list(journal.glob(".robot-stopped-start-*"))) == 1
 
@@ -5255,6 +5269,7 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
     scanner[0] = "SCANNER_STOPPED"
     assert maintenance._start_active_stopped_paper(
         target, root=tmp_path, env_file=None, trusted_uid=os.geteuid(),
+        allow_degraded_telegram=transport != "ready",
     ).startswith("BLOCKED:")
     assert steps == ["ROBOT", "SCANNER", "PAPER_AUTO"]
 
