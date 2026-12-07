@@ -604,6 +604,7 @@ def test_read_pin_status_is_read_only(tmp_path, context, case, expected):
     ("update", "VERIFIED_EDITOR_ONLY"),
     ("start", "VERIFIED_PAPER_READY"),
     ("update-and-start", "VERIFIED_PAPER_READY"),
+    ("update-and-start", "VERIFIED_PAPER_CORE_ONLY"),
     ("start", "BLOCKED"),
     ("start", "NOT_APPLICABLE"),  # legacy journal receipt, not readiness
 ])
@@ -681,6 +682,10 @@ def test_owner_status_rejects_invalid_request_before_reservation(context, change
     ("start", "FINISHED_OK", "VERIFIED_EDITOR_ONLY"),
     ("start", "RUNNING", "VERIFIED_PAPER_READY"),
     ("update-and-start", "FAILED", "VERIFIED_PAPER_READY"),
+    ("update", "FINISHED_OK", "VERIFIED_PAPER_CORE_ONLY"),
+    ("stop", "FINISHED_OK", "VERIFIED_PAPER_CORE_ONLY"),
+    ("update-and-start", "RUNNING", "VERIFIED_PAPER_CORE_ONLY"),
+    ("update-and-start", "FAILED", "VERIFIED_PAPER_CORE_ONLY"),
 ])
 def test_signed_start_postcheck_cannot_escape_action_and_lifecycle(action, state, postcheck):
     identity = dict(owner_request_id="c" * 32, owner_action=action, target_sha="d" * 40)

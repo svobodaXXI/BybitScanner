@@ -3453,6 +3453,62 @@ def test_full_gitless_readiness_requires_same_db_telegram(monkeypatch, tmp_path)
     assert maintenance._paper_full_readiness(**args).startswith("READY:")
 
 
+@pytest.mark.parametrize("http_status, worker_status, same_identity, expected", (
+    (200, "ready", True, "READY"),
+    (503, "not_ready", True, "NOT_READY"),
+    (503, "not_ready", False, "UNPROVEN"),
+    (200, "ready", False, "UNPROVEN"),
+    (503, "ready", True, "UNPROVEN"),
+    (200, "not_ready", True, "UNPROVEN"),
+    (500, "not_ready", True, "UNPROVEN"),
+))
+def test_release_component_status_does_not_conflate_core_with_telegram(
+    monkeypatch, tmp_path, http_status, worker_status, same_identity, expected,
+):
+    from tools import paper_maintenance as maintenance, runtime_intent
+
+    target, identity = "a" * 40, "d" * 64
+    monkeypatch.setattr(runtime_intent, "expected_database_identity",
+                        lambda *_args, **_kw: identity)
+    calls = []
+    payloads = {
+        "/api/health": dict(ok=True, component="paper_backend", mode="paper",
+                            paper_live_safe=True, robot_admission_ready=True,
+                            scanner_acceptance_ready=True, build_sha=target,
+                            database_identity=identity),
+        "/api/robot/protection-health": dict(ok=True, healthy=True),
+        "/api/scanner/status": dict(ok=True, mode="SCANNER_RUNNING"),
+        "/api/robot/autopilot": dict(ok=True, mode="PAPER_AUTO",
+                                    trading_account_id={"value": "paper"}),
+    }
+
+    def get(url, _timeout):
+        calls.append(url)
+        if url.endswith(":8766/health"):
+            payload = dict(component="telegram_monitoring", status=worker_status,
+                           database_identity=identity if same_identity else "c" * 64)
+            return SimpleNamespace(status=http_status, json=lambda: payload)
+        payload = next(value for path, value in payloads.items() if url.endswith(path))
+        return SimpleNamespace(status=200, json=lambda: payload)
+
+    monkeypatch.setattr(runtime_intent, "http_get", get)
+    report = {}
+    args = dict(root=tmp_path, env_file=None, target=target,
+                require_gitless_telegram=True, component_report=report)
+    result = maintenance._paper_full_readiness(**args, readiness=lambda: True)
+    assert report == dict(paper_core="READY", telegram=expected)
+    assert result.startswith("READY:") == (expected == "READY")
+    assert sum(url.endswith(":8766/health") for url in calls) == 1
+
+    # A Telegram outage must never conceal failure of the canonical durable
+    # Robot gate or turn it into trading readiness.
+    calls.clear()
+    result = maintenance._paper_full_readiness(**args, readiness=lambda: False)
+    assert result.startswith("BLOCKED:")
+    assert report == dict(paper_core="UNPROVEN", telegram="UNPROVEN")
+    assert not any(url.endswith(":8766/health") for url in calls)
+
+
 def test_full_gitless_readiness_rejects_wrong_backend_db_even_with_telegram(monkeypatch, tmp_path):
     import tools.paper_maintenance as maintenance
     import tools.runtime_intent as runtime_intent
@@ -5093,8 +5149,9 @@ def test_legacy_unsealed_paused_successor_only_retires_prior_after_editor_ready(
     )
 
 
+@pytest.mark.parametrize("transport", ("ready", "degraded", "unsealed"))
 def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, transport,
 ):
     """Live Backend + clean STOPPED Robot is resumed without systemctl/STOP."""
     import os
@@ -5134,9 +5191,15 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
         maintenance, "_active_required_flat_proof",
         lambda *_: ("ROBOT_STOPPED", "ROBOT_STOPPED", None),
     )
-    monkeypatch.setattr(maintenance, "_editor_telegram_ready", lambda *_: True)
+    monkeypatch.setattr(maintenance, "_editor_telegram_ready",
+                        lambda *_: transport == "ready")
+    monkeypatch.setattr(maintenance, "_telegram_degraded_owner", lambda *_: True)
+    monkeypatch.setattr(maintenance, "_ordinary_core_frozen_receipt",
+                        lambda *_a, **_kw: transport == "degraded")
     monkeypatch.setattr(maintenance, "_paper_full_readiness",
                         lambda **_kw: "READY: full PAPER verified")
+    monkeypatch.setattr(maintenance, "_paper_update_readiness",
+                        lambda **_kw: maintenance._CORE_RUNNING)
     monkeypatch.setattr(shutdown, "_database_path", lambda *_: db)
     monkeypatch.setattr(release, "verify_release", lambda *_: target)
     monkeypatch.setattr(intent, "expected_database_identity", lambda *_: identity)
@@ -5188,8 +5251,15 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
 
     result = maintenance._start_active_stopped_paper(
         target, root=tmp_path, env_file=None, trusted_uid=os.geteuid(),
+        allow_degraded_telegram=transport != "ready",
     )
-    assert result == "READY: full PAPER verified"
+    if transport == "unsealed":
+        assert result.startswith("BLOCKED:")
+        assert steps == []
+        assert not list(journal.glob(".robot-stopped-start-*"))
+        return
+    assert result == (maintenance._CORE_RUNNING if transport == "degraded"
+                      else "READY: full PAPER verified")
     assert steps == ["ROBOT", "SCANNER", "PAPER_AUTO"]
     assert len(list(journal.glob(".robot-stopped-start-*"))) == 1
 
@@ -5199,6 +5269,7 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
     scanner[0] = "SCANNER_STOPPED"
     assert maintenance._start_active_stopped_paper(
         target, root=tmp_path, env_file=None, trusted_uid=os.geteuid(),
+        allow_degraded_telegram=transport != "ready",
     ).startswith("BLOCKED:")
     assert steps == ["ROBOT", "SCANNER", "PAPER_AUTO"]
 
@@ -5722,3 +5793,136 @@ def test_release_unit_defaults_reject_ambiguous_declaration(tmp_path):
     unit.write_text(f"[Service]\nEnvironment={m._BOX_IMPULSE}=1\nEnvironment={m._BOX_IMPULSE}=0\n")
     with pytest.raises(ValueError, match="declaration unproven"):
         m._release_preset_environment(tmp_path, {})
+
+
+@pytest.mark.parametrize("defect", (None, "foreign_pid", "duplicate_listener",
+                                    "wrong_cmd", "wrong_db", "changed_invocation"))
+def test_degraded_telegram_requires_exact_local_owner(monkeypatch, tmp_path, defect):
+    from tools import paper_maintenance as m, vps_release_resume as resume
+
+    root, units, proc = (tmp_path / name for name in ("release", "units", "proc"))
+    root.mkdir()
+    units.mkdir()
+    proc.mkdir()
+    source = root / "deploy/systemd"
+    source.mkdir(parents=True)
+    unit = "bybitscanner-telegram.service"
+    (source / unit).write_text("exact unit")
+    (units / unit).write_text("exact unit")
+    worker = proc / "123"
+    worker.mkdir()
+    (worker / "cwd").symlink_to(root, target_is_directory=True)
+    (worker / "cmdline").write_bytes(
+        os.fsencode(root / "venv/bin/python") + b"\0"
+        + os.fsencode(root / ("other.py" if defect == "wrong_cmd" else "telegram_monitoring.py"))
+        + b"\0")
+    monkeypatch.setattr(resume, "UNIT_DIR", units)
+    monkeypatch.setattr(m, "Path", lambda name: proc if name == "/proc" else Path(name))
+    monkeypatch.setattr(m, "_editor_telegram_status",
+                        lambda _: "UNPROVEN" if defect == "wrong_db" else "NOT_READY")
+    states = []
+    def run(argv, **kwargs):
+        if argv[0] == "systemctl":
+            states.append(1)
+            invocation = "b" * 32 if defect == "changed_invocation" and len(states) > 1 else "a" * 32
+            out = ("LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=123\n"
+                   f"FragmentPath={units / unit}\nDropInPaths=\nInvocationID={invocation}\n")
+        else:
+            assert argv[:3] == ["ss", "-H", "-ltnp"]
+            pid = 124 if defect == "foreign_pid" else 123
+            out = f'LISTEN 0 5 127.0.0.1:8766 0.0.0.0:* users:(("python",pid={pid},fd=3))\n'
+            if defect == "duplicate_listener":
+                out += out
+        return SimpleNamespace(returncode=0, stdout=out)
+    monkeypatch.setattr(m.subprocess, "run", run)
+    assert m._telegram_degraded_owner(root, "d" * 64) is (defect is None)
+
+
+@pytest.mark.parametrize("defect", (None, "no_stop_receipt", "unknown_owner", "unsafe_core"))
+def test_ordinary_degraded_release_seals_distinct_frozen_core_only(
+    monkeypatch, tmp_path, defect,
+):
+    import json
+    from tools import paper_maintenance as m, vps_release_identity as release
+    from tools import vps_gitless_release_activate as activation
+
+    target, old, identity = "a" * 40, "b" * 40, "d" * 64
+    root, stage, transactions = (tmp_path / n for n in ("root", "stage", "transactions"))
+    root.mkdir()
+    stage.mkdir()
+    installed = [old]
+    steps = []
+    uid = os.geteuid()
+    monkeypatch.setattr(release, "verify_release", lambda *_a, **_kw: installed[0])
+    monkeypatch.setattr(m, "_pre_stop_required_nonflat_blocker", lambda *_a, **_kw: None)
+    monkeypatch.setattr(m, "_impulse_preset_configuration_blocker", lambda *_a: None)
+    monkeypatch.setattr(m, "_durable_editor_freeze", lambda *_a: identity)
+    monkeypatch.setattr(m, "_editor_backend_ready", lambda *_a: True)
+    monkeypatch.setattr(m, "_editor_robot_state", lambda *_a: ("ROBOT_STOPPED", "ROBOT_STOPPED"))
+    monkeypatch.setattr(m, "_paper_start_quiescent", lambda *_a: defect != "unsafe_core")
+    monkeypatch.setattr(m, "_telegram_degraded_owner", lambda *_a: defect != "unknown_owner")
+    class Owner:
+        def __init__(self, **_kw):
+            pass
+        def run(self, scope, *, before_mutation):
+            assert scope == "all" and before_mutation()
+            steps.append("STOP")
+            return SimpleNamespace(ok=True, runtime_stopped=True)
+    monkeypatch.setattr(m, "RuntimeShutdown", Owner)
+    def install(sha, **kw):
+        assert sha == target and kw["stopped_proof"].runtime_stopped
+        steps.append("INSTALL")
+        journal = transactions / target
+        journal.mkdir(mode=0o700)
+        blobs = {"terminal/runtime/paper_http_server.py": "e" * 40,
+                 "tools/vps_release_identity.py": "e" * 40}
+        for name, value in (("old.json", old), ("target.json", target)):
+            (journal / name).write_text(json.dumps({"build_sha": value, "blobs": blobs}))
+        (journal / "units.json").write_text("{}")
+        if defect == "no_stop_receipt":
+            (transactions / (".stop-confirmed-" + target)).unlink()
+        installed[0] = target
+        return "INSTALLED_STOPPED: exact"
+    def resume(sha, **kw):
+        assert sha == target and kw["allow_degraded_telegram"] is True
+        steps.append("RESUME")
+        return m._CORE_FROZEN
+    monkeypatch.setattr(activation, "activate_staged_release", install)
+    monkeypatch.setattr(m, "resume_installed_release", resume)
+    result = m.deploy_staged_editor_only(
+        target, stage=stage, root=root, transactions=transactions, trusted_uid=uid,
+        preflight=lambda *_a, **_kw: None, require_paper_preset=True,
+        auto_prepare_paused=True, allow_degraded_telegram=True,
+    )
+    journal = transactions / target
+    assert steps == ["STOP", "INSTALL", "RESUME"]
+    assert not (journal / "editor-ready").exists()
+    if defect is None:
+        assert result == m._CORE_FROZEN
+        assert m._ordinary_core_frozen_receipt(transactions, target, uid=uid)
+        assert m._record_one_shot_stop_intent(transactions, "c" * 40, uid=uid, root=root)
+    else:
+        assert result.startswith("BLOCKED: core_frozen_receipt_unproven")
+        assert not (journal / "paper-core-frozen").exists()
+
+
+@pytest.mark.parametrize("defect", (None, "unsealed", "foreign_owner", "protection"))
+def test_core_only_postcheck_requires_live_proof_and_sealed_transaction(
+    monkeypatch, tmp_path, defect,
+):
+    from tools import paper_maintenance as m, runtime_intent, vps_release_identity
+    target = "a" * 40
+    monkeypatch.setattr(runtime_intent, "expected_database_identity", lambda *_a: "d" * 64)
+    monkeypatch.setattr(vps_release_identity, "verify_release", lambda *_a: target)
+    monkeypatch.setattr(m, "_ordinary_core_frozen_receipt",
+                        lambda *_a, **_kw: defect != "unsealed")
+    monkeypatch.setattr(m, "_telegram_degraded_owner",
+                        lambda *_a: defect != "foreign_owner")
+    def full(**kw):
+        kw["component_report"].update(
+            paper_core="UNPROVEN" if defect == "protection" else "READY",
+            telegram="NOT_READY")
+        return "BLOCKED: full proof"
+    monkeypatch.setattr(m, "_paper_full_readiness", full)
+    observed = m._paper_update_readiness(root=tmp_path, env_file=None, target=target)
+    assert observed == (m._CORE_RUNNING if defect is None else "BLOCKED: full proof")

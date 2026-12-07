@@ -146,7 +146,7 @@ def _safe_owner_snapshot(raw, request):
     # NOT_APPLICABLE is historical lifecycle evidence only, never PAPER proof.
     expected = ({"VERIFIED_EDITOR_ONLY", "BLOCKED"} if state == "FINISHED_OK"
                 and raw["owner_action"] in EDITOR_ACTIONS else
-                {"VERIFIED_PAPER_READY", "BLOCKED", "NOT_APPLICABLE"}
+                {"VERIFIED_PAPER_READY", "VERIFIED_PAPER_CORE_ONLY", "BLOCKED", "NOT_APPLICABLE"}
                 if state == "FINISHED_OK" and raw["owner_action"] in START_ACTIONS else
                 {"NOT_APPLICABLE"} if state == "FINISHED_OK" else {"NOT_RUN"})
     if postcheck not in expected:
