@@ -160,9 +160,14 @@ def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subpr
                 try:
                     with redirect_stdout(StringIO()) as proof:
                         rc = verify_start(target)
-                    if (rc == 0 and
-                            "POSTCHECK=VERIFIED_PAPER_READY" in proof.getvalue().splitlines()):
+                    markers = [line for line in proof.getvalue().splitlines()
+                               if line.startswith("POSTCHECK=")]
+                    if rc == 0 and markers == ["POSTCHECK=VERIFIED_PAPER_READY"]:
                         postcheck = "VERIFIED_PAPER_READY"
+                    elif (rc == 0 and markers == ["POSTCHECK=VERIFIED_PAPER_CORE_ONLY"]
+                          and "PAPER_CORE_READINESS=READY" in proof.getvalue().splitlines()
+                          and "TELEGRAM_READINESS=NOT_READY" in proof.getvalue().splitlines()):
+                        postcheck = "VERIFIED_PAPER_CORE_ONLY"
                 except Exception:
                     pass
             else:
@@ -599,6 +604,13 @@ def verify_start(target: str) -> int:
         if proof.startswith("READY:"):
             print("POSTCHECK=VERIFIED_PAPER_READY")
             return 0
+        if components == {"paper_core": "READY", "telegram": "NOT_READY"}:
+            from tools.paper_maintenance import _sealed_degraded_core
+            if _sealed_degraded_core(
+                    root=root, env_file=Path("/etc/bybitscanner/paper.env"),
+                    target=target, report=components):
+                print("POSTCHECK=VERIFIED_PAPER_CORE_ONLY")
+                return 0
         # Do not expose exception text or raw journal data.
         print("POSTCHECK=BLOCKED_PAPER_READINESS")
         return 2
