@@ -113,6 +113,82 @@ def _editor_runtime_ready(target: str, database_identity: str) -> bool:
             and _editor_telegram_ready(database_identity))
 
 
+def _telegram_degraded_owner(root: Path, database_identity: str) -> bool:
+    """Prove the installed, single local worker even when its polling is down.
+
+    Only an exact same-DB 503 qualifies. An absent, foreign, malformed,
+    ambiguous or unreachable worker is not an independently proven owner.
+    No start/restart or external API call is performed here.
+    """
+    from tools.vps_release_resume import UNIT_DIR, _verify_reviewed_dropins
+
+    unit = "bybitscanner-telegram.service"
+
+    def state() -> dict:
+        reply = subprocess.run(
+            ["systemctl", "show", unit, "--no-pager",
+             "--property=LoadState,ActiveState,SubState,MainPID,FragmentPath,DropInPaths,InvocationID"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if reply.returncode != 0:
+            raise ValueError("telegram_systemd_unproven")
+        fields = {}
+        for line in reply.stdout.splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key in fields:
+                raise ValueError("telegram_systemd_ambiguous")
+            fields[key] = value
+        return fields
+
+    try:
+        before = state()
+        pid = before.get("MainPID", "")
+        installed = UNIT_DIR / unit
+        if (before.get("LoadState") != "loaded"
+                or before.get("ActiveState") != "active"
+                or before.get("SubState") != "running"
+                or not pid.isascii() or not pid.isdecimal() or int(pid) <= 0
+                or re.fullmatch(r"[0-9a-f]{32}", before.get("InvocationID", "")) is None
+                or before.get("FragmentPath") != str(installed)
+                or installed.is_symlink() or not installed.is_file()
+                or installed.read_bytes() != (root / "deploy/systemd" / unit).read_bytes()):
+            return False
+        _verify_reviewed_dropins(unit, before.get("DropInPaths", ""))
+        process = Path("/proc") / pid
+        if (process.joinpath("cwd").resolve(strict=True) != root.resolve(strict=True)
+                or process.joinpath("cmdline").read_bytes().split(b"\\0")[:-1]
+                != [os.fsencode(root / "venv/bin/python"),
+                    os.fsencode(root / "telegram_monitoring.py")]):
+            return False
+        listeners = subprocess.run(
+            ["ss", "-H", "-ltnp", "sport = :8766"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        lines = listeners.stdout.strip().splitlines()
+        if (listeners.returncode != 0 or len(lines) != 1
+                or len(lines[0].split()) < 6
+                or lines[0].split()[3] != "127.0.0.1:8766"
+                or re.findall(r"pid=(\\d+)", lines[0]) != [pid]):
+            return False
+        return (_editor_telegram_status(database_identity) == "NOT_READY"
+                and state() == before)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return False
+
+
+_CORE_FROZEN = "READY: PAPER_CORE_FROZEN; TELEGRAM_NOT_READY"
+_CORE_RUNNING = "READY: PAPER_CORE_RUNNING; TELEGRAM_NOT_READY"
+
+
+def _editor_core_frozen(target: str, identity: str, *, root: Path,
+                        env_file: Path | None) -> bool:
+    """Ordinary owner update only: no incident reconciliation on a 503."""
+    return (_editor_backend_ready(target, identity)
+            and _editor_robot_state(root, env_file) == ("ROBOT_STOPPED", "ROBOT_STOPPED")
+            and _paper_start_quiescent(root, env_file)
+            and _telegram_degraded_owner(root, identity))
+
+
 def _resume_missing_telegram(
     target: str, database_identity: str, *, root: Path, runner, probe,
 ) -> str:
@@ -169,6 +245,7 @@ def resume_installed_release(
     runner=subprocess.run, resume_proof=None, freeze_proof=None,
     runtime_ready=None, readiness_wait_seconds: float = 8.0,
     clock=time.monotonic, sleep=time.sleep,
+    allow_degraded_telegram: bool = False,
 ) -> str:
     """Resume a VERIFIED, already-installed Gitless release without STOP/deploy.
 
@@ -197,6 +274,18 @@ def resume_installed_release(
             except (ReleaseIdentityBlocked, OSError):
                 return "BLOCKED: installed_release_content_unproven"
         return "READY: exact installed PAPER release, Telegram and EDITOR_ONLY already proven; no mutation"
+    def degraded() -> bool:
+        if not allow_degraded_telegram or runtime_ready is not None:
+            return False
+        from tools.vps_release_identity import ReleaseIdentityBlocked, verify_release
+        try:
+            return (verify_release(root) == target
+                    and _editor_core_frozen(target, identity, root=root, env_file=env_file))
+        except (ReleaseIdentityBlocked, OSError, ValueError, sqlite3.Error):
+            return False
+
+    if degraded():
+        return _CORE_FROZEN
     # If the backend was started before a transport failure, do not restart
     # it or re-run STOP. Recover only a proven-absent worker, one time.
     if runtime_ready is None and _editor_backend_ready(target, identity):
@@ -241,6 +330,8 @@ def resume_installed_release(
     while not probe(target, identity):
         remaining = deadline - clock()
         if remaining <= 0:
+            if degraded():
+                return _CORE_FROZEN
             return "BLOCKED: EDITOR_ONLY_postconditions_unproven; no Scanner or PAPER_AUTO requested"
         sleep(min(0.5, remaining))
     return "READY: exact installed PAPER release, Telegram and EDITOR_ONLY proven; no Scanner/PAPER_AUTO start"
@@ -1924,6 +2015,27 @@ def _paper_full_readiness(*, root: Path, env_file: Path | None, readiness=None,
             if status != "READY":
                 return identity_block
     return "READY: exact HEAD, PAPER-only, Robot, Scanner, PAPER_AUTO, reentry and protection confirmed"
+
+
+def _paper_update_readiness(*, root: Path, env_file: Path | None,
+                            target: str) -> str:
+    """Full proof first; accept only the explicitly proven transport degradation."""
+    report = {}
+    proof = _paper_full_readiness(
+        root=root, env_file=env_file, target=target,
+        require_gitless_telegram=True, component_report=report,
+    )
+    if proof.startswith("READY:"):
+        return proof
+    if report == {"paper_core": "READY", "telegram": "NOT_READY"}:
+        from tools.runtime_intent import expected_database_identity
+        try:
+            identity = expected_database_identity(root, _environment(env_file))
+            if _telegram_degraded_owner(root, identity):
+                return _CORE_RUNNING
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            pass
+    return proof
 
 
 def _paper_start_quiescence_blocker(root: Path, env_file: Path | None) -> str | None:
