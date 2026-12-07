@@ -1224,11 +1224,16 @@ class SQLiteStore:
         # Partial index prevents each protected-book event from parsing all
         # historical candidates on a symbol. Only anomalous recovery markers
         # enter this tiny index; exact candidate evidence stays in the main row.
-        ("robot_candidates_emergency_quarantine",
+        # The current symbol/account fence also includes Box EXIT-0. The
+        # two-marker legacy partial index cannot serve the full OR predicate.
+        # Use a new index name so existing stores receive the exact predicate
+        # on normal open; older indexes are left untouched.
+        ("robot_candidates_emergency_quarantine_v2",
          "robot_candidates(trading_account_id, symbol) "
          "WHERE robot_state_json IS NOT NULL AND ("
          "json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL "
-         "OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL)"),
+         "OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL "
+         "OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL)"),
     )
 
     @staticmethod
