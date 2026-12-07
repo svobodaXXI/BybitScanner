@@ -767,7 +767,11 @@ class PatternFlowObserver:
                 if lease is None:
                     continue
                 detached = self._hub.private_passive_wedge_snapshot(context)
-                checkpoint = self._native_cursor_checkpoint(lease, detached, cached, decision=now)
+                # Receipt timestamps may advance during the cohort walk or
+                # during detachment. Bind each immutable snapshot to its own
+                # actual post-detach clock, never to the start of the pass.
+                decision = self._clock()
+                checkpoint = self._native_cursor_checkpoint(lease, detached, cached, decision=decision)
                 self._native_pool[symbol] = identity, context, checkpoint
                 if checkpoint is None or pinned_context is not None:
                     continue
@@ -775,27 +779,27 @@ class PatternFlowObserver:
                 cursor = checkpoint[2]
                 pattern = host.signal_snapshot.get("pattern")
                 if box:
-                    window = recent_box_window(host, detached, cursor, decision_ms=now)
+                    window = recent_box_window(host, detached, cursor, decision_ms=decision)
                 elif pattern == "Triangle Compression":
-                    directions = self._boundary_scope(host, now)
+                    directions = self._boundary_scope(host, decision)
                     window = (recent_triangle_window(host, detached, cursor,
-                              direction=directions[0], decision_ms=now) if directions else None)
+                              direction=directions[0], decision_ms=decision) if directions else None)
                 elif pattern == "L-shape":
-                    window = recent_l_shape_window(host, detached, cursor, decision_ms=now)
+                    window = recent_l_shape_window(host, detached, cursor, decision_ms=decision)
                 elif pattern == "MIRROR":
-                    window = recent_mirror_window(host, detached, cursor, decision_ms=now)
+                    window = recent_mirror_window(host, detached, cursor, decision_ms=decision)
                 else:
-                    window = recent_wedge_window(host, detached, cursor, decision_ms=now)
+                    window = recent_wedge_window(host, detached, cursor, decision_ms=decision)
                 if window is None:
                     continue
                 if pattern in ("Triangle Compression", "Falling Wedge", "Rising Wedge"):
                     if not native_boundary_window_actionable(
-                            host, detached, cursor, directions=self._boundary_scope(host, now),
-                            window=window, decision_ms=now,
+                            host, detached, cursor, directions=self._boundary_scope(host, decision),
+                            window=window, decision_ms=decision,
                             bounds_at_ms=lambda stamp: self._boundary_bounds(host, stamp)):
                         continue
                 elif not native_fixed_window_actionable(
-                        host, detached, window=window, decision_ms=now):
+                        host, detached, window=window, decision_ms=decision):
                     continue
                 ready.append((lease, checkpoint, box))
             except Exception:

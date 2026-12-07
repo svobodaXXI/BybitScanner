@@ -77,7 +77,12 @@ class ObserverTests(unittest.TestCase):
     def test_selected_native_pool_turn_advances_only_after_rest_attempt(self):
         self._selected_native_pool_ready_peer(competing_flat=False, both_ready=True)
 
-    def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False):
+    def test_selected_native_pool_accepts_receipts_arriving_during_detach(self):
+        self._selected_native_pool_ready_peer(
+            competing_flat=False, both_ready=True, clock_during_detach=True)
+
+    def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False,
+                                         clock_during_detach=False):
         from copy import deepcopy
         from dataclasses import replace
         from terminal.market_data.passive_box_replay import (
@@ -121,6 +126,16 @@ class ObserverTests(unittest.TestCase):
         contexts = {symbol: SimpleNamespace(symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")}
         snapshots = {"BTCUSDT": source1, "ETHUSDT": cold}
         leases, released, callbacks = set(), [], []
+        clock = [now]
+        if clock_during_detach:
+            clock[0] = max(received for received, _ in source2["book_frames"]) - 1
+            self.assertLess(clock[0], now)
+        def detach(ctx):
+            if clock_during_detach:
+                # The first snapshot contains a receipt that arrived during
+                # this pass, after the initial cohort decision timestamp.
+                clock[0] = now
+            return snapshots[ctx.symbol]
         def subscribe(symbol):
             leases.add(symbol)
             return contexts[symbol]
@@ -129,12 +144,11 @@ class ObserverTests(unittest.TestCase):
             leases.discard(symbol)
         hub = SimpleNamespace(flow_only_capacity=2, subscribe_flow_only=subscribe,
             release_flow_only=release, promote_flow_research_book=lambda ctx, rolling=False: True,
-            private_passive_wedge_snapshot=lambda ctx: snapshots[ctx.symbol],
+            private_passive_wedge_snapshot=detach,
             retain_box_flow_for_promotion=lambda ctx, expires_at_ms: True,
             release_box_flow_handoff=lambda ctx: None,
             list_contexts=lambda: ())
         records = [later, first]  # colder source has first policy priority
-        clock = [now]
         rest = _REST(recent2 if both_ready else recent1, None, None)
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: clock[0],
             get_candidates=lambda: tuple(records), box_capture_path=Path("unused-box.json"))
