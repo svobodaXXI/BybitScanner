@@ -36,6 +36,24 @@ describe("LiveAccountInventory", () => {
     expect(screen.queryByRole("button", { name: /Wallet|Equity|РО|Mark Price/ })).not.toBeInTheDocument();
   });
 
+  it("does not display absent PnL as zero, while preserving a proven zero", () => {
+    const { rerender } = render(<LiveAccountInventory projection={projection} {...props} />);
+    const row = () => screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")!;
+    for (const raw of [null, undefined, "", " ", "invalid", "Infinity"]) {
+      rerender(<LiveAccountInventory projection={{ ...projection, positions: [
+        { ...projection.positions[0], unrealized_pnl: raw },
+      ] }} {...props} />);
+      expect(row().querySelector(".live-position-pnl strong")).toHaveTextContent("— USDT");
+      expect(row().querySelector(".live-position-pnl small")).toHaveTextContent(/^—$/);
+      expect(row().querySelector(".live-position-pnl")).not.toHaveClass("profit", "loss");
+    }
+    rerender(<LiveAccountInventory projection={{ ...projection, positions: [
+      { ...projection.positions[0], unrealized_pnl: "0" },
+    ] }} {...props} />);
+    expect(row().querySelector(".live-position-pnl strong")).toHaveTextContent("0.00 USDT");
+    expect(row().querySelector(".live-position-pnl small")).toHaveTextContent("0.00%");
+  });
+
   it("keeps MAIN entry amounts and total unchanged when marks move", () => {
     const { rerender } = render(<LiveAccountInventory projection={projection} {...props} />);
     rerender(<LiveAccountInventory projection={{ ...projection, positions: projection.positions.map(position => ({

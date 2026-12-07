@@ -10,11 +10,14 @@ const side = (value: unknown) => {
   const normalized = text(value).toUpperCase();
   return normalized === "LONG" || normalized === "SHORT" ? normalized : "—";
 };
-const pnlTone = (value: unknown) => {
+// Match the main position badge: absent or invalid PnL is not zero.
+const readPnl = (value: unknown): number | null => {
+  if (typeof value !== "string" || !value.trim()) return null;
   const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric > 0
-    ? "profit" : Number.isFinite(numeric) && numeric < 0 ? "loss" : "";
+  return Number.isFinite(numeric) ? numeric : null;
 };
+const pnlTone = (numeric: number | null) =>
+  numeric !== null && numeric > 0 ? "profit" : numeric !== null && numeric < 0 ? "loss" : "";
 
 const formatUsdt = (value: unknown) => {
   const numeric = Number(value);
@@ -84,8 +87,9 @@ export function LiveAccountInventory({
               : positions.map(({ position, originalIndex }, index) => {
                 const symbol = text(position.symbol);
                 const normalizedSide = side(position.side);
-                const percent = positionPnlPercentFromEntryNotional(
-                  Number(position.unrealized_pnl), Number(position.size), Number(position.average_entry),
+                const pnl = readPnl(position.unrealized_pnl);
+                const percent = pnl === null ? null : positionPnlPercentFromEntryNotional(
+                  pnl, Number(position.size), Number(position.average_entry),
                 );
                 const value = displayedValues[index];
                 const navigate = () => symbol !== "—" && onNavigate(symbol);
@@ -96,8 +100,8 @@ export function LiveAccountInventory({
                   <button aria-label={`Открыть ${symbol} в Trading Workspace`}
                     className="live-position-select" onClick={navigate} type="button" />
                   <span className="live-position-primary"><strong>{symbol}</strong><b>{normalizedSide}</b></span>
-                  <span className={`live-position-pnl ${pnlTone(position.unrealized_pnl)}`}>
-                    <strong>{formatUsdt(position.unrealized_pnl)} USDT</strong>
+                  <span className={`live-position-pnl ${pnlTone(pnl)}`}>
+                    <strong>{pnl === null ? "—" : formatUsdt(pnl)} USDT</strong>
                     <small>{percent === null ? "—" : formatPositionPnlPercent(percent)}</small>
                   </span>
                   <span className="live-position-details">
