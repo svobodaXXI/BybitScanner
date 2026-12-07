@@ -48,7 +48,7 @@ from mirror_retest_observer import (
 )
 from retest_account_risk import position_worst_case_loss_usdt
 from robot_candidate_store import load_candidate
-from terminal.application.paper_daily_equity import paper_daily_equity_facts_in_transaction
+from terminal.application.paper_daily_equity import msk_day_start_ms
 from terminal.application.robot_autopilot import daily_loss_gate_enabled, daily_loss_gate_facts
 from terminal.domain.models import Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
@@ -157,8 +157,11 @@ def read_account_facts(
 
     from terminal.application.robot_autopilot_shadow import _daily_loss_gate
 
-    business_date = paper_daily_equity_facts_in_transaction(
-        reader, account, as_of_ms=now_ms, marks={}, max_mark_age_ms=0).business_date_msk
+    # The audit partition depends only on the explicit clock, not on account equity.
+    # The authoritative daily-loss gate below still replays the full journal once.
+    if type(now_ms) is not int:
+        raise ValueError("explicit integer as_of_ms and non-negative max_mark_age_ms are required")
+    business_date, _ = msk_day_start_ms(now_ms)
     decisions = reader.load_robot_auto_decisions_for_admission(
         account, candidate_ref="", source_identity="", policy_version="",
         business_date_msk=str(business_date))
