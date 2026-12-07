@@ -338,6 +338,16 @@ class PortfolioTests(unittest.TestCase):
                         signal_snapshot={"i": i}, approved_at_ms=1, updated_at_ms=1)[0]
                 for i in range(18):
                     other(i)
+                # Compare the exact historical read set with the pre-change SQL
+                # on actual immutable Box source/child rows and other candidates.
+                views = store.load_robot_candidates_for_portfolio(ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+                with patch.object(sqlite3, "sqlite_version_info", (3, 34, 0)):
+                    original_views = store.load_robot_candidates_for_portfolio(
+                        ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+                self.assertEqual(views, original_views)
+                by_id = {view.candidate_id: view for view in views}
+                self.assertEqual(by_id[saved.candidate_id].signal_snapshot, saved.signal_snapshot)
+                self.assertEqual(by_id[record.candidate_id].signal_snapshot, record.signal_snapshot)
                 self.assertEqual(collect_portfolio_facts(store, ACCOUNT, auto_decisions=())["occupied_ro"], 19)
                 monitor = runtime._robot_breakout_monitor
                 self.assertTrue(monitor._advance_box_entry_ready(record))
