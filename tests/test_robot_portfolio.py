@@ -649,6 +649,50 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(facts["occupied_ro"], 0)
         self.assertEqual(self.store.robot_account_quarantines(ACCOUNT), {})
 
+    def test_quarantine_read_index_includes_box_exit_and_preserves_history_fences(self):
+        index = "robot_candidates_emergency_quarantine_v2"
+        self._seed_unproven_emergency(marker="pending")
+        old, _ = self.store.create_robot_candidate(
+            candidate_id="old-box-exit", trading_account_id=ACCOUNT,
+            symbol=Symbol("BOXUSDT"), status="APPROVED",
+            signal_snapshot={"pattern": "IKIGAI_BOX", "symbol": "BOXUSDT"},
+            approved_at_ms=1, updated_at_ms=1)
+        self.store.save_robot_candidate_state(
+            old.candidate_id, status="INVALIDATED", expected_revision=old.state_revision,
+            updated_at_ms=2, robot_state={"execution": {"box_emergency_close_intent": {
+                "slot": 0, "symbol": "BOXUSDT", "order_id": "unproven-exit"}}})
+        expected = {"BOXUSDT": ("old-box-exit",), "SOONUSDT": ("old-soon",)}
+        for i in range(600):
+            row, _ = self.store.create_robot_candidate(
+                candidate_id=f"history-{i}", trading_account_id=ACCOUNT,
+                symbol=Symbol(f"HIST{i % 40}USDT"), status="APPROVED",
+                signal_snapshot={"pattern": "Triangle Compression", "index": i},
+                approved_at_ms=1, updated_at_ms=1)
+            self.store.save_robot_candidate_state(
+                row.candidate_id, status="EXPIRED", expected_revision=row.state_revision,
+                updated_at_ms=2, robot_state={"phase": "EXPIRED"})
+        def steps(store):
+            count = 0
+            def tick():
+                nonlocal count
+                count += 1
+                return 0
+            store._connection.set_progress_handler(tick, 1)
+            try:
+                self.assertEqual(store.robot_account_quarantines(ACCOUNT), expected)
+            finally:
+                store._connection.set_progress_handler(None, 0)
+            return count
+        indexed = steps(self.store)
+        self.store._connection.execute(f"DROP INDEX {index}")
+        unindexed = steps(self.store)
+        self.assertGreater(unindexed, indexed * 3)
+        version = self.store._connection.execute("PRAGMA user_version").fetchone()[0]
+        with SQLiteStore.open(self.store.path) as reopened:
+            self.assertEqual(reopened._connection.execute("PRAGMA user_version").fetchone()[0], version)
+            self.assertLess(steps(reopened), unindexed // 3)
+            self.assertFalse(collect_portfolio_facts(reopened, ACCOUNT)["available"])
+
     def test_malformed_pending_marker_does_not_certify_risk(self):
         old, _ = self.store.create_robot_candidate(
             candidate_id="bad-marker", trading_account_id=ACCOUNT,
