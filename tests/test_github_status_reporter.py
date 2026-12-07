@@ -624,3 +624,27 @@ def test_be_not_read_without_paper_safety_gate(tmp_path):
     assert calls == [BACKEND + "/api/health"]
     assert len(bodies) == 1
     assert BE_EVIDENCE_PATH not in calls
+
+
+def test_rotated_status_endpoint_is_fixed_and_separate(monkeypatch):
+    from tools import github_status_reporter as module
+    from tools.github_diagnostic_transport import ISSUE_URL as DIAGNOSTIC_URL
+
+    class Response:
+        status = 201
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    calls = []
+    def fake_open(request, timeout):
+        calls.append(request.full_url)
+        assert request.get_method() == "POST"
+        assert json.loads(request.data) == {"body": "status"}
+        return Response()
+
+    monkeypatch.setattr(module, "urlopen", fake_open)
+    module._post("x" * 40, "status")
+    assert calls == ["https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"]
+    assert calls[0] != DIAGNOSTIC_URL
