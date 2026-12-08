@@ -1329,15 +1329,18 @@ class PatternFlowObserver:
         callback = (self._triangle_callback if triangle else self._l_shape_callback
                     if l_shape else self._mirror_callback if mirror else self._wedge_callback)
         if callback is None:
+            self._native_stage("boundary_callback_unbound")
             return False
         key, context, _ = cached
         try:
             now = self._clock()
             if (self._last_recent_request_ms is not None
                     and now - self._last_recent_request_ms < 8_000):
+                self._native_stage("boundary_rest_cadence")
                 return False
             host_and_epoch = self._current_boundary_host(key, chosen)
             if host_and_epoch is None:
+                self._native_stage("boundary_host_changed")
                 self._clear_box_cursor()
                 return False
             host, ready_epoch = host_and_epoch
@@ -1345,6 +1348,7 @@ class PatternFlowObserver:
             detached = self._hub.private_passive_wedge_snapshot(context)
             cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
             if cursor is None:
+                self._native_stage("boundary_cursor_lost")
                 return False
             directions = self._boundary_scope(host, self._clock())
             if not directions:
@@ -1360,6 +1364,7 @@ class PatternFlowObserver:
                     host, detached, cursor, decision_ms=self._clock())
             )
             if window is None:
+                self._native_stage("boundary_window_lost")
                 return False
             start, end = window
             prints = self._window_prints(detached, start, end)
@@ -1367,6 +1372,7 @@ class PatternFlowObserver:
             acks = detached["subscription_acks"]
             if self._native_monitor_selector is not None:
                 self._native_pool_last = host.candidate_id
+            self._native_stage("boundary_rest_attempt")
             recent = self._json("/v5/market/recent-trade", params={
                 "category": "linear", "symbol": host.symbol.value, "limit": 1000,
             })
@@ -1389,15 +1395,18 @@ class PatternFlowObserver:
             results = tuple(result for result in joined
                             if result is not None and (l_shape or mirror or result.boundary_crossing is not None))
             if not results or self._stop.is_set():
+                self._native_stage("boundary_join_unproven")
                 return False
             if (self._current_boundary_host(key, chosen) is None
                     or not self._recent_source_matches(
                         self._hub.private_passive_wedge_snapshot(context),
                         generation=cursor.generation, epoch=epoch, acks=acks, witness=witness,
                         start=start, end=end, prints=prints)):
+                self._native_stage("boundary_source_changed")
                 self._clear_box_cursor()
                 return False
             if self._clock() > end + RECENT_BOX_MAX_AGE_MS:
+                self._native_stage("boundary_receipt_expired")
                 return False
             with self._lock:
                 if self._stop.is_set():
@@ -1405,13 +1414,17 @@ class PatternFlowObserver:
                 self._boundary_recent = (results, context, key[:5], epoch, acks, witness, prints)
             # Notify only while the same exact receipt is still usable.
             if not self._get_boundary_recent(host):
+                self._native_stage("boundary_tail_unproven")
                 return False
             try:
+                self._native_stage("boundary_owner_notified")
                 callback(host, ready_epoch)
             except Exception as error:
+                self._native_stage("boundary_owner_exception")
                 LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)
             return True
         except Exception as error:
+            self._native_stage("boundary_attempt_exception")
             LOGGER.debug("Boundary recent source unavailable: %s", type(error).__name__)
             return False
 
