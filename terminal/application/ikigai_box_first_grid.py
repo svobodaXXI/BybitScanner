@@ -276,8 +276,8 @@ def build_box_impulse_limit_intent(
 def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
     """Reuse the existing account headroom and portfolio collectors.
 
-    The legacy loss collector only bounds pending Box orders. An unowned
-    or non-Box working LIMIT cannot be silently omitted from its commitments.
+    Pending Box and exactly owned standalone boundary LIMITs are bounded.
+    Unknown working LIMITs cannot be silently omitted from commitments.
     Existing candidate reservations establish identity, not executed exposure.
     Retain the loss commitment checks; actual exposure is fenced on fill.
     """
@@ -302,8 +302,13 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
             if not isinstance(source_id, str):
                 continue
             owners.update(o.order_id.value for o in store.load_box_order_ownership(source_id))
-        if any(order.order_id.value not in owners for order in active):
-            return None
+        from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+        for order in active:
+            if order.order_id.value in owners:
+                continue
+            matches = [candidate for candidate in candidates if candidate.symbol == order.symbol]
+            if len(matches) != 1 or native_pending_entry_loss(store, matches[0], order) is None:
+                return None
     facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks)
     risk = account_risk_limit(daily_gate=facts.daily_gate,
                               committed_worst_case_usdt=facts.committed_worst_case_usdt)
