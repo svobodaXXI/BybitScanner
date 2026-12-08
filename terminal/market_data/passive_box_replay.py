@@ -488,11 +488,16 @@ def native_ack_bound(ack, *, generation, anchor_ms, cutoff_ms):
             and type(sent) is int and 0 <= sent <= min(anchor_ms, received))
 
 
-def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
+def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_failure=None):
     """Select the latest bracketed past interval, without price selection or IO."""
+    def reject(reason):
+        if on_failure is not None:
+            on_failure(reason)
+        return None
+
     try:
         if not isinstance(cursor, L200BookCursor):
-            return None
+            return reject("window_cursor_type")
         tape, frames = snapshot["tape"], snapshot["book_frames"]
         if (cursor.symbol != symbol or cursor.known != record.updated_at_ms
                 or tape["symbol"] != symbol or tape["generation"] != cursor.generation
@@ -500,35 +505,43 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
                 or tape["continuity"] != "UNPROVEN"
                 or type(cursor.epoch) is not int or cursor.epoch != snapshot["book_epoch"]
                 or cursor.anchor is None or not frames or cursor.last is not frames[-1]
-                or not isinstance(tape["prints"], tuple) or not tape["prints"]):
-            return None
+                or not isinstance(tape["prints"], tuple)):
+            return reject("window_source_binding")
+        if not tape["prints"]:
+            return reject("window_empty_tape")
         for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
             ack = snapshot["subscription_acks"][topic]
             if not native_ack_bound(ack, generation=cursor.generation,
                                     anchor_ms=cursor.anchor[0], cutoff_ms=decision_ms):
-                return None
+                return reject("window_ack_binding")
         prints = tape["prints"]
         if any(not isinstance(p, ObservedPrint) or type(p.received_at_ms) is not int
                or not p.timestamp_ms <= p.received_at_ms <= decision_ms for p in prints):
-            return None
+            return reject("window_print_clock")
         end = min(prints[-1].timestamp_ms, cursor.previous[2])
         start = end - RECENT_BOX_WINDOW_MS
         if not record.updated_at_ms < start < end <= decision_ms <= end + RECENT_BOX_MAX_AGE_MS:
-            return None
+            return reject("window_stale" if decision_ms > end + RECENT_BOX_MAX_AGE_MS
+                          else "window_interval_clock")
         if any(snapshot["subscription_acks"][topic]["received_at_ms"] > start
                for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}")):
-            return None
+            return reject("window_ack_warmup")
         if prints[0].timestamp_ms >= start or prints[-1].timestamp_ms < end:
-            return None
+            return reject("window_print_bracket")
         midpoint = start + RECENT_BOX_WINDOW_MS // 2
         if not any(start <= p.timestamp_ms < midpoint for p in prints) or not any(
                 midpoint <= p.timestamp_ms < end for p in prints):
-            return None
-        if not cursor.window(start=start, end=end, decision=decision_ms)[1]:
-            return None
+            return reject("window_print_halves")
+        book_status, book_states = cursor.window(start=start, end=end, decision=decision_ms)
+        if not book_states:
+            return reject({
+                "WINDOW_INCOMPLETE": "window_book_end_missing",
+                "BASELINE_NOT_AVAILABLE": "window_book_baseline_missing",
+                "INVALID_RECEIPT": "window_book_clock",
+            }.get(book_status, "window_book_witness"))
         return start, end
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
-        return None
+        return reject("window_malformed")
 
 
 def _recent_print_transition(selected, *, symbol, start, end, decision_ms):
@@ -604,12 +617,14 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
 
 
 
-def recent_box_window(record, snapshot, cursor, *, decision_ms):
+def recent_box_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _box_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope.symbol, decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope.symbol, decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -677,13 +692,15 @@ def triangle_recent_directions(record, *, decision_ms):
                  if _triangle_recent_symbol(record, direction, decision_ms) is not None)
 
 
-def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
+def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms, on_failure=None):
     """Select an exact short past interval without requiring an M1 close."""
     symbol = _triangle_recent_symbol(record, direction, decision_ms)
     if symbol is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=symbol, decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=symbol, decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -714,12 +731,14 @@ def wedge_recent_directions(record, *, decision_ms):
     return (scope[1],) if scope is not None else ()
 
 
-def recent_wedge_window(record, snapshot, cursor, *, decision_ms):
+def recent_wedge_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _wedge_recent_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -797,12 +816,14 @@ def l_shape_recent_directions(record, *, decision_ms):
     return (scope[1],) if scope is not None else ()
 
 
-def recent_l_shape_window(record, snapshot, cursor, *, decision_ms):
+def recent_l_shape_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _l_shape_recent_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -827,12 +848,14 @@ def mirror_recent_directions(record, *, decision_ms):
     return (scope[1],) if scope is not None else ()
 
 
-def recent_mirror_window(record, snapshot, cursor, *, decision_ms):
+def recent_mirror_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _mirror_recent_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
