@@ -180,13 +180,20 @@ def read_account_facts(
             direction=trade.direction, quantity=trade.entry_quantity, entry_price=trade.average_entry,
             stop_price=trade.stop_price, fee_rate=PAPER_FEE_RATE))
     for candidate in reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN")):
-        if reader.load_active_paper_limits(account, Symbol(candidate.symbol.value)):
-            # Pending entry: a Box grid's frozen whole-grid net STOP loss bounds it (counted on top of any
-            # filled part: conservative); any other pending entry is unproven (-> WAIT).
+        orders = reader.load_active_paper_limits(account, Symbol(candidate.symbol.value))
+        if orders:
+            # Box retains the existing conservative whole-grid bound.
+            # Standalone native entry risk uses the same durable proof as
+            # the entry account guard; any other obligation stays unknown.
             snapshot = candidate.signal_snapshot or {}
-            plan = snapshot.get("plan") if snapshot.get("pattern") == "IKIGAI_BOX" else None
-            loss = ((plan or {}).get("full_position") or {}).get("net_stop_loss")
-            committed.append(Decimal(str(loss)) if loss is not None else None)
+            if snapshot.get("pattern") == "IKIGAI_BOX":
+                plan = snapshot.get("plan")
+                loss = ((plan or {}).get("full_position") or {}).get("net_stop_loss")
+                committed.append(Decimal(str(loss)) if loss is not None else None)
+            else:
+                from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+                committed.append(native_pending_entry_loss(reader, candidate, orders[0])
+                                 if len(orders) == 1 else None)
     return AccountFacts(daily_gate=gate, committed_worst_case_usdt=committed)
 
 
