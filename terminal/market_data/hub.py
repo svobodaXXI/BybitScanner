@@ -360,6 +360,7 @@ class MarketDataHub:
         if type(flow_only_capacity) is not int or flow_only_capacity < 1:
             raise ValueError("passive flow capacity must be a positive integer")
         self._flow_only_capacity = flow_only_capacity
+        self._native_flow_wakeup: threading.Event | None = None
         self._instruments = instruments
         self._context_factory = context_factory
         self._connection_factory = connection_factory
@@ -548,6 +549,20 @@ class MarketDataHub:
                 if self._flow_only.get(normalized) is passive and self._ws is ws:
                     self._send_flow_only(ws, passive)
         return passive
+
+    def bind_native_flow_wakeup(self, event: threading.Event) -> None:
+        """One optional coalesced wake signal, never a market-data consumer."""
+        if not isinstance(event, threading.Event):
+            raise TypeError("expected native flow wake event")
+        with self._lock:
+            if self._stop.is_set() or self._native_flow_wakeup is not None:
+                raise RuntimeError("native flow wakeup cannot be bound")
+            self._native_flow_wakeup = event
+
+    def unbind_native_flow_wakeup(self, event: threading.Event) -> None:
+        with self._lock:
+            if self._native_flow_wakeup is event:
+                self._native_flow_wakeup = None
 
     def promote_flow_research_book(self, context: object, *, rolling: bool = False) -> bool:
         """Add only L200 to an existing passive lease, never acquire a symbol."""
@@ -1146,6 +1161,12 @@ class MarketDataHub:
                     if result:
                         flow.trades_subscription_state = "SUBSCRIBED"
                         flow.trade_bootstrap_complete = True
+                        # Only native rolling passive sources may wake the
+                        # existing off-ingress observer. No payload, queue,
+                        # REST, owner call or new market-data listener here.
+                        if (flow.rolling_book and self._native_flow_wakeup is not None
+                                and flow.receipt_socket is self._ws and self._ws is not None):
+                            self._native_flow_wakeup.set()
             return
         if topic == f"orderbook.{context.public_orderbook.depth}.{symbol}":
             # Stamp the ORIGINAL frame at ingress, never invent a vendor
