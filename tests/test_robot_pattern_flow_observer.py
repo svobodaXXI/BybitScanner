@@ -252,6 +252,85 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_idle_activity_probe_prioritizes_active_peer_without_evicting_warm_host(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+            retire_unproven_flow_only=lambda context: False,
+        )
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+
+        def response(symbol, offsets):
+            return {"retCode": 0, "time": clock[0], "result": {
+                "category": "linear", "list": [
+                    {"symbol": symbol, "time": str(clock[0] - age)} for age in offsets
+                ],
+            }}
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                first = contexts["BTCUSDT"]
+                rest.recent = response("XRPUSDT", (114532,))
+                observer._probe_native_activity()
+                self.assertEqual(observer._native_activity["XRPUSDT"], (clock[0], False))
+                observer._probe_native_activity()
+                self.assertEqual(len(rest.requests), 1)
+                clock[0] += 8000
+                rest.recent = response("ADAUSDT", (21000, 15000, 1590))
+                observer._probe_native_activity()
+                self.assertEqual(observer._native_activity["ADAUSDT"], (clock[0], True))
+                self.assertEqual(len(rest.requests), 2)
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                clock[0] = 240_000 + NATIVE_PROBE_TURN_MS
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ADAUSDT"})
+                self.assertIs(contexts["BTCUSDT"], first)
+                self.assertEqual(len(rest.requests), 2)
+        finally:
+            observer.close()
+
+    def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
+        clock = [240_000]
+        rest = _REST({"retCode": 1}, {}, {})
+        observer = PatternFlowObserver(SimpleNamespace(), rest, "unused",
+                                       clock_ms=lambda: clock[0], get_candidates=lambda: ())
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        try:
+            observer._native_activity_candidates = ("ADAUSDT",)
+            observer._last_recent_request_ms = clock[0] - 7999
+            observer._probe_native_activity()
+            self.assertEqual(rest.requests, [])
+            clock[0] += 1
+            observer._probe_native_activity()
+            self.assertEqual(observer._native_activity["ADAUSDT"], (clock[0], None))
+            self.assertEqual(len(rest.requests), 1)
+            self.assertEqual(observer._last_recent_request_ms, clock[0])
+        finally:
+            observer.close()
+
     def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
         clock = [180_000]
         observer = PatternFlowObserver(
