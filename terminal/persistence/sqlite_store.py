@@ -6494,37 +6494,44 @@ class SQLiteStore:
         """
         self._assert_owner()
         account = trading_account_id.value
-        # The same narrow lineage list is consumed by reachability and the
-        # snapshot projection. Materialize it once per statement rather than
-        # reparse every non-plan snapshot twice. Older SQLite keeps the exact
-        # original query; no persistent cache or change to the read set.
+        # Keep the intermediate relations narrow. UNION ALL of explicit
+        # status ranges lets the account/status index skip frozen plans;
+        # never materialize SELECT * (large immutable snapshot blobs).
+        # Each non-plan lineage is extracted once. The final primary-key
+        # lookup preserves the exact original reachable rows and snapshots.
         materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
         text = self._connection.execute(
-            f"""WITH named_sources(candidate_id) AS {materialized}(
-                   SELECT json_extract(signal_snapshot_json, '$.source_box_candidate_id')
-                   FROM robot_candidates
-                   WHERE trading_account_id=? AND (status < ? OR status > ?)),
-               reachable AS (
-                   SELECT * FROM robot_candidates
-                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+            f"""WITH nonplan(candidate_id, source_id) AS {materialized}(
+                   SELECT candidate_id, json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
                    UNION ALL
-                   SELECT * FROM robot_candidates
+                   SELECT candidate_id, json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+                   FROM robot_candidates WHERE trading_account_id=? AND status > ?),
+               named_sources(candidate_id) AS {materialized}(
+                   SELECT DISTINCT source_id FROM nonplan WHERE source_id IS NOT NULL),
+               reachable(candidate_id) AS (
+                   SELECT candidate_id FROM nonplan
+                   UNION ALL
+                   SELECT candidate_id FROM robot_candidates
                    WHERE trading_account_id=? AND status=? AND candidate_id IN (
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
                SELECT json_group_array(json_object(
-                   'candidate_id', candidate_id, 'trading_account_id', trading_account_id,
-                   'symbol', symbol, 'status', status, 'snapshot_sha256', snapshot_sha256,
-                   'robot_state_json', robot_state_json, 'state_revision', state_revision,
-                   'approved_at_ms', approved_at_ms, 'updated_at_ms', updated_at_ms,
+                   'candidate_id', c.candidate_id, 'trading_account_id', c.trading_account_id,
+                   'symbol', c.symbol, 'status', c.status, 'snapshot_sha256', c.snapshot_sha256,
+                   'robot_state_json', c.robot_state_json, 'state_revision', c.state_revision,
+                   'approved_at_ms', c.approved_at_ms, 'updated_at_ms', c.updated_at_ms,
                    'snapshot', CASE
-                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
-                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
-                       THEN signal_snapshot_json END))
-               FROM reachable""",
-            (account, plan_only_status, plan_only_status,
-             account, plan_only_status, plan_only_status,
+                       WHEN (CASE WHEN n.candidate_id IS NOT NULL THEN n.source_id
+                                  ELSE json_extract(c.signal_snapshot_json, '$.source_box_candidate_id')
+                             END) IS NOT NULL
+                         OR c.candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN c.signal_snapshot_json END))
+               FROM reachable r
+               JOIN robot_candidates c ON c.candidate_id=r.candidate_id
+               LEFT JOIN nonplan n ON n.candidate_id=c.candidate_id""",
+            (account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
         ).fetchone()[0]
         rows = json.loads(text)
