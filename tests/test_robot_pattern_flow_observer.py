@@ -202,6 +202,92 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_late_l200_snapshot_retires_only_bad_lease_and_bounds_retry(self):
+        from copy import deepcopy
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        host, source, _, _, _, now = fixture.recent_fixture()
+        _, fresh, _, _, _, next_now = fixture.recent_fixture(day_offset=8000)
+        first, peer = _candidate(), _candidate()
+        peer.candidate_id = "peer"
+        peer.symbol = SimpleNamespace(value="ETHUSDT")
+        for record in (first, peer):
+            record.updated_at_ms = host.updated_at_ms
+            record.snapshot_sha256 = "a" * 64
+        bad = deepcopy(source)
+        _, frame = bad["book_frames"][0]
+        bad["book_frames"] = ((frame["ts"] + 2001, frame), *bad["book_frames"][1:])
+        healthy = deepcopy(source)
+        healthy["tape"]["symbol"] = "ETHUSDT"
+        healthy["subscription_acks"] = {
+            key.replace("BTCUSDT", "ETHUSDT"): value
+            for key, value in healthy["subscription_acks"].items()
+        }
+        for _, frame in healthy["book_frames"]:
+            frame["topic"] = "orderbook.200.ETHUSDT"
+            frame["data"]["s"] = "ETHUSDT"
+        snapshots = {"BTCUSDT": bad, "ETHUSDT": healthy}
+        contexts = {}
+        retired = []
+        clock = [now]
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def retire(context):
+            self.assertIs(contexts[context.symbol], context)
+            retired.append(context)
+            del contexts[context.symbol]
+            return True
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, retire_unproven_flow_only=retire,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+            private_passive_wedge_snapshot=lambda context: snapshots[context.symbol],
+        )
+        records = (first, peer)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: records,
+        )
+        observer.bind_native_monitor_selection(lambda _: tuple(r.candidate_id for r in records))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, context: (r, 1, context)), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window",
+                    return_value=None):
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                self.assertEqual([c.symbol for c in retired], ["BTCUSDT"])
+                self.assertNotIn("BTCUSDT", observer._native_pool)
+                self.assertEqual(observer._native_stage_counts["cursor_late_receipt"], 1)
+                self.assertEqual(observer._native_stage_counts["retired_late_receipt"], 1)
+                peer_context = contexts["ETHUSDT"]
+                peer_cursor = observer._native_pool["ETHUSDT"][2][2]
+
+                clock[0] = next_now
+                # A second bad source cannot create a subscription retry storm.
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                replacement = contexts["BTCUSDT"]
+                self.assertIsNot(replacement, retired[0])
+                self.assertEqual(len(retired), 1)
+                self.assertIsNone(observer._native_pool["BTCUSDT"][2])
+
+                # A genuine new epoch/snapshot restores the unchanged host.
+                snapshots["BTCUSDT"] = {**fresh, "book_epoch": 2}
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                self.assertIs(contexts["BTCUSDT"], replacement)
+                self.assertIsNotNone(observer._native_pool["BTCUSDT"][2])
+                self.assertIs(contexts["ETHUSDT"], peer_context)
+                self.assertIs(observer._native_pool["ETHUSDT"][2][2], peer_cursor)
+                self.assertEqual(len(retired), 1)
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_pool_idle_hosts_yield_to_unserved_candidate(self):
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         records = []
