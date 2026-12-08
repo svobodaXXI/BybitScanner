@@ -208,6 +208,7 @@ class _FlowOnlyContext:
     # Private diagnostics only; never consulted by execution readiness.
     receipt_socket: object | None = field(default=None, repr=False)
     pending_acks: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    pending_ack_sent_ms: dict[str, int] = field(default_factory=dict)
     subscription_acks: dict[str, dict] = field(default_factory=dict)
 
     liquidation_lease: LiquidationLease | None = None
@@ -220,6 +221,7 @@ class _FlowOnlyContext:
             self.liquidation_subscription.invalidate("RECEIPTS_RESET")
         self.receipt_socket = None
         self.pending_acks.clear()
+        self.pending_ack_sent_ms.clear()
         self.subscription_acks.clear()
 
     @property
@@ -933,11 +935,13 @@ class MarketDataHub:
         context.pending_acks[request_id] = topics
         try:
             with self._send_lock:
+                context.pending_ack_sent_ms[request_id] = int(time.time() * 1000)
                 ws.send(json.dumps({
                     "op": "subscribe", "req_id": request_id, "args": list(topics),
                 }))
         except Exception:
             context.pending_acks.pop(request_id, None)
+            context.pending_ack_sent_ms.pop(request_id, None)
             raise
 
     def _send_flow_only(self, ws, context: _FlowOnlyContext) -> None:
@@ -1221,12 +1225,14 @@ class MarketDataHub:
                 if flow is None or flow.receipt_socket is not self._ws:
                     return
                 topics = flow.pending_acks.pop(request_id)
+                sent = flow.pending_ack_sent_ms.pop(request_id, None)
                 trade_topic = f"publicTrade.{flow.symbol}"
                 if message.get("success") is True:
                     generation = flow.impulse_observation.snapshot()["generation"]
                     for topic in topics:
                         flow.subscription_acks[topic] = {
                             "request_id": request_id,
+                            "sent_at_ms": sent,
                             "received_at_ms": int(time.time() * 1000),
                             "generation": generation,
                         }

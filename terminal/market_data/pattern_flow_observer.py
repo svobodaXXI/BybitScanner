@@ -39,7 +39,7 @@ from terminal.market_data.passive_box_replay import (
     RECENT_BOX_MAX_AGE_MS, RECENT_BOX_WINDOW_MS, join_box_l200_certified_prints,
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
-    native_boundary_window_actionable, native_fixed_window_actionable,
+    native_boundary_window_actionable, native_fixed_window_actionable, native_ack_bound,
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
     recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
     recent_mirror_window, join_mirror_recent_prints, mirror_recent_directions,
@@ -1253,7 +1253,9 @@ class PatternFlowObserver:
                     "INVALID_RECEIPT": "cursor_invalid_receipt",
                 }.get(cursor.status, "cursor_reconstruction_unproven")
                 return reject(reason)
-            if any(ack["received_at_ms"] > cursor.anchor[0] for ack in acks.values()):
+            if any(not native_ack_bound(ack, generation=generation,
+                                        anchor_ms=cursor.anchor[0], cutoff_ms=decision)
+                   for ack in acks.values()):
                 return reject("cursor_snapshot_before_ack")
             return key, context, cursor
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):

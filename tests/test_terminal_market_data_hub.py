@@ -464,6 +464,38 @@ def test_bounded_passive_pool_isolates_two_native_sources_on_same_socket():
         hub.close()
 
 
+def test_passive_snapshot_before_ack_retains_actual_send_and_receipt_clocks():
+    from unittest.mock import patch
+    ws = _WebSocket()
+    hub = MarketDataHub(_Registry(), _context)
+    try:
+        hub._ws = ws
+        with patch("terminal.market_data.hub.time.time", return_value=100.0):
+            flow = hub.subscribe_flow_only("BTCUSDT")
+            trade_request = ws.sent[-1]
+            hub._dispatch({"op": "subscribe", "req_id": trade_request["req_id"], "success": True})
+            assert hub.promote_flow_research_book(flow, rolling=True)
+            book_request = ws.sent[-1]
+        with patch("terminal.market_data.hub.time.time", return_value=100.010):
+            hub._dispatch({"topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+                "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                         "b": [["100", "1"]], "a": [["101", "1"]]},
+                "ts": 100000, "cts": 100000})
+            snapshot = hub.private_passive_wedge_snapshot(flow)
+            assert "orderbook.200.BTCUSDT" not in snapshot["subscription_acks"]
+            first = snapshot["book_frames"][0]
+        with patch("terminal.market_data.hub.time.time", return_value=100.020):
+            hub._dispatch({"op": "subscribe", "req_id": book_request["req_id"], "success": True})
+            snapshot = hub.private_passive_wedge_snapshot(flow)
+        ack = snapshot["subscription_acks"]["orderbook.200.BTCUSDT"]
+        assert ack["request_id"] == book_request["req_id"]
+        assert ack["sent_at_ms"] == 100000
+        assert ack["sent_at_ms"] < first[0] < ack["received_at_ms"]
+        assert snapshot["book_frames"][0] is first
+    finally:
+        hub.close()
+
+
 def test_stalled_passive_lease_can_be_reacquired_without_disturbing_peer():
     ws = _WebSocket()
     hub = MarketDataHub(_Registry(), _context, flow_only_capacity=2)
