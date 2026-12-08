@@ -480,6 +480,27 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                         self.assertEqual(projection["geometric_target"], float(target))
                         return target
                     check_projection(cutoff+1)
+                    # Chart anchors use bar-open indices; the actual source
+                    # becomes available only at the last bar's close time.
+                    # Those are different coordinates for an inclined ray.
+                    # This assertion is evidence, not an entry/expiry gate.
+                    self.assertGreaterEqual(sign*(rows[cutoff][3]-neck(cutoff)), 0)
+                    self.assertEqual(
+                        sign*(rows[cutoff][3]-neck(cutoff+1)) < 0,
+                        obj["symbol"] == "BSVUSDT" and cutoff == 148)
+                    self.assertEqual(head_shoulders_neckline_price(
+                        source, as_of-300000), float(neck(cutoff)))
+                    self.assertEqual(head_shoulders_neckline_price(
+                        source, as_of), float(neck(cutoff+1)))
+                    close_only_crosses = [
+                        i for i in range(ids[1], cutoff+1)
+                        if sign*(rows[i][3]-neck(i)) >= 0
+                        and sign*(rows[i][3]-neck(i+1)) < 0
+                    ]
+                    self.assertEqual(close_only_crosses, {
+                        ("BSVUSDT",148): [143,146,147,148],
+                        ("USUALUSDT",180): [179],
+                    }.get((obj["symbol"],cutoff), []))
                     adverse, toward = (1,2) if sign == 1 else (2,1)
                     after = range(cutoff+1, len(rows))
                     actual_cross = next((i for i in after
