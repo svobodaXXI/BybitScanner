@@ -303,5 +303,47 @@ class SignalArchiveTests(unittest.TestCase):
                 patch.object(signal_archive, "load_frozen_signal_geometry", return_value=frozen):
             self.assertEqual(signal_archive.find_unique_legacy_frozen_source_id(original), source_id)
 
+    def test_offline_legacy_recovery_preserves_live_budget_and_snapshot(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+        from tools.resolve_legacy_archive_source import resolve_snapshot
+
+        source_id = "source-original:" + "a" * 24
+        frozen = build_wedge_geometry_snapshot(
+            source_id, "BTCUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        self.assertIsNotNone(frozen)
+        self.assertTrue(self._record(source_id, symbol="BTCUSDT", text="original",
+                                     geometry_snapshot=frozen))
+        self.assertTrue(self._record("candidate", symbol="BTCUSDT", text="original",
+                                     sent_at_ms=1_792_000_000_001))
+        original = signal_archive.load_original_signal(["candidate"], directory=self.dir)
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir() if p.is_file()}
+        with patch.object(signal_archive, "_read_roots", return_value=(self.dir,)), \
+                patch.object(signal_archive, "LEGACY_SOURCE_MAX_RECORDS", 1):
+            self.assertIsNone(signal_archive.find_unique_legacy_frozen_source_id(original))
+            self.assertEqual(resolve_snapshot((self.dir,), "candidate", 2),
+                             {"status": "MATCH_ON_SUPPLIED_SNAPSHOT",
+                              "candidate_id": "candidate", "source_id": source_id})
+            self.assertEqual(resolve_snapshot((self.dir,), "candidate", 1),
+                             {"status": "UNRESOLVED"})
+            self.assertIsNone(signal_archive.find_unique_legacy_frozen_source_id(original))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.dir.iterdir() if p.is_file()})
+        self.assertEqual(resolve_snapshot((self.dir, self.dir / "missing"), "candidate", 10),
+                         {"status": "UNRESOLVED"})
+
+        second_id = "source-original:" + "b" * 24
+        self.assertTrue(self._record(second_id, symbol="BTCUSDT", text="original",
+                                     geometry_snapshot={**frozen, "signal_id": second_id}))
+        self.assertEqual(resolve_snapshot((self.dir,), "candidate", 3),
+                         {"status": "UNRESOLVED"})
+
+    def test_offline_legacy_recovery_never_overrides_explicit_source(self):
+        from tools.resolve_legacy_archive_source import resolve_snapshot
+        self.assertTrue(self._record("candidate", source_formation_ids=["source-original:" + "a" * 24]))
+        self.assertEqual(resolve_snapshot((self.dir,), "candidate", 5),
+                         {"status": "EXPLICIT_SOURCE_PRESENT"})
+
+
 if __name__ == "__main__":
     unittest.main()
