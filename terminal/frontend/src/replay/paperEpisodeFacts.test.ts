@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visibleBoxPlanTimeline, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -567,6 +567,22 @@ it("shows only verified saved Box plan after its decision, without converting pl
     box_plan_geometry: {...box, fibonacci: {...box.fibonacci, f1618: "92"}} });
   expect(visiblePaperFibonacci(contradictory, overlay, box.decision_time_ms)).toEqual([]);
   expect(contradictory.execution_allocations).toEqual(facts.execution_allocations);
+  expect(visibleBoxPlanTimeline(facts, overlay, box.decision_time_ms - 1)).toEqual([]);
+  expect(visibleBoxPlanTimeline(facts, overlay, null)).toEqual([]);
+  expect(visibleBoxPlanTimeline(null, overlay, box.decision_time_ms)).toEqual([]);
+  expect(visibleBoxPlanTimeline(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), box.decision_time_ms)).toEqual([]);
+  const [planEvent] = visibleBoxPlanTimeline(facts, overlay, box.decision_time_ms);
+  expect(planEvent).toEqual(expect.objectContaining({
+    id: "box-plan:" + box.source_candidate_id, timeMs: box.decision_time_ms,
+    summary: "Расчёт плана Ikigai Box · не решение Admission",
+  }));
+  expect(planEvent.details).toContain("плановые P1–P4: 94 / 93.2 / 92.4 / 91.6");
+  expect(planEvent.details).toContain("выставление заявок не подтверждается");
+  expect(planEvent.provenance).toContain(box.robot_candidate_id);
+  expect(planEvent.provenance).toContain(box.source_snapshot_sha256);
+  expect(visibleBoxPlanTimeline(enriched, overlay, box.decision_time_ms)).toEqual([planEvent]);
+  expect(planEvent).not.toHaveProperty("executionId");
+  expect(facts.execution_allocations).toHaveLength(source.execution_allocations.length);
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms - 1)).toBeUndefined();
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms)).toEqual(facts.box_plan_geometry);
   expect(visibleBoxPlan(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), box.decision_time_ms)).toBeUndefined();
@@ -574,6 +590,7 @@ it("shows only verified saved Box plan after its decision, without converting pl
     { decision_time_ms: source.opened_at_ms + 1 }, { limit_prices: ["94"] }]) {
     const bad = parsePaperEpisodeFacts({ ...source, setup_context: d2, box_plan_geometry: { ...box, ...patch } });
     expect(bad.box_plan_geometry).toBeUndefined();
+    expect(visibleBoxPlanTimeline(bad, overlay, box.decision_time_ms)).toEqual([]);
     expect(bad.execution_allocations).toEqual(facts.execution_allocations);
   }
 });
