@@ -104,6 +104,41 @@ def _unpack_release(archive: Path, dest: Path, *, sha: str) -> None:
         raise UpdateBlocked("simulator_release_identity_unproven")
 
 
+def _verify_staged_tree(expected: Path, existing: Path) -> None:
+    """Compare the fresh verified package and copied state; never repair in place."""
+    def kind(path: Path) -> int:
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise UpdateBlocked("staged_release_untrusted_path")
+        return stat.S_IFMT(info.st_mode)
+
+    pending = [(expected, existing)]
+    while pending:
+        left, right = pending.pop()
+        left_kind, right_kind = kind(left), kind(right)
+        if left_kind != right_kind:
+            raise UpdateBlocked("staged_release_conflict")
+        if left_kind == stat.S_IFDIR:
+            names = {p.name for p in left.iterdir()}
+            if len(names) > MAX_MEMBERS or names != {p.name for p in right.iterdir()}:
+                raise UpdateBlocked("staged_release_conflict")
+            pending.extend((left / name, right / name) for name in names)
+        elif left_kind == stat.S_IFREG:
+            if left.stat().st_size != right.stat().st_size:
+                raise UpdateBlocked("staged_release_conflict")
+            with left.open("rb") as a, right.open("rb") as b:
+                while True:
+                    block = a.read(1024 * 1024)
+                    if block != b.read(1024 * 1024):
+                        raise UpdateBlocked("staged_release_conflict")
+                    if not block:
+                        break
+        else:
+            raise UpdateBlocked("staged_release_untrusted_path")
+
+
 def prepare_simulator_update(here: Path) -> tuple[Path, str]:
     """Prepare one immutable new version; do not mutate running application."""
     if os.name != "nt" or not os.environ.get("LOCALAPPDATA"):
@@ -118,11 +153,14 @@ def prepare_simulator_update(here: Path) -> tuple[Path, str]:
     root.mkdir(parents=True, exist_ok=True)
     if root.is_symlink():
         raise UpdateBlocked("untrusted_simulator_releases_root")
+    return _prepare_verified_version(here, root, asset)
+
+
+def _prepare_verified_version(here: Path, root: Path, asset) -> tuple[Path, str]:
     version = root / asset.sha
-    if version.exists():
-        raise UpdateBlocked("simulator_release_already_staged")
-    # Installation path is create-only. An error leaves existing viewer and
-    # all prior versions untouched.
+    # Installation remains create-only. On retry, reconstruct the expected
+    # tree from a newly verified ZIP and the current source state. A marker
+    # alone cannot authenticate an existing directory.
     stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=str(root)))
     try:
         archive = stage / asset.name
@@ -143,11 +181,14 @@ def prepare_simulator_update(here: Path) -> tuple[Path, str]:
                 raise UpdateBlocked("bundled_archive_changed_during_copy")
         elif optional_bundled.is_symlink():
             raise UpdateBlocked("bundled_archive_untrusted")
-        stage.rename(version)
+        if version.exists() or version.is_symlink():
+            _verify_staged_tree(stage, version)
+        else:
+            stage.rename(version)
         return version / APP / "START_LOCAL.cmd", asset.sha
-    except Exception:
+    finally:
+        # Only the temporary directory created by this invocation is removed.
         shutil.rmtree(stage, ignore_errors=True)
-        raise
 
 
 def launch_new_simulator(launcher: Path) -> None:
