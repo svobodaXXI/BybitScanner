@@ -198,16 +198,20 @@ def _verified_launch_path(launcher: Path) -> None:
 
 # Only the existing owner shortcut is eligible. Never create another link or
 # scan/rewrite arbitrary shortcuts, and never touch an unrelated application.
+_SHORTCUT_DISCOVERY_SCRIPT = r"""
+$names = @('Машина времени.lnk', 'Машина времени (актуальная).lnk')
+$links = @($dirs | Where-Object { $_ } | ForEach-Object {
+    $dir = $_
+    foreach ($name in $names) { Join-Path $dir $name }
+} | Select-Object -Unique | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+if ($links.Count -ne 1) { throw 'shortcut_missing_or_ambiguous' }
+"""
 _SHORTCUT_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$name = 'Машина времени (актуальная).lnk'
 $dirs = @([Environment]::GetFolderPath('Desktop'))
 if ($env:PUBLIC) { $dirs += (Join-Path $env:PUBLIC 'Desktop') }
-$links = @($dirs | Where-Object { $_ } | ForEach-Object {
-    Join-Path $_ $name
-} | Select-Object -Unique | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
-if ($links.Count -ne 1) { throw 'shortcut_missing_or_ambiguous' }
+""" + _SHORTCUT_DISCOVERY_SCRIPT + r"""
 $w = New-Object -ComObject WScript.Shell
 $s = $w.CreateShortcut($links[0])
 if ($env:BS_MT_NEW_TARGET) {
