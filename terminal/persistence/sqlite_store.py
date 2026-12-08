@@ -5919,6 +5919,19 @@ class SQLiteStore:
         stamp_ok = (type(stamp) is int and reserved_at_ms <= stamp <= candidate.updated_at_ms)
         two_fields = {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
 
+        # Admission catch-up marks a replay-discovered retest before any
+        # submission. Frozen recovery preserves that marker when retiring
+        # a proven never-traded Wedge. All symbol-ledger vetoes still apply.
+        if (pattern in ("Falling Wedge", "Rising Wedge")
+                and phase == "RETEST_DETECTED" and stamp_ok
+                and keys == two_fields | {"entry_mode"}
+                and execution["entry_mode"] == "LATE_ADMISSION_MARKET"
+                and reason in (
+                    "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                    "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                )):
+            return True
+
         # The old L-shape retest monitor also handled standalone MIRROR.
         # This does not enable that strategy; it only reads terminal history.
         if (pattern in ("L-shape", "MIRROR") and phase == "RETEST_DETECTED"
