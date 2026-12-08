@@ -273,6 +273,72 @@ def test_installed_ready_previous_release_seals_receipt_without_extra_stop(
         assert not (transactions / (".stop-invoked-" + target)).exists()
 
 
+
+@pytest.mark.parametrize("defect", (None, "no_stop_receipt", "unknown_owner", "unsafe_core"))
+def test_owner_update_seals_late_frozen_predecessor_before_new_stop(
+    monkeypatch, tmp_path, defect,
+):
+    import json
+    from tools import paper_maintenance as m, vps_release_identity as release
+    from tools.vps_gitless_release_activate import ActivationBlocked
+
+    previous, installed, target = "c" * 40, "a" * 40, "b" * 40
+    root, stage, transactions = (tmp_path / name for name in ("root", "stage", "transactions"))
+    root.mkdir()
+    stage.mkdir()
+    transactions.mkdir(mode=0o700)
+    journal = transactions / installed
+    journal.mkdir(mode=0o700)
+    uid = os.geteuid()
+    blobs = {
+        "terminal/runtime/paper_http_server.py": "f" * 40,
+        "tools/vps_release_identity.py": "f" * 40,
+    }
+    for name, sha in (("old.json", previous), ("target.json", installed)):
+        path = journal / name
+        path.write_text(json.dumps({"build_sha": sha, "blobs": blobs}))
+        path.chmod(0o600)
+    units = journal / "units.json"
+    units.write_text("{}")
+    units.chmod(0o600)
+    assert m._record_one_shot_stop_intent(transactions, installed, uid=uid, root=root)
+    if defect != "no_stop_receipt":
+        assert m._confirmed_stop_receipt(
+            transactions, installed, previous, uid=uid, record=True,
+        )
+    monkeypatch.setattr(release, "verify_release", lambda *_a, **_kw: installed)
+    monkeypatch.setattr(m, "_durable_editor_freeze", lambda *_a: "d" * 64)
+    monkeypatch.setattr(m, "_editor_runtime_ready", lambda *_a: False)
+    monkeypatch.setattr(m, "_editor_backend_ready", lambda *_a: True)
+    monkeypatch.setattr(m, "_editor_robot_state", lambda *_a: ("ROBOT_STOPPED", "ROBOT_STOPPED"))
+    monkeypatch.setattr(m, "_paper_start_quiescent", lambda *_a: defect != "unsafe_core")
+    monkeypatch.setattr(m, "_telegram_degraded_owner", lambda *_a: defect != "unknown_owner")
+    monkeypatch.setattr(m, "RuntimeShutdown",
+                        lambda **_kw: pytest.fail("no STOP before successor preflight"))
+    reached = []
+
+    def preflight(*_a, **_kw):
+        reached.append("successor")
+        assert m._ordinary_core_frozen_receipt(transactions, installed, uid=uid)
+        raise ActivationBlocked("test_successor_preflight_blocked")
+
+    result = m.deploy_staged_editor_only(
+        target, stage=stage, root=root, transactions=transactions, trusted_uid=uid,
+        preflight=preflight, require_paper_preset=True,
+        auto_prepare_paused=True, allow_degraded_telegram=True,
+    )
+    assert not (journal / "editor-ready").exists()
+    assert not (transactions / (".stop-invoked-" + target)).exists()
+    if defect is None:
+        assert reached == ["successor"]
+        assert "test_successor_preflight_blocked" in result
+        assert m._ordinary_core_frozen_receipt(transactions, installed, uid=uid)
+    else:
+        assert reached == []
+        assert result.startswith("BLOCKED: prior_installed_")
+        assert not (journal / "paper-core-frozen").exists()
+
+
 def test_post_start_http_warmup_does_not_trigger_service_restart():
     import tools.paper_maintenance as maintenance
 
