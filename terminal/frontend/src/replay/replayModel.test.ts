@@ -30,6 +30,32 @@ describe("native Box simulation geometry", () => {
     expect(simulationActionJournal(imported).actions[0].box_geometry).toEqual(doc.events[0].box_geometry);
     expect(visibleReplay(imported.events, 2).fills).toEqual([]);
   });
+  it("binds each native Box action to an earlier accepted campaign and its side", () => {
+    const first = doc.events[0], second = doc.events[1];
+    const action = (kind: string, trade_id = first.trade_id, side = "LONG") => ({
+      source: "SIMULATION", simulation_run_id: "native_box", sequence: 2,
+      kind, time_ms: first.time_ms + 60000, trade_id, side, price: 94,
+      ...(kind === "EXIT_FILLED" ? { reason: "STOP" } : {}),
+    });
+    for (const kind of ["ENTRY_SIGNAL", "ENTRY_FILLED", "EXIT_FILLED"]) {
+      expect(parseReplayDocument({...doc, events: [first, action(kind)]})
+        .events[1].trade_id).toBe(first.trade_id);
+      for (const invalid of [
+        action(kind, second.trade_id),
+        action(kind, first.trade_id, "SHORT"),
+      ]) {
+        expect(() => parseReplayDocument({...doc, events: [first, invalid]})).toThrow();
+      }
+      expect(() => parseReplayDocument({...doc, events: [
+        {...action(kind), sequence: 1, time_ms: first.time_ms - 60000},
+        {...first, sequence: 2},
+      ]})).toThrow();
+    }
+    const legacy = {...action("ENTRY_FILLED"), sequence: 1,
+      trade_id: "SIMULATION:native_box:IKIGAI_BOX"};
+    expect(parseReplayDocument({...doc, events: [legacy]}).events[0].trade_id)
+      .toBe(legacy.trade_id);
+  });
   it("rejects future anchors, mismatched levels and repeated campaigns", () => {
     const first = doc.events[0];
     for (const patch of [{ b_time_ms: first.time_ms }, { f1618: 1 }, { formation_id: "foreign" }]) {
