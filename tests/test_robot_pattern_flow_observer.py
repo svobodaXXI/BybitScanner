@@ -493,6 +493,85 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_pool_early_sparse_yield_requires_live_proof_and_fresh_peer(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        from terminal.market_data.pattern_flow_observer import RECENT_BOX_WINDOW_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+        active = set()
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+            return True
+
+        def detach(context):
+            symbol = context.symbol
+            offsets = (21000, 15000, 1500) if symbol in active else ()
+            return {"tape": {"symbol": symbol, "generation": 1, "invalid_frames": 0,
+                             "prints": tuple(ObservedPrint(
+                                 str(i), clock[0]-age, i, "Buy", Decimal("100"),
+                                 Decimal("1"), clock[0]-age)
+                                 for i, age in enumerate(offsets))},
+                    "subscription_acks": {topic: {"received_at_ms": 240_000}
+                                          for topic in ("orderbook.200."+symbol,
+                                                        "publicTrade."+symbol)}}
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            context = lease[2]
+            return None, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        hub = SimpleNamespace(flow_only_capacity=2, list_contexts=lambda: (),
+                              subscribe_flow_only=subscribe, release_flow_only=release,
+                              private_passive_wedge_snapshot=detach)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                original = contexts.copy()
+                clock[0] += RECENT_BOX_WINDOW_MS + 4000
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])  # Unknown peers cannot evict.
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], False))
+                self.assertEqual(observer._native_activity["ETHUSDT"], (clock[0], False))
+                observer._native_activity["XRPUSDT"] = (clock[0], True)
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                active.add("ETHUSDT")  # Recovered after the last sparse hint.
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])  # Actionable and recovered both stay.
+                active.clear()
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                # Exactly one positive peer gets one early slot. The other
+                # warm host stays instead of yielding to the unknown ADA.
+                self.assertEqual(set(contexts), {"ETHUSDT", "XRPUSDT"})
+                self.assertIs(contexts["ETHUSDT"], original["ETHUSDT"])
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
         clock = [240_000]
         rest = _REST({"retCode": 1}, {}, {})
