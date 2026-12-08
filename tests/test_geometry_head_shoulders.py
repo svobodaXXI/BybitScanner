@@ -10,6 +10,7 @@ from geometry.head_shoulders import (
     evaluate_head_shoulders, find_head_shoulders, build_head_shoulders_snapshot,
     build_head_shoulders_source, head_shoulders_neckline_price,
     head_shoulders_measured_projection,
+    validate_head_shoulders_source,
 )
 from signal_geometry_snapshot import validate_snapshot
 from scanner_geometry_cursor import project_latest_geometry_index
@@ -453,6 +454,8 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                     source = build_head_shoulders_source(
                         "archive-control", obj["symbol"], "5", g, frame, now_ms=as_of)
                     self.assertIsNotNone(source)
+                    self.assertTrue(validate_head_shoulders_source(
+                        json.loads(json.dumps(source))))
                     self.assertEqual(source, build_head_shoulders_source(
                         "archive-control", obj["symbol"], "5", g,
                         frame.iloc[:cutoff+1], now_ms=as_of))
@@ -494,3 +497,47 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                         self.assertEqual(next((i for i in subsequent
                             if sign*(rows[i][adverse]-prices[2]) > 0), None), later_head)
                     self.assertEqual(source, before)
+
+
+    def test_persisted_source_integrity_all_six(self):
+        for direction in ("SHORT", "LONG"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, _ = synthetic(direction, slope)
+                    frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+                    g = find_head_shoulders(frame, 53, max_span=40)
+                    as_of = int(frame.iloc[53]["time"]) + 300000
+                    source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", g, frame, now_ms=as_of)
+                    self.assertIsNotNone(source)
+                    stored = json.loads(json.dumps(source))
+                    original = deepcopy(stored)
+                    self.assertTrue(validate_head_shoulders_source(stored))
+                    self.assertTrue(validate_head_shoulders_source(dict(stored, unrelated_field=1)))
+                    self.assertEqual(stored, original)
+                    for key, value in (
+                        ("scanner_formation_id", "wrong"),
+                        ("scanner_source_candle_time_ms", as_of),
+                        ("symbol", "OTHERUSDT"),
+                        ("pattern", "Triangle Compression"),
+                        ("timeframe", "1"),
+                        ("scanner_source_timeframe", "1"),
+                    ):
+                        self.assertFalse(validate_head_shoulders_source(dict(stored, **{key: value})))
+                    mutations = [
+                        (("scanner_geometry_cursor", "geometry_index"), 1),
+                        (("geometry", "head_height"), 1),
+                        (("geometry", "preceding_trend_context", "status"), "ALIGNED"),
+                        (("geometry_snapshot", "boundaries", 0, "anchors", 0, "price"), 1),
+                        (("geometry_snapshot", "bars", 30, "high"), 0),
+                        (("geometry_snapshot", "bars", 30, "open_time_ms"), as_of),
+                    ]
+                    for keys, value in mutations:
+                        bad = deepcopy(stored)
+                        node = bad
+                        for key in keys[:-1]:
+                            node = node[key]
+                        node[keys[-1]] = value
+                        self.assertFalse(validate_head_shoulders_source(bad), keys)
+        self.assertFalse(validate_head_shoulders_source(None))
+        self.assertFalse(validate_head_shoulders_source({}))

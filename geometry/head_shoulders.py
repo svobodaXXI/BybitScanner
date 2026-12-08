@@ -254,6 +254,39 @@ def build_head_shoulders_source(signal_id, symbol, timeframe, geometry, candles,
         return None
 
 
+def validate_head_shoulders_source(source):
+    """Revalidate persisted source facts using only the original frozen bars.
+
+    Intended for an immutable source integrity boundary, not a per-print
+    operation. This proves internal geometric consistency, not external
+    source authenticity, current market evidence, admission or execution.
+    Other Scanner envelope fields remain the responsibility of their owners.
+    """
+    from pandas import DataFrame
+    from signal_geometry_snapshot import canonical_bytes, validate_snapshot
+
+    try:
+        if not isinstance(source, dict):
+            return False
+        snapshot = source["geometry_snapshot"]
+        symbol = source["symbol"]
+        signal_id = snapshot["signal_id"]
+        validate_snapshot(snapshot, candidate_id=signal_id, symbol=symbol, timeframe="5")
+        bars = snapshot["bars"]
+        frame = DataFrame(bars).rename(columns={"open_time_ms": "time"})
+        # The frozen source cutoff is the last original M5 bar's close.
+        # This is not a new wall-clock attestation or historical event receipt.
+        cutoff_ms = bars[-1]["open_time_ms"] + 300000
+        rebuilt = build_head_shoulders_source(
+            signal_id, symbol, source["timeframe"], source["geometry"],
+            frame, now_ms=cutoff_ms)
+        if rebuilt is None:
+            return False
+        return canonical_bytes({key: source[key] for key in rebuilt}) == canonical_bytes(rebuilt)
+    except (KeyError, TypeError, ValueError, ArithmeticError, IndexError, AttributeError):
+        return False
+
+
 def _neckline_fraction(source, at_ms):
     """Exact immutable E2/E4 ray in source timestamp coordinates."""
     if type(at_ms) is not int:
