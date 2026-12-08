@@ -494,6 +494,44 @@ def test_desktop_zip_imports_scoring_without_production_config(tmp_path, monkeyp
     )
 
 
+@pytest.mark.parametrize("names, expected", [
+    (["Машина времени.lnk"], "Машина времени.lnk"),
+    (["Машина времени (актуальная).lnk"], "Машина времени (актуальная).lnk"),
+    (["Машина времени.lnk", "Машина времени (актуальная).lnk"], None),
+    (["unrelated.lnk"], None),
+    ([], None),
+])
+def test_simulator_shortcut_discovery_exact_names(tmp_path, monkeypatch, names, expected):
+    import base64
+    import shutil
+    from research.local_replay_viewer import simulator_self_update as sim
+
+    shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if shell is None:
+        pytest.skip("PowerShell unavailable")
+    for name in names:
+        (tmp_path / name).touch()
+    monkeypatch.setenv("BS_MT_TEST_DESKTOP", str(tmp_path))
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)\n"
+        "$dirs = @($env:BS_MT_TEST_DESKTOP)\n"
+        + sim._SHORTCUT_DISCOVERY_SCRIPT
+        + "\n[IO.Path]::GetFileName($links[0])\n"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True, encoding="utf-8", timeout=15,
+    )
+    if expected is None:
+        assert result.returncode != 0
+        assert "shortcut_missing_or_ambiguous" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
 def _shortcut_release(root, sha):
     app = root / sha / "MachineTime"
     app.mkdir(parents=True)
