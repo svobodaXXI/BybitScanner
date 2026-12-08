@@ -8,7 +8,7 @@ import {
   visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy,
   type ReplayDocument, type ReplayEvent, type PublicScannerObservation,
 } from "./replayModel";
-import { visibleSimulationBoxFibonacci } from "./replayModel";
+import { visibleSimulationBoxFibonacci, simulationBoxActionLabel } from "./replayModel";
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
@@ -637,6 +637,14 @@ export function ReplayPage() {
         const number = Number(value);
         return number > 0 ? "+" + number.toFixed(4) : number.toFixed(4);
       };
+      const boxLabel = simulationBoxActionLabel(event);
+      if (boxLabel !== undefined) {
+        const result = event.kind === "EXIT_FILLED" && event.net_usdt !== undefined &&
+          event.pnl_percent !== undefined
+          ? ": " + fmt(event.net_usdt) + " USDT · " + fmt(event.pnl_percent) + "%"
+          : event.kind === "EXIT_FILLED" ? " · результат недоступен" : "";
+        return { sequence: event.sequence, time: event.time_ms, message: boxLabel + result };
+      }
       let message: string;
       switch (event.kind) {
         case "BOX_ACCEPTED": message = "Принята кампания Ikigai Box · исходные анкеры A/B"; break;
