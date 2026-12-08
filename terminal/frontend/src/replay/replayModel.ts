@@ -303,7 +303,7 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
   }
   let previousTime = -1;
   let previousCandleEnd = -1;
-  const boxCampaigns = new Set<string>();
+  const boxCampaigns = new Map<string, "LONG" | "SHORT">();
   const events: ReplayEvent[] = object.events.map((raw, index) => {
     const e = record(raw);
     if (e.source !== "SIMULATION" || e.simulation_run_id !== id) {
@@ -414,10 +414,17 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
               1e-8 * Math.max(Math.abs(price), Math.abs(expected));
           }))
         throw new Error("Недостоверные исходные опоры Box");
-      boxCampaigns.add(trade_id);
+      boxCampaigns.set(trade_id, side);
       box_geometry = { formation_id: g.formation_id as string, timeframe: tf,
         a_time_ms: a, b_time_ms: b, a_price: ap, b_price: bp, f1, f1618, f2618 };
     } else if (e.box_geometry !== undefined) throw new Error("Геометрия Box вне исходного события");
+    if (typeof trade_id === "string" &&
+        trade_id.startsWith("SIMULATION:" + id + ":IKIGAI_BOX:") &&
+        (kind === "ENTRY_SIGNAL" || kind === "ENTRY_FILLED" || kind === "EXIT_FILLED")) {
+      const acceptedSide = boxCampaigns.get(trade_id);
+      if (acceptedSide === undefined || side !== acceptedSide)
+        throw new Error("Исполнение Box без подтверждённой кампании");
+    }
     const net_usdt = e.net_usdt;
     const pnl_percent = e.pnl_percent;
     if (net_usdt !== undefined || pnl_percent !== undefined) {
