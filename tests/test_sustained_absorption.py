@@ -411,6 +411,43 @@ class L200WindowTests(unittest.TestCase):
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
 
+    def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        topic = "orderbook.200." + record.symbol.value
+        anchor = cursor.anchor[0]
+        ack = snapshot["subscription_acks"][topic]
+        ack.update(request_id="f:actual", sent_at_ms=anchor - 100,
+                   received_at_ms=anchor + 1)
+        selected = record, 2, object()
+        checkpoint = PatternFlowObserver._native_cursor_checkpoint(
+            selected, snapshot, None, decision=now)
+        self.assertIsNotNone(checkpoint)
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now), window)
+        self.assertIsNotNone(join_box_recent_prints(
+            record, snapshot, cursor, recent, window=window, decision_ms=now))
+
+        original = dict(ack)
+        for changes in (
+            {"sent_at_ms": anchor + 1},
+            {"generation": 2},
+            {"received_at_ms": now + 1},
+            {"request_id": "foreign"},
+        ):
+            ack.update(original | changes)
+            self.assertIsNone(PatternFlowObserver._native_cursor_checkpoint(
+                selected, snapshot, None, decision=now))
+            self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        ack.update(original | {"received_at_ms": window[0] + 1})
+        self.assertIsNotNone(PatternFlowObserver._native_cursor_checkpoint(
+            selected, snapshot, None, decision=now))
+        self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        ack.update(original)
+        del ack["sent_at_ms"]
+        self.assertIsNone(PatternFlowObserver._native_cursor_checkpoint(
+            selected, snapshot, None, decision=now))
+
     def test_triangle_recent_join_uses_same_source_before_m1_breakout(self):
         from robot_state_machine import STATE_VERSION
         from terminal.market_data.passive_box_replay import (
