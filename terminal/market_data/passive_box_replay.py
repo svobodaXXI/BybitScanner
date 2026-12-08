@@ -461,6 +461,25 @@ class PatternRecentPrintJoin:
     trading_authorized: bool = field(default=False, init=False)
 
 
+def native_ack_bound(ack, *, generation, anchor_ms, cutoff_ms):
+    """Same-lease confirmation before use; pre-ACK snapshot needs send proof.
+
+    The hub binds request ID to its current socket/lease. Older archive and
+    test receipts without send evidence retain their original ACK-first rule.
+    Never backdate the ACK or claim that a pre-ACK trading window was known.
+    """
+    received = ack["received_at_ms"]
+    if (ack["generation"] != generation or type(received) is not int
+            or not 0 <= received <= cutoff_ms):
+        return False
+    if "sent_at_ms" not in ack:
+        return received <= anchor_ms
+    sent = ack["sent_at_ms"]
+    request = ack.get("request_id")
+    return (isinstance(request, str) and request.startswith("f:")
+            and type(sent) is int and 0 <= sent <= min(anchor_ms, received))
+
+
 def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
     """Select the latest bracketed past interval, without price selection or IO."""
     try:
@@ -477,9 +496,8 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
             return None
         for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
             ack = snapshot["subscription_acks"][topic]
-            if (ack["generation"] != cursor.generation
-                    or type(ack["received_at_ms"]) is not int
-                    or not 0 <= ack["received_at_ms"] <= cursor.anchor[0]):
+            if not native_ack_bound(ack, generation=cursor.generation,
+                                    anchor_ms=cursor.anchor[0], cutoff_ms=decision_ms):
                 return None
         prints = tape["prints"]
         if any(not isinstance(p, ObservedPrint) or type(p.received_at_ms) is not int
@@ -488,6 +506,9 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
         end = min(prints[-1].timestamp_ms, cursor.previous[2])
         start = end - RECENT_BOX_WINDOW_MS
         if not record.updated_at_ms < start < end <= decision_ms <= end + RECENT_BOX_MAX_AGE_MS:
+            return None
+        if any(snapshot["subscription_acks"][topic]["received_at_ms"] > start
+               for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}")):
             return None
         if prints[0].timestamp_ms >= start or prints[-1].timestamp_ms < end:
             return None
