@@ -434,6 +434,63 @@ class L200WindowTests(unittest.TestCase):
         cursor.states.clear()
         check(snapshot, now, None, "window_book_end_missing")
 
+    def late_baseline_fixture(self, *, preceding=True):
+        record, snapshot, _, recent, window, now = self.recent_fixture()
+        received, first = snapshot["book_frames"][0]
+        delayed = received + 2
+        if preceding:
+            # One genuine earlier snapshot, then a late (but valid) unchanged
+            # update immediately before the nominal start. Native IDs stay
+            # contiguous and neither price nor print facts are modified.
+            initial = (received - 199, {
+                **first, "cts": first["cts"] - 199, "ts": first["ts"] - 199,
+                "data": {**first["data"], "u": first["data"]["u"] - 1,
+                         "seq": first["data"]["seq"] - 1},
+            })
+            late = (delayed, {**first, "type": "delta",
+                              "data": {**first["data"], "b": [], "a": []}})
+            frames = (initial, late, *snapshot["book_frames"][1:])
+        else:
+            frames = ((delayed, first), *snapshot["book_frames"][1:])
+        snapshot = {**snapshot, "book_frames": frames}
+        cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+        self.assertTrue(cursor.advance(frames, decision=now))
+        return record, snapshot, cursor, recent, window, now
+
+    def test_recent_window_recovers_late_baseline_with_one_earlier_native_cut(self):
+        record, snapshot, cursor, recent, nominal, now = self.late_baseline_fixture()
+        start, end = nominal
+        self.assertEqual(cursor.window(start=start, end=end, decision=now)[0],
+                         "BASELINE_NOT_AVAILABLE")
+        expected = (start - 1, end - 1)
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now),
+                         expected)
+        joined = join_box_recent_prints(record, snapshot, cursor, recent,
+                                        window=expected, decision_ms=now)
+        self.assertIsNotNone(joined)
+        self.assertEqual(joined.matched_prints, 3)
+        self.assertEqual((joined.start_ms, joined.end_ms), expected)
+        self.assertTrue(joined.absorption.observation.repeated_recovery_observed)
+        self.assertTrue(joined.print_transition.buy_wave_accelerating)
+        self.assertFalse(joined.trading_authorized)
+        # No retry of a different window after independent evidence fails.
+        self.assertIsNone(join_box_recent_prints(
+            record, snapshot, cursor, recent, window=nominal, decision_ms=now))
+
+    def test_recent_window_cannot_recover_absent_baseline_or_expired_earlier_cut(self):
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture(preceding=False)
+        self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
+        self.assertIsNone(recent_box_window(
+            record, snapshot, cursor, decision_ms=nominal[1] + 5000))
+        # The earlier cut still requires strict print bracketing.
+        tape = snapshot["tape"]
+        pre, *rest = tape["prints"]
+        stamp = nominal[0] - 1
+        shifted = replace(pre, timestamp_ms=stamp, received_at_ms=stamp)
+        unbracketed = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
+        self.assertIsNone(recent_box_window(record, unbracketed, cursor, decision_ms=now))
+
     def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
         from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 

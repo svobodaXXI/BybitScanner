@@ -174,6 +174,25 @@ class L200BookCursor:
             tuple(sorted(bids.items(), reverse=True)), tuple(sorted(asks.items())),
         ))
 
+    def previous_causal_start(self, *, start: int, earliest: int) -> int | None:
+        """Latest earlier native boundary if the nominal baseline arrived late.
+
+        Select on clocks alone, not book levels, print side or entry outcome.
+        A missing baseline cannot be recovered by moving further into the past.
+        The normal window and absorption proofs still own all acceptance.
+        """
+        states = tuple(item for item in self.states if item.event_ms < start)
+        if not states or states[-1].available_at_ms <= start:
+            return None
+        for i in range(len(states) - 1, 0, -1):
+            cut = states[i].event_ms
+            if cut < earliest:
+                break
+            prior = states[i - 1]
+            if prior.event_ms < cut and prior.available_at_ms <= cut:
+                return cut
+        return None
+
     def window(self, *, start: int, end: int, decision: int):
         """A last pre-window baseline and actual end witness are mandatory."""
         if not any(item.event_ms >= end and item.available_at_ms <= decision
@@ -489,7 +508,7 @@ def native_ack_bound(ack, *, generation, anchor_ms, cutoff_ms):
 
 
 def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_failure=None):
-    """Select the latest bracketed past interval, without price selection or IO."""
+    """Select a fresh causal past interval, without price selection or IO."""
     def reject(reason):
         if on_failure is not None:
             on_failure(reason)
@@ -520,19 +539,41 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_
             return reject("window_print_clock")
         end = min(prints[-1].timestamp_ms, cursor.previous[2])
         start = end - RECENT_BOX_WINDOW_MS
-        if not record.updated_at_ms < start < end <= decision_ms <= end + RECENT_BOX_MAX_AGE_MS:
-            return reject("window_stale" if decision_ms > end + RECENT_BOX_MAX_AGE_MS
-                          else "window_interval_clock")
-        if any(snapshot["subscription_acks"][topic]["received_at_ms"] > start
-               for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}")):
-            return reject("window_ack_warmup")
-        if prints[0].timestamp_ms >= start or prints[-1].timestamp_ms < end:
-            return reject("window_print_bracket")
-        midpoint = start + RECENT_BOX_WINDOW_MS // 2
-        if not any(start <= p.timestamp_ms < midpoint for p in prints) or not any(
-                midpoint <= p.timestamp_ms < end for p in prints):
-            return reject("window_print_halves")
+        def interval_rejection(left, right):
+            if not record.updated_at_ms < left < right <= decision_ms <= right + RECENT_BOX_MAX_AGE_MS:
+                return ("window_stale" if decision_ms > right + RECENT_BOX_MAX_AGE_MS
+                        else "window_interval_clock")
+            if any(snapshot["subscription_acks"][topic]["received_at_ms"] > left
+                   for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}")):
+                return "window_ack_warmup"
+            if prints[0].timestamp_ms >= left or prints[-1].timestamp_ms < right:
+                return "window_print_bracket"
+            midpoint = left + RECENT_BOX_WINDOW_MS // 2
+            if not any(left <= p.timestamp_ms < midpoint for p in prints) or not any(
+                    midpoint <= p.timestamp_ms < right for p in prints):
+                return "window_print_halves"
+            return None
+
+        reason = interval_rejection(start, end)
+        if reason is not None:
+            return reject(reason)
         book_status, book_states = cursor.window(start=start, end=end, decision=decision_ms)
+        if not book_states and book_status == "BASELINE_NOT_AVAILABLE":
+            # The newest nominal cut may straddle a book update that had not
+            # arrived at its start. Select exactly one earlier native boundary
+            # using clocks only, then require the original complete proofs.
+            # Do not search on print direction, absorption or price outcomes.
+            earlier = cursor.previous_causal_start(
+                start=start, earliest=decision_ms - RECENT_BOX_MAX_AGE_MS - RECENT_BOX_WINDOW_MS,
+            )
+            if earlier is not None:
+                earlier_end = earlier + RECENT_BOX_WINDOW_MS
+                if interval_rejection(earlier, earlier_end) is None:
+                    _, earlier_books = cursor.window(
+                        start=earlier, end=earlier_end, decision=decision_ms,
+                    )
+                    if earlier_books:
+                        return earlier, earlier_end
         if not book_states:
             return reject({
                 "WINDOW_INCOMPLETE": "window_book_end_missing",
