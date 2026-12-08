@@ -401,6 +401,9 @@ class PatternFlowObserver:
         # Reuse the existing complete-window warm-up allowance before
         # retiring an unchanged lease that cannot establish a valid cursor.
         self._native_pool_unready_since: dict[str, int] = {}
+        # A fixed late receipt cannot improve by replaying the same frame.
+        # Bound early lease retirement per symbol across candidate rotations.
+        self._native_pool_late_recovery: dict[str, int] = {}
         # Scheduling history only; never admission evidence or a guessed ETA.
         self._native_pool_served: dict[str, int] = {}
         self._native_pool_started: dict[str, int] = {}
@@ -786,6 +789,10 @@ class PatternFlowObserver:
                 eligible[symbol] = record, box
         self._native_stage("eligible", len(eligible))
         if pinned_context is None:
+            self._native_pool_late_recovery = {
+                symbol: stamp for symbol, stamp in self._native_pool_late_recovery.items()
+                if now - stamp < NATIVE_PROBE_TURN_MS
+            }
             # Preserve actionable hosts and the existing warm-up turn.
             # A genuinely active incumbent can keep its continuous source
             # instead of losing the warmed L200 and tape every 36 seconds.
@@ -882,10 +889,27 @@ class PatternFlowObserver:
                 # during detachment. Bind each immutable snapshot to its own
                 # actual post-detach clock, never to the start of the pass.
                 decision = self._clock()
+                failures = []
                 checkpoint = self._native_cursor_checkpoint(
-                    lease, detached, cached, decision=decision, on_failure=self._native_stage)
+                    lease, detached, cached, decision=decision, on_failure=failures.append)
+                for failure in failures:
+                    self._native_stage(failure)
                 self._native_pool[symbol] = identity, context, checkpoint
                 if checkpoint is None:
+                    # An already-late frame cannot become fresh on retry.
+                    # Retire only the exact unprotected lease, at most once
+                    # per existing warm-up turn, and rewarm on a later pass.
+                    last_recovery = self._native_pool_late_recovery.get(symbol)
+                    if (pinned_context is None and "cursor_late_receipt" in failures
+                            and (last_recovery is None
+                                 or decision - last_recovery >= NATIVE_PROBE_TURN_MS)
+                            and self._hub.retire_unproven_flow_only(context)):
+                        self._native_pool_late_recovery[symbol] = decision
+                        self._native_pool_unready_since.pop(symbol, None)
+                        self._native_pool_started.pop(symbol, None)
+                        self._native_activity.pop(symbol, None)
+                        del self._native_pool[symbol]
+                        self._native_stage("retired_late_receipt")
                     continue
                 self._native_pool_unready_since.pop(symbol, None)
                 self._native_stage("cursor_ready")
@@ -1294,6 +1318,8 @@ class PatternFlowObserver:
             else:
                 cursor = cached[2]
             if not cursor.advance(frames, decision=decision) or cursor.anchor is None:
+                if cursor.late_receipt:
+                    return reject("cursor_late_receipt")
                 reason = {
                     "NO_BASELINE": "cursor_no_baseline",
                     "BOOK_CONTINUITY_UNPROVEN": "cursor_continuity_unproven",
@@ -2539,6 +2565,7 @@ class PatternFlowObserver:
             self._hub.release_flow_only(symbol)
         self._native_pool.clear()
         self._native_pool_unready_since.clear()
+        self._native_pool_late_recovery.clear()
         self._native_pool_served.clear()
         self._native_pool_started.clear()
         self._native_pool_actionable.clear()
