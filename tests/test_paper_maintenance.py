@@ -5926,3 +5926,109 @@ def test_core_only_postcheck_requires_live_proof_and_sealed_transaction(
     monkeypatch.setattr(m, "_paper_full_readiness", full)
     observed = m._paper_update_readiness(root=tmp_path, env_file=None, target=target)
     assert observed == (m._CORE_RUNNING if defect is None else "BLOCKED: full proof")
+
+
+@pytest.mark.parametrize("defect", (None, "no_late_exit", "wrong_epoch"))
+def test_exact_late_telegram_exit_continues_without_replaying_stop(
+    monkeypatch, tmp_path, defect,
+):
+    import json
+    from tools import paper_maintenance as m, vps_release_identity as release
+    from tools import paper_late_telegram_stop_recovery as late
+    from tools import vps_gitless_release_activate as activation
+
+    root, stage, transactions = (tmp_path / n for n in ("root", "stage", "transactions"))
+    root.mkdir()
+    stage.mkdir()
+    transactions.mkdir(mode=0o700)
+    marker = transactions / (".stop-invoked-" + late.PRIOR)
+    marker.write_bytes(late.MARKER)
+    marker.chmod(0o600)
+    target = "a" * 40
+    uid = os.geteuid()
+    installed = [late.OLD]
+    steps = []
+    monkeypatch.setattr(release, "verify_release", lambda *_a, **_kw: installed[0])
+    monkeypatch.setattr(release, "create_manifest", lambda *_a: {"build_sha": target})
+    monkeypatch.setattr(m, "_impulse_preset_configuration_blocker", lambda *_a: None)
+    monkeypatch.setattr(m, "_durable_editor_freeze", lambda *_a: "d" * 64)
+    monkeypatch.setattr(m, "_editor_core_frozen", lambda *_a, **_kw: True)
+    def failed_proof(_marker):
+        if defect == "no_late_exit":
+            raise ValueError("late exit missing")
+    def stopped_proof(*_a):
+        if defect == "wrong_epoch":
+            raise ValueError("STOP epoch changed")
+    monkeypatch.setattr(late, "_prove_failure", failed_proof)
+    monkeypatch.setattr(late, "_prove_stopped", stopped_proof)
+    monkeypatch.setattr(late, "_run", lambda *_a: "")
+    def no_stop(*_a, **_kw):
+        pytest.fail("canonical STOP replayed")
+    monkeypatch.setattr(m, "RuntimeShutdown", no_stop)
+    def install(sha, **kw):
+        assert sha == target and kw["stopped_proof"].runtime_stopped
+        steps.append("INSTALL")
+        journal = transactions / target
+        journal.mkdir(mode=0o700)
+        blobs = {"terminal/runtime/paper_http_server.py": "e" * 40,
+                 "tools/vps_release_identity.py": "e" * 40}
+        for name, value in (("old.json", late.OLD), ("target.json", target)):
+            (journal / name).write_text(json.dumps({"build_sha": value, "blobs": blobs}))
+        (journal / "units.json").write_text(json.dumps({u: True for u in activation.UNITS}))
+        installed[0] = target
+        return "INSTALLED_STOPPED: exact"
+    def resume(sha, **kw):
+        assert sha == target and kw["allow_degraded_telegram"] is True
+        steps.append("RESUME")
+        return m._CORE_FROZEN
+    monkeypatch.setattr(activation, "activate_staged_release", install)
+    monkeypatch.setattr(m, "resume_installed_release", resume)
+    result = m.deploy_staged_editor_only(
+        target, stage=stage, root=root, transactions=transactions, trusted_uid=uid,
+        preflight=lambda *_a, **_kw: None, require_paper_preset=True,
+        auto_prepare_paused=True, allow_degraded_telegram=True,
+    )
+    assert marker.read_bytes() == late.MARKER
+    assert not (transactions / (".stop-confirmed-" + late.PRIOR)).exists()
+    assert not (transactions / (".stop-confirmed-" + target)).exists()
+    if defect:
+        assert result.startswith("BLOCKED: late_telegram_stop_recovery_unproven")
+        assert not steps and not late._path(transactions).exists()
+    else:
+        assert result == m._CORE_FROZEN and steps == ["INSTALL", "RESUME"]
+        assert late.completed(transactions, late.PRIOR, uid=uid)
+        assert not late.successor_entitled(transactions, "c" * 40, late.OLD, uid=uid)
+        assert m._record_one_shot_stop_intent(transactions, "c" * 40, uid=uid, root=root)
+
+
+@pytest.mark.parametrize("defect", (None, "foreign_invocation", "missing_exit", "wrong_pid"))
+def test_late_telegram_failure_proof_requires_exact_journal_identity(
+    monkeypatch, tmp_path, defect,
+):
+    from tools import paper_late_telegram_stop_recovery as late
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    marker = tmp_path / "marker"
+    marker.write_bytes(late.MARKER)
+    os.utime(marker, (late.EXIT_SECOND - 90, late.EXIT_SECOND - 90))
+    invocation = "a" * 32
+    fields = {
+        "LoadState": "loaded", "ActiveState": "failed", "SubState": "failed",
+        "Result": "exit-code", "ExecMainStatus": "2", "InvocationID": invocation,
+        "Description": "BybitScanner update-and-start " + late.PRIOR + " origin=windows-powershell",
+    }
+    monkeypatch.setattr(late, "_run", lambda *_a: "\n".join(f"{k}={v}" for k, v in fields.items()))
+    refusal = {"MESSAGE": late.REFUSAL, "_UID": "0", "_SYSTEMD_UNIT": late.UNIT,
+               "_SYSTEMD_INVOCATION_ID": ("b"*32 if defect == "foreign_invocation" else invocation),
+               "_BOOT_ID": boot, "__REALTIME_TIMESTAMP": str((late.EXIT_SECOND-2)*1000000)}
+    exit_record = {"MESSAGE": late.TELEGRAM_EXIT, "_BOOT_ID": boot,
+                   "_SYSTEMD_UNIT": "bybitscanner-telegram.service",
+                   "_PID": "1" if defect == "wrong_pid" else "1108276",
+                   "__REALTIME_TIMESTAMP": str(late.EXIT_SECOND*1000000)}
+    monkeypatch.setattr(late, "_journal", lambda unit, *_a:
+                        [refusal] if unit == "--unit="+late.UNIT else
+                        ([] if defect == "missing_exit" else [exit_record]))
+    if defect:
+        with pytest.raises(ValueError, match="late_telegram_stop:"):
+            late._prove_failure(marker)
+    else:
+        late._prove_failure(marker)
