@@ -240,7 +240,13 @@ class HeadShouldersGeometryTests(unittest.TestCase):
         for name, cutoff, indices, prior_indices, direction in cases:
             with self.subTest(name=name):
                 obj = json.loads((root / name).read_text())
-                frame = pd.DataFrame(obj.get("ohlc_int", obj.get("candles")), columns=obj["columns"])
+                # Compact ohlc_int fixtures have implicit O/H/L/C columns;
+                # ordinary candles fixtures declare their own column order.
+                if "ohlc_int" in obj and "columns" not in obj:
+                    frame = pd.DataFrame(obj["ohlc_int"], columns=["open", "high", "low", "close"])
+                else:
+                    frame = pd.DataFrame(obj.get("ohlc_int", obj.get("candles")),
+                                         columns=obj["columns"])
                 if obj.get("price_scale"):
                     frame[["open","high","low","close"]] /= obj["price_scale"]
                 g = find_head_shoulders(frame, cutoff, max_span=round((cutoff+1)*.6))
