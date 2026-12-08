@@ -54,6 +54,9 @@ MAX_CANDIDATES_PER_PASS = 1
 # One complete 20s recent window plus two existing 8s observer passes.
 # Rotation is scheduling only, not a shorter market-evidence requirement.
 NATIVE_PROBE_TURN_MS = RECENT_BOX_WINDOW_MS + 2 * 8_000
+# Coalesce ingress bursts; bound off-ingress candidate/DB work independently
+# of the existing eight-second shared REST request interval.
+NATIVE_EVENT_MIN_IDLE_S = 1.0
 BOX_ARCHIVE_SLOTS = 16
 BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
@@ -389,6 +392,8 @@ class PatternFlowObserver:
         # Preserve management progress across minute fences; one cursor, not a new budget.
         self._last_management_attempt: str | None = None
         self._stop = threading.Event()
+        self._native_wakeup = threading.Event()
+        self._native_wakeup_bound = False
         self._thread = threading.Thread(
             target=self._run, name="robot-pattern-flow-readonly", daemon=True,
         )
@@ -2564,11 +2569,18 @@ class PatternFlowObserver:
     def start(self) -> None:
         if self._started:
             raise RuntimeError("pattern flow observer is already started")
+        bind = getattr(self._hub, "bind_native_flow_wakeup", None)
+        if self._native_monitor_selector is not None and callable(bind):
+            bind(self._native_wakeup)
+            self._native_wakeup_bound = True
         self._started = True
         self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
+        self._native_wakeup.set()
+        if self._native_wakeup_bound:
+            self._hub.unbind_native_flow_wakeup(self._native_wakeup)
         if self._started and self._thread is not threading.current_thread():
             self._thread.join(timeout=18)
         if self._flow_probe_symbol is not None:
@@ -3049,9 +3061,42 @@ class PatternFlowObserver:
                 continue
         return 0
 
+    def _wait_for_pass(self, delay: float) -> bool:
+        """Wake a single existing pass early on passive print ingress.
+
+        A wake is only a scheduling hint: re-read exact candidates and market
+        facts in once(). Retain the shared REST cadence and a bounded idle
+        interval after each pass; never queue receipts or catch-up work.
+        """
+        if not self._native_wakeup_bound:
+            return not self._stop.wait(delay)
+        started = time.monotonic()
+        deadline = started + delay
+        if not self._native_wakeup.wait(delay):
+            return not self._stop.is_set()
+        while not self._stop.is_set():
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+            age = (8_000 if self._last_recent_request_ms is None
+                   else self._clock() - self._last_recent_request_ms)
+            wait = (remaining if age < 0 else
+                    max(started + NATIVE_EVENT_MIN_IDLE_S - now,
+                        (8_000 - age) / 1000, 0.0))
+            if wait <= 0:
+                self._native_stage("event_wakeup")
+                break
+            if self._stop.wait(min(remaining, wait)):
+                return False
+        # Coalesce all ingress up to this pass; its fresh detached snapshot
+        # includes any print delivered before clear(). Later events wake again.
+        self._native_wakeup.clear()
+        return not self._stop.is_set()
+
     def _run(self) -> None:
         delay = 8.0
-        while not self._stop.wait(delay):
+        while self._wait_for_pass(delay):
             started = time.monotonic()
             delay = 8.0
             try:
