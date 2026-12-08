@@ -2268,6 +2268,29 @@ class ObserverTests(unittest.TestCase):
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                 order_id = committed.robot_state["execution"]["limit_order_id"]
+                if not mirror:
+                    # An actual durable standalone LIMIT must be a bounded
+                    # account obligation, not a global ban on other symbols.
+                    from mirror_retest_sidecar import read_account_facts
+                    from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
+                    from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+
+                    def prove_pending(owner):
+                        store = owner.store
+                        with store.read_snapshot():
+                            order = store.get_paper_limit(order_id, account)
+                            loss = Decimal(committed.robot_state["execution"][intent_key]["reserved_loss"])
+                            self.assertEqual(native_pending_entry_loss(store, committed, order), loss)
+                            tampered = deepcopy(committed)
+                            tampered.robot_state["execution"][intent_key]["reserved_loss"] = "0.01"
+                            self.assertIsNone(native_pending_entry_loss(store, tampered, order))
+                            marks = lambda: ({}, 5000)
+                            facts = read_account_facts(store, account, now_ms=clock[0], daily_marks=marks)
+                            self.assertIn(loss, facts.committed_worst_case_usdt)
+                            self.assertGreater(_box_impulse_account_limit(
+                                store, account, now_ms=clock[0], daily_marks=marks), 0)
+
+                    runtime.call(prove_pending)
                 self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
                                  "MIRROR_IMPULSE_ENTRY" if mirror else "L_SHAPE_IMPULSE_ENTRY" if l_shape else
