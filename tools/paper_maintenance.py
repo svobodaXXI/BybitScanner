@@ -487,10 +487,12 @@ def _ordinary_core_frozen_receipt(journal_root: Path, target: str, *, uid: int,
     old = _manifest(_trusted_file(journal / "old.json", uid))
     installed = _manifest(_trusted_file(journal / "target.json", uid))
     _trusted_file(journal / "units.json", uid)
+    from tools.paper_late_telegram_stop_recovery import successor_entitled
     if (installed["build_sha"] != target or old["build_sha"] == target
-            or not _confirmed_stop_receipt(
-                journal_root, target, old["build_sha"], uid=uid)):
-        raise ActivationBlocked("core_completion_requires_ordinary_confirmed_stop")
+            or not (successor_entitled(journal_root, target, old["build_sha"], uid=uid)
+                    or _confirmed_stop_receipt(
+                        journal_root, target, old["build_sha"], uid=uid))):
+        raise ActivationBlocked("core_completion_requires_proven_stop_or_exact_continuation")
     payload = ("PAPER_CORE_FROZEN_TELEGRAM_NOT_READY:" + target + "\n").encode("ascii")
     if receipt.exists() or receipt.is_symlink():
         if _trusted_file(receipt, uid) != payload:
@@ -507,6 +509,11 @@ def _ordinary_core_frozen_receipt(journal_root: Path, target: str, *, uid: int,
     return True
 
 
+def _late_telegram_successor(journal_root: Path, target: str, *, uid: int) -> bool:
+    from tools.paper_late_telegram_stop_recovery import OLD, successor_entitled
+    return successor_entitled(journal_root, target, OLD, uid=uid)
+
+
 def _complete_stop_intent(journal_root: Path, target: str, *, uid: int) -> None:
     """Record post-resume success only; never grant STOP or install authority."""
     from tools.vps_gitless_release_activate import (
@@ -520,6 +527,8 @@ def _complete_stop_intent(journal_root: Path, target: str, *, uid: int) -> None:
         _trusted_file(marker, uid)
     elif _proven_stopped_backend_handoff_to(journal_root, target, uid=uid):
         pass  # A distinct, sealed one-shot handoff; no canonical STOP receipt.
+    elif _late_telegram_successor(journal_root, target, uid=uid):
+        pass  # The failed canonical STOP remains unconfirmed.
     elif any(
         _unsealed_paused_successor_proven(
             journal_root, marker.name.removeprefix(".stop-invoked-"),
@@ -956,6 +965,9 @@ def _proven_prior_exceptional_completion(
     from tools.paper_readonly_stop_refusal_recovery import proven_readonly_refusal
     if proven_readonly_refusal(journal_root, prior, uid=uid):
         return True
+    from tools.paper_late_telegram_stop_recovery import completed as late_telegram_completed
+    if late_telegram_completed(journal_root, prior, uid=uid):
+        return True
     if _unsealed_paused_successor_proven(
         journal_root, prior, root=root, uid=uid, require_ready=True,
     ):
@@ -1384,7 +1396,37 @@ def deploy_staged_editor_only(
                 )
             ] if journal_root.is_dir() else []
             if pending:
+                from tools import paper_late_telegram_stop_recovery as late_stop
                 if (len(pending) == 1
+                        and pending[0].name == ".stop-invoked-" + late_stop.PRIOR
+                        and current == late_stop.OLD
+                        and target not in (late_stop.PRIOR, late_stop.OLD)
+                        and auto_prepare_paused and require_paper_preset
+                        and allow_degraded_telegram and not confirmed_stop_only
+                        and stop is None):
+                    # Only the exact failed Dec 8 operation. Original intent
+                    # stays intact; no second STOP or invented STOP success.
+                    (preflight or inspect_staged_release)(
+                        target, stage=stage, root=root, manifest=manifest_path,
+                        unit_dir=installed_units, uid=trusted_uid,
+                    )
+                    try:
+                        preset = _impulse_preset_configuration_blocker(
+                            _release_preset_environment(stage, _environment(env_file)))
+                        if preset is not None:
+                            return preset + "; no deployment"
+                        late_stop.seal(journal_root, target, stage=stage, root=root,
+                                       env_file=env_file, uid=trusted_uid)
+                    except (OSError, ValueError, RuntimeError, TypeError, KeyError,
+                            sqlite3.Error, subprocess.SubprocessError) as exc:
+                        return ("BLOCKED: late_telegram_stop_recovery_unproven:"
+                                + type(exc).__name__ + ":" + str(exc).replace(chr(10), " ")[:160]
+                                + "; no STOP replay")
+                    result = ShutdownResult(
+                        SCOPE_ALL, True, "Separate verified late Telegram exit continuation",
+                        runtime_stopped=True,
+                    )
+                elif (len(pending) == 1
                         and pending[0].name == ".stop-invoked-" + target
                         and isinstance(current, str)
                         and _known_drain_receipt(
