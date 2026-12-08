@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from fractions import Fraction
 from pathlib import Path
 import unittest
 
@@ -265,3 +266,73 @@ class HeadShouldersGeometryTests(unittest.TestCase):
             g = evaluate_head_shoulders(frame, 53, anchors, direction=direction)
             self.assertIsNotNone(g)
             self.assertEqual(g["preceding_trend_context"], {"status": "UNKNOWN", "anchors": []})
+
+
+    def test_additional_archive_geometry_followup(self):
+        """Offline replay of additional windows; no entry or invalidation policy."""
+        root = Path(__file__).parent / "fixtures"
+        # cutoff, ordered anchors, direction, trend, first later neck close,
+        # first adverse head wick, first adverse shoulder wick, first neck wick.
+        cases = {
+            "geometry_gold/BSVUSDT_5m_false_box_20260928.json": [
+                (81, [63,69,71,74,78], "LONG", "MIXED", 84,140,136,82),
+                (148,[122,125,140,143,145], "LONG", "MIXED", 149,None,None,149),
+            ],
+            "geometry_gold/CPUSDT_5m_historical_first_impulse_20260923.json": [
+                (78,[46,53,64,73,75], "SHORT","ALIGNED",80,114,87,80),
+                (106,[75,82,87,97,103], "SHORT","MIXED",181,109,107,172),
+                (164,[125,136,148,153,161], "SHORT","ALIGNED",165,198,188,165),
+            ],
+            "geometry_gold/RPLUSDT_5m_historical_first_impulse_20260923.json": [
+                (97,[65,67,73,91,94],"LONG","MIXED",None,None,99,129),
+                (174,[138,151,157,164,171],"LONG","MIXED",178,None,175,178),
+            ],
+            "geometry_locality/1000TOSHIUSDT_5m_window.json": [
+                (92,[70,74,78,86,89],"SHORT","ALIGNED",None,124,97,None),
+            ],
+            "geometry_locality/1000XECUSDT_5m_window.json": [],
+            "l_shape_currency/CAKEUSDT_5m_window.json": [
+                (120,[95,103,107,112,117],"LONG","MIXED",127,134,132,122),
+            ],
+        }
+        columns = ["open", "high", "low", "close"]
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                obj = json.loads((root / name).read_text())
+                self.assertEqual(str(obj["timeframe"]), "5")
+                frame = pd.DataFrame(obj["candles"])
+                self.assertTrue((frame["time"].diff().iloc[1:] == 300000).all())
+                frame[columns] = frame[columns].astype(float)
+                rows = [tuple(Fraction(str(v)) for v in row)
+                        for row in frame[columns].itertuples(index=False, name=None)]
+                actual = []
+                for cutoff in range(9, len(frame)):
+                    geometry = find_head_shoulders(
+                        frame, cutoff, max_span=round((cutoff + 1) * .6))
+                    if geometry is None:
+                        continue
+                    anchors = geometry["anchors"]
+                    ids = [p["index"] for p in anchors]
+                    prices = [Fraction(str(p["price"])) for p in anchors]
+                    sign = 1 if geometry["direction"] == "SHORT" else -1
+                    slope = (prices[3] - prices[1]) / (ids[3] - ids[1])
+                    def neck(i):
+                        return prices[1] + slope * (i - ids[1])
+                    adverse = 1 if sign == 1 else 2
+                    toward = 2 if sign == 1 else 1
+                    later = range(cutoff + 1, len(rows))
+                    close = next((i for i in later
+                                  if sign * (rows[i][3] - neck(i)) < 0), None)
+                    head = next((i for i in later
+                                 if sign * (rows[i][adverse] - prices[2]) > 0), None)
+                    shoulder = next((i for i in later
+                                     if sign * (rows[i][adverse] - prices[4]) > 0), None)
+                    wick = next((i for i in later
+                                 if sign * (rows[i][toward] - neck(i)) < 0), None)
+                    actual.append((cutoff, ids, geometry["direction"],
+                                   geometry["preceding_trend_context"]["status"],
+                                   close, head, shoulder, wick))
+                    self.assertEqual(geometry, find_head_shoulders(
+                        frame.iloc[:cutoff + 1], cutoff,
+                        max_span=round((cutoff + 1) * .6)))
+                self.assertEqual(actual, expected)
