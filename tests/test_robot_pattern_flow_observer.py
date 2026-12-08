@@ -136,6 +136,29 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
 
+    def test_native_stage_summary_is_bounded_and_reports_cursor_rejection(self):
+        clock = [240_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(), _REST({}, {}, {}), "unused",
+            clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        try:
+            self.assertIsNone(observer._native_cursor_checkpoint(
+                None, None, None, decision=clock[0], on_failure=observer._native_stage))
+            with patch("terminal.market_data.pattern_flow_observer.LOGGER.info") as log:
+                observer._log_native_stages(clock[0])
+                observer._native_stage("window_unproven")
+                observer._log_native_stages(clock[0] + 59_999)
+                log.assert_not_called()
+                observer._log_native_stages(clock[0] + 60_000)
+                log.assert_called_once()
+                self.assertEqual(json.loads(log.call_args.args[1]), {
+                    "cursor_snapshot_unavailable": 1, "window_unproven": 1})
+                self.assertEqual(observer._native_stage_counts, {})
+        finally:
+            observer.close()
+
     def test_native_pool_recovers_unchanged_unproven_lease(self):
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         first = _candidate()

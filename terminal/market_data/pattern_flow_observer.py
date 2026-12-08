@@ -406,6 +406,8 @@ class PatternFlowObserver:
         self._native_pool_started: dict[str, int] = {}
         self._native_pool_actionable: set[tuple] = set()
         self._native_pool_last: str | None = None
+        self._native_stage_counts: dict[str, int] = {}
+        self._native_stage_log_ms: int | None = None
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
         self._box_capture_path = box_capture_path
@@ -718,6 +720,23 @@ class PatternFlowObserver:
         self._stop_box_liquidations()
         return None
 
+    def _native_stage(self, stage: str, count: int = 1) -> None:
+        # Fixed internal labels, observer-thread only. No raw market payload,
+        # candidate identity, additional REST, SQLite or owner work.
+        if self._native_monitor_selector is not None:
+            self._native_stage_counts[stage] = self._native_stage_counts.get(stage, 0) + count
+
+    def _log_native_stages(self, now: int) -> None:
+        if self._native_monitor_selector is None:
+            return
+        if self._native_stage_log_ms is None:
+            self._native_stage_log_ms = now
+        if now - self._native_stage_log_ms < 60_000:
+            return
+        LOGGER.info("Native PAPER entry stages: %s", json.dumps(self._native_stage_counts, sort_keys=True))
+        self._native_stage_counts.clear()
+        self._native_stage_log_ms = now
+
     def _sync_native_pool(self, candidates: tuple, now: int, *, pinned_context=None) -> tuple | None:
         """Warm selected sources independently; use one existing REST/owner pass.
 
@@ -725,10 +744,13 @@ class PatternFlowObserver:
         no rotation of warmed subscriptions merely because a peer is ready.
         """
         capacity = self._hub.flow_only_capacity
+        self._native_stage("pool_pass")
         try:
             ids = tuple(self._native_monitor_selector(candidates))
         except Exception:
+            self._native_stage("selector_exception")
             ids = ()
+        self._native_stage("selector_ids", len(ids))
         by_id = {record.candidate_id: record for record in candidates
                  if record.status == "APPROVED"}
         selected = {}
@@ -759,6 +781,7 @@ class PatternFlowObserver:
             if (symbol not in selected and symbol not in eligible
                     and (box or self._boundary_scope(record, now))):
                 eligible[symbol] = record, box
+        self._native_stage("eligible", len(eligible))
         if pinned_context is None:
             # Preserve a still-current actionable host, then allow each
             # incumbent a complete warm-up turn. Outside that protected
@@ -797,6 +820,7 @@ class PatternFlowObserver:
                     del self._native_pool[symbol]
                     self._native_pool_unready_since.pop(symbol, None)
                     self._native_pool_started.pop(symbol, None)
+        self._native_stage("selected", len(selected))
         ready = []
         for symbol, (record, box) in selected.items():
             previous = self._native_pool.get(symbol)
@@ -813,11 +837,13 @@ class PatternFlowObserver:
                     # even without a trade trigger, keeps its warm source.
                     self._native_pool_unready_since.pop(symbol, None)
                     if self._hub.retire_unproven_flow_only(previous[1]):
+                        self._native_stage("retired_unproven")
                         del self._native_pool[symbol]
                         previous = None
                 context = (previous[1] if pinned_context is not None
                            else self._hub.subscribe_flow_only(symbol))
                 if context is None:
+                    self._native_stage("context_unavailable")
                     continue
                 identity = (record.candidate_id, record.state_revision,
                             record.snapshot_sha256, record.updated_at_ms)
@@ -834,17 +860,20 @@ class PatternFlowObserver:
                 lease = (self._resolve_selected_box(record, context) if box
                          else self._observe_selected_boundary(record, context))
                 if lease is None:
+                    self._native_stage("host_or_promotion_unproven")
                     continue
                 detached = self._hub.private_passive_wedge_snapshot(context)
                 # Receipt timestamps may advance during the cohort walk or
                 # during detachment. Bind each immutable snapshot to its own
                 # actual post-detach clock, never to the start of the pass.
                 decision = self._clock()
-                checkpoint = self._native_cursor_checkpoint(lease, detached, cached, decision=decision)
+                checkpoint = self._native_cursor_checkpoint(
+                    lease, detached, cached, decision=decision, on_failure=self._native_stage)
                 self._native_pool[symbol] = identity, context, checkpoint
                 if checkpoint is None:
                     continue
                 self._native_pool_unready_since.pop(symbol, None)
+                self._native_stage("cursor_ready")
                 if pinned_context is not None:
                     continue
                 host, _, _ = lease
@@ -863,18 +892,24 @@ class PatternFlowObserver:
                 else:
                     window = recent_wedge_window(host, detached, cursor, decision_ms=decision)
                 if window is None:
+                    self._native_stage("window_unproven")
                     continue
+                self._native_stage("window_ready")
                 if pattern in ("Triangle Compression", "Falling Wedge", "Rising Wedge"):
                     if not native_boundary_window_actionable(
                             host, detached, cursor, directions=self._boundary_scope(host, decision),
                             window=window, decision_ms=decision,
                             bounds_at_ms=lambda stamp: self._boundary_bounds(host, stamp)):
+                        self._native_stage("boundary_trigger_absent")
                         continue
                 elif not native_fixed_window_actionable(
                         host, detached, window=window, decision_ms=decision):
+                    self._native_stage("fixed_trigger_absent")
                     continue
+                self._native_stage("actionable")
                 ready.append((lease, checkpoint, box))
             except Exception:
+                self._native_stage("pool_exception")
                 continue  # Unproven source cannot consume a native request.
         if pinned_context is not None:
             return None  # No second handoff or REST attempt while the pin lives.
@@ -1115,10 +1150,16 @@ class PatternFlowObserver:
         return checkpoint[2]
 
     @staticmethod
-    def _native_cursor_checkpoint(selected, detached, cached, *, decision: int) -> tuple | None:
+    def _native_cursor_checkpoint(selected, detached, cached, *, decision: int,
+                                  on_failure=None) -> tuple | None:
         """One independently fenced host/context cursor; no receipt mutation."""
-        if selected is None or detached is None:
+        def reject(reason):
+            if on_failure is not None:
+                on_failure(reason)
             return None
+
+        if selected is None or detached is None:
+            return reject("cursor_snapshot_unavailable")
         host, epoch, context = selected
         try:
             tape = detached["tape"]
@@ -1129,12 +1170,12 @@ class PatternFlowObserver:
             if (tape["symbol"] != symbol or tape["invalid_frames"] != 0
                     or type(generation) is not int or type(book_epoch) is not int
                     or not frames):
-                return None
+                return reject("cursor_frames_or_tape_unproven")
             for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
-                ack = acks[topic]
-                if (ack["generation"] != generation
+                ack = acks.get(topic)
+                if (ack is None or ack["generation"] != generation
                         or type(ack["received_at_ms"]) is not int):
-                    return None
+                    return reject("cursor_ack_unproven")
             key = (host.candidate_id, host.state_revision, host.snapshot_sha256,
                    host.updated_at_ms, epoch, generation, book_epoch, acks)
             if cached is None or cached[0] != key or cached[1] is not context:
@@ -1142,13 +1183,18 @@ class PatternFlowObserver:
                                        epoch=book_epoch)
             else:
                 cursor = cached[2]
-            if (not cursor.advance(frames, decision=decision)
-                    or cursor.anchor is None
-                    or any(ack["received_at_ms"] > cursor.anchor[0] for ack in acks.values())):
-                return None
+            if not cursor.advance(frames, decision=decision) or cursor.anchor is None:
+                reason = {
+                    "NO_BASELINE": "cursor_no_baseline",
+                    "BOOK_CONTINUITY_UNPROVEN": "cursor_continuity_unproven",
+                    "INVALID_RECEIPT": "cursor_invalid_receipt",
+                }.get(cursor.status, "cursor_reconstruction_unproven")
+                return reject(reason)
+            if any(ack["received_at_ms"] > cursor.anchor[0] for ack in acks.values()):
+                return reject("cursor_snapshot_before_ack")
             return key, context, cursor
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
-            return None
+            return reject("cursor_malformed")
 
     def _observe_box_join(self, selected, record, before, recent, previous, current,
                           *, closed: int, decision: int) -> None:
@@ -1283,15 +1329,18 @@ class PatternFlowObserver:
         callback = (self._triangle_callback if triangle else self._l_shape_callback
                     if l_shape else self._mirror_callback if mirror else self._wedge_callback)
         if callback is None:
+            self._native_stage("boundary_callback_unbound")
             return False
         key, context, _ = cached
         try:
             now = self._clock()
             if (self._last_recent_request_ms is not None
                     and now - self._last_recent_request_ms < 8_000):
+                self._native_stage("boundary_rest_cadence")
                 return False
             host_and_epoch = self._current_boundary_host(key, chosen)
             if host_and_epoch is None:
+                self._native_stage("boundary_host_changed")
                 self._clear_box_cursor()
                 return False
             host, ready_epoch = host_and_epoch
@@ -1299,6 +1348,7 @@ class PatternFlowObserver:
             detached = self._hub.private_passive_wedge_snapshot(context)
             cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
             if cursor is None:
+                self._native_stage("boundary_cursor_lost")
                 return False
             directions = self._boundary_scope(host, self._clock())
             if not directions:
@@ -1314,6 +1364,7 @@ class PatternFlowObserver:
                     host, detached, cursor, decision_ms=self._clock())
             )
             if window is None:
+                self._native_stage("boundary_window_lost")
                 return False
             start, end = window
             prints = self._window_prints(detached, start, end)
@@ -1321,6 +1372,7 @@ class PatternFlowObserver:
             acks = detached["subscription_acks"]
             if self._native_monitor_selector is not None:
                 self._native_pool_last = host.candidate_id
+            self._native_stage("boundary_rest_attempt")
             recent = self._json("/v5/market/recent-trade", params={
                 "category": "linear", "symbol": host.symbol.value, "limit": 1000,
             })
@@ -1343,15 +1395,18 @@ class PatternFlowObserver:
             results = tuple(result for result in joined
                             if result is not None and (l_shape or mirror or result.boundary_crossing is not None))
             if not results or self._stop.is_set():
+                self._native_stage("boundary_join_unproven")
                 return False
             if (self._current_boundary_host(key, chosen) is None
                     or not self._recent_source_matches(
                         self._hub.private_passive_wedge_snapshot(context),
                         generation=cursor.generation, epoch=epoch, acks=acks, witness=witness,
                         start=start, end=end, prints=prints)):
+                self._native_stage("boundary_source_changed")
                 self._clear_box_cursor()
                 return False
             if self._clock() > end + RECENT_BOX_MAX_AGE_MS:
+                self._native_stage("boundary_receipt_expired")
                 return False
             with self._lock:
                 if self._stop.is_set():
@@ -1359,13 +1414,17 @@ class PatternFlowObserver:
                 self._boundary_recent = (results, context, key[:5], epoch, acks, witness, prints)
             # Notify only while the same exact receipt is still usable.
             if not self._get_boundary_recent(host):
+                self._native_stage("boundary_tail_unproven")
                 return False
             try:
+                self._native_stage("boundary_owner_notified")
                 callback(host, ready_epoch)
             except Exception as error:
+                self._native_stage("boundary_owner_exception")
                 LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)
             return True
         except Exception as error:
+            self._native_stage("boundary_attempt_exception")
             LOGGER.debug("Boundary recent source unavailable: %s", type(error).__name__)
             return False
 
@@ -2839,6 +2898,7 @@ class PatternFlowObserver:
             delay = 8.0
             try:
                 self.once(include_recent=True)
+                self._log_native_stages(self._clock())
                 if self._native_monitor_selector is not None:
                     elapsed = time.monotonic() - started
                     if 0 <= elapsed < 8.0:
