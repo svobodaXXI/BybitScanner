@@ -9,6 +9,7 @@ import pandas as pd
 from geometry.head_shoulders import (
     evaluate_head_shoulders, find_head_shoulders, build_head_shoulders_snapshot,
     build_head_shoulders_source, head_shoulders_neckline_price,
+    head_shoulders_measured_projection,
 )
 from signal_geometry_snapshot import validate_snapshot
 from scanner_geometry_cursor import project_latest_geometry_index
@@ -336,3 +337,41 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                         frame.iloc[:cutoff + 1], cutoff,
                         max_span=round((cutoff + 1) * .6)))
                 self.assertEqual(actual, expected)
+
+
+    def test_measured_move_from_frozen_neck_all_six(self):
+        for direction in ("SHORT", "LONG"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, _ = synthetic(direction, slope)
+                    frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+                    g = find_head_shoulders(frame, 53, max_span=40)
+                    as_of = int(frame.iloc[53]["time"]) + 300000
+                    source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", g, frame, now_ms=as_of)
+                    before = deepcopy(source)
+                    sign = 1 if direction == "SHORT" else -1
+                    for offset in (0, 12345, 60000, 300000, 900000):
+                        at = as_of + offset
+                        projection = head_shoulders_measured_projection(source, at)
+                        self.assertIsNotNone(projection)
+                        neck = 150 + slope*(54-20+offset/300000)
+                        self.assertAlmostEqual(projection["neckline_price"], neck)
+                        self.assertAlmostEqual(projection["head_height"], 24)
+                        self.assertAlmostEqual(projection["geometric_target"], neck-sign*24)
+                        self.assertEqual(projection["at_ms"], at)
+                        self.assertEqual(projection["direction"], direction)
+                    self.assertEqual(source, before)
+                    self.assertIsNone(head_shoulders_measured_projection(source, as_of-1))
+                    bad = deepcopy(source)
+                    bad["geometry"]["head_height"] += 1
+                    self.assertIsNone(head_shoulders_measured_projection(bad, as_of))
+                    bad = deepcopy(source)
+                    bad["geometry_snapshot"]["boundaries"][2]["anchors"][1]["price"] += 1
+                    self.assertIsNone(head_shoulders_measured_projection(bad, as_of))
+                    bad = deepcopy(source)
+                    bad["pattern"] = "Triangle Compression"
+                    self.assertIsNone(head_shoulders_measured_projection(bad, as_of))
+                    if slope < 0:
+                        self.assertIsNone(head_shoulders_measured_projection(
+                            source, as_of+1000*300000))

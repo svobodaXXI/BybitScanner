@@ -254,6 +254,25 @@ def build_head_shoulders_source(signal_id, symbol, timeframe, geometry, candles,
         return None
 
 
+def _neckline_fraction(source, at_ms):
+    """Exact immutable E2/E4 ray in source timestamp coordinates."""
+    if type(at_ms) is not int:
+        return None
+    ray = source["geometry_snapshot"]["boundaries"][0]
+    if ray["boundary_id"] != "head_shoulders_neckline" or ray["kind"] != "ray":
+        return None
+    a, b = ray["anchors"]
+    start, end = a["bar_open_time_ms"], b["bar_open_time_ms"]
+    if (type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= at_ms
+            or (end-start) % 300000):
+        return None
+    p, q = (Fraction(str(x["price"])) for x in (a, b))
+    if p <= 0 or q <= 0:
+        return None
+    return p + (q-p) * Fraction(at_ms-start, end-start)
+
+
 def head_shoulders_neckline_price(source, at_ms):
     """Exact source-ray price in timestamp coordinates, never a refit.
 
@@ -261,23 +280,68 @@ def head_shoulders_neckline_price(source, at_ms):
     the executable event, freshness, and expiration checks.
     """
     try:
-        if type(at_ms) is not int:
+        price = _neckline_fraction(source, at_ms)
+        if price is None:
             return None
-        snapshot = source["geometry_snapshot"]
-        ray = snapshot["boundaries"][0]
-        if ray["boundary_id"] != "head_shoulders_neckline" or ray["kind"] != "ray":
-            return None
-        a, b = ray["anchors"]
-        start, end = a["bar_open_time_ms"], b["bar_open_time_ms"]
-        if (type(start) is not int or type(end) is not int
-                or not 0 <= start < end <= at_ms
-                or (end-start) % 300000):
-            return None
-        p, q = (Fraction(str(x["price"])) for x in (a, b))
-        if p <= 0 or q <= 0:
-            return None
-        price = p + (q-p) * Fraction(at_ms-start, end-start)
         value = float(price)
         return value if value > 0 and isfinite(value) else None
     except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
+def head_shoulders_measured_projection(source, at_ms):
+    """Geometric measured move from the frozen neck at a given timestamp.
+
+    Input is the already validated frozen source, not a live receipt. Measure
+    head height vertically at E3, translate that height to the supplied time.
+    No rounding to ticks, STOP, TAKE, fill, lifecycle or entry authority.
+    """
+    try:
+        direction = source["geometry"]["direction"]
+        if direction not in ("SHORT", "LONG") or type(at_ms) is not int:
+            return None
+        sign = 1 if direction == "SHORT" else -1
+        if source["pattern"] != ("Head and Shoulders" if sign == 1
+                                 else "Inverse Head and Shoulders"):
+            return None
+        snapshot = source["geometry_snapshot"]
+        source_time = source["scanner_source_candle_time_ms"]
+        if (source["scanner_source_timeframe"] != "5" or snapshot["timeframe"] != "5"
+                or type(source_time) is not int
+                or snapshot["bars"][-1]["open_time_ms"] != source_time
+                or at_ms < source_time + 300000):
+            return None
+        ray, _, incoming, outgoing, _ = snapshot["boundaries"]
+        if (incoming["boundary_id"] != "head_shoulders_leg_2"
+                or outgoing["boundary_id"] != "head_shoulders_leg_3"
+                or incoming["kind"] != "segment" or outgoing["kind"] != "segment"):
+            return None
+        a, b = ray["anchors"]
+        left, head = incoming["anchors"]
+        repeated_head, right = outgoing["anchors"]
+        if left != a or right != b or head != repeated_head:
+            return None
+        ta, th, tb = (p["bar_open_time_ms"] for p in (a, head, b))
+        if not (type(th) is int and ta < th < tb and (th-ta) % 300000 == 0):
+            return None
+        p, q, h = (Fraction(str(x["price"])) for x in (a, b, head))
+        if min(p, q, h) <= 0:
+            return None
+        head_neck = p + (q-p)*Fraction(th-ta, tb-ta)
+        height = sign*(h-head_neck)
+        neck = _neckline_fraction(source, at_ms)
+        if neck is None or neck <= 0 or height <= 0:
+            return None
+        # The detector's stored height must describe this same frozen E3.
+        if float(height) != source["geometry"]["head_height"]:
+            return None
+        target = neck - sign*height
+        if target <= 0:
+            return None
+        values = [float(x) for x in (neck, height, target)]
+        if not all(isfinite(x) and x > 0 for x in values):
+            return None
+        return dict(direction=direction, at_ms=at_ms, neckline_price=values[0],
+                    head_height=values[1], geometric_target=values[2])
+    except (KeyError, TypeError, ValueError, ArithmeticError, IndexError, AttributeError):
         return None
