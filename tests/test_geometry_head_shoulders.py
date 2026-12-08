@@ -375,3 +375,122 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                     if slope < 0:
                         self.assertIsNone(head_shoulders_measured_projection(
                             source, as_of+1000*300000))
+
+
+    def test_archived_measured_projection_at_close_timestamp(self):
+        """Real frozen source parity; close-time geometry, not an entry rule."""
+        root = Path(__file__).parent / "fixtures"
+        # cut, actual five indices, direction, first later close on other
+        # side at close-time, first adverse head wick, first subsequent
+        # target touch, first adverse head wick after crossing.
+        cases = {
+            "geometry_gold/MANAUSDT_5m_triangle_pre_impulse_anchor_20261012.json": [
+                (143,[117,123,130,137,140],"SHORT",144,None,None,None),
+            ],
+            "geometry_gold/LITUSDT_5m_triangle_pre_impulse_anchor_20261012.json": [
+                (180,[133,136,150,172,177],"SHORT",181,None,None,None),
+            ],
+            "geometry_gold/RSRUSDT_5m_triangle_owner_reference_20261012.json": [
+                (134,[60,83,104,122,131],"LONG",140,None,141,None),
+            ],
+            "geometry_gold/JASMYUSDT_5m_triangle_no_geometry_20261012.json": [
+                (95,[46,50,53,76,92],"LONG",140,107,None,None),
+            ],
+            "geometry_gold/PENGSTOCKUSDT_5m_upper_ray_20261125.json": [
+                (97,[70,79,84,91,94],"SHORT",108,None,None,None),
+            ],
+            "geometry_gold/USUALUSDT_5m_adjacent_boundary_20261125.json": [
+                (180,[160,162,167,175,177],"LONG",183,186,None,186),
+            ],
+            "geometry_gold/ORCAUSDT_5m_strict_contact_20261106.json": [
+                (104,[76,79,90,100,101],"SHORT",None,None,None,None),
+            ],
+            "geometry_gold/BSVUSDT_5m_false_box_20260928.json": [
+                (81,[63,69,71,74,78],"LONG",82,140,107,140),
+                (148,[122,125,140,143,145],"LONG",149,None,157,None),
+            ],
+            "geometry_gold/CPUSDT_5m_historical_first_impulse_20260923.json": [
+                (78,[46,53,64,73,75],"SHORT",80,114,None,114),
+                (106,[75,82,87,97,103],"SHORT",181,109,None,None),
+                (164,[125,136,148,153,161],"SHORT",165,198,None,198),
+            ],
+            "geometry_gold/RPLUSDT_5m_historical_first_impulse_20260923.json": [
+                (97,[65,67,73,91,94],"LONG",None,None,None,None),
+                (174,[138,151,157,164,171],"LONG",178,None,181,None),
+            ],
+            "geometry_locality/1000TOSHIUSDT_5m_window.json": [
+                (92,[70,74,78,86,89],"SHORT",None,124,None,None),
+            ],
+            "l_shape_currency/CAKEUSDT_5m_window.json": [
+                (120,[95,103,107,112,117],"LONG",121,134,None,134),
+            ],
+        }
+        columns = ["open", "high", "low", "close"]
+        for name, entries in cases.items():
+            obj = json.loads((root / name).read_text())
+            self.assertEqual(str(obj["timeframe"]), "5")
+            raw = obj.get("ohlc_int", obj.get("candles"))
+            frame = (pd.DataFrame(raw) if isinstance(raw[0], dict) else
+                     pd.DataFrame(raw, columns=obj.get("columns", columns)))
+            scale = int(obj.get("price_scale", 1))
+            rows = [tuple(Fraction(str(v))/scale for v in row)
+                    for row in frame[columns].itertuples(index=False, name=None)]
+            frame[columns] = frame[columns].astype(float)/scale
+            if "time" not in frame:
+                first = obj.get("first_open_ms", obj.get("first_open_time_ms"))
+                self.assertIs(type(first), int)
+                self.assertEqual(obj.get("step_ms", 300000), 300000)
+                frame["time"] = [first + i*300000 for i in range(len(frame))]
+            self.assertTrue((frame["time"].diff().iloc[1:] == 300000).all())
+            self.assertTrue((frame["time"] % 300000 == 0).all())
+            for cutoff, ids, direction, cross, head, hit, later_head in entries:
+                with self.subTest(name=name, cutoff=cutoff):
+                    g = find_head_shoulders(frame, cutoff, max_span=ids[-1]-ids[0])
+                    self.assertIsNotNone(g)
+                    self.assertEqual([p["index"] for p in g["anchors"]], ids)
+                    self.assertEqual(g["direction"], direction)
+                    as_of = int(frame["time"].iloc[cutoff])+300000
+                    source = build_head_shoulders_source(
+                        "archive-control", obj["symbol"], "5", g, frame, now_ms=as_of)
+                    self.assertIsNotNone(source)
+                    self.assertEqual(source, build_head_shoulders_source(
+                        "archive-control", obj["symbol"], "5", g,
+                        frame.iloc[:cutoff+1], now_ms=as_of))
+                    before = deepcopy(source)
+                    sign = 1 if direction == "SHORT" else -1
+                    sides = (1,2,1,2,1) if sign == 1 else (2,1,2,1,2)
+                    prices = [rows[i][side] for i, side in zip(ids, sides)]
+                    slope = (prices[3]-prices[1])/(ids[3]-ids[1])
+                    def neck(i):
+                        return prices[1] + slope*(i-ids[1])
+                    height = sign*(prices[2]-neck(ids[2]))
+                    self.assertEqual(g["head_height"], float(height))
+                    def check_projection(at_index):
+                        at = int(frame["time"].iloc[0])+at_index*300000
+                        projection = head_shoulders_measured_projection(source, at)
+                        self.assertIsNotNone(projection)
+                        self.assertEqual(projection["at_ms"], at)
+                        self.assertEqual(projection["direction"], direction)
+                        self.assertEqual(projection["neckline_price"], float(neck(at_index)))
+                        self.assertEqual(projection["head_height"], float(height))
+                        target = neck(at_index)-sign*height
+                        self.assertEqual(projection["geometric_target"], float(target))
+                        return target
+                    check_projection(cutoff+1)
+                    adverse, toward = (1,2) if sign == 1 else (2,1)
+                    after = range(cutoff+1, len(rows))
+                    actual_cross = next((i for i in after
+                        if sign*(rows[i][3]-neck(i+1)) < 0), None)
+                    actual_head = next((i for i in after
+                        if sign*(rows[i][adverse]-prices[2]) > 0), None)
+                    self.assertEqual((actual_cross, actual_head), (cross, head))
+                    if cross is not None and (head is None or cross < head):
+                        target = check_projection(cross+1)
+                        # No credit for the crossing bar: extrema inside
+                        # that candle may predate the chosen close time.
+                        subsequent = range(cross+1,len(rows))
+                        self.assertEqual(next((i for i in subsequent
+                            if sign*(rows[i][toward]-target) <= 0), None), hit)
+                        self.assertEqual(next((i for i in subsequent
+                            if sign*(rows[i][adverse]-prices[2]) > 0), None), later_head)
+                    self.assertEqual(source, before)
