@@ -1347,9 +1347,21 @@ def deploy_staged_editor_only(
                         )):
                     return "BLOCKED: prior_installed_transaction_unproven; no STOP"
                 identity = _durable_editor_freeze(root, env_file)
-                if not _editor_runtime_ready(current, identity):
+                if _editor_runtime_ready(current, identity):
+                    _complete_stop_intent(journal_root, current, uid=trusted_uid)
+                elif allow_degraded_telegram and _editor_core_frozen(
+                        current, identity, root=root, env_file=env_file):
+                    # An ordinary installed release may have outlived its
+                    # bounded initial health wait. Re-prove exact installed
+                    # identity, frozen ownership and the same-DB local 503,
+                    # then seal the existing confirmed STOP transaction.
+                    # Never synthesize editor-ready or replay its STOP.
+                    if (verify_release(root, manifest_path) != current
+                            or not _ordinary_core_frozen_receipt(
+                                journal_root, current, uid=trusted_uid, record=True)):
+                        return "BLOCKED: prior_installed_core_frozen_receipt_unproven; no STOP"
+                else:
                     return "BLOCKED: prior_installed_EDITOR_ONLY_not_ready; no STOP"
-                _complete_stop_intent(journal_root, current, uid=trusted_uid)
 
         if current == target:
             # Already-ready installations must be idempotent (and may have
