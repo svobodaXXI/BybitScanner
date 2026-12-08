@@ -411,6 +411,29 @@ class L200WindowTests(unittest.TestCase):
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
 
+    def test_native_recent_window_reports_first_rejection_without_changing_result(self):
+        record, snapshot, cursor, _, window, now = self.recent_fixture()
+        reasons = []
+        def check(source, decision, expected, reason=None):
+            reasons.clear()
+            self.assertEqual(recent_box_window(record, source, cursor, decision_ms=decision,
+                                               on_failure=reasons.append), expected)
+            self.assertEqual(recent_box_window(record, source, cursor, decision_ms=decision),
+                             expected)
+            self.assertEqual(reasons, [] if reason is None else [reason])
+        check(snapshot, now, window)
+        tape = snapshot["tape"]
+        def with_prints(prints):
+            return {**snapshot, "tape": {**tape, "prints": prints}}
+        prints = tape["prints"]
+        check(with_prints(()), now, None, "window_empty_tape")
+        check(with_prints(prints[1:]), now, None, "window_print_bracket")
+        check(with_prints((prints[0], prints[1], prints[-1])), now, None,
+              "window_print_halves")
+        check(snapshot, now + 6000, None, "window_stale")
+        cursor.states.clear()
+        check(snapshot, now, None, "window_book_end_missing")
+
     def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
         from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 
