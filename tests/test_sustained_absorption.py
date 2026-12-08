@@ -80,6 +80,17 @@ class SustainedAbsorptionTests(unittest.TestCase):
         self.assertEqual(result.windows[0].opposing_notional, D(400))
         self.assertEqual(result.windows[0].compatible_recovery_notional, D(0))
 
+    def test_sparse_opt_in_does_not_credit_stale_recovery(self):
+        books, prints = fixture()
+        result = observe(books, prints, max_quote_age_ms=2, allow_sparse_updates=True)
+        self.assertIsNotNone(result)
+        self.assertFalse(result.repeated_recovery_observed)
+        # A real skipped update still fails closed.
+        self.assertIsNone(observe(books[:2]+books[3:], prints,
+                                  max_quote_age_ms=2, allow_sparse_updates=True))
+        self.assertIsNone(observe(books, prints, max_quote_age_ms=0,
+                                  allow_sparse_updates=True))
+
     def test_reject_gap_future_mixed_generation_or_duplicate(self):
         books, prints = fixture()
         for bad in (
@@ -133,6 +144,46 @@ class L200WindowTests(unittest.TestCase):
         return dict(symbol=symbol, direction="LONG", start=1000, end=21000,
                     decision=22000, known=100, receipt=receipt,
                     frames=tuple(frames), raw_prints=tuple(prints))
+
+    def test_native_cursor_accepts_quiet_contiguous_updates_not_loss_or_delay(self):
+        frames = self.fixture()["frames"]
+        snapshot = frames[0]
+        received, delta = frames[1]
+        late = received + 2932
+        quiet = (late, {**delta, "cts": late, "ts": late})
+        cursor = L200BookCursor("BTCUSDT", 1, 100, epoch=1)
+        self.assertTrue(cursor.advance((snapshot, quiet), decision=late))
+        self.assertEqual(cursor.previous[0], delta["data"]["u"])
+        self.assertFalse(cursor.advance((snapshot, quiet, (
+            late + 1, {**delta, "cts": late + 1, "ts": late + 1,
+                       "data": {**delta["data"], "u": delta["data"]["u"] + 2,
+                                "seq": delta["data"]["seq"] + 2}},
+        )), decision=late + 1))
+        self.assertEqual(cursor.status, "BOOK_CONTINUITY_UNPROVEN")
+        self.assertFalse(cursor.advance((snapshot, (late + 2001, quiet[1])),
+                                        decision=late + 2001))
+        self.assertEqual(cursor.status, "INVALID_RECEIPT")
+
+    def test_sparse_native_window_keeps_boundary_freshness_and_no_stale_credit(self):
+        args = self.fixture()
+        frames = args["frames"]
+        # Delay the first delta in the recovery sequence and remove the
+        # intervening unchanged updates, preserving consecutive native IDs.
+        sparse = []
+        for i, (received, frame) in enumerate(frames):
+            if i in (3, 4, 5):
+                continue
+            sparse.append((received, {
+                **frame, "data": {**frame["data"], "u": 100 + len(sparse)},
+            }))
+        result = observe_l200_window(**(args | {"frames": tuple(sparse)}))
+        self.assertEqual(result.status, "OBSERVED_UNATTESTED")
+        self.assertFalse(result.observation.trading_authorized)
+        # A stale starting quote remains insufficient.
+        self.assertNotEqual(observe_l200_window(**(args | {
+            "frames": tuple(sparse), "start": 4000, "end": 24000,
+            "decision": 25000,
+        })).status, "OBSERVED_UNATTESTED")
 
     def test_in_memory_and_archived_window_use_identical_reconstruction(self):
         args = self.fixture()
