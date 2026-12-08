@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { replayPricePrecision, completeHourlyCandles, nextClosedCandleCursor, parseReplayDocument, syntheticReplay, simulationActionJournal, visibleReplay, visibleGeometry, visibleGeometryHistory, visibleEarlyGeometry, earlyGeometryTimeline, visibleEarlyGeometryTimeline, visiblePriorLevels, visiblePriorBreaks, visibleDmi, visibleObservations, visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy, type ReplayDocument } from "./replayModel";
 
-import { visibleSimulationBoxFibonacci } from "./replayModel";
+import { visibleSimulationBoxFibonacci, simulationBoxActionLabel } from "./replayModel";
 
 describe("native Box simulation geometry", () => {
   const t = Date.UTC(2026, 10, 8);
@@ -55,6 +55,29 @@ describe("native Box simulation geometry", () => {
       trade_id: "SIMULATION:native_box:IKIGAI_BOX"};
     expect(parseReplayDocument({...doc, events: [legacy]}).events[0].trade_id)
       .toBe(legacy.trade_id);
+  });
+  it("describes Box fills without inventing retests or complete position closure", () => {
+    const first = doc.events[0];
+    const kinds = ["ENTRY_SIGNAL", "ENTRY_FILLED", "ENTRY_FILLED", "EXIT_FILLED", "EXIT_FILLED"];
+    const imported = parseReplayDocument({...doc, events: [first, ...kinds.map((kind, i) => ({
+      source: first.source, simulation_run_id: first.simulation_run_id,
+      sequence: i + 2, time_ms: first.time_ms + (i + 1) * 60000,
+      trade_id: first.trade_id, side: first.side, kind, price: 94,
+      ...(kind === "EXIT_FILLED" ? { reason: i === 3 ? "TAKE" : "STOP" } : {}),
+    }))]});
+    const labels = imported.events.map(simulationBoxActionLabel);
+    expect(labels.slice(1)).toEqual([
+      "Выставлен LIMIT сетки Box", "Исполнена заявка входа Box",
+      "Исполнена заявка входа Box", "Исполнена заявка выхода Box (TAKE)",
+      "Исполнена заявка выхода Box (STOP)",
+    ]);
+    const journal = simulationActionJournal(imported).actions;
+    expect(journal.map(a => a.comment)).toEqual(labels);
+    expect(journal.every(a => !("net_usdt" in a))).toBe(true);
+    expect(simulationBoxActionLabel({...imported.events[1],
+      trade_id: "SIMULATION:native_box:IKIGAI_BOX"})).toBe(labels[1]);
+    expect(simulationBoxActionLabel({...imported.events[1],
+      trade_id: "SIMULATION:native_box:WEDGE"})).toBeUndefined();
   });
   it("rejects future anchors, mismatched levels and repeated campaigns", () => {
     const first = doc.events[0];
