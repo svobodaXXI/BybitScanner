@@ -808,6 +808,15 @@ class PatternFlowObserver:
             }
             self._native_activity = {symbol: hint for symbol, hint in self._native_activity.items()
                                      if symbol in eligible}
+            # Only a positively active, unwatched peer can take an early
+            # sparse slot. Unknown peers retain the ordinary rotation rule.
+            fresh_unwatched = any(
+                symbol not in self._native_pool
+                and hint[1] is True and 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS
+                for symbol, hint in self._native_activity.items()
+            )
+            early_sparse = set()
+
             def rank(item):
                 symbol, (record, _) = item
                 prior = self._native_pool.get(symbol)
@@ -815,15 +824,33 @@ class PatternFlowObserver:
                 hint = self._native_activity.get(symbol)
                 active = (hint[1] if hint is not None
                           and 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS else None)
+                age = now - self._native_pool_started.get(symbol, now)
                 if same and prior[0] in self._native_pool_actionable:
                     tier = 0
-                elif same and 0 <= now - self._native_pool_started.get(symbol, now) < NATIVE_PROBE_TURN_MS:
+                elif same and 0 <= age < NATIVE_PROBE_TURN_MS:
                     tier = 1
+                    if (fresh_unwatched and active is False
+                            and age >= RECENT_BOX_WINDOW_MS and prior[2] is not None):
+                        # A previous sparse hint alone cannot evict a warm
+                        # host. Recheck the exact lease's current WS tape;
+                        # recovered activity or unknown evidence keeps it.
+                        try:
+                            detached = self._hub.private_passive_wedge_snapshot(prior[1])
+                            live = self._native_live_activity(
+                                detached, prior[2][2], self._clock())
+                        except Exception:
+                            live = None
+                        if live is False:
+                            tier = 2
+                            early_sparse.add(symbol)
                 else:
-                    # Fresh peers get a fair turn after warm-up; no permanent
-                    # monopolization by active but non-actionable incumbents.
+                    # Fresh peers get a fair turn after warm-up.
                     tier = 2
-                activity_rank = 0 if active is True else 2 if active is False else 1
+                # A warm sparse host yields only to positive activity, never
+                # to an unknown/sparse peer before the ordinary turn ends.
+                activity_rank = (0 if active is True else
+                                 1 if symbol in early_sparse else
+                                 3 if active is False else 2)
                 return (tier, activity_rank,
                         self._native_pool_served.get(record.candidate_id, -1))
             for symbol, pair in sorted(eligible.items(), key=rank):
@@ -843,7 +870,9 @@ class PatternFlowObserver:
                 previous = self._native_pool[symbol]
                 record = selected.get(symbol, (None, False))[0]
                 if record is None or not self._same_recent_host(record, previous[0]):
-                    self._hub.release_flow_only(symbol)
+                    released = self._hub.release_flow_only(symbol)
+                    if released and symbol in early_sparse:
+                        self._native_stage("early_sparse_rotation")
                     del self._native_pool[symbol]
                     self._native_pool_unready_since.pop(symbol, None)
                     self._native_pool_started.pop(symbol, None)
