@@ -464,6 +464,34 @@ def test_bounded_passive_pool_isolates_two_native_sources_on_same_socket():
         hub.close()
 
 
+def test_stalled_passive_lease_can_be_reacquired_without_disturbing_peer():
+    ws = _WebSocket()
+    hub = MarketDataHub(_Registry(), _context, flow_only_capacity=2)
+    try:
+        hub._ws = ws
+        btc = hub.subscribe_flow_only("BTCUSDT")
+        old_request = ws.sent[-1]
+        ong = hub.subscribe_flow_only("ONGUSDT")
+        peer_request = ws.sent[-1]
+        hub._dispatch({"op": "subscribe", "req_id": peer_request["req_id"], "success": True})
+        hub._dispatch({"op": "subscribe", "req_id": old_request["req_id"], "success": False})
+        assert btc.subscription_acks == {}
+        assert hub.retire_unproven_flow_only(btc)
+        replacement = hub.subscribe_flow_only("BTCUSDT")
+        assert replacement is not btc
+        assert not hub.retire_unproven_flow_only(btc)
+        new_request = ws.sent[-1]
+        hub._dispatch({"op": "subscribe", "req_id": old_request["req_id"], "success": True})
+        assert replacement.subscription_acks == {}
+        hub._dispatch({"op": "subscribe", "req_id": new_request["req_id"], "success": True})
+        assert "publicTrade.BTCUSDT" in replacement.subscription_acks
+        assert hub.subscribe_flow_only("ONGUSDT") is ong
+        assert ong.subscription_acks["publicTrade.ONGUSDT"]["request_id"] == peer_request["req_id"]
+        assert hub.list_contexts() == ()
+    finally:
+        hub.close()
+
+
 def test_passive_pool_retained_handoff_preserves_peer_and_protected_ingress():
     """Bounded synthetic ingress, not a production latency/capacity benchmark."""
     class Registry(_Registry):

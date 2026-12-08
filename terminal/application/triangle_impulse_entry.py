@@ -402,6 +402,56 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
         return False
 
 
+def native_pending_entry_loss(store, record, order) -> Decimal | None:
+    """Conservative full-order risk for an exactly owned standalone native LIMIT.
+
+    Pending risk survives source expiry: only actual cancellation/fill removes
+    the obligation. No manual order, ambiguous owner, or unknown risk is adopted.
+    """
+    from retest_account_risk import position_worst_case_loss_usdt
+
+    try:
+        pattern = record.signal_snapshot["pattern"]
+        policy = {
+            "Triangle Compression": (triangle_owned_order_identity_valid, "triangle_impulse_intent"),
+            "Falling Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
+            "Rising Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
+            "L-shape": (l_shape_owned_order_identity_valid, "l_shape_impulse_intent"),
+        }.get(pattern)
+        if (policy is None or record.status != "APPROVED" or order.status != "open"
+                or order.filled_quantity != 0 or not policy[0](record, order)):
+            return None
+        execution = record.robot_state["execution"]
+        intent = execution[policy[1]]
+        epoch = intent["entry_admission_version"]
+        if (type(epoch) is not int or epoch < 0
+                or execution["entry_admission_version"] != epoch
+                or store.load_active_robot_entry_orders(PAPER_ACCOUNT_ID, record.symbol).get(
+                    order.order_id.value) != (record.symbol, epoch)
+                or store.get_robot_paper_limit_by_create_action(
+                    PAPER_ACCOUNT_ID, record.symbol, intent["client_action_id"]) != order
+                or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, record.candidate_id)
+                    not in (1, 2, 3)):
+            return None
+        loss = position_worst_case_loss_usdt(
+            direction=intent["direction"], quantity=Decimal(1),
+            entry_price=order.price, stop_price=intent["stop_price"],
+            fee_rate=Decimal("0.0006"))
+        reserved = Decimal(intent["reserved_loss"])
+        maximum = Decimal(intent["maximum_allowed_loss"])
+        campaign = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, record.candidate_id)
+        if (loss is None or loss != Decimal(intent["worst_loss_per_base_usdt"])
+                or not reserved.is_finite() or not maximum.is_finite()
+                or not isinstance(campaign, Decimal) or not campaign.is_finite()
+                or reserved != order.quantity * (
+                    loss + order.price * REENTRY_ADVERSE_SLIPPAGE_FRACTION)
+                or not 0 < reserved <= maximum <= campaign):
+            return None
+        return reserved
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, PersistenceError):
+        return None
+
+
 def wedge_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
     return _boundary_impulse_entry_window_valid(
         record, order, ready_version=ready_version, event_ms=event_ms, now_ms=now_ms, wedge=True)

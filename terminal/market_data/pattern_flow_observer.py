@@ -398,6 +398,13 @@ class PatternFlowObserver:
         # Explicit canonical selection owns the cohort. No default expansion.
         self._native_monitor_selector = None
         self._native_pool: dict[str, tuple] = {}
+        # Reuse the existing complete-window warm-up allowance before
+        # retiring an unchanged lease that cannot establish a valid cursor.
+        self._native_pool_unready_since: dict[str, int] = {}
+        # Scheduling history only; never admission evidence or a guessed ETA.
+        self._native_pool_served: dict[str, int] = {}
+        self._native_pool_started: dict[str, int] = {}
+        self._native_pool_actionable: set[tuple] = set()
         self._native_pool_last: str | None = None
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
@@ -740,9 +747,8 @@ class PatternFlowObserver:
             if missing:
                 record = missing[0]
                 selected[record.symbol.value] = record, False
+        eligible = {}
         for identity in ids:
-            if len(selected) >= capacity:
-                break
             if not isinstance(identity, str) or identity not in by_id:
                 continue
             record = by_id[identity]
@@ -750,8 +756,38 @@ class PatternFlowObserver:
             box = (self._box_entry_callback is not None and self._box_capture_path is not None
                    and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
                    and (record.robot_state or {}).get("phase") == "BOX_ENTRY_READY")
-            if symbol not in selected and (box or self._boundary_scope(record, now)):
-                selected[symbol] = record, box
+            if (symbol not in selected and symbol not in eligible
+                    and (box or self._boundary_scope(record, now))):
+                eligible[symbol] = record, box
+        if pinned_context is None:
+            # Preserve a still-current actionable host, then allow each
+            # incumbent a complete warm-up turn. Outside that protected
+            # cohort, prefer the least recently served eligible host.
+            # No stale receipt is renewed and no new risk authority is granted.
+            self._native_pool_served = {
+                cid: stamp for cid, stamp in self._native_pool_served.items()
+                if cid in by_id
+            }
+            def rank(item):
+                symbol, (record, _) = item
+                prior = self._native_pool.get(symbol)
+                same = prior is not None and self._same_recent_host(record, prior[0])
+                retained = same and (
+                    prior[0] in self._native_pool_actionable
+                    or 0 <= now - self._native_pool_started.get(symbol, now) < NATIVE_PROBE_TURN_MS)
+                return (not retained, self._native_pool_served.get(record.candidate_id, -1))
+            for symbol, pair in sorted(eligible.items(), key=rank):
+                if len(selected) >= capacity:
+                    break
+                selected[symbol] = pair
+                self._native_pool_served[pair[0].candidate_id] = now
+        else:
+            # A pinned handoff may only advance already-owned peer cursors.
+            for symbol, pair in eligible.items():
+                prior = self._native_pool.get(symbol)
+                if (prior is not None and self._same_recent_host(pair[0], prior[0])
+                        and len(selected) < capacity):
+                    selected[symbol] = pair
         if pinned_context is None:
             for symbol in tuple(self._native_pool):
                 previous = self._native_pool[symbol]
@@ -759,6 +795,8 @@ class PatternFlowObserver:
                 if record is None or not self._same_recent_host(record, previous[0]):
                     self._hub.release_flow_only(symbol)
                     del self._native_pool[symbol]
+                    self._native_pool_unready_since.pop(symbol, None)
+                    self._native_pool_started.pop(symbol, None)
         ready = []
         for symbol, (record, box) in selected.items():
             previous = self._native_pool.get(symbol)
@@ -767,6 +805,16 @@ class PatternFlowObserver:
                     or not self._same_recent_host(record, previous[0])):
                 continue
             try:
+                stalled_since = self._native_pool_unready_since.get(symbol)
+                if (pinned_context is None and previous is not None
+                        and stalled_since is not None
+                        and now - stalled_since >= NATIVE_PROBE_TURN_MS):
+                    # Only an unproven lease is retired. A healthy cursor,
+                    # even without a trade trigger, keeps its warm source.
+                    self._native_pool_unready_since.pop(symbol, None)
+                    if self._hub.retire_unproven_flow_only(previous[1]):
+                        del self._native_pool[symbol]
+                        previous = None
                 context = (previous[1] if pinned_context is not None
                            else self._hub.subscribe_flow_only(symbol))
                 if context is None:
@@ -774,11 +822,15 @@ class PatternFlowObserver:
                 identity = (record.candidate_id, record.state_revision,
                             record.snapshot_sha256, record.updated_at_ms)
                 cached = previous[2] if previous is not None and previous[1] is context else None
+                if previous is None or previous[1] is not context:
+                    self._native_pool_started[symbol] = now
                 # Record ownership before promotion so a failed ACK/read is
                 # still released when the candidate leaves the selected cohort.
                 self._native_pool[symbol] = identity, context, None
                 if _open_wedge_flow_scope(record):
+                    self._native_pool_unready_since.pop(symbol, None)
                     continue  # Existing closed-M1 management path only.
+                self._native_pool_unready_since.setdefault(symbol, now)
                 lease = (self._resolve_selected_box(record, context) if box
                          else self._observe_selected_boundary(record, context))
                 if lease is None:
@@ -790,7 +842,10 @@ class PatternFlowObserver:
                 decision = self._clock()
                 checkpoint = self._native_cursor_checkpoint(lease, detached, cached, decision=decision)
                 self._native_pool[symbol] = identity, context, checkpoint
-                if checkpoint is None or pinned_context is not None:
+                if checkpoint is None:
+                    continue
+                self._native_pool_unready_since.pop(symbol, None)
+                if pinned_context is not None:
                     continue
                 host, _, _ = lease
                 cursor = checkpoint[2]
@@ -823,6 +878,9 @@ class PatternFlowObserver:
                 continue  # Unproven source cannot consume a native request.
         if pinned_context is not None:
             return None  # No second handoff or REST attempt while the pin lives.
+        self._native_pool_actionable = {
+            checkpoint[0][:4] for _, checkpoint, _ in ready
+        }
         if not ready:
             self._stop_box_liquidations()
             return None
@@ -2309,6 +2367,10 @@ class PatternFlowObserver:
         for symbol in tuple(self._native_pool):
             self._hub.release_flow_only(symbol)
         self._native_pool.clear()
+        self._native_pool_unready_since.clear()
+        self._native_pool_served.clear()
+        self._native_pool_started.clear()
+        self._native_pool_actionable.clear()
         # Never close a requests.Session while the observer is still using it.
         if not self._thread.is_alive():
             self._release_boundary_entry_pin()

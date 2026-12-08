@@ -136,6 +136,99 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
 
+    def test_native_pool_recovers_unchanged_unproven_lease(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        first = _candidate()
+        first.snapshot_sha256 = "a" * 64
+        first.updated_at_ms = 180_000
+        clock = [240_000]
+        contexts = {}
+        retired = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def retire(context):
+            retired.append(context)
+            del contexts[context.symbol]
+            return True
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, retire_unproven_flow_only=retire,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (first,),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: (first.candidate_id,))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool((first,), clock[0])
+                original = contexts["BTCUSDT"]
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool((first,), clock[0])
+                self.assertEqual(retired, [])
+                clock[0] += 1
+                observer._sync_native_pool((first,), clock[0])
+                self.assertEqual(retired, [original])
+                self.assertIsNot(contexts["BTCUSDT"], original)
+                self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_idle_hosts_yield_to_unserved_candidate(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, release_flow_only=release,
+            retire_unproven_flow_only=lambda context: False,
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])
+                retained = contexts["BTCUSDT"]
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "XRPUSDT"})
+                self.assertIs(contexts["BTCUSDT"], retained)
+                self.assertEqual(released, ["ETHUSDT"])
+                self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
         clock = [180_000]
         observer = PatternFlowObserver(
@@ -2175,6 +2268,29 @@ class ObserverTests(unittest.TestCase):
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                 order_id = committed.robot_state["execution"]["limit_order_id"]
+                if not mirror:
+                    # An actual durable standalone LIMIT must be a bounded
+                    # account obligation, not a global ban on other symbols.
+                    from mirror_retest_sidecar import read_account_facts
+                    from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
+                    from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+
+                    def prove_pending(owner):
+                        store = owner.store
+                        with store.read_snapshot():
+                            order = store.get_paper_limit(order_id, account)
+                            loss = Decimal(committed.robot_state["execution"][intent_key]["reserved_loss"])
+                            self.assertEqual(native_pending_entry_loss(store, committed, order), loss)
+                            tampered = deepcopy(committed)
+                            tampered.robot_state["execution"][intent_key]["reserved_loss"] = "0.01"
+                            self.assertIsNone(native_pending_entry_loss(store, tampered, order))
+                            marks = lambda: ({}, 5000)
+                            facts = read_account_facts(store, account, now_ms=clock[0], daily_marks=marks)
+                            self.assertIn(loss, facts.committed_worst_case_usdt)
+                            self.assertGreater(_box_impulse_account_limit(
+                                store, account, now_ms=clock[0], daily_marks=marks), 0)
+
+                    runtime.call(prove_pending)
                 self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
                                  "MIRROR_IMPULSE_ENTRY" if mirror else "L_SHAPE_IMPULSE_ENTRY" if l_shape else

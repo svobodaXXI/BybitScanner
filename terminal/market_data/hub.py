@@ -761,6 +761,17 @@ class MarketDataHub:
             return {"book_frames": tuple(context.book_frames), "tape": tape,
                     "subscription_acks": acks, "book_epoch": context.book_epoch}
 
+    def retire_unproven_flow_only(self, context: object) -> bool:
+        """Retire only the exact stalled passive lease, never a pinned/full owner."""
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.symbol in self._contexts
+                    or self._box_handoff is not None
+                    or self._stop.is_set()):
+                return False
+            return self.release_flow_only(context.symbol)
+
     def release_flow_only(self, symbol: str) -> bool:
         """Release ONLY a passive topic; never unsubscribe protected books."""
         with self._lock:
