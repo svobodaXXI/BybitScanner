@@ -926,17 +926,30 @@ class PatternFlowObserver:
                     self._native_stage("activity_live_fresh" if active else "activity_live_sparse")
                 pattern = host.signal_snapshot.get("pattern")
                 if box:
-                    window = recent_box_window(host, detached, cursor, decision_ms=decision)
+                    window = recent_box_window(
+                        host, detached, cursor, decision_ms=decision,
+                        on_failure=self._native_stage)
                 elif pattern == "Triangle Compression":
                     directions = self._boundary_scope(host, decision)
-                    window = (recent_triangle_window(host, detached, cursor,
-                              direction=directions[0], decision_ms=decision) if directions else None)
+                    if directions:
+                        window = recent_triangle_window(
+                            host, detached, cursor, direction=directions[0],
+                            decision_ms=decision, on_failure=self._native_stage)
+                    else:
+                        self._native_stage("window_scope_unproven")
+                        window = None
                 elif pattern == "L-shape":
-                    window = recent_l_shape_window(host, detached, cursor, decision_ms=decision)
+                    window = recent_l_shape_window(
+                        host, detached, cursor, decision_ms=decision,
+                        on_failure=self._native_stage)
                 elif pattern == "MIRROR":
-                    window = recent_mirror_window(host, detached, cursor, decision_ms=decision)
+                    window = recent_mirror_window(
+                        host, detached, cursor, decision_ms=decision,
+                        on_failure=self._native_stage)
                 else:
-                    window = recent_wedge_window(host, detached, cursor, decision_ms=decision)
+                    window = recent_wedge_window(
+                        host, detached, cursor, decision_ms=decision,
+                        on_failure=self._native_stage)
                 if window is None:
                     self._native_stage("window_unproven")
                     continue
