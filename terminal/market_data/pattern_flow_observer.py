@@ -398,6 +398,9 @@ class PatternFlowObserver:
         # Explicit canonical selection owns the cohort. No default expansion.
         self._native_monitor_selector = None
         self._native_pool: dict[str, tuple] = {}
+        # Reuse the existing complete-window warm-up allowance before
+        # retiring an unchanged lease that cannot establish a valid cursor.
+        self._native_pool_unready_since: dict[str, int] = {}
         self._native_pool_last: str | None = None
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
@@ -759,6 +762,7 @@ class PatternFlowObserver:
                 if record is None or not self._same_recent_host(record, previous[0]):
                     self._hub.release_flow_only(symbol)
                     del self._native_pool[symbol]
+                    self._native_pool_unready_since.pop(symbol, None)
         ready = []
         for symbol, (record, box) in selected.items():
             previous = self._native_pool.get(symbol)
@@ -767,6 +771,16 @@ class PatternFlowObserver:
                     or not self._same_recent_host(record, previous[0])):
                 continue
             try:
+                stalled_since = self._native_pool_unready_since.get(symbol)
+                if (pinned_context is None and previous is not None
+                        and stalled_since is not None
+                        and now - stalled_since >= NATIVE_PROBE_TURN_MS):
+                    # Only an unproven lease is retired. A healthy cursor,
+                    # even without a trade trigger, keeps its warm source.
+                    self._native_pool_unready_since.pop(symbol, None)
+                    if self._hub.retire_unproven_flow_only(previous[1]):
+                        del self._native_pool[symbol]
+                        previous = None
                 context = (previous[1] if pinned_context is not None
                            else self._hub.subscribe_flow_only(symbol))
                 if context is None:
@@ -778,7 +792,9 @@ class PatternFlowObserver:
                 # still released when the candidate leaves the selected cohort.
                 self._native_pool[symbol] = identity, context, None
                 if _open_wedge_flow_scope(record):
+                    self._native_pool_unready_since.pop(symbol, None)
                     continue  # Existing closed-M1 management path only.
+                self._native_pool_unready_since.setdefault(symbol, now)
                 lease = (self._resolve_selected_box(record, context) if box
                          else self._observe_selected_boundary(record, context))
                 if lease is None:
@@ -790,7 +806,10 @@ class PatternFlowObserver:
                 decision = self._clock()
                 checkpoint = self._native_cursor_checkpoint(lease, detached, cached, decision=decision)
                 self._native_pool[symbol] = identity, context, checkpoint
-                if checkpoint is None or pinned_context is not None:
+                if checkpoint is None:
+                    continue
+                self._native_pool_unready_since.pop(symbol, None)
+                if pinned_context is not None:
                     continue
                 host, _, _ = lease
                 cursor = checkpoint[2]
@@ -2309,6 +2328,7 @@ class PatternFlowObserver:
         for symbol in tuple(self._native_pool):
             self._hub.release_flow_only(symbol)
         self._native_pool.clear()
+        self._native_pool_unready_since.clear()
         # Never close a requests.Session while the observer is still using it.
         if not self._thread.is_alive():
             self._release_boundary_entry_pin()
