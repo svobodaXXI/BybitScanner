@@ -447,7 +447,17 @@ class PortfolioTests(unittest.TestCase):
                 other(18)
                 # The 19 unexecuted campaigns no longer block a valid owned
                 # LIMIT. Its actual fill still faces the atomic exposure gate.
-                committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
+                # The exact compact read set preserves the whole portfolio
+                # result, including original immutable Box source lineage.
+                with store.read_snapshot():
+                    full = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
+                    compact = collect_portfolio_facts(store, ACCOUNT, auto_decisions=(),
+                        robot_candidates=store.load_robot_candidates_for_portfolio(
+                            ACCOUNT, plan_only_status="BOX_PLAN_ONLY"))
+                self.assertEqual(full, compact)
+                with patch.object(store, "load_robot_candidates",
+                                  side_effect=AssertionError("native commit read full history")):
+                    committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
                 self.assertIsNotNone(committed)
                 self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
                 self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)
