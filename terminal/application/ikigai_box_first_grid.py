@@ -285,7 +285,10 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
     from retest_account_risk import DECISION_OK, account_risk_limit
     from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
-    portfolio = collect_portfolio_facts(store, account, auto_decisions=())
+    portfolio = collect_portfolio_facts(
+        store, account, auto_decisions=(),
+        robot_candidates=store.load_robot_candidates_for_portfolio(
+            account, plan_only_status="BOX_PLAN_ONLY"))
     if not paper_open_exposure_ready(portfolio):
         return None
     active = store.load_active_paper_limits_for_account(account)
