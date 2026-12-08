@@ -415,13 +415,45 @@ class PortfolioTests(unittest.TestCase):
                         signal_snapshot={"i": i}, approved_at_ms=1, updated_at_ms=1)[0]
                 for i in range(18):
                     other(i)
-                # Compare the exact historical read set with the pre-change SQL
-                # on actual immutable Box source/child rows and other candidates.
+                # Compare against the actual pre-change query, including
+                # immutable Box lineage and historical candidate order.
+                from terminal.persistence.sqlite_store import _robot_candidate_view_from_row
                 views = store.load_robot_candidates_for_portfolio(ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+                account, plan = ACCOUNT.value, "BOX_PLAN_ONLY"
+                legacy_rows = json.loads(store._connection.execute(
+                    """WITH named_sources(candidate_id) AS (
+                   SELECT json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND (status < ? OR status > ?)),
+               reachable AS (
+                   SELECT * FROM robot_candidates
+                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+                   UNION ALL
+                   SELECT * FROM robot_candidates
+                   WHERE trading_account_id=? AND status=? AND candidate_id IN (
+                       SELECT candidate_id FROM named_sources
+                       UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
+                       UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
+               SELECT json_group_array(json_object(
+                   'candidate_id', candidate_id, 'trading_account_id', trading_account_id,
+                   'symbol', symbol, 'status', status, 'snapshot_sha256', snapshot_sha256,
+                   'robot_state_json', robot_state_json, 'state_revision', state_revision,
+                   'approved_at_ms', approved_at_ms, 'updated_at_ms', updated_at_ms,
+                   'snapshot', CASE
+                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END))
+               FROM reachable""",
+                    (account, plan, plan, account, plan, plan, account, plan, account, account),
+                ).fetchone()[0])
+                legacy_rows.sort(key=lambda row: (
+                    row["approved_at_ms"] is not None, row["approved_at_ms"] or 0,
+                    row["candidate_id"]))
+                self.assertEqual(views, tuple(_robot_candidate_view_from_row(row)
+                                              for row in legacy_rows))
                 with patch.object(sqlite3, "sqlite_version_info", (3, 34, 0)):
-                    original_views = store.load_robot_candidates_for_portfolio(
-                        ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
-                self.assertEqual(views, original_views)
+                    self.assertEqual(views, store.load_robot_candidates_for_portfolio(
+                        ACCOUNT, plan_only_status="BOX_PLAN_ONLY"))
                 by_id = {view.candidate_id: view for view in views}
                 self.assertEqual(by_id[saved.candidate_id].signal_snapshot, saved.signal_snapshot)
                 self.assertEqual(by_id[record.candidate_id].signal_snapshot, record.signal_snapshot)
