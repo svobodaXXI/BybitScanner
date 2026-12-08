@@ -1029,6 +1029,23 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
   };
 }
 
+/** Describe only recorded Box actions. An individual fill does not prove
+ * position opening, complete closure, or a retest. Shared by UI and export. */
+export function simulationBoxActionLabel(event: ReplayEvent): string | undefined {
+  const prefix = "SIMULATION:" + event.simulation_run_id + ":IKIGAI_BOX";
+  if (event.trade_id !== prefix && !event.trade_id?.startsWith(prefix + ":"))
+    return undefined;
+  switch (event.kind) {
+    case "BOX_ACCEPTED": return "Принята кампания Ikigai Box · исходные анкеры A/B";
+    case "ENTRY_SIGNAL": return "Выставлен LIMIT сетки Box";
+    case "ENTRY_FILLED": return "Исполнена заявка входа Box";
+    case "EXIT_FILLED":
+      return "Исполнена заявка выхода Box (" +
+        (event.reason === "STOP" ? "STOP" : event.reason === "TAKE" ? "TAKE" : "выход") + ")";
+    default: return undefined;
+  }
+}
+
 /** Full immutable SIMULATION action report; playback cursor never deletes history.
  * Export only actions present in the source events. No fabricated orders, fees,
  * quantities, fills, positions, or PnL are inferred from price candles.
@@ -1050,13 +1067,13 @@ export function simulationActionJournal(document: ReplayDocument) {
     ...(event.stop !== undefined ? { stop: event.stop } : {}),
     ...(event.take !== undefined ? { take: event.take } : {}),
     ...(event.reason ? { reason: event.reason } : {}),
-    comment: event.kind === "BOX_ACCEPTED" ? "Принята кампания Ikigai Box; исходные опоры A/B" :
+    comment: simulationBoxActionLabel(event) ?? (event.kind === "BOX_ACCEPTED" ? "Принята кампания Ikigai Box · исходные анкеры A/B" :
       event.kind === "WEDGE_ACCEPTED" ? `Принят кандидат: ${event.pattern ?? ""}` :
       event.kind === "WEDGE_BREAKOUT" ? "Пробой обнаружен. Ожидается ретест" :
       event.kind === "WEDGE_RETEST" ? "Ретест подтверждён" :
       event.kind === "ENTRY_SIGNAL" ? `LIMIT по ретесту ${event.side ?? ""}` :
       event.kind === "ENTRY_FILLED" ? `Вход ${event.side ?? ""}` :
-      `Выход ${event.reason ?? ""}`,
+      `Выход ${event.reason ?? ""}`),
   }));
   return {
     source: "SIMULATION" as const,
