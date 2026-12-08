@@ -570,17 +570,20 @@ it("shows only verified saved Box plan after its decision, without converting pl
   expect(visibleBoxPlanTimeline(facts, overlay, box.decision_time_ms - 1)).toEqual([]);
   expect(visibleBoxPlanTimeline(facts, overlay, null)).toEqual([]);
   expect(visibleBoxPlanTimeline(null, overlay, box.decision_time_ms)).toEqual([]);
-  expect(visibleBoxPlanTimeline(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), box.decision_time_ms)).toEqual([]);
-  const [planEvent] = visibleBoxPlanTimeline(facts, overlay, box.decision_time_ms);
+  expect(visibleBoxPlanTimeline(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), source.opened_at_ms)).toEqual([]);
+  expect(visibleBoxPlanTimeline(facts, overlay, source.opened_at_ms - 1)).toEqual([]);
+  const [planEvent] = visibleBoxPlanTimeline(facts, overlay, source.opened_at_ms);
   expect(planEvent).toEqual(expect.objectContaining({
-    id: "box-plan:" + box.source_candidate_id, timeMs: box.decision_time_ms,
-    summary: "Расчёт плана Ikigai Box · не решение Admission",
+    id: "box-plan:" + box.source_candidate_id, timeMs: source.opened_at_ms,
+    summary: "План Ikigai Box подтверждён к первому входу · не решение Admission",
   }));
+  expect(planEvent.details).toContain(new Date(box.decision_time_ms).toISOString());
+  expect(planEvent.details).toContain("время расчёта неизвестно");
   expect(planEvent.details).toContain("плановые P1–P4: 94 / 93.2 / 92.4 / 91.6");
   expect(planEvent.details).toContain("выставление заявок не подтверждается");
   expect(planEvent.provenance).toContain(box.robot_candidate_id);
   expect(planEvent.provenance).toContain(box.source_snapshot_sha256);
-  expect(visibleBoxPlanTimeline(enriched, overlay, box.decision_time_ms)).toEqual([planEvent]);
+  expect(visibleBoxPlanTimeline(enriched, overlay, source.opened_at_ms)).toEqual([planEvent]);
   expect(planEvent).not.toHaveProperty("executionId");
   expect(facts.execution_allocations).toHaveLength(source.execution_allocations.length);
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms - 1)).toBeUndefined();
@@ -590,7 +593,7 @@ it("shows only verified saved Box plan after its decision, without converting pl
     { decision_time_ms: source.opened_at_ms + 1 }, { limit_prices: ["94"] }]) {
     const bad = parsePaperEpisodeFacts({ ...source, setup_context: d2, box_plan_geometry: { ...box, ...patch } });
     expect(bad.box_plan_geometry).toBeUndefined();
-    expect(visibleBoxPlanTimeline(bad, overlay, box.decision_time_ms)).toEqual([]);
+    expect(visibleBoxPlanTimeline(bad, overlay, source.opened_at_ms)).toEqual([]);
     expect(bad.execution_allocations).toEqual(facts.execution_allocations);
   }
 });
