@@ -136,6 +136,49 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
 
+    def test_native_pool_recovers_unchanged_unproven_lease(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        first = _candidate()
+        first.snapshot_sha256 = "a" * 64
+        first.updated_at_ms = 180_000
+        clock = [240_000]
+        contexts = {}
+        retired = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def retire(context):
+            retired.append(context)
+            del contexts[context.symbol]
+            return True
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, retire_unproven_flow_only=retire,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (first,),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: (first.candidate_id,))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool((first,), clock[0])
+                original = contexts["BTCUSDT"]
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool((first,), clock[0])
+                self.assertEqual(retired, [])
+                clock[0] += 1
+                observer._sync_native_pool((first,), clock[0])
+                self.assertEqual(retired, [original])
+                self.assertIsNot(contexts["BTCUSDT"], original)
+                self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
         clock = [180_000]
         observer = PatternFlowObserver(
