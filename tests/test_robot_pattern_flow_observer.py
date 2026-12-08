@@ -512,6 +512,60 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_print_wakeup_coalesces_and_retains_rest_cadence(self):
+        # Virtual monotonic and wall clocks: same ingress burst, one pass
+        # at the first bounded idle/REST slot rather than the next 8s poll.
+        elapsed = [0.0]
+        observer = PatternFlowObserver(
+            SimpleNamespace(), _REST({}, {}, {}), "unused",
+            clock_ms=lambda: 240_000 + int(elapsed[0] * 1000),
+            get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        observer._native_wakeup_bound = True
+        observer._hub.unbind_native_flow_wakeup = lambda event: None
+        def wait(delay):
+            elapsed[0] += delay
+            return observer._stop.is_set()
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.time.monotonic",
+                       side_effect=lambda: elapsed[0]), patch.object(
+                    observer._stop, "wait", side_effect=wait):
+                for _ in range(100):
+                    observer._native_wakeup.set()
+                self.assertTrue(observer._wait_for_pass(8.0))
+                self.assertEqual(elapsed[0], 1.0)
+                self.assertFalse(observer._native_wakeup.is_set())
+                self.assertEqual(observer._native_stage_counts["event_wakeup"], 1)
+                observer._last_recent_request_ms = observer._clock()
+                observer._native_wakeup.set()
+                # A pending burst is not another REST budget. It cannot
+                # accelerate the following pass before the 8s shared slot.
+                self.assertTrue(observer._wait_for_pass(8.0))
+                self.assertEqual(elapsed[0], 9.0)
+                self.assertEqual(observer._native_stage_counts["event_wakeup"], 1)
+                observer._native_wakeup.set()
+                observer._stop.set()
+                self.assertFalse(observer._wait_for_pass(8.0))
+            self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_wakeup_no_events_keeps_original_poll(self):
+        observer = PatternFlowObserver(
+            SimpleNamespace(unbind_native_flow_wakeup=lambda event: None),
+            _REST({}, {}, {}), "unused", get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        observer._native_wakeup_bound = True
+        try:
+            with patch.object(observer._native_wakeup, "wait", return_value=False) as wait:
+                self.assertTrue(observer._wait_for_pass(8.0))
+                wait.assert_called_once_with(8.0)
+            self.assertNotIn("event_wakeup", observer._native_stage_counts)
+        finally:
+            observer.close()
+
     def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
         clock = [180_000]
         observer = PatternFlowObserver(
