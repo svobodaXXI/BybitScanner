@@ -143,6 +143,57 @@ def test_simulator_copy_preserves_exact_user_data(tmp_path):
     assert (source / "owner-facts.json").read_bytes() == b'{"episode":"original"}'
 
 
+@pytest.mark.parametrize("change", ["none", "code", "missing", "extra", "state", "symlink"])
+def test_simulator_staged_retry_requires_exact_package_and_current_state(
+        tmp_path, monkeypatch, change):
+    import shutil
+    from research.local_replay_viewer import simulator_self_update as sim
+
+    archive = _zip(tmp_path, {
+        "MachineTime/desktop-build-sha.txt": SHA + "\n",
+        "MachineTime/server.py": "# server",
+        "MachineTime/START_LOCAL.cmd": "@echo off",
+        "MachineTime/dist/replay.html": "<html/>",
+    })
+    asset = SimpleNamespace(sha=SHA, name="viewer.zip")
+    fetch = Mock(side_effect=lambda _, path: shutil.copyfile(archive, path))
+    monkeypatch.setattr(sim, "fetch_verified", fetch)
+    here, root = tmp_path / "old", tmp_path / "releases"
+    here.mkdir()
+    root.mkdir()
+    state = here / "simulator-v2-data"
+    state.mkdir()
+    (state / "owner.json").write_bytes(b"old")
+    launcher, sha = sim._prepare_verified_version(here, root, asset)
+    app = launcher.parent
+    if change == "code":
+        (app / "server.py").write_text("# unsafe")
+    elif change == "missing":
+        (app / "dist/replay.html").unlink()
+    elif change == "extra":
+        (app / "unexpected.py").write_text("# extra")
+    elif change == "state":
+        (state / "owner.json").write_bytes(b"new")
+    elif change == "symlink":
+        (app / "server.py").unlink()
+        (here / "other.py").write_text("# server")
+        (app / "server.py").symlink_to(here / "other.py")
+    def snapshot():
+        return {p.relative_to(app).as_posix(): (
+            ("link", str(p.readlink())) if p.is_symlink() else ("file", p.read_bytes())
+        ) for p in app.rglob("*") if p.is_file() or p.is_symlink()}
+    before = snapshot()
+    if change == "none":
+        assert sim._prepare_verified_version(here, root, asset) == (launcher, sha)
+    else:
+        with pytest.raises(updates.UpdateBlocked, match="staged_release_"):
+            sim._prepare_verified_version(here, root, asset)
+    assert fetch.call_count == 2  # retry is not authorized by the SHA marker alone
+    assert snapshot() == before
+    assert (state / "owner.json").read_bytes() == (b"new" if change == "state" else b"old")
+    assert list(root.iterdir()) == [root / SHA]
+
+
 def test_simulator_rejects_symlinked_owner_data(tmp_path):
     source = tmp_path / "state"
     source.mkdir()
