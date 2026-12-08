@@ -807,10 +807,10 @@ class PatternFlowObserver:
                     tier = 0
                 elif same and 0 <= now - self._native_pool_started.get(symbol, now) < NATIVE_PROBE_TURN_MS:
                     tier = 1
-                elif same and prior[2] is not None and active is True:
-                    tier = 2
                 else:
-                    tier = 3
+                    # Fresh peers get a fair turn after warm-up; no permanent
+                    # monopolization by active but non-actionable incumbents.
+                    tier = 2
                 activity_rank = 0 if active is True else 2 if active is False else 1
                 return (tier, activity_rank,
                         self._native_pool_served.get(record.candidate_id, -1))
