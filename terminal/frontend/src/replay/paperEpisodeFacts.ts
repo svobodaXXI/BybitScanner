@@ -578,16 +578,19 @@ export function visibleBoxPlan(facts: PaperEpisodeFacts | null, overlay: PaperOv
     ? plan : undefined;
 }
 
-/** Historical frozen plan, not an original chart, approval, or submitted order. */
+/** The scanner's decision_time_ms is the as-of candle's open time,
+ * not a wall-clock calculation or approval timestamp. The episode proves
+ * the frozen plan by first fill; do not reveal a runtime decision earlier. */
 export function visibleBoxPlanTimeline(facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null) {
   const plan = visibleBoxPlan(facts, overlay, at);
-  if (!plan) return [];
+  if (!plan || !facts || at === null || at < facts.opened_at_ms) return [];
   return [{
     id: "box-plan:" + plan.source_candidate_id,
-    timeMs: plan.decision_time_ms,
+    timeMs: facts.opened_at_ms,
     category: "PAPER · замороженный торговый план",
-    summary: "Расчёт плана Ikigai Box · не решение Admission",
-    details: "A " + plan.anchors.a_price + " · B " + plan.anchors.b_price +
+    summary: "План Ikigai Box подтверждён к первому входу · не решение Admission",
+    details: "Исходная свеча плана: " + new Date(plan.decision_time_ms).toISOString() +
+      " · время расчёта неизвестно · A " + plan.anchors.a_price + " · B " + plan.anchors.b_price +
       " · плановые P1–P4: " + plan.limit_prices.join(" / ") +
       " · выставление заявок не подтверждается этим событием",
     provenance: "source_candidate_id " + plan.source_candidate_id +
