@@ -5701,12 +5701,12 @@ def _route_console_text_to_log_queue() -> None:
 
 
 def _paper_flow_hub(instruments, *, enabled: bool):
-    # The smallest already tested concurrent native pool. This is a source
-    # capacity, not a reservation or exposure limit. Capture-only stays at one.
+    # Eight passive slots validated on VPS public sources (2026-12-08).
+    # Source capacity only; capture-only stays at one.
     return MarketDataHub(
         instruments, create_symbol_context,
         connection_factory=create_bybit_websocket_connection,
-        flow_only_capacity=2 if enabled else 1,
+        flow_only_capacity=8 if enabled else 1,
     )
 
 
