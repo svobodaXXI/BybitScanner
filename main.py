@@ -147,8 +147,9 @@ def run_scan_pass(
 ):
     """Run one Scanner pass; observers receive persisted candidates and progress."""
     from pattern_robot_integration import robot_candidate_observer as observe
+    from telegram_gateway_client import scanner_delivery_budget
 
-    with observe(robot_candidate_observer):
+    with observe(robot_candidate_observer), scanner_delivery_budget():
         return _run_scan_pass(
             box_plan_preparer=box_plan_preparer,
             control_checkpoint=control_checkpoint,
