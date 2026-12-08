@@ -59,6 +59,10 @@ class _BookFault(ValueError):
     pass
 
 
+class _LateBookReceipt(_BookFault):
+    """A fixed ingress timestamp exceeded the existing source delay bound."""
+
+
 class L200BookCursor:
     """Bounded off-ingress reconstruction using native IDs, not synthetic snapshots.
 
@@ -79,6 +83,7 @@ class L200BookCursor:
         self.bids = self.asks = None
         self.states = deque(maxlen=1024)
         self.status = "NO_BASELINE"
+        self.late_receipt = False
 
     def advance(self, frames, *, decision: int) -> bool:
         if not isinstance(frames, (list, tuple)) or not 1 <= len(frames) <= 1024:
@@ -102,6 +107,7 @@ class L200BookCursor:
         except _BookFault as error:
             self.reset()
             self.status = str(error)
+            self.late_receipt = isinstance(error, _LateBookReceipt)
             return False
         except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError, IndexError):
             self.reset()
@@ -120,10 +126,12 @@ class L200BookCursor:
         uid, seq, event, stamp = identity
         data = frame["data"]
         if (type(received) is not int or not known <= event <= stamp <= received <= decision
-                or received-stamp > 2000 or frame["topic"] != topic
+                or frame["topic"] != topic
                 or data["s"] != symbol
                 or frame["type"] != ("snapshot" if previous is None else "delta")):
             raise _BookFault("INVALID_RECEIPT")
+        if received - stamp > 2000:
+            raise _LateBookReceipt("INVALID_RECEIPT")
         # A quiet delta stream is not a missing update. Native live samples
         # have consecutive u across 2-4s of silence. Preserve strict update,
         # sequence and clock order; freshness belongs to the actual quote use.
