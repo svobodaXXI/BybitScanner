@@ -312,6 +312,101 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_live_activity_distinguishes_warm_sparse_and_unknown_prefix(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        now = 240_000
+        cursor = SimpleNamespace(symbol="BTCUSDT", generation=1)
+
+        def sample(offsets, *, ack=210_000, invalid=0):
+            return {
+                "tape": {"symbol": cursor.symbol, "generation": 1,
+                         "invalid_frames": invalid, "prints": tuple(
+                             ObservedPrint(str(i), now-age, i, "Buy",
+                                           Decimal("100"), Decimal("1"), now-age)
+                             for i, age in enumerate(offsets))},
+                "subscription_acks": {
+                    topic: {"received_at_ms": ack} for topic in
+                    ("orderbook.200.BTCUSDT", "publicTrade.BTCUSDT")},
+            }
+
+        hint = PatternFlowObserver._native_live_activity
+        self.assertIs(hint(sample((21000, 15000, 1500)), cursor, now), True)
+        self.assertIs(hint(sample((21000, 15000)), cursor, now), False)
+        self.assertIs(hint(sample(()), cursor, now), False)
+        self.assertIs(hint(sample((21000, 1500)), cursor, now), False)
+        self.assertIsNone(hint(sample((15000, 1500)), cursor, now))
+        self.assertIsNone(hint(sample((), ack=221000), cursor, now))
+        self.assertIsNone(hint(sample((21000, 15000, 1500), invalid=1), cursor, now))
+        self.assertIsNone(hint(sample((21000, 15000, -1)), cursor, now))
+
+    def test_native_pool_renews_activity_from_live_tape_and_preserves_warmed_source(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+
+        def detach(context):
+            s = context.symbol
+            offsets = (21000, 15000, 1500) if s == "BTCUSDT" else ()
+            return {"tape": {"symbol": s, "generation": 1, "invalid_frames": 0,
+                             "prints": tuple(ObservedPrint(
+                                 str(i), clock[0]-age, i, "Buy", Decimal("100"),
+                                 Decimal("1"), clock[0]-age)
+                                 for i, age in enumerate(offsets))},
+                    "subscription_acks": {topic: {"received_at_ms": 210_000}
+                                          for topic in ("orderbook.200."+s, "publicTrade."+s)}}
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            context = lease[2]
+            return None, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        hub = SimpleNamespace(flow_only_capacity=2, list_contexts=lambda: (),
+                              subscribe_flow_only=subscribe, release_flow_only=release,
+                              private_passive_wedge_snapshot=detach)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                first = contexts["BTCUSDT"]
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], True))
+                self.assertEqual(observer._native_activity["ETHUSDT"], (clock[0], False))
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], True))
+                self.assertEqual(released, [])
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "XRPUSDT"})
+                self.assertIs(contexts["BTCUSDT"], first)
+                self.assertEqual(released, ["ETHUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
         clock = [240_000]
         rest = _REST({"retCode": 1}, {}, {})

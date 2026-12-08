@@ -786,10 +786,10 @@ class PatternFlowObserver:
                 eligible[symbol] = record, box
         self._native_stage("eligible", len(eligible))
         if pinned_context is None:
-            # Preserve a still-current actionable host, then allow each
-            # incumbent a complete warm-up turn. Outside that protected
-            # cohort, prefer the least recently served eligible host.
-            # No stale receipt is renewed and no new risk authority is granted.
+            # Preserve actionable hosts and the existing warm-up turn.
+            # A genuinely active incumbent can keep its continuous source
+            # instead of losing the warmed L200 and tape every 36 seconds.
+            # Sparse/unknown hosts still yield; idle REST discovers peers.
             self._native_pool_served = {
                 cid: stamp for cid, stamp in self._native_pool_served.items()
                 if cid in by_id
@@ -800,14 +800,19 @@ class PatternFlowObserver:
                 symbol, (record, _) = item
                 prior = self._native_pool.get(symbol)
                 same = prior is not None and self._same_recent_host(record, prior[0])
-                retained = same and (
-                    prior[0] in self._native_pool_actionable
-                    or 0 <= now - self._native_pool_started.get(symbol, now) < NATIVE_PROBE_TURN_MS)
                 hint = self._native_activity.get(symbol)
                 active = (hint[1] if hint is not None
                           and 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS else None)
+                if same and prior[0] in self._native_pool_actionable:
+                    tier = 0
+                elif same and 0 <= now - self._native_pool_started.get(symbol, now) < NATIVE_PROBE_TURN_MS:
+                    tier = 1
+                else:
+                    # Fresh peers get a fair turn after warm-up; no permanent
+                    # monopolization by active but non-actionable incumbents.
+                    tier = 2
                 activity_rank = 0 if active is True else 2 if active is False else 1
-                return (not retained, activity_rank,
+                return (tier, activity_rank,
                         self._native_pool_served.get(record.candidate_id, -1))
             for symbol, pair in sorted(eligible.items(), key=rank):
                 if len(selected) >= capacity:
@@ -888,6 +893,13 @@ class PatternFlowObserver:
                     continue
                 host, _, _ = lease
                 cursor = checkpoint[2]
+                # Consume the already detached, generation-fenced WS tape.
+                # REST probing sees only unwatched peers and cannot keep
+                # renewing a healthy incumbent's activity hint.
+                active = self._native_live_activity(detached, cursor, decision)
+                if active is not None:
+                    self._native_activity[symbol] = decision, active
+                    self._native_stage("activity_live_fresh" if active else "activity_live_sparse")
                 pattern = host.signal_snapshot.get("pattern")
                 if box:
                     window = recent_box_window(host, detached, cursor, decision_ms=decision)
@@ -952,6 +964,41 @@ class PatternFlowObserver:
         # The selected source is ready for its existing trading pass. The
         # optional archive must not consume the short certificate's lifetime.
         return lease
+
+    @staticmethod
+    def _native_live_activity(snapshot, cursor, decision: int) -> bool | None:
+        """Scheduling hint from an already verified local lease, never entry proof.
+
+        Full post-ACK warm-up is required for negative evidence. A truncated
+        prefix is unknown rather than sparse. No REST, subscription, cursor
+        mutation or speculative completeness claim.
+        """
+        try:
+            tape = snapshot["tape"]
+            prints = tape["prints"]
+            start = decision - RECENT_BOX_WINDOW_MS
+            if (tape["generation"] != cursor.generation
+                    or tape["symbol"] != cursor.symbol
+                    or tape["invalid_frames"] != 0
+                    or not isinstance(prints, tuple)
+                    or any(snapshot["subscription_acks"][topic]["received_at_ms"] > start
+                           for topic in (f"orderbook.200.{cursor.symbol}",
+                                         f"publicTrade.{cursor.symbol}"))):
+                return None
+            if any(not isinstance(p, ObservedPrint)
+                   or type(p.received_at_ms) is not int
+                   or not 0 <= p.timestamp_ms <= p.received_at_ms <= decision
+                   for p in prints):
+                return None
+            if not prints or decision - prints[-1].timestamp_ms > RECENT_BOX_MAX_AGE_MS:
+                return False
+            if prints[0].timestamp_ms >= start:
+                return None
+            midpoint = start + RECENT_BOX_WINDOW_MS // 2
+            return (any(start <= p.timestamp_ms < midpoint for p in prints)
+                    and any(midpoint <= p.timestamp_ms < decision for p in prints))
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return None
 
     def _probe_native_activity(self) -> None:
         """One scheduling-only probe, using the existing idle recent-trade slot."""
