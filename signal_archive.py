@@ -280,6 +280,15 @@ def find_unique_legacy_frozen_source_id(original: Mapping) -> str | None:
     ticker alone nor the current market supplies original Editor geometry.
     Unknown, excessive, or ambiguous archive contents fail closed.
     """
+    return _find_unique_legacy_frozen_source_id(
+        original, roots=_read_roots(), max_records=LEGACY_SOURCE_MAX_RECORDS,
+    )
+
+
+def _find_unique_legacy_frozen_source_id(
+    original: Mapping, *, roots: tuple[Path, ...], max_records: int,
+) -> str | None:
+    """Shared proof; offline callers must supply a complete immutable snapshot."""
     fields = ("symbol", "timeframe", "pattern", "text", "image_sha256")
     if any(not isinstance(original.get(field), str) or not original[field]
            for field in fields):
@@ -297,7 +306,7 @@ def find_unique_legacy_frozen_source_id(original: Mapping) -> str | None:
     # Keep one bounded list of paths; never read 20,000 JSONs just to reject.
     paths = []
     try:
-        for root in _read_roots():
+        for root in roots:
             if not root.exists():
                 continue
             if root.is_symlink() or not root.is_dir():
@@ -305,7 +314,7 @@ def find_unique_legacy_frozen_source_id(original: Mapping) -> str | None:
             for path in root.glob("*.json"):
                 if path.name.endswith(".geometry.json"):
                     continue
-                if len(paths) >= LEGACY_SOURCE_MAX_RECORDS:
+                if len(paths) >= max_records:
                     return None
                 paths.append((root, path))
     except OSError:
