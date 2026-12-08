@@ -80,7 +80,7 @@ class ObserverTests(unittest.TestCase):
             path = Path(directory) / "paper.sqlite3"
             for enabled in (False, True):
                 hub = server._paper_flow_hub(SimpleNamespace(), enabled=enabled)
-                self.assertEqual(hub.flow_only_capacity, 2 if enabled else 1)
+                self.assertEqual(hub.flow_only_capacity, 8 if enabled else 1)
                 if not enabled:
                     self.assertIsNone(server._paper_flow_observer(
                         hub, path, enabled=False, wedge_capture=False, box_capture=False))
