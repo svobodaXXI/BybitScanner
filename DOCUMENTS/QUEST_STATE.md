@@ -16,7 +16,13 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 ---
 
-## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Мобильный трейдер»
+## 🎯 Активный квест TELEGRAM_UI — 08.12.2026: «Возвращение карточек»
+
+[Регрессия владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7525701357), [журнал VPS](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7527414499): 41 ошибка PHOTO, из них 38 SCANNER_TRANSPORT_BACKOFF и 3 транспортных. Текст и фото отправлялись раздельно, поэтому оставались неполные карточки. Следующий узкий результат — один существующий photo-card запрос с исходным текстом и кнопками для общего отправителя и Box; технические проверки, отдельная авторизация выпуска и реальная приёмка. Сетевой транспорт всё ещё нестабилен; backoff, торговая логика и полномочия MONOLITH без изменений. «Утраченные оригиналы» (#1668) отложены: полная офлайн-копия для LYTEUSDT не подтверждена. XP нет.
+
+---
+
+## ⏸ Предыдущий квест TELEGRAM_UI — 30.11.2026: «Мобильный трейдер»
 
 Прямое распоряжение владельца: сначала полноценная ручная торговля с телефона в существующем Терминале — BUY/SELL Market, LIMIT create/amend/cancel, меню всех открытых позиций и переходы, закрытие/STOP/TAKE и корректный выбранный счёт. [#930](https://github.com/svobodaXXI/BybitScanner/issues/930#issuecomment-7287940122), [планёрка #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7287940911). #965 merged — защищённый независимый MAIN adapter; #1413 merged — диагностическое сообщение BUY/SELL, не исправление исполнения. Следующий шаг: read-only фактические health/selected account/capabilities/inventory существующего MAIN gateway, затем минимальный доказанный UI/transport delta. Runtime receipt ещё не получена. PAPER Robot и остальные направления сохраняют ownership; ручное MAIN включение и первый реальный ордер требуют отдельной явной authority и защищённой приёмки. Не снимать LIVE guards. XP без доказанного результата нет.
 

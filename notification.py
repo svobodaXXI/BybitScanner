@@ -517,11 +517,7 @@ def send_signal(
     """
     Отправляет сигнал в Telegram.
 
-    Если для символа существует сохранённый
-    график, он отправляется после текста.
-
-    Под графиком добавляется кнопка
-    открытия текущего символа в TradingView.
+    Сохранённый график, текст и кнопки отправляются одной карточкой.
     """
 
     if not config.TELEGRAM_ENABLED:
@@ -570,11 +566,12 @@ def send_signal(
         # Preserve a failed delivery result for the bounded retry path.
         return False
 
-    # Do not emit an orphan text-only Scanner card when its image was
-    # missing at send time. The caller can retain/retry the same signal.
-    all_delivered = send_message_to_recipients(
-        message
-    )
+    # A single photo-card request prevents partial text-only delivery.
+    # Retain candidate preparation independently of transport success.
+    recipients = get_telegram_chat_ids()
+    all_delivered = bool(recipients)
+    if not recipients:
+        print("[TELEGRAM ERROR] No recipients configured")
 
     owner_chat_id = get_telegram_owner_chat_id()
     # A transient pandas DataFrame is used only by immutable presentation
@@ -598,7 +595,7 @@ def send_signal(
     ) if owner_chat_id and not test_mode else (None, None)
     owner_photo_response = None
 
-    for chat_id in get_telegram_chat_ids():
+    for chat_id in recipients:
         try:
             is_owner = (
                 bool(owner_chat_id)
@@ -622,6 +619,7 @@ def send_signal(
                 config.TELEGRAM_TOKEN,
                 chat_id,
                 chart_path,
+                caption=message,
                 reply_markup=reply_markup
             )
 

@@ -234,7 +234,7 @@ class IkigaiBoxSenderArchiveTests(_ArchiveDir):
         original = signal_archive.load_original_signal([handle])
         self.assertEqual(Path(original["image_path"]).read_bytes(), b"BOX-ORIGINAL")
         self.assertEqual(original["pattern"], "Ikigai Box")
-        self.assertEqual(original["text_message_id"], 3)
+        self.assertIsNone(original["text_message_id"])
         self.assertIsNone(signal_archive.load_original_signal([SOURCE_ID]))
 
 

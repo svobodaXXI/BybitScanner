@@ -212,7 +212,7 @@ class TelegramSignalDeliveryTests(unittest.TestCase):
             },
         }
 
-    def test_two_recipients_receive_text_and_photo(self):
+    def test_two_recipients_receive_complete_photo_cards(self):
         with tempfile.TemporaryDirectory() as directory:
             chart = Path(directory) / "BTCUSDT_analysis.png"
             chart.write_bytes(b"test-image")
@@ -241,10 +241,9 @@ class TelegramSignalDeliveryTests(unittest.TestCase):
                 delivered = notification.send_signal(self.signal())
 
         self.assertTrue(delivered)
-        self.assertEqual(
-            [item.args[1] for item in message_mock.call_args_list],
-            ["owner", "friend"],
-        )
+        message_mock.assert_not_called()
+        for item in photo_mock.call_args_list:
+            self.assertEqual(item.kwargs["caption"], notification.format_signal(self.signal()))
         self.assertEqual(
             [item.args[1] for item in photo_mock.call_args_list],
             ["owner", "friend"],
@@ -553,15 +552,15 @@ class TelegramSignalDeliveryTests(unittest.TestCase):
                 notification, "CHARTS_DIR", directory,
             ), patch.object(
                 notification, "send_message",
-                side_effect=[RuntimeError("owner unavailable"), {"ok": True}],
             ) as message_mock, patch.object(
-                notification, "send_photo", return_value={"ok": True},
-            ):
+                notification, "send_photo", side_effect=[RuntimeError("owner unavailable"), {"ok": True}],
+            ) as photo_mock:
                 delivered = notification.send_signal(self.signal())
 
         self.assertFalse(delivered)
-        self.assertEqual(message_mock.call_count, 2)
-        self.assertEqual(message_mock.call_args_list[1].args[1], "friend")
+        message_mock.assert_not_called()
+        self.assertEqual(photo_mock.call_count, 2)
+        self.assertEqual(photo_mock.call_args_list[1].args[1], "friend")
 
     def test_second_recipient_failure_does_not_cancel_first(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -572,15 +571,15 @@ class TelegramSignalDeliveryTests(unittest.TestCase):
                 notification, "CHARTS_DIR", directory,
             ), patch.object(
                 notification, "send_message",
-                side_effect=[{"ok": True}, {"ok": False, "description": "blocked"}],
             ) as message_mock, patch.object(
-                notification, "send_photo", return_value={"ok": True},
-            ):
+                notification, "send_photo", side_effect=[{"ok": True}, {"ok": False, "description": "blocked"}],
+            ) as photo_mock:
                 delivered = notification.send_signal(self.signal())
 
         self.assertFalse(delivered)
-        self.assertEqual(message_mock.call_count, 2)
-        self.assertEqual(message_mock.call_args_list[0].args[1], "owner")
+        message_mock.assert_not_called()
+        self.assertEqual(photo_mock.call_count, 2)
+        self.assertEqual(photo_mock.call_args_list[0].args[1], "owner")
 
 
 class ScanStartedDeliveryTests(unittest.TestCase):

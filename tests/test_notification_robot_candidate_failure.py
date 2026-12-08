@@ -110,9 +110,9 @@ class RobotCandidateFailureWarningTests(unittest.TestCase):
             recipients=("owner", "friend-one", "friend-two"),
             candidate_error=RuntimeError("persistence failed"))
         self.assertEqual([call.args[1] for call in self._warnings(messages)], ["owner"])
-        # Ordinary delivery still reaches everyone: card to all, photo to all.
+        # Complete cards reach everyone; only the warning is a separate text.
         cards = [call.args[1] for call in messages.call_args_list if call.args[2] != WARNING]
-        self.assertEqual(cards, ["owner", "friend-one", "friend-two"])
+        self.assertEqual(cards, [])
         self.assertEqual([call.args[1] for call in photos.call_args_list],
                          ["owner", "friend-one", "friend-two"])
         for photo_call in photos.call_args_list:

@@ -97,13 +97,13 @@ def send_ikigai_box_observation(
     symbol, candles, *, timeframe, test_mode=False, chart_dir="charts",
     robot_plan_preparer=None,
 ):
-    """Deliver text then photo per frozen first-impulse pair.
+    """Deliver one photo card per frozen first-impulse pair.
 
     With ``robot_plan_preparer`` (production owner delivery only) the exact
     CONFIRMED formation is frozen as BOX_PLAN_ONLY first and the owner photo gets
     ``🤖 Робот`` -> ``robot:approve:<bp-handle>``. A Box the planner rejects is
     not delivered at all. Returns True only if every configured recipient received
-    both parts. Never posts a stale wedge image.
+    the complete card. Never posts a stale wedge image.
     """
     if not getattr(config, "TELEGRAM_ENABLED", False) or candles is None:
         return False
@@ -206,15 +206,11 @@ def send_ikigai_box_observation(
             ]
             markup["inline_keyboard"] = [row for row in markup["inline_keyboard"] if row]
         try:
-            text_response = send_message(config.TELEGRAM_TOKEN, chat_id, message)
-            if not isinstance(text_response, dict) or not text_response.get("ok"):
-                delivered = False
-                continue
             response = send_photo(
                 config.TELEGRAM_TOKEN,
                 chat_id,
                 chart_path,
-                caption="",
+                caption=message,
                 reply_markup=markup,
             )
             if not isinstance(response, dict) or not response.get("ok"):
@@ -223,7 +219,7 @@ def send_ikigai_box_observation(
                 record_original_signal(
                     robot_handle, symbol=symbol, timeframe=timeframe,
                     pattern="Ikigai Box", text=message, image_bytes=archived_image,
-                    photo_response=response, text_response=text_response,
+                    photo_response=response,
                 )
         except Exception as exc:
             print(f"[IKIGAI BOX TELEGRAM] {symbol}: {exc}")
@@ -348,13 +344,9 @@ def send_ikigai_box_watch_observation(
             ]
             markup["inline_keyboard"] = [row for row in markup["inline_keyboard"] if row]
         try:
-            text_response = send_message(config.TELEGRAM_TOKEN, recipient, message)
-            if not isinstance(text_response, dict) or not text_response.get("ok"):
-                delivered = False
-                continue
             response = send_photo(
                 config.TELEGRAM_TOKEN, recipient, chart_path,
-                caption="", reply_markup=markup,
+                caption=message, reply_markup=markup,
             )
             if not isinstance(response, dict) or not response.get("ok"):
                 delivered = False

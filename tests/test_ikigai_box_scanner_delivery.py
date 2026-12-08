@@ -124,8 +124,8 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
 
         self.assertEqual([call.kwargs["timeframe"] for call in scan.call_args_list], ["5", "5"])
         self.assertEqual(photo.call_count, 1)
-        text.assert_called_once()
-        self.assertEqual(send_order, ["text", "photo"])
+        text.assert_not_called()
+        self.assertEqual(send_order, ["photo"])
         self.assertEqual(len(plotted), 1)
         received_frame, formation, path = plotted[0]
         self.assertEqual(len(received_frame), len(source) - 1)
@@ -138,12 +138,11 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
             / formation.fibonacci_1_0 * 100
         )
         self.assertEqual(
-            text.call_args.args[2],
+            photo.call_args.kwargs["caption"],
             f"📡 Сканер: TESTUSDT\n"
             f"↑ Коробка Икигаи (+{potential:.2f}%)\n"
             "5м",
         )
-        self.assertEqual(photo.call_args.kwargs["caption"], "")
         buttons = [
             button["text"]
             for row in photo.call_args.kwargs["reply_markup"]["inline_keyboard"]
@@ -201,12 +200,11 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
             ))
         photo.assert_called_once()
         sent = photo.call_args
-        text.assert_called_once()
+        text.assert_not_called()
         self.assertEqual(
-            text.call_args.args[2],
+            sent.kwargs["caption"],
             ikigai_box_signal_text("HEIUSDT", "60", watch),
         )
-        self.assertEqual(sent.kwargs["caption"], "")
         self.assertNotIn("_analysis.png", sent.args[2])
         self.assertIn("_WATCH_", sent.args[2])
         self.assertEqual(len(history), 1)
@@ -279,10 +277,10 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
                     "TESTUSDT", "5",
                     watch if early else detect_ikigai_box(_candles().iloc[:-1]),
                 )
-                self.assertEqual(text.call_count, 2)
+                text.assert_not_called()
+                self.assertEqual(photo.call_count, 2)
                 for index, call in enumerate(photo.call_args_list):
-                    self.assertEqual(text.call_args_list[index].args[2], expected_text)
-                    self.assertEqual(call.kwargs["caption"], "")
+                    self.assertEqual(call.kwargs["caption"], expected_text)
                     buttons = [b for row in call.kwargs["reply_markup"]["inline_keyboard"] for b in row]
                     callbacks = [b["callback_data"] for b in buttons if "callback_data" in b]
                     # Owner-only controls: MetaScalp plus the PC workspace launcher that
@@ -323,13 +321,13 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
         photo.assert_not_called()
         save.assert_not_called()
 
-    def test_failed_text_does_not_send_photo_or_mark_delivery(self):
+    def test_failed_photo_card_does_not_send_text_or_mark_delivery(self):
         with patch.object(box, "render_ikigai_box_chart"), patch.object(
             box, "get_telegram_chat_ids", return_value=("owner",),
         ), patch.object(
-            box, "send_message", return_value={"ok": False},
+            box, "send_message",
         ) as text, patch.object(
-            box, "send_photo",
+            box, "send_photo", return_value={"ok": False},
         ) as photo, patch.object(
             box, "load_memory", return_value={},
         ), patch.object(
@@ -338,8 +336,8 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
             self.assertFalse(box.send_ikigai_box_observation(
                 "TESTUSDT", _candles(), timeframe="5",
             ))
-        text.assert_called_once()
-        photo.assert_not_called()
+        text.assert_not_called()
+        photo.assert_called_once()
         save.assert_not_called()
 
     def test_failed_delivery_does_not_mark_candidate_as_delivered(self):
@@ -369,7 +367,7 @@ class IkigaiBoxTelegramBridgeTests(unittest.TestCase):
                 self.assertEqual(result, expected)
                 self.assertEqual(bool(seen), expected)
         self.assertEqual(photo.call_count, 2)
-        self.assertEqual(text.call_count, 2)
+        text.assert_not_called()
         self.assertEqual(
             photo.call_args_list[0].args[2],
             photo.call_args_list[1].args[2],
