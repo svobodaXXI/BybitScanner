@@ -80,6 +80,9 @@ export type PaperCandidateGeometry = {
 };
 
 export type PaperBoxPlanGeometry = {
+  source_candidate_id: string;
+  robot_candidate_id: string;
+  source_snapshot_sha256: string;
   decision_time_ms: number;
   a_time_ms: number;
   b_time_ms: number;
@@ -533,6 +536,9 @@ function parseBoxPlanGeometry(raw: unknown, facts: Record<string, unknown>, open
   if (!Array.isArray(row.limit_prices) || row.limit_prices.length !== 4)
     throw new Error("Неполная сетка Box");
   const result = {
+    source_candidate_id: row.source_candidate_id,
+    robot_candidate_id: row.source_candidate_id.replace(/^box-plan-/, "box-robot-"),
+    source_snapshot_sha256: row.source_snapshot_sha256,
     decision_time_ms: decision, a_time_ms: a, b_time_ms: b,
     anchors: { a_price: decimal(anchors.a_price, "A", true), b_price: decimal(anchors.b_price, "B", true) },
     fibonacci: { f1: decimal(fib.f1, "F1", true), f1618: decimal(fib.f1618, "F1.618", true),
@@ -570,6 +576,24 @@ export function visibleBoxPlan(facts: PaperEpisodeFacts | null, overlay: PaperOv
   const plan = facts?.box_plan_geometry;
   return overlay.status === "MATCHED" && plan && at !== null && at >= plan.decision_time_ms
     ? plan : undefined;
+}
+
+/** Historical frozen plan, not an original chart, approval, or submitted order. */
+export function visibleBoxPlanTimeline(facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null) {
+  const plan = visibleBoxPlan(facts, overlay, at);
+  if (!plan) return [];
+  return [{
+    id: "box-plan:" + plan.source_candidate_id,
+    timeMs: plan.decision_time_ms,
+    category: "PAPER · замороженный торговый план",
+    summary: "Расчёт плана Ikigai Box · не решение Admission",
+    details: "A " + plan.anchors.a_price + " · B " + plan.anchors.b_price +
+      " · плановые P1–P4: " + plan.limit_prices.join(" / ") +
+      " · выставление заявок не подтверждается этим событием",
+    provenance: "source_candidate_id " + plan.source_candidate_id +
+      " · robot_candidate_id " + plan.robot_candidate_id +
+      " · source_snapshot_sha256 " + plan.source_snapshot_sha256,
+  }];
 }
 
 /** Adapt immutable native Fibonacci anchors to the existing drawing tool.
