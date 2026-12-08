@@ -406,6 +406,8 @@ class PatternFlowObserver:
         self._native_pool_started: dict[str, int] = {}
         self._native_pool_actionable: set[tuple] = set()
         self._native_pool_last: str | None = None
+        self._native_activity: dict[str, tuple[int, bool | None]] = {}
+        self._native_activity_candidates: tuple[str, ...] = ()
         self._native_stage_counts: dict[str, int] = {}
         self._native_stage_log_ms: int | None = None
         self._wedge_capture_path = wedge_capture_path
@@ -744,6 +746,7 @@ class PatternFlowObserver:
         no rotation of warmed subscriptions merely because a peer is ready.
         """
         capacity = self._hub.flow_only_capacity
+        self._native_activity_candidates = ()
         self._native_stage("pool_pass")
         try:
             ids = tuple(self._native_monitor_selector(candidates))
@@ -791,6 +794,8 @@ class PatternFlowObserver:
                 cid: stamp for cid, stamp in self._native_pool_served.items()
                 if cid in by_id
             }
+            self._native_activity = {symbol: hint for symbol, hint in self._native_activity.items()
+                                     if symbol in eligible}
             def rank(item):
                 symbol, (record, _) = item
                 prior = self._native_pool.get(symbol)
@@ -798,7 +803,12 @@ class PatternFlowObserver:
                 retained = same and (
                     prior[0] in self._native_pool_actionable
                     or 0 <= now - self._native_pool_started.get(symbol, now) < NATIVE_PROBE_TURN_MS)
-                return (not retained, self._native_pool_served.get(record.candidate_id, -1))
+                hint = self._native_activity.get(symbol)
+                active = (hint[1] if hint is not None
+                          and 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS else None)
+                activity_rank = 0 if active is True else 2 if active is False else 1
+                return (not retained, activity_rank,
+                        self._native_pool_served.get(record.candidate_id, -1))
             for symbol, pair in sorted(eligible.items(), key=rank):
                 if len(selected) >= capacity:
                     break
@@ -917,6 +927,10 @@ class PatternFlowObserver:
             checkpoint[0][:4] for _, checkpoint, _ in ready
         }
         if not ready:
+            # Probe only eligible, not currently watched symbols. An idle
+            # REST slot may discover a liquid peer without evicting a warm or
+            # actionable incumbent or authorizing any entry.
+            self._native_activity_candidates = tuple(s for s in eligible if s not in selected)
             self._stop_box_liquidations()
             return None
         # Fair opportunity among ready members of the selected cohort; a
@@ -938,6 +952,55 @@ class PatternFlowObserver:
         # The selected source is ready for its existing trading pass. The
         # optional archive must not consume the short certificate's lifetime.
         return lease
+
+    def _probe_native_activity(self) -> None:
+        """One scheduling-only probe, using the existing idle recent-trade slot."""
+        now = self._clock()
+        if (self._native_monitor_selector is None or self._stop.is_set()
+                or not self._native_activity_candidates
+                or (self._last_recent_request_ms is not None
+                    and now - self._last_recent_request_ms < 8_000)):
+            return
+        symbol = min(self._native_activity_candidates,
+                     key=lambda s: self._native_activity.get(s, (-1, None))[0])
+        previous = self._native_activity.get(symbol)
+        if previous is not None and 0 <= now - previous[0] < NATIVE_PROBE_TURN_MS:
+            return
+        active = None
+        self._native_stage("activity_probe")
+        try:
+            response = self._json("/v5/market/recent-trade", params={
+                "category": "linear", "symbol": symbol, "limit": 1000,
+            })
+            end = response["time"]
+            decision = self._clock()
+            result = response["result"]
+            rows = result["list"]
+            if (type(response["retCode"]) is not int or response["retCode"] != 0
+                    or type(end) is not int or not now - 2000 <= end <= decision
+                    or decision - end > RECENT_BOX_MAX_AGE_MS
+                    or result["category"] != "linear" or not isinstance(rows, list)
+                    or len(rows) > 1000):
+                raise ValueError("unproven activity response")
+            stamps = []
+            for row in rows:
+                stamp = row["time"]
+                if (row["symbol"] != symbol or not isinstance(stamp, str)
+                        or not stamp.isascii() or not stamp.isdecimal()
+                        or not 0 <= int(stamp) <= end):
+                    raise ValueError("unproven activity row")
+                stamps.append(int(stamp))
+            start = end - RECENT_BOX_WINDOW_MS
+            midpoint = start + RECENT_BOX_WINDOW_MS // 2
+            active = bool(stamps and decision - max(stamps) <= RECENT_BOX_MAX_AGE_MS
+                          and min(stamps) < start
+                          and any(start <= t < midpoint for t in stamps)
+                          and any(midpoint <= t < end for t in stamps))
+        except Exception:
+            pass  # An unavailable hint is never negative evidence or a veto.
+        self._native_activity[symbol] = self._clock(), active
+        self._native_stage("activity_fresh" if active is True else
+                           "activity_sparse" if active is False else "activity_unproven")
 
     def _box_capture_target(self, record, *, liquidation_join: bool = False) -> Path | None:
         """Bounded private archive; preserve the legacy first sample unchanged.
@@ -2430,6 +2493,8 @@ class PatternFlowObserver:
         self._native_pool_served.clear()
         self._native_pool_started.clear()
         self._native_pool_actionable.clear()
+        self._native_activity.clear()
+        self._native_activity_candidates = ()
         # Never close a requests.Session while the observer is still using it.
         if not self._thread.is_alive():
             self._release_boundary_entry_pin()
@@ -2661,6 +2726,7 @@ class PatternFlowObserver:
             return 0
 
         candidates = tuple(self._get_candidates())
+        self._native_activity_candidates = ()
         selected = self._sync_flow_probe(candidates)
         try:
             selected_box = selected if self._boundary_selected is None else None
@@ -2708,6 +2774,9 @@ class PatternFlowObserver:
                 self.recent_once()
             return count
         finally:
+            if (include_recent and selected is None
+                    and previous_request == self._last_recent_request_ms):
+                self._probe_native_activity()
             # Preserve the same optional archive validation and bounded writer,
             # but only after the selected pool member's trading/management pass.
             if (self._native_monitor_selector is not None and selected is not None
