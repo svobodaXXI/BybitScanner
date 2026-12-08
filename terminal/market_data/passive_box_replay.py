@@ -124,9 +124,12 @@ class L200BookCursor:
                 or data["s"] != symbol
                 or frame["type"] != ("snapshot" if previous is None else "delta")):
             raise _BookFault("INVALID_RECEIPT")
+        # A quiet delta stream is not a missing update. Native live samples
+        # have consecutive u across 2-4s of silence. Preserve strict update,
+        # sequence and clock order; freshness belongs to the actual quote use.
         if previous is not None and (uid != previous[0]+1 or seq <= previous[1]
-                or not 0 <= event-previous[2] <= 2000
-                or stamp < previous[3] or not 0 <= received-previous[4] <= 2000):
+                or event < previous[2]
+                or stamp < previous[3] or received < previous[4]):
             raise _BookFault("BOOK_CONTINUITY_UNPROVEN")
         previous = (uid, seq, event, stamp, received)
         if bids is None:
@@ -254,6 +257,7 @@ def _measure_l200_window(cursor: L200BookCursor, *, direction: str,
             states, tuple(prints), symbol=symbol, direction=direction,
             generation=generation, start_ms=start, end_ms=end, decision_ms=decision,
             window_ms=10_000, max_quote_age_ms=2000, level_count=5,
+            allow_sparse_updates=True,
         )
         if observation is None:
             return PassiveBoxReplay("CAUSAL_REPLAY_UNPROVEN")
