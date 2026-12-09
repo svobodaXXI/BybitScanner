@@ -1,6 +1,96 @@
 import { describe, expect, it } from "vitest";
 import { replayPricePrecision, completeHourlyCandles, nextClosedCandleCursor, parseReplayDocument, syntheticReplay, simulationActionJournal, visibleReplay, visibleGeometry, visibleGeometryHistory, visibleEarlyGeometry, earlyGeometryTimeline, visibleEarlyGeometryTimeline, visiblePriorLevels, visiblePriorBreaks, visibleDmi, visibleObservations, visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy, type ReplayDocument } from "./replayModel";
 
+import { visibleSimulationBoxFibonacci, simulationBoxActionLabel } from "./replayModel";
+
+describe("native Box simulation geometry", () => {
+  const t = Date.UTC(2026, 10, 8);
+  const event = (sequence: number, time: number, key: string) => ({
+    source: "SIMULATION", simulation_run_id: "native_box", sequence,
+    kind: "BOX_ACCEPTED", time_ms: time, side: "LONG",
+    trade_id: "SIMULATION:native_box:IKIGAI_BOX:" + key,
+    box_geometry: { formation_id: `1m:LONG:${time - 180000}:${time - 120000}`,
+      timeframe: "1m", a_time_ms: time - 180000, b_time_ms: time - 120000,
+      a_price: 110, b_price: 100, f1: 100, f1618: 93.82, f2618: 83.82 },
+  });
+  const doc = { source: "SIMULATION", simulation_run_id: "native_box",
+    mode: "STRATEGY", symbol: "BTCUSDT", timeframe: "5m",
+    market_data_source: "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M",
+    events: [event(1, t + 300000, "one"), event(2, t + 600000, "two")] };
+  it("uses only the revealed immutable grid and restores the former campaign on rewind", () => {
+    const imported = parseReplayDocument(doc);
+    expect(visibleSimulationBoxFibonacci(imported, 0)).toEqual([]);
+    const first = visibleSimulationBoxFibonacci(imported, 1);
+    expect(first[0].id).toBe(doc.events[0].trade_id);
+    expect(first[0].anchors.map(a => a.price)).toEqual([110, 100]);
+    expect(first[0].anchors.map(a => a.logical * 300000))
+      .toEqual([t + 120000, t + 180000]);
+    expect(visibleSimulationBoxFibonacci(imported, 2)[0].id).toBe(doc.events[1].trade_id);
+    expect(visibleSimulationBoxFibonacci(imported, 1)).toEqual(first);
+    expect(simulationActionJournal(imported).actions[0].box_geometry).toEqual(doc.events[0].box_geometry);
+    expect(visibleReplay(imported.events, 2).fills).toEqual([]);
+  });
+  it("binds each native Box action to an earlier accepted campaign and its side", () => {
+    const first = doc.events[0], second = doc.events[1];
+    const action = (kind: string, trade_id = first.trade_id, side = "LONG") => ({
+      source: "SIMULATION", simulation_run_id: "native_box", sequence: 2,
+      kind, time_ms: first.time_ms + 60000, trade_id, side, price: 94,
+      ...(kind === "EXIT_FILLED" ? { reason: "STOP" } : {}),
+    });
+    for (const kind of ["ENTRY_SIGNAL", "ENTRY_FILLED", "EXIT_FILLED"]) {
+      expect(parseReplayDocument({...doc, events: [first, action(kind)]})
+        .events[1].trade_id).toBe(first.trade_id);
+      for (const invalid of [
+        action(kind, second.trade_id),
+        action(kind, first.trade_id, "SHORT"),
+      ]) {
+        expect(() => parseReplayDocument({...doc, events: [first, invalid]})).toThrow();
+      }
+      expect(() => parseReplayDocument({...doc, events: [
+        {...action(kind), sequence: 1, time_ms: first.time_ms - 60000},
+        {...first, sequence: 2},
+      ]})).toThrow();
+    }
+    const legacy = {...action("ENTRY_FILLED"), sequence: 1,
+      trade_id: "SIMULATION:native_box:IKIGAI_BOX"};
+    expect(parseReplayDocument({...doc, events: [legacy]}).events[0].trade_id)
+      .toBe(legacy.trade_id);
+  });
+  it("describes Box fills without inventing retests or complete position closure", () => {
+    const first = doc.events[0];
+    const kinds = ["ENTRY_SIGNAL", "ENTRY_FILLED", "ENTRY_FILLED", "EXIT_FILLED", "EXIT_FILLED"];
+    const imported = parseReplayDocument({...doc, events: [first, ...kinds.map((kind, i) => ({
+      source: first.source, simulation_run_id: first.simulation_run_id,
+      sequence: i + 2, time_ms: first.time_ms + (i + 1) * 60000,
+      trade_id: first.trade_id, side: first.side, kind, price: 94,
+      ...(kind === "EXIT_FILLED" ? { reason: i === 3 ? "TAKE" : "STOP" } : {}),
+    }))]});
+    const labels = imported.events.map(simulationBoxActionLabel);
+    expect(labels.slice(1)).toEqual([
+      "Выставлен LIMIT сетки Box", "Исполнена заявка входа Box",
+      "Исполнена заявка входа Box", "Исполнена заявка выхода Box (TAKE)",
+      "Исполнена заявка выхода Box (STOP)",
+    ]);
+    const journal = simulationActionJournal(imported).actions;
+    expect(journal.map(a => a.comment)).toEqual(labels);
+    expect(journal.every(a => !("net_usdt" in a))).toBe(true);
+    expect(simulationBoxActionLabel({...imported.events[1],
+      trade_id: "SIMULATION:native_box:IKIGAI_BOX"})).toBe(labels[1]);
+    expect(simulationBoxActionLabel({...imported.events[1],
+      trade_id: "SIMULATION:native_box:WEDGE"})).toBeUndefined();
+  });
+  it("rejects future anchors, mismatched levels and repeated campaigns", () => {
+    const first = doc.events[0];
+    for (const patch of [{ b_time_ms: first.time_ms }, { f1618: 1 }, { formation_id: "foreign" }]) {
+      expect(() => parseReplayDocument({...doc, events: [
+        {...first, box_geometry: {...first.box_geometry, ...patch}}, doc.events[1],
+      ]})).toThrow();
+    }
+    expect(() => parseReplayDocument({...doc, events: [first,
+      {...doc.events[1], trade_id: first.trade_id}]})).toThrow();
+  });
+});
+
 describe("native local Wedge and Ikigai M5 observation boundaries", () => {
   const t = Date.UTC(2026, 10, 8);
   const events = Array.from({ length: 60 }, (_, i) => ({

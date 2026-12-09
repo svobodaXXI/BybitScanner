@@ -1,9 +1,16 @@
 /** Read-only contract for SIMULATION event logs, independent of PAPER and order APIs. */
 import syntheticDmiFixture from "./syntheticDmiFixture.json";
 import { isReplayUsdtSymbol } from "./runSetup";
+import { DEFAULT_DRAWING_STYLE, fibonacciPrices, type DrawingObject } from "../chart/drawingModel";
+import { timeToDrawingLogical } from "./replayDrawingCoordinates";
 export type ReplayKind =
   "CANDLE_CLOSED" | "WEDGE_ACCEPTED" | "WEDGE_BREAKOUT" | "WEDGE_RETEST" |
-  "ENTRY_SIGNAL" | "ENTRY_FILLED" | "EXIT_FILLED";
+  "BOX_ACCEPTED" | "ENTRY_SIGNAL" | "ENTRY_FILLED" | "EXIT_FILLED";
+export type ReplayBoxGeometry = {
+  formation_id: string; timeframe: "1m" | "5m";
+  a_time_ms: number; b_time_ms: number;
+  a_price: number; b_price: number; f1: number; f1618: number; f2618: number;
+};
 export type ReplayCandle = {
   start_ms: number;
   end_ms: number;
@@ -65,6 +72,7 @@ export type ReplayEvent = {
   time_ms: number;
   candle?: ReplayCandle;
   dmi?: ReplayDmiPoint;
+  box_geometry?: ReplayBoxGeometry;
   trade_id?: string;
   candidate_id?: string;
   pattern?: "Falling Wedge" | "Rising Wedge";
@@ -255,7 +263,7 @@ function positiveInteger(value: unknown, label: string): number {
 }
 const kinds = new Set<ReplayKind>([
   "CANDLE_CLOSED", "WEDGE_ACCEPTED", "WEDGE_BREAKOUT",
-  "WEDGE_RETEST", "ENTRY_SIGNAL", "ENTRY_FILLED", "EXIT_FILLED",
+  "WEDGE_RETEST", "BOX_ACCEPTED", "ENTRY_SIGNAL", "ENTRY_FILLED", "EXIT_FILLED",
 ]);
 
 /** Reject foreign account/report data or any chronology violation; never rewrite input. */
@@ -295,6 +303,7 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
   }
   let previousTime = -1;
   let previousCandleEnd = -1;
+  const boxCampaigns = new Map<string, "LONG" | "SHORT">();
   const events: ReplayEvent[] = object.events.map((raw, index) => {
     const e = record(raw);
     if (e.source !== "SIMULATION" || e.simulation_run_id !== id) {
@@ -379,6 +388,43 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
       e.trade_id !== undefined
     ) : candidate_id !== undefined || pattern !== undefined)
       throw new Error("Недостоверное событие Robot по клину");
+    let box_geometry: ReplayBoxGeometry | undefined;
+    if (kind === "BOX_ACCEPTED") {
+      const g = record(e.box_geometry);
+      const tf = g.timeframe;
+      if (!verifiedStrategy || (tf !== "1m" && tf !== "5m") ||
+          (side !== "LONG" && side !== "SHORT") || typeof trade_id !== "string" ||
+          !trade_id.startsWith("SIMULATION:" + id + ":IKIGAI_BOX:") ||
+          trade_id.length <= ("SIMULATION:" + id + ":IKIGAI_BOX:").length ||
+          boxCampaigns.has(trade_id))
+        throw new Error("Недостоверная кампания Box");
+      const a = positiveInteger(g.a_time_ms, "box.a_time_ms");
+      const b = positiveInteger(g.b_time_ms, "box.b_time_ms");
+      const period = tf === "1m" ? 60000 : 300000;
+      const ap = safeNumber(g.a_price, "box.a_price"), bp = safeNumber(g.b_price, "box.b_price");
+      const f1 = safeNumber(g.f1, "box.f1"), f1618 = safeNumber(g.f1618, "box.f1618");
+      const f2618 = safeNumber(g.f2618, "box.f2618");
+      const levels = new Map([[1, f1], [1.618, f1618], [2.618, f2618]]);
+      if (a >= b || a % period || b % period || time_ms % period || b + period > time_ms ||
+          ap <= 0 || bp <= 0 || (side === "LONG" ? ap <= bp : ap >= bp) ||
+          g.formation_id !== `${tf}:${side}:${a}:${b}` ||
+          !fibonacciPrices(ap, bp).every(({level, price}) => {
+            const expected = levels.get(level);
+            return expected === undefined || Math.abs(price - expected) <=
+              1e-8 * Math.max(Math.abs(price), Math.abs(expected));
+          }))
+        throw new Error("Недостоверные исходные опоры Box");
+      boxCampaigns.set(trade_id, side);
+      box_geometry = { formation_id: g.formation_id as string, timeframe: tf,
+        a_time_ms: a, b_time_ms: b, a_price: ap, b_price: bp, f1, f1618, f2618 };
+    } else if (e.box_geometry !== undefined) throw new Error("Геометрия Box вне исходного события");
+    if (typeof trade_id === "string" &&
+        trade_id.startsWith("SIMULATION:" + id + ":IKIGAI_BOX:") &&
+        (kind === "ENTRY_SIGNAL" || kind === "ENTRY_FILLED" || kind === "EXIT_FILLED")) {
+      const acceptedSide = boxCampaigns.get(trade_id);
+      if (acceptedSide === undefined || side !== acceptedSide)
+        throw new Error("Исполнение Box без подтверждённой кампании");
+    }
     const net_usdt = e.net_usdt;
     const pnl_percent = e.pnl_percent;
     if (net_usdt !== undefined || pnl_percent !== undefined) {
@@ -393,6 +439,7 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
       source: "SIMULATION", simulation_run_id: id, kind, sequence, time_ms,
       ...(candle ? { candle } : {}),
       ...(dmi ? { dmi } : {}),
+      ...(box_geometry ? { box_geometry } : {}),
       ...(side ? { side } : {}),
       ...(trade_id ? { trade_id } : {}),
       ...(isWedge ? { candidate_id: candidate_id as string,
@@ -982,6 +1029,23 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
   };
 }
 
+/** Describe only recorded Box actions. An individual fill does not prove
+ * position opening, complete closure, or a retest. Shared by UI and export. */
+export function simulationBoxActionLabel(event: ReplayEvent): string | undefined {
+  const prefix = "SIMULATION:" + event.simulation_run_id + ":IKIGAI_BOX";
+  if (event.trade_id !== prefix && !event.trade_id?.startsWith(prefix + ":"))
+    return undefined;
+  switch (event.kind) {
+    case "BOX_ACCEPTED": return "Принята кампания Ikigai Box · исходные анкеры A/B";
+    case "ENTRY_SIGNAL": return "Выставлен LIMIT сетки Box";
+    case "ENTRY_FILLED": return "Исполнена заявка входа Box";
+    case "EXIT_FILLED":
+      return "Исполнена заявка выхода Box (" +
+        (event.reason === "STOP" ? "STOP" : event.reason === "TAKE" ? "TAKE" : "выход") + ")";
+    default: return undefined;
+  }
+}
+
 /** Full immutable SIMULATION action report; playback cursor never deletes history.
  * Export only actions present in the source events. No fabricated orders, fees,
  * quantities, fills, positions, or PnL are inferred from price candles.
@@ -995,6 +1059,7 @@ export function simulationActionJournal(document: ReplayDocument) {
     kind: event.kind,
     ...(document.symbol ? { symbol: document.symbol } : {}),
     ...(event.trade_id ? { trade_id: event.trade_id } : {}),
+    ...(event.box_geometry ? { box_geometry: event.box_geometry } : {}),
     ...(event.candidate_id ? { candidate_id: event.candidate_id, pattern: event.pattern } : {}),
     ...(event.net_usdt !== undefined ? { net_usdt: event.net_usdt, pnl_percent: event.pnl_percent } : {}),
     ...(event.side ? { side: event.side } : {}),
@@ -1002,12 +1067,13 @@ export function simulationActionJournal(document: ReplayDocument) {
     ...(event.stop !== undefined ? { stop: event.stop } : {}),
     ...(event.take !== undefined ? { take: event.take } : {}),
     ...(event.reason ? { reason: event.reason } : {}),
-    comment: event.kind === "WEDGE_ACCEPTED" ? `Принят кандидат: ${event.pattern ?? ""}` :
+    comment: simulationBoxActionLabel(event) ?? (event.kind === "BOX_ACCEPTED" ? "Принята кампания Ikigai Box · исходные анкеры A/B" :
+      event.kind === "WEDGE_ACCEPTED" ? `Принят кандидат: ${event.pattern ?? ""}` :
       event.kind === "WEDGE_BREAKOUT" ? "Пробой обнаружен. Ожидается ретест" :
       event.kind === "WEDGE_RETEST" ? "Ретест подтверждён" :
       event.kind === "ENTRY_SIGNAL" ? `LIMIT по ретесту ${event.side ?? ""}` :
       event.kind === "ENTRY_FILLED" ? `Вход ${event.side ?? ""}` :
-      `Выход ${event.reason ?? ""}`,
+      `Выход ${event.reason ?? ""}`),
   }));
   return {
     source: "SIMULATION" as const,
@@ -1054,6 +1120,22 @@ export function visibleReplay(events: readonly ReplayEvent[], cursor: number): V
     candles, signals, fills, exits,
     lastTimeMs: shown.length ? shown[shown.length - 1].time_ms : null,
   };
+}
+
+/** Only the latest already revealed native Box campaign. Rewind restores
+ * the previous immutable grid; no PAPER overlay or future anchor is consulted. */
+export function visibleSimulationBoxFibonacci(
+  document: ReplayDocument, cursor: number,
+): DrawingObject[] {
+  if (document.mode !== "STRATEGY" || document.demo) return [];
+  const event = document.events.slice(0, Math.max(0, Math.floor(cursor)))
+    .reverse().find(e => e.kind === "BOX_ACCEPTED" && e.box_geometry);
+  if (!event?.box_geometry || !event.trade_id) return [];
+  const g = event.box_geometry;
+  return [{ id: event.trade_id, type: "fibonacci", locked: true, hidden: false,
+    anchors: [{logical: timeToDrawingLogical(g.a_time_ms), price: g.a_price},
+      {logical: timeToDrawingLogical(g.b_time_ms), price: g.b_price}],
+    style: { ...DEFAULT_DRAWING_STYLE }, referenceStroke: "solid", referenceExtendRight: true }];
 }
 
 /** Small explicit synthetic fixture; not a market backtest or owner's strategy. */
