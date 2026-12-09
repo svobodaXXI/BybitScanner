@@ -1429,6 +1429,24 @@ class L200WindowTests(unittest.TestCase):
             with monitor._tick_lock:
                 self.assertFalse(notify())
             self.assertEqual(effects, [])
+            for adverse, recovered, accelerating, reason in (
+                (True, False, False, "DISPATCH_ADVERSE_QUOTE_BREAK"),
+                (False, False, True, "DISPATCH_NO_REPEATED_RECOVERY"),
+                (False, True, False, "DISPATCH_NO_DIRECTIONAL_ACCELERATION"),
+            ):
+                metric = SimpleNamespace(direction="LONG", adverse_quote_break=adverse,
+                                         repeated_recovery_observed=recovered)
+                bad = SimpleNamespace(absorption=SimpleNamespace(observation=metric),
+                                      print_transition=SimpleNamespace(buy_wave_accelerating=accelerating))
+                observer.get_box_recent = lambda _: bad
+                with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                    self.assertFalse(notify())
+                self.assertEqual(logs.output, [
+                    "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=" + reason,
+                ])
+                self.assertEqual(effects, [])
+                self.assertFalse(pin[0])
+            observer.get_box_recent = lambda _: receipt
             owner._box_impulse_paper_enabled = False
             with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
                 self.assertFalse(notify())

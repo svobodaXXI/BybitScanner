@@ -1603,7 +1603,10 @@ class PatternFlowObserver:
                 return False
             try:
                 self._native_stage("boundary_owner_notified")
-                callback(host, ready_epoch)
+                outcome = callback(host, ready_epoch)
+                self._native_stage("boundary_owner_committed" if outcome is True else
+                                   "boundary_owner_refused" if outcome is False else
+                                   "boundary_owner_outcome_unproven")
             except Exception as error:
                 self._native_stage("boundary_owner_exception")
                 LOGGER.warning("Boundary flow owner unavailable: %s", type(error).__name__)

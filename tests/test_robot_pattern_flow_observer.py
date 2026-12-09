@@ -1853,7 +1853,11 @@ class ObserverTests(unittest.TestCase):
         record = SimpleNamespace(symbol=Symbol("BTCUSDT"), trading_account_id=runtime._paper_account_id)
         with patch("terminal.runtime.paper_runtime.time.time", return_value=2):
             runtime._robot_command_dispatcher.return_value = None
-            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT reason=OWNER_RESULT_NONE",
+            ])
             observer.release_triangle_entry_pin.assert_called_once_with()
             runtime._release_robot_entry_coverage.assert_called_once_with("BTCUSDT")
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 1)
@@ -1873,7 +1877,11 @@ class ObserverTests(unittest.TestCase):
             runtime._release_robot_entry_coverage.assert_not_called()
             runtime._robot_command_dispatcher.side_effect = None
             observer.pin_triangle_recent_for_entry.return_value = False
-            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT reason=DISPATCH_PIN_REFUSED",
+            ])
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
             observer.pin_wedge_recent_for_entry.return_value = True
             observer.get_pinned_wedge_recent.return_value = SimpleNamespace(end_ms=1000)
@@ -1886,6 +1894,27 @@ class ObserverTests(unittest.TestCase):
             self.assertIs(runtime._dispatch_wedge_impulse_entry(record, 7), committed)
             observer.release_wedge_entry_pin.assert_called_once_with()
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 5)
+
+    def test_boundary_commit_refusal_collects_reason_without_order_or_io(self):
+        from contextlib import nullcontext
+        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+        store = SimpleNamespace(
+            in_robot_admission_transaction=lambda: False,
+            robot_admission_transaction=nullcontext,
+            get_robot_candidate=lambda _: None,
+        )
+        def forbidden(*_args, **_kwargs):
+            self.fail("missing candidate must refuse before any other operation")
+        rejection = []
+        result = commit_triangle_impulse_entry(
+            store, candidate_id="missing", expected_revision=1,
+            expected_ready_version=1, get_pinned_receipt=forbidden,
+            get_book=forbidden, coverage_ready=forbidden, tick_size=None,
+            daily_marks=forbidden, clock_ms=forbidden, create_entry=forbidden,
+            rejection=rejection,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(rejection, ["COMMIT_CANDIDATE_OR_REVISION"])
 
     def test_wedge_uses_same_selected_recent_lease_without_triangle_authority(self):
         from copy import deepcopy

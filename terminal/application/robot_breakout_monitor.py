@@ -1770,14 +1770,17 @@ class RobotBreakoutMonitor:
                 or record.trading_account_id != self._account_id
                 or type(ready_epoch) is not int
                 or not directions(record, decision_ms=self._now_ms())):
+            logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_SCOPE_OR_STOPPED")
             return False
         step = getattr(self._action_executor,
                        "mirror_impulse_entry" if mirror else "l_shape_impulse_entry" if l_shape else
                        "wedge_impulse_entry" if wedge else "triangle_impulse_entry", None)
         if not callable(step) or not self._tick_lock.acquire(blocking=False):
+            logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_EXECUTOR_OR_BUSY")
             return False
         try:
             if self._stop.is_set():
+                logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_STOP_REQUESTED")
                 return False
             return step(record, ready_epoch) is not None
         finally:
