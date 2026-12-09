@@ -318,15 +318,35 @@ class ConnectedSimulationRobot:
             and self.session.exchange.robot_stop is None
         )
 
+    @property
+    def current_candidate_id(self) -> str | None:
+        """Read-only identity for the committed local replay journal."""
+        return self._source_candidate_id
+
+    @staticmethod
+    def _virtual_stop_order_id(candidate_id: str) -> str:
+        return "boxstop_" + hashlib.sha256(candidate_id.encode()).hexdigest()[:32]
+
+    def order_ownership(self, *, include_virtual_stop: bool = False) -> dict[str, tuple[str, str]]:
+        """Exact source campaign and role of each order in this isolated run."""
+        owners: dict[str, tuple[str, str]] = {}
+        for candidate_id in self._source_candidate_ids:
+            items = [(item.order_id.value, item.role)
+                     for item in self._store.load_box_order_ownership(candidate_id)]
+            # The virtual STOP receipt uses the same deterministic alias
+            # as _synchronize_exchange, not the durable protection order ID.
+            if include_virtual_stop:
+                items.append((self._virtual_stop_order_id(candidate_id), "EXIT"))
+            for order_id, role in items:
+                owner = (candidate_id, role)
+                if order_id in owners and owners[order_id] != owner:
+                    raise ValueError("conflicting SIMULATION Box order ownership")
+                owners[order_id] = owner
+        return owners
+
     def ownership_roles(self) -> dict[str, str]:
         """All durable order roles across sequential campaigns in this run."""
-        roles: dict[str, str] = {}
-        for candidate_id in self._source_candidate_ids:
-            roles.update({
-                item.order_id.value: item.role
-                for item in self._store.load_box_order_ownership(candidate_id)
-            })
-        return roles
+        return {order_id: role for order_id, (_, role) in self.order_ownership().items()}
 
     def virtual_clock_ms(self) -> int:
         self._require_open()
@@ -647,9 +667,9 @@ class ConnectedSimulationRobot:
         stop = None
         if (projection is not None and projection.side is not PositionSide.FLAT
                 and protection is not None and protection.stop_loss is not None):
-            digest = hashlib.sha256(self._source_candidate_id.encode()).hexdigest()[:32]
             stop = RobotStopRequest(
-                "boxstop_" + digest, projection.side.name, protection.stop_loss,
+                self._virtual_stop_order_id(self._source_candidate_id),
+                projection.side.name, protection.stop_loss,
             )
         self.session.exchange.synchronize_robot_stop(
             stop, synchronized_at_ms=self.virtual_clock_ms(),

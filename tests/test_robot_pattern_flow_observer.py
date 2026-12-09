@@ -136,6 +136,55 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
 
+    def test_expired_box_pin_no_longer_blocks_boundary_handoff(self):
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+
+        clock = [240_000]
+        old_context, new_context = object(), object()
+        released, retained = [], []
+        hub = SimpleNamespace(
+            release_box_flow_handoff=released.append,
+            retain_box_flow_for_promotion=lambda ctx, expires_at_ms:
+                retained.append((ctx, expires_at_ms)) or True,
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused",
+            clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        old = SimpleNamespace(end_ms=clock[0] - RECENT_BOX_MAX_AGE_MS)
+        pin = (old, old_context)
+        record = _candidate(phase="WAITING_BREAKOUT")
+        try:
+            # Successful or uncertain BOX dispatch retains the original
+            # passive pin. At its exact deadline it must still be retained.
+            observer._box_entry_pin = pin
+            observer.once()
+            self.assertIs(observer._box_entry_pin, pin)
+            self.assertEqual(released, [])
+            self.assertFalse(observer.pin_wedge_recent_for_entry(record))
+            clock[0] += 1
+            observer.once()
+            self.assertIsNone(observer._box_entry_pin)
+            self.assertEqual(released, [old_context])
+            observer.once()
+            self.assertEqual(released, [old_context])
+
+            # A different host can now pin its own valid wave. No old
+            # certificate is renewed and no protected order is touched.
+            fresh = SimpleNamespace(
+                pattern="Falling Wedge", end_ms=clock[0],
+                boundary_crossing=SimpleNamespace(wave_accelerating=True),
+            )
+            observer._boundary_recent = ((fresh,), new_context)
+            with patch.object(observer, "_boundary_receipts_current", return_value=(fresh,)):
+                self.assertTrue(observer.pin_wedge_recent_for_entry(record))
+            self.assertEqual(retained, [(new_context, clock[0] + RECENT_BOX_MAX_AGE_MS)])
+            self.assertEqual(released, [old_context])
+            observer.release_wedge_entry_pin()
+            self.assertEqual(released, [old_context, new_context])
+        finally:
+            observer.close()
+
     def test_native_stage_summary_is_bounded_and_reports_cursor_rejection(self):
         clock = [240_000]
         observer = PatternFlowObserver(
@@ -199,6 +248,92 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(retired, [original])
                 self.assertIsNot(contexts["BTCUSDT"], original)
                 self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_late_l200_snapshot_retires_only_bad_lease_and_bounds_retry(self):
+        from copy import deepcopy
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        host, source, _, _, _, now = fixture.recent_fixture()
+        _, fresh, _, _, _, next_now = fixture.recent_fixture(day_offset=8000)
+        first, peer = _candidate(), _candidate()
+        peer.candidate_id = "peer"
+        peer.symbol = SimpleNamespace(value="ETHUSDT")
+        for record in (first, peer):
+            record.updated_at_ms = host.updated_at_ms
+            record.snapshot_sha256 = "a" * 64
+        bad = deepcopy(source)
+        _, frame = bad["book_frames"][0]
+        bad["book_frames"] = ((frame["ts"] + 2001, frame), *bad["book_frames"][1:])
+        healthy = deepcopy(source)
+        healthy["tape"]["symbol"] = "ETHUSDT"
+        healthy["subscription_acks"] = {
+            key.replace("BTCUSDT", "ETHUSDT"): value
+            for key, value in healthy["subscription_acks"].items()
+        }
+        for _, frame in healthy["book_frames"]:
+            frame["topic"] = "orderbook.200.ETHUSDT"
+            frame["data"]["s"] = "ETHUSDT"
+        snapshots = {"BTCUSDT": bad, "ETHUSDT": healthy}
+        contexts = {}
+        retired = []
+        clock = [now]
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def retire(context):
+            self.assertIs(contexts[context.symbol], context)
+            retired.append(context)
+            del contexts[context.symbol]
+            return True
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, retire_unproven_flow_only=retire,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+            private_passive_wedge_snapshot=lambda context: snapshots[context.symbol],
+        )
+        records = (first, peer)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: records,
+        )
+        observer.bind_native_monitor_selection(lambda _: tuple(r.candidate_id for r in records))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, context: (r, 1, context)), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window",
+                    return_value=None):
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                self.assertEqual([c.symbol for c in retired], ["BTCUSDT"])
+                self.assertNotIn("BTCUSDT", observer._native_pool)
+                self.assertEqual(observer._native_stage_counts["cursor_late_receipt"], 1)
+                self.assertEqual(observer._native_stage_counts["retired_late_receipt"], 1)
+                peer_context = contexts["ETHUSDT"]
+                peer_cursor = observer._native_pool["ETHUSDT"][2][2]
+
+                clock[0] = next_now
+                # A second bad source cannot create a subscription retry storm.
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                replacement = contexts["BTCUSDT"]
+                self.assertIsNot(replacement, retired[0])
+                self.assertEqual(len(retired), 1)
+                self.assertIsNone(observer._native_pool["BTCUSDT"][2])
+
+                # A genuine new epoch/snapshot restores the unchanged host.
+                snapshots["BTCUSDT"] = {**fresh, "book_epoch": 2}
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                self.assertIs(contexts["BTCUSDT"], replacement)
+                self.assertIsNotNone(observer._native_pool["BTCUSDT"][2])
+                self.assertIs(contexts["ETHUSDT"], peer_context)
+                self.assertIs(observer._native_pool["ETHUSDT"][2][2], peer_cursor)
+                self.assertEqual(len(retired), 1)
+                self.assertEqual(rest.requests, [])
         finally:
             observer.close()
 
@@ -407,6 +542,85 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_pool_early_sparse_yield_requires_live_proof_and_fresh_peer(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        from terminal.market_data.pattern_flow_observer import RECENT_BOX_WINDOW_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+        active = set()
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+            return True
+
+        def detach(context):
+            symbol = context.symbol
+            offsets = (21000, 15000, 1500) if symbol in active else ()
+            return {"tape": {"symbol": symbol, "generation": 1, "invalid_frames": 0,
+                             "prints": tuple(ObservedPrint(
+                                 str(i), clock[0]-age, i, "Buy", Decimal("100"),
+                                 Decimal("1"), clock[0]-age)
+                                 for i, age in enumerate(offsets))},
+                    "subscription_acks": {topic: {"received_at_ms": 240_000}
+                                          for topic in ("orderbook.200."+symbol,
+                                                        "publicTrade."+symbol)}}
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            context = lease[2]
+            return None, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        hub = SimpleNamespace(flow_only_capacity=2, list_contexts=lambda: (),
+                              subscribe_flow_only=subscribe, release_flow_only=release,
+                              private_passive_wedge_snapshot=detach)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                original = contexts.copy()
+                clock[0] += RECENT_BOX_WINDOW_MS + 4000
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])  # Unknown peers cannot evict.
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], False))
+                self.assertEqual(observer._native_activity["ETHUSDT"], (clock[0], False))
+                observer._native_activity["XRPUSDT"] = (clock[0], True)
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                active.add("ETHUSDT")  # Recovered after the last sparse hint.
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])  # Actionable and recovered both stay.
+                active.clear()
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                # Exactly one positive peer gets one early slot. The other
+                # warm host stays instead of yielding to the unknown ADA.
+                self.assertEqual(set(contexts), {"ETHUSDT", "XRPUSDT"})
+                self.assertIs(contexts["ETHUSDT"], original["ETHUSDT"])
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
         clock = [240_000]
         rest = _REST({"retCode": 1}, {}, {})
@@ -423,6 +637,60 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(observer._native_activity["ADAUSDT"], (clock[0], None))
             self.assertEqual(len(rest.requests), 1)
             self.assertEqual(observer._last_recent_request_ms, clock[0])
+        finally:
+            observer.close()
+
+    def test_native_print_wakeup_coalesces_and_retains_rest_cadence(self):
+        # Virtual monotonic and wall clocks: same ingress burst, one pass
+        # at the first bounded idle/REST slot rather than the next 8s poll.
+        elapsed = [0.0]
+        observer = PatternFlowObserver(
+            SimpleNamespace(), _REST({}, {}, {}), "unused",
+            clock_ms=lambda: 240_000 + int(elapsed[0] * 1000),
+            get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        observer._native_wakeup_bound = True
+        observer._hub.unbind_native_flow_wakeup = lambda event: None
+        def wait(delay):
+            elapsed[0] += delay
+            return observer._stop.is_set()
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.time.monotonic",
+                       side_effect=lambda: elapsed[0]), patch.object(
+                    observer._stop, "wait", side_effect=wait):
+                for _ in range(100):
+                    observer._native_wakeup.set()
+                self.assertTrue(observer._wait_for_pass(8.0))
+                self.assertEqual(elapsed[0], 1.0)
+                self.assertFalse(observer._native_wakeup.is_set())
+                self.assertEqual(observer._native_stage_counts["event_wakeup"], 1)
+                observer._last_recent_request_ms = observer._clock()
+                observer._native_wakeup.set()
+                # A pending burst is not another REST budget. It cannot
+                # accelerate the following pass before the 8s shared slot.
+                self.assertTrue(observer._wait_for_pass(8.0))
+                self.assertEqual(elapsed[0], 9.0)
+                self.assertEqual(observer._native_stage_counts["event_wakeup"], 1)
+                observer._native_wakeup.set()
+                observer._stop.set()
+                self.assertFalse(observer._wait_for_pass(8.0))
+            self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_wakeup_no_events_keeps_original_poll(self):
+        observer = PatternFlowObserver(
+            SimpleNamespace(unbind_native_flow_wakeup=lambda event: None),
+            _REST({}, {}, {}), "unused", get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        observer._native_wakeup_bound = True
+        try:
+            with patch.object(observer._native_wakeup, "wait", return_value=False) as wait:
+                self.assertTrue(observer._wait_for_pass(8.0))
+                wait.assert_called_once_with(8.0)
+            self.assertNotIn("event_wakeup", observer._native_stage_counts)
         finally:
             observer.close()
 
@@ -1585,7 +1853,11 @@ class ObserverTests(unittest.TestCase):
         record = SimpleNamespace(symbol=Symbol("BTCUSDT"), trading_account_id=runtime._paper_account_id)
         with patch("terminal.runtime.paper_runtime.time.time", return_value=2):
             runtime._robot_command_dispatcher.return_value = None
-            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT reason=OWNER_RESULT_NONE",
+            ])
             observer.release_triangle_entry_pin.assert_called_once_with()
             runtime._release_robot_entry_coverage.assert_called_once_with("BTCUSDT")
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 1)
@@ -1605,7 +1877,11 @@ class ObserverTests(unittest.TestCase):
             runtime._release_robot_entry_coverage.assert_not_called()
             runtime._robot_command_dispatcher.side_effect = None
             observer.pin_triangle_recent_for_entry.return_value = False
-            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT reason=DISPATCH_PIN_REFUSED",
+            ])
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
             observer.pin_wedge_recent_for_entry.return_value = True
             observer.get_pinned_wedge_recent.return_value = SimpleNamespace(end_ms=1000)
@@ -1618,6 +1894,27 @@ class ObserverTests(unittest.TestCase):
             self.assertIs(runtime._dispatch_wedge_impulse_entry(record, 7), committed)
             observer.release_wedge_entry_pin.assert_called_once_with()
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 5)
+
+    def test_boundary_commit_refusal_collects_reason_without_order_or_io(self):
+        from contextlib import nullcontext
+        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+        store = SimpleNamespace(
+            in_robot_admission_transaction=lambda: False,
+            robot_admission_transaction=nullcontext,
+            get_robot_candidate=lambda _: None,
+        )
+        def forbidden(*_args, **_kwargs):
+            self.fail("missing candidate must refuse before any other operation")
+        rejection = []
+        result = commit_triangle_impulse_entry(
+            store, candidate_id="missing", expected_revision=1,
+            expected_ready_version=1, get_pinned_receipt=forbidden,
+            get_book=forbidden, coverage_ready=forbidden, tick_size=None,
+            daily_marks=forbidden, clock_ms=forbidden, create_entry=forbidden,
+            rejection=rejection,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(rejection, ["COMMIT_CANDIDATE_OR_REVISION"])
 
     def test_wedge_uses_same_selected_recent_lease_without_triangle_authority(self):
         from copy import deepcopy

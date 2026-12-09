@@ -409,6 +409,38 @@ def test_flow_only_probe_uses_same_ws_no_book_and_no_protection_callback():
         hub.close()
 
 
+def test_native_wakeup_only_for_accepted_rolling_passive_prints():
+    ws = _WebSocket()
+    hub = MarketDataHub(_Registry(), _context, connection_factory=lambda *_a, **_k: ws)
+    wakeup = threading.Event()
+    frame = {"topic": "publicTrade.BTCUSDT", "data": [
+        {"i": "1", "s": "BTCUSDT", "T": 1000, "seq": 1,
+         "S": "Buy", "p": "100", "v": "1"}]}
+    try:
+        hub._ws = ws
+        hub.bind_native_flow_wakeup(wakeup)
+        passive = hub.subscribe_flow_only("BTCUSDT")
+        hub._dispatch(frame)
+        assert not wakeup.is_set()  # legacy passive source unchanged
+        assert hub.promote_flow_research_book(passive, rolling=True)
+        for request in tuple(ws.sent):
+            hub._dispatch({"op": "subscribe", "req_id": request["req_id"], "success": True})
+        hub._dispatch({"topic": "publicTrade.BTCUSDT", "data": [{}]})
+        assert not wakeup.is_set()  # rejected frame cannot wake
+        frame["data"][0].update(i="2", T=1001, seq=2)
+        hub._dispatch(frame)
+        assert wakeup.is_set()
+        assert hub.list_contexts() == ()
+        assert len(ws.sent) == 2  # no new subscription on wake
+        hub.unbind_native_flow_wakeup(wakeup)
+        wakeup.clear()
+        frame["data"][0].update(i="3", T=1002, seq=3)
+        hub._dispatch(frame)
+        assert not wakeup.is_set()
+    finally:
+        hub.close()
+
+
 def test_bounded_passive_pool_isolates_two_native_sources_on_same_socket():
     class Registry(_Registry):
         def get(self, symbol):

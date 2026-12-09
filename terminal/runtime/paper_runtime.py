@@ -1742,6 +1742,15 @@ class PaperRuntime:
         return self._robot_command_dispatcher(operation)
 
     def _dispatch_box_impulse_entry(self, record, ready_epoch):
+        # Log only definitive refusals, outside the serialized owner and after
+        # the existing handoff cleanup. Never retry an uncertain dispatch.
+        rejection: list[str] = []
+        result = self._dispatch_box_impulse_entry_once(record, ready_epoch, rejection)
+        if result is None:
+            LOGGER.info("ROBOT_BOX_ENTRY_REJECT reason=%s", rejection[0] if rejection else "UNKNOWN")
+        return result
+
+    def _dispatch_box_impulse_entry_once(self, record, ready_epoch, rejection):
         """Off-owner bounded handoff using the existing Robot execution port.
 
         The observer callback shares the monitor's idle guard. REST marks
@@ -1749,23 +1758,27 @@ class PaperRuntime:
         a missed entry, not a queued MARKET or a fresh grid.
         """
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        from terminal.application.ikigai_box_first_grid import _box_reject
         if (not self._box_impulse_paper_enabled or self.store.is_owned_by_current_thread()
                 or self._robot_command_dispatcher is None):
-            return None
+            return _box_reject(rejection, "DISPATCH_GATE_OR_OWNER")
         observer = self._box_impulse_observer
         if observer is None or self._box_impulse_coverage_ready is None:
-            return None
+            return _box_reject(rejection, "DISPATCH_OBSERVER_OR_COVERAGE_UNBOUND")
         receipt = observer.get_box_recent(record)
         if receipt is None:
-            return None
+            return _box_reject(rejection, "DISPATCH_RECEIPT_LOST")
         metric, flow = receipt.absorption.observation, receipt.print_transition
-        if (metric.adverse_quote_break or not metric.repeated_recovery_observed
-                or not (flow.buy_wave_accelerating if metric.direction == "LONG"
-                        else flow.sell_wave_accelerating)):
-            return None
+        if metric.adverse_quote_break:
+            return _box_reject(rejection, "DISPATCH_ADVERSE_QUOTE_BREAK")
+        if not metric.repeated_recovery_observed:
+            return _box_reject(rejection, "DISPATCH_NO_REPEATED_RECOVERY")
+        if not (flow.buy_wave_accelerating if metric.direction == "LONG"
+                else flow.sell_wave_accelerating):
+            return _box_reject(rejection, "DISPATCH_NO_DIRECTIONAL_ACCELERATION")
         deadline = receipt.end_ms + RECENT_BOX_MAX_AGE_MS
         if not observer.pin_box_recent_for_entry(record):
-            return None
+            return _box_reject(rejection, "DISPATCH_PIN_REFUSED")
         symbol = record.symbol.value
         armed = False
         dispatch_started = False
@@ -1773,25 +1786,25 @@ class PaperRuntime:
         try:
             marks = self._prepare_autopilot_daily_marks()
             if observer.get_pinned_box_recent(record) is None:
-                return None
+                return _box_reject(rejection, "DISPATCH_PIN_AFTER_MARKS_LOST")
             if not self._arm_robot_entry_coverage(symbol):
-                return None
+                return _box_reject(rejection, "DISPATCH_ARM_REFUSED")
             armed = True
             # A new full book is not immediately READY. Wait only within the
             # original certificate lifetime, off the serialized owner.
             while int(time.time() * 1000) <= deadline:
                 if observer.get_pinned_box_recent(record) is None:
-                    return None
+                    return _box_reject(rejection, "DISPATCH_PIN_AFTER_ARM_LOST")
                 if self._box_impulse_coverage_ready(symbol) is True:
                     book = self._streamed_book(record.symbol)
                     if book is not None and book.health is BookHealth.READY:
                         break
                 time.sleep(0.02)
             else:
-                return None
+                return _box_reject(rejection, "DISPATCH_COVERAGE_DEADLINE")
             dispatch_started = True
             result = self._dispatch_robot_command(lambda owner: owner._robot_commit_box_impulse_entry(
-                record, ready_epoch, marks,
+                record, ready_epoch, marks, rejection=rejection,
             ))
             dispatch_started = False  # definitive result, not an ambiguous owner failure
             return result
@@ -1803,17 +1816,17 @@ class PaperRuntime:
             # If dispatch raised, never retire a potentially committed arm.
             # The existing expiry fence and orphan-arm proof handle recovery.
 
-    def _robot_commit_box_impulse_entry(self, record, ready_epoch, marks):
+    def _robot_commit_box_impulse_entry(self, record, ready_epoch, marks, *, rejection=None):
         """Serialized PAPER owner only, no network requests or coverage mutation."""
-        from terminal.application.ikigai_box_first_grid import commit_box_impulse_entry
+        from terminal.application.ikigai_box_first_grid import commit_box_impulse_entry, _box_reject
         if (not self._box_impulse_paper_enabled or self._box_impulse_observer is None
                 or self._box_impulse_coverage_ready is None
                 or self._shadow_protection_health() is not True):
-            return None
+            return _box_reject(rejection, "OWNER_GATE_OR_PROTECTION")
         instrument = self._instrument_provider(record.symbol.value)
         if (instrument.symbol != record.symbol.value or instrument.category is not Category.LINEAR
                 or instrument.status != "Trading"):
-            return None
+            return _box_reject(rejection, "OWNER_INSTRUMENT_UNPROVEN")
 
         def coverage_ready(symbol):
             return (self._box_impulse_coverage_ready(symbol) is True
@@ -1826,7 +1839,7 @@ class PaperRuntime:
             get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
             instrument=instrument, coverage_ready=coverage_ready,
             daily_marks=lambda: marks, clock_ms=lambda: int(time.time() * 1000),
-            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS, rejection=rejection,
         )
 
     def _dispatch_triangle_impulse_entry(self, record, ready_epoch):
@@ -1842,14 +1855,27 @@ class PaperRuntime:
         return self._dispatch_boundary_impulse_entry(record, ready_epoch, wedge=False, mirror=True)
 
     def _dispatch_boundary_impulse_entry(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False):
+        """Report a definitive refusal only after the existing cleanup."""
+        rejection: list[str] = []
+        result = self._dispatch_boundary_impulse_entry_once(
+            record, ready_epoch, wedge=wedge, l_shape=l_shape, mirror=mirror,
+            rejection=rejection,
+        )
+        if result is None:
+            LOGGER.info("ROBOT_BOUNDARY_ENTRY_REJECT reason=%s",
+                        rejection[0] if rejection else "OWNER_RESULT_NONE")
+        return result
+
+    def _dispatch_boundary_impulse_entry_once(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False, rejection):
         """Same bounded off-owner promotion, marks and serialized entry as Box."""
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+        from terminal.application.ikigai_box_first_grid import _box_reject
         observer = self._triangle_impulse_observer
         if (observer is None or self._box_impulse_coverage_ready is None
                 or self.store.is_owned_by_current_thread()
                 or self._robot_command_dispatcher is None
                 or record.trading_account_id != self._paper_account_id):
-            return None
+            return _box_reject(rejection, "DISPATCH_GATE_OR_OWNER")
         pin = (observer.pin_mirror_recent_for_entry if mirror else observer.pin_l_shape_recent_for_entry if l_shape else
                observer.pin_wedge_recent_for_entry if wedge else observer.pin_triangle_recent_for_entry)
         get_receipt = (observer.get_pinned_mirror_recent if mirror else observer.get_pinned_l_shape_recent if l_shape else
@@ -1857,32 +1883,32 @@ class PaperRuntime:
         release_pin = (observer.release_mirror_entry_pin if mirror else observer.release_l_shape_entry_pin if l_shape else
                        observer.release_wedge_entry_pin if wedge else observer.release_triangle_entry_pin)
         if not pin(record):
-            return None
+            return _box_reject(rejection, "DISPATCH_PIN_REFUSED")
         symbol = record.symbol.value
         armed = dispatch_started = False
         result = None
         try:
             receipt = get_receipt(record)
             if receipt is None:
-                return None
+                return _box_reject(rejection, "DISPATCH_RECEIPT_LOST")
             deadline = receipt.end_ms + RECENT_BOX_MAX_AGE_MS
             marks = self._prepare_autopilot_daily_marks()
             instrument = self._instrument_provider(symbol)
             if get_receipt(record) is None:
-                return None
+                return _box_reject(rejection, "DISPATCH_PIN_AFTER_MARKS_LOST")
             if not self._arm_robot_entry_coverage(symbol):
-                return None
+                return _box_reject(rejection, "DISPATCH_ARM_REFUSED")
             armed = True
             while int(time.time() * 1000) <= deadline:
                 if get_receipt(record) is None:
-                    return None
+                    return _box_reject(rejection, "DISPATCH_PIN_AFTER_ARM_LOST")
                 if self._box_impulse_coverage_ready(symbol) is True:
                     book = self._streamed_book(record.symbol)
                     if book is not None and book.health is BookHealth.READY:
                         break
                 time.sleep(0.02)
             else:
-                return None
+                return _box_reject(rejection, "DISPATCH_COVERAGE_DEADLINE")
             prepared = None
             if mirror:
                 # The established MIRROR campaign replay may read candles;
@@ -1896,20 +1922,21 @@ class PaperRuntime:
                         max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS)
                     prepared = self._robot_breakout_monitor.prepare_mirror_impulse_campaign(record, quote)
                 except RobotEntryLimitError:
-                    return None
+                    return _box_reject(rejection, "DISPATCH_MIRROR_QUOTE_REFUSED")
                 if prepared is None or get_receipt(record) != current_receipt or int(time.time() * 1000) > deadline:
-                    return None
+                    return _box_reject(rejection, "DISPATCH_MIRROR_CAMPAIGN_OR_SOURCE")
             dispatch_started = True
             if mirror:
                 result = self._dispatch_robot_command(
                     lambda owner: owner._robot_commit_mirror_impulse_entry(
-                        record, ready_epoch, marks, instrument, prepared_campaign=prepared))
+                        record, ready_epoch, marks, instrument, prepared_campaign=prepared,
+                        rejection=rejection))
             else:
                 result = self._dispatch_robot_command(
                     lambda owner: (owner._robot_commit_l_shape_impulse_entry if l_shape else
                                    owner._robot_commit_wedge_impulse_entry if wedge
                                    else owner._robot_commit_triangle_impulse_entry)(
-                        record, ready_epoch, marks, instrument))
+                        record, ready_epoch, marks, instrument, rejection=rejection))
             dispatch_started = False
             return result
         finally:
@@ -1920,22 +1947,22 @@ class PaperRuntime:
             # Keep committed/uncertain ownership and its original deadline.
             # Coverage resync adopts the durable order or retires an orphan arm.
 
-    def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument):
-        return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=False)
+    def _robot_commit_triangle_impulse_entry(self, record, ready_epoch, marks, instrument, *, rejection=None):
+        return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=False, rejection=rejection)
 
-    def _robot_commit_wedge_impulse_entry(self, record, ready_epoch, marks, instrument):
-        return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=True)
+    def _robot_commit_wedge_impulse_entry(self, record, ready_epoch, marks, instrument, *, rejection=None):
+        return self._robot_commit_boundary_impulse_entry(record, ready_epoch, marks, instrument, wedge=True, rejection=rejection)
 
-    def _robot_commit_l_shape_impulse_entry(self, record, ready_epoch, marks, instrument):
+    def _robot_commit_l_shape_impulse_entry(self, record, ready_epoch, marks, instrument, *, rejection=None):
         return self._robot_commit_boundary_impulse_entry(
-            record, ready_epoch, marks, instrument, wedge=False, l_shape=True)
+            record, ready_epoch, marks, instrument, wedge=False, l_shape=True, rejection=rejection)
 
-    def _robot_commit_mirror_impulse_entry(self, record, ready_epoch, marks, instrument, *, prepared_campaign):
+    def _robot_commit_mirror_impulse_entry(self, record, ready_epoch, marks, instrument, *, prepared_campaign, rejection=None):
         return self._robot_commit_boundary_impulse_entry(
             record, ready_epoch, marks, instrument, wedge=False, mirror=True,
-            prepared_campaign=prepared_campaign)
+            prepared_campaign=prepared_campaign, rejection=rejection)
 
-    def _robot_commit_boundary_impulse_entry(self, record, ready_epoch, marks, instrument, *, wedge, l_shape=False, mirror=False, prepared_campaign=None):
+    def _robot_commit_boundary_impulse_entry(self, record, ready_epoch, marks, instrument, *, wedge, l_shape=False, mirror=False, prepared_campaign=None, rejection=None):
         """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
 
         Instrument and marks must already be prepared off-owner. No REST,
@@ -1946,13 +1973,15 @@ class PaperRuntime:
             commit_mirror_impulse_entry,
         )
 
+        from terminal.application.ikigai_box_first_grid import _box_reject
+
         observer = getattr(self, "_triangle_impulse_observer", None)
         coverage = self._box_impulse_coverage_ready
         if (self._account_id != self._paper_account_id or observer is None
                 or coverage is None or self._shadow_protection_health() is not True
                 or instrument.symbol != record.symbol.value
                 or instrument.category is not Category.LINEAR or instrument.status != "Trading"):
-            return None
+            return _box_reject(rejection, "OWNER_GATE_OR_INSTRUMENT")
         context = PaperCommandContextProvider(
             store=self.store, account_id=self._paper_account_id, instrument=instrument,
         )
@@ -1971,7 +2000,7 @@ class PaperRuntime:
             clock_ms=lambda: int(time.time() * 1000),
             create_entry=lambda request: self._create_limit(
                 request, context, robot_entry=True, admission_transaction=True),
-            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS,
+            max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS, rejection=rejection,
             **({"prepared_campaign": prepared_campaign} if mirror else {}),
         )
 

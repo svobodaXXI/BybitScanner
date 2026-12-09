@@ -1347,9 +1347,21 @@ def deploy_staged_editor_only(
                         )):
                     return "BLOCKED: prior_installed_transaction_unproven; no STOP"
                 identity = _durable_editor_freeze(root, env_file)
-                if not _editor_runtime_ready(current, identity):
+                if _editor_runtime_ready(current, identity):
+                    _complete_stop_intent(journal_root, current, uid=trusted_uid)
+                elif allow_degraded_telegram and _editor_core_frozen(
+                        current, identity, root=root, env_file=env_file):
+                    # An ordinary installed release may have outlived its
+                    # bounded initial health wait. Re-prove exact installed
+                    # identity, frozen ownership and the same-DB local 503,
+                    # then seal the existing confirmed STOP transaction.
+                    # Never synthesize editor-ready or replay its STOP.
+                    if (verify_release(root, manifest_path) != current
+                            or not _ordinary_core_frozen_receipt(
+                                journal_root, current, uid=trusted_uid, record=True)):
+                        return "BLOCKED: prior_installed_core_frozen_receipt_unproven; no STOP"
+                else:
                     return "BLOCKED: prior_installed_EDITOR_ONLY_not_ready; no STOP"
-                _complete_stop_intent(journal_root, current, uid=trusted_uid)
 
         if current == target:
             # Already-ready installations must be idempotent (and may have
@@ -2706,20 +2718,23 @@ def _start_active_stopped_paper(
                             and _telegram_degraded_owner(root, identity)))):
             return "BLOCKED: active_stopped_PAPER_ownership_or_editor_unproven; no_mutation"
 
-        protection = get("/api/robot/protection-health")
-        ingress = protection.get("ingress")
-        recent = protection.get("ingress_recent")
-        if (protection.get("healthy") is not True
-                or protection.get("unhealthy_symbols") != {}
-                or protection.get("covered_symbols") not in ([], ())
-                or protection.get("armed_symbols") not in ([], ())
-                or protection.get("coverage_roles") != {}
-                or not isinstance(ingress, dict)
-                or type(ingress.get("current_pending")) is not int
-                or ingress["current_pending"] != 0
-                or not isinstance(recent, dict)
-                or type(recent.get("current_pending")) is not int
-                or recent["current_pending"] != 0):
+        def protection_quiescent() -> bool:
+            protection = get("/api/robot/protection-health")
+            ingress = protection.get("ingress")
+            recent = protection.get("ingress_recent")
+            return (protection.get("healthy") is True
+                    and protection.get("unhealthy_symbols") == {}
+                    and protection.get("covered_symbols") in ([], ())
+                    and protection.get("armed_symbols") in ([], ())
+                    and protection.get("coverage_roles") == {}
+                    and isinstance(ingress, dict)
+                    and type(ingress.get("current_pending")) is int
+                    and ingress["current_pending"] == 0
+                    and isinstance(recent, dict)
+                    and type(recent.get("current_pending")) is int
+                    and recent["current_pending"] == 0)
+
+        if not protection_quiescent():
             return "BLOCKED: active_stopped_PAPER_protection_or_ingress_unproven; no_mutation"
         if (not backend_same() or not _paper_start_quiescent(root, env_file)
                 or _active_required_flat_proof(db) != expected_state):
@@ -2752,32 +2767,78 @@ def _start_active_stopped_paper(
         _sync_directory(TRANSACTIONS)
 
         def post_intent(intent: str) -> dict | None:
-            try:
-                reply = http_post_json(
-                    "http://127.0.0.1:8765/api/runtime/intent",
-                    {"intent": intent}, 30,
-                )
-                body = reply.json()
-                return body if (reply.status == 200
-                                and isinstance(body, dict)
-                                and body.get("ok") is True) else None
-            except Exception:
-                return None
+            reply = http_post_json(
+                "http://127.0.0.1:8765/api/runtime/intent",
+                {"intent": intent}, 30,
+            )
+            body = reply.json()
+            return body if (reply.status == 200
+                            and isinstance(body, dict)
+                            and body.get("ok") is True) else None
+
+        def robot_commit_observed() -> bool:
+            # Only the already-fenced ROBOT call may use this read-only
+            # continuation, and only on a missing transport response.
+            # A returned refusal never qualifies. No ROBOT call is replayed.
+            if (not backend_same()
+                    or not _paper_start_quiescent(root, env_file)
+                    or _active_required_flat_proof(db) != ("ROBOT_RUNNING", "READY", None)
+                    or get("/api/scanner/status").get("mode") != "SCANNER_STOPPED"
+                    or get("/api/robot/autopilot").get("mode") != "OFF"
+                    or not protection_quiescent()):
+                return False
+            with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
+                conn.execute("PRAGMA query_only=ON")
+                observed = conn.execute(
+                    "SELECT mode, recovery_status, reason, version, updated_at_ms "
+                    "FROM robot_runtime_state WHERE trading_account_id='paper'"
+                ).fetchall()
+            if (len(observed) != 1
+                    or tuple(observed[0][:3]) != ("ROBOT_RUNNING", "READY", None)
+                    or type(observed[0][3]) is not int or observed[0][3] <= rows[0][3]
+                    or type(observed[0][4]) is not int or observed[0][4] < rows[0][4]):
+                return False
+            h = get("/api/health")
+            return (h.get("process_instance_id") == instance
+                    and h.get("build_sha") == target
+                    and h.get("database_identity") == identity
+                    and h.get("component") == "paper_backend"
+                    and h.get("paper_live_safe") is True and h.get("mode") == "paper"
+                    and h.get("robot_admission_ready") is True
+                    and h.get("scanner_acceptance_ready") is True
+                    and (_editor_telegram_ready(identity) or (
+                        allow_degraded_telegram
+                        and _ordinary_core_frozen_receipt(TRANSACTIONS, target, uid=trusted_uid)
+                        and _telegram_degraded_owner(root, identity))))
 
         if (not backend_same()
                 or (allow_degraded_telegram and not (
                     _editor_telegram_ready(identity) or _telegram_degraded_owner(root, identity)))):
             return "BLOCKED: active_stopped_PAPER_backend_changed_before_Robot; no_replay"
-        robot = post_intent("ROBOT")
-        if (robot is None or robot.get("intent") != "ROBOT"
-                or robot.get("final", {}).get("robot") != "READY"
-                or robot.get("final", {}).get("protection") != "HEALTHY"):
+        try:
+            robot = post_intent("ROBOT")
+        except OSError:
+            # Transport loss is not evidence that the mutation failed.
+            # Require the exact new durable state and live safety proof.
+            if not robot_commit_observed():
+                return "BLOCKED: active_stopped_PAPER_Robot_READY_unproven; no_replay"
+        except Exception:
             return "BLOCKED: active_stopped_PAPER_Robot_READY_unproven; no_replay"
+        else:
+            if (robot is None or robot.get("intent") != "ROBOT"
+                    or not isinstance(robot.get("final"), dict)
+                    or robot["final"].get("robot") != "READY"
+                    or robot["final"].get("protection") != "HEALTHY"):
+                return "BLOCKED: active_stopped_PAPER_Robot_READY_unproven; no_replay"
         if not backend_same():
             return "BLOCKED: active_stopped_PAPER_backend_changed_before_Scanner; no_replay"
-        scanner = post_intent("SCANNER")
+        try:
+            scanner = post_intent("SCANNER")
+        except Exception:
+            scanner = None
         if (scanner is None or scanner.get("intent") != "SCANNER"
-                or scanner.get("final", {}).get("scanner") != "RUNNING"):
+                or not isinstance(scanner.get("final"), dict)
+                or scanner["final"].get("scanner") != "RUNNING"):
             return "BLOCKED: active_stopped_PAPER_Scanner_RUNNING_unproven; no_replay"
         if not backend_same():
             return "BLOCKED: active_stopped_PAPER_backend_changed_before_AUTO; no_replay"

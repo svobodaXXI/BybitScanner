@@ -411,6 +411,86 @@ class L200WindowTests(unittest.TestCase):
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
 
+    def test_native_recent_window_reports_first_rejection_without_changing_result(self):
+        record, snapshot, cursor, _, window, now = self.recent_fixture()
+        reasons = []
+        def check(source, decision, expected, reason=None):
+            reasons.clear()
+            self.assertEqual(recent_box_window(record, source, cursor, decision_ms=decision,
+                                               on_failure=reasons.append), expected)
+            self.assertEqual(recent_box_window(record, source, cursor, decision_ms=decision),
+                             expected)
+            self.assertEqual(reasons, [] if reason is None else [reason])
+        check(snapshot, now, window)
+        tape = snapshot["tape"]
+        def with_prints(prints):
+            return {**snapshot, "tape": {**tape, "prints": prints}}
+        prints = tape["prints"]
+        check(with_prints(()), now, None, "window_empty_tape")
+        check(with_prints(prints[1:]), now, None, "window_print_bracket")
+        check(with_prints((prints[0], prints[1], prints[-1])), now, None,
+              "window_print_halves")
+        check(snapshot, now + 6000, None, "window_stale")
+        cursor.states.clear()
+        check(snapshot, now, None, "window_book_end_missing")
+
+    def late_baseline_fixture(self, *, preceding=True):
+        record, snapshot, _, recent, window, now = self.recent_fixture()
+        received, first = snapshot["book_frames"][0]
+        delayed = received + 2
+        if preceding:
+            # One genuine earlier snapshot, then a late (but valid) unchanged
+            # update immediately before the nominal start. Native IDs stay
+            # contiguous and neither price nor print facts are modified.
+            initial = (received - 199, {
+                **first, "cts": first["cts"] - 199, "ts": first["ts"] - 199,
+                "data": {**first["data"], "u": first["data"]["u"] - 1,
+                         "seq": first["data"]["seq"] - 1},
+            })
+            late = (delayed, {**first, "type": "delta",
+                              "data": {**first["data"], "b": [], "a": []}})
+            frames = (initial, late, *snapshot["book_frames"][1:])
+        else:
+            frames = ((delayed, first), *snapshot["book_frames"][1:])
+        snapshot = {**snapshot, "book_frames": frames}
+        cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+        self.assertTrue(cursor.advance(frames, decision=now))
+        return record, snapshot, cursor, recent, window, now
+
+    def test_recent_window_recovers_late_baseline_with_one_earlier_native_cut(self):
+        record, snapshot, cursor, recent, nominal, now = self.late_baseline_fixture()
+        start, end = nominal
+        self.assertEqual(cursor.window(start=start, end=end, decision=now)[0],
+                         "BASELINE_NOT_AVAILABLE")
+        expected = (start - 1, end - 1)
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now),
+                         expected)
+        joined = join_box_recent_prints(record, snapshot, cursor, recent,
+                                        window=expected, decision_ms=now)
+        self.assertIsNotNone(joined)
+        self.assertEqual(joined.matched_prints, 3)
+        self.assertEqual((joined.start_ms, joined.end_ms), expected)
+        self.assertTrue(joined.absorption.observation.repeated_recovery_observed)
+        self.assertTrue(joined.print_transition.buy_wave_accelerating)
+        self.assertFalse(joined.trading_authorized)
+        # No retry of a different window after independent evidence fails.
+        self.assertIsNone(join_box_recent_prints(
+            record, snapshot, cursor, recent, window=nominal, decision_ms=now))
+
+    def test_recent_window_cannot_recover_absent_baseline_or_expired_earlier_cut(self):
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture(preceding=False)
+        self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
+        self.assertIsNone(recent_box_window(
+            record, snapshot, cursor, decision_ms=nominal[1] + 5000))
+        # The earlier cut still requires strict print bracketing.
+        tape = snapshot["tape"]
+        pre, *rest = tape["prints"]
+        stamp = nominal[0] - 1
+        shifted = replace(pre, timestamp_ms=stamp, received_at_ms=stamp)
+        unbracketed = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
+        self.assertIsNone(recent_box_window(record, unbracketed, cursor, decision_ms=now))
+
     def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
         from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 
@@ -1082,6 +1162,16 @@ class L200WindowTests(unittest.TestCase):
         self.assertIsNone(plan(candidate=replace(record, robot_state={
             **record.robot_state, "execution": {"entry_mode": "BOX_CATCHUP"},
         })))
+        rejection = []
+        self.assertIsNone(plan(quote=replace(book, health=BookHealth.STALE), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_BOOK_UNREADY"])
+        rejection.clear()
+        self.assertIsNone(plan(quote=replace(book, asks=(
+            replace(book.asks[0], price=Price(D("94.01"))),)), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_PRICE_OUTSIDE_GRID"])
+        rejection.clear()
+        self.assertIsNotNone(plan(rejection=rejection))
+        self.assertEqual(rejection, [])
         self.assertIsNone(plan(evidence=replace(receipt, print_transition=replace(
             receipt.print_transition, buy_wave_accelerating=False))))
         self.assertIsNone(plan(evidence=replace(receipt, absorption=replace(
@@ -1215,15 +1305,19 @@ class L200WindowTests(unittest.TestCase):
         from terminal.persistence.sqlite_store import PersistenceError
         store, record, source, facts, args = self.atomic_impulse_fixture()
         with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            rejection = []
             self.assertIsNone(commit_box_impulse_entry(
-                store, **(args | {"coverage_ready": lambda _: False})))
+                store, **(args | {"coverage_ready": lambda _: False}), rejection=rejection))
+            self.assertEqual(rejection, ["COMMIT_COVERAGE_UNREADY"])
+            rejection.clear()
             self.assertIsNone(commit_box_impulse_entry(
                 store, **(args | {"expected_ready_version": args["expected_ready_version"] + 1})))
             facts.committed_worst_case_usdt = (D("49"),)
             self.assertIsNone(commit_box_impulse_entry(store, **args))
             facts.committed_worst_case_usdt = ()
             self.assertIsNone(commit_box_impulse_entry(
-                store, **(args | {"get_receipt": lambda _: None})))
+                store, **(args | {"get_receipt": lambda _: None}), rejection=rejection))
+            self.assertEqual(rejection, ["INTENT_RECEIPT_MISSING"])
             with patch.object(store, "save_robot_candidate_state",
                               side_effect=PersistenceError("injected final state failure")):
                 with self.assertRaises(PersistenceError):
@@ -1305,8 +1399,8 @@ class L200WindowTests(unittest.TestCase):
             _shadow_protection_health=lambda: True, _instrument_provider=lambda _: instrument,
             _streamed_book=lambda _: book,
         )
-        owner._robot_commit_box_impulse_entry = lambda *a: (
-            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a))
+        owner._robot_commit_box_impulse_entry = lambda *a, **kw: (
+            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a, **kw))
         off_owner = SimpleNamespace(
             store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
             _box_impulse_paper_enabled=True, _robot_command_dispatcher=lambda _: None,
@@ -1317,6 +1411,8 @@ class L200WindowTests(unittest.TestCase):
             _streamed_book=lambda _: book,
             _dispatch_robot_command=lambda call: call(owner),
         )
+        off_owner._dispatch_box_impulse_entry_once = lambda *a: (
+            PaperRuntime._dispatch_box_impulse_entry_once(off_owner, *a))
         step = lambda candidate, epoch: PaperRuntime._dispatch_box_impulse_entry(
             off_owner, candidate, epoch)
         monitor = SimpleNamespace(
@@ -1333,8 +1429,30 @@ class L200WindowTests(unittest.TestCase):
             with monitor._tick_lock:
                 self.assertFalse(notify())
             self.assertEqual(effects, [])
+            for adverse, recovered, accelerating, reason in (
+                (True, False, False, "DISPATCH_ADVERSE_QUOTE_BREAK"),
+                (False, False, True, "DISPATCH_NO_REPEATED_RECOVERY"),
+                (False, True, False, "DISPATCH_NO_DIRECTIONAL_ACCELERATION"),
+            ):
+                metric = SimpleNamespace(direction="LONG", adverse_quote_break=adverse,
+                                         repeated_recovery_observed=recovered)
+                bad = SimpleNamespace(absorption=SimpleNamespace(observation=metric),
+                                      print_transition=SimpleNamespace(buy_wave_accelerating=accelerating))
+                observer.get_box_recent = lambda _: bad
+                with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                    self.assertFalse(notify())
+                self.assertEqual(logs.output, [
+                    "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=" + reason,
+                ])
+                self.assertEqual(effects, [])
+                self.assertFalse(pin[0])
+            observer.get_box_recent = lambda _: receipt
             owner._box_impulse_paper_enabled = False
-            self.assertFalse(notify())
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertFalse(notify())
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=OWNER_GATE_OR_PROTECTION",
+            ])
             self.assertEqual(effects, ["arm", "owner", "release"])
             self.assertFalse(pin[0])
             self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())

@@ -5919,6 +5919,19 @@ class SQLiteStore:
         stamp_ok = (type(stamp) is int and reserved_at_ms <= stamp <= candidate.updated_at_ms)
         two_fields = {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
 
+        # Admission catch-up marks a replay-discovered retest before any
+        # submission. Frozen recovery preserves that marker when retiring
+        # a proven never-traded Wedge. All symbol-ledger vetoes still apply.
+        if (pattern in ("Falling Wedge", "Rising Wedge")
+                and phase == "RETEST_DETECTED" and stamp_ok
+                and keys == two_fields | {"entry_mode"}
+                and execution["entry_mode"] == "LATE_ADMISSION_MARKET"
+                and reason in (
+                    "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                    "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                )):
+            return True
+
         # The old L-shape retest monitor also handled standalone MIRROR.
         # This does not enable that strategy; it only reads terminal history.
         if (pattern in ("L-shape", "MIRROR") and phase == "RETEST_DETECTED"
@@ -5977,6 +5990,37 @@ class SQLiteStore:
             # and terminal CAS timestamp after proving never-started flat.
             never_started = (keys == {"stopped_without_entry_reason"}
                              and reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT")
+            # Historical reconciliation preserved the monitor's diagnostic-only
+            # execution fields when it retired a never-started Box. Recognize
+            # the exact observed failure receipt, not arbitrary intent fields.
+            # The caller still proves the entire symbol journal and ownership.
+            if (reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT"
+                    and keys == {"stopped_without_entry_reason", "mirror",
+                                 "attempt_count", "last_attempt_at_ms",
+                                 "last_execution_error", "paper_candidate_error"}):
+                mirror = execution["mirror"]
+                failure = execution["paper_candidate_error"]
+                last_attempt = execution["last_attempt_at_ms"]
+                attempts = execution["attempt_count"]
+                error = "Box ownership requires reconciled FLAT position and journal"
+                never_started = (
+                    isinstance(mirror, dict)
+                    and set(mirror) == {"strategy_id", "decision", "reason", "decided_at_ms"}
+                    and mirror["strategy_id"] == "MIRROR_RETEST"
+                    and mirror["decision"] == "NOT_ATTACHED"
+                    and mirror["reason"] == "no_active_campaign"
+                    and type(mirror["decided_at_ms"]) is int
+                    and type(last_attempt) is int
+                    and reserved_at_ms <= mirror["decided_at_ms"] <= last_attempt
+                        <= candidate.updated_at_ms
+                    and execution["last_execution_error"] == error
+                    and isinstance(failure, dict)
+                    and set(failure) == {"fingerprint", "consecutive"}
+                    and failure["fingerprint"] == "PersistenceError:" + error
+                    and type(attempts) is int
+                    and type(failure["consecutive"]) is int
+                    and 0 < failure["consecutive"] <= attempts
+                )
             if native_stop or never_started:
                 source_id = candidate.signal_snapshot.get("source_box_candidate_id")
                 if not isinstance(source_id, str) or state.get("source_box_candidate_id") != source_id:

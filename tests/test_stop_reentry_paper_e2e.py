@@ -985,6 +985,17 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
     ("box", "BOX_ENTRY_READY", "ROBOT_STOPPED before Box impulse entry", "intent"),
     ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "valid"),
     ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "foreign_source"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_valid"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_bad_clock"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_wrong_error"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_bad_count"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_attached"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_intent"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_foreign_source"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_active_limit"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_cancelled_limit"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_revision"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_stale_confirmation"),
     ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "valid"),
     ("mirror", "RETEST_DETECTED", "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY", "valid"),
     ("mirror", "RETEST_DETECTED", "L_SHAPE_STOP_REACHED_BEFORE_ENTRY", "valid"),
@@ -996,6 +1007,18 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
     ("wedge", "WAITING_RETEST", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "valid"),
     ("wedge", "WAITING_BREAKOUT", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "valid"),
     ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "valid"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_valid"),
+    ("wedge", "RETEST_DETECTED", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "late_valid"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_intent"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_wrong_mode"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_bad_receipt_time"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_cancelled_limit"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_active_limit"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_stale_confirmation"),
+    ("wedge", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_revision"),
+    ("wedge", "WAITING_RETEST", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_wrong_phase"),
+    ("lshape", "RETEST_DETECTED", "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)", "late_wrong_pattern"),
+    ("wedge", "RETEST_DETECTED", "UNKNOWN", "late_unknown_reason"),
     ("wedge", "RETEST_DETECTED", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "intent"),
     ("wedge", "WAITING_RETEST", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "cancelled_limit"),
     ("wedge", "WAITING_RETEST", "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)", "bad_receipt_time"),
@@ -1070,6 +1093,10 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
             "stopped_without_entry_at_ms": retired_ms,
             "stopped_without_entry_reason": reason,
         }
+        if case.startswith("late_"):
+            execution["entry_mode"] = (
+                "UNKNOWN" if case == "late_wrong_mode" else "LATE_ADMISSION_MARKET"
+            )
         if reason == "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid":
             execution["mirror"] = {
                 "strategy_id": "MIRROR_RETEST",
@@ -1092,37 +1119,62 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
                 execution["entry_rr_filter"]["order_id"] = "unknown"
         if reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT":
             del execution["stopped_without_entry_at_ms"]
+        if case.startswith("diagnostic_"):
+            error = "Box ownership requires reconciled FLAT position and journal"
+            execution.update({
+                "attempt_count": 413,
+                "last_attempt_at_ms": retired_ms + 1 if case == "diagnostic_bad_clock" else retired_ms - 1,
+                "last_execution_error": "unknown" if case == "diagnostic_wrong_error" else error,
+                "paper_candidate_error": {
+                    "consecutive": 414 if case == "diagnostic_bad_count" else 413,
+                    "fingerprint": "PersistenceError:" + error,
+                },
+                "mirror": {
+                    "strategy_id": "MIRROR_RETEST",
+                    "decision": "ATTACHED" if case == "diagnostic_attached" else "NOT_ATTACHED",
+                    "reason": "no_active_campaign",
+                    "decided_at_ms": reserved_ms + 1,
+                },
+            })
+            if case == "diagnostic_intent":
+                execution["limit_order_id"] = "unresolved-intent"
         state = {**(first.robot_state or {}), "phase": phase, "execution": execution}
-        if case == "foreign_source":
+        if case in ("foreign_source", "diagnostic_foreign_source"):
             state["source_box_candidate_id"] = "foreign"
         if reason == "MIRROR_FIRST_RETEST_BEFORE_FILL" and case != "missing_retest":
             state["mirror_first_retest_event_ms"] = (
                 retired_ms + 1 if case == "future_retest" else retired_ms - 1
             )
-        if case == "bad_receipt_time":
+        if case in ("bad_receipt_time", "late_bad_receipt_time"):
             execution["stopped_without_entry_at_ms"] = reserved_ms - 1
-        if case == "intent":
+        if case in ("intent", "late_intent"):
             execution["limit_order_id"] = "unresolved-intent"
         terminal = store.save_robot_candidate_state(
             first.candidate_id, status="EXPIRED" if case == "expired_status" else "INVALIDATED",
             robot_state=state, expected_revision=first.state_revision, updated_at_ms=retired_ms,
         )
-        if case in ("cancelled_limit", "active_limit"):
+        if case in ("late_revision", "diagnostic_revision"):
+            with store.robot_admission_transaction():
+                store._advance_paper_state_revision(account, symbol)
+        if case in ("cancelled_limit", "active_limit", "late_cancelled_limit", "late_active_limit",
+                    "diagnostic_active_limit", "diagnostic_cancelled_limit"):
             store.create_paper_limit(
                 client_action_id="old-create", request_fingerprint="create",
                 order_id=OrderId("old-limit"), order_link_id="old-link",
                 trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
                 price=Decimal("100"), quantity=Decimal("1"), created_at_ms=reserved_ms + 1,
             )
-            if case == "cancelled_limit":
+            if case in ("cancelled_limit", "late_cancelled_limit", "diagnostic_cancelled_limit"):
                 store.cancel_paper_limit(
                     client_action_id="old-cancel", request_fingerprint="cancel",
                     order_id=OrderId("old-limit"), trading_account_id=account,
                     updated_at_ms=retired_ms - 1,
                 )
-        snapshot = lshape(breakout_ms=1_140_000 if case == "stale_confirmation" else 1_260_000)
+        snapshot = lshape(breakout_ms=1_140_000 if case in (
+            "stale_confirmation", "late_stale_confirmation", "diagnostic_stale_confirmation"
+        ) else 1_260_000)
         with store.robot_admission_transaction():
-            if case != "valid":
+            if case not in ("valid", "late_valid", "diagnostic_valid"):
                 with pytest.raises(ReentryProposalRejected) as error:
                     automatic_reentry_proposal(
                         store, account, candidate_id="second", symbol=symbol,
