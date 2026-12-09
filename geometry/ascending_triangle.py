@@ -153,3 +153,54 @@ def build_ascending_triangle_pairs(candles, current_index, max_span, *, directio
             # Suppress only the nested starts of this episode, not a
             # later independent shelf in the same alternating swing series.
             owned_until = episode[-1]["index"]
+
+def compression_frozen_reference_target(geometry, direction):
+    """Return exact native flat level and first-wave target, or None.
+
+    Both Scanner and Robot protection can consume these frozen source terms.
+    This does not decide the trade direction, TAKE realization, risk or entry.
+    The original detector stores its height as a binary-float subtraction;
+    validate that provenance, then derive decimal economics from the two
+    original prices instead of generic pair_metrics width or rounded percent.
+    """
+    from decimal import Decimal
+    from collections.abc import Mapping
+
+    if direction not in ("LONG", "SHORT") or not isinstance(geometry, Mapping):
+        return None
+    long = direction == "LONG"
+    family = "ascending_triangle" if long else "descending_triangle"
+    flat_side = "high" if long else "low"
+    try:
+        seq = geometry["pair_metrics"]["anchor_sequence"]
+        if (geometry.get("geometry_family") != family
+                or seq.get("family") != family or seq.get("valid") is not True
+                or seq.get("first_wave_single") is not True):
+            return None
+        first, second = seq["first_wave_anchors"]
+        if (first["index"] >= second["index"]
+                or first["index"] != seq["primary_anchor"]
+                or second["index"] != seq["secondary_anchor"]
+                or {first["type"], second["type"]} != {"high", "low"}):
+            return None
+        flat, opposite = (first, second) if first["type"] == flat_side else (second, first)
+        level = Decimal(str(seq["resistance" if long else "support"]))
+        flat_price = Decimal(str(flat["price"]))
+        other_price = Decimal(str(opposite["price"]))
+        line = geometry["upper_line" if long else "lower_line"]
+        if (not all(x.is_finite() and x > 0 for x in (level, flat_price, other_price))
+                or Decimal(str(line["slope"])) != 0
+                or Decimal(str(line["intercept"])) != level
+                or flat_price != level
+                or flat["index"] != line["anchor_index"]
+                or not (other_price < level if long else other_price > level)):
+            return None
+        if float(seq["first_wave_height"]) != abs(float(flat_price) - float(other_price)):
+            return None
+        target = level + (level - other_price)
+        if target <= 0 or not all(isfinite(float(x)) for x in (level, target)):
+            return None
+        return level, target
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+

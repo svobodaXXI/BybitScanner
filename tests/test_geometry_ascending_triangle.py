@@ -89,6 +89,55 @@ class AscendingTriangleTest(unittest.TestCase):
         self.assertEqual(result["potential"]["percent"], round(20.2/110.1*100, 2))
         self.assertIsNone(calculate_potential_move("Ascending Triangle", {"pair_metrics": {}}))
 
+    def test_compression_frozen_target_integrity_both_directions(self):
+        from copy import deepcopy
+        from decimal import Decimal
+        import json
+        from geometry.ascending_triangle import compression_frozen_reference_target
+
+        long = _candles()
+        short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                  high=220-long.low, low=220-long.high))
+        for direction, frame, pattern, line_key, level_key in (
+            ("LONG", long, "Ascending Triangle", "upper_line", "resistance"),
+            ("SHORT", short, "Descending Triangle", "lower_line", "support"),
+        ):
+            with self.subTest(direction=direction):
+                result = analyze_ascending(frame, 205, direction=direction)
+                geometry = json.loads(json.dumps(result["geometry"],
+                                                 default=lambda value: value.item()))
+                sequence = geometry["pair_metrics"]["anchor_sequence"]
+                level = Decimal(str(sequence[level_key]))
+                first, second = sequence["first_wave_anchors"]
+                height = abs(Decimal(str(first["price"])) - Decimal(str(second["price"])))
+                target = level + height if direction == "LONG" else level - height
+                self.assertEqual(compression_frozen_reference_target(geometry, direction),
+                                 (level, target))
+                self.assertEqual(result["potential"]["geometric_target"], float(target))
+                # Generic Wedge metrics cannot override the actual flat level
+                # or first wave, even when they differ.
+                alternate = deepcopy(geometry)
+                alternate["pair_metrics"].update(reference_price=1, start_width=1)
+                self.assertEqual(compression_frozen_reference_target(alternate, direction),
+                                 (level, target))
+                self.assertEqual(calculate_potential_move(pattern, alternate),
+                                 result["potential"])
+                opposite = "SHORT" if direction == "LONG" else "LONG"
+                self.assertIsNone(compression_frozen_reference_target(geometry, opposite))
+                for key, value in (("first_wave_height", float(height)+1),
+                                   (level_key, float(level)+1),
+                                   ("first_wave_single", False)):
+                    broken = deepcopy(geometry)
+                    broken["pair_metrics"]["anchor_sequence"][key] = value
+                    self.assertIsNone(compression_frozen_reference_target(broken, direction))
+                    self.assertIsNone(calculate_potential_move(pattern, broken))
+                broken = deepcopy(geometry)
+                broken[line_key]["intercept"] += 1
+                self.assertIsNone(compression_frozen_reference_target(broken, direction))
+                broken = deepcopy(geometry)
+                broken["pair_metrics"]["anchor_sequence"]["first_wave_anchors"].reverse()
+                self.assertIsNone(compression_frozen_reference_target(broken, direction))
+
     def test_real_native_snapshot_has_horizontal_resistance(self):
         import json
         from signal_geometry_producer import build_wedge_geometry_snapshot

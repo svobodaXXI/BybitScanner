@@ -37,24 +37,18 @@ def calculate_potential_move(
     )
 
     if pattern in ("Ascending Triangle", "Descending Triangle"):
-        from math import isfinite
+        from geometry.ascending_triangle import compression_frozen_reference_target
 
         sign = 1 if pattern == "Ascending Triangle" else -1
-        family = "ascending_triangle" if sign == 1 else "descending_triangle"
+        direction = "LONG" if sign == 1 else "SHORT"
         level_key = "resistance" if sign == 1 else "support"
-        seq = pair_metrics.get("anchor_sequence") or {}
-        if seq.get("family") != family or not seq.get("valid"):
+        terms = compression_frozen_reference_target(geometry, direction)
+        if terms is None:
             return None
-        try:
-            height = float(seq["first_wave_height"])
-            level = float(seq[level_key])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return None
-        if not (isfinite(height) and isfinite(level) and height > 0 and level > 0):
-            return None
-        target = level+sign*height
-        if target <= 0:
-            return None
+        reference, geometric_target = terms
+        level = float(reference)
+        height = float(abs(geometric_target - reference))
+        target = float(geometric_target)
         percent = round(100.0 * height / level, 2)
         return dict(percent=percent, signed_percent=sign*percent,
                     direction="UP" if sign == 1 else "DOWN",
