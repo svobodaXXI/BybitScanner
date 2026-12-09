@@ -129,6 +129,64 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                     frame.loc[54:, ["open", "high", "low", "close"]] = float("nan")
                     self.assertEqual(find_head_shoulders(frame, 53, max_span=40), expected)
 
+    def test_bounded_confirmations_preserve_original_source_cutoff(self):
+        from geometry.head_shoulders import find_head_shoulders_confirmations
+
+        for direction in ("SHORT", "LONG"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, _ = synthetic(direction, slope)
+                    frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+                    columns = ["open", "high", "low", "close"]
+                    previous_time = int(frame.iloc[52]["time"])
+                    previous_ohlc = tuple(frame.iloc[52][columns])
+                    now = int(frame.iloc[54]["time"])+300000
+                    prefix = frame.iloc[:55].copy()
+
+                    def collect(data=prefix, **changes):
+                        args = dict(previous_source_time_ms=previous_time,
+                                    previous_source_ohlc=previous_ohlc,
+                                    now_ms=now, max_span=40)
+                        args.update(changes)
+                        return find_head_shoulders_confirmations(data, **args)
+
+                    original = find_head_shoulders(frame, 53, max_span=40)
+                    self.assertIsNotNone(original)
+                    self.assertIsNone(find_head_shoulders(frame, 54, max_span=40))
+                    self.assertEqual(collect(), (original,))
+                    self.assertEqual(collect(prefix.iloc[:54]), (original,))
+                    source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", original, prefix, now_ms=now)
+                    self.assertIsNotNone(source)
+                    self.assertEqual(source["scanner_source_candle_time_ms"],
+                                     int(frame.iloc[53]["time"]))
+                    self.assertEqual(source, build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", original, frame.iloc[:54],
+                        now_ms=int(frame.iloc[53]["time"])+300000))
+                    self.assertTrue(validate_head_shoulders_source(source))
+                    self.assertEqual(collect(previous_source_time_ms=int(frame.iloc[53]["time"]),
+                                             previous_source_ohlc=tuple(frame.iloc[53][columns])), ())
+                    self.assertEqual(collect(previous_source_time_ms=int(frame.iloc[54]["time"]),
+                                             previous_source_ohlc=tuple(frame.iloc[54][columns])), ())
+                    self.assertIsNone(collect(previous_source_time_ms=None))
+                    self.assertIsNone(collect(previous_source_time_ms=previous_time-200*300000))
+                    self.assertIsNone(collect(previous_source_ohlc=(1, 2, 1, 2)))
+                    self.assertIsNone(collect(now_ms=now-1))
+                    self.assertIsNone(collect(prefix.drop(index=53)))
+                    bad = prefix.copy()
+                    bad.loc[54, "low"] = float("nan")
+                    self.assertIsNone(collect(bad))
+                    shifted = prefix.iloc[2:].reset_index(drop=True)
+                    shifted_found = collect(shifted)
+                    self.assertEqual(len(shifted_found), 1)
+                    self.assertEqual(shifted_found[0]["current_index"], 51)
+                    shifted_source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", shifted_found[0], shifted, now_ms=now)
+                    self.assertEqual(source["scanner_formation_id"],
+                                     shifted_source["scanner_formation_id"])
+                    self.assertEqual(source["scanner_source_candle_time_ms"],
+                                     shifted_source["scanner_source_candle_time_ms"])
+
     def test_shared_segmentation_same_side_and_ambiguous_bar(self):
         def p(i, price, side):
             return dict(index=i, price=price, type=side)

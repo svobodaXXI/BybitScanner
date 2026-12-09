@@ -165,6 +165,54 @@ def find_head_shoulders(candles, current_index, *, max_span):
     return None
 
 
+def find_head_shoulders_confirmations(
+    candles, *, previous_source_time_ms, previous_source_ohlc, now_ms, max_span,
+):
+    """Recover confirmations on contiguous closed prefixes after a known cursor.
+
+    Return a tuple (possibly empty), or None for unproven continuity. The
+    caller owns the previous successfully processed source bar, max_span,
+    deduplication, current eligibility and delivery time. No cold-start
+    history discovery, entry replay or claim of historical availability.
+    Each result retains its own original confirmation index; later candles
+    must never be used to refit it or pretend it was published earlier.
+    """
+    columns = ["open", "high", "low", "close"]
+    if (type(previous_source_time_ms) is not int
+            or type(now_ms) is not int or type(max_span) is not int
+            or max_span <= 0 or candles is None or len(candles) == 0
+            or not set(["time", *columns]).issubset(candles.columns)
+            or not isinstance(previous_source_ohlc, (list, tuple))
+            or len(previous_source_ohlc) != 4):
+        return None
+    try:
+        times = []
+        for raw in candles["time"]:
+            timestamp = int(raw)
+            if (isinstance(raw, bool) or timestamp != raw or timestamp < 0
+                    or timestamp % 300000 or timestamp + 300000 > now_ms
+                    or (times and timestamp - times[-1] != 300000)):
+                return None
+            times.append(timestamp)
+        rows = [tuple(float(x) for x in row) for row in
+                candles[columns].itertuples(index=False, name=None)]
+        if any(not all(isfinite(x) and x > 0 for x in row)
+               or row[2] > min(row[0], row[3]) or row[1] < max(row[0], row[3])
+               for row in rows):
+            return None
+        previous = times.index(previous_source_time_ms)
+        if rows[previous] != tuple(float(x) for x in previous_source_ohlc):
+            return None
+        results = []
+        for cutoff in range(previous + 1, len(times)):
+            geometry = find_head_shoulders(candles, cutoff, max_span=max_span)
+            if geometry is not None:
+                results.append(geometry)
+        return tuple(results)
+    except (TypeError, ValueError, KeyError, ArithmeticError, IndexError, AttributeError):
+        return None
+
+
 def build_head_shoulders_snapshot(signal_id, symbol, timeframe, geometry, candles, *, now_ms):
     """Use the existing Editor snapshot schema for exact native M5 evidence.
 
