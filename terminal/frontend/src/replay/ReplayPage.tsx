@@ -11,7 +11,7 @@ import {
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visibleBoxPlanTimeline, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
@@ -761,7 +761,7 @@ export function ReplayPage() {
         details: "Уровень " + sufficient.stop_price + " · не факт итогового безубыточного выхода",
         provenance: "NO_CHANGE · partial execution_id " + sufficient.partial_execution_id,
       }] : [];
-    return orderPaperTimeline([...signalEvents, ...executions, ...stopEvents, ...sufficientEvents, ...observations, ...revisions], paperFacts);
+    return orderPaperTimeline([...visibleBoxPlanTimeline(paperFacts, paperOverlay, shown.lastTimeMs), ...signalEvents, ...executions, ...stopEvents, ...sufficientEvents, ...observations, ...revisions], paperFacts);
   }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
   const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),
