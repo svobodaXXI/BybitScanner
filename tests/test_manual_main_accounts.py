@@ -239,6 +239,50 @@ class ManualMainAccountsTests(unittest.TestCase):
             self.assertEqual(self.v.calls, 0)
             self.assertEqual(self.c.saves, [])
 
+    def test_startup_refresh_uses_only_saved_main_account(self):
+        records = (
+            StoredBybitAccount("bybit-a", "Main A", "MAINNET", "key-a", "secret-a", False),
+            StoredBybitAccount("bybit-b", "Main B", "MAINNET", "key-b", "secret-b", False),
+        )
+        self.c = FakeCredentials(records)
+        with tempfile.TemporaryDirectory() as root:
+            preferences = ModeAccountPreferenceStore(Path(root) / "terminal.preference.json")
+
+            def runtime():
+                return ManualMainAccounts(self.c, self.snap, validator=self.v,
+                                          terminal_preferences=preferences)
+
+            app = runtime()
+            self.assertIsNone(app.refresh_selected_on_startup())
+            self.assertEqual(app._reconciler.calls, [])
+            app.save_terminal_preference("bybit-b")
+            restored = runtime()
+            self.assertEqual(restored.refresh_selected_on_startup()["account_id"], "bybit-b")
+            self.assertEqual(restored._reconciler.calls, ["bybit-b"])
+            self.assertEqual(restored.terminal_preference(), "bybit-b")
+            restored.save_terminal_preference("paper")
+            paper = runtime()
+            self.assertIsNone(paper.refresh_selected_on_startup())
+            self.assertEqual(paper._reconciler.calls, [])
+            preferences.save("TERMINAL", TradingAccountId("bybit-missing"))
+            missing = runtime()
+            with self.assertRaises(LookupError):
+                missing.refresh_selected_on_startup()
+            self.assertEqual(missing._reconciler.calls, [])
+            self.assertEqual(self.c.saves, [])
+
+    def test_startup_refresh_does_not_duplicate_an_already_connected_account(self):
+        record = StoredBybitAccount("bybit-a", "Main", "MAINNET", "key", "secret", False)
+        self.c = FakeCredentials((record,))
+        with tempfile.TemporaryDirectory() as root:
+            app = ManualMainAccounts(self.c, self.snap, validator=self.v,
+                terminal_preferences=ModeAccountPreferenceStore(Path(root) / "terminal.preference.json"))
+            app.save_terminal_preference(record.id)
+            from terminal.application.trading_accounts import TradingAccountStatus
+            app._manager.update_status(TradingAccountId(record.id), TradingAccountStatus.READY)
+            self.assertIsNone(app.refresh_selected_on_startup())
+            self.assertEqual(app._reconciler.calls, [])
+
     def test_existing_credentials_are_registered_without_network_or_paper(self):
         record = StoredBybitAccount(
             "bybit-preexisting", "Main", "MAINNET", "key", "secret", True,

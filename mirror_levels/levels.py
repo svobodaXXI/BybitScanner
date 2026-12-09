@@ -266,7 +266,7 @@ def levels_from_geometry(*, symbol: str, timeframe: str, pattern: str,
     if not 0 <= decision_index < len(candle_times_ms):
         return ()
     confirmed = int(candle_times_ms[decision_index]) + step
-    wedge = pattern in ("Rising Wedge", "Falling Wedge")
+    compression = pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression")
     end_index = geometry.get("end_index") if isinstance(geometry, Mapping) else None
     out = []
     for side in (SIDE_UPPER, SIDE_LOWER):
@@ -280,8 +280,17 @@ def levels_from_geometry(*, symbol: str, timeframe: str, pattern: str,
             return ()
         if not (0 <= i1 < i2 <= decision_index):
             return ()
+        # Index-based engine geometry has an equivalent affine time ray
+        # only on a continuous candle grid from its anchor through decision.
+        # Never stretch or compress the frozen line around missing candles.
+        # Reject the entire pair, not just the affected boundary.
+        if any(
+            int(candle_times_ms[i + 1]) - int(candle_times_ms[i]) != step
+            for i in range(i1, decision_index)
+        ):
+            return ()
         provenance = {"anchor_index": i1, "second_index": i2, "decision_index": decision_index}
-        if wedge and type(end_index) is int and i2 <= end_index <= decision_index:
+        if compression and type(end_index) is int and i2 <= end_index <= decision_index:
             provenance["formation_end_open_ms"] = int(candle_times_ms[end_index])
         try:
             out.append(line_level(

@@ -178,6 +178,7 @@ def archive_source_chart(*, symbol, timeframe, pattern, text, chart_path,
             f"origin:{symbol}:{timeframe}:{formation_id}",
             symbol=symbol, timeframe=timeframe,
             pattern=pattern, text=text, image_bytes=image,
+            reuse_image_from=source_id,
         )
     # An image can be archived when source geometry is invalid or unavailable.
     # Never give Telegram an exact handle that Editor cannot reopen.
@@ -658,6 +659,7 @@ def send_signal(
             pattern=result.get("pattern", ""), text=message,
             image_bytes=archived_image, photo_response=owner_photo_response,
             geometry_snapshot=candidate_geometry,
+            reuse_image_from=(f"source-original:{source_token}" if source_token else None),
             # Keep the original Editor identity alongside the candidate copy.
             # A duplicate must reopen the same reviewed frozen source, not
             # create an independent per-candidate correction history.

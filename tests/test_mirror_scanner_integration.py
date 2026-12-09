@@ -642,7 +642,12 @@ def test_wick_sweep_owner_mirror_pristine_slope_still_allows_breakout(root, fixe
 
 
 @pytest.mark.parametrize("premature_wick", [False, True])
-def test_wedge_mirror_checks_post_end_confirmation_gap(root, fixed_levels, premature_wick):
+@pytest.mark.parametrize("pattern,side", [
+    ("Falling Wedge", "upper"), ("Triangle Compression", "upper"),
+    ("Triangle Compression", "lower"),
+])
+def test_compression_mirror_checks_post_end_confirmation_gap(
+        root, fixed_levels, premature_wick, pattern, side):
     from mirror_levels.levels import levels_from_geometry
 
     geometry = {
@@ -652,12 +657,20 @@ def test_wedge_mirror_checks_post_end_confirmation_gap(root, fixed_levels, prema
                        "slope": -0.005, "intercept": 99.0},
         "end_index": 24,
     }
+    if pattern == "Triangle Compression":
+        geometry["lower_line"]["slope"] = 0.005
+    if side == "lower":
+        upper, lower = geometry["upper_line"], geometry["lower_line"]
+        geometry["upper_line"], geometry["lower_line"] = (
+            {**lower, "slope": -lower["slope"], "intercept": 200-lower["intercept"]},
+            {**upper, "slope": -upper["slope"], "intercept": 200-upper["intercept"]},
+        )
     levels = levels_from_geometry(
-        symbol="TESTUSDT", timeframe="1", pattern="Falling Wedge",
+        symbol="TESTUSDT", timeframe="1", pattern=pattern,
         geometry=geometry, candle_times_ms=[i * M for i in range(29)],
         decision_index=27,
     )
-    level = next(lv for lv in levels if lv.side == "upper")
+    level = next(lv for lv in levels if lv.side == side)
     assert level.confirmed_at_ms == 28 * M
     assert level.provenance["formation_end_open_ms"] == 24 * M
     fixed_levels["levels"] = [level]
@@ -666,11 +679,50 @@ def test_wedge_mirror_checks_post_end_confirmation_gap(root, fixed_levels, prema
     if premature_wick:
         bars[26] = (99.5, 102.75, 99.1, 99.5)  # before confirmation, after END
     bars.append((99.5, 105.0, 99.4, 104.0))
+    if side == "lower":
+        bars = [(200-o, 200-l, 200-h, 200-c) for o,h,l,c in bars]
     summary = observe(frame(bars), root)
     record = ms.load_state("TESTUSDT", "1", root)["records"][level.level_id]
     assert record["candidate"] is (not premature_wick)
     assert summary["new_candidates"] == (0 if premature_wick else 1)
     assert record["rejection"] == ("prior_wick_breached_level" if premature_wick else None)
+
+
+@pytest.mark.parametrize("side", ["upper", "lower"])
+@pytest.mark.parametrize("contact", ["clean", "equal", "pierced", "missing"])
+def test_l_shape_mirror_checks_history_from_original_extreme(side, contact):
+    from types import SimpleNamespace
+    from mirror_levels.levels import levels_from_l_shape
+
+    formation = SimpleNamespace(
+        direction="LONG" if side == "upper" else "SHORT",
+        extreme_index=2, breakout_index=6, as_of_index=6,
+        breakout_level=100.0,
+    )
+    (level,) = levels_from_l_shape(
+        symbol="TESTUSDT", timeframe="1", formation=formation,
+        candle_times_ms=[i * M for i in range(7)],
+        known_at_breakout_open=True,
+    )
+    assert level.confirmed_at_ms == 6 * M
+    rows = [{"open_time_ms": i * M, "close_time_ms": (i + 1) * M,
+             "high": 99.0 if side == "upper" else 102.0,
+             "low": 98.0 if side == "upper" else 101.0}
+            for i in range(3, 6)]
+    if contact == "missing":
+        rows.pop(1)
+    elif contact != "clean":
+        rows[1]["high" if side == "upper" else "low"] = (
+            100.0 if contact == "equal" else
+            (101.0 if side == "upper" else 99.0)
+        )
+    expected = {
+        "clean": None,
+        "equal": "prior_wick_breached_level",
+        "pierced": "prior_wick_breached_level",
+        "missing": "prior_wick_history_unavailable",
+    }
+    assert ms._prior_wick_rejection(level, rows, 6 * M) == expected[contact]
 
 
 @pytest.mark.parametrize("pattern,selected_side", [
@@ -782,13 +834,16 @@ def test_triangle_chart_preserves_exact_pair_after_opposite_alias(selected_side,
     assert set(registry.levels) == {earlier.level_id, selected.level_id}
 
 
-def test_legacy_engine_wedge_without_end_cannot_prove_freshness():
+@pytest.mark.parametrize("pattern", ["Falling Wedge", "Triangle Compression"])
+def test_legacy_engine_compression_without_end_cannot_prove_freshness(pattern):
     level = line_level(symbol="TESTUSDT", timeframe="1",
-                       pattern="Falling Wedge", side="upper",
+                       pattern=pattern, side="upper",
                        first=(0, 103.0), second=(5 * M, 102.95),
                        confirmed_at_ms=28 * M,
                        provenance={"decision_index": 27})
-    assert ms._prior_wick_rejection(level, [], 30 * M) == "prior_wick_history_unavailable"
+    rows = [{"open_time_ms": i*M, "close_time_ms": (i+1)*M,
+             "high": 100.0, "low": 99.0} for i in (28, 29)]
+    assert ms._prior_wick_rejection(level, rows, 30 * M) == "prior_wick_history_unavailable"
 
 
 def test_level_without_parent_fresh_breakout_becomes_candidate_and_first_retest_is_terminal(root, fixed_levels):
@@ -1202,6 +1257,9 @@ def test_terminal_route_projects_mirror_levels_read_only(root, fixed_levels):
     (row,) = payload["levels"]
     assert row["candidate"] is True and row["breakout"]["direction"] == "UP"
     assert row["level_geometry_text"] == "горизонталь 101" and row["parent_patterns"] == []
+    assert row["mirror_origin_label"] == "Горизонтальный зеркальный уровень"
+    assert row["mirror_role_label"] == "Смена роли не подтверждена"
+    assert all(item["mirror_origin_label"] == "Горизонтальный зеркальный уровень" for item in everything["levels"])
     assert row["first_retest_text"].startswith("ещё не было")
     assert len(everything["levels"]) == 2
     assert ms.state_path("TESTUSDT", "1", root).read_bytes() == before
@@ -1635,3 +1693,85 @@ def test_forbidden_persisted_mirror_level_is_revoked_without_paper_or_telegram(r
     assert after["pending_notifications"] == []
     assert after["standalone_entries"][0]["handoff"] == "OFF"
     assert forbidden.level_id in ms.LevelRegistry.from_dict(after["registry"]).levels
+
+
+@pytest.mark.parametrize("source_tf", ["1", "5"])
+@pytest.mark.parametrize("case", ["stop", "target", "live", "gap", "future", "open", "other_tf"])
+def test_standalone_handoff_skips_only_proven_completed_entry(
+        root, monkeypatch, source_tf, case):
+    from types import SimpleNamespace
+    from mirror_levels.levels import LevelRegistry
+    from mirror_levels.tracker import new_record
+    import pattern_robot_integration as bridge
+
+    level = horizontal_level(
+        symbol="TESTUSDT", timeframe="5", source=SOURCE_SWING_ZONE,
+        pattern=None, side="upper", price=100.0,
+        anchor_time_ms=5*M, confirmed_at_ms=10*M,
+    )
+    registry = LevelRegistry()
+    registry.add(level)
+    record = new_record(level)
+    record.update(candidate=True, rejection=None, lifecycle=ms.LIFECYCLE_TRACKING,
+                  status=STATUS_UNTESTED)
+    record["naked_retest"]["breakout"] = {
+        "direction": "UP", "campaign_direction": "SHORT",
+        "open_time_ms": 30*M, "close_time_ms": 35*M,
+    }
+    step = int(source_tf)*M
+    first = 40*M
+    terms = {
+        "level_id": level.level_id, "level_timeframe": "5",
+        "level_source": SOURCE_SWING_ZONE, "level_pattern": None,
+        "level_side": "upper", "level_breakout_direction": "UP",
+        "level_breakout_close_ms": 35*M, "source_timeframe": source_tf,
+        "direction": "SHORT", "breakout_time_ms": first-step,
+        "reference": "110", "target": "100", "stop": "113",
+        "structural_stop": "113", "stop_kind": "formation",
+        "potential_percent": "9", "reward_risk": "3",
+        "confirmation": {"close_time_ms": first},
+    }
+    state = ms.empty_state("TESTUSDT", "5")
+    entry = {
+        "entry_id": f"{level.level_id}@{source_tf}@{first}", "terms": terms,
+        "handoff": "PENDING", "candidate_id": None,
+    }
+    state.update(registry=registry.to_dict(), records={level.level_id: record},
+                 standalone_entries=[entry],
+                 pending_notifications=[{"level_id": level.level_id, "kind": "breakout"}])
+    monkeypatch.setattr(bridge, "is_robot_executable_signal", lambda *a, **kw: True)
+    calls = []
+    def handoff(snapshot, **kwargs):
+        calls.append(snapshot)
+        return SimpleNamespace(candidate_id="existing-bridge")
+    monkeypatch.setattr(bridge, "prepare_robot_handoff", handoff)
+    row = {
+        "closed": case != "open", "open_time_ms": first,
+        "close_time_ms": first+step, "high": 113 if case != "live" else 112,
+        "low": 100 if case == "target" else 109,
+    }
+    if case == "target":
+        row["high"] = 112
+    if case in ("gap", "future"):
+        row["open_time_ms"] += step
+        row["close_time_ms"] += step
+    frames = {("5" if source_tf == "1" else "1") if case == "other_tf" else source_tf: [row]}
+    now = first + (step if case == "future" else 2*step)
+    result = ms._hand_off_standalone_entries(
+        "TESTUSDT", state, root, now_ms=now, source_frames=frames,
+    )
+    completed = case in ("stop", "target")
+    assert result == ([] if completed else ["existing-bridge"])
+    assert len(calls) == (0 if completed else 1)
+    reloaded = ms.load_state("TESTUSDT", "5", root)
+    saved = reloaded["standalone_entries"][0]
+    assert saved["handoff"] == ("OFF" if completed else "HANDED")
+    assert saved["terms"] == terms
+    assert reloaded["pending_notifications"] == state["pending_notifications"]
+    if completed:
+        assert saved["block_reason"] == "mirror_entry_completed_before_handoff"
+        assert saved["candidate_id"] is None
+        assert ms._hand_off_standalone_entries(
+            "TESTUSDT", reloaded, root, now_ms=now, source_frames=frames,
+        ) == []
+        assert not calls

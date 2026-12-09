@@ -217,6 +217,11 @@ def test_bounded_cycle_ignores_unsigned_and_replayed_requests(durable_context):
 def test_fixed_github_transport_no_redirect_or_dynamic_endpoint(context):
     from tools.github_diagnostic_transport import (
         GitHubDiagnosticTransport, REQUEST_MARKER, RESPONSE_MARKER, ISSUE_URL)
+    from tools.github_status_reporter import ISSUE_URL as STATUS_URL
+    from tools.github_diagnostic_issuer import ISSUE_URL as ISSUER_URL
+    assert ISSUE_URL == ISSUER_URL == "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1653/comments"
+    assert STATUS_URL == "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"
+    assert STATUS_URL != ISSUE_URL
     _, wire, kw, _, _, _, _, _ = context
     signed = protocol.process_request(wire, **kw)
     calls = []
@@ -381,6 +386,7 @@ def test_issuer_accepts_opaque_actions_credentials(monkeypatch, token):
     class Opener:
         def open(self, request, timeout):
             assert request.get_header("Authorization") == "Bearer " + token
+            assert request.full_url == "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1653/comments"
             calls.append(True)
             return Response()
     monkeypatch.setattr(module, "build_opener", lambda *args: Opener())
@@ -402,7 +408,17 @@ def test_issuer_rejects_invalid_authorization_header(monkeypatch, token):
                                     "deferred_wrong_predecessor", "deferred_untrusted",
                                     "deferred_conflicting", "deferred_wrong_target",
                                     "deferred_changed_unit", "deferred_missing_journal",
-                                    "deferred_missing_intent", "deferred_unpinned_reader"])
+                                    "deferred_missing_intent", "deferred_unpinned_reader",
+                                    "retargeted", "retargeted_missing_intent",
+                                    "retargeted_legacy_paused", "retargeted_missing_completed",
+                                    "retargeted_legacy_missing_completed", "retargeted_legacy_missing_intent",
+                                    "retargeted_legacy_conflicting", "retargeted_corrupt_deferred",
+                                    "retargeted_wrong_predecessor", "retargeted_wrong_target",
+                                    "retargeted_conflicting", "retargeted_duplicate",
+                                    "retargeted_untrusted", "retargeted_missing_units",
+                                    "retargeted_prior_confirmed", "retargeted_changed_unit",
+                                    "retargeted_missing_journal", "retargeted_unpinned_reader",
+                                    "retargeted_same_target_phase"])
 def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, context, defect):
     import os
     from tools import github_diagnostic_runtime as runtime
@@ -448,7 +464,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
     (transactions / ".release.lock").touch(mode=0o600)
     if defect == "wrong_predecessor":
         previous["build_sha"] = "e" * 40
-    if defect in ("changed_unit", "deferred_changed_unit"):
+    if defect in ("changed_unit", "deferred_changed_unit", "retargeted_changed_unit"):
         previous["blobs"]["deploy/systemd/" + runtime.NAMES[0]] = "f" * 40
     for name, data in (("old.json", previous), ("target.json", target_manifest)):
         file = transaction / name
@@ -458,7 +474,8 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
     intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
     intent.chmod(0o600)
     exceptional = bool(defect and defect.startswith("deferred"))
-    if defect != "missing_receipt" and (not exceptional or defect == "deferred_conflicting"):
+    retargeted = bool(defect and defect.startswith("retargeted"))
+    if defect != "missing_receipt" and not retargeted and (not exceptional or defect == "deferred_conflicting"):
         receipt = transactions / (".stop-confirmed-" + target)
         receipt.write_bytes(f"CANONICAL_ALL_STOP_CONFIRMED:{old}:{target}\n".encode("ascii"))
         receipt.chmod(0o600)
@@ -475,15 +492,54 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
             intent.unlink()
         if defect == "deferred_unpinned_reader":
             (root / "tools/paper_maintenance.py").chmod(0o664)
+    if retargeted:
+        prior = "b" * 40
+        intent.unlink()
+        for candidate in (prior, "a" * 40) if defect == "retargeted_duplicate" else (prior,):
+            prior_intent = transactions / (".stop-invoked-" + candidate)
+            if defect not in ("retargeted_missing_intent", "retargeted_legacy_missing_intent"):
+                prior_intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+                prior_intent.chmod(0o600)
+            if not defect.startswith("retargeted_legacy"):
+                deferred = transactions / (".known-natural-drain-deferred-" + candidate)
+                predecessor = "e" * 40 if defect == "retargeted_corrupt_deferred" else old
+                deferred.write_bytes(f"KNOWN_NATURAL_DRAIN:deferred:{predecessor}:{candidate}\n".encode("ascii"))
+                deferred.chmod(0o600)
+            for phase in ("invoked", "completed"):
+                if defect in ("retargeted_missing_completed", "retargeted_legacy_missing_completed") and phase == "completed":
+                    continue
+                predecessor = "e" * 40 if defect == "retargeted_wrong_predecessor" else old
+                successor = "f" * 40 if defect == "retargeted_wrong_target" else target
+                receipt = transactions / (".unsealed-paused-" + phase + "-" + candidate)
+                receipt.write_bytes(
+                    f"UNSEALED_PAUSED_CONTINUATION:{predecessor}:{candidate}:{successor}\n".encode("ascii")
+                )
+                receipt.chmod(0o666 if defect == "retargeted_untrusted" else 0o600)
+        if defect != "retargeted_missing_units":
+            (transaction / "units.json").write_text("{}")
+            (transaction / "units.json").chmod(0o600)
+        if defect in ("retargeted_conflicting", "retargeted_legacy_conflicting"):
+            intent.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+            intent.chmod(0o600)
+        if defect == "retargeted_prior_confirmed":
+            receipt = transactions / (".stop-confirmed-" + prior)
+            receipt.write_bytes(f"CANONICAL_ALL_STOP_CONFIRMED:{old}:{prior}\n".encode("ascii"))
+            receipt.chmod(0o600)
+        if defect == "retargeted_same_target_phase":
+            receipt = transactions / (".known-natural-drain-continuation-invoked-" + prior)
+            receipt.write_bytes(f"KNOWN_NATURAL_DRAIN:continuation-invoked:{old}:{prior}\n".encode("ascii"))
+            receipt.chmod(0o600)
+        if defect == "retargeted_unpinned_reader":
+            (root / "tools/paper_maintenance.py").chmod(0o664)
     if defect == "wrong_installed_bytes":
         (root / "terminal/runtime/paper_http_server.py").write_bytes(b"changed")
     if defect == "unprotected_pin":
         (root / runtime.PINNED[0]).chmod(0o664)
-    if defect in ("missing_journal", "deferred_missing_journal"):
+    if defect in ("missing_journal", "deferred_missing_journal", "retargeted_missing_journal"):
         journal.path.unlink()
     kw = dict(root=root, manifest_path=manifest_path, transactions=transactions,
               config_dir=config_dir, state_dir=state_dir, unit_dir=unit_dir, uid=os.geteuid())
-    if defect in (None, "deferred"):
+    if defect in (None, "deferred", "retargeted", "retargeted_legacy_paused"):
         assert runtime.carry_forward_pin(**kw) == "ADVANCED"
         assert json.loads(config_path.read_bytes()) == {**config, "release_sha": target}
         assert config_path.stat().st_mode & 0o777 == 0o600
@@ -495,7 +551,7 @@ def test_release_pin_continues_only_with_exact_owner_transaction(tmp_path, conte
         with pytest.raises((ValueError, OSError)):
             runtime.carry_forward_pin(**kw)
         assert config_path.read_bytes() == before_config
-    if defect in ("missing_journal", "deferred_missing_journal"):
+    if defect in ("missing_journal", "deferred_missing_journal", "retargeted_missing_journal"):
         assert not journal.path.exists()
     else:
         assert journal.path.read_bytes() == before_journal
@@ -554,6 +610,7 @@ def test_read_pin_status_is_read_only(tmp_path, context, case, expected):
     ("update", "VERIFIED_EDITOR_ONLY"),
     ("start", "VERIFIED_PAPER_READY"),
     ("update-and-start", "VERIFIED_PAPER_READY"),
+    ("update-and-start", "VERIFIED_PAPER_CORE_ONLY"),
     ("start", "BLOCKED"),
     ("start", "NOT_APPLICABLE"),  # legacy journal receipt, not readiness
 ])
@@ -631,6 +688,10 @@ def test_owner_status_rejects_invalid_request_before_reservation(context, change
     ("start", "FINISHED_OK", "VERIFIED_EDITOR_ONLY"),
     ("start", "RUNNING", "VERIFIED_PAPER_READY"),
     ("update-and-start", "FAILED", "VERIFIED_PAPER_READY"),
+    ("update", "FINISHED_OK", "VERIFIED_PAPER_CORE_ONLY"),
+    ("stop", "FINISHED_OK", "VERIFIED_PAPER_CORE_ONLY"),
+    ("update-and-start", "RUNNING", "VERIFIED_PAPER_CORE_ONLY"),
+    ("update-and-start", "FAILED", "VERIFIED_PAPER_CORE_ONLY"),
 ])
 def test_signed_start_postcheck_cannot_escape_action_and_lifecycle(action, state, postcheck):
     identity = dict(owner_request_id="c" * 32, owner_action=action, target_sha="d" * 40)
@@ -639,3 +700,184 @@ def test_signed_start_postcheck_cannot_escape_action_and_lifecycle(action, state
     raw = dict(identity, state=state, result=result, exit_code=code, postcheck=postcheck)
     with pytest.raises(ValueError, match="owner postcheck inconsistent"):
         protocol._safe_owner_snapshot(raw, identity)
+
+
+def test_owner_blocker_roundtrip(context):
+    payload, _, kw, _, issuer, responder, _, _ = context
+    identity = dict(owner_request_id="c" * 32, owner_action="update-and-start",
+                    target_sha="d" * 40)
+    request = dict(payload, operation="owner_status", **identity)
+    wire = protocol.sign_request(request, issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    old = dict(identity, state="FAILED", result="exit-code", exit_code=2,
+               postcheck="NOT_RUN")
+    expected = dict(old, blocker_code="NATURAL_DRAIN_INCOMPLETE")
+    reply = protocol.process_request(wire, **kw, owner_status=lambda *_: expected)
+    assert protocol.verify_response(
+        reply, expected_request=wire, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW
+    ) == expected
+    assert protocol._safe_owner_snapshot(old, request) == old
+    for changes in (dict(blocker_code="UNKNOWN"), dict(blocker_code=None),
+                    dict(exit_code=1), dict(state="RUNNING", exit_code=None)):
+        with pytest.raises(ValueError):
+            protocol._safe_owner_snapshot(dict(expected, **changes), request)
+
+
+def _activity_fixture():
+    counts = dict.fromkeys(protocol._ACTIVITY_COUNTS, 0)
+    counts.update(paper_auto_allow=15, paper_auto_wait=13, wait_reentry=11,
+                  last_attempt_trade_unproven=8, wait_symbol_owned=2,
+                  approved_candidates=24, working_entry_limits=1, entries=2,
+                  open_positions=1)
+    return dict(counts, state="OBSERVED", build_sha="d" * 40,
+                since_ms=NOW * 1000 - protocol.ACTIVITY_WINDOW_MS,
+                until_ms=NOW * 1000, sample_count=30, truncated=False)
+
+
+def test_paper_activity_signed_roundtrip_and_replay(context):
+    payload, _, kw, _, issuer, responder, _, reads = context
+    request = dict(payload, operation="paper_activity")
+    wire = protocol.sign_request(request, issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    calls = []
+    def read():
+        calls.append(True)
+        return _activity_fixture()
+    reply = protocol.process_request(wire, **kw, paper_activity=read)
+    assert protocol.verify_response(
+        reply, expected_request=wire, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW
+    ) == _activity_fixture()
+    with pytest.raises(ValueError):
+        protocol.process_request(wire, **kw, paper_activity=read)
+    assert calls == [True] and reads == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"symbol": "PRIVATEUSDT"}, {"pnl": 100}, {"entry_price": 123},
+    {"sample_count": 1}, {"truncated": True}, {"paper_auto_wait": True},
+    {"wait_reentry": 999}, {"last_attempt_trade_unproven": 999},
+    {"until_ms": NOW * 1000 + 1000, "since_ms": NOW * 1000 + 1000 - protocol.ACTIVITY_WINDOW_MS},
+    {"state": "UNKNOWN"},
+])
+def test_paper_activity_refuses_unapproved_or_inconsistent_public_fields(context, changes):
+    payload, _, kw, _, issuer, *_ = context
+    wire = protocol.sign_request(dict(payload, operation="paper_activity"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    with pytest.raises(ValueError):
+        protocol.process_request(wire, **kw, paper_activity=lambda: dict(_activity_fixture(), **changes))
+
+
+def test_paper_activity_unknown_is_not_zero(context):
+    payload, _, kw, _, issuer, responder, *_ = context
+    wire = protocol.sign_request(dict(payload, operation="paper_activity"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    reply = protocol.process_request(wire, **kw, paper_activity=lambda: {"state": "UNKNOWN"})
+    assert protocol.verify_response(
+        reply, expected_request=wire, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW
+    ) == {"state": "UNKNOWN"}
+
+
+def test_paper_activity_request_cannot_choose_window_or_account(context):
+    payload, _, kw, _, issuer, *_ = context
+    calls = []
+    for extra in ({"since_ms": 1}, {"account": "main"}, {"sql": "SELECT 1"}):
+        wire = protocol._sign("request", dict(payload, operation="paper_activity", **extra), issuer)
+        with pytest.raises(ValueError):
+            protocol.process_request(wire, **kw, paper_activity=lambda: calls.append(True))
+    assert calls == []
+
+
+def test_paper_activity_issuer_only_accepts_named_fixed_operation(context):
+    from tools.github_diagnostic_issuer import make_request
+    _, _, _, _, issuer, responder, *_ = context
+    public = dict(audience=AUDIENCE,
+                  issuer_public=issuer.public_key().export_key(format="raw").hex(),
+                  responder_public=responder.public_key().export_key(format="raw").hex())
+    request = dict(request_id="f" * 32, issued_at=NOW - 1, expires_at=NOW + 60,
+                   operation="paper_activity")
+    seed = issuer.seed.hex()
+    wire = make_request(public, request, seed, NOW)
+    assert protocol._verify("request", wire, issuer.public_key())["operation"] == "paper_activity"
+    for extra in ({"operation": "start"}, {"account": "main"}):
+        with pytest.raises(ValueError):
+            make_request(public, dict(request, **extra), seed, NOW)
+
+
+def test_paper_activity_collector_uses_bounded_snapshot_without_raw_public_data():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from tools.github_diagnostic_runtime import _paper_activity_snapshot
+    class Store:
+        def read_snapshot(self):
+            return nullcontext()
+        def get_robot_runtime_state(self, account):
+            assert account.value == "paper"
+            return object()
+        get_robot_autopilot_state = get_robot_runtime_state
+        def summarize_recent_robot_auto_decisions(self, account, **kwargs):
+            assert account.value == "paper"
+            assert kwargs == dict(since_ms=NOW * 1000 - protocol.ACTIVITY_WINDOW_MS,
+                                  until_ms=NOW * 1000, limit=2000, include_reentry_breakdown=True)
+            return dict(sample_count=32, truncated=False, counts=[
+                dict(mode="PAPER_AUTO", outcome="ALLOW", reason_code="ELIGIBLE", count=15),
+                dict(mode="PAPER_AUTO", outcome="WAIT", reason_code="REENTRY_THESIS_UNPROVEN", count=11),
+                dict(mode="PAPER_AUTO", outcome="WAIT", reason_code="SYMBOL_OWNED", count=2),
+                dict(mode="SHADOW", outcome="ALLOW", reason_code="ELIGIBLE", count=4),
+            ], reentry_breakdown=[dict(pattern="PRIVATE", blocker="LAST_ATTEMPT_TRADE_UNPROVEN", count=8)])
+        def load_active_robot_candidate_states(self, account):
+            return (SimpleNamespace(status="APPROVED", symbol="PRIVATEUSDT"),)
+        def load_active_robot_entry_orders(self, account):
+            return {"PRIVATE_ORDER": object()}
+        def load_robot_trades_with_events_since(self, account, since):
+            return tuple(SimpleNamespace(entry_time_ms=x) for x in
+                         (since-1, since, NOW * 1000 - 1, NOW * 1000))
+        def load_open_position_projections(self, account):
+            return (object(),)
+    raw = _paper_activity_snapshot(Store(), NOW * 1000, "d" * 40)
+    expected = dict(_activity_fixture(), sample_count=32, approved_candidates=1)
+    assert raw == expected
+    assert "PRIVATE" not in json.dumps(raw)
+
+
+def test_paper_activity_reader_missing_db_does_not_create_it(tmp_path, monkeypatch):
+    from tools import github_diagnostic_runtime as runtime
+    monkeypatch.setattr(runtime, "verify_release", lambda *a, **k: "d" * 40)
+    env_file = tmp_path / "paper.env"
+    missing = tmp_path / "absent.sqlite3"
+    env_file.write_text("BYBITSCANNER_PAPER_DB=" + str(missing) + "\n")
+    result = runtime._read_paper_activity(
+        root=tmp_path, manifest_path=tmp_path / "manifest", expected_sha="d" * 40,
+        fetch=lambda _: pytest.fail("missing DB must not reach health"), clock=lambda: NOW,
+        uid=0, env_file=env_file,
+    )
+    assert result == {"state": "UNKNOWN"} and not missing.exists()
+
+
+def test_paper_activity_real_read_only_store_and_identity_fence(tmp_path, monkeypatch):
+    from tools import github_diagnostic_runtime as runtime
+    from terminal.domain.models import TradingAccountId
+    from terminal.persistence.sqlite_store import SQLiteStore
+    monkeypatch.setattr(runtime, "verify_release", lambda *a, **k: "d" * 40)
+    db = tmp_path / "paper.sqlite3"
+    account = TradingAccountId("paper")
+    with SQLiteStore.open(db) as store:
+        store.initialize_robot_runtime_state(account, updated_at_ms=NOW * 1000)
+        store.initialize_robot_autopilot_state(account, updated_at_ms=NOW * 1000)
+        identity = store.database_identity
+    env_file = tmp_path / "paper.env"
+    env_file.write_text("BYBITSCANNER_PAPER_DB=" + str(db) + "\n")
+    before = db.read_bytes()
+    health = dict(ok=True, component="paper_backend", mode="paper", paper_live_safe=True,
+                  build_sha="d" * 40, process_instance_id="host", database_identity=identity)
+    args = dict(root=tmp_path, manifest_path=tmp_path / "manifest", expected_sha="d" * 40,
+                clock=lambda: NOW, uid=0, env_file=env_file)
+    raw = runtime._read_paper_activity(**args, fetch=lambda _: health)
+    assert raw["state"] == "OBSERVED" and raw["sample_count"] == 0
+    assert all(raw[k] == 0 for k in protocol._ACTIVITY_COUNTS)
+    assert db.read_bytes() == before
+    assert runtime._read_paper_activity(
+        **args, fetch=lambda _: dict(health, database_identity="wrong")) == {"state": "UNKNOWN"}
+    responses = iter((health, dict(health, process_instance_id="new-host")))
+    assert runtime._read_paper_activity(
+        **args, fetch=lambda _: next(responses)) == {"state": "UNKNOWN"}

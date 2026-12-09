@@ -39,7 +39,7 @@ def _positive_number(value: Any) -> Decimal:
     return number
 
 
-def frozen_corridor(snapshot: Mapping[str, Any]) -> FrozenCorridor | None:
+def frozen_corridor(snapshot: Mapping[str, Any], *, triangle_direction: str | None = None) -> FrozenCorridor | None:
     """Only immutable, strategy-recognized values, never live ticker prices."""
     if not isinstance(snapshot, Mapping):
         return None
@@ -65,6 +65,25 @@ def frozen_corridor(snapshot: Mapping[str, Any]) -> FrozenCorridor | None:
                     else take < reference < stop):
                 return None
             return FrozenCorridor(direction, min(stop, take), max(stop, take), reference)
+        if pattern == "Triangle Compression":
+            # Direction is supplied only by the caller's proven native wave
+            # (current candidate) or canonical STOP campaign (previous one).
+            # The frozen two-sided geometry alone never chooses a side.
+            if triangle_direction not in {"LONG", "SHORT"}:
+                return None
+            geometry = snapshot.get("robot_geometry")
+            if not isinstance(geometry, Mapping):
+                return None
+            index = geometry.get("current_index")
+            if type(index) is not int or index < 0:
+                return None
+            target = robot_state_machine.triangle_targeting_context(
+                snapshot, geometry_index=index + 4)
+            low = _positive_number(target.lower_boundary)
+            high = _positive_number(target.upper_boundary)
+            if low >= high:
+                return None
+            return FrozenCorridor(triangle_direction, low, high, (low + high) / Decimal("2"))
         if pattern in {"Falling Wedge", "Rising Wedge"}:
             geometry = snapshot.get("robot_geometry") or snapshot.get("geometry")
             if not isinstance(geometry, Mapping):
@@ -122,8 +141,8 @@ def verified_same_thesis(
         or source.get("snapshot_sha256") != previous_snapshot_sha256
     ):
         return False
-    previous = frozen_corridor(previous_snapshot)
-    current = frozen_corridor(new_snapshot)
+    previous = frozen_corridor(previous_snapshot, triangle_direction=direction)
+    current = frozen_corridor(new_snapshot, triangle_direction=direction)
     if previous is None or current is None:
         return False
     if (direction not in {"LONG", "SHORT"}

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from threading import get_ident
+from threading import Thread, get_ident
 from terminal.exchange.bybit_account_validation import AccountValidationError
 from terminal.persistence.credential_store import CredentialStoreError
 from terminal.application.manual_main_accounts import ManualMainAccountError
@@ -20,7 +20,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from terminal.application.manual_main_accounts import ManualMainAccounts
 from terminal.application.manual_main_trading import (
-    ManualMainTrader, ManualMainTradeLedger, ManualMainTradeBlocked, enabled_from_environment,
+    ManualMainTrader, ManualMainTradeLedger, ManualMainTradeBlocked,
+)
+from terminal.application.manual_main_policy import (
+    ManualMainPolicyError, load_manual_main_policy, manual_main_policy_revision,
 )
 from terminal.persistence.main_credential_store import create_main_credential_store
 from terminal.persistence.live_account_store import LiveAccountProjectionStore
@@ -51,6 +54,7 @@ class MainReadHandler(BaseHTTPRequestHandler):
     """Only owner-authenticated MAIN provisioning and reads, no order execution."""
     accounts: ManualMainAccounts
     trader: ManualMainTrader | None = None
+    policy_revision: str | None = None
 
     def _json(self, status: int, body: dict) -> None:
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -78,7 +82,8 @@ class MainReadHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == PREFIX + "/health":
             self._json(200, {"ok": True, "component": "manual_main_read",
-                             "trading_enabled": bool(self.trader and self.trader.enabled)})
+                             "trading_enabled": bool(self.trader and self.trader.enabled),
+                             "policy_revision": self.policy_revision})
         elif path == PREFIX + "/terminal-preference":
             try:
                 selected = self.accounts.terminal_preference()
@@ -105,6 +110,19 @@ class MainReadHandler(BaseHTTPRequestHandler):
                 self._json(503, {"ok": False, "error": "main_execution_history_unavailable"})
                 return
             self._json(200, {"ok": True, **history})
+        elif (account_id := self._account_path(path, "/reconciliation-evidence")) is not None:
+            if self.trader is None or not self.trader.enabled:
+                self._json(403, {"ok": False, "error": "main_evidence_unavailable"})
+                return
+            try:
+                evidence = self.trader.reconciliation_evidence(account_id)
+            except LookupError:
+                self._json(404, {"ok": False, "error": "account_not_found"})
+                return
+            except Exception:
+                self._json(503, {"ok": False, "error": "main_evidence_unavailable"})
+                return
+            self._json(200, {"ok": True, "evidence": evidence})
         elif (account_id := self._account_path(path, "/summary")) is not None:
             try:
                 summary = self.accounts.summary(account_id)
@@ -112,7 +130,14 @@ class MainReadHandler(BaseHTTPRequestHandler):
                 self._json(404, {"ok": False, "error": "account_not_found"})
                 return
             if summary is not None:
-                summary = {**summary, "trading_enabled": bool(self.trader and self.trader.can_trade(account_id))}
+                summary = {
+                    **summary,
+                    "trading_enabled": bool(self.trader and self.trader.can_trade(account_id)),
+                    "action_reconciliation": (
+                        self.trader.reconciliation_counts(account_id)
+                        if self.trader and self.trader.enabled else None
+                    ),
+                }
             self._json(200, {"ok": True, "summary": summary})
         else:
             self._json(404, {"ok": False, "error": "not_found"})
@@ -206,7 +231,21 @@ class MainReadHandler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(self.rfile.read(size))
             result = self.trader.submit(operation, payload)
-        except (ManualMainTradeBlocked, ValueError, TypeError) as exc:
+        except ManualMainTradeBlocked as exc:
+            # The journal fence rejected this new action before exchange dispatch.
+            # Keep the existing error field, and use the command result contract
+            # so the client can show the actual blocker rather than undefined.
+            reason = str(exc)
+            if reason == "main_reconciliation_required":
+                self._json(409, {
+                    "ok": False, "error": reason, "status": "blocked",
+                    "reason_code": reason, "command_id": None, "order_link_id": None,
+                    "reconciliation_required": False,
+                })
+            else:
+                self._json(409, {"ok": False, "error": reason[:80]})
+            return
+        except (ValueError, TypeError) as exc:
             self._json(409, {"ok": False, "error": str(exc)[:80]})
             return
         except Exception:
@@ -274,15 +313,33 @@ class MainReadHandler(BaseHTTPRequestHandler):
         pass
 
 
-def serve(accounts: ManualMainAccounts, *, port: int = PORT,
-          trader: ManualMainTrader | None = None) -> None:
-    """Intentionally loopback-bound; Nginx owner auth is the public boundary."""
-    handler = type("BoundManualMainReadHandler", (MainReadHandler,), {"accounts": accounts, "trader": trader})
-    server = ThreadingHTTPServer((HOST, port), handler)
+def _refresh_selected_at_startup(accounts: ManualMainAccounts) -> None:
     try:
+        accounts.refresh_selected_on_startup()
+    except Exception:
+        # Keep the independent HTTP service available; never infer READY, retry
+        # an order, change policy, or disclose account/credential details.
+        _LOG.warning("MAIN_STARTUP_REFRESH_FAILED")
+
+
+def serve(accounts: ManualMainAccounts, *, port: int = PORT,
+          trader: ManualMainTrader | None = None, policy_revision: str | None = None) -> None:
+    """Intentionally loopback-bound; Nginx owner auth is the public boundary."""
+    handler = type("BoundManualMainReadHandler", (MainReadHandler,), {
+        "accounts": accounts, "trader": trader, "policy_revision": policy_revision,
+    })
+    server = ThreadingHTTPServer((HOST, port), handler)
+    # Bind first: exchange read latency must not delay the health listener
+    # or become a prerequisite for the independent PAPER release.
+    startup = Thread(target=_refresh_selected_at_startup, args=(accounts,),
+                     name="main-startup-refresh", daemon=False)
+    try:
+        startup.start()
         server.serve_forever()
     finally:
         server.server_close()
+        if startup.ident is not None:
+            startup.join()
 
 
 def main() -> None:
@@ -293,11 +350,18 @@ def main() -> None:
         LiveAccountProjectionStore(state_dir / "main.snapshots.sqlite3", check_same_thread=False),
         terminal_preferences=ModeAccountPreferenceStore(state_dir / "terminal.preference.json"),
     )
-    enabled, ceiling = enabled_from_environment()
-    ledger = ManualMainTradeLedger(state_dir / "main.actions.sqlite3") if enabled and ceiling > 0 else None
-    trader = ManualMainTrader(accounts, ledger, enabled=enabled, max_notional=ceiling) if ledger else None
+    policy_revision = None
     try:
-        serve(accounts, trader=trader)
+        enabled = load_manual_main_policy()
+        policy_revision = manual_main_policy_revision(enabled)
+    except ManualMainPolicyError:
+        # Keep account reads available, but never inherit trading authority.
+        _LOG.error("MAIN_POLICY_INVALID: manual execution disabled")
+        enabled = False
+    ledger = ManualMainTradeLedger(state_dir / "main.actions.sqlite3") if enabled else None
+    trader = ManualMainTrader(accounts, ledger, enabled=enabled) if ledger else None
+    try:
+        serve(accounts, trader=trader, policy_revision=policy_revision)
     finally:
         if ledger:
             ledger.close()

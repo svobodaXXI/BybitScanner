@@ -32,6 +32,7 @@ from .candidate import (
     build_candidate_lines
 )
 from .trendline import calculate_price
+from .pair_metrics import first_wave_extension_valid
 
 
 # Same pivot definition and noise filter the Scanner passes to Geometry
@@ -50,8 +51,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
     before the expensive pair evaluation.
 
     Same rule as pair_metrics.calculate_pair_metrics: the later anchor must
-    be the first confirmed opposite-side pivot after the earlier anchor;
-    equal anchor indices never form a valid sequence. A pair failing it can
+    be the first confirmed opposite-side pivot after the earlier anchor, or a
+    confirmed first-wave extension. Equal anchor indices never form a valid sequence. A pair failing it can
     never be admitted, so skipping it changes no result.
     """
 
@@ -76,7 +77,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
         )
     ]
 
-    return bool(following) and min(following) == secondary
+    return (bool(following) and min(following) == secondary
+            or first_wave_extension_valid(upper_line, lower_line, highs, lows))
 
 
 def _line_key(candidate):
@@ -125,6 +127,35 @@ def _two_point_lines(points, side, current_index):
     ]
 
 
+def build_short_extension_lines(points, side, current_index, candles):
+    """Confirmed outer contacts excluded solely by the normal line-span gate.
+
+    Only used for a proven first-wave extension, with an ordinary opposite
+    boundary spanning the existing minimum. This is not a new global
+    minimum line span or a relaxation of the complete pair's validation.
+    """
+    if candles is None or current_index is None or side not in ("high", "low"):
+        return []
+    # Extra recovery is source-dependent: only confirmed contacts whose
+    # actual closed candle prices agree with the supplied pivot evidence.
+    if current_index >= len(candles) or side not in candles.columns:
+        return []
+    points = [p for p in points or [] if isinstance(p, dict)
+              and type(p.get("index")) is int
+              and 0 <= p["index"] <= current_index - PIVOT_RIGHT
+              and p.get("price") is not None
+              and float(p["price"]) == float(candles.iloc[p["index"]][side])]
+    result = []
+    for candidate in build_candidate_lines(points, min_confirmations=1, min_line_span=1):
+        if candidate["second_index"] - candidate["anchor_index"] >= DEFAULT_MIN_LINE_SPAN:
+            continue
+        if not _is_hull_edge(candidate, points, side, current_index):
+            continue
+        candidate["short_extension_contact"] = True
+        result.append(candidate)
+    return result
+
+
 def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     if not points:
         return []
@@ -150,11 +181,11 @@ def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     return kept
 
 
-def local_alternation_pivots(candles, current_index):
-    """Q pivot lists from candles up to current_index (never beyond it)."""
+def local_alternation_pivots(candles, current_index, include_equal=False, return_raw=False):
+    """Q pivot lists; optionally expose the same already-computed raw context."""
 
     if candles is None or current_index is None:
-        return [], []
+        return ([], [], ([], [])) if return_raw else ([], [])
 
     frame = candles.iloc[: current_index + 1].reset_index(drop=True).copy()
     # min_change=0 keeps every raw 3/3 pivot (same detector as the Scanner).
@@ -162,13 +193,14 @@ def local_alternation_pivots(candles, current_index):
         frame,
         left=PIVOT_LEFT,
         right=PIVOT_RIGHT,
-        min_change=0
+        min_change=0, include_equal=include_equal
     )
 
-    return (
+    local = (
         _alternation_filter(raw_highs, raw_lows),
         _alternation_filter(raw_lows, raw_highs)
     )
+    return (*local, (raw_highs, raw_lows)) if return_raw else local
 
 
 def build_triangle_only_lines(
@@ -192,12 +224,13 @@ def build_triangle_only_lines(
         return [], []
 
     local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    equal_highs, equal_lows = local_alternation_pivots(candles, current_index, include_equal=True)
 
     result = []
 
-    for side, points, local_points, existing in (
-        ("high", highs, local_highs, existing_upper),
-        ("low", lows, local_lows, existing_lower),
+    for side, points, local_points, equal_points, existing in (
+        ("high", highs, local_highs, equal_highs, existing_upper),
+        ("low", lows, local_lows, equal_lows, existing_lower),
     ):
         seen = {
             _line_key(candidate)
@@ -210,6 +243,20 @@ def build_triangle_only_lines(
             + build_candidate_lines(local_points)
             + _two_point_lines(local_points, side, current_index)
         )
+        # A newly confirmed equal-price pivot may provide the missing
+        # actual second contact, not merely extra confirmation of a
+        # different ray. Preserve the legacy candidate and swing context.
+        from pivots import confirmed_equal_extrema
+        equal_indices = {p["index"] for p in confirmed_equal_extrema(
+            candles[side].iloc[:current_index+1].to_numpy(dtype=float), side,
+            PIVOT_LEFT, PIVOT_RIGHT)}
+        for point in equal_points:
+            if point["index"] not in equal_indices:
+                continue
+            augmented = sorted([*local_points, point], key=lambda p:p["index"])
+            generated += [c for c in build_candidate_lines(augmented)
+                          + _two_point_lines(augmented, side, current_index)
+                          if c["second_index"] == point["index"]]
         for candidate in generated:
             key = _line_key(candidate)
             if key in seen or not _triangle_side_slope(candidate, side):

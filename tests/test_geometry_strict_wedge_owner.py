@@ -243,5 +243,97 @@ class SingleWickAcceptanceContract(unittest.TestCase):
         self.assertIs(_select([clean, anomaly]), clean)
 
 
+
+
+class OrcaStrictContactCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        f = json.loads((FIXTURE.parent / "ORCAUSDT_5m_strict_contact_20261106.json").read_text())
+        rows = f["candles"]
+        digest = hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+        if digest != f["ohlc_sha256"] or len(rows) != 199:
+            raise AssertionError("frozen ORCA OHLC changed")
+        cls.frame = pd.DataFrame(rows, columns=f["columns"]) / f["price_scale"]
+        cls.frame["time"] = [f["first_open_time_ms"] + i * 300_000 for i in range(len(rows))]
+        cls.frame["volume"] = 0
+
+    def test_native_falling_wedge_recovers_clean_same_swing_contact(self):
+        from wedge import analyze_wedge
+        from geometry.triangle_boundaries import local_alternation_pivots
+        frame = self.frame.copy()
+        highs, lows = find_pivots(frame.copy())
+        local, _ = local_alternation_pivots(frame, 198)
+        raw, _ = find_pivots(frame.copy(), min_change=0)
+        self.assertNotIn(182, [p["index"] for p in highs])
+        self.assertNotIn(182, [p["index"] for p in local])
+        self.assertIn(182, [p["index"] for p in raw])
+        result = analyze_wedge(highs, lows, current_index=198, candles=frame)
+        self.assertEqual(result["pattern"], "Falling Wedge")
+        g = result["geometry"]
+        self.assertEqual([g["upper_line"]["anchor_index"], g["upper_line"]["second_index"]], [116, 182])
+        self.assertEqual([g["lower_line"]["anchor_index"], g["lower_line"]["second_index"]], [125, 166])
+        self.assertEqual((g["start_index"], g["end_index"]), (116, 186))
+        self.assertIsNone(g["pair_metrics"].get("strict_wick_exception_index"))
+        self.assertEqual(evaluate_strict_wedge_wicks(g["upper_line"], frame, "upper", 186, 198), [])
+
+    def test_recovery_contact_is_causal_and_strict_side_only(self):
+        from geometry.wedge_boundaries import build_strict_wedge_support_lines, strict_support_pair_allowed
+        def recovered(cutoff):
+            frame = self.frame.iloc[:cutoff + 1].copy()
+            highs, lows = find_pivots(frame.copy())
+            upper, lower = build_strict_wedge_support_lines(
+                highs, lows, filter_candidates(build_candidate_lines(highs)),
+                filter_candidates(build_candidate_lines(lows)), self.frame, cutoff)
+            return [c for c in upper if c.get("strict_wedge_same_swing_contact") == 182
+                    and c["anchor_index"] == 116]
+        self.assertEqual(recovered(184), [])
+        matches = recovered(198)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["second_index"], 182)
+        self.assertFalse(strict_support_pair_allowed(matches[0], {"line": {"slope": 1}}))
+        self.assertFalse(strict_support_pair_allowed(matches[0], {"triangle_only": True,
+                                                                  "line": {"slope": -1}}))
+
+    def test_same_swing_contact_mirrors_and_rejects_other_swings(self):
+        from geometry.wedge_boundaries import _same_swing_outer_contacts
+        points = [{"index": 10, "price": 100.0}, {"index": 14, "price": 100.1},
+                  {"index": 18, "price": 99.9}, {"index": 22, "price": 100.0}]
+        local = [points[0]]
+        self.assertEqual(list(_same_swing_outer_contacts(points, local, [], "upper")), [points[1]])
+        self.assertEqual(list(_same_swing_outer_contacts(points, local, [{"index": 12}], "upper")), [])
+        mirrored = [{**p, "price": 200.0 - p["price"]} for p in points]
+        self.assertEqual(list(_same_swing_outer_contacts(mirrored, mirrored[:1], [], "lower")),
+                         [mirrored[1]])
+
+
+    def test_recovery_cannot_introduce_new_episode_or_another_exception(self):
+        from types import SimpleNamespace
+        from geometry.wedge_boundaries import restrict_recovered_strict_contacts
+
+        def candidate(contact=None, exception=None, end=186, fresh=True,
+                      opposite=(125, 166), mode=1):
+            geometry = SimpleNamespace(
+                pair_metrics={"anchor_sequence": {"family": "falling"},
+                              "strict_wick_exception_index": exception},
+                upper_line={"anchor_index": 116, "second_index": contact or 160},
+                lower_line={"anchor_index": opposite[0], "second_index": opposite[1]},
+                start_index=116, end_index=end)
+            return dict(geometry=geometry, same_swing_contact=contact,
+                        strict_wick_exception=exception is not None,
+                        mode_priority=mode, fresh=fresh)
+
+        old = candidate(exception=182)
+        clean = candidate(contact=182)
+        self.assertEqual(restrict_recovered_strict_contacts([old, clean]), [old, clean])
+        self.assertEqual(restrict_recovered_strict_contacts([clean]), [])
+        for alternative in (candidate(contact=181), candidate(contact=182, end=187),
+                            candidate(contact=182, fresh=False),
+                            candidate(contact=182, opposite=(125, 170)),
+                            candidate(contact=182, mode=0),
+                            candidate(contact=182, exception=179)):
+            with self.subTest(alternative=alternative):
+                self.assertEqual(restrict_recovered_strict_contacts([old, alternative]), [old])
+
+
 if __name__ == "__main__":
     unittest.main()

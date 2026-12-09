@@ -23,6 +23,7 @@ separate connection on the calling thread.
 from __future__ import annotations
 
 import hashlib
+import logging
 from contextlib import contextmanager
 import threading
 import time
@@ -55,10 +56,14 @@ from terminal.api.models import (
 from terminal.application.command_identity import (
     CommandIdentityCandidate, robot_emergency_close_identity,
 )
-from terminal.application.ikigai_box_first_grid import build_box_first_grid_specs
+from terminal.application.ikigai_box_first_grid import (
+    BOX_IMPULSE_LIMIT_MODE, build_box_first_grid_specs,
+    box_impulse_entry_window_valid,
+)
 from terminal.application.ikigai_box_catchup import (
     build_box_emergency_close_market_plan,
     build_box_exit_specs,
+    build_box_impulse_exit_spec,
     build_box_market_ownership_specs,
     build_box_market_plans,
     classify_box_catchup_slots,
@@ -267,8 +272,10 @@ class RobotBreakoutMonitor:
         mirror_policy: "mirror.MirrorRobotPolicy | None" = None,
         wedge_be_auto_paper_enabled: bool = False,
         impulse_fade_paper_enabled: bool = False,
+        wedge_remainder_catapult_paper_enabled: bool = False,
         impulse_early_paper_enabled: bool = False,
         impulse_l_shape_paper_enabled: bool = False,
+        box_impulse_paper_enabled: bool = False,
         get_pattern_flow_evidence: Callable[
             [RobotCandidateRecord], CandidateBoundFlowEvidence | None
         ] | None = None,
@@ -282,6 +289,9 @@ class RobotBreakoutMonitor:
         if type(impulse_fade_paper_enabled) is not bool:
             raise ValueError("Impulse fade PAPER gate must be explicit bool")
         self._impulse_fade_paper_enabled = impulse_fade_paper_enabled
+        if type(wedge_remainder_catapult_paper_enabled) is not bool:
+            raise ValueError("Wedge remainder catapult PAPER gate must be explicit bool")
+        self._wedge_remainder_catapult_paper_enabled = wedge_remainder_catapult_paper_enabled
         if type(impulse_early_paper_enabled) is not bool:
             raise ValueError("Impulse early PAPER gate must be explicit bool")
         self._impulse_early_paper_enabled = impulse_early_paper_enabled
@@ -290,6 +300,9 @@ class RobotBreakoutMonitor:
         if type(impulse_l_shape_paper_enabled) is not bool:
             raise ValueError("L-shape impulse PAPER gate must be explicit bool")
         self._impulse_l_shape_paper_enabled = impulse_l_shape_paper_enabled
+        if type(box_impulse_paper_enabled) is not bool:
+            raise ValueError("Box impulse PAPER gate must be explicit bool")
+        self._box_impulse_paper_enabled = box_impulse_paper_enabled
         self._get_pattern_flow_evidence = get_pattern_flow_evidence
         # Optional PRIVATE research audit; no active poll, subscription or order path.
         self._private_box_inspector: Callable[[str], object] | None = None
@@ -326,6 +339,10 @@ class RobotBreakoutMonitor:
             target=self._run, name="robot-breakout-monitor", daemon=True,
         )
         self._started = False
+        self._wedge_native_first_entry = False
+        self._l_shape_native_first_entry = False
+        self._mirror_native_first_entry = False
+        self._tick_pass_lock = threading.Lock()
         self._tick_lock = threading.Lock()
 
     def _store(self) -> SQLiteStore:
@@ -345,6 +362,149 @@ class RobotBreakoutMonitor:
         if not callable(observer):
             raise TypeError("pattern flow observer must be callable")
         self._get_pattern_flow_evidence = observer
+
+    def bind_wedge_native_first_entry(self) -> None:
+        """Cut over unowned first attempts with the existing PAPER source binding."""
+        if self._started or self._account_id.value != "paper" or self._wedge_native_first_entry:
+            raise RuntimeError("Wedge first entry must bind before PAPER Robot start")
+        self._wedge_native_first_entry = True
+
+    def bind_l_shape_native_first_entry(self) -> None:
+        if self._started or self._account_id.value != "paper" or self._l_shape_native_first_entry:
+            raise RuntimeError("L-shape first entry must bind before PAPER Robot start")
+        self._l_shape_native_first_entry = True
+
+    def bind_mirror_native_first_entry(self) -> None:
+        if self._started or self._account_id.value != "paper" or self._mirror_native_first_entry:
+            raise RuntimeError("MIRROR first entry must bind before PAPER Robot start")
+        self._mirror_native_first_entry = True
+
+    def _mirror_first_targeting(self, record):
+        if (not getattr(self, "_mirror_native_first_entry", False)
+                or self._account_id.value != "paper"
+                or record.signal_snapshot.get("pattern") != "MIRROR"):
+            return False
+        # Every unowned native MIRROR attempt requires a fresh wave and
+        # the existing independently revalidated standalone campaign policy.
+        return True
+
+    def _advance_mirror_first_targeting(self, record) -> bool:
+        """Retire invalid/legacy unowned MIRROR entries, never submit from a candle."""
+        state = record.robot_state
+        _, stopped = self._read_admission_gate()
+        reason = "ROBOT_STOPPED before MIRROR impulse" if stopped else None
+        if not robot_l_shape.mirror_standalone_enabled():
+            reason = reason or "MIRROR standalone Robot is not enabled"
+        if state.get("mirror_first_retest_event_ms"):
+            reason = reason or "MIRROR_FIRST_RETEST_BEFORE_FILL"
+        if state.get("phase") != robot_l_shape.PHASE_RETEST_DETECTED or state.get("execution") not in (None, {}):
+            reason = reason or "MIRROR_LEGACY_UNOWNED_ENTRY_RETIRED"
+        if reason is None:
+            candle = self._get_closed_candle(record.symbol.value)
+            if candle is not None:
+                reason = robot_l_shape.invalidation_event(record.signal_snapshot, candle)
+        if reason is None:
+            return False
+        if not self._store().prove_approved_candidate_never_traded(record):
+            self._escalate_reconciliation("ROBOT_MIRROR_ENTRY_LINEAGE_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(record, reason=reason)
+        return True
+
+    def _l_shape_first_targeting(self, record):
+        if (not getattr(self, "_l_shape_native_first_entry", False)
+                or self._account_id.value != "paper"
+                or record.signal_snapshot.get("pattern") != "L-shape"):
+            return False
+        # Every unowned L-shape attempt under this binding needs a fresh
+        # native wave. An admitted STOP retry is not a candle-entry permit.
+        return True
+
+    def _advance_l_shape_first_targeting(self, record) -> bool:
+        """A candle may retire a setup, never authorize a native L-shape LIMIT."""
+        state = record.robot_state
+        phase = state.get("phase")
+        if phase == robot_l_shape.PHASE_INVALIDATED:
+            return False
+        _, stopped = self._read_admission_gate()
+        reason = "ROBOT_STOPPED before L-shape impulse" if stopped else None
+        if phase != robot_l_shape.PHASE_WAITING_RETEST:
+            reason = reason or "L_SHAPE_LEGACY_UNOWNED_ENTRY_RETIRED"
+        elif reason is None:
+            candle = self._get_closed_candle(record.symbol.value)
+            if candle is None:
+                return False
+            new_state, event = robot_l_shape.process_closed_candle(
+                record.signal_snapshot, state, candle)
+            if new_state.get("phase") == robot_l_shape.PHASE_INVALIDATED:
+                reason = event
+        if reason is None:
+            return False
+        store = self._store()
+        if (not store.prove_approved_candidate_never_traded(record)
+                or store.get_protection_projection(PositionKey(
+                    self._account_id, Category.LINEAR, record.symbol, 0)) is not None):
+            self._escalate_reconciliation("ROBOT_L_SHAPE_ENTRY_LINEAGE_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(record, reason=reason)
+        return True
+
+    def _wedge_first_targeting(self, record):
+        if (self._account_id.value != "paper"
+                or record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")):
+            return False
+        # Once the RO was deferred, absence of the observer after restart
+        # must never restore the legacy candle/order route.
+        if "entry_capital_stage" in (record.robot_state or {}):
+            return True
+        if not self._wedge_native_first_entry:
+            return False
+        # Every unowned Wedge attempt under the native binding requires its
+        # own current boundary wave. A STOP reservation is not a candle-entry
+        # permit. Previously owned execution stays with its original owner.
+        return True
+
+    def _advance_wedge_first_targeting(self, record) -> bool:
+        """No closed candle may authorize a new native Wedge order."""
+        state = record.robot_state
+        execution = state.get("execution") or {}
+        if not isinstance(execution, Mapping):
+            self._escalate_reconciliation("ROBOT_WEDGE_ENTRY_LINEAGE_UNPROVEN")
+            return False
+        # Previously committed/uncertain execution must stay with its old
+        # owner. The caller routes these separately, never creates a new intent.
+        if any(execution.get(key) for key in ("limit_order_id", "impulse_entry_intent", "late_market_intent")):
+            return False
+        phase = state.get("phase")
+        if phase == robot_state_machine.PHASE_EXPIRED_AT_APEX:
+            return False
+        _, stopped = self._read_admission_gate()
+        reason = "ROBOT_STOPPED before Wedge impulse" if stopped else None
+        if phase != robot_state_machine.PHASE_WAITING_BREAKOUT:
+            # Do not recreate an old breakout/retest as a fresh first wave.
+            reason = reason or "WEDGE_LEGACY_UNOWNED_ENTRY_RETIRED"
+        else:
+            now = self._now_ms()
+            try:
+                # The forming slot is geometry only, not a closed OHLC trigger.
+                index = project_latest_geometry_index(
+                    record.signal_snapshot, latest_closed_candle_time_ms=now // 60_000 * 60_000)
+                anchor = record.signal_snapshot["scanner_geometry_cursor"]["source_candle_time_ms"]
+                coordinate = Decimal(index) + Decimal((now-anchor) % 60_000) / Decimal(60_000)
+                if coordinate >= _frozen_robot_apex_index(record.signal_snapshot):
+                    reason = reason or "WEDGE_IMPULSE_APEX_REACHED"
+            except (KeyError, TypeError, ValueError, ScannerGeometryCursorError):
+                return False
+        if reason is None:
+            return False
+        store = self._store()
+        if (not store.prove_approved_candidate_never_traded(record)
+                or store.get_protection_projection(PositionKey(
+                    self._account_id, Category.LINEAR, record.symbol, 0)) is not None):
+            self._escalate_reconciliation("ROBOT_WEDGE_ENTRY_LINEAGE_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(record, reason=reason)
+        return True
 
     def bind_private_box_inspector(self, inspector: Callable[[str], object]) -> None:
         """Attach an on-demand read-only audit to this Robot's lifecycle."""
@@ -533,17 +693,22 @@ class RobotBreakoutMonitor:
 
     @contextmanager
     def shutdown_idle_guard(self):
-        """Exclude an in-flight pre-entry tick; called outside the PAPER owner thread."""
-        if not self._tick_lock.acquire(blocking=False):
+        """Exclude the whole pass AND any native handoff, outside the PAPER owner."""
+        if not self._tick_pass_lock.acquire(blocking=False):
             raise RuntimeError("robot_entry_tick_busy")
         try:
-            yield
+            if not self._tick_lock.acquire(blocking=False):
+                raise RuntimeError("robot_entry_tick_busy")
+            try:
+                yield
+            finally:
+                self._tick_lock.release()
         finally:
-            self._tick_lock.release()
+            self._tick_pass_lock.release()
 
     def tick(self) -> tuple[str, ...]:
-        """Advance every durable APPROVED candidate by at most one step."""
-        with self._tick_lock:
+        """One serialized pass; native entry may run between complete candidate steps."""
+        with self._tick_pass_lock:
             return self._tick()
 
     def _tick(self) -> tuple[str, ...]:
@@ -551,38 +716,66 @@ class RobotBreakoutMonitor:
         for record in self._store().load_robot_candidates_by_status(
             self._account_id, ("APPROVED", "OPEN"),
         ):
-            try:
-                if record.status == "OPEN":
-                    if (
-                        record.robot_state is not None
-                        and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
-                        and record.robot_state.get("phase") == "BOX_ENTRY_READY"
-                        and (
-                            self._advance_mirror_box(record)
-                            or self._sync_box_trade(
-                                record, record.robot_state.get("execution") or {},
-                            )
-                        )
-                    ):
-                        advanced.append(record.candidate_id)
-                    if (
-                        self._wedge_be_auto_paper_enabled
-                        and record.robot_state is not None
-                        and record.signal_snapshot.get("pattern")
-                        in ("Falling Wedge", "Rising Wedge")
-                        and self._advance_open_wedge_be(record)
-                    ):
-                        advanced.append(record.candidate_id)
+            # Keep each complete action serialized with native handoff. A
+            # callback may have changed a later record since enumeration.
+            with self._tick_lock:
+                try:
+                    fresh = self._store().get_robot_candidate(record.candidate_id)
+                except Exception as error:
+                    # An unavailable fresh read cannot authorize work or prove
+                    # a candidate fault. Preserve the rest of the monitor pass.
+                    print(
+                        "[ROBOT CANDIDATE READ ERROR] "
+                        f"candidate_id={record.candidate_id} error={type(error).__name__}"
+                    )
                     continue
-                if self._advance_one(record):
-                    advanced.append(record.candidate_id)
-            except Exception as error:
-                print(
-                    "[ROBOT CANDIDATE ERROR] "
-                    f"candidate_id={record.candidate_id} error={error}"
-                )
-                self._record_execution_error(record, error)
-                continue
+                if fresh != record:
+                    continue
+                try:
+                    if record.status == "OPEN":
+                        if (
+                            record.robot_state is not None
+                            and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                            and record.robot_state.get("phase") == "BOX_ENTRY_READY"
+                            and (
+                                self._advance_owned_box_impulse(record)
+                                if (record.robot_state.get("execution") or {}).get("entry_mode")
+                                    == BOX_IMPULSE_LIMIT_MODE
+                                else self._advance_mirror_box(record)
+                                or self._sync_box_trade(
+                                    record, record.robot_state.get("execution") or {},
+                                )
+                            )
+                        ):
+                            advanced.append(record.candidate_id)
+                        if (
+                            self._wedge_be_auto_paper_enabled
+                            and record.robot_state is not None
+                            and record.signal_snapshot.get("pattern")
+                            in ("Falling Wedge", "Rising Wedge")
+                            and self._advance_open_wedge_be(record)
+                        ):
+                            advanced.append(record.candidate_id)
+                        continue
+                    if (self._wedge_native_first_entry
+                            and record.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")
+                            and (record.robot_state or {}).get("phase") == "WAITING_BREAKOUT"
+                            and (record.robot_state or {}).get("execution") in (None, {})
+                            and "entry_capital_stage" not in (record.robot_state or {})):
+                        from terminal.application.robot_portfolio import stage_native_wedge_targeting
+                        if stage_native_wedge_targeting(
+                                self._store(), self._account_id, record, now_ms=self._now_ms()) is not None:
+                            advanced.append(record.candidate_id)
+                            continue  # receipt must bind the new revision
+                    if self._advance_one(record):
+                        advanced.append(record.candidate_id)
+                except Exception as error:
+                    print(
+                        "[ROBOT CANDIDATE ERROR] "
+                        f"candidate_id={record.candidate_id} error={error}"
+                    )
+                    self._record_execution_error(record, error)
+                    continue
         return tuple(advanced)
 
     def _advance_open_wedge_be(self, record: RobotCandidateRecord) -> bool:
@@ -603,7 +796,18 @@ class RobotBreakoutMonitor:
             raise RobotBreakoutMonitorError("Wedge BE execution state is malformed")
         candle = None
         fade_receipt = None
-        if ("wedge_be_partial_intent" not in execution
+        # Latched catapult recovery is independent of new market evidence.
+        if "wedge_catapult_intent" in execution:
+            result = step(record.candidate_id, record.symbol.value, None)
+            return getattr(result, "status", None) is CommandResultStatus.COMPLETED
+        has_partial = "wedge_be_partial_intent" in execution
+        remainder_observation = (
+            has_partial and self._wedge_remainder_catapult_paper_enabled
+            and ("wedge_be_stop_intent" in execution
+                 or "wedge_be_stop_sufficient" in execution)
+            and "robot_close_all_manual_intent" not in execution
+        )
+        if ((not has_partial or remainder_observation)
                 and self._impulse_fade_paper_enabled
                 and self._get_pattern_flow_evidence is not None):
             # Only certified, same-candidate evidence may be evaluated by
@@ -612,13 +816,13 @@ class RobotBreakoutMonitor:
                 fade_receipt = self._get_pattern_flow_evidence(record)
             except Exception:
                 fade_receipt = None
-        if "wedge_be_partial_intent" not in execution:
+        if not has_partial or (remainder_observation and fade_receipt is not None):
             # Keep the legacy +2R candle available even with a candidate
             # fade source, so an unqualified fade never masks the old exit.
             try:
                 source = self._get_closed_candle(record.symbol.value)
             except Exception:
-                if fade_receipt is None:
+                if not has_partial and fade_receipt is None:
                     raise
                 source = None
             if isinstance(source, Mapping):
@@ -635,7 +839,7 @@ class RobotBreakoutMonitor:
                                 candle = {"time_ms": timestamp, "high": high, "low": low}
                         except (KeyError, ValueError, TypeError, ArithmeticError):
                             pass
-            if candle is None and fade_receipt is None:
+            if not has_partial and candle is None and fade_receipt is None:
                 return False
         if fade_receipt is not None:
             result = step(
@@ -662,6 +866,10 @@ class RobotBreakoutMonitor:
                 execution = record.robot_state.get("execution") or {}
                 try:
                     if record.signal_snapshot.get("pattern") == "IKIGAI_BOX":
+                        if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+                            if self._advance_owned_box_impulse(record):
+                                advanced.append(record.candidate_id)
+                            continue
                         if self._sync_box_trade(record, execution):
                             advanced.append(record.candidate_id)
                         # Exposure proven owned and protected in this epoch: the
@@ -694,6 +902,16 @@ class RobotBreakoutMonitor:
                 continue
             phase = record.robot_state.get("phase")
             execution = record.robot_state.get("execution") or {}
+
+            if (record.signal_snapshot.get("pattern") == "Triangle Compression"
+                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
+                if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+                    try:
+                        if self._advance_owned_triangle_impulse(record, fill_only=True):
+                            advanced.append(record.candidate_id)
+                    except Exception as error:
+                        self._record_execution_error(record, error)
+                continue
 
             if phase == "BOX_ENTRY_READY":
                 try:
@@ -1199,6 +1417,36 @@ class RobotBreakoutMonitor:
         return True
 
     def _advance_one(self, record: RobotCandidateRecord) -> bool:
+        if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+            return self._advance_owned_triangle_impulse(record)
+        if record.signal_snapshot.get("pattern") == "Triangle Compression":
+            if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
+                return self._advance_owned_triangle_impulse(record)
+            # Unbound legacy runtime still rejects unsupported, unstaged
+            # candidates. No candle-derived entry fallback for staged ones.
+            if record.robot_state is None:
+                self._invalidate_unsupported_pattern(
+                    record, robot_state_machine.RobotStateMachineError(
+                        "unsupported Robot v0.1 pattern: Triangle Compression"))
+                return True
+            # Do not bind direction from candles or churn source revisions.
+            # Release the inert slot only at the original apex or durable STOP.
+            if (record.robot_state.get("execution") in (None, {})
+                    and record.robot_state.get("phase") in (
+                        robot_state_machine.PHASE_WAITING_BREAKOUT,
+                        robot_state_machine.PHASE_WAITING_RETEST,
+                        robot_state_machine.PHASE_RETEST_DETECTED)):
+                runtime = self._store().get_robot_runtime_state(self._account_id)
+                if runtime is not None and runtime.mode == "ROBOT_STOPPED":
+                    self._invalidate_pre_entry_candidate(record, reason="ROBOT_STOPPED before Triangle impulse")
+                    return True
+                if not robot_state_machine.triangle_snapshot_live_at(record.signal_snapshot, self._now_ms()):
+                    self._persist_state(record, {
+                        **record.robot_state, "phase": robot_state_machine.PHASE_EXPIRED_AT_APEX,
+                        "last_event": robot_state_machine.EVENT_EXPIRED_AT_APEX,
+                    })
+                    return True
+            return False
         if (
             record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
             and record.robot_state is not None
@@ -1209,6 +1457,7 @@ class RobotBreakoutMonitor:
         if robot_l_shape.is_l_shape_snapshot(record.signal_snapshot):
             return self._advance_l_shape(record)
 
+        wedge_first = self._wedge_first_targeting(record)
         if record.robot_state is None:
             try:
                 state, _event = robot_state_machine.initialize_state(
@@ -1246,6 +1495,7 @@ class RobotBreakoutMonitor:
                 return True
             if (
                 state.get("phase") != robot_state_machine.PHASE_EXPIRED_AT_APEX
+                and not wedge_first
                 and self._get_admission_catchup_candles is not None
             ):
                 candles = self._get_admission_catchup_candles(
@@ -1262,6 +1512,9 @@ class RobotBreakoutMonitor:
 
         phase = record.robot_state.get("phase")
         execution = record.robot_state.get("execution") or {}
+        if wedge_first and (not isinstance(execution, Mapping) or not any(
+                execution.get(key) for key in ("limit_order_id", "impulse_entry_intent", "late_market_intent"))):
+            return self._advance_wedge_first_targeting(record)
         if (isinstance(execution, Mapping)
                 and execution.get("entry_mode") == IMPULSE_EARLY_LIMIT_ENTRY_MODE):
             return self._advance_impulse_early_limit(record)
@@ -1322,6 +1575,20 @@ class RobotBreakoutMonitor:
         if (isinstance(execution, Mapping)
                 and execution.get("entry_mode") == IMPULSE_EARLY_LIMIT_ENTRY_MODE):
             return self._advance_impulse_early_limit(record)
+        if self._mirror_first_targeting(record):
+            if not isinstance(execution, Mapping):
+                self._escalate_reconciliation("ROBOT_MIRROR_ENTRY_LINEAGE_UNPROVEN")
+                return False
+            if not any(execution.get(key) for key in (
+                    "limit_order_id", "impulse_entry_intent", "late_market_intent")):
+                return self._advance_mirror_first_targeting(record)
+        if self._l_shape_first_targeting(record):
+            if not isinstance(execution, Mapping):
+                self._escalate_reconciliation("ROBOT_L_SHAPE_ENTRY_LINEAGE_UNPROVEN")
+                return False
+            if not any(execution.get(key) for key in (
+                    "limit_order_id", "impulse_entry_intent", "late_market_intent")):
+                return self._advance_l_shape_first_targeting(record)
         if (phase == robot_l_shape.PHASE_WAITING_RETEST
                 and record.signal_snapshot.get("pattern") == "L-shape"
                 and self._impulse_l_shape_paper_enabled
@@ -1450,6 +1717,72 @@ class RobotBreakoutMonitor:
         self._persist_execution(record, execution)
         return True
 
+    def on_box_impulse_observation(self, record, ready_epoch) -> bool:
+        """One source-triggered step on the existing monitor/owner path.
+
+        The observer calls off-owner; it has no store or order authority.
+        Never queue an expired opportunity behind the normal minute tick.
+        The same idle guard protects this arm-to-commit interval.
+        """
+        if (not self._box_impulse_paper_enabled or self._account_id.value != "paper"
+                or not self._started or self._stop.is_set()
+                or record.trading_account_id != self._account_id
+                or record.status != "APPROVED"
+                or record.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+                or (record.robot_state or {}).get("phase") != "BOX_ENTRY_READY"
+                or (record.robot_state or {}).get("execution") not in (None, {})
+                or (record.robot_state or {}).get("mirror_parent_candidate_id") is not None
+                or type(ready_epoch) is not int):
+            logging.getLogger(__name__).info("ROBOT_BOX_ENTRY_REJECT reason=MONITOR_SCOPE_OR_STOPPED")
+            return False
+        step = getattr(self._action_executor, "box_impulse_entry", None)
+        if not callable(step) or not self._tick_lock.acquire(blocking=False):
+            logging.getLogger(__name__).info("ROBOT_BOX_ENTRY_REJECT reason=MONITOR_EXECUTOR_OR_BUSY")
+            return False
+        try:
+            if self._stop.is_set():
+                logging.getLogger(__name__).info("ROBOT_BOX_ENTRY_REJECT reason=MONITOR_STOP_REQUESTED")
+                return False
+            return step(record, ready_epoch) is not None
+        finally:
+            self._tick_lock.release()
+
+    def on_triangle_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(record, ready_epoch, wedge=False)
+
+    def on_wedge_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(record, ready_epoch, wedge=True)
+
+    def on_l_shape_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(record, ready_epoch, wedge=False, l_shape=True)
+
+    def on_mirror_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(record, ready_epoch, wedge=False, mirror=True)
+
+    def _on_boundary_impulse_observation(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False) -> bool:
+        """One intrabar owner attempt, under the same idle guard as Box."""
+        from terminal.market_data.passive_box_replay import (
+            triangle_recent_directions, wedge_recent_directions, l_shape_recent_directions, mirror_recent_directions,
+        )
+        directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
+                      wedge_recent_directions if wedge else triangle_recent_directions)
+        if (self._account_id.value != "paper" or not self._started or self._stop.is_set()
+                or record.trading_account_id != self._account_id
+                or type(ready_epoch) is not int
+                or not directions(record, decision_ms=self._now_ms())):
+            return False
+        step = getattr(self._action_executor,
+                       "mirror_impulse_entry" if mirror else "l_shape_impulse_entry" if l_shape else
+                       "wedge_impulse_entry" if wedge else "triangle_impulse_entry", None)
+        if not callable(step) or not self._tick_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._stop.is_set():
+                return False
+            return step(record, ready_epoch) is not None
+        finally:
+            self._tick_lock.release()
+
     def _advance_box_entry_ready(
         self, record: RobotCandidateRecord, *, match_resting_orders: bool = True,
     ) -> bool:
@@ -1505,8 +1838,36 @@ class RobotBreakoutMonitor:
                 RobotBreakoutMonitorError("resuming committed Box EXIT-0"),
             )
             return False
+        if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+            return self._advance_owned_box_impulse(record)
+        if ("entry_capital_stage" in record.robot_state
+                and (not self._box_impulse_paper_enabled or execution)):
+            # A staged native Box may not fall back to a legacy grid/market
+            # path after restart, configuration change or ambiguous state.
+            return False
         source = self._box_source(record, execution)
         catchup = execution.get("box_catchup")
+        if (self._box_impulse_paper_enabled
+                and self._account_id.value == "paper"
+                and record.robot_state.get("mirror_parent_candidate_id") is None
+                and not isinstance(catchup, Mapping)
+                and not self._store().load_box_order_ownership(source.candidate_id)):
+            # An enabled standalone first attempt is exclusively source-
+            # triggered. Missing source never selects the old grid.
+            _, terminal_stop = self._read_admission_gate()
+            if terminal_stop:
+                self._invalidate_pre_entry_candidate(
+                    record, reason="ROBOT_STOPPED before Box impulse entry",
+                )
+                return True
+            if "entry_capital_stage" not in record.robot_state:
+                from terminal.application.robot_portfolio import stage_native_box_targeting
+                return stage_native_box_targeting(
+                    self._store(), self._account_id, record, now_ms=self._now_ms(),
+                ) is not None  # next receipt must bind the new revision
+            return False
+        if "entry_capital_stage" in record.robot_state:
+            return False  # no marked candidate may enter the legacy path
         if (
             record.robot_state.get("mirror_parent_candidate_id") is not None
             and self._linked_mirror_parent(record) is None
@@ -1780,6 +2141,127 @@ class RobotBreakoutMonitor:
         record = self._confirm_entry_admission(record, execution)
         return self._sync_box_trade(record, execution, create_trade=True)
 
+    def _advance_owned_triangle_impulse(self, record, *, fill_only=False) -> bool:
+        """Retire the single entry remainder, protect only actual owned fills.
+
+        Do not reprice, resend, refresh Admission or require a closed candle.
+        The ordered matcher independently checks the original wave.
+        """
+        from terminal.application.triangle_impulse_entry import (
+            triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
+            l_shape_owned_order_identity_valid, mirror_owned_order_identity_valid,
+        )
+
+        phase = (record.robot_state or {}).get("phase")
+        wedge = phase == "WEDGE_IMPULSE_ENTRY"
+        l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
+        mirror = phase == "MIRROR_IMPULSE_ENTRY"
+        identity_valid = (mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
+                          wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
+        family = "MIRROR" if mirror else "L_SHAPE" if l_shape else "WEDGE" if wedge else "TRIANGLE"
+        execution = dict((record.robot_state or {}).get("execution") or {})
+        if self._hold_unproven_emergency_close(record, execution):
+            return False
+        store = self._store()
+        try:
+            intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+                               "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+            order = store.get_robot_paper_limit_by_create_action(
+                self._account_id, record.symbol, intent["client_action_id"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            order = None
+        if order is None or not identity_valid(record, order):
+            self._escalate_reconciliation(f"ROBOT_{family}_ENTRY_OWNERSHIP_UNPROVEN")
+            return False
+        if fill_only and order.filled_quantity == 0:
+            return False
+        if order.filled_quantity == 0 and order.status not in INACTIVE_LIMIT_STATUSES:
+            runtime = store.get_robot_runtime_state(self._account_id)
+            if (runtime is not None and runtime.mode == "ROBOT_RUNNING"
+                    and runtime.recovery_status == "READY"
+                    and runtime.version == intent.get("entry_admission_version")
+                    and type(intent.get("expires_at_ms")) is int
+                    and self._now_ms() <= intent["expires_at_ms"]
+                    and (not mirror or not record.robot_state.get("mirror_first_retest_event_ms"))
+                    and self._pre_entry_block_reason(record, allowed_limit_order_id=order.order_id.value) is None):
+                return False
+        if order.status not in INACTIVE_LIMIT_STATUSES:
+            result = self._action_executor.cancel_limit(PaperLimitCancelRequest(
+                _cancel_partial_remainder_action_id(record.candidate_id),
+                record.symbol.value, order.order_id.value))
+            order = store.get_robot_paper_limit_by_create_action(
+                self._account_id, record.symbol, intent["client_action_id"])
+            if (getattr(result, "status", None) != CommandResultStatus.COMPLETED
+                    or order is None or order.status not in INACTIVE_LIMIT_STATUSES
+                    or not identity_valid(record, order)):
+                self._escalate_reconciliation(f"ROBOT_{family}_ENTRY_CANCEL_UNPROVEN")
+                return False
+        fresh = store.get_robot_candidate(record.candidate_id)
+        if fresh is None or fresh.status != "APPROVED":
+            return False
+        if order.filled_quantity > 0:
+            return self._finalize_trade(
+                fresh, fresh.robot_state["execution"], entry_path="LIMIT",
+                actual_wv=min(order.filled_quantity / order.quantity, Decimal(1)))
+        if (store.load_executions_for_order(self._account_id, order.order_id)
+                or self._pre_entry_block_reason(fresh, allowed_limit_order_id=order.order_id.value) is not None):
+            self._escalate_reconciliation(f"ROBOT_{family}_UNFILLED_FLAT_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(fresh, reason=f"{family}_IMPULSE_ENTRY_TERMINAL_UNFILLED")
+        return True
+
+    def _advance_owned_box_impulse(self, record: RobotCandidateRecord) -> bool:
+        """Continue only the committed single ENTRY, never fall back to a grid.
+
+        The ordered fill path independently fences matching by original epoch
+        and quote lifetime. This pass retires the remainder and keeps all
+        actual exposure on the existing Box STOP/TAKE lifecycle.
+        """
+        execution = dict((record.robot_state or {}).get("execution") or {})
+        source = self._box_source(record, execution)
+        owners = self._store().load_box_order_ownership(source.candidate_id)
+        entries = tuple(owner for owner in owners if owner.role == "ENTRY")
+        if len(entries) != 1 or entries[0].slot != 1:
+            self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_OWNERSHIP_CONFLICT")
+            return False
+        order = self._store().get_paper_limit(entries[0].order_id.value, self._account_id)
+        if order is None:
+            self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_ORDER_MISSING")
+            return False
+        proof = self._store().prove_box_owned_position(source.candidate_id)
+        # Protection first, even when evidence or Admission has expired.
+        if proof.entry_quantity > 0:
+            if not self._sync_box_trade(record, execution):
+                return False
+            record = self._store().get_robot_candidate(record.candidate_id)
+            if record is None or record.status not in {"APPROVED", "OPEN"}:
+                return True
+            execution = dict((record.robot_state or {}).get("execution") or {})
+        runtime = self._store().get_robot_runtime_state(self._account_id)
+        now = self._now_ms()
+        admitted = (runtime is not None and runtime.mode == "ROBOT_RUNNING"
+                    and runtime.recovery_status == "READY"
+                    and not self._store().robot_symbol_quarantine_candidate_ids(
+                        self._account_id, record.symbol))
+        if order.status not in INACTIVE_LIMIT_STATUSES:
+            if admitted and box_impulse_entry_window_valid(
+                record, order, ready_version=runtime.version, event_ms=now, now_ms=now,
+            ):
+                return proof.entry_quantity > 0
+            self._mirror_cancel_owned_limits(record, source, roles={"ENTRY"})
+            order = self._store().get_paper_limit(order.order_id.value, self._account_id)
+            if order is None or order.status not in INACTIVE_LIMIT_STATUSES:
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_CANCEL_UNPROVEN")
+                return False
+        proof = self._store().prove_box_owned_position(source.candidate_id)
+        if proof.entry_quantity > 0:
+            return self._sync_box_trade(record, execution)
+        if order.filled_quantity != 0 or proof.remaining_quantity != 0:
+            self._escalate_reconciliation("ROBOT_BOX_IMPULSE_FLAT_UNPROVEN")
+            return False
+        self._invalidate_pre_entry_candidate(record, reason="BOX_IMPULSE_ENTRY_TERMINAL_UNFILLED")
+        return True
+
     def _sync_box_trade(
         self,
         record: RobotCandidateRecord,
@@ -1824,6 +2306,19 @@ class RobotBreakoutMonitor:
         if proof.average_entry is None:
             raise RobotBreakoutMonitorError("Box open exposure lacks average entry")
         try:
+            if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+                # The quote's pre-entry STOP is a ceiling on risk, even if a
+                # later actual fill would allow a wider legacy grid STOP.
+                intent = execution["box_impulse_intent"]
+                reserved_stop = Decimal(intent["stop_price"])
+                if not reserved_stop.is_finite() or reserved_stop <= 0:
+                    raise RobotBreakoutMonitorError("Box impulse reserved STOP invalid")
+                if existing_stop is None:
+                    existing_stop = reserved_stop
+                elif record.robot_state["direction"] == "LONG":
+                    existing_stop = max(existing_stop, reserved_stop)
+                else:
+                    existing_stop = min(existing_stop, reserved_stop)
             plan = robot_protection.build_box_stop_only_plan(
                 self._candidate_payload(record),
                 record.robot_state,
@@ -1930,7 +2425,29 @@ class RobotBreakoutMonitor:
         self._record_box_first_fill_protection(record, plan, proof, now_ms)
 
         mirror_execution = record.robot_state.get("execution") or {}
-        if mirror.retest_exit_requested(mirror_execution):
+        if execution.get("entry_mode") == BOX_IMPULSE_LIMIT_MODE:
+            # One genuine ENTRY slot. STOP has already been established
+            # above; never size the TAKE from unfilled grid quantities.
+            owners = self._store().load_box_order_ownership(source.candidate_id)
+            entries = tuple(owner for owner in owners if owner.role == "ENTRY")
+            if len(entries) != 1 or entries[0].slot != 1:
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_OWNERSHIP_CONFLICT")
+                return False
+            entry_order = self._store().get_paper_limit(
+                entries[0].order_id.value, self._account_id,
+            )
+            if entry_order is None:
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_ENTRY_ORDER_MISSING")
+                return False
+            try:
+                spec = build_box_impulse_exit_spec(
+                    source, proof, entry_order, created_at_ms=now_ms,
+                )
+            except (ValueError, TypeError, AttributeError, ArithmeticError):
+                self._escalate_reconciliation("ROBOT_BOX_IMPULSE_TAKE_QUANTITY_UNPROVEN")
+                return False
+            exit_specs = () if spec is None else (spec,)
+        elif mirror.retest_exit_requested(mirror_execution):
             exit_specs = ()                         # the MIRROR remainder close owns the exit now
         elif mirror.is_attached(mirror_execution):
             exit_specs = mirror.partial_exit_specs(
@@ -2962,13 +3479,55 @@ class RobotBreakoutMonitor:
         average_entry = entry_evidence.average_entry
         try:
             payload = self._candidate_payload(record)
-            if robot_l_shape.is_l_shape_snapshot(record.signal_snapshot):
+            if record.signal_snapshot.get("pattern") == "Triangle Compression":
+                intent = execution["triangle_impulse_intent"]
+                if execution.get("entry_mode") != robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
+                    raise robot_protection.RobotProtectionError("Triangle owned intent missing")
+                tick = self._tick_size_provider(record.symbol.value)
+                if tick != Decimal(intent["tick_size"]):
+                    raise robot_protection.RobotProtectionError("Triangle instrument tick changed")
+                if intent["source_phase"] == robot_state_machine.PHASE_RETEST_DETECTED:
+                    context = {**record.robot_state, "phase": robot_state_machine.PHASE_RETEST_DETECTED}
+                    proven_direction, extreme = robot_state_machine.triangle_retest_context(
+                        record.signal_snapshot, context)
+                    if proven_direction != direction:
+                        raise robot_protection.RobotProtectionError("Triangle retest direction changed")
+                    extreme = Decimal(str(extreme))
+                else:
+                    extreme = robot_protection.triangle_latest_opposite_extreme(
+                        record.signal_snapshot, direction)
+                reference, target = robot_protection.wedge_frozen_reference_target(
+                    record.signal_snapshot, direction)
+                plan = robot_protection.build_protection_plan(
+                    payload, record.robot_state, average_entry=average_entry,
+                    structural_extreme=extreme, tick_size=tick,
+                    frozen_signal_reference_price=reference, frozen_scanner_target_price=target,
+                    existing_stop=Decimal(intent["stop_price"]))
+                if plan.take_price != Decimal(intent["take_price"]):
+                    raise robot_protection.RobotProtectionError("Triangle frozen TAKE changed")
+            elif robot_l_shape.is_l_shape_snapshot(record.signal_snapshot):
+                tick = self._tick_size_provider(record.symbol.value)
+                impulse_intent = None
+                if execution.get("entry_mode") in (
+                        robot_entry_limit.L_SHAPE_IMPULSE_LIMIT_MODE, robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE):
+                    impulse_intent = execution["mirror_impulse_intent" if
+                        execution.get("entry_mode") == robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE
+                        else "l_shape_impulse_intent"]
+                    if tick != Decimal(impulse_intent["tick_size"]):
+                        raise robot_protection.RobotProtectionError("L-shape instrument tick changed")
                 plan = robot_protection.build_l_shape_protection_plan(
                     payload,
                     record.robot_state,
                     average_entry=average_entry,
-                    tick_size=self._tick_size_provider(record.symbol.value),
+                    tick_size=tick,
+                    existing_stop=(Decimal(impulse_intent["stop_price"])
+                                   if impulse_intent is not None else None),
                 )
+                if (execution.get("entry_mode") == robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE
+                        and plan.stop_price != Decimal(impulse_intent["stop_price"])):
+                    raise robot_protection.RobotProtectionError("MIRROR frozen STOP changed")
+                if impulse_intent is not None and plan.take_price != Decimal(impulse_intent["take_price"]):
+                    raise robot_protection.RobotProtectionError("L-shape frozen TAKE changed")
             else:
                 structural_extreme = self._structural_extreme(
                     record.signal_snapshot, direction,
@@ -2982,12 +3541,22 @@ class RobotBreakoutMonitor:
                     if execution.get("stop_price")
                     else None
                 )
+                wedge_intent = None
+                if execution.get("entry_mode") == robot_entry_limit.WEDGE_IMPULSE_LIMIT_MODE:
+                    wedge_intent = execution["wedge_impulse_intent"]
+                    if tick_size != Decimal(wedge_intent["tick_size"]):
+                        raise robot_protection.RobotProtectionError("Wedge instrument tick changed")
+                    existing_stop = robot_protection.tighten_stop(
+                        direction, existing_stop=existing_stop,
+                        proposed_stop=Decimal(wedge_intent["stop_price"]))
                 plan = robot_protection.build_protection_plan(
                     payload, record.robot_state,
                     average_entry=average_entry, structural_extreme=structural_extreme,
                     tick_size=tick_size, frozen_signal_reference_price=reference_price,
                     frozen_scanner_target_price=target_price, existing_stop=existing_stop,
                 )
+                if wedge_intent is not None and plan.take_price != Decimal(wedge_intent["take_price"]):
+                    raise robot_protection.RobotProtectionError("Wedge frozen TAKE changed")
         except Exception as error:
             self._fail_closed_unprotected_fill(
                 record, error, entry_path=entry_path, entry_evidence=entry_evidence,
@@ -3611,6 +4180,10 @@ class RobotBreakoutMonitor:
         if fresh is None or fresh.status not in {"APPROVED", "OPEN"} or fresh.robot_state is None:
             return record
         current = dict(fresh.robot_state.get("execution") or {})
+        if current.get("entry_mode") in (
+                robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE, robot_entry_limit.WEDGE_IMPULSE_LIMIT_MODE,
+                robot_entry_limit.L_SHAPE_IMPULSE_LIMIT_MODE, robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE):
+            return fresh  # A new READY epoch cannot renew the original impulse.
         if execution is not None:
             execution["entry_admission_version"] = state.version
         if current.get("entry_admission_version") == state.version:
@@ -4576,6 +5149,12 @@ class RobotBreakoutMonitor:
                     net = trade.realized_pnl_usdt - trade.fees_costs_usdt
             prior.append({"mirror": other, "closed": closed, "net_pnl_usdt": net})
         return prior
+
+    def prepare_mirror_impulse_campaign(self, record: RobotCandidateRecord, quote):
+        """Off-owner preparation for the existing MIRROR attachment policy."""
+        from terminal.application.triangle_impulse_entry import prepare_mirror_impulse_campaign
+        return prepare_mirror_impulse_campaign(
+            self._store(), record, quote, decide=self._mirror_standalone_attachment)
 
     def _mirror_standalone_attachment(self, record: RobotCandidateRecord, plan) -> dict[str, object]:
         """Durable decision for a standalone MIRROR entry, except transient failures (retry without orders)."""

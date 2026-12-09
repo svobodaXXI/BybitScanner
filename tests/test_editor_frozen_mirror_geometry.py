@@ -14,6 +14,8 @@ def frozen_event():
         "symbol": "ALCHUSDT",
         "timeframe": "5",
         "level_id": "lvl-source-1",
+        "source": "swing_zone", "pattern": None,
+        "event_kind": "breakout", "retest_confirmed": False,
         "candles": [
             {"open_time_ms": 1000, "open": 10.0, "high": 11.0, "low": 9.0, "close": 10.0},
             {"open_time_ms": 301000, "open": 10.0, "high": 11.0, "low": 9.0, "close": 10.0},
@@ -21,6 +23,7 @@ def frozen_event():
         "levels": [{
             "level_id": "lvl-source-1",
             "selected": True,
+            "source": "swing_zone", "pattern": None,
             "anchors": [[1000, 10.0]],
             "boundary": {
                 "anchor_time_ms": 1000, "anchor_price": 10.0,
@@ -36,6 +39,10 @@ class MirrorFrozenGeometryTests(unittest.TestCase):
         self.assertIsNotNone(snap)
         self.assertEqual(snap["signal_id"], "mirror-origin:abc")
         self.assertEqual(snap["boundaries"][0]["kind"], "horizontal-ray")
+        self.assertEqual(snap["mirror_origin"], {
+            "level_id": "lvl-source-1", "source": "swing_zone",
+            "pattern": None, "retest_confirmed": False,
+        })
         self.assertEqual(snap["boundaries"][0]["anchors"], [
             {"bar_open_time_ms": 1000, "price": 10.0},
         ])
@@ -85,6 +92,20 @@ class MirrorFrozenGeometryTests(unittest.TestCase):
             "boundary_id": source.level_id, "kind": "horizontal-ray",
             "anchors": [{"bar_open_time_ms": 2 * step, "price": 0.23}],
         }])
+
+    def test_horizontal_pattern_boundary_remains_pattern_and_conflict_refuses_snapshot(self):
+        event = frozen_event()
+        event.update(source="pattern_boundary", pattern="Rising Wedge")
+        event["levels"][0].update(source="pattern_boundary", pattern="Rising Wedge")
+        snap = build_mirror_geometry_snapshot("mirror-origin:abc", event)
+        self.assertEqual(snap["mirror_origin"]["source"], "pattern_boundary")
+        self.assertEqual(snap["mirror_origin"]["pattern"], "Rising Wedge")
+        event["levels"][0]["source"] = "swing_zone"
+        self.assertIsNone(build_mirror_geometry_snapshot("mirror-origin:abc", event))
+        snap["mirror_origin"]["level_id"] = "foreign"
+        with self.assertRaises(ValueError):
+            validate_snapshot(snap, candidate_id="mirror-origin:abc",
+                              symbol="ALCHUSDT", timeframe="5")
 
     def test_image_only_mirror_archive_is_not_a_frozen_editor_source(self):
         # The delivery archive can succeed with PNG-only evidence. That must

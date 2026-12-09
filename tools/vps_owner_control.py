@@ -49,7 +49,7 @@ def _read_owner_fields(request: str, *, run=subprocess.run) -> dict:
     try:
         result = run(
             ["systemctl", "show", "--no-pager",
-             "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description",
+             "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description,InvocationID",
              unit_name(request)],
             capture_output=True, text=True, timeout=12, check=False,
         )
@@ -79,6 +79,35 @@ def _owner_state(fields: dict) -> str:
         # An inactive/dead or otherwise unexpected unit is not an executing
         # request. Never label an unknown lifecycle state RUNNING.
         return "UNPROVEN"
+
+
+# Only an exact, public-safe canonical refusal is exported. Do not copy journal text.
+_NATURAL_DRAIN_BLOCKER_LINE = (
+    "BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: Robot PAUSED with OPEN trade: "
+    "natural drain incomplete; backend retained for STOP/TAKE protection; no retry, no deployment"
+)
+
+
+def _diagnostic_drain_blocker(request: str, fields: dict, *, run) -> str | None:
+    invocation = fields.get("InvocationID", "")
+    if REQUEST.fullmatch(invocation) is None or invocation == "0" * 32:
+        return None
+    # Match the trusted journal metadata for this exact systemd invocation,
+    # not a previous attempt for the same target or arbitrary free-form text.
+    try:
+        result = run(
+            ["journalctl", "--no-pager", "--quiet", "--output=cat", "--lines=2",
+             "--grep=^" + _NATURAL_DRAIN_BLOCKER_LINE + "$",
+             "_SYSTEMD_UNIT=" + unit_name(request),
+             "_SYSTEMD_INVOCATION_ID=" + invocation],
+            capture_output=True, text=True, timeout=12, check=False,
+        )
+        if (result.returncode == 0
+                and result.stdout.splitlines() == [_NATURAL_DRAIN_BLOCKER_LINE]):
+            return "NATURAL_DRAIN_INCOMPLETE"
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return None
 
 
 def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subprocess.run) -> dict:
@@ -131,14 +160,25 @@ def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subpr
                 try:
                     with redirect_stdout(StringIO()) as proof:
                         rc = verify_start(target)
-                    if (rc == 0 and
-                            "POSTCHECK=VERIFIED_PAPER_READY" in proof.getvalue().splitlines()):
+                    markers = [line for line in proof.getvalue().splitlines()
+                               if line.startswith("POSTCHECK=")]
+                    if rc == 0 and markers == ["POSTCHECK=VERIFIED_PAPER_READY"]:
                         postcheck = "VERIFIED_PAPER_READY"
+                    elif (rc == 0 and markers == ["POSTCHECK=VERIFIED_PAPER_CORE_ONLY"]
+                          and "PAPER_CORE_READINESS=READY" in proof.getvalue().splitlines()
+                          and "TELEGRAM_READINESS=NOT_READY" in proof.getvalue().splitlines()):
+                        postcheck = "VERIFIED_PAPER_CORE_ONLY"
                 except Exception:
                     pass
             else:
                 postcheck = "NOT_APPLICABLE"
-        return dict(unknown, state=state, result=result, exit_code=code, postcheck=postcheck)
+        outcome = dict(unknown, state=state, result=result, exit_code=code, postcheck=postcheck)
+        if (state == "FAILED" and result == "exit-code" and code == 2
+                and action in ("update", "update-and-start")):
+            blocker = _diagnostic_drain_blocker(request, fields, run=run)
+            if blocker is not None:
+                outcome["blocker_code"] = blocker
+        return outcome
     except Exception:
         return unknown
 
@@ -271,11 +311,15 @@ def _print_unknown_request_intent(request: str) -> None:
             print("REQUEST_INTENT=ABSENT")
             return
         record = json.loads(raw)
-        if not isinstance(record, dict) or set(record) != {
-            "schema", "request_id", "action", "target_sha", "origin",
-            "expected_installed_sha",
-        }:
+        fields = {"schema", "request_id", "action", "target_sha", "origin",
+                  "expected_installed_sha"}
+        if not isinstance(record, dict) or set(record) not in (
+                fields, fields | {"staged_coordinator"}):
             raise ValueError("invalid_intent_shape")
+        if "staged_coordinator" in record and (
+                record["staged_coordinator"] is not True
+                or record["expected_installed_sha"] is None):
+            raise ValueError("invalid_staged_coordinator_intent")
         action, target, origin, old = (
             record["action"], record["target_sha"], record["origin"],
             record["expected_installed_sha"],
@@ -320,7 +364,8 @@ def _reserve_request_intent(request: str, payload: bytes) -> None:
 
 def submit(action: str, sha: str, request: str, origin: str,
            *, run=subprocess.run, uid: int | None = None,
-           expected_installed_sha: str | None = None) -> int:
+           expected_installed_sha: str | None = None,
+           staged_coordinator: bool = False) -> int:
     if action not in ACTIONS:
         raise ValueError("invalid_action")
     if sha == "installed" and action in ("start", "stop", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare"):
@@ -335,6 +380,9 @@ def submit(action: str, sha: str, request: str, origin: str,
             or SHA.fullmatch(expected_installed_sha) is None
             or expected_installed_sha == sha):
         raise ValueError("invalid_approved_predecessor")
+    if type(staged_coordinator) is not bool or (staged_coordinator and (
+            action not in ("update", "update-and-start") or expected_installed_sha is None)):
+        raise ValueError("staged_coordinator_requires_exact_update_predecessor")
     if ORIGIN.fullmatch(origin) is None:
         raise ValueError("invalid_origin")
     unit = unit_name(request)
@@ -351,6 +399,7 @@ def submit(action: str, sha: str, request: str, origin: str,
     payload = (json.dumps({
         "schema": 1, "request_id": request, "action": action, "target_sha": sha,
         "origin": origin, "expected_installed_sha": expected_installed_sha,
+        **({"staged_coordinator": True} if staged_coordinator else {}),
     }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
     try:
         recorded = _read_request_intent(_owner_request_path(request))
@@ -394,7 +443,8 @@ def submit(action: str, sha: str, request: str, origin: str,
     # Staging is necessary only for a *new* update, never to read an
     # already-detached operation after its verified stage has been retired.
     stage = (_verified_take_closed_stage(sha)
-             if action in ("update-take-closed", "update-after-readonly-stop-refusal")
+             if staged_coordinator or action in (
+                 "update-take-closed", "update-after-readonly-stop-refusal")
              else None)
 
     cmd = [
@@ -538,14 +588,29 @@ def verify_start(target: str) -> int:
         if verify_release(root) != target:
             print("POSTCHECK=BLOCKED_SHA_MISMATCH")
             return 2
+        components = {}
         proof = _paper_full_readiness(
             root=root, env_file=Path("/etc/bybitscanner/paper.env"),
             target=target, require_gitless_telegram=True,
+            component_report=components,
         )
         print("INSTALLED_SHA=" + target)
+        # Separate observations; the legacy full acceptance gate is unchanged.
+        print("PAPER_CORE_READINESS=" + (
+            "READY" if components.get("paper_core") == "READY" else "UNPROVEN"))
+        print("TELEGRAM_READINESS=" + (
+            components["telegram"] if components.get("telegram") in ("READY", "NOT_READY")
+            else "UNPROVEN"))
         if proof.startswith("READY:"):
             print("POSTCHECK=VERIFIED_PAPER_READY")
             return 0
+        if components == {"paper_core": "READY", "telegram": "NOT_READY"}:
+            from tools.paper_maintenance import _sealed_degraded_core
+            if _sealed_degraded_core(
+                    root=root, env_file=Path("/etc/bybitscanner/paper.env"),
+                    target=target, report=components):
+                print("POSTCHECK=VERIFIED_PAPER_CORE_ONLY")
+                return 0
         # Do not expose exception text or raw journal data.
         print("POSTCHECK=BLOCKED_PAPER_READINESS")
         return 2
@@ -577,6 +642,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("sha")
     s.add_argument("--request-id", default=None)
     s.add_argument("--origin", default="vps-console")
+    s.add_argument("--staged-coordinator-from", metavar="SHA",
+                   help="execute the same UPDATE from the verified exact target stage, "
+                        "with the installed predecessor pinned under the lifecycle lock")
     q = sub.add_parser("status")
     q.add_argument("request_id")
     proof = q.add_mutually_exclusive_group()
@@ -589,7 +657,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "submit":
             return submit(args.action, args.sha, args.request_id or uuid.uuid4().hex,
-                          args.origin)
+                          args.origin, expected_installed_sha=args.staged_coordinator_from,
+                          staged_coordinator=args.staged_coordinator_from is not None)
         if args.command == "status":
             return status(args.request_id, verify_sha=args.verify_sha,
                           verify_start_sha=args.verify_start_sha)

@@ -99,7 +99,7 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if operation == "observe":
+    if operation in ("observe", "paper_activity"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
@@ -121,7 +121,8 @@ def _request(payload: dict, audience: str, now: int) -> None:
 
 def _safe_owner_snapshot(raw, request):
     fields = OWNER_STATUS_FIELDS | {"state", "result", "exit_code", "postcheck"}
-    if (type(raw) is not dict or set(raw) != fields or not _owner_identity(raw)
+    if (type(raw) is not dict or set(raw) not in (fields, fields | {"blocker_code"})
+            or not _owner_identity(raw)
             or any(raw[k] != request[k] for k in OWNER_STATUS_FIELDS)
             or type(raw["state"]) is not str or raw["state"] not in OWNER_STATES
             or type(raw["result"]) is not str or raw["result"] not in OWNER_RESULTS
@@ -130,6 +131,11 @@ def _safe_owner_snapshot(raw, request):
             or type(raw["postcheck"]) is not str):
         raise ValueError("unsafe owner outcome")
     state, result, code, postcheck = (raw[k] for k in ("state", "result", "exit_code", "postcheck"))
+    if "blocker_code" in raw and not (
+            raw["blocker_code"] == "NATURAL_DRAIN_INCOMPLETE"
+            and state == "FAILED" and result == "exit-code" and code == 2
+            and raw["owner_action"] in ("update", "update-and-start")):
+        raise ValueError("owner blocker inconsistent")
     if state == "UNPROVEN" and (result != "UNKNOWN" or code is not None):
         raise ValueError("unproven owner outcome")
     if state == "RUNNING" and code is not None:
@@ -140,7 +146,7 @@ def _safe_owner_snapshot(raw, request):
     # NOT_APPLICABLE is historical lifecycle evidence only, never PAPER proof.
     expected = ({"VERIFIED_EDITOR_ONLY", "BLOCKED"} if state == "FINISHED_OK"
                 and raw["owner_action"] in EDITOR_ACTIONS else
-                {"VERIFIED_PAPER_READY", "BLOCKED", "NOT_APPLICABLE"}
+                {"VERIFIED_PAPER_READY", "VERIFIED_PAPER_CORE_ONLY", "BLOCKED", "NOT_APPLICABLE"}
                 if state == "FINISHED_OK" and raw["owner_action"] in START_ACTIONS else
                 {"NOT_APPLICABLE"} if state == "FINISHED_OK" else {"NOT_RUN"})
     if postcheck not in expected:
@@ -148,9 +154,53 @@ def _safe_owner_snapshot(raw, request):
     return raw
 
 
-def _safe_reply(snapshot, request):
+ACTIVITY_WINDOW_MS = 3_600_000
+ACTIVITY_SAMPLE_LIMIT = 2000
+_ACTIVITY_COUNTS = frozenset((
+    "paper_auto_allow", "paper_auto_wait", "paper_auto_other",
+    "wait_portfolio_cap", "wait_reentry", "wait_symbol_owned",
+    "last_attempt_trade_unproven", "approved_candidates",
+    "working_entry_limits", "entries", "open_positions",
+))
+_ACTIVITY_FIELDS = _ACTIVITY_COUNTS | {
+    "state", "build_sha", "since_ms", "until_ms", "sample_count", "truncated",
+}
+
+
+def _safe_paper_activity(raw, request, observed_at):
+    # No raw facts, amounts, identifiers, arbitrary query or partial unknown
+    # counters may leave the public transport. UNKNOWN is deliberately not zero.
+    if type(raw) is dict and raw == {"state": "UNKNOWN"}:
+        return raw
+    if (type(raw) is not dict or set(raw) != _ACTIVITY_FIELDS
+            or raw["state"] != "OBSERVED"
+            or type(raw["build_sha"]) is not str
+            or not _OWNER_SHA.fullmatch(raw["build_sha"])
+            or type(raw["since_ms"]) is not int or type(raw["until_ms"]) is not int
+            or not 0 <= raw["since_ms"] < raw["until_ms"]
+            or raw["until_ms"] - raw["since_ms"] != ACTIVITY_WINDOW_MS
+            or not request["issued_at"] * 1000 <= raw["until_ms"] <= observed_at * 1000
+            or type(raw["sample_count"]) is not int
+            or not 0 <= raw["sample_count"] <= ACTIVITY_SAMPLE_LIMIT
+            or type(raw["truncated"]) is not bool
+            or (raw["truncated"] and raw["sample_count"] != ACTIVITY_SAMPLE_LIMIT)
+            or any(type(raw[k]) is not int or not 0 <= raw[k] <= 100_000
+                   for k in _ACTIVITY_COUNTS)):
+        raise ValueError("unsafe PAPER activity snapshot")
+    if (sum(raw[k] for k in ("paper_auto_allow", "paper_auto_wait", "paper_auto_other"))
+            > raw["sample_count"]
+            or sum(raw[k] for k in ("wait_portfolio_cap", "wait_reentry", "wait_symbol_owned"))
+            > raw["paper_auto_wait"]
+            or raw["last_attempt_trade_unproven"] > raw["wait_reentry"]):
+        raise ValueError("inconsistent PAPER activity counts")
+    return raw
+
+
+def _safe_reply(snapshot, request, observed_at=None):
     if request["operation"] == "observe":
         return _safe_snapshot(snapshot)
+    if request["operation"] == "paper_activity":
+        return _safe_paper_activity(snapshot, request, observed_at)
     return _safe_owner_snapshot(snapshot, request)
 
 
@@ -163,7 +213,7 @@ def sign_request(payload: dict, *, issuer_key: EccKey, audience: str, now: int) 
 def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey,
                     audience: str, clock: Callable[[], int],
                     reserve: Callable[[str, str], bool], fetch: Callable[[str], dict],
-                    owner_status=None) -> bytes:
+                    owner_status=None, paper_activity=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -182,6 +232,10 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         raise ValueError("request already consumed or reservation unproven")
     if request["operation"] == "observe":
         snapshot = _safe_snapshot(observe(fetch))
+    elif request["operation"] == "paper_activity":
+        if paper_activity is None:
+            raise ValueError("PAPER activity reader unavailable")
+        snapshot = paper_activity()
     else:
         if owner_status is None:
             raise ValueError("owner status reader unavailable")
@@ -189,6 +243,8 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
             request["owner_request_id"], request["owner_action"], request["target_sha"]), request)
     observed_at = clock()
     _request(request, audience, observed_at)
+    if request["operation"] == "paper_activity":
+        snapshot = _safe_paper_activity(snapshot, request, observed_at)
     payload = {
         "version": 1, "operation": request["operation"], "audience": audience,
         "request_id": request["request_id"], "request_digest": digest,
@@ -214,4 +270,4 @@ def verify_response(wire: bytes, *, expected_request: bytes, issuer_public: EccK
             or type(data["observed_at"]) is not int
             or not request["issued_at"] <= data["observed_at"] <= now):
         raise ValueError("response correlation unproven")
-    return _safe_reply(data["snapshot"], request)
+    return _safe_reply(data["snapshot"], request, data["observed_at"])

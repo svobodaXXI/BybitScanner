@@ -44,14 +44,16 @@ def test_mirror_subtype_uses_canonical_detector_source_not_horizontal_appearance
     assert mirror_subtype(SOURCE_PATTERN_BOUNDARY, "IKIGAI_BOX", "breakout") == (
         "Граница паттерна · IKIGAI_BOX"
     )
-    assert "смена роли не подтверждена" in mirror_subtype(
-        SOURCE_SWING_ZONE, None, "breakout"
+    assert mirror_subtype(SOURCE_SWING_ZONE, None, "breakout") == (
+        "Горизонтальный зеркальный уровень\nСмена роли не подтверждена"
     )
-    assert "не подтверждена" in mirror_subtype(SOURCE_SWING_ZONE, None, "first_retest")
+    assert mirror_subtype(SOURCE_SWING_ZONE, None, "first_retest") == (
+        "Горизонтальный зеркальный уровень\nСмена роли не подтверждена"
+    )
     assert mirror_subtype(
         SOURCE_SWING_ZONE, None, "first_retest", retest_confirmed=True
-    ) == "Зеркальный уровень"
-    assert mirror_subtype(None, None, "breakout") == "Источник уровня не подтверждён"
+    ) == "Горизонтальный зеркальный уровень\nСмена роли подтверждена"
+    assert mirror_subtype(None, None, "breakout") == "Источник не подтверждён"
 
 
 def test_mirror_card_shows_source_not_merged_alias_or_visual_line():
@@ -64,7 +66,7 @@ def test_mirror_card_shows_source_not_merged_alias_or_visual_line():
     }
     card = mirror_caption(row, "breakout")
     assert "Граница паттерна · Triangle Compression" in card
-    assert "Зеркальный уровень" not in card
+    assert "Горизонтальный зеркальный уровень" not in card
 
 
 def test_frozen_mirror_card_uses_same_original_provenance_as_chart():
@@ -79,7 +81,7 @@ def test_frozen_mirror_card_uses_same_original_provenance_as_chart():
     }
     item = {"level_id": "level-A", "kind": "breakout"}
     caption = frozen_mirror_card_caption("TESTUSDT", "5", item, event)
-    assert caption == "🪞 MIRROR · TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
+    assert caption == "🪞 TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
     # Projected level metadata may have changed while Telegram was offline.
     # The event's caption must agree with its own original chart, not today's
     # value for the same symbol/level.
@@ -166,14 +168,14 @@ def test_initial_mirror_card_is_concise_and_provenance_driven():
         "symbol": "TESTUSDT", "timeframe": "5",
         "level": {"source": "pattern_boundary", "pattern": "Rising Wedge"},
         "status": "UNTESTED", "breakout": {"direction": "UP"},
-    }, "breakout") == "🪞 MIRROR · TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
+    }, "breakout") == "🪞 TESTUSDT · 5m\nГраница паттерна · Rising Wedge"
     assert mirror_caption({
         "symbol": "TESTUSDT", "timeframe": "5",
         "level": {"source": "swing_zone", "pattern": None},
         "status": "UNTESTED",
     }, "breakout") == (
-        "🪞 MIRROR · TESTUSDT · 5m\n"
-        "Горизонтальный уровень · смена роли не подтверждена"
+        "🪞 TESTUSDT · 5m\n"
+        "Горизонтальный зеркальный уровень\nСмена роли не подтверждена"
     )
 
 
@@ -638,3 +640,141 @@ def test_mirror_chart_discloses_gap_between_exact_source_and_event(tmp_path, mon
         # prevents continuous prior-wick inspection.
         assert any("Исходная опора:" in s for s in warnings[-1])
         assert not any("Свеча события отсутствует" in s for s in warnings[-1])
+
+
+@pytest.mark.parametrize("timeframe", ["1", "5"])
+@pytest.mark.parametrize("pattern", ["Rising Wedge", "Falling Wedge", "Triangle Compression"])
+def test_engine_source_geometry_is_not_stretched_across_missing_candles(timeframe, pattern):
+    from mirror_levels.levels import levels_from_geometry
+
+    step = int(timeframe) * 60_000
+    times = [i * step for i in range(15)]
+    geometry = {
+        "upper_line": {"slope": -0.02, "intercept": 10.0,
+                       "anchor_index": 3, "second_index": 7},
+        "lower_line": {"slope": 0.01, "intercept": 8.0,
+                       "anchor_index": 5, "second_index": 9},
+        "end_index": 10,
+    }
+
+    def convert(stamps):
+        return levels_from_geometry(symbol="TESTUSDT", timeframe=timeframe,
+                                    pattern=pattern, geometry=geometry,
+                                    candle_times_ms=stamps, decision_index=12)
+
+    # A gap before both source anchors or after the decision cannot alter
+    # the source-to-decision affine mapping. A later candle is not evidence.
+    outside = [stamp + (step if i >= 2 else 0) + (step if i >= 13 else 0)
+               for i, stamp in enumerate(times)]
+    for stamps in (times, outside):
+        upper, lower = convert(stamps)
+        for level, side in ((upper, "upper"), (lower, "lower")):
+            line = geometry[f"{side}_line"]
+            for i in range(line["anchor_index"], 13):
+                assert level.price_at(stamps[i]) == pytest.approx(
+                    line["slope"] * i + line["intercept"])
+            assert level.confirmed_at_ms == stamps[12] + step
+
+    # Before the second anchor, after both second anchors, and at the
+    # decision: no partial counterpart or distorted trading source survives.
+    for gap_index in (4, 8, 11, 12):
+        damaged = [stamp + (step if i >= gap_index else 0)
+                   for i, stamp in enumerate(times)]
+        assert convert(damaged) == ()
+    duplicate = times.copy()
+    duplicate[6] = duplicate[5]
+    assert convert(duplicate) == ()
+
+
+@pytest.mark.parametrize("timeframe", ["1", "5"])
+def test_mirror_engine_confirmation_uses_exact_scanner_decision(timeframe, monkeypatch):
+    import pandas as pd
+    import mirror_scanner as ms
+    from mirror_levels.levels import SOURCE_SWING_ZONE, horizontal_level
+    from mirror_levels.tracker import STATUS_WAITING, STATUS_UNTESTED, track
+
+    step = int(timeframe) * 60_000
+    times = [i * step for i in range(15)]
+    candles = pd.DataFrame({"time": times, "open": 9.0,
+                            "high": 9.1, "low": 8.9, "close": 9.0})
+    geometry = {
+        "upper_line": {"slope": -0.02, "intercept": 10.0,
+                       "anchor_index": 3, "second_index": 7},
+        "lower_line": {"slope": -0.01, "intercept": 8.0,
+                       "anchor_index": 5, "second_index": 9},
+        "end_index": 10,
+    }
+    swing = horizontal_level(symbol="TESTUSDT", timeframe=timeframe,
+                             source=SOURCE_SWING_ZONE, pattern=None, side="lower",
+                             price=7.0, anchor_time_ms=step, confirmed_at_ms=5 * step)
+    monkeypatch.setattr(ms, "swing_levels", lambda *args, **kwargs: (swing,))
+    monkeypatch.setattr("geometry.l_shape.detect_l_shape", lambda *args: None)
+    result = {"pattern": "Falling Wedge", "geometry": geometry}
+
+    def collect(decision, frame=candles):
+        levels = ms.collect_levels(
+            "TESTUSDT", timeframe, frame,
+            wedge_result={**result, "scanner_source_candle_time_ms": decision})
+        assert swing in levels
+        return [level for level in levels if level.pattern == "Falling Wedge"]
+
+    # Cutoff before fetch, ordinary case, and latest fetched bar already
+    # closed at the Scanner cutoff. The original timestamp is authoritative.
+    for index in (12, 13, 14):
+        (level,) = collect(times[index])
+        assert level.confirmed_at_ms == times[index] + step
+        assert level.provenance["decision_index"] == index
+        assert level.provenance["chart_only_counterpart"]["confirmed_at_ms"] == times[index] + step
+        assert level.anchors == ((times[3], pytest.approx(9.94)),
+                                 (times[7], pytest.approx(9.86)))
+        # The existing tracker must never treat a pre-confirmation cross
+        # as a breakout; the same crossing after confirmation is eligible.
+        def crossing(i):
+            start = i * step
+            return {"open_time_ms": start, "close_time_ms": start + step,
+                    "open": 9.0, "high": 10.5, "low": 8.9, "close": 10.4}
+        before = track(level, [crossing(index)])
+        assert before["status"] == STATUS_WAITING
+        assert track(level, [crossing(index + 1)], record=before)["status"] == STATUS_UNTESTED
+
+    for invalid in (None, times[-1] + step, times[12] + 1, str(times[12])):
+        assert collect(invalid) == []
+    duplicate = candles.copy()
+    duplicate.loc[14, "time"] = times[13]
+    assert collect(times[13], duplicate) == []
+
+    # Legacy direct engine callers still use their explicit closed-prefix
+    # contract when no Scanner timestamp is supplied at all.
+    (legacy,) = [level for level in ms.collect_levels(
+        "TESTUSDT", timeframe, candles, wedge_result=result)
+        if level.pattern == "Falling Wedge"]
+    assert legacy.confirmed_at_ms == times[-2] + step
+
+
+def test_mirror_all_three_panels_project_same_frozen_ray(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from matplotlib.figure import Figure
+    from mirror_event_chart import render_mirror_chart
+
+    snapshot = _old_mirror_source_chart()
+    history = [{"open_time_ms": i * 300_000, "open": 1.0, "high": 1.2,
+                "low": 0.9, "close": 1.1} for i in range(300)]
+    snapshot.update(geometry_candles=history, candles=history[-120:],
+                    event_open_time_ms=history[-1]["open_time_ms"])
+    snapshot["levels"][0]["boundary"]["slope_per_ms"] = 1e-9
+    original_save = Figure.savefig
+    captured = []
+
+    def inspect_save(fig, *args, **kwargs):
+        for axis in fig.axes:
+            rays = [line for line in axis.lines if line.get_color() == "#fbbf24"]
+            assert len(rays) == 1
+            captured.append((list(rays[0].get_xdata()), list(rays[0].get_ydata())))
+        return original_save(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", inspect_save)
+    render_mirror_chart(snapshot, tmp_path / "shared-ray.png")
+    assert len(captured) == 3
+    for (xs, ys), start, count in zip(captured, (0, 0, 180), (300, 120, 120)):
+        assert xs == list(range(count))
+        assert ys == pytest.approx([1.0 + i * 0.0003 for i in range(start, start + count)])

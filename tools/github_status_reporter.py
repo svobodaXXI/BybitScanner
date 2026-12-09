@@ -1,4 +1,4 @@
-"""Read-only, PUBLIC and deliberately coarse VPS/PAPER status -> GitHub Issue #1212.
+"""Read-only, PUBLIC and deliberately coarse VPS/PAPER status -> GitHub Issue #1654 (archive #1212).
 
 One short-lived run from a separately authorized systemd timer; never imported by
 the trading owner. GitHub is observation only, never runtime/trading authority.
@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
-ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1212/comments"
+ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"
 BACKEND = "http://127.0.0.1:8765"
 TELEGRAM = "http://127.0.0.1:8766"
 TOKEN_FILE = Path("/etc/bybitscanner/github-status.token")
@@ -117,7 +117,23 @@ def observe(fetch=_get) -> dict:
     }
     uncertain = (count is None or any(result[k] == "UNKNOWN" for k in
                  ("backend_build_sha", "robot", "recovery", "scanner", "autopilot")))
-    incident = (result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
+    # Startup admission is independent of the displayed runtime mode. A
+    # running PAPER_AUTO configuration must not hide a negative readiness
+    # flag. This is only startup readiness, not per-candidate admission.
+    expected_admission = (result["robot"] == "ROBOT_RUNNING"
+                          and result["recovery"] == "READY"
+                          and result["autopilot"] == "PAPER_AUTO")
+    admission_ready = health.get("robot_admission_ready")
+    if expected_admission and type(admission_ready) is not bool:
+        uncertain = True
+    # Flat positions do not exclude armed entries or unresolved protection work.
+    # Keep the existing position-coverage field separate from manager health.
+    manager_health = coverage.get("healthy")
+    if expected_admission and type(manager_health) is not bool:
+        uncertain = True
+    incident = ((expected_admission and admission_ready is False)
+                or (expected_admission and manager_health is False)
+                or result["recovery"] in {"RECONCILIATION_REQUIRED", "RECONCILING"}
                 or (count is not None and count > 0 and protection != "REPORTED_COVERED")
                 or result["telegram"] == "UNAVAILABLE")
     # A known incident remains actionable even if another source is unknown.
@@ -390,8 +406,101 @@ def wedge_archive_watch(*, token, state_dir, build_sha, now_ms, post,
     _save(path, state)
 
 
+
+# Separate redacted receipt: preserve signed/public status V1.
+BE_EVIDENCE_PATH = "/api/robot/wedge-breakeven-evidence"
+BE_RESULTS = {"NONE", "UNKNOWN", "CONFIRMED"}
+# Bound noisy non-confirmation transitions; historical confirmation is immediate.
+BE_NONCONFIRMATION_INTERVAL_MS = 30 * 60_000
+
+
+def _be_receipt(raw):
+    if (not isinstance(raw, dict)
+            or set(raw) != {"observed_at", "build_sha", "result"}
+            or type(raw["observed_at"]) is not str
+            or not UTC_TIME.fullmatch(raw["observed_at"])
+            or type(raw["build_sha"]) is not str
+            or not SHA.fullmatch(raw["build_sha"])
+            or type(raw["result"]) is not str
+            or raw["result"] not in BE_RESULTS):
+        raise ValueError("unsafe breakeven receipt")
+    return raw
+
+
+def wedge_breakeven_watch(*, token, state_dir, build_sha, now_ms, post, fetch=_get):
+    """Report only a backend-owned historical proof enum, never trading data.
+
+    Missing or malformed evidence is UNKNOWN. A pending receipt survives an
+    uncertain POST and is retried with identical bytes. Confirmation is sticky.
+    """
+    if type(build_sha) is not str or not SHA.fullmatch(build_sha):
+        return
+    path = state_dir / "wedge-breakeven-watch.json"
+    if path.exists() or path.is_symlink():
+        meta = path.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                or meta.st_mode & 0o077 or meta.st_size > 4096):
+            raise ValueError("unsafe breakeven watch state")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(state, dict)
+                or set(state) not in ({"last_result", "pending"},
+                                      {"last_result", "pending", "last_report_at_ms"})
+                or (state["last_result"] is not None and
+                    (type(state["last_result"]) is not str
+                     or state["last_result"] not in BE_RESULTS))):
+            raise ValueError("invalid breakeven watch state")
+        # Legacy state has no timestamp; keep its pending bytes and sticky result.
+        last_report = state.setdefault("last_report_at_ms", None)
+        if last_report is not None and (type(last_report) is not int or last_report < 0):
+            raise ValueError("invalid breakeven report time")
+        if state["pending"] is not None:
+            _be_receipt(state["pending"])
+            if (state["last_result"] == "CONFIRMED"
+                    or state["pending"]["result"] == state["last_result"]):
+                raise ValueError("invalid breakeven pending transition")
+    else:
+        state = {"last_result": None, "pending": None, "last_report_at_ms": None}
+
+    if state["last_result"] == "CONFIRMED":
+        return
+    if state["pending"] is None:
+        result = "UNKNOWN"
+        try:
+            proof = fetch(BACKEND + BE_EVIDENCE_PATH)
+            if (isinstance(proof, dict)
+                    and set(proof) == {"ok", "build_sha", "result"}
+                    and proof["ok"] is True and proof["build_sha"] == build_sha
+                    and type(proof["result"]) is str
+                    and proof["result"] in BE_RESULTS):
+                result = proof["result"]
+        except Exception:
+            pass
+        if result == state["last_result"]:
+            return
+        last_report = state["last_report_at_ms"]
+        if (result != "CONFIRMED" and last_report is not None
+                and now_ms - last_report < BE_NONCONFIRMATION_INTERVAL_MS):
+            return
+        state["pending"] = _be_receipt({
+            "observed_at": datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+            "build_sha": build_sha, "result": result,
+        })
+        _save(path, state)
+
+    receipt = _be_receipt(state["pending"])
+    payload = json.dumps(receipt, sort_keys=True)
+    event_id = hashlib.sha256(("wedge-breakeven-v1|" + payload).encode()).hexdigest()
+    post(token, "BYBITSCANNER_WEDGE_BREAKEVEN_V1\nevent_id=" + event_id
+         + "\n~~~~json\n" + payload + "\n~~~~")
+    state["last_result"] = receipt["result"]
+    state["last_report_at_ms"] = max(now_ms, state["last_report_at_ms"] or 0)
+    state["pending"] = None
+    _save(path, state)
+
+
 def report_once(*, token_file: Path = TOKEN_FILE, state_dir: Path = STATE_DIR,
-                fetch=_get, post=_post, now_ms: int | None = None, wedge_watch=None) -> int:
+                fetch=_get, post=_post, now_ms: int | None = None, wedge_watch=None, be_watch=None) -> int:
     """One bounded observer pass; no operations against trading or PAPER storage."""
     started = time.monotonic()
     try:
@@ -430,6 +539,15 @@ def report_once(*, token_file: Path = TOKEN_FILE, state_dir: Path = STATE_DIR,
             state["queue"].pop(0)
             state["gap"] = False
             _save(path, state)
+        if (be_watch is not None and snapshot["backend"] == "REACHABLE"
+                and SHA.fullmatch(snapshot["backend_build_sha"])
+                and time.monotonic() - started < 30):
+            try:
+                be_watch(token=token, state_dir=state_dir, build_sha=snapshot["backend_build_sha"],
+                         now_ms=now, post=post, fetch=fetch)
+            except Exception:
+                # The existing status and archive reports remain independent.
+                pass
         if (wedge_watch is not None and snapshot["backend"] == "REACHABLE"
                 and SHA.fullmatch(snapshot["backend_build_sha"])
                 and time.monotonic() - started < 40):
@@ -551,7 +669,7 @@ def _enable_pinned_timer(expected_sha: str, *, names, source_paths, label,
 
 
 def main() -> int:
-    result = report_once(wedge_watch=wedge_archive_watch)
+    result = report_once(wedge_watch=wedge_archive_watch, be_watch=wedge_breakeven_watch)
     print("PUBLIC_GITHUB_STATUS=" + ("PUBLISHED_OR_UNCHANGED" if result == 0 else "DEFERRED_OR_DISABLED"))
     return result
 

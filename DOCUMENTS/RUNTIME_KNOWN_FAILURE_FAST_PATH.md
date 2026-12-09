@@ -5,6 +5,16 @@ Date: 2026-09-27
 Purpose: compact evidence-first runbook for recurring Scanner / PAPER Robot / Telegram / desktop-launch failures.  
 Primary objective: minimize owner time. Known failure classes are diagnosed from repository authority and one bounded host snapshot before any exploratory sequence.
 
+## TELEGRAM_UI — Robot opens manual Terminal (2026-11-29)
+
+**Symptom:** fresh Scanner signal's «Робот» opens manual Terminal (possibly previous ticker); do not start with another frontend patch.
+
+**Decisive read-only snapshot:** correlate Nginx access entries near the tap (only time, path, mode, symbol, timeframe, status; no raw URL, credentials or initData). Compare exact live HTTP 200 `http://127.0.0.1:8081/login?mode=AUTOPILOT&symbol=BTCUSDT&timeframe=5m` body to `LOGIN_HTML` parsed as a literal from installed `deploy/terminal_ingress/auth_server.py`; identify port 8091 listener's PID, cwd, script and systemd unit. Combine these in one owner diagnostic when needed. On SPACEUSDT, correct /login → auth 204 → bare / occurred twice. Running allowlist lacked AUTOPILOT while installed source included it. [Evidence #1311](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254423055).
+
+**Known repair:** only if current evidence matches stale auth code, target installed source is verified and unit/dependencies/stop hooks attest isolation, obtain explicit owner permission for one restart of `bybitscanner-terminal-auth.service` only; no trading-service restart, credential/session policy change, STOP/START, DB mutation or LIVE. Require exact served/source equality and anonymous 401/403 afterwards. Unknown dependencies, unexpected code drift or failed restart/postcheck remain BLOCKED; do not retry an ambiguous mutation. [Verified repair](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254644614), [owner acceptance](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254767108). Historical PID/hash are evidence, never reusable authorization.
+
+**Prevention:** effective login equality is a required gateway release postcondition; backend SHA/healthy auth alone are insufficient. If stale, preserve working PAPER and use the isolated recovery boundary, not full STOP replay. Native navigation/geometry/latency acceptance remain separate.
+
 ## MONOLITH — SHA-bound handoff after Backend exit (2026-11-21)
 
 **Symptom:** prior root-owned `.one-flat-handoff-backend-exited-5630a2c6…` receipt binds an already consumed signal to original uninstalled target `872730c5…`. A new `update-take-closed` exact-SHA `e24f32a5…` would fail `one_flat_receipt_mismatch`, not replay an already known Backend exit. This should be caught from the immutable receipt before any new owner command.

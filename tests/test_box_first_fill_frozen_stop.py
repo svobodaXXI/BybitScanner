@@ -177,7 +177,7 @@ def _p1_book(*, quantity="1.17"):
 class HimsOwnerThreadFillTests(unittest.TestCase):
     """The live failure path: owner-thread fill finalization on a partial P1 fill."""
 
-    def setUp(self):
+    def setUp(self, *, direction="LONG", market_slots=()):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.runtime = PaperRuntime(
@@ -188,17 +188,22 @@ class HimsOwnerThreadFillTests(unittest.TestCase):
         _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="READY")
         store = self.runtime.store
         # f1 28.70 / f1.618 28.10 yields exactly the HIMS grid, TAKE and STOP.
+        anchors = ({"anchor_a_price": "29.30", "anchor_b_price": "28.70",
+                    "f1": "28.70", "f1618": "28.10", "f2618": "27.13"}
+                   if direction == "LONG" else
+                   {"anchor_a_price": "27.50", "anchor_b_price": "28.10",
+                    "f1": "28.10", "f1618": "28.70", "f2618": "29.67"})
         source_id = self.runtime._prepare_ikigai_box_robot_plan("HIMSUSDT", "5", {
-            "direction": "LONG", "a_time_ms": 1000, "b_time_ms": 2000, "decision_time_ms": 3000,
-            "anchor_a_price": "29.30", "anchor_b_price": "28.70",
-            "f1": "28.70", "f1618": "28.10", "f2618": "27.13",
+            "direction": direction, "a_time_ms": 1000, "b_time_ms": 2000,
+            "decision_time_ms": 3000, **anchors,
         })
         self.source = store.get_robot_candidate(source_id)
         plan = self.source.signal_snapshot["plan"]
-        self.assertEqual(
-            (plan["limit_prices"], plan["limit_quantities"], plan["take_price"], plan["stop_price"]),
-            (HIMS_PRICES, ["2.21"] * 4, "28.64", "27.98"),
-        )
+        if direction == "LONG":
+            self.assertEqual(
+                (plan["limit_prices"], plan["limit_quantities"], plan["take_price"], plan["stop_price"]),
+                (HIMS_PRICES, ["2.21"] * 4, "28.64", "27.98"),
+            )
         self.candidate, _ = store.handoff_box_plan_to_robot(
             source_id, symbol=self.source.symbol,
             expected_snapshot_sha256=self.source.snapshot_sha256,
@@ -206,18 +211,38 @@ class HimsOwnerThreadFillTests(unittest.TestCase):
         )
         self.assertTrue(store.begin_box_attempt_ownership(source_id))
         specs = build_box_first_grid_specs(self.source, created_at_ms=int(time.time() * 1000))
+        from terminal.application.ikigai_box_catchup import (
+            build_box_market_plans, build_box_market_ownership_specs, durable_box_market_intent,
+        )
+        self.market_plans = ()
+        if market_slots:
+            tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+            price = D(plan["limit_prices"][max(market_slots) - 1])
+            bid, ask = ((price - tick, price) if direction == "LONG" else (price, price + tick))
+            self.planning_book = replace(
+                _p1_book(),
+                bids=(PriceLevel(Price(bid), Quantity(D("20"))),),
+                asks=(PriceLevel(Price(ask), Quantity(D("20"))),),
+            )
+            self.market_plans = build_box_market_plans(self.source, self.planning_book, slots=market_slots)
+        specs = tuple(spec for spec in specs if spec.slot not in market_slots)
         store.create_box_mixed_entry_ownership(
-            source_id, trading_account_id=ACCOUNT, symbol=self.source.symbol, market_orders=(),
+            source_id, trading_account_id=ACCOUNT, symbol=self.source.symbol,
+            market_orders=build_box_market_ownership_specs(self.market_plans),
             limit_orders=specs,
         )
-        # The durable state the monitor writes once it owns a pure-LIMIT grid (HIMS live shape).
+        # The same durable state the monitor writes after exact mixed ownership.
         order_ids = [spec.order_id.value for spec in specs]
         state = dict(self.candidate.robot_state)
         state["execution"] = {
             "entry_mode": "BOX_CATCHUP", "source_box_candidate_id": source_id,
-            "box_catchup": {"market_slots": [], "limit_slots": [1, 2, 3, 4], "market_intents": [],
+            "box_catchup": {"market_slots": list(market_slots),
+                            "limit_slots": [spec.slot for spec in specs],
+                            "market_intents": [durable_box_market_intent(p) for p in self.market_plans],
                             "limit_order_ids": order_ids, "book_received_at_ms": 1},
-            "limit_order_ids": order_ids, "market_order_ids": [], "box_ownership_ready": True,
+            "limit_order_ids": order_ids,
+            "market_order_ids": [p.order_id.value for p in self.market_plans],
+            "box_ownership_ready": True,
         }
         self.candidate = store.save_robot_candidate_state(
             self.candidate.candidate_id, status="APPROVED", robot_state=state,
@@ -323,6 +348,208 @@ class HimsOwnerThreadFillTests(unittest.TestCase):
         self.assertEqual(record.robot_state["execution"]["box_first_fill_protection"], before)
         trade = store.get_open_robot_trade_for_symbol(ACCOUNT, Symbol("HIMSUSDT"))
         self.assertEqual((trade.entry_quantity, trade.stop_price), (D("1.67"), D("27.98")))
+
+
+class BoxCatchupPrefillStopTests(unittest.TestCase):
+    def _assert_stop_boundary(self, direction):
+        HimsOwnerThreadFillTests.setUp(self, direction=direction)
+        store = self.runtime.store
+        symbol = self.source.symbol
+        plan = self.source.signal_snapshot["plan"]
+        stop = D(plan["stop_price"])
+        tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+        sign = D(1 if direction == "LONG" else -1)
+        p4 = next(owner for owner in store.load_box_order_ownership(self.source.candidate_id)
+                  if owner.role == "ENTRY" and owner.slot == 4)
+
+        def book_at(price):
+            bid, ask = ((price - tick, price) if direction == "LONG"
+                        else (price, price + tick))
+            return replace(_p1_book(),
+                           bids=(PriceLevel(Price(bid), Quantity(D("1"))),),
+                           asks=(PriceLevel(Price(ask), Quantity(D("1"))),))
+
+        # Include the spread boundary: entry price is strictly valid, but
+        # the opposite executable quote already triggers STOP on this event.
+        for index, price in enumerate((stop, stop - sign * tick, stop + sign * tick)):
+            with self.subTest(direction=direction, price=price):
+                book = book_at(price)
+                self.runtime.process_robot_market_event(
+                    symbol.value, book, event_id=f"{symbol.value}:gap:{index}",
+                    received_at_ms=book.received_at_ms,
+                )
+                self.assertEqual(store.load_executions_for_symbol(ACCOUNT, symbol), ())
+                self.assertEqual(store.get_paper_limit(p4.order_id.value, ACCOUNT).filled_quantity, 0)
+                self.assertIsNone(store.get_open_robot_trade_for_symbol(ACCOUNT, symbol))
+
+        # A price improvement between P4 and STOP is valid (#1584).
+        # Exercise the actual common matcher with only the P4 slot selected;
+        # the ordinary owner-event tests above cover protection finalization.
+        inside = stop + sign * 2 * tick
+        p4_price = D(plan["limit_prices"][3])
+        self.assertGreaterEqual(sign * (p4_price - inside), 0)
+        book = book_at(inside)
+        self.assertEqual(self.runtime._match_limits_only(
+            symbol, book, f"{symbol.value}:inside",
+            allowed_order_ids={p4.order_id.value},
+        ), 1)
+        fills = store.load_executions_for_order(ACCOUNT, p4.order_id)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].price.value, inside)
+
+    def _assert_armed_stop_precedes_topup(self, direction):
+        HimsOwnerThreadFillTests.setUp(self, direction=direction)
+        store = self.runtime.store
+        symbol = self.source.symbol
+        plan = self.source.signal_snapshot["plan"]
+        tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+        long = direction == "LONG"
+        key = PositionKey(ACCOUNT, Category.LINEAR, symbol, 0)
+        p1 = D(plan["limit_prices"][0])
+
+        def event(bid, ask, qty, sequence):
+            return replace(_p1_book(),
+                           bids=(PriceLevel(Price(bid), Quantity(qty)),),
+                           asks=(PriceLevel(Price(ask), Quantity(qty)),),
+                           source_sequence=sequence, source_update_id=sequence)
+
+        initial = event(p1 - tick if long else p1,
+                        p1 if long else p1 + tick, D("1.17"), 1)
+        self.runtime.process_robot_market_event(
+            symbol.value, initial, event_id=f"{symbol.value}:entry",
+            received_at_ms=initial.received_at_ms,
+        )
+        trade = store.get_open_robot_trade_for_symbol(ACCOUNT, symbol)
+        self.assertIsNotNone(trade)
+        self.assertEqual(trade.entry_quantity, D("1.17"))
+        stop = store.get_protection_projection(key).stop_loss
+        self.assertIsNotNone(stop)
+        self.assertEqual(stop, trade.stop_price)
+        p4 = D(plan["limit_prices"][3])
+        self.assertTrue(stop + tick <= p4 if long else stop - tick >= p4)
+        entry_side = "Buy" if long else "Sell"
+        before = tuple(f for f in store.load_executions_for_symbol(ACCOUNT, symbol)
+                       if f.side.value == entry_side)
+        time.sleep(0.01)
+        crossed = event(stop if long else stop - tick,
+                        stop + tick if long else stop, D("5"), 2)
+        _, obligation = self.runtime.process_robot_market_event(
+            symbol.value, crossed, event_id=f"{symbol.value}:stop",
+            received_at_ms=crossed.received_at_ms,
+        )
+        after = tuple(f for f in store.load_executions_for_symbol(ACCOUNT, symbol)
+                      if f.side.value == entry_side)
+        self.assertEqual(after, before)
+        self.assertIsNotNone(obligation)
+        self.assertEqual((obligation.winning_leg, obligation.status), ("STOP", "RESOLVED"))
+        self.assertEqual(store.get_position_projection(key).side, PositionSide.FLAT)
+        closed = store.get_robot_trade(trade.trade_id)
+        self.assertEqual((closed.exit_reason, closed.entry_quantity), ("STOP", D("1.17")))
+
+    def test_long_armed_stop_precedes_marketable_topup(self):
+        self._assert_armed_stop_precedes_topup("LONG")
+
+    def test_short_armed_stop_precedes_marketable_topup(self):
+        self._assert_armed_stop_precedes_topup("SHORT")
+
+    def test_long_catchup_never_fills_at_or_below_stop(self):
+        self._assert_stop_boundary("LONG")
+
+    def test_short_catchup_never_fills_at_or_above_stop(self):
+        self._assert_stop_boundary("SHORT")
+
+
+class BoxCatchupMarketStopTests(unittest.TestCase):
+    def _assert_market_boundary(self, direction):
+        from terminal.api.models import CommandResultStatus
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.runtime.paper_runtime import _DirectRobotActionExecutor
+
+        HimsOwnerThreadFillTests.setUp(self, direction=direction, market_slots=(1, 2))
+        store = self.runtime.store
+        symbol = self.source.symbol
+        key = PositionKey(ACCOUNT, Category.LINEAR, symbol, 0)
+        first, topup = self.market_plans
+        tick = D(self.source.signal_snapshot["inputs"]["tick_size"])
+        frozen_stop = D(self.source.signal_snapshot["plan"]["stop_price"])
+        long = direction == "LONG"
+
+        def crossed(stop, *, adverse=False):
+            # Spread alone qualifies STOP, despite a still-valid entry quote;
+            # also check the strictly adverse gap.
+            exit_quote = stop - tick if long and adverse else stop + tick if adverse else stop
+            bid, ask = ((exit_quote, stop + tick) if long else (stop - tick, exit_quote))
+            return replace(_p1_book(),
+                           bids=(PriceLevel(Price(bid), Quantity(D("20"))),),
+                           asks=(PriceLevel(Price(ask), Quantity(D("20"))),),
+                           source_sequence=2, source_update_id=2)
+
+        def dispatch(plan, book):
+            # Exercise the exact dispatch wiring and real PAPER API, with an
+            # inline owner dispatcher (this temporary store belongs to the test).
+            with patch.object(self.runtime, "_dispatch_robot_market_book", return_value=self.planning_book), \
+                    patch.object(self.runtime, "_dispatch_robot_command", side_effect=lambda op: op(self.runtime)), \
+                    patch.object(self.runtime, "_robot_execution_book", return_value=book):
+                return self.runtime._dispatch_robot_market_submit(plan.request, plan.identity)
+
+        for adverse in (False, True):
+            with self.subTest(direction=direction, adverse=adverse):
+                result = dispatch(first, crossed(frozen_stop, adverse=adverse))
+                self.assertEqual(result.status, CommandResultStatus.BLOCKED)
+                self.assertEqual(result.reason_code, "BOX_CATCHUP_MARKET_STOP_UNPROVEN")
+                self.assertIsNone(store.get_command(first.identity.command_id))
+                self.assertEqual(store.load_executions_for_symbol(ACCOUNT, symbol), ())
+
+        # Canonical fresh market at the planning price is still executable.
+        book = replace(self.planning_book, received_at_ms=int(time.time() * 1000))
+        result = dispatch(first, book)
+        self.assertEqual(result.status, CommandResultStatus.COMPLETED, result)
+        fills = store.load_executions_for_order(ACCOUNT, first.order_id)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0].quantity.value, first.quantity)
+        self.assertEqual(fills[0].price.value, first.best_price)
+
+        # The real existing monitor owns protection finalization; do not
+        # fabricate an OPEN trade or a protection projection in the fixture.
+        monitor = RobotBreakoutMonitor(
+            lambda: store, ACCOUNT, get_closed_candle=lambda _symbol: None,
+            action_executor=_DirectRobotActionExecutor(self.runtime),
+            tick_size_provider=lambda _symbol: tick,
+            clock_ms=lambda: int(time.time() * 1000),
+            emergency_close_path=self.runtime._owner_emergency_close_path(book),
+        )
+        current = store.get_robot_candidate(self.candidate.candidate_id)
+        self.assertTrue(monitor._sync_box_trade(current, current.robot_state["execution"]))
+        trade = store.get_open_robot_trade_for_symbol(ACCOUNT, symbol)
+        self.assertIsNotNone(trade)
+        stop = store.get_protection_projection(key).stop_loss
+        self.assertEqual(stop, trade.stop_price)
+
+        # A completed stable identity remains an idempotent result, while a
+        # different pending ENTRY cannot add quantity at the same STOP event.
+        time.sleep(0.01)
+        stop_book = crossed(stop)
+        self.assertEqual(dispatch(first, stop_book).status, CommandResultStatus.COMPLETED)
+        self.assertEqual(store.load_executions_for_order(ACCOUNT, first.order_id), fills)
+        denied = dispatch(topup, stop_book)
+        self.assertEqual(denied.status, CommandResultStatus.BLOCKED)
+        self.assertIsNone(store.get_command(topup.identity.command_id))
+        self.assertEqual(store.load_executions_for_order(ACCOUNT, topup.order_id), ())
+        self.assertEqual(store.get_position_projection(key).quantity.value, first.quantity)
+        _, obligation = self.runtime.process_robot_market_event(
+            symbol.value, stop_book, event_id=f"{symbol.value}:market-stop",
+            received_at_ms=stop_book.received_at_ms,
+        )
+        self.assertIsNotNone(obligation)
+        self.assertEqual((obligation.winning_leg, obligation.status), ("STOP", "RESOLVED"))
+        self.assertEqual(store.get_position_projection(key).side, PositionSide.FLAT)
+        self.assertEqual(store.get_robot_trade(trade.trade_id).entry_quantity, first.quantity)
+
+    def test_long_market_stop_prevents_first_entry_and_topup(self):
+        self._assert_market_boundary("LONG")
+
+    def test_short_market_stop_prevents_first_entry_and_topup(self):
+        self._assert_market_boundary("SHORT")
 
 
 def _refuse_stop(*_args, **_kwargs):
@@ -496,6 +723,148 @@ class HimsStopRefusalOwnerThreadCloseTests(HimsOwnerThreadFillTests):
             PositionSide.LONG)
         self.assertEqual(store.robot_symbol_quarantine_candidate_ids(
             ACCOUNT, symbol), (record.candidate_id,))
+
+
+class BoxImpulseOwnerThreadLifecycleTests(unittest.TestCase):
+    def test_real_paper_impulse_partial_fill_stop_cancel_and_take(self):
+        self._exercise_impulse_lifecycle(restart=False, exit_leg="TAKE")
+
+    def test_real_paper_impulse_restart_retires_old_entry_and_preserves_take(self):
+        self._exercise_impulse_lifecycle(restart=True, exit_leg="TAKE")
+
+    def test_real_paper_impulse_restart_preserves_stop_and_closes_exact_remainder(self):
+        self._exercise_impulse_lifecycle(restart=True, exit_leg="STOP")
+
+    def _exercise_impulse_lifecycle(self, *, restart, exit_leg):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from terminal.domain.models import Category, PositionKey, PositionSide, Price, Quantity
+        from terminal.runtime.paper_runtime import PaperRuntime
+        from tests.test_terminal_paper_runtime import MutableBookProvider, _instrument, _set_admission
+
+        from tests.test_sustained_absorption import L200WindowTests
+
+        original, source, receipt, book, now = L200WindowTests().impulse_entry_fixture()
+        account = original.trading_account_id
+        symbol = original.symbol
+        clock = [now]
+        instrument = replace(
+            _instrument(), tick_size=D("0.01"), quantity_step=D("0.1"),
+            min_order_quantity=D("0.1"),
+        )
+        provider = MutableBookProvider(symbol.value, book)
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000", "current_adjusted_equity_usdt": "5000",
+                        "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "time.time", side_effect=lambda: (clock[0] + 0.1) / 1000), patch(
+                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+            runtime = PaperRuntime(
+                Path(directory) / "paper.sqlite3", book_provider=provider,
+                instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                box_impulse_paper_enabled=True,
+            )
+            try:
+                _set_admission(runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+                store = runtime.store
+                saved, _ = store.save_box_plan_only(snapshot=source.signal_snapshot, created_at_ms=3001)
+                record, _ = store.handoff_box_plan_to_robot(
+                    saved.candidate_id, symbol=saved.symbol,
+                    expected_snapshot_sha256=saved.snapshot_sha256,
+                    approved_at_ms=original.approved_at_ms,
+                )
+                self.assertEqual(original, record)
+                epoch = store.get_robot_runtime_state(account).version
+                runtime._box_impulse_observer = SimpleNamespace(get_pinned_box_recent=lambda _: receipt)
+                runtime._box_impulse_coverage_ready = lambda _: True
+                runtime._box_impulse_source_current = lambda _: True
+                runtime._autopilot_protection_health = lambda: True
+                committed = runtime._robot_commit_box_impulse_entry(record, epoch, ({}, 5000))
+                self.assertIsNotNone(committed)
+                intent = committed.robot_state["execution"]["box_impulse_intent"]
+                entry_id = intent["order_id"]
+                stop = D(intent["stop_price"])
+                take = D(intent["take_price"])
+                key = PositionKey(account, Category.LINEAR, symbol, 0)
+                self.assertEqual(len(store.load_box_order_ownership(source.candidate_id)), 1)
+
+                def event(sequence, bid, ask, qty):
+                    update = replace(
+                        book, received_at_ms=clock[0], source_generation=0,
+                        source_sequence=sequence, source_update_id=sequence,
+                        source_event_at_ms=clock[0],
+                        bids=(replace(book.bids[0], price=Price(D(bid)), quantity=Quantity(D(qty))),),
+                        asks=(replace(book.asks[0], price=Price(D(ask)), quantity=Quantity(D(qty))),),
+                    )
+                    provider.set_book(symbol.value, update)
+                    return runtime.process_robot_market_event(
+                        symbol.value, update, event_id=f"{symbol.value}:{sequence}",
+                        received_at_ms=clock[0],
+                    )
+
+                clock[0] += 1
+                event(1, "92.39", "92.4", "0.7")
+                position = store.get_position_projection(key)
+                self.assertEqual((position.side, position.quantity.value), (PositionSide.LONG, D("0.7")))
+                self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
+                trade = store.get_open_robot_trade_for_symbol(account, symbol)
+                self.assertIsNotNone(trade)
+                self.assertEqual(trade.entry_quantity, D("0.7"))
+                self.assertEqual(store.get_paper_limit(entry_id, account).filled_quantity, D("0.7"))
+
+                if restart:
+                    # Reopen the actual same SQLite file; do not inject a new
+                    # READY epoch, source pin, or simulated position/order.
+                    clock[0] += 1
+                    runtime.close()
+                    runtime = PaperRuntime(
+                        Path(directory) / "paper.sqlite3", book_provider=provider,
+                        instrument_snapshot=instrument, instrument_provider=lambda _: instrument,
+                        box_impulse_paper_enabled=True,
+                    )
+                    store = runtime.store
+                    self.assertIsNone(runtime._box_impulse_source_current)
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
+                    self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
+                    # Even before wall-clock expiry a lost original pin cannot
+                    # fill the remaining entry after restart.
+                    self.assertLess(clock[0], intent["expires_at_ms"])
+                    event(2, "92.39", "92.4", "5")
+                    self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
+
+                clock[0] = intent["expires_at_ms"] + 1
+                runtime._box_impulse_source_current = lambda _: False
+                event(3, "92.39", "92.4", "5")
+                self.assertEqual(store.get_position_projection(key).quantity.value, D("0.7"))
+                runtime.robot_synchronize_pending_entries()
+                entry = store.get_paper_limit(entry_id, account)
+                self.assertEqual(entry.status, "cancelled")
+                self.assertEqual(entry.filled_quantity, D("0.7"))
+                owners = store.load_box_order_ownership(source.candidate_id)
+                exits = [o for o in owners if o.role == "EXIT"]
+                self.assertEqual(len(exits), 1)
+                target = store.get_paper_limit(exits[0].order_id.value, account)
+                self.assertEqual((target.quantity, target.price), (D("0.7"), take))
+                self.assertGreaterEqual(store.get_protection_projection(key).stop_loss, stop)
+
+                clock[0] += 1
+                if exit_leg == "TAKE":
+                    event(4, str(take), str(take + D("0.01")), "5")
+                else:
+                    actual_stop = store.get_protection_projection(key).stop_loss
+                    event(4, str(actual_stop - D("0.01")), str(actual_stop), "5")
+                self.assertEqual(store.get_position_projection(key).quantity.value, 0)
+                closed = store.get_robot_trade(trade.trade_id)
+                self.assertEqual(closed.exit_reason, exit_leg)
+                self.assertEqual(store.get_robot_candidate(record.candidate_id).status, "CLOSED")
+                self.assertEqual(store.load_active_paper_limits(account, symbol), ())
+            finally:
+                runtime.close()
 
 
 if __name__ == "__main__":

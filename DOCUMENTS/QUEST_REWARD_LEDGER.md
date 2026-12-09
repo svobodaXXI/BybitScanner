@@ -190,3 +190,32 @@ test count and documentation do not earn XP by themselves.
 - Loot: request-local candidate-order index preserving exact evidence and ambiguity rejection; reusable per-stage latency diagnosis.
 - Note: owner estimate, not instrumented post-release HTTP timing; no measured speedup ratio claimed. No duplicate reward for tests or deployment.
 
+
+
+### REWARD-ROBOT-AUTOPILOT-20261129
+
+- Date: 2026-11-29
+- Type: quest stage
+- Outcome: «Верный портал» — owner accepted Robot button opening Autopilot after stale auth bootstrap was diagnosed and isolated service recovery verified.
+- Evidence: [root cause #1311](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254423055), [host postcheck](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254644614), [owner acceptance](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254767108).
+- XP before: 310
+- XP delta: +25
+- XP after: 335
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: ingress trace plus effective login byte comparison, isolated auth-sidecar recovery fast path.
+- Note: accepted wrong-tab outcome only; no duplicate reward for prior frontend patches, CI, geometry, draft restoration or release prevention still awaiting verification.
+
+### REWARD-EDITOR-CLEAN-CANVAS-20261130
+
+- Date: 2026-11-30
+- Type: quest stage
+- Outcome: «Чистый холст» — owner confirmed clearing prior geometry when creating a new signal, chart panning and scaling work in Editor.
+- Evidence: [owner acceptance #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455#issuecomment-7279874465), [PR #1462](https://github.com/svobodaXXI/BybitScanner/pull/1462), [observed installed package](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7279267231).
+- XP before: 335
+- XP delta: +25
+- XP after: 360
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: independent new-signal geometry view and existing chart pan/price-axis zoom interactions.
+- Note: future ray anchor recapture and returning to previous correction drafts were not independently confirmed by this acceptance; no reward for CI, commits or deployment alone.

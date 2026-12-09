@@ -130,6 +130,92 @@ def test_uninitialized_or_unprotected_ledger_fails_closed(setup):
     assert not calls
 
 
+@pytest.mark.parametrize("operation", ["update", "update-and-start"])
+def test_default_grant_route_stages_and_dispatches_exact_target_once(setup, monkeypatch, operation):
+    from pathlib import Path
+    payload, sign, kw, calls, path, _ = setup
+    wire = sign(dict(payload, operation=operation))
+    stage = Path("/var/lib/bybitscanner-stage-git-" + TARGET)
+    monkeypatch.setattr(grant.os, "geteuid", lambda: path.stat().st_uid)
+    # GrantLedger uses the real directory owner's UID in offline CI.
+    real_uid = path.stat().st_uid
+    if real_uid != 0:
+        # Simulate root only at the production route, not ledger ownership.
+        original_reserve = kw["ledger"].reserve
+        def reserve(*args):
+            assert grant.os.geteuid() == real_uid
+            result = original_reserve(*args)
+            if result:
+                monkeypatch.setattr(grant.os, "geteuid", lambda: 0)
+            return result
+        monkeypatch.setattr(kw["ledger"], "reserve", reserve)
+    def prepare(target):
+        assert (path / (RID + ".used")).is_file()
+        calls.append(("stage", target))
+        return stage
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(maintenance, "_prepare_approved_editor_stage", prepare)
+    monkeypatch.setattr(grant.subprocess, "run", run)
+    assert grant.submit_granted_update(wire, **dict(kw, submit=None)) == 0
+    digest = hashlib.sha256(wire).hexdigest()
+    assert calls == [
+        ("stage", TARGET),
+        ([control.PYTHON, "-E", "-B", "-m", "tools.vps_owner_control", "submit",
+          operation, TARGET, "--request-id", RID, "--origin", "owner-grant-" + digest[:48],
+          "--staged-coordinator-from", PREVIOUS],
+         {"cwd": stage, "timeout": 120, "check": False}),
+    ]
+    monkeypatch.setattr(grant.os, "geteuid", lambda: real_uid)
+    with pytest.raises(ValueError, match="consumed"):
+        grant.submit_granted_update(wire, **dict(kw, submit=None))
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failure", ["wrong_stage", "expired", "predecessor_changed", "prepare_failed", "lost_submit"])
+def test_staged_grant_fails_closed_without_replay(setup, monkeypatch, failure):
+    from pathlib import Path
+    _, sign, kw, calls, path, _ = setup
+    wire = sign()
+    real_uid = path.stat().st_uid
+    original_reserve = kw["ledger"].reserve
+    def reserve(*args):
+        result = original_reserve(*args)
+        if result:
+            monkeypatch.setattr(grant.os, "geteuid", lambda: 0)
+        return result
+    monkeypatch.setattr(kw["ledger"], "reserve", reserve)
+    state = {"now": NOW, "installed": PREVIOUS}
+    def prepare(target):
+        assert target == TARGET
+        assert (path / (RID + ".used")).exists()
+        if failure == "prepare_failed":
+            raise ValueError("stage unavailable")
+        if failure == "expired":
+            state["now"] = NOW + 120
+        if failure == "predecessor_changed":
+            state["installed"] = "e" * 40
+        return Path("/var/lib/bybitscanner-stage-git-" +
+                    (PREVIOUS if failure == "wrong_stage" else TARGET))
+    def run(command, **kwargs):
+        calls.append(command)
+        raise subprocess.TimeoutExpired(command, 120)
+    monkeypatch.setattr(maintenance, "_prepare_approved_editor_stage", prepare)
+    monkeypatch.setattr(grant.subprocess, "run", run)
+    args = dict(kw, submit=None, clock=lambda: state["now"],
+                installed_sha=lambda: state["installed"])
+    with pytest.raises((ValueError, subprocess.TimeoutExpired)):
+        grant.submit_granted_update(wire, **args)
+    assert len(calls) == (1 if failure == "lost_submit" else 0)
+    assert (path / (RID + ".used")).is_file()
+    monkeypatch.setattr(grant.os, "geteuid", lambda: real_uid)
+    state.update(now=NOW, installed=PREVIOUS)
+    with pytest.raises(ValueError, match="consumed"):
+        grant.submit_granted_update(wire, **args)
+    assert len(calls) == (1 if failure == "lost_submit" else 0)
+
+
 def test_detached_command_carries_approved_predecessor(monkeypatch, tmp_path):
     import os
     original = control._owner_request_path
@@ -179,3 +265,60 @@ def test_predecessor_rechecked_inside_monolith_lock_before_staging(monkeypatch, 
     else:
         assert events == ["lock", "verify", "unlock"]
         assert "approved_predecessor_changed" in capsys.readouterr().out
+
+
+@pytest.fixture
+def delegated_issuer():
+    from tools import owner_release_issuer as issuer
+    owner, diagnostic, responder = [ECC.generate(curve="Ed25519") for _ in range(3)]
+    public = dict(audience=AUDIENCE,
+                  approval_public=owner.public_key().export_key(format="raw").hex(),
+                  diagnostic_issuer_public=diagnostic.public_key().export_key(format="raw").hex(),
+                  diagnostic_responder_public=responder.public_key().export_key(format="raw").hex())
+    approved = dict(operation="update-and-start", owner_request_id=RID,
+                    expected_installed_sha=PREVIOUS, target_sha=TARGET,
+                    approved_at=NOW, expires_at=NOW + 120)
+    pins = dict(approval_public=owner.public_key(),
+                diagnostic_issuer_public=diagnostic.public_key(),
+                diagnostic_responder_public=responder.public_key(), audience=AUDIENCE)
+    return issuer, owner.seed.hex(), diagnostic.seed.hex(), public, approved, pins
+
+
+@pytest.mark.parametrize("operation", ["update", "update-and-start"])
+def test_delegated_issuer_produces_exact_canonical_grant(delegated_issuer, operation):
+    issuer, seed, _, public, approved, pins = delegated_issuer
+    approved = dict(approved, operation=operation)
+    wire = issuer.make_grant(public, approved, seed, now=NOW)
+    assert grant.verify_grant(wire, **pins, now=NOW) == dict(
+        approved, version=1, audience=AUDIENCE)
+
+
+def test_delegated_issuer_rejects_diagnostic_seed_and_nonindependent_pins(delegated_issuer):
+    issuer, seed, diagnostic_seed, public, approved, _ = delegated_issuer
+    with pytest.raises(ValueError, match="key pin mismatch"):
+        issuer.make_grant(public, approved, diagnostic_seed, now=NOW)
+    with pytest.raises(ValueError, match="independent"):
+        issuer.make_grant(dict(public, approval_public=public["diagnostic_issuer_public"]),
+                          approved, diagnostic_seed, now=NOW)
+    with pytest.raises(ValueError, match="independent"):
+        issuer.make_grant(dict(public, diagnostic_responder_public=public["approval_public"]),
+                          approved, seed, now=NOW)
+
+
+@pytest.mark.parametrize("change", [
+    {"operation": "live"}, {"operation": "start"},
+    {"expires_at": NOW}, {"expires_at": NOW + 301},
+    {"target_sha": PREVIOUS}, {"expected_installed_sha": "latest"},
+    {"target_sha": "stable"}, {"owner_request_id": ""},
+    {"audience": AUDIENCE}, {"approved": True},
+])
+def test_delegated_issuer_rejects_ambiguous_or_expanded_approval(delegated_issuer, change):
+    issuer, seed, _, public, approved, _ = delegated_issuer
+    with pytest.raises(ValueError):
+        issuer.make_grant(public, dict(approved, **change), seed, now=NOW)
+
+
+def test_delegated_issuer_never_refreshes_expired_approval(delegated_issuer):
+    issuer, seed, _, public, approved, _ = delegated_issuer
+    with pytest.raises(ValueError):
+        issuer.make_grant(public, approved, seed, now=approved["expires_at"])

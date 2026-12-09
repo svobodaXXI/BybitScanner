@@ -14,7 +14,30 @@ pivots.py
 """
 
 
-def find_pivots(df, left=3, right=3, min_change=0.003):
+def confirmed_equal_extrema(values, side, left=3, right=3):
+    """Last index of each contiguous equal-price, strictly bounded turn.
+
+    All right-hand candles must already exist in values. A plateau is
+    one extremum, never two. Ordinary singleton pivots are not returned.
+    """
+    if side not in ("high", "low") or left < 1 or right < 1:
+        return []
+    sign = 1 if side == "high" else -1
+    result = []
+    i = 0
+    while i < len(values):
+        j = i
+        while j+1 < len(values) and values[j+1] == values[i]:
+            j += 1
+        if (j > i and i >= left and j+right < len(values)
+                and all(sign*(values[i]-v) > 0 for v in values[i-left:i])
+                and all(sign*(values[i]-v) > 0 for v in values[j+1:j+right+1])):
+            result.append({"index":j,"price":float(values[j]),"type":side})
+        i = j+1
+    return result
+
+
+def find_pivots(df, left=3, right=3, min_change=0.003, include_equal=False):
 
     highs = []
     lows = []
@@ -80,6 +103,12 @@ def find_pivots(df, left=3, right=3, min_change=0.003):
                 "type": "low"
             })
 
+
+    if include_equal:
+        highs = sorted(highs + confirmed_equal_extrema(high_values, "high", left, right),
+                       key=lambda p:p["index"])
+        lows = sorted(lows + confirmed_equal_extrema(low_values, "low", left, right),
+                      key=lambda p:p["index"])
 
     return (
         filter_pivots(highs, min_change),

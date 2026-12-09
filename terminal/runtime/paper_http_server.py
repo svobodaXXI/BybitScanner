@@ -59,6 +59,7 @@ from terminal.diary.models import DiaryEnvironment
 from terminal.diary.episode_context import (
     attach_verified_original_geometry, project_episode_d2_context_read_only,
     project_exact_candidate_archive_geometry,
+    project_exact_mirror_original_geometry,
     project_exact_box_plan_geometry,
 )
 from terminal.diary.presentation import project_trade_episode_list
@@ -69,7 +70,9 @@ from terminal.diary.scoped_statistics_archive import (
     StatisticsScopeError, load_latest_scoped_statistics_read_only,
 )
 from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
-from terminal.diary.campaign_lineage import CampaignLineageUnproven, project_selected_paper_campaign
+from terminal.diary.campaign_lineage import (
+    CampaignLineageUnproven, project_selected_paper_campaign, project_selected_campaign_context,
+)
 from terminal.diary.wedge_lineage import (
     WedgeLineageUnproven, attach_verified_wedge_signals, project_selected_paper_wedge,
 )
@@ -284,7 +287,7 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
     An immutable trade ID must still be the single current Robot association
     for the selected PAPER position. Never attribute by ticker proximity alone.
     """
-    from robot_position_view import load_position_view
+    from robot_position_view import load_position_view, mirror_position_labels
 
     account = TradingAccountId("paper")
     active_trade = runtime.store.get_open_robot_trade_for_symbol(account, Symbol(symbol))
@@ -297,6 +300,9 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
             or view.trade.trade_id != trade_id or view.quantity is None
             or view.quantity <= 0):
         return {"ok": False, "error": "unproven_robot_position"}
+    candidate_id = getattr(view.trade, "candidate_id", None)
+    origin_proven = isinstance(candidate_id, str) and bool(candidate_id)
+    mirror_labels = mirror_position_labels(view) if origin_proven else None
     return {
         "ok": True, "account_id": "paper",
         "source": "robot_position_view.TradeMarker",
@@ -313,9 +319,10 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
             "mirror_campaign": getattr(view, "mirror_campaign", False),
             "mirror_level_source": getattr(view, "mirror_level_source", None),
             "mirror_pattern": getattr(view, "mirror_pattern", None),
+            "mirror_origin_label": mirror_labels[0] if mirror_labels else None,
+            "mirror_role_label": (mirror_labels[1] or None) if mirror_labels else None,
             "reentry_attempt_index": getattr(view, "reentry_attempt_index", None),
-        } if isinstance(getattr(view.trade, "candidate_id", None), str)
-          and view.trade.candidate_id else None),
+        } if origin_proven else None),
         "markers": [
             {
                 "time_ms": marker.time_ms, "price": str(marker.price),
@@ -2633,6 +2640,13 @@ class RobotProtectionCoverageManager:
         with self._lock:
             self._covered[symbol] = context
 
+    def box_impulse_coverage_ready(self, symbol: str) -> bool:
+        """Read-only proof of attached healthy protection, including pending arm."""
+        normalized = symbol.strip().upper()
+        with self._lock:
+            return (not self._stop.is_set() and normalized in self._covered
+                    and normalized in self._roles and not self._unhealthy)
+
     def arm_entry_coverage(self, symbol: str) -> bool:
         """Synchronously cover ``symbol`` before a resting entry LIMIT is created.
 
@@ -3176,6 +3190,21 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             self._json_response(200, {"ok": True, **diagnostics})
             return
 
+        if parsed.path == "/api/robot/wedge-breakeven-evidence":
+            # Fixed redacted proof on the existing local backend; run the
+            # bounded query-only read outside the serialized trading owner.
+            from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+            try:
+                build_sha = self.server.runtime.call(
+                    lambda runtime: runtime.live_limit_acceptance_diagnostics()["build_sha"]
+                )
+                result = read_wedge_breakeven_evidence(self.server.diary_source_db_path)
+            except Exception:
+                self._json_response(503, {"ok": False, "error": "breakeven_evidence_unavailable"})
+                return
+            self._json_response(200, {"ok": True, "build_sha": build_sha, "result": result})
+            return
+
         if parsed.path == "/api/robot/protection-health":
             try:
                 health = self.server.robot_protection_coverage.health()
@@ -3475,9 +3504,12 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 self._json_response(400, {"ok": False, "error": "episode_facts_identity_invalid"})
                 return
             try:
-                snapshot = load_paper_source_snapshot(
-                    self.server.diary_source_db_path, include_wedge_evidence=not market_context,
-                )
+                snapshot = (load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=False,
+                ) if market_context else load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=True,
+                    include_optional_campaign_evidence=params["owner"][0] == "ROBOT",
+                ))
                 project_episode = (project_paper_closed_episode_market_locator if market_context
                                    else project_paper_closed_episode_facts)
                 projection = project_episode(
@@ -3509,6 +3541,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                         "closed_at_ms": projection["closed_at_ms"], **market,
                     })
                     return
+                campaign_context = project_selected_campaign_context(snapshot, projection)
+                if campaign_context is not None:
+                    projection["campaign_context"] = campaign_context
                 # The optional D2 setup/decision database is independent from
                 # PAPER. It is read only by exact episode ID, never initialized.
                 # Its lack of a link is explicitly NOT proof of a Robot signal.
@@ -3528,6 +3563,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if candidate_geometry is not None:
                     projection["candidate_geometry"] = candidate_geometry
                 else:
+                    mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+                    if mirror_geometry is not None:
+                        projection["mirror_original_geometry"] = mirror_geometry
                     box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
                     if box_geometry is not None:
                         projection["box_plan_geometry"] = box_geometry
@@ -3573,6 +3611,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             try:
                 snapshot = load_paper_source_snapshot(
                     self.server.diary_source_db_path, include_campaign_evidence=True,
+                    include_wedge_evidence=True,
                 )
                 projection = project_selected_paper_campaign(
                     snapshot, account_id="paper", owner="ROBOT",
@@ -3754,6 +3793,55 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if parsed.path == "/api/workspace/signal-geometry/preceding":
+            # Owner-authenticated public historical OHLC; the source archive
+            # stays immutable. Bind the request and response to its revision.
+            import re
+            from signal_archive import load_frozen_signal_geometry
+            from geometry_feedback_store import source_revision
+            from retrospective_signal_bars import (
+                RetrospectiveBarsError, extension_digest, fetch_closed_prefix,
+            )
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (not {"signal_id", "source_revision"}.issubset(params)
+                    or set(params) - {"signal_id", "source_revision", "before_ms", "from_ms"}
+                    or {"before_ms", "from_ms"}.issubset(params)
+                    or any(len(v) != 1 for v in params.values())
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", params["signal_id"][0])
+                    or not re.fullmatch(r"[a-f0-9]{64}", params["source_revision"][0])
+                    or any(not re.fullmatch(r"[0-9]{1,16}", params[name][0])
+                           for name in ("before_ms", "from_ms") if name in params)):
+                self._json_response(400, {"ok": False, "error": "invalid_preceding_request"})
+                return
+            signal_id = params["signal_id"][0]
+            snapshot = load_frozen_signal_geometry(signal_id)
+            if snapshot is None:
+                self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
+                return
+            revision = source_revision(snapshot)
+            if revision != params["source_revision"][0]:
+                self._json_response(409, {"ok": False, "error": "source_snapshot_revision_conflict"})
+                return
+            try:
+                from_ms, bars = fetch_closed_prefix(
+                    snapshot, **({"from_ms": int(params["from_ms"][0])} if "from_ms" in params
+                                 else {"before_ms": int(params["before_ms"][0]) if "before_ms" in params else None}),
+                )
+            except RetrospectiveBarsError as exc:
+                error = str(exc)
+                status = 503 if error in {
+                    "retrospective_history_unavailable", "retrospective_history_incomplete",
+                    "retrospective_history_invalid",
+                } else 409
+                self._json_response(status, {"ok": False, "error": error})
+                return
+            self._json_response(200, {
+                "ok": True, "signal_id": signal_id, "source_revision": revision,
+                "symbol": snapshot["symbol"], "timeframe": str(snapshot["timeframe"]),
+                "from_ms": from_ms, "bars_sha256": extension_digest(bars), "bars": bars,
+            })
+            return
+
         if parsed.path == "/api/workspace/signal-geometry/continuation":
             # Explicit owner-initiated historical extension; archival source
             # stays immutable, only fully closed Bybit candles are returned.
@@ -3824,6 +3912,18 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 "bars_sha256": bars_digest(snapshot),
                 "latest_review": review,
             }
+            # Source labels are read-only; never substitute them for the
+            # original pattern used in review identity or Wedge lineage.
+            if "mirror_origin" in snapshot or ids[0].startswith(("mirror-origin:", "mirror-first:")):
+                from telegram_labels import mirror_origin_label, mirror_role_label
+
+                origin = snapshot.get("mirror_origin") or {}
+                response["mirror_origin_label"] = mirror_origin_label(
+                    origin.get("source"), origin.get("pattern"),
+                )
+                response["mirror_role_label"] = mirror_role_label(
+                    origin.get("source"), retest_confirmed=origin.get("retest_confirmed") is True,
+                ) or None
             side = {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}.get(meta.get("pattern"))
             path = getattr(self.server, "diary_source_db_path", None)
             if (path is not None and side is not None
@@ -4305,12 +4405,16 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         # Freeze exact verified evidence at owner request time, not device poll time.
         snapshot = load_paper_source_snapshot(
             self.server.diary_source_db_path, include_wedge_evidence=True,
+            include_optional_campaign_evidence=owner == "ROBOT",
         )
         projection = project_paper_closed_episode_facts(
             snapshot, account_id="paper", owner=owner,
             trade_episode_id=episode_id, source_revision=revision,
             now_ms=int(time.time() * 1000),
         )
+        campaign_context = project_selected_campaign_context(snapshot, projection)
+        if campaign_context is not None:
+            projection["campaign_context"] = campaign_context
         # The paired device receives the same exact-ID, read-only D2
         # and immutable archived signal geometry as the owner export.
         # No fallback ticker/time correlation or geometry refitting.
@@ -4330,6 +4434,9 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         if candidate_geometry is not None:
             projection["candidate_geometry"] = candidate_geometry
         else:
+            mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+            if mirror_geometry is not None:
+                projection["mirror_original_geometry"] = mirror_geometry
             box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
             if box_geometry is not None:
                 projection["box_plan_geometry"] = box_geometry
@@ -4483,7 +4590,8 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     "schema_version", "signal_id", "snapshot_revision",
                     "bars_sha256", "pattern", "proposed_boundaries",
                     "idempotency_key",
-                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256"}))
+                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256",
+                              "context_from_ms", "context_prefix_sha256"}))
                 source = payload.get("signal_id")
                 import re
                 if (not isinstance(source, str) or
@@ -4493,6 +4601,24 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if snapshot is None:
                     self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
                     return
+                preceding = None
+                if "context_from_ms" in payload or "context_prefix_sha256" in payload:
+                    from geometry_feedback_store import bars_digest, source_revision
+                    from retrospective_signal_bars import RetrospectiveBarsError, fetch_closed_prefix
+                    if (payload["snapshot_revision"] != source_revision(snapshot)
+                            or payload["bars_sha256"] != bars_digest(snapshot)):
+                        raise OwnerSignalProposalConflict("source_snapshot_revision_conflict")
+                    if ("context_from_ms" not in payload or "context_prefix_sha256" not in payload
+                            or type(payload["context_from_ms"]) is not int
+                            or not isinstance(payload["context_prefix_sha256"], str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", payload["context_prefix_sha256"])):
+                        raise OwnerSignalProposalError("invalid_preceding_context")
+                    try:
+                        _, preceding = fetch_closed_prefix(
+                            snapshot, from_ms=payload["context_from_ms"],
+                        )
+                    except RetrospectiveBarsError as exc:
+                        raise OwnerSignalProposalError(str(exc)) from exc
                 extension = None
                 if "context_as_of_ms" in payload:
                     from retrospective_signal_bars import (
@@ -4505,7 +4631,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     except RetrospectiveBarsError as exc:
                         raise OwnerSignalProposalError(str(exc)) from exc
                 proposal = record_owner_signal_proposal(
-                    payload, snapshot, review_bars=extension,
+                    payload, snapshot, review_bars=extension, preceding_bars=preceding,
                 )
             except OwnerSignalProposalConflict as exc:
                 self._json_response(409, {"ok": False, "error": str(exc)})
@@ -5423,6 +5549,15 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         return
 
 
+def wedge_remainder_catapult_paper_enabled(environ=None) -> bool:
+    """Independent default-off PAPER opt-in; existing flow gates stay required."""
+    from terminal.market_data.pattern_flow_observer import impulse_early_paper_enabled
+
+    values = os.environ if environ is None else environ
+    return (values.get("BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO") == "1"
+            and impulse_early_paper_enabled(values))
+
+
 def create_configured_paper_runtime(
     database_path: Path, *, book_provider, instrument_snapshot, instrument_provider,
     credential_store_factory=create_credential_store,
@@ -5448,6 +5583,8 @@ def create_configured_paper_runtime(
     wedge_be_auto_paper_enabled: bool = False,
     impulse_early_paper_enabled: bool = False,
     impulse_fade_paper_enabled: bool = False,
+    wedge_remainder_catapult_paper_enabled: bool = False,
+    box_impulse_paper_enabled: bool = False,
 ) -> PaperRuntime:
     return PaperRuntime(
         database_path,
@@ -5483,6 +5620,8 @@ def create_configured_paper_runtime(
         wedge_be_auto_paper_enabled=wedge_be_auto_paper_enabled,
         impulse_early_paper_enabled=impulse_early_paper_enabled,
         impulse_fade_paper_enabled=impulse_fade_paper_enabled,
+        wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled,
+        box_impulse_paper_enabled=box_impulse_paper_enabled,
     )
 
 
@@ -5561,6 +5700,39 @@ def _route_console_text_to_log_queue() -> None:
     sys.stderr = _QueuedConsoleText("console.stderr", logging.WARNING)
 
 
+def _paper_flow_hub(instruments, *, enabled: bool):
+    # Eight passive slots validated on VPS public sources (2026-12-08).
+    # Source capacity only; capture-only stays at one.
+    return MarketDataHub(
+        instruments, create_symbol_context,
+        connection_factory=create_bybit_websocket_connection,
+        flow_only_capacity=8 if enabled else 1,
+    )
+
+
+def _paper_flow_observer(hub, database_path, *, enabled: bool,
+                         wedge_capture: bool, box_capture: bool):
+    from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+    if not (enabled or wedge_capture or box_capture):
+        return None
+    observer = PatternFlowObserver(
+        hub, create_bybit_rest_session(), database_path,
+        wedge_capture_path=(database_path.with_suffix(".wedge-pre-breakout.json")
+                            if wedge_capture else None),
+        box_capture_path=(database_path.with_suffix(".box-l2-passive.json")
+                          if box_capture else None),
+        capture_only=not enabled,
+    )
+    if enabled:
+        from terminal.application.robot_portfolio import read_native_monitor_selection
+        # One fresh query-only capital snapshot per observer pass, not per
+        # lease. No unproven ETA or score is passed as near-entry evidence.
+        observer.bind_native_monitor_selection(
+            lambda candidates: read_native_monitor_selection(database_path, candidates),
+        )
+    return observer
+
+
 def main() -> None:
     _install_console_log_queue(
         os.environ.get("BYBITSCANNER_LOG_LEVEL", "INFO").upper(),
@@ -5582,11 +5754,11 @@ def main() -> None:
         instruments = InstrumentRegistry(rest_session)
         instruments.refresh()
         instrument_snapshot = instruments.get("ONGUSDT")
-        hub = MarketDataHub(
-            instruments,
-            create_symbol_context,
-            connection_factory=create_bybit_websocket_connection,
+        from terminal.market_data.pattern_flow_observer import (
+            pattern_flow_enabled, impulse_early_paper_enabled,
         )
+        robot_pattern_flow_enabled = pattern_flow_enabled()
+        hub = _paper_flow_hub(instruments, enabled=robot_pattern_flow_enabled)
         initial_market = hub.subscribe("ONGUSDT")
         hub.start()
         book_provider = LiveOrderBookProvider(
@@ -5595,9 +5767,6 @@ def main() -> None:
             hub=hub,
         )
         # Independent opt-ins: passive source alone does NOT enable new entries.
-        from terminal.market_data.pattern_flow_observer import (
-            PatternFlowObserver, pattern_flow_enabled, impulse_early_paper_enabled,
-        )
         runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
             database_path,
             book_provider=book_provider,
@@ -5621,6 +5790,10 @@ def main() -> None:
             impulse_early_paper_enabled=impulse_early_paper_enabled(),
             # Dynamic fade belongs to the same explicitly opted-in Wedge release.
             impulse_fade_paper_enabled=impulse_early_paper_enabled(),
+            wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled(),
+            # Separate default-OFF PAPER activation. A missing source when
+            # explicitly enabled blocks new standalone Box entries.
+            box_impulse_paper_enabled=os.environ.get("BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER") == "1",
         ))
         initial_market.add_update_listener(
             WorkspaceMarketDataManager._WORKSPACE_LISTENER, runtime.enqueue_book_update,
@@ -5641,6 +5814,7 @@ def main() -> None:
         runtime.call(lambda owned: owned.bind_robot_entry_coverage(
             robot_protection_coverage.arm_entry_coverage,
             robot_protection_coverage.release_entry_coverage,
+            box_impulse_ready=robot_protection_coverage.box_impulse_coverage_ready,
         ))
         runtime.call(lambda owned: owned.bind_autopilot_protection_health(
             make_autopilot_protection_health(robot_protection_coverage, runtime),
@@ -5653,32 +5827,18 @@ def main() -> None:
         # DEFAULT OFF: even passive flow evidence can DEFER a real entry.
         # It must never alter PAPER decisions without an independent,
         # owner-approved activation. OFF creates no session/thread/DB reads.
-        pattern_flow_observer = None
-        robot_pattern_flow_enabled = pattern_flow_enabled()
-        wedge_capture_enabled = os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1"
-        box_passive_capture_enabled = (
-            not robot_pattern_flow_enabled
-            and os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1"
+        pattern_flow_observer = _paper_flow_observer(
+            hub, database_path, enabled=robot_pattern_flow_enabled,
+            wedge_capture=os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1",
+            box_capture=os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1",
         )
-        if robot_pattern_flow_enabled or wedge_capture_enabled or box_passive_capture_enabled:
-            pattern_flow_observer = PatternFlowObserver(
-                hub, create_bybit_rest_session(), database_path,
-                wedge_capture_path=(
-                    database_path.with_suffix(".wedge-pre-breakout.json")
-                    if wedge_capture_enabled else None
-                ),
-                box_capture_path=(
-                    database_path.with_suffix(".box-l2-passive.json")
-                    if box_passive_capture_enabled else None
-                ),
-                capture_only=not robot_pattern_flow_enabled,
-            )
-            if robot_pattern_flow_enabled:
-                # Only the existing owner-approved Robot-flow gate may bind
-                # advisory source evidence into live PAPER decisions.
-                runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
-                    pattern_flow_observer.get,
-                ))
+        if robot_pattern_flow_enabled:
+            # The existing PAPER gate and canonical owner binding are unchanged.
+            runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
+                pattern_flow_observer.get,
+                box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
+                box_impulse_observer=pattern_flow_observer,
+            ))
         # One canonical Robot-start request also binds optional PRIVATE Box
         # inspection; no extra owner RPC, capture, subscription or public API.
         from terminal.market_data.private_box_host_evidence import PrivateBoxCapture

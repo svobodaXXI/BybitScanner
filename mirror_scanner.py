@@ -163,8 +163,9 @@ def collect_levels(symbol: str, timeframe: str, candles, *, wedge_result=None,
     """Every level this snapshot can know at its latest closed candle (no look-ahead).
 
     ``candles`` is the Scanner frame including its newest, possibly open candle.
-    Wedge/Triangle geometry indexes that frame; every other detector reads the
-    closed prefix. Detector failures drop only that source.
+    Wedge/Triangle geometry uses the original Scanner decision candle when
+    supplied; other detectors keep their own closed prefix. Detector failures
+    drop only that source.
     """
 
     closed = candles.iloc[:-1].reset_index(drop=True)
@@ -174,10 +175,22 @@ def collect_levels(symbol: str, timeframe: str, candles, *, wedge_result=None,
 
     if isinstance(wedge_result, Mapping) and wedge_result.get("pattern") in WEDGE_ENGINE_PATTERNS:
         pattern = str(wedge_result["pattern"])
+        # Scanner freezes its cutoff BEFORE the OHLC request. Its exact
+        # decision may differ from the independent MIRROR closed prefix.
+        # Older callers without a source timestamp use the closed-prefix
+        # contract; never guess when an explicit source timestamp is invalid.
+        decision_index = len(closed_times) - 1
+        if "scanner_source_candle_time_ms" in wedge_result:
+            source_time = wedge_result["scanner_source_candle_time_ms"]
+            decision_index = (
+                times.index(source_time)
+                if type(source_time) is int and times.count(source_time) == 1
+                else -1
+            )
         engine_levels = _with_parent(
             levels_from_geometry(symbol=symbol, timeframe=timeframe, pattern=pattern,
                                  geometry=wedge_result.get("geometry") or {},
-                                 candle_times_ms=times, decision_index=len(candles) - 2),
+                                 candle_times_ms=times, decision_index=decision_index),
             {"parent_pattern": pattern,
              "parent_formation_id": wedge_result.get("scanner_formation_id")})
         if pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression"):
@@ -340,15 +353,21 @@ def _prior_wick_rejection(level: MirrorLevel, rows, breakout_open_ms: int) -> st
              else max(anchor_ms + step, int(level.confirmed_at_ms)))
     # Formation contacts through END belong to the frozen geometry. A later
     # wick cannot be excused by the delay before the final pivot is confirmed.
-    # Legacy engine Wedges without exact END cannot prove this interval clean;
-    # do not infer it from a later rescan or revise previously judged campaigns.
-    if level.pattern in ("Rising Wedge", "Falling Wedge") and "decision_index" in level.provenance:
+    # Legacy engine compression patterns without exact END cannot prove
+    # this interval clean. Do not infer it from a later rescan or revise
+    # previously judged campaigns.
+    if (level.pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression")
+            and "decision_index" in level.provenance):
         end_ms = level.provenance.get("formation_end_open_ms")
         if (type(end_ms) is not int or end_ms < anchor_ms
                 or end_ms + step > level.confirmed_at_ms
                 or (end_ms - anchor_ms) % step):
             return "prior_wick_history_unavailable"
         first = end_ms + step
+    # L-shape permits equal trough contacts; MIRROR requires a pristine ray.
+    # Its extreme is the source anchor, not the later breakout decision.
+    if level.pattern == "L-shape":
+        first = anchor_ms + step
     if first >= breakout_open_ms:
         return None
     earlier = [r for r in rows if first <= int(r["open_time_ms"]) < breakout_open_ms]
@@ -1037,7 +1056,7 @@ def observe_mirror_levels(symbol, candles, *, timeframe, wedge_result=None, horn
     save_state(state, root)                      # durable before anything leaves the process
     for item in journal:
         append_event(item, root)
-    handed = _hand_off_standalone_entries(symbol, state, root, now_ms=now_ms)
+    handed = _hand_off_standalone_entries(symbol, state, root, now_ms=now_ms, source_frames=frames)
     for item in journal:
         if item["event"] in ("mirror_breakout", "mirror_first_retest") and item.get("candidate"):
             print(f"{symbol:<15} {timeframe}m MIRROR {item['event']} level={item['level_id']} "
@@ -1135,9 +1154,43 @@ def _standalone_multisource_breakout_unresolved(
     return False
 
 
+def _standalone_completed_before_handoff(snapshot, source_frames, now_ms: int) -> bool:
+    """Reuse Admission's terminal proof on already-loaded same-pass closed candles.
+
+    A gap or unavailable proof is not a new veto; canonical Admission still
+    owns freshness. No additional candle request, age threshold or entry rule.
+    """
+    from pattern_freshness import PatternFreshnessError, pattern_candidate_fresh
+
+    try:
+        terms = snapshot["mirror_entry"]
+        timeframe = terms["source_timeframe"]
+        step = timeframe_ms(timeframe)
+        first = terms["confirmation"]["close_time_ms"]
+        if first != terms["breakout_time_ms"] + step:
+            return False
+        evidence = []
+        for row in source_frames.get(timeframe, ()):
+            if row.get("closed") is not True:
+                continue
+            start, end = row["open_time_ms"], row["close_time_ms"]
+            if start < first or end > now_ms:
+                continue
+            if end != start + step:
+                return False
+            evidence.append({
+                "closed": True, "timeframe": timeframe, "time_ms": start,
+                "high": row["high"], "low": row["low"],
+            })
+        return bool(evidence) and not pattern_candidate_fresh(snapshot, tuple(evidence))
+    except (PatternFreshnessError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _hand_off_standalone_entries(
     symbol: str, state: dict[str, Any], root=None, *,
     now_ms: int | None = None, reversal_by_tf: Mapping[str, Any] | None = None,
+    source_frames: Mapping[str, Sequence] | None = None,
 ) -> list[str]:
     """Hand each new standalone entry to the common Robot handoff at most once.
 
@@ -1176,10 +1229,21 @@ def _hand_off_standalone_entries(
                 or type(confirmation.get("close_time_ms")) is not int
                 or auxiliary.get("confirmed_at_ms") != confirmation["close_time_ms"]):
             auxiliary = None
+        observed_at = int(time.time() * 1000) if now_ms is None else now_ms
         snapshot = _standalone_snapshot(
-            symbol, entry["terms"], auxiliary=auxiliary,
-            now_ms=int(time.time() * 1000) if now_ms is None else now_ms,
+            symbol, entry["terms"], auxiliary=auxiliary, now_ms=observed_at,
         )
+        if source_frames is not None and _standalone_completed_before_handoff(
+                snapshot, source_frames, observed_at):
+            entry["handoff"] = "OFF"
+            entry["block_reason"] = "mirror_entry_completed_before_handoff"
+            save_state(state, root)
+            append_event({
+                "event": "mirror_entry_handoff_blocked",
+                "symbol": symbol, "entry_id": entry["entry_id"],
+                "reason": entry["block_reason"],
+            }, root)
+            continue
         timeframe = entry["terms"]["source_timeframe"]
         if not is_robot_executable_signal(snapshot, timeframe=timeframe):
             entry["handoff"] = "OFF"
@@ -1351,27 +1415,21 @@ def level_geometry_text(level: Mapping[str, Any]) -> str:
 
 def mirror_subtype(source: str | None, pattern: str | None, kind: str,
                    *, retest_confirmed: bool = False) -> str:
-    """Name only the selected detector's proven source, not its visual slope."""
-    from mirror_levels.levels import SOURCE_PATTERN_BOUNDARY, SOURCE_SWING_ZONE
+    """Project origin and independent role evidence from the selected level."""
+    from telegram_labels import mirror_origin_label, mirror_role_label
 
-    if source == SOURCE_PATTERN_BOUNDARY:
-        return "Граница паттерна · " + (str(pattern) if pattern else "тип не установлен")
-    if source == SOURCE_SWING_ZONE:
-        # A breakout is not yet proof that support/resistance switched roles.
-        return ("Зеркальный уровень" if kind == "first_retest" and retest_confirmed
-                else "Горизонтальный уровень · смена роли не подтверждена")
-    return "Источник уровня не подтверждён"
+    origin = mirror_origin_label(source, pattern)
+    role = mirror_role_label(source, retest_confirmed=kind == "first_retest" and retest_confirmed)
+    return "\n".join(part for part in (origin, role) if part)
 
 
 def mirror_caption(row: Mapping[str, Any], kind: str) -> str:
     """Owner card from selected level provenance; no guessed MIRROR subtype."""
 
     level = row.get("level") or {}
-    return "\n".join((
-        f"🪞 MIRROR · {row['symbol']} · {row['timeframe']}m",
-        mirror_subtype(level.get("source"), level.get("pattern"), kind,
-                       retest_confirmed=row.get("status") == STATUS_RETESTED),
-    ))
+    subtype = mirror_subtype(level.get("source"), level.get("pattern"), kind,
+                             retest_confirmed=row.get("status") == STATUS_RETESTED)
+    return f"🪞 {row['symbol']} · {row['timeframe']}m\n{subtype}"
 
 
 def frozen_mirror_card_caption(symbol: str, timeframe: str, item: Mapping[str, Any],
@@ -1511,6 +1569,7 @@ def send_mirror_notifications(symbol: str, timeframe: str, *, test_mode: bool = 
                             pattern=frozen.get("pattern") or "MIRROR", text=text,
                             image_bytes=image_bytes, source_formation_ids=source_ids,
                             source_campaign_first_id=first_id,
+                            reuse_image_from=first_id if item["kind"] == "breakout" else None,
                             geometry_snapshot=build_mirror_geometry_snapshot(source_id, frozen))
                         # PNG archival alone does not establish readable Editor
                         # geometry. Keep image-only source navigation intact.
@@ -1647,6 +1706,8 @@ def project_state(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 def project_mirror_levels(root=None, *, limit: int = 200, include_waiting: bool = False) -> dict[str, Any]:
     """Terminal read model over every state file; never writes, never blocks the PAPER owner."""
 
+    from telegram_labels import mirror_origin_label, mirror_role_label
+
     directory = evidence_root(root) / STATE_DIR
     rows, unreadable, counts = [], [], {}
     for path in sorted(directory.glob("*.json")) if directory.exists() else ():
@@ -1659,7 +1720,16 @@ def project_mirror_levels(root=None, *, limit: int = 200, include_waiting: bool 
         for row in projected:
             counts[row["status"]] = counts.get(row["status"], 0) + 1
             if include_waiting or row["status"] != STATUS_WAITING:
-                rows.append(row)
+                # Presentation of this exact registry level, never merged aliases.
+                level = row["level"]
+                source = level.get("source")
+                rows.append({
+                    **row,
+                    "mirror_origin_label": mirror_origin_label(source, level.get("pattern")),
+                    "mirror_role_label": mirror_role_label(
+                        source, retest_confirmed=row["status"] == STATUS_RETESTED,
+                    ) or None,
+                })
     rows.sort(key=lambda r: (bool(r["candidate"]), int(r["last_event_ms"] or 0)), reverse=True)
     return {"levels": rows[:limit], "counts": counts, "total": len(rows), "unreadable": unreadable,
             # Legacy field scopes ONLY this read-only level observation,

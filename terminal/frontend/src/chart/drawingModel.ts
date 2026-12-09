@@ -1,8 +1,11 @@
+import fibonacciStyle from "./fibonacciStyle.json";
+
 export const DRAWING_SCHEMA_VERSION = 1;
-export const DEFAULT_DRAWING_STYLE = { color: "#e0b45b", lineWidth: 1.5 } as const;
-export const FIBONACCI_LEVELS = [
-  0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236,
-] as const;
+export const DEFAULT_DRAWING_STYLE = { color: fibonacciStyle.lineColor, lineWidth: fibonacciStyle.lineWidth } as const;
+export const FIBONACCI_LEVELS: readonly number[] = Object.freeze(fibonacciStyle.levels);
+export const FIBONACCI_BAND_COLORS: readonly string[] = Object.freeze(
+  fibonacciStyle.bandRgb.map(rgb => `rgb(${rgb.join(" ")} / ${fibonacciStyle.bandOpacity.darkCanvas * 100}%)`),
+);
 
 export type DrawingTool =
   | "select"
@@ -148,6 +151,20 @@ export class DrawingHistory {
   public current: DrawingObject[];
   constructor(initial: DrawingObject[] = []) {
     this.current = snapshotDrawings(initial);
+  }
+  /** Reindex the entire undo/redo history when candles are prepended. Prices
+   * and the actual candle identities must remain unchanged. */
+  prependCandles(count: number) {
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error("Invalid candle prefix");
+    if (count === 0) return this.current;
+    const shift = (drawings: DrawingObject[]) => drawings.map((drawing) => ({
+      ...drawing,
+      anchors: drawing.anchors.map((anchor) => ({ ...anchor, logical: anchor.logical + count })),
+    }));
+    this.past = this.past.map(shift);
+    this.future = this.future.map(shift);
+    this.current = shift(this.current);
+    return this.current;
   }
   canUndo() { return this.past.length > 0; }
   commit(next: DrawingObject[]) {

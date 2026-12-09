@@ -8,12 +8,12 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from terminal.runtime.manual_main_read_server import (
-    HOST, MainReadHandler, checked_main_state_dir,
+    HOST, MainReadHandler, checked_main_state_dir, serve,
 )
 
 
@@ -60,6 +60,51 @@ class FakeMainAccounts:
             raise LookupError()
         self.refreshed.append(account_id)
         return self.summary(account_id)
+
+
+class MainStartupRefreshTests(unittest.TestCase):
+    def test_serve_starts_read_refresh_without_waiting_for_exchange(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        app = Mock()
+        server = Mock()
+
+        def refresh():
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("startup refresh unexpectedly blocked serving")
+            finished.set()
+
+        def serving():
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertFalse(finished.is_set())
+            finally:
+                release.set()
+
+        app.refresh_selected_on_startup.side_effect = refresh
+        server.serve_forever.side_effect = serving
+        with patch("terminal.runtime.manual_main_read_server.ThreadingHTTPServer",
+                   return_value=server):
+            serve(app, port=0)
+        app.refresh_selected_on_startup.assert_called_once_with()
+        server.serve_forever.assert_called_once_with()
+        server.server_close.assert_called_once_with()
+        self.assertTrue(finished.is_set())
+
+    def test_refresh_failure_does_not_stop_gateway_or_log_private_data(self):
+        app = Mock()
+        app.refresh_selected_on_startup.side_effect = RuntimeError("private-data")
+        server = Mock()
+        with patch("terminal.runtime.manual_main_read_server.ThreadingHTTPServer",
+                   return_value=server):
+            with self.assertLogs("terminal.runtime.manual_main_read_server", level="WARNING") as logs:
+                serve(app, port=0)
+        app.refresh_selected_on_startup.assert_called_once_with()
+        server.serve_forever.assert_called_once_with()
+        self.assertIn("MAIN_STARTUP_REFRESH_FAILED", "\n".join(logs.output))
+        self.assertNotIn("private-data", "\n".join(logs.output))
 
 
 class MainReadGatewayTests(unittest.TestCase):
@@ -194,13 +239,19 @@ class MainReadGatewayTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 checked_main_state_dir("relative-directory")
 
-    def test_manual_main_systemd_unit_is_separate_and_not_autostarted(self):
+    def test_manual_main_systemd_unit_has_independent_opt_in_boot_target(self):
         unit = Path("deploy/systemd/bybitscanner-manual-main-read.service").read_text()
         self.assertIn("StateDirectory=bybitscanner-manual-main", unit)
         self.assertIn("StateDirectoryMode=0700", unit)
         self.assertIn("ProtectSystem=strict", unit)
-        self.assertIn("Restart=no", unit)
-        self.assertNotIn("[Install]", unit)
+        self.assertIn("Restart=on-failure", unit.splitlines())
+        self.assertIn("RestartSec=5s", unit.splitlines())
+        self.assertIn("StartLimitIntervalSec=60", unit.splitlines())
+        self.assertIn("StartLimitBurst=5", unit.splitlines())
+        self.assertIn("ExecStartPre=/opt/BybitScanner/venv/bin/python -m tools.vps_release_identity verify", unit.splitlines())
+        self.assertNotIn("BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED=1", unit)
+        self.assertNotIn("BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT", unit)
+        self.assertEqual(unit.split("[Install]\n", 1)[1].strip(), "WantedBy=multi-user.target")
         self.assertNotIn("BYBITSCANNER_PAPER_DB", unit)
         self.assertNotIn("stop_robot_runtime", unit)
         self.assertNotIn("bybitscanner-paper-backend.service", unit)

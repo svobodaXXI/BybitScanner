@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 import requests
@@ -16,15 +19,40 @@ def configured() -> bool:
     return bool(os.getenv("BYBITSCANNER_TELEGRAM_GATEWAY_URL", "").strip())
 
 
+_SCANNER_RETRY_DELAY_S = 60.0
+_scanner_delivery = ContextVar("scanner_gateway_delivery", default=None)
+
+
+@contextmanager
+def scanner_delivery_budget():
+    """Limit repeated transport failures during one sequential Scanner pass.
+
+    A deferred card stays a failed delivery; candidate handoff and existing
+    signal-memory retry remain independent. Other Gateway callers retain
+    their original retry policy, including the owner-release path.
+    """
+    token = _scanner_delivery.set([0.0])
+    try:
+        yield
+    finally:
+        _scanner_delivery.reset(token)
+
+
 def _send_outbound(post):
     """Bounded notice retry, sanitized classification, no trading side effects."""
-    import time
+    budget = _scanner_delivery.get()
+    if budget is not None and time.monotonic() < budget[0]:
+        raise TelegramGatewayError(
+            "Gateway delivery not confirmed: class=SCANNER_TRANSPORT_BACKOFF"
+        )
 
     for attempt in range(2):
         try:
             response = post()
         except requests.RequestException as exc:
-            if attempt == 0:
+            if budget is not None:
+                budget[0] = time.monotonic() + _SCANNER_RETRY_DELAY_S
+            elif attempt == 0:
                 time.sleep(0.25)
                 continue
             raise TelegramGatewayError(
@@ -48,7 +76,9 @@ def _send_outbound(post):
                 continue
         elif isinstance(status, int) and status >= 500:
             code = "TRANSIENT_HTTP"
-            if attempt == 0:
+            if budget is not None:
+                budget[0] = time.monotonic() + _SCANNER_RETRY_DELAY_S
+            elif attempt == 0:
                 time.sleep(0.25)
                 continue
         else:

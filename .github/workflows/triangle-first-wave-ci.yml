@@ -3,6 +3,8 @@ name: Triangle first-wave offline regression
 on:
   pull_request:
     paths:
+      - "pivots.py"
+      - "tests/test_geometry_universal_wedge_anchor.py"
       - "geometry/pair_metrics.py"
       - "geometry/triangle_boundaries.py"
       - "tests/test_geometry_triangle_outer_ray.py"
@@ -11,6 +13,9 @@ on:
       - "geometry/engine.py"
       - "geometry/wedge_boundaries.py"
       - "geometry/wedge_control_anchor.py"
+      - "geometry/reversal_patterns.py"
+      - "geometry/naked_breakout_return.py"
+      - "tests/test_geometry_external_wedge_arc.py"
       - "tests/test_wedge_control_anchor.py"
       - "tests/test_geometry_formation_fit.py"
       - "geometry/envelope_metrics.py"
@@ -50,3 +55,5 @@ jobs:
           tests.test_geometry_strict_wedge
           tests.test_geometry_formation_fit
           tests.test_wedge_control_anchor
+          tests.test_geometry_universal_wedge_anchor
+          tests.test_geometry_external_wedge_arc

@@ -98,6 +98,7 @@ def observe_sustained_absorption(
     window_ms: int,
     max_quote_age_ms: int,
     level_count: int = 5,
+    allow_sparse_updates: bool = False,
 ) -> AbsorptionObservation | None:
     """Describe fixed-band persistence under observed contra-side trades.
 
@@ -110,6 +111,9 @@ def observe_sustained_absorption(
     ordered same-level print -> displayed decrease -> displayed increase.
     No credit is reused across levels or subwindows. Counts measure compatible
     aggregate revisions, NOT passive executions or guaranteed replenishment.
+    Native L200 may explicitly allow quiet consecutive deltas. Boundary quote
+    freshness and per-print matching age remain unchanged; stale intervals
+    cannot carry depletion/recovery credit forward.
     No default trading thresholds: all fractions, breaks, missing pressure and
     repeated windows stay descriptive.
     """
@@ -121,6 +125,7 @@ def observe_sustained_absorption(
             )) or generation < 0 or not 0 <= start_ms < end_ms <= decision_ms
             or window_ms <= 0 or (end_ms-start_ms) % window_ms
             or (end_ms-start_ms) // window_ms < 2 or max_quote_age_ms < 0
+            or type(allow_sparse_updates) is not bool
             or level_count < 1 or not isinstance(books, tuple) or len(books) < 2
             or not isinstance(prints, tuple)):
         return None
@@ -140,7 +145,8 @@ def observe_sustained_absorption(
                 b.update_id != previous.update_id + 1
                 or b.event_ms < previous.event_ms
                 or b.available_at_ms < previous.available_at_ms
-                or b.event_ms - previous.event_ms > max_quote_age_ms
+                or (not allow_sparse_updates
+                    and b.event_ms - previous.event_ms > max_quote_age_ms)
             ):
                 return None
             bids, asks = _levels(b.bids), _levels(b.asks)
@@ -185,7 +191,15 @@ def observe_sustained_absorption(
         book_times = {b.event_ms for b in books}
         events = [(b.event_ms, 0, j) for j,b in enumerate(books) if j]
         events.extend((p.print.event_ms, 1, j) for j,p in enumerate(prints))
-        events.sort()
+        # Receipt order breaks ties ONLY within one exchange millisecond.
+        # It does not prove matching-engine order: tied prints still get no
+        # matching credit below. Distinct event-time inversions remain invalid.
+        events.sort(key=lambda row: (
+            row[0],
+            books[row[2]].available_at_ms if row[1] == 0
+            else prints[row[2]].available_at_ms,
+            row[1], row[2],
+        ))
         prior = 0
         last_available = books[0].available_at_ms
         current_slice = -1
@@ -216,6 +230,10 @@ def observe_sustained_absorption(
                     # revisions at the same price can consume it only once.
                     pending[p.price] = pending.get(p.price, ZERO) + p.size_base
                 continue
+            if (allow_sparse_updates
+                    and books[j].event_ms - books[prior].event_ms > max_quote_age_ms):
+                pending.clear()
+                depleted.clear()
             old, new = states[prior], states[j]
             for p in levels:
                 change = new.get(p, ZERO)-old.get(p, ZERO)

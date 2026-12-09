@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
+from pathlib import Path
 from typing import Iterable
 
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import Category, PositionKey, TradingAccountId
 from terminal.persistence.sqlite_store import (
     PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord, SQLiteStore,
 )
@@ -24,6 +25,9 @@ from terminal.persistence.source_terminal_events import (
 RO_USDT = 250
 CAP_RO = 19
 DEFERRED = ("per_asset_2_ro", "correlation", "cluster", "direction", "daily_loss")
+# Mint only in canonical Admission or the bound native entry monitor.
+# No legacy candidate acquires it by phase alone or by absence of an order.
+TARGETING_CAPITAL_STAGE = "TARGETING_ONLY_V1"
 
 
 class Unavailable(ValueError):
@@ -35,6 +39,263 @@ def _number(value):
     if not number.is_finite() or number < 0:
         raise Unavailable("invalid monetary/quantity fact")
     return number
+
+
+def _targeting_pristine(store, account, candidate):
+    """Only exact native unsubmitted targeting; never a STOP retry."""
+    state = candidate.robot_state or {}
+    pattern = candidate.signal_snapshot.get("pattern")
+    direction = {"Triangle Compression": None, "Falling Wedge": "LONG",
+                 "Rising Wedge": "SHORT"}
+    if (account.value != "paper" or candidate.status != "APPROVED"
+            or candidate.trading_account_id != account
+            or state.get("pattern") != pattern
+            or state.get("execution") not in (None, {})):
+        return False
+    attempt = store.get_robot_reentry_attempt_index(account, candidate.candidate_id)
+    if pattern == "IKIGAI_BOX":
+        # Only the standalone native first entry, never a linked legacy grid
+        # or a later campaign attempt. Verify the full immutable handoff.
+        snapshot = dict(candidate.signal_snapshot)
+        source_id = snapshot.pop("source_box_candidate_id", None)
+        identity = snapshot.get("identity")
+        if (state.get("phase") != "BOX_ENTRY_READY"
+                or state.get("execution_authorized") is not False
+                or state.get("mirror_parent_candidate_id") is not None
+                or not isinstance(source_id, str)
+                or state.get("source_box_candidate_id") != source_id
+                or not isinstance(identity, dict)
+                or identity.get("direction") not in ("LONG", "SHORT")
+                or state.get("direction") != identity["direction"]
+                or attempt not in (None, 1)):
+            return False
+        source = store.get_robot_candidate(source_id)
+        if (source is None or source.status != "BOX_PLAN_ONLY"
+                or source.trading_account_id != account
+                or source.symbol != candidate.symbol
+                or source.signal_snapshot != snapshot
+                or store.load_box_order_ownership(source_id)
+                or store.load_robot_reentry_campaign_trades(account, candidate.candidate_id)):
+            return False
+        if attempt == 1 and store.get_robot_reentry_attempt_risk(
+                account, candidate.candidate_id) is None:
+            return False
+    elif (pattern not in direction
+            or state.get("direction") != direction[pattern]
+            or state.get("phase") != "WAITING_BREAKOUT"):
+        return False
+    elif pattern == "Triangle Compression":
+        if attempt is not None:
+            return False
+    else:
+        risk = store.get_robot_reentry_attempt_risk(account, candidate.candidate_id)
+        if (attempt != 1 or risk is None or not risk.is_finite() or risk <= 0
+                or store.load_robot_reentry_campaign_trades(account, candidate.candidate_id)):
+            return False
+    return (store.prove_approved_candidate_never_traded(candidate)
+            and store.get_protection_projection(PositionKey(
+                account, Category.LINEAR, candidate.symbol, 0)) is None)
+
+
+def _unreserved_targeting(store, account, candidate):
+    """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
+    state = candidate.robot_state or {}
+    if state.get("entry_capital_stage") != {
+            "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": candidate.snapshot_sha256}:
+        return False
+    full = store.get_robot_candidate(candidate.candidate_id)
+    return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
+            and full.state_revision == candidate.state_revision
+            and full.robot_state == candidate.robot_state
+            and _targeting_pristine(store, account, full))
+
+
+def stage_native_wedge_targeting(store, account, record, *, now_ms):
+    """Called only by the bound native Wedge monitor before entry work."""
+    return _stage_native_targeting(store, account, record, now_ms=now_ms,
+                                   patterns=("Falling Wedge", "Rising Wedge"))
+
+
+def stage_native_box_targeting(store, account, record, *, now_ms):
+    """Called only by the enabled standalone native Box monitor."""
+    return _stage_native_targeting(store, account, record, now_ms=now_ms,
+                                   patterns=("IKIGAI_BOX",))
+
+
+def _stage_native_targeting(store, account, record, *, now_ms, patterns):
+    """Keep campaign risk and symbol ownership; defer only proven unused RO.
+
+    Under the same serialization as Admission, a failed proof leaves the
+    prior reservation intact. The bound entry path must atomically recheck RO
+    before creating any owned intent/order.
+    """
+    with store.robot_admission_transaction():
+        current = store.get_robot_candidate(record.candidate_id)
+        runtime = store.get_robot_runtime_state(account)
+        if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                or runtime.recovery_status != "READY" or current != record
+                or current is None
+                or current.signal_snapshot.get("pattern") not in patterns
+                or "entry_capital_stage" in (current.robot_state or {})
+                or not _targeting_pristine(store, account, current)
+                or store.robot_symbol_quarantine_candidate_ids(account, current.symbol)):
+            return None
+        return store.save_robot_candidate_state(
+            current.candidate_id, status="APPROVED", expected_revision=current.state_revision,
+            updated_at_ms=now_ms, robot_state={
+                **current.robot_state, "entry_capital_stage": {
+                    "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": current.snapshot_sha256},
+            })
+
+
+def entry_capital_available(store, account, *, candidate_id, expected_revision):
+    """Recheck actual exposure health and ownership inside the entry transaction.
+
+    A resting intent is not open exposure. The existing campaign risk and
+    ownership proofs still apply. The PAPER fill transaction alone decides
+    whether the projected executed position fits 19 RO.
+    """
+    if account.value != "paper" or not store.in_robot_admission_transaction():
+        return False
+    record = store.get_robot_candidate(candidate_id)
+    if (record is None or record.trading_account_id != account
+            or record.status != "APPROVED" or record.state_revision != expected_revision):
+        return False
+    facts = collect_portfolio_facts(store, account, auto_decisions=(),
+        robot_candidates=store.load_robot_candidates_for_portfolio(
+            account, plan_only_status="BOX_PLAN_ONLY"))
+    return _entry_capital_from_facts(record, facts)
+
+
+def _entry_capital_from_facts(record, facts):
+    """Same monetary/ownership predicate for execution and source selection."""
+    if not paper_open_exposure_ready(facts):
+        return False
+    candidate_id = record.candidate_id
+    reservations = facts["reservations"]
+    own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
+    if own:
+        # A marked candidate that lost its pristine proof must not turn a
+        # conservative accounting fallback into execution permission.
+        return ("entry_capital_stage" not in (record.robot_state or {})
+                and len(own) == 1 and own[0]["symbol"] == record.symbol.value
+                and own[0]["ro"] == 1)
+    if not any(r["candidate_id"] == candidate_id for r in facts.get("targeting_ideas", ())):
+        return False
+    return not any(r["symbol"] == record.symbol.value for r in reservations)
+
+
+def paper_open_exposure_ready(facts):
+    """Only proven actual open exposure, not virtual or resting commitments.
+
+    Exactly at the cap is allowed for staging; the atomic PAPER fill gate
+    owns the post-fill ceiling. An already over-cap or unknown account
+    cannot stage new entries. Reservations still prove ownership and risk
+    obligations, not available trading exposure.
+    """
+    if facts.get("available") is not True:
+        return False
+    value = facts.get("open_exposure_usdt")
+    if not isinstance(value, str):
+        return False
+    try:
+        return _number(value) <= Decimal(CAP_RO * RO_USDT)
+    except (ValueError, ArithmeticError):
+        return False
+
+
+
+def select_native_monitor_candidates(
+    records: Iterable[RobotCandidateRecord], facts: dict, *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """Order currently eligible source hosts, not orders or capital reservations.
+
+    The caller supplies one consistent authoritative PAPER portfolio snapshot
+    (not stored audit facts or a cross-transaction cache). Near-entry identities
+    are independently proven by the native source owner for this exact
+    candidate/revision/digest; stale or absent evidence cannot change priority.
+    Return the ordered cohort, not a transport quota: the observer applies its
+    own existing native scope and measured subscription capacity. At the exact
+    exposure cap staging is still permitted by the canonical contract; the
+    atomic fill gate alone decides the post-fill ceiling.
+    """
+    if not paper_open_exposure_ready(facts):
+        return ()
+    views = {}
+    for view in (*facts.get("robot_ideas", ()), *facts.get("targeting_ideas", ())):
+        key = view["candidate_id"]
+        if key in views:
+            return ()  # inconsistent snapshot
+        views[key] = view
+    priority = set(near_entry)
+    eligible = []
+    for record in records:
+        if record.trading_account_id.value != "paper" or record.status != "APPROVED":
+            continue
+        view = views.get(record.candidate_id)
+        if (view is None or view["symbol"] != record.symbol.value
+                or view["status"] != record.status
+                or view["revision"] != record.state_revision):
+            continue
+        if not _entry_capital_from_facts(record, facts):
+            continue
+        identity = (record.candidate_id, record.state_revision, record.snapshot_sha256)
+        eligible.append((identity not in priority, record.approved_at_ms,
+                         record.candidate_id))
+    # No raw pattern score or speculative time-to-entry is comparable yet.
+    return tuple(candidate_id for _, _, candidate_id in sorted(eligible))
+
+
+
+def read_native_monitor_selection(
+    database_path: Path, records: Iterable[RobotCandidateRecord], *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """One off-owner query-only snapshot per cohort, never one per lease.
+
+    Match the observer's records against the durable snapshot before applying
+    the existing physical-capital proof. The result is a scheduling hint;
+    execution still rechecks the owner transaction and fresh native receipt.
+    No cache, schema initialization, write lock or runtime mutation.
+    """
+    requested = tuple(record for record in records
+                      if record.trading_account_id.value == "paper"
+                      and record.status == "APPROVED")
+    if not requested:
+        return ()
+    account = TradingAccountId("paper")
+    path = Path(database_path)
+    try:
+        connection = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True,
+            timeout=1, isolation_level=None,
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            store = SQLiteStore(connection, path, 1000)
+            with store.read_snapshot():
+                runtime = store.get_robot_runtime_state(account)
+                if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                        or runtime.recovery_status != "READY"):
+                    return ()
+                current = {record.candidate_id: record for record in
+                           store.load_robot_candidates_by_status(account, ("APPROVED",))}
+                matching = tuple(record for record in requested
+                                 if current.get(record.candidate_id) == record)
+                if not matching:
+                    return ()
+                facts = collect_portfolio_facts(
+                    store, account, auto_decisions=(),
+                    robot_candidates=store.load_robot_candidates_for_portfolio(
+                        account, plan_only_status="BOX_PLAN_ONLY"))
+                return select_native_monitor_candidates(
+                    matching, facts, near_entry=near_entry)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, PersistenceError, ValueError, TypeError, KeyError):
+        return ()
 
 
 def collect_portfolio_facts(
@@ -209,9 +470,16 @@ def collect_portfolio_facts(
                 raise Unavailable("order ownership crosses symbols")
             owners[order_id] = candidate_id
 
+        targeting_ideas = []
         for c in candidates.values():
             if c.status in {"APPROVED", "OPEN"}:
-                reserve("robot:" + canonical_owner(c.candidate_id), c.symbol.value)
+                if _unreserved_targeting(store, account, c):
+                    # Symbol ownership survives; only the monetary RO is deferred.
+                    symbols.add(c.symbol.value)
+                    targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,
+                                            "status": c.status, "revision": c.state_revision})
+                else:
+                    reserve("robot:" + canonical_owner(c.candidate_id), c.symbol.value)
             execution = (c.robot_state or {}).get("execution") or {}
             ids = list(execution.get("limit_order_ids") or []) + list(execution.get("market_order_ids") or [])
             if execution.get("limit_order_id"):
@@ -311,6 +579,28 @@ def collect_portfolio_facts(
             for key in lots:
                 reserve(key, symbol)
 
+        # Keep the existing reservation view for SHADOW and ownership.
+        # The PAPER cap is actual position entry notional, with no pending
+        # quantity included. Report resting notional separately, not margin:
+        # PAPER has no verified leverage/margin model in this collector.
+        open_exposure = Decimal(0)
+        for position in projections.values():
+            if position["category"] != "linear" or position["position_idx"] != 0:
+                raise Unavailable("unsupported PAPER exposure scope")
+            quantity = _number(position["quantity"])
+            notional = _number(position["engaged_notional"])
+            if quantity:
+                average = _number(position["average_entry"])
+                if average <= 0 or notional != quantity * average:
+                    raise Unavailable("position entry notional is inconsistent")
+                open_exposure += notional
+        pending_notional = sum(
+            (_number(o["quantity"]) - _number(o["filled_quantity"])) * _number(o["price"])
+            for o in working_limits
+        )
+        facts["open_exposure_usdt"] = str(open_exposure)
+        facts["open_exposure_ro"] = str(open_exposure / RO_USDT)
+        facts["working_limit_remaining_notional_usdt"] = str(pending_notional)
         facts["paper_account_version"] = paper_account.version
         facts["working_limits"] = [
             {name: order[name] for name in ("order_id", "symbol", "side", "price", "quantity",
@@ -327,6 +617,9 @@ def collect_portfolio_facts(
              "status": c.status, "revision": c.state_revision}
             for c in candidates.values() if "robot:" + c.candidate_id in reservations
         ]
+        if targeting_ideas:
+            facts["targeting_ideas"] = targeting_ideas
+        targeting_ids = {row["candidate_id"] for row in targeting_ideas}
         physical = set(reservations)
         physical_symbols = set(symbols)
         terminal_identities, facts["source_terminal_events"] = _source_terminal_identities(store, account)
@@ -357,6 +650,9 @@ def collect_portfolio_facts(
                 key = "robot:" + canonical_owner(c.candidate_id)
                 if key in physical:
                     continue  # virtual selection became this same physical idea
+                if (c.candidate_id in targeting_ids
+                        and c.snapshot_sha256 == decision.snapshot_sha256):
+                    continue  # exact converted Triangle is inert, not a second virtual RO
                 if c.status in {"CLOSED", "EXPIRED", "INVALIDATED"}:
                     if c.symbol.value in symbols:
                         raise Unavailable("terminal SHADOW handoff has unproven position overlap")

@@ -169,6 +169,29 @@ class HistoricalFormationFitTest(unittest.TestCase):
                     self.assertEqual(evaluate_strict_wedge_wicks(
                         upper, frame, "upper", g["end"], len(frame)-1
                     ), [])
+                if identity(geometry) != expected_identity(want):
+                    # Isolate recovery generation from the changed context
+                    # on the very same historical input. Do not refresh the
+                    # frozen expectations merely because a new path wins.
+                    frame = self.frames[name]
+                    highs, lows = find_pivots(frame.copy())
+                    def replay():
+                        return engine.analyze_geometry(
+                            highs, lows, len(frame)-1, frame, _freshness_predicate
+                        )
+                    with patch.object(engine, "_recovered_start_lines", return_value=[]):
+                        context_only = replay()
+                        with patch.object(engine, "_uses_recovered_start", return_value=False):
+                            baseline = replay()
+                    print("ANCHOR_RECOVERY_BOUNDARY", json.dumps({
+                        "symbol": name,
+                        "expected": expected_identity(want),
+                        "baseline": identity(baseline),
+                        "context_only": identity(context_only),
+                        "full": identity(geometry),
+                        "full_sequence": geometry.pair_metrics.get("anchor_sequence") if geometry else None,
+                        "full_detected": detect_structure(geometry, candles=frame).get("detected") if geometry else None,
+                    }, default=str, sort_keys=True))
                 self.assertEqual(identity(geometry), expected_identity(want))
                 if geometry is None:
                     continue
@@ -187,6 +210,21 @@ class HistoricalFormationFitTest(unittest.TestCase):
                 for index, width in zip((geometry.start_index, geometry.end_index), want["geometry"]["widths"]):
                     self.assertAlmostEqual(line_value(geometry.upper_line, index)-line_value(geometry.lower_line, index), width, places=12)
                 self.assertEqual(detect_structure(geometry, candles=self.frames[name])["detected"], want["detected"])
+
+    def test_recovered_starts_must_end_a_coarse_directional_leg(self):
+        from geometry.triangle_boundaries import local_alternation_pivots
+        for symbol, upper_index, lower_index in (
+                ("AEVO", 89, 72), ("POL", 74, 85)):
+            with self.subTest(symbol=symbol):
+                frame = self.frames[symbol]
+                highs, lows = local_alternation_pivots(frame, len(frame)-1)
+                upper = {"anchor_index": upper_index,
+                         "anchor_price": float(frame.iloc[upper_index].high)}
+                lower = {"anchor_index": lower_index,
+                         "anchor_price": float(frame.iloc[lower_index].low)}
+                self.assertFalse(engine._recovered_impulse_valid(
+                    upper, lower, highs, lows
+                ))
 
     def test_old_boundaries_have_the_recorded_candle_defects_not_just_changed_indices(self):
         expected_runs = {"AZTEC": 16, "HIMS": 10, "QQQ": 45, "CHIP": 8,

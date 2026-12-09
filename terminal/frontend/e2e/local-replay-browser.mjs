@@ -14,6 +14,28 @@ let browser;
 let stderr = "";
 server.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
 
+// Inspect the actual shared DrawingOverlay pixels, not only its input count.
+// A purple source line is distinct from the gold Fibonacci/manual strokes.
+// Allow antialiasing at the 1.25px reference width.
+function archiveLinePaintMatches(expectedCount) {
+  const projected = document.querySelector(".replay-execution-overlay")
+    ?.getAttribute("data-projected-original-geometry");
+  if (projected !== String(expectedCount)) return false;
+  const canvas = document.querySelector(".replay-drawing-layer canvas");
+  const ctx = canvas?.getContext("2d");
+  if (!ctx || !canvas.width || !canvas.height) return expectedCount === 0;
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  let hasPurple = false;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] > 48 && Math.abs(data[i] - 208) <= 8 &&
+        Math.abs(data[i + 1] - 140) <= 8 && Math.abs(data[i + 2] - 240) <= 8) {
+      hasPurple = true;
+      break;
+    }
+  }
+  return hasPurple === (expectedCount > 0);
+}
+
 async function waitForLocalUrl() {
   let stdout = "";
   return await new Promise((resolve, reject) => {
@@ -827,14 +849,13 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "2");
   assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-scanner-observations"), "0");
-  await page.waitForFunction(() =>
-    document.querySelector(".replay-execution-overlay")?.dataset.visibleOriginalGeometry === "1");
+  await page.waitForFunction(archiveLinePaintMatches, 1);
   assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-fills"), "0",
     "a PAPER imported observation never becomes a SIMULATION fill");
   await page.getByRole("button", { name: "В начало" }).click();
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "0");
-  assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-original-geometry"), "0");
+  await page.waitForFunction(archiveLinePaintMatches, 0);
   assert.equal(await page.locator('[data-paper-fibonacci-count="1"]').count(), 0);
   await page.waitForFunction(() => !document.querySelector('[aria-label="Хронология PAPER и D2"]'));
   assert.equal(await factualJournal.count(), 0, "no future PAPER fill or D2 observation leaks on rewind");
@@ -842,8 +863,7 @@ try {
   await page.getByRole("button", { name: "Пуск", exact: true }).click();
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "2");
-  await page.waitForFunction(() =>
-    document.querySelector(".replay-execution-overlay")?.dataset.visibleOriginalGeometry === "1");
+  await page.waitForFunction(archiveLinePaintMatches, 1);
   await page.waitForFunction(() =>
     document.querySelector(".replay-drawing-layer")?.dataset.paperFibonacciCount === "1");
   assert.match(await factualJournal.innerText(), /RISK_OK/);
@@ -853,7 +873,7 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "0");
   assert.equal(await factualJournal.count(), 0, "unloading PAPER must clear original events");
-  assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-original-geometry"), "0");
+  await page.waitForFunction(archiveLinePaintMatches, 0);
 
   // Threshold colors are driven by completed M5 / the owner's exact UTC
   // period, independently of how many candles the player has displayed.

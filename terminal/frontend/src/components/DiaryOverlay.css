@@ -343,6 +343,16 @@
   color: #c3cdd6;
 }
 
+/* In setup details the field label, not its value, carries emphasis. */
+.diary-detail-section.diary-pattern-detail dt {
+  font-weight: 700;
+  color: #c3cdd6;
+}
+
+.diary-detail-section.diary-pattern-detail dd {
+  font-weight: 400;
+}
+
 .diary-executions {
   display: grid;
   gap: 0.35rem;
@@ -830,7 +840,20 @@ button.diary-outcome-segment {
   min-width: 0;
 }
 
+.diary-archive-drawing-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.diary-archive-drawing-layer .drawing-overlay {
+  pointer-events: none;
+}
+
 .diary-original-signal-plot svg.diary-chart-triangle-overlay {
+  z-index: 3;
   position: absolute;
   inset: 0;
   display: block;

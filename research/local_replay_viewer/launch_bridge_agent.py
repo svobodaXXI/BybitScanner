@@ -389,9 +389,11 @@ def poll_once(config: dict[str, str], *, opener=None, launch=launch_local_viewer
             )
             # Recover old immutable facts first so an upgrade cannot shadow
             # a predecessor's conflicting evidence. Only this authenticated
-            # exact-request path may append the new Box plan to old facts.
+            # exact-request path may append verified original geometry and exit labels.
             recover_release_episode(HERE, episode)
-            stored = store_episode(release_archive_root(HERE), raw, trusted_box_enrichment=True)
+            stored = store_episode(release_archive_root(HERE), raw, trusted_box_enrichment=True,
+                                   trusted_revision_reopen=True, trusted_mirror_enrichment=True,
+                                   trusted_exit_action_enrichment=True)
             if stored != episode:
                 raise AgentConfigError("local_episode_identity_mismatch")
         launch(episode)

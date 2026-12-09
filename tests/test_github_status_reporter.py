@@ -119,6 +119,76 @@ def test_known_incident_not_masked_by_independent_unknown(incident, unknown_endp
         assert result["coverage"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("flag,expected", [
+    (True, "OBSERVED"),
+    (False, "ATTENTION"),
+    (None, "UNKNOWN"),
+    ("false", "UNKNOWN"),
+    (0, "UNKNOWN"),
+])
+def test_running_paper_auto_observes_startup_admission_flag(flag, expected):
+    source = status_payload(positions=0, robot="READY")
+    source[BACKEND + "/api/scanner/status"]["mode"] = "SCANNER_RUNNING"
+    source[BACKEND + "/api/robot/autopilot"]["mode"] = "PAPER_AUTO"
+    if flag is not None:
+        source[BACKEND + "/api/health"]["robot_admission_ready"] = flag
+    result = observe(lambda url: source[url])
+    assert result["assessment"] == expected
+    assert result["recovery"] == "READY"
+    assert result["autopilot"] == "PAPER_AUTO"
+    assert result["position_count"] == 0
+    from tools.github_status_reporter import _safe_snapshot
+    assert _safe_snapshot(result) == result
+    assert "robot_admission_ready" not in result
+
+
+@pytest.mark.parametrize("health, expected", [
+    (True, "OBSERVED"),
+    (False, "ATTENTION"),
+    (None, "UNKNOWN"),
+    ("false", "UNKNOWN"),
+    (0, "UNKNOWN"),
+])
+def test_flat_running_paper_auto_observes_protection_manager_health(health, expected):
+    source = status_payload(positions=0, robot="READY")
+    source[BACKEND + "/api/health"]["robot_admission_ready"] = True
+    source[BACKEND + "/api/scanner/status"]["mode"] = "SCANNER_RUNNING"
+    source[BACKEND + "/api/robot/autopilot"]["mode"] = "PAPER_AUTO"
+    if health is None:
+        source.pop(BACKEND + "/api/robot/protection-health")
+    else:
+        source[BACKEND + "/api/robot/protection-health"]["healthy"] = health
+
+    result = observe(lambda url: source[url])
+    assert result["position_count"] == 0
+    assert result["coverage"] == "NOT_APPLICABLE"
+    assert result["assessment"] == expected
+    from tools.github_status_reporter import _safe_snapshot
+    assert _safe_snapshot(result) == result
+    assert "PRIVATE_FAILURE" not in json.dumps(result)
+    assert "SECRETUSDT" not in json.dumps(result)
+
+
+def test_flat_idle_mode_preserves_existing_assessment():
+    source = status_payload(positions=0, covered=False, robot="READY")
+    result = observe(lambda url: source[url])
+    assert result["coverage"] == "NOT_APPLICABLE"
+    assert result["assessment"] == "OBSERVED"
+
+
+def test_admission_flag_does_not_override_other_incident_or_idle_modes():
+    source = status_payload(positions=0, robot="READY")
+    source[BACKEND + "/api/health"]["robot_admission_ready"] = False
+    assert observe(lambda url: source[url])["assessment"] == "OBSERVED"
+    source[BACKEND + "/api/robot/autopilot"]["mode"] = "PAPER_AUTO"
+    source[BACKEND + "/api/robot/state"]["mode"] = "ROBOT_STOPPED"
+    assert observe(lambda url: source[url])["assessment"] == "OBSERVED"
+    source[BACKEND + "/api/robot/state"]["mode"] = "ROBOT_RUNNING"
+    source[BACKEND + "/api/health"].pop("robot_admission_ready")
+    source.pop(TELEGRAM + "/health")
+    assert observe(lambda url: source[url])["assessment"] == "ATTENTION"
+
+
 def test_malformed_positions_never_imply_flat_or_lose_backend_identity():
     source = status_payload(robot="READY")
     source[BACKEND + "/api/open-positions"] = {"positions": [{}]}
@@ -444,3 +514,181 @@ def test_wedge_watch_failure_does_not_break_existing_status(tmp_path):
                        post=lambda _,body: outputs.append(body), wedge_watch=fail,
                        now_ms=1_800_000_000_000) == 0
     assert len(outputs) == 1 and outputs[0].startswith("BYBITSCANNER_PUBLIC_STATUS_V1")
+
+
+def _be_outputs(tmp_path, proof, *, now=1_800_000_000_000, post=None):
+    from tools.github_status_reporter import BE_EVIDENCE_PATH, wedge_breakeven_watch
+    source = status_payload(robot="READY")
+    outputs = []
+    calls = []
+    def fetch(url):
+        calls.append(url)
+        if url == BACKEND + BE_EVIDENCE_PATH:
+            if isinstance(proof, Exception):
+                raise proof
+            return proof
+        return source[url]
+    rc = report_once(token_file=_token_file(tmp_path), state_dir=tmp_path / "outbox",
+                     fetch=fetch, post=post or (lambda _, body: outputs.append(body)),
+                     now_ms=now, be_watch=wedge_breakeven_watch)
+    return rc, outputs, calls
+
+
+def _be_proof(result):
+    return {"ok": True, "build_sha": "a" * 40, "result": result}
+
+
+@pytest.mark.parametrize("bad_proof", [
+    TimeoutError("PRIVATE_FAILURE"),
+    {"ok": True, "build_sha": "b" * 40, "result": "CONFIRMED"},
+    {"ok": True, "build_sha": "a" * 40, "result": "SECRETUSDT"},
+    {"ok": True, "build_sha": "a" * 40, "result": "CONFIRMED", "symbol": "SECRETUSDT"},
+    {"ok": False, "build_sha": "a" * 40, "result": "CONFIRMED"},
+    {"ok": 1, "build_sha": "a" * 40, "result": "CONFIRMED"},
+    {"ok": True, "build_sha": "a" * 40, "result": []},
+])
+def test_be_proof_malformed_or_unavailable_is_unknown(tmp_path, bad_proof):
+    rc, bodies, _ = _be_outputs(tmp_path, bad_proof)
+    assert rc == 0
+    assert len(bodies) == 2
+    assert bodies[0].startswith("BYBITSCANNER_PUBLIC_STATUS_V1\n")
+    assert bodies[1].startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1\n")
+    assert '"result": "UNKNOWN"' in bodies[1]
+    assert "SECRETUSDT" not in bodies[1]
+    assert "PRIVATE_FAILURE" not in bodies[1]
+    assert '"result"' not in bodies[0]
+
+
+def test_be_transitions_and_sticky_historical_confirmation(tmp_path):
+    from tools.github_status_reporter import BE_EVIDENCE_PATH, BE_NONCONFIRMATION_INTERVAL_MS
+    start = 1_800_000_000_000
+    for i, (result, elapsed) in enumerate((("NONE", 0), ("NONE", 1000),
+            ("UNKNOWN", BE_NONCONFIRMATION_INTERVAL_MS),
+            ("CONFIRMED", BE_NONCONFIRMATION_INTERVAL_MS + 1000))):
+        rc, bodies, _ = _be_outputs(tmp_path, _be_proof(result), now=start + elapsed)
+        assert rc == 0
+        proof_bodies = [b for b in bodies if b.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1")]
+        if i == 1:
+            assert not proof_bodies
+        else:
+            assert len(proof_bodies) == 1
+            assert '"result": "' + result + '"' in proof_bodies[0]
+    rc, bodies, calls = _be_outputs(tmp_path, TimeoutError("backend unavailable"),
+                                     now=start + BE_NONCONFIRMATION_INTERVAL_MS + 5000)
+    assert rc == 0
+    assert not bodies
+    assert BACKEND + BE_EVIDENCE_PATH not in calls
+    state = json.loads((tmp_path / "outbox/wedge-breakeven-watch.json").read_text())
+    assert state == {"last_result": "CONFIRMED", "pending": None,
+                     "last_report_at_ms": start + BE_NONCONFIRMATION_INTERVAL_MS + 1000}
+
+
+def test_be_uncertain_post_replays_identical_historical_receipt(tmp_path):
+    seen = []
+    def fail(_, body):
+        if body.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1"):
+            seen.append(body)
+            raise TimeoutError("unknown delivery")
+    rc, _, _ = _be_outputs(tmp_path, _be_proof("CONFIRMED"), post=fail)
+    assert rc == 0  # auxiliary failure cannot break base status
+    rc, bodies, calls = _be_outputs(tmp_path, _be_proof("UNKNOWN"),
+                                     now=1_800_000_001_000)
+    assert rc == 0
+    assert bodies == seen
+    from tools.github_status_reporter import BE_EVIDENCE_PATH
+    assert BACKEND + BE_EVIDENCE_PATH not in calls
+
+
+def test_be_private_state_symlink_is_rejected_without_breaking_status(tmp_path):
+    outside = tmp_path / "unrelated.json"
+    outside.write_text("owner data")
+    state = tmp_path / "outbox"
+    state.mkdir(mode=0o700)
+    (state / "wedge-breakeven-watch.json").symlink_to(outside)
+    rc, bodies, _ = _be_outputs(tmp_path, _be_proof("CONFIRMED"))
+    assert rc == 0
+    assert len(bodies) == 1
+    assert bodies[0].startswith("BYBITSCANNER_PUBLIC_STATUS_V1")
+    assert outside.read_text() == "owner data"
+
+
+def test_be_not_read_without_paper_safety_gate(tmp_path):
+    from tools.github_status_reporter import BE_EVIDENCE_PATH, wedge_breakeven_watch
+    source = status_payload()
+    source[BACKEND + "/api/health"]["paper_live_safe"] = False
+    calls = []
+    bodies = []
+    def fetch(url):
+        calls.append(url)
+        return source[url]
+    assert report_once(token_file=_token_file(tmp_path), state_dir=tmp_path / "outbox",
+                       fetch=fetch, post=lambda _, body: bodies.append(body),
+                       now_ms=1_800_000_000_000, be_watch=wedge_breakeven_watch) == 0
+    assert calls == [BACKEND + "/api/health"]
+    assert len(bodies) == 1
+    assert BACKEND + BE_EVIDENCE_PATH not in calls
+
+
+def test_rotated_status_endpoint_is_fixed_and_separate(monkeypatch):
+    from tools import github_status_reporter as module
+    from tools.github_diagnostic_transport import ISSUE_URL as DIAGNOSTIC_URL
+
+    class Response:
+        status = 201
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    calls = []
+    def fake_open(request, timeout):
+        calls.append(request.full_url)
+        assert request.get_method() == "POST"
+        assert json.loads(request.data) == {"body": "status"}
+        return Response()
+
+    monkeypatch.setattr(module, "urlopen", fake_open)
+    module._post("x" * 40, "status")
+    assert calls == ["https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"]
+    assert calls[0] != DIAGNOSTIC_URL
+
+
+def test_be_oscillation_is_bounded_across_restarts_but_confirmation_immediate(tmp_path):
+    from tools.github_status_reporter import BE_NONCONFIRMATION_INTERVAL_MS, BE_EVIDENCE_PATH
+    start = 1_800_000_000_000
+    for i in range(10):
+        rc, bodies, calls = _be_outputs(tmp_path, _be_proof("UNKNOWN" if i % 2 else "NONE"),
+                                        now=start + i * 35_000)
+        assert rc == 0 and BACKEND + BE_EVIDENCE_PATH in calls
+        proof = [b for b in bodies if b.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1")]
+        assert len(proof) == (1 if i == 0 else 0)
+    rc, bodies, _ = _be_outputs(tmp_path, _be_proof("UNKNOWN"), now=start - 1000)
+    assert rc == 0 and not any(b.startswith("BYBITSCANNER_WEDGE_BREAKEVEN_V1") for b in bodies)
+    rc, bodies, _ = _be_outputs(tmp_path, _be_proof("UNKNOWN"),
+                                now=start + BE_NONCONFIRMATION_INTERVAL_MS)
+    assert rc == 0 and any('"result": "UNKNOWN"' in b for b in bodies)
+    rc, bodies, _ = _be_outputs(tmp_path, _be_proof("CONFIRMED"),
+                                now=start + BE_NONCONFIRMATION_INTERVAL_MS + 1)
+    assert rc == 0 and any('"result": "CONFIRMED"' in b for b in bodies)
+
+
+def test_be_legacy_pending_bytes_survive_rate_limit_migration(tmp_path):
+    from tools.github_status_reporter import wedge_breakeven_watch, BE_NONCONFIRMATION_INTERVAL_MS
+    start = 1_800_000_000_000
+    pending = {"observed_at": "2026-12-07T22:00:00Z", "build_sha": "a" * 40, "result": "UNKNOWN"}
+    path = tmp_path / "wedge-breakeven-watch.json"
+    path.write_text(json.dumps({"last_result": "NONE", "pending": pending}))
+    path.chmod(0o600)
+    sent = []
+    def fail(_, body):
+        sent.append(body)
+        raise TimeoutError("unknown delivery")
+    def run(post, now):
+        wedge_breakeven_watch(token="x" * 40, state_dir=tmp_path, build_sha="a" * 40,
+                              now_ms=now, post=post, fetch=lambda _: pytest.fail("unexpected read"))
+    with pytest.raises(TimeoutError):
+        run(fail, start)
+    run(lambda _, body: sent.append(body), start + 35_000)
+    assert sent[0] == sent[1]
+    assert json.loads(path.read_text()) == {"last_result": "UNKNOWN", "pending": None,
+                                          "last_report_at_ms": start + 35_000}

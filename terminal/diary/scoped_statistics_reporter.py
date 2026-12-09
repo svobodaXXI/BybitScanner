@@ -30,6 +30,9 @@ class PaperSourceSnapshot:
     executions: tuple[Execution, ...] = ()
     campaign_evidence: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
     wedge_evidence: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
+    robot_exit_actions: Mapping[ExecutionDedupKey, str] | None = None
+    robot_be_stops: Mapping[ExecutionDedupKey, Mapping[str, object]] | None = None
+    robot_partial_reasons: Mapping[ExecutionDedupKey, str] | None = None
 
 
 def _verified_box_handoffs(rows):
@@ -73,9 +76,56 @@ def _verified_box_handoffs(rows):
     return tuple(result)
 
 
+def _load_verified_box_handoffs(conn: sqlite3.Connection):
+    """Same immutable Box handoff proof for all read-only Diary projections."""
+    rows = conn.execute(
+        """WITH source_ids AS (
+               SELECT DISTINCT candidate_id FROM box_order_ownership
+               WHERE trading_account_id=? AND role='ENTRY'
+                 AND candidate_id GLOB 'box-plan-*'
+           )
+           SELECT * FROM robot_candidates
+           WHERE trading_account_id=? AND candidate_id IN (
+               SELECT candidate_id FROM source_ids
+               UNION SELECT 'box-robot-' || substr(candidate_id, 10)
+                     FROM source_ids
+           )""", ("paper", "paper"),
+    ).fetchall()
+    return _verified_box_handoffs(rows)
+
+
+def _load_verified_mirror_candidate_snapshots(conn: sqlite3.Connection):
+    """Read immutable MIRROR terms from the same PAPER snapshot as fills."""
+    rows = conn.execute(
+        """SELECT c.* FROM robot_candidates c
+           WHERE c.trading_account_id=? AND EXISTS (
+               SELECT 1 FROM robot_trades t
+               WHERE t.trading_account_id=c.trading_account_id
+                 AND t.candidate_id=c.candidate_id AND t.pattern='MIRROR'
+           )""", ("paper",),
+    ).fetchall()
+    result = []
+    for row in rows:
+        try:
+            record = _robot_candidate_from_row(row)
+        except (SchemaError, ValueError, TypeError, KeyError, ArithmeticError, IndexError):
+            continue
+        if (record.trading_account_id.value != "paper"
+                or record.signal_snapshot.get("pattern") != "MIRROR"):
+            continue
+        result.append({
+            "candidate_id": record.candidate_id,
+            "symbol": record.symbol.value,
+            "snapshot_sha256": record.snapshot_sha256,
+            "signal_snapshot": record.signal_snapshot,
+        })
+    return tuple(result)
+
+
 def load_paper_source_snapshot(
     db_path: str | Path, *, include_campaign_evidence: bool = False,
     include_wedge_evidence: bool = False,
+    include_optional_campaign_evidence: bool = False,
 ) -> PaperSourceSnapshot:
     """Use ONE read-only transaction for fills, provenance and optional Robot lineage."""
     path = Path(db_path)
@@ -100,7 +150,14 @@ def load_paper_source_snapshot(
                ORDER BY exchange_timestamp_ms, trading_account_id, category, exec_id""",
         ).fetchall()
         executions = tuple(_execution_from_row(row) for row in rows)
-        origins = load_order_origins_from_connection(conn, account_id="paper")
+        exit_actions: dict[ExecutionDedupKey, str] = {}
+        be_stops: dict[ExecutionDedupKey, dict] = {}
+        partial_reasons: dict[ExecutionDedupKey, str] = {}
+        origins = load_order_origins_from_connection(
+            conn, account_id="paper", verified_exit_actions=exit_actions,
+            verified_be_stops=be_stops if include_wedge_evidence else None,
+            verified_partial_reasons=partial_reasons if include_wedge_evidence else None,
+        )
         wedge_evidence = None
         if include_wedge_evidence:
             # Same SQLite read-only WAL snapshot as executions/origins/episodes.
@@ -126,6 +183,14 @@ def load_paper_source_snapshot(
                     name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
                     for name, sql in wedge_queries.items()
                 }
+                # An optional immutable MIRROR snapshot must not erase the
+                # independently proven episode or legacy archive lineage.
+                try:
+                    wedge_evidence["mirror_candidate_snapshots"] = (
+                        _load_verified_mirror_candidate_snapshots(conn)
+                    )
+                except sqlite3.Error:
+                    pass
                 # Optional durable entry ownership for Box MARKET/LIMIT paths.
                 # Missing legacy tables cannot erase the independent Wedge proof.
                 try:
@@ -136,20 +201,7 @@ def load_paper_source_snapshot(
                     ).fetchall())
                     # Only read the immutable plans that own ENTRY orders and
                     # their canonical Robot handoffs, in the SAME source snapshot.
-                    handoff_rows = conn.execute(
-                        """WITH source_ids AS (
-                               SELECT DISTINCT candidate_id FROM box_order_ownership
-                               WHERE trading_account_id=? AND role='ENTRY'
-                                 AND candidate_id GLOB 'box-plan-*'
-                           )
-                           SELECT * FROM robot_candidates
-                           WHERE trading_account_id=? AND candidate_id IN (
-                               SELECT candidate_id FROM source_ids
-                               UNION SELECT 'box-robot-' || substr(candidate_id, 10)
-                                     FROM source_ids
-                           )""", ("paper", "paper"),
-                    ).fetchall()
-                    wedge_evidence["box_handoffs"] = _verified_box_handoffs(handoff_rows)
+                    wedge_evidence["box_handoffs"] = _load_verified_box_handoffs(conn)
                 except sqlite3.Error:
                     pass
             except sqlite3.Error:
@@ -159,7 +211,7 @@ def load_paper_source_snapshot(
                 # Never publish partial/empty lineage as authoritative.
                 wedge_evidence = None
         campaign_evidence = None
-        if include_campaign_evidence:
+        if include_campaign_evidence or include_optional_campaign_evidence:
             # Optional read-only projection. Missing tables mean UNKNOWN lineage,
             # never an empty authoritative campaign history. All joins share
             # the same WAL snapshot as immutable fills and controller origins.
@@ -176,13 +228,30 @@ def load_paper_source_snapshot(
                               FROM robot_trades WHERE trading_account_id=?""",
                 "entry_ownership": """SELECT trading_account_id,candidate_id,order_id,role
                                         FROM box_order_ownership WHERE trading_account_id=?""",
-                "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id
+                "obligations": """SELECT trading_account_id,trade_id,status,winning_leg,exec_id,order_id,
+                                        symbol,trigger_price
                                    FROM paper_protection_obligations WHERE trading_account_id=?""",
             }
-            campaign_evidence = {
-                name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
-                for name, sql in queries.items()
-            }
+            try:
+                campaign_evidence = {
+                    name: tuple(dict(row) for row in conn.execute(sql, ("paper",)).fetchall())
+                    for name, sql in queries.items()
+                }
+            except sqlite3.Error:
+                if include_campaign_evidence:
+                    raise
+                # Episode export may still contain valid immutable fills.
+                campaign_evidence = None
+            if campaign_evidence is not None:
+                try:
+                    if wedge_evidence is not None and "box_handoffs" in wedge_evidence:
+                        campaign_evidence["box_handoffs"] = wedge_evidence["box_handoffs"]
+                    else:
+                        campaign_evidence["box_handoffs"] = _load_verified_box_handoffs(conn)
+                except sqlite3.Error:
+                    # Missing optional handoff evidence cannot prove a clone.
+                    # Preserve direct durable Box ownership for legacy sources.
+                    pass
         conn.rollback()
     except sqlite3.Error as exc:
         raise StatisticsScopeError("paper_source_unavailable") from exc
@@ -202,6 +271,9 @@ def load_paper_source_snapshot(
         executions=executions,
         campaign_evidence=campaign_evidence,
         wedge_evidence=wedge_evidence,
+        robot_exit_actions=exit_actions or None,
+        robot_be_stops=be_stops or None,
+        robot_partial_reasons=partial_reasons or None,
     )
 
 

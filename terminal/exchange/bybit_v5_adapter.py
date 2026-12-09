@@ -150,6 +150,31 @@ class BybitV5ReadAdapter:
             )
         return self._http_session
 
+    def order_link_evidence(self, action_id: str) -> dict[str, object]:
+        """Positive exact-link evidence only; an empty history is not proof of no order."""
+        evidence = {}
+        for source, method in (("realtime", "get_open_orders"),
+                               ("history", "get_order_history")):
+            try:
+                reply = self._read(method, category="linear", settleCoin="USDT",
+                                   orderLinkId=action_id, limit=50)
+                items, _, _ = _response_items(reply)
+                if not items:
+                    evidence[source] = {"status": "NOT_FOUND_INCONCLUSIVE"}
+                    continue
+                if len(items) != 1 or items[0].get("orderLinkId") != action_id:
+                    evidence[source] = {"status": "AMBIGUOUS"}
+                    continue
+                row = items[0]
+                fields = ("orderId", "symbol", "orderType", "orderStatus", "cumExecQty")
+                if any(not isinstance(row.get(key), str) or not row[key] for key in fields):
+                    evidence[source] = {"status": "AMBIGUOUS"}
+                    continue
+                evidence[source] = {"status": "MATCHED", **{key: row[key] for key in fields}}
+            except BybitAdapterError:
+                evidence[source] = {"status": "UNAVAILABLE"}
+        return evidence
+
     def list_active_orders(self, symbol: str) -> tuple[OrderEvent, ...]:
         return self._paginated_events(
             method_name="get_open_orders",
