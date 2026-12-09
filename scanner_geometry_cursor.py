@@ -503,6 +503,68 @@ def load_scanner_catchup_closed_candles(
     return tuple(_state_candle_from_row(signal_snapshot, row) for row in rows)
 
 
+def load_wedge_monitoring_page(
+    symbol: str,
+    signal_snapshot: Mapping[str, Any],
+    *,
+    candle_loader,
+    after_geometry_index: int | None = None,
+) -> tuple[dict[str, object], ...]:
+    """Recover one contiguous X2 suffix page from a bounded history request.
+
+    The caller supplies the existing historical source accepting end_ms.
+    The final returned kline is only a closure witness, never an observation.
+    Earlier rows may precede the cursor when the requested end is in the
+    future. Never jump over a missing suffix, even beyond X2.
+    """
+    symbol_value = str(symbol).strip()
+    if not symbol_value:
+        raise ScannerGeometryCursorError("symbol is required")
+    anchor, anchor_time = _anchor_values(signal_snapshot)
+    cursor, horizon = wedge_monitoring_window(
+        signal_snapshot, after_geometry_index=after_geometry_index,
+    )
+    wedge_monitoring_target(signal_snapshot)
+    if cursor > horizon:
+        return ()
+    cursor_time = anchor_time + (cursor - anchor) * ONE_MINUTE_MS
+    steps = math.floor(horizon) + 1 - cursor
+    limit = min(1000, steps + 1)
+    end_ms = cursor_time + limit * ONE_MINUTE_MS
+    frame = candle_loader(symbol_value, "1", limit, minimum=2, end_ms=end_ms)
+    if frame is None or not {"time", "high", "low", "close"}.issubset(frame.columns):
+        raise ScannerGeometryCursorError("X2 history page is unavailable")
+    if len(frame) > limit:
+        raise ScannerGeometryCursorError("X2 history page exceeds requested size")
+
+    suffix = []
+    previous_time = None
+    for position in range(len(frame)):
+        row = frame.iloc[position]
+        try:
+            raw_time = row["time"]
+            stamp = int(raw_time)
+            if raw_time != stamp:
+                raise ValueError("noninteger timestamp")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ScannerGeometryCursorError("X2 history page timestamp is invalid") from exc
+        if (stamp <= 0 or stamp > end_ms
+                or (stamp - cursor_time) % ONE_MINUTE_MS
+                or (previous_time is not None and stamp <= previous_time)):
+            raise ScannerGeometryCursorError("X2 history page order or bound is invalid")
+        previous_time = stamp
+        if stamp <= cursor_time:
+            continue
+        if stamp != cursor_time + (len(suffix) + 1) * ONE_MINUTE_MS:
+            raise ScannerGeometryCursorError("X2 history page is non-contiguous")
+        suffix.append(row)
+
+    return tuple(
+        _state_candle_from_row(signal_snapshot, row)
+        for row in suffix[:-1]
+    )
+
+
 class ScannerGeometryCursorProvider:
     """Translate current closed-candle time into one candidate's frozen index space."""
 
