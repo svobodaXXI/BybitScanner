@@ -86,11 +86,18 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
     def test_p1_p4_take_fees_net_pnl_and_remaining_grid_semantics(self):
         session = self._detected_session("native_box_cycle")
         observation = session.ikigai_scanner.observations[-1]
+        batches = []
+        visual = BoxVisualReplay(
+            run_id="native_box_cycle", symbol="BTCUSDT", start_ms=31 * 60_000,
+            end_ms=45 * 60_000, on_events=batches.extend,
+        )
 
         with ConnectedSimulationRobot(
             session, tick_size=D("0.01"), terms=terms(),
         ) as robot:
             preview = robot.admit(observation)
+            visual.record_admitted_box(robot, observation)
+            visual.record(session, robot, session.last_committed_minute)
             self.assertEqual(preview.plan.limit_prices,
                              tuple(map(D, ("94", "93.2", "92.4", "91.6"))))
             self.assertEqual(len(session.exchange.robot_limits), 4)
@@ -110,6 +117,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                            return_value=None):
                     session.step(minute)
                 robot.after_committed_minute()
+                visual.record(session, robot, session.last_committed_minute)
                 if index == 1:
                     projected = session.exchange.robot_limits
                     self.assertEqual(sum(not item.reduce_only for item in projected), 3)
@@ -128,6 +136,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                            return_value=None):
                     session.step(candle(index, op="95", high="100", low="94", close="99"))
                 robot.after_committed_minute()
+                visual.record(session, robot, session.last_committed_minute)
 
             final = session.account.snapshot(
                 as_of_ms=session.virtual_time_ms, mark_price=D("99"),
@@ -159,9 +168,44 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
                        return_value=next_formation):
                 session.step(candle(40))
-            robot.admit(session.ikigai_scanner.observations[-1])
+            next_observation = session.ikigai_scanner.observations[-1]
+            robot.admit(next_observation)
+            visual.record_admitted_box(robot, next_observation)
             self.assertEqual(len(session.exchange.robot_limits), 4)
             self.assertEqual(len(robot._source_candidate_ids), 2)
+            visual.record(session, robot, session.last_committed_minute)
+            # Second campaign: real virtual entry and protective STOP.
+            for minute in (
+                candle(41, op="100", high="100", low="93.5", close="94"),
+                candle(42, op="94", high="95", low="90", close="91"),
+            ):
+                with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                           return_value=None):
+                    session.step(minute)
+                robot.after_committed_minute()
+                visual.record(session, robot, session.last_committed_minute)
+            self.assertTrue(robot.can_admit)
+            replay = visual.document(source_id="verified-test-source", expected_fills=10)
+            self.assertEqual(batches, replay["events"])
+            first, second = (
+                f"SIMULATION:native_box_cycle:IKIGAI_BOX:{candidate_id}"
+                for candidate_id in robot._source_candidate_ids
+            )
+            actions = [item for item in replay["events"] if item["kind"] != "CANDLE_CLOSED"]
+            self.assertEqual({item["trade_id"] for item in actions}, {first, second})
+            for trade_id, entries, exits, reason in ((first, 4, 4, "TAKE"), (second, 1, 1, "STOP")):
+                campaign = [item for item in actions if item["trade_id"] == trade_id]
+                accepted, = [item for item in campaign if item["kind"] == "BOX_ACCEPTED"]
+                source = observation if trade_id == first else next_observation
+                self.assertEqual(campaign[0], accepted)
+                self.assertEqual(accepted["time_ms"], source.available_at_ms)
+                self.assertEqual(accepted["box_geometry"]["formation_id"], source.formation_id)
+                self.assertEqual(accepted["box_geometry"]["a_time_ms"], source.source_a_ms)
+                self.assertEqual(accepted["box_geometry"]["b_time_ms"], source.source_b_ms)
+                self.assertEqual(sum(item["kind"] == "ENTRY_SIGNAL" for item in campaign), 4)
+                self.assertEqual(sum(item["kind"] == "ENTRY_FILLED" for item in campaign), entries)
+                self.assertEqual([item["reason"] for item in campaign if item["kind"] == "EXIT_FILLED"],
+                                 [reason] * exits)
 
     def test_first_fill_native_stop_fees_and_net_pnl(self):
         session = self._detected_session("native_box_stop")
@@ -250,6 +294,19 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         replay = result.replay_document
         self.assertEqual(replay["market_data_source"],
                          "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M")
+        geometry, = [item for item in replay["events"] if item["kind"] == "BOX_ACCEPTED"]
+        self.assertEqual(geometry["time_ms"], 32 * 60_000)
+        self.assertEqual(geometry["box_geometry"], {
+            "formation_id": "1m:LONG:60000:120000",
+            "timeframe": "1m", "a_time_ms": 60000, "b_time_ms": 120000,
+            "a_price": formation().anchor_start_price,
+            "b_price": formation().anchor_end_price,
+            "f1": formation().fibonacci_1_0,
+            "f1618": formation().fibonacci_1_618,
+            "f2618": formation().fibonacci_2_618,
+        })
+        self.assertEqual({item["trade_id"] for item in replay["events"]
+                          if item["kind"] != "CANDLE_CLOSED"}, {geometry["trade_id"]})
         self.assertEqual(sum(item["kind"] == "ENTRY_FILLED"
                              for item in replay["events"]), 4)
         self.assertEqual(sum(item["kind"] == "EXIT_FILLED"
