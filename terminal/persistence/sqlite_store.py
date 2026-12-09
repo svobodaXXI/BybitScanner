@@ -5065,6 +5065,7 @@ class SQLiteStore:
         self, trading_account_id: TradingAccountId, *, since_ms: int,
         until_ms: int, limit: int = 1000,
         include_reentry_breakdown: bool = False,
+        include_allow_identities: bool = False,
     ) -> dict[str, object]:
         """Bounded observation, never an admission input or a full audit count.
 
@@ -5073,6 +5074,9 @@ class SQLiteStore:
         facts_json or complete decision records. The half-open interval is
         [since_ms, until_ms). When truncated, counts describe only the latest
         sampled rows; callers must not interpret them as interval totals.
+        Explicit owner-local diagnostics may request PAPER_AUTO/ALLOW/ELIGIBLE
+        identities from the same sample, including missing resulting IDs.
+        Never enable that option in public status/reporting payloads.
         """
         self._assert_owner()
         if (trading_account_id.value != "paper"
@@ -5080,10 +5084,15 @@ class SQLiteStore:
                 or not 0 <= since_ms < until_ms <= 2**63 - 1
                 or until_ms - since_ms > 86_400_000
                 or type(limit) is not int or not 1 <= limit <= 2000
-                or type(include_reentry_breakdown) is not bool):
+                or type(include_reentry_breakdown) is not bool
+                or type(include_allow_identities) is not bool):
             raise ValueError("invalid bounded PAPER admission observation")
         # Fixed projections only; never interpolate caller-controlled text.
         columns = "evaluated_at_ms, mode, outcome, reason_code"
+        if include_allow_identities:
+            columns += ", decision_id, candidate_ref, resulting_candidate_id, symbol, timeframe"
+            if not include_reentry_breakdown:
+                columns += ", pattern"
         if include_reentry_breakdown:
             columns += """, pattern,
                 CASE WHEN mode='PAPER_AUTO' AND outcome='WAIT'
@@ -5115,6 +5124,17 @@ class SQLiteStore:
                 for (mode, outcome, reason), count in sorted(counts.items())
             ],
         }
+        if include_allow_identities:
+            summary["allow_identities"] = [
+                {key: row[key] for key in (
+                    "decision_id", "candidate_ref", "resulting_candidate_id",
+                    "pattern", "symbol", "timeframe", "evaluated_at_ms",
+                )}
+                for row in rows
+                if (row["mode"], row["outcome"], row["reason_code"]) == (
+                    "PAPER_AUTO", "ALLOW", "ELIGIBLE",
+                )
+            ]
         if include_reentry_breakdown:
             # Closed output vocabulary: legacy, malformed and unrecognized
             # detail is UNKNOWN, never an inferred cause or raw error text.
