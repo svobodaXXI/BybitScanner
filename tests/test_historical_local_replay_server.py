@@ -55,6 +55,47 @@ class PublicKlineTests(unittest.TestCase):
         self.assertNotIn("sign", parsed.query)
         self.assertEqual(timeout, 12)
 
+    def test_windows_transient_read_timeout_reuses_same_validated_public_query(self):
+        class BrokenResponse:
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def read(self, _size): raise TimeoutError("read timed out")
+        raw = json.dumps({"retCode": 0, "result": {"list": [
+            ["300000", "100", "110", "95", "102", "3.4", "0"]
+        ]}}).encode()
+        with patch.object(local.os, "name", "nt"), \
+                patch.object(local, "urlopen", return_value=BrokenResponse()), \
+                patch.object(local, "_windows_public_kline_response", return_value=raw) as fallback:
+            records = local.fetch_public_klines("BTCUSDT", "5", 1, end_ms=599999)
+        self.assertEqual(records[0]["time"], "300000")
+        fallback.assert_called_once_with(
+            local.BYBIT_PUBLIC_KLINE + "?category=linear&symbol=BTCUSDT&interval=5&limit=1&end=599999")
+
+    def test_windows_does_not_retry_http_or_certificate_rejection(self):
+        from urllib.error import HTTPError, URLError
+        from ssl import SSLCertVerificationError
+        for exc in (
+            HTTPError(local.BYBIT_PUBLIC_KLINE, 403, "Forbidden", None, None),
+            URLError(SSLCertVerificationError("certificate verification failed")),
+        ):
+            with patch.object(local.os, "name", "nt"), \
+                    patch.object(local, "urlopen", side_effect=exc), \
+                    patch.object(local, "_windows_public_kline_response") as fallback:
+                with self.assertRaises(type(exc)):
+                    local.fetch_public_klines("BTCUSDT", "5", 1, end_ms=599999)
+                fallback.assert_not_called()
+
+    def test_windows_public_fallback_refuses_noncanonical_urls(self):
+        for url in (
+            "https://example.org/v5/market/kline",
+            local.BYBIT_PUBLIC_KLINE + "?category=linear&symbol=BTCUSDT&interval=5&limit=1&end=599999&api_key=secret",
+            local.BYBIT_PUBLIC_KLINE + "?category=linear&symbol=BTCUSDT&interval=5&limit=1001&end=599999",
+        ):
+            with patch.object(local.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    local._windows_public_kline_response(url)
+                run.assert_not_called()
+
     def test_api_failure_does_not_create_fake_data(self):
         class Response:
             def __enter__(self): return self
@@ -124,9 +165,11 @@ class PublicKlineTests(unittest.TestCase):
 
 class LoopbackServerTests(unittest.TestCase):
     @contextmanager
-    def running_server(self, history_loader=None):
+    def running_server(self, history_loader=None, *, version_sha=None):
         with TemporaryDirectory() as temp:
             dist = Path(temp)
+            if version_sha is not None:
+                (dist / "desktop-build-sha.txt").write_text(version_sha, encoding="ascii")
             (dist / "replay.html").write_text("<h1>Local simulation only</h1>", encoding="utf-8")
             (dist / "view.js").write_text("const local=true;", encoding="utf-8")
             requests = []
@@ -137,7 +180,8 @@ class LoopbackServerTests(unittest.TestCase):
                         "simulation_run_id": "fixture", "events": []}
 
             httpd = ThreadingHTTPServer(
-                ("127.0.0.1", 0), local.handler_factory(dist, history_loader or loader),
+                ("127.0.0.1", 0),
+                local.handler_factory(dist, history_loader or loader, release_root=dist),
             )
             worker = Thread(target=httpd.serve_forever, daemon=True)
             worker.start()
@@ -172,6 +216,39 @@ class LoopbackServerTests(unittest.TestCase):
             code, _, _ = self.call(port, "GET", "/replay.html", host="untrusted.example")
             self.assertEqual(code, 403)
             self.assertEqual(calls, [])
+
+    def test_desktop_version_identifies_only_verified_local_release(self):
+        sha = "7dab02c7348c11da74407a8800d6dd9770e56937"
+        with self.running_server(version_sha=sha) as (port, calls):
+            code, body, headers = self.call(port, "GET", "/local-replay/desktop-version")
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"sha": sha})
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            code, _, _ = self.call(
+                port, "GET", "/local-replay/desktop-version?untrusted=1")
+            self.assertEqual(code, 403)
+            code, _, _ = self.call(
+                port, "GET", "/local-replay/desktop-version",
+                extra_headers={"Origin": "https://other.example"})
+            self.assertEqual(code, 403)
+            self.assertEqual(calls, [])
+
+        with self.running_server(version_sha="not-a-verified-release") as (port, _):
+            code, body, _ = self.call(port, "GET", "/local-replay/desktop-version")
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"sha": None})
+
+    def test_desktop_version_rejects_symlinked_or_unbounded_marker(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            marker = root / "desktop-build-sha.txt"
+            marker.write_text("a" * 100, encoding="ascii")
+            self.assertIsNone(local.installed_desktop_sha(root))
+            marker.unlink()
+            target = root / "untrusted.txt"
+            target.write_text("a" * 40, encoding="ascii")
+            marker.symlink_to(target)
+            self.assertIsNone(local.installed_desktop_sha(root))
 
     def test_public_stream_emits_only_scanner_ready_prefix(self):
         from research.simulator_v2.public_m5_scan import scan_public_closed_m5

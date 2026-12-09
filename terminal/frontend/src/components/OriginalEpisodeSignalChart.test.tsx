@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   OriginalEpisodeSignalChart, parseOriginalTradeSignal, parseOriginalTradeContinuation,
-  parseOriginalTradeTimeframe, visibleOriginalBoundarySegments,
+  parseOriginalTradeTimeframe, visibleOriginalBoundaryDrawings, parseEpisodeMarketContext,
 } from "./OriginalEpisodeSignalChart";
 
 
@@ -13,10 +13,15 @@ vi.mock("lightweight-charts", () => ({
     const scale = {
       getVisibleLogicalRange: vi.fn(() => null),
       setVisibleLogicalRange: vi.fn(), setVisibleRange: vi.fn(), fitContent: vi.fn(),
+      timeToCoordinate: vi.fn(() => 100),
+      subscribeVisibleLogicalRangeChange: vi.fn(),
+      unsubscribeVisibleLogicalRangeChange: vi.fn(),
     };
     return {
-      addSeries: vi.fn(() => ({ setData: vi.fn() })),
+      addSeries: vi.fn(() => ({ setData: vi.fn(), priceToCoordinate: vi.fn(() => 50) })),
       removeSeries: vi.fn(), remove: vi.fn(), timeScale: () => scale,
+      priceScale: () => ({ width: () => 64 }),
+      subscribeCrosshairMove: vi.fn(), unsubscribeCrosshairMove: vi.fn(),
     };
   }),
 }));
@@ -52,8 +57,8 @@ const archived = {
 const props = {
   ...identity, side: "LONG" as const, closedAtMs: t + 4 * interval + 2000,
   executions: [
-    { at: t + 2 * interval + 2500, price: 100 },
-    { at: t + 4 * interval + 2000, price: 100.5 },
+    { at: t + 2 * interval + 2500, price: 100, orderSide: "Buy" as const },
+    { at: t + 4 * interval + 2000, price: 100.5, orderSide: "Sell" as const },
   ],
 };
 const extension = {
@@ -71,9 +76,38 @@ const secondPage = {
     ...bar, open_time_ms: bar.open_time_ms + 20 * interval,
   }))],
 };
-afterEach(() => { vi.unstubAllGlobals(); });
+beforeEach(() => { vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("original signal on a closed deal", () => {
+  it("loads a real market candle chart without archived candidate geometry, rejecting mismatched episodes", async () => {
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper", owner: "ROBOT" as const, revision: 8 };
+    const contextProps = { ...props, candidateId: null, timeframe: null, pattern: null, marketScope: scope };
+    const first = t - 6 * interval;
+    const bars = Array.from({ length: 19 }, (_, index) => ({
+      open_time_ms: first + index * interval, open: 100, high: 102, low: 98, close: 101,
+    }));
+    const market = {
+      ok: true, schema: "BYBITSCANNER_CLOSED_EPISODE_MARKET_V1",
+      market_source: "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC",
+      account_id: "paper", owner: "ROBOT", trade_episode_id: scope.episodeId,
+      source_revision: 8, symbol: "BTCUSDT", side: "LONG",
+      opened_at_ms: props.openedAtMs, closed_at_ms: props.closedAtMs,
+      interval: "5", last_open_ms: bars[bars.length - 1].open_time_ms,
+      complete_through_close: true, bars,
+    };
+    expect(parseEpisodeMarketContext(market, contextProps)?.bars).toEqual(bars);
+    expect(parseEpisodeMarketContext({ ...market, source_revision: 9 }, contextProps)).toBeNull();
+    expect(parseEpisodeMarketContext({ ...market, bars: bars.filter((_, i) => i !== 3) }, contextProps)).toBeNull();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => market });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...contextProps} />);
+    expect(await screen.findByRole("application", { name: "Рыночный свечной график сделки" })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toContain("/api/diary/episode-candles?");
+    expect(screen.queryByRole("region", { name: "График исходного сигнала" })).not.toBeInTheDocument();
+  });
+
   it("accepts exact source identity, ignores Editor corrections and preserves original ray", () => {
     const source = parseOriginalTradeSignal(archived, identity);
     expect(source?.snapshot.boundaries).toEqual(snapshot.boundaries);
@@ -92,6 +126,55 @@ describe("original signal on a closed deal", () => {
     expect(parseOriginalTradeSignal(archived, {
       ...identity, openedAtMs: t + interval + 1,
     })).toBeNull(); // Would reveal a candle not yet closed at Robot entry.
+  });
+
+  it("passes exact Box Fibonacci anchors into the shared native drawing, not separate level series", () => {
+    const box = {
+      ...archived, original_pattern: "Ikigai Box",
+      snapshot: {
+        ...snapshot, boundaries: [{
+          boundary_id: "box_fibonacci", kind: "fibonacci",
+          anchors: [
+            { bar_open_time_ms: t, price: 100 },
+            { bar_open_time_ms: t + interval, price: 110 },
+          ],
+        }],
+      },
+    };
+    const source = parseOriginalTradeSignal(box, {
+      ...identity, pattern: "Ikigai Box",
+    });
+    expect(source).not.toBeNull();
+    const drawings = visibleOriginalBoundaryDrawings(source!.snapshot.boundaries, [
+      ...snapshot.bars,
+      { open_time_ms: t + 2 * interval, open: 110, high: 111, low: 109, close: 110 },
+    ]);
+    expect(drawings).toEqual([expect.objectContaining({
+      id: "diary-original:box_fibonacci", type: "fibonacci", locked: true,
+      referenceStroke: "solid", referenceExtendRight: true,
+      anchors: [{ logical: t, price: 100 }, { logical: t + interval, price: 110 }],
+    })]);
+  });
+
+  it("paints archived Box bands and labels with DrawingOverlay without changing candle autoscale", async () => {
+    const ctx = {
+      setTransform: vi.fn(), clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(),
+      beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(),
+      stroke: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), setLineDash: vi.fn(),
+    };
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(ctx as never);
+    const box = { ...archived, original_pattern: "Ikigai Box", snapshot: {
+      ...snapshot, boundaries: [{ boundary_id: "box_fibonacci", kind: "fibonacci",
+        anchors: [{ bar_open_time_ms: t, price: 100 }, { bar_open_time_ms: t + interval, price: 110 }] }],
+    } };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/continuation?") ? extension : box), { status: 200 })));
+    const view = render(<OriginalEpisodeSignalChart {...props} pattern="Ikigai Box" />);
+    await waitFor(() => expect(view.container.querySelector(".diary-archive-drawing-layer canvas")).toBeInTheDocument());
+    await waitFor(() => expect(ctx.fillRect).toHaveBeenCalled());
+    expect(ctx.fillText.mock.calls.some(args => String(args[0]).startsWith("1.618  "))).toBe(true);
+    expect(ctx.stroke).toHaveBeenCalled();
+    expect(view.container.querySelector(".diary-archive-drawing-layer")).toHaveAttribute("aria-hidden", "true");
   });
 
   it("rejects public continuation gaps, wrong revisions, wrong source IDs and old windows", () => {
@@ -138,14 +221,76 @@ describe("original signal on a closed deal", () => {
     })).toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(fetchMock).toHaveBeenCalledWith(firstUrl, expect.any(Object));
-    await waitFor(() => expect(screen.getByText(/Фактические исполнения на загруженных свечах: 2\/2/))
+    await waitFor(() => expect(screen.getByText(/Исполнения: 2\/2/))
       .toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Показать следующие свечи" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
     expect(fetchMock).toHaveBeenCalledWith(secondUrl, expect.any(Object));
-    await waitFor(() => expect(screen.getByText("Следующие закрытые свечи добавлены."))
-      .toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText("Следующие закрытые свечи добавлены."))
+      .not.toBeInTheDocument());
     expect(screen.queryByText(/123456/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Удерживайте палец для перекрестия/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Только неизменяемый архив сигнала/)).not.toBeInTheDocument();
+  });
+
+  it("opens one fullscreen source chart with exact Editor link and trade triangles", async () => {
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/continuation?") ? extension : archived),
+        { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper", owner: "ROBOT" as const, revision: 3 };
+    render(<OriginalEpisodeSignalChart {...props} marketScope={scope} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" }))
+      .not.toBeDisabled());
+    const editor = screen.getByRole("link", { name: "Открыть в Редакторе" });
+    expect(editor).toHaveAttribute("href",
+      "?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=candidate-42&episode_id=" + scope.episodeId + "&episode_revision=3");
+    expect(editor).toHaveAttribute("target", "_blank");
+    await waitFor(() => expect(document.querySelectorAll(
+      ".diary-chart-triangle-overlay polygon")).toHaveLength(2));
+    expect(Array.from(document.querySelectorAll(".diary-chart-triangle-overlay polygon"))
+      .map(node => node.getAttribute("points"))).toEqual([
+        "100,42 93,56 107,56", "100,58 93,44 107,44",
+      ]);
+    fireEvent.click(screen.getByRole("button", { name: "Весь график" }));
+    const fullscreen = screen.getByRole("dialog", { name: "Полноэкранный график сделки" });
+    expect(within(fullscreen).getByRole("application", {
+      name: "Интерактивный свечной график сделки",
+    })).toBeInTheDocument();
+    expect(document.querySelectorAll(".diary-interactive-trade-chart")).toHaveLength(1);
+    expect(within(fullscreen).getByRole("link", { name: "Открыть в Редакторе" }))
+      .toHaveAttribute("href", editor.getAttribute("href"));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Полноэкранный график сделки" }))
+      .not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Весь график" }));
+    fireEvent.click(screen.getByRole("button", { name: "Закрыть полноэкранный график" }));
+    expect(screen.queryByRole("dialog", { name: "Полноэкранный график сделки" }))
+      .not.toBeInTheDocument();
+  });
+
+  it.each(["LONG", "SHORT"] as const)("preserves exact %s increase and reduction sides", async (side) => {
+    const opening = side === "LONG" ? "Buy" : "Sell";
+    const closing = opening === "Buy" ? "Sell" : "Buy";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/continuation?") ? extension : archived),
+        { status: 200 })));
+    render(<OriginalEpisodeSignalChart {...props} side={side} executions={[
+      { at: props.openedAtMs, price: 100, orderSide: opening },
+      { at: t + 3 * interval + 1000, price: 100.1, orderSide: opening },
+      { at: t + 3 * interval + 2000, price: 100.2, orderSide: closing },
+      { at: props.closedAtMs, price: 100.5, orderSide: closing },
+    ]} />);
+    await waitFor(() => expect(screen.getByText(/Исполнения: 4\/4/)).toBeInTheDocument());
+    const marks = [...document.querySelectorAll(".diary-chart-triangle-overlay polygon")];
+    expect(marks.map(node => node.getAttribute("fill"))).toEqual(
+      (side === "LONG" ? ["#00a152", "#00a152", "#d50000", "#d50000"]
+        : ["#d50000", "#d50000", "#00a152", "#00a152"]),
+    );
+    expect(marks.map(node => node.getAttribute("points"))).toEqual(
+      (side === "LONG" ? ["100,42 93,56 107,56", "100,42 93,56 107,56", "100,58 93,44 107,44", "100,58 93,44 107,44"]
+        : ["100,58 93,44 107,44", "100,58 93,44 107,44", "100,42 93,56 107,56", "100,42 93,56 107,56"]),
+    );
   });
 
   it("switches to real M1 historical candles without resampling M5", async () => {
@@ -171,17 +316,18 @@ describe("original signal on a closed deal", () => {
     ), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     render(<OriginalEpisodeSignalChart {...props} />);
-    await screen.findByText("Рыночные свечи до завершения сделки подтверждены.");
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "M1" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(intervalUrl, expect.any(Object)));
     await waitFor(() => expect(screen.getByRole("button", { name: "M1" }))
       .toHaveAttribute("aria-pressed", "true"));
     expect(screen.getByRole("region", { name: "Рыночный контекст M1" }))
       .toHaveTextContent("Рыночный контекст · M1");
-    expect(screen.getByRole("region", { name: "Исходная фигура сделки" }))
-      .toHaveTextContent("Исходная фигура · M5");
+    expect(screen.queryByRole("region", { name: "Исходная фигура сделки" }))
+      .not.toBeInTheDocument();
     expect(screen.getByRole("application", { name: "Рыночный контекст M1" })).toBeInTheDocument();
-    expect(screen.getByRole("application", { name: "Исходный график сигнала" })).toBeInTheDocument();
+    expect(screen.queryByRole("application", { name: "Исходный график сигнала" }))
+      .not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "M5" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "M5" }))
       .toHaveAttribute("aria-pressed", "true"));
@@ -213,16 +359,16 @@ describe("original signal on a closed deal", () => {
         : request.includes("/continuation?") ? extension : archived), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     render(<OriginalEpisodeSignalChart {...props} />);
-    await screen.findByText("Рыночные свечи до завершения сделки подтверждены.");
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: label }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(url, expect.any(Object)));
     await waitFor(() => expect(screen.getByRole("application", {
       name: "Рыночный контекст " + label,
     })).toBeInTheDocument());
-    expect(screen.getByRole("application", { name: "Исходный график сигнала" }))
-      .toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Исходная фигура сделки" }))
-      .toHaveTextContent("Исходная фигура · M5");
+    expect(screen.queryByRole("application", { name: "Исходный график сигнала" }))
+      .not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Исходная фигура сделки" }))
+      .not.toBeInTheDocument();
     expect(screen.queryByText(/Исходные линии не попадают минимум/)).not.toBeInTheDocument();
   });
 
@@ -246,12 +392,12 @@ describe("original signal on a closed deal", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     render(<OriginalEpisodeSignalChart {...props} closedAtMs={lateClose}
-      executions={[props.executions[0], { at: lateClose, price: 100.5 }]} />);
-    await screen.findByText("Рыночные свечи до завершения сделки подтверждены.");
+      executions={[props.executions[0], { at: lateClose, price: 100.5, orderSide: "Sell" }]} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "M1" }));
     const market = await screen.findByRole("region", { name: "Рыночный контекст M1" });
     await waitFor(() => expect(within(market).getByText(
-      /Фактические исполнения на загруженных свечах: 2\/2/,
+      /Исполнения: 2\/2/,
     )).toBeInTheDocument());
     expect(fetchMock.mock.calls.filter(([url]) =>
       String(url).includes("/signal-geometry/candles?"))).toHaveLength(4);
@@ -279,12 +425,12 @@ describe("original signal on a closed deal", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<OriginalEpisodeSignalChart {...props}
       closedAtMs={t + 80 * minute + 2000}
-      executions={[props.executions[0], { at: t + 80 * minute + 2000, price: 100.5 }]} />);
-    await screen.findByText("Рыночные свечи до завершения сделки подтверждены.");
+      executions={[props.executions[0], { at: t + 80 * minute + 2000, price: 100.5, orderSide: "Sell" }]} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     fireEvent.click(screen.getByRole("button", { name: "M1" }));
     const market = await screen.findByRole("region", { name: "Рыночный контекст M1" });
     await waitFor(() => expect(within(market).getByText(
-      /Фактические исполнения на загруженных свечах: 1\/2/,
+      /Исполнения: 1\/2/,
     )).toBeInTheDocument());
     expect(screen.getByText(/только часть проверенных свечей/)).toBeInTheDocument();
     expect(fetchMock.mock.calls.filter(([url]) =>
@@ -295,19 +441,19 @@ describe("original signal on a closed deal", () => {
     const future = Array.from({ length: 20 }, (_, index) => ({
       ...snapshot.bars[0], open_time_ms: t + (index + 5) * interval,
     }));
-    const lines = visibleOriginalBoundarySegments(snapshot.boundaries, future);
+    const lines = visibleOriginalBoundaryDrawings(snapshot.boundaries, future);
     expect(lines).toHaveLength(1);
-    expect(lines[0].boundaryId).toBe("lower-ray");
-    expect(lines[0].points.map(point => point.time)).toEqual([
-      (t + 5 * interval) / 1000, (t + 24 * interval) / 1000,
+    expect(lines[0].id).toBe("diary-original:lower-ray");
+    expect(lines[0].anchors.map(point => point.logical)).toEqual([
+      t + 5 * interval, t + 24 * interval,
     ]);
-    expect(lines[0].points[0].value).toBeCloseTo(100);
-    expect(lines[0].points[1].value).toBeCloseTo(103.8);
+    expect(lines[0].anchors[0].price).toBeCloseTo(100);
+    expect(lines[0].anchors[1].price).toBeCloseTo(103.8);
     // No original t/t+5m point may expand the 20-candle X axis.
     const oldSegment = [{
       ...snapshot.boundaries[0], kind: "segment" as const,
     }];
-    expect(visibleOriginalBoundarySegments(oldSegment, future)).toEqual([]);
+    expect(visibleOriginalBoundaryDrawings(oldSegment, future)).toEqual([]);
   });
 
   it("does not show lines in empty space when a higher timeframe has one supporting candle", () => {
@@ -315,8 +461,8 @@ describe("original signal on a closed deal", () => {
       { ...snapshot.bars[0], open_time_ms: t - 4 * interval },
       { ...snapshot.bars[0], open_time_ms: t + 4 * interval },
     ];
-    expect(visibleOriginalBoundarySegments(snapshot.boundaries, highBars)).toEqual([]);
-    expect(visibleOriginalBoundarySegments(snapshot.boundaries, snapshot.bars)[0].points)
+    expect(visibleOriginalBoundaryDrawings(snapshot.boundaries, highBars)).toEqual([]);
+    expect(visibleOriginalBoundaryDrawings(snapshot.boundaries, snapshot.bars)[0].anchors)
       .toHaveLength(2);
   });
 

@@ -119,6 +119,158 @@ class SignalRepostTests(unittest.TestCase):
         text.assert_not_called()
 
     @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
+    def test_legacy_mana_duplicate_resolves_unique_verified_frozen_source(self, send):
+        from urllib.parse import parse_qs, urlsplit
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        source_id = "source-original:" + "a" * 24
+        frozen = build_wedge_geometry_snapshot(
+            source_id, "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        self.assertIsNotNone(frozen)
+        origin = "origin:ENAUSDT:5:1793539500000:1793535300000"
+        source_at = SENT_AT_MS
+        self._archive(source_id, geometry_snapshot=frozen, sent_at_ms=source_at)
+        self._archive(origin, sent_at_ms=source_at)
+        self._archive("cand-ena", sent_at_ms=source_at + 1457)
+        before = sorted((p.name, p.read_bytes()) for p in self.dir.iterdir())
+
+        send.return_value = {"ok": True}
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://terminal.example.com",
+        }):
+            self._press([_record()])
+
+        markup = send.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        editor = next(b for row in markup for b in row if b["text"] == "✏️ Редактор")
+        self.assertEqual(
+            parse_qs(urlsplit(editor["web_app"]["url"]).query)["signal_id"],
+            [source_id],
+        )
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), source_id,
+        )
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.dir.iterdir()), before)
+
+    def test_legacy_duplicate_ambiguous_frozen_sources_fails_closed(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        for token in ("b", "c"):
+            source_id = "source-original:" + token * 24
+            frozen = build_wedge_geometry_snapshot(
+                source_id, "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+            )
+            self.assertIsNotNone(frozen)
+            self._archive(source_id, geometry_snapshot=frozen)
+        self._archive("cand-ena")
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), "cand-ena",
+        )
+
+    def test_legacy_uninspected_archive_entry_blocks_uniqueness(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        source_id = "source-original:" + "9" * 24
+        frozen = build_wedge_geometry_snapshot(
+            source_id, "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        self._archive(source_id, geometry_snapshot=frozen)
+        self._archive("cand-ena")
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), source_id,
+        )
+        # The scan cannot prove uniqueness if some metadata was not examined.
+        (self.dir / "uninspectable.json").write_bytes(b"?" * 65_537)
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), "cand-ena",
+        )
+
+    def test_legacy_candidate_rejects_wrong_content_and_late_source(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        source_id = "source-original:" + "d" * 24
+        frozen = build_wedge_geometry_snapshot(
+            source_id, "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        self.assertIsNotNone(frozen)
+        self._archive(source_id, geometry_snapshot=frozen,
+                      text="different text", sent_at_ms=SENT_AT_MS)
+        self._archive("cand-ena", sent_at_ms=SENT_AT_MS + 1457)
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), "cand-ena",
+        )
+
+        # Same text and PNG but source is too old for this candidate.
+        with tempfile.TemporaryDirectory() as other:
+            with patch.dict("os.environ", {signal_archive.ARCHIVE_ENV: other}):
+                self._archive(source_id, geometry_snapshot=frozen,
+                              sent_at_ms=SENT_AT_MS - 60_001)
+                self._archive("cand-ena", sent_at_ms=SENT_AT_MS)
+                self.assertEqual(
+                    monitoring._repost_editor_source_id(
+                        signal_archive.load_original_signal(["cand-ena"])
+                    ), "cand-ena",
+                )
+
+    def test_legacy_duplicate_requires_frozen_geometry_and_no_explicit_lineage(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        source_id = "source-original:" + "e" * 24
+        self._archive(source_id)
+        self._archive("cand-ena")
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), "cand-ena",
+        )
+        with tempfile.TemporaryDirectory() as other:
+            with patch.dict("os.environ", {signal_archive.ARCHIVE_ENV: other}):
+                frozen = build_wedge_geometry_snapshot(
+                    source_id, "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+                )
+                self._archive(source_id, geometry_snapshot=frozen)
+                self._archive("cand-ena", source_formation_ids=["not-a-source"])
+                self.assertEqual(
+                    monitoring._repost_editor_source_id(
+                        signal_archive.load_original_signal(["cand-ena"])
+                    ), "cand-ena",
+                )
+
+    def test_legacy_prefer_valid_own_geometry_over_unlinked_source(self):
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        from tests.test_signal_geometry_producer import Candles, GEOMETRY
+
+        source_id = "source-original:" + "f" * 24
+        source_frozen = build_wedge_geometry_snapshot(
+            source_id, "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        own_frozen = build_wedge_geometry_snapshot(
+            "cand-ena", "ENAUSDT", "5", GEOMETRY, Candles(), now_ms=602000,
+        )
+        self._archive(source_id, geometry_snapshot=source_frozen)
+        self._archive("cand-ena", geometry_snapshot=own_frozen)
+        self.assertEqual(
+            monitoring._repost_editor_source_id(
+                signal_archive.load_original_signal(["cand-ena"])
+            ), "cand-ena",
+        )
+
+    @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
     def test_duplicate_editor_callback_preserves_source_token_without_https(self, by_id):
         from signal_geometry_producer import build_wedge_geometry_snapshot
         from tests.test_signal_geometry_producer import Candles, GEOMETRY
@@ -141,7 +293,6 @@ class SignalRepostTests(unittest.TestCase):
 
     @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
     def test_never_redirects_to_different_source_or_missing_geometry(self, by_id):
-        from urllib.parse import parse_qs, urlsplit
         from signal_geometry_producer import build_wedge_geometry_snapshot
         from tests.test_signal_geometry_producer import Candles, GEOMETRY
 
@@ -158,12 +309,71 @@ class SignalRepostTests(unittest.TestCase):
         }):
             self._press([_record()])
         markup = by_id.call_args.kwargs["reply_markup"]["inline_keyboard"]
-        editor = next(b for row in markup for b in row if b["text"] == "✏️ Редактор")
-        self.assertEqual(
-            parse_qs(urlsplit(editor["web_app"]["url"]).query)["signal_id"], ["cand-ena"],
-        )
+        buttons = [b for row in markup for b in row]
+        self.assertFalse(any(b["text"] == "✏️ Редактор" for b in buttons))
+        self.assertTrue(any(b["text"] == "🖥 Терминал" for b in buttons))
         # Neither a different signal's rays nor the current market are substituted.
         self.assertIsNone(signal_archive.load_frozen_signal_geometry("cand-ena"))
+
+    @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
+    def test_mirror_repost_image_only_hides_editor_but_keeps_other_actions(self, send):
+        source_id = "mirror-origin:" + "b" * 24
+        self._archive(source_id, symbol="MMTUSDT", text="MIRROR · MMTUSDT · 5m")
+        original = signal_archive.load_original_signal([source_id])
+        self.assertIsNotNone(original)
+        send.return_value = {"ok": True}
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://terminal.example.com",
+        }):
+            self.assertTrue(monitoring._repost_original_signal(123, original))
+        buttons = [b for row in send.call_args.kwargs["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertFalse(any(b["text"] == "✏️ Редактор" for b in buttons))
+        self.assertTrue(any(b["text"] == "🖥 Терминал" for b in buttons))
+        self.assertTrue(any(b["text"] == "📈 TradingView" for b in buttons))
+        self.assertTrue(any(b["text"] == "⬅️ К кандидатам" for b in buttons))
+
+    @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
+    def test_mirror_repost_valid_snapshot_retains_exact_editor_identity(self, send):
+        from urllib.parse import parse_qs, urlsplit
+
+        source_id = "mirror-origin:" + "c" * 24
+        snapshot = {
+            "schema_version": 1,
+            "signal_id": source_id, "symbol": "MMTUSDT", "timeframe": "5",
+            "bars": [
+                {"open_time_ms": 300_000, "open": 0.23, "high": 0.24,
+                 "low": 0.22, "close": 0.23},
+                {"open_time_ms": 600_000, "open": 0.23, "high": 0.24,
+                 "low": 0.22, "close": 0.23},
+            ],
+            "boundaries": [
+                {"boundary_id": "lvl-selected", "kind": "horizontal-ray",
+                 "anchors": [{"bar_open_time_ms": 300_000, "price": 0.23}]}
+            ],
+        }
+        self._archive(source_id, symbol="MMTUSDT", text="MIRROR · MMTUSDT · 5m",
+                      geometry_snapshot=snapshot)
+        original = signal_archive.load_original_signal([source_id])
+        self.assertIsNotNone(original)
+        send.return_value = {"ok": True}
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://terminal.example.com",
+        }):
+            self.assertTrue(monitoring._repost_original_signal(123, original))
+        buttons = [b for row in send.call_args.kwargs["reply_markup"]["inline_keyboard"] for b in row]
+        editor = next(b for b in buttons if b["text"] == "✏️ Редактор")
+        self.assertEqual(
+            parse_qs(urlsplit(editor["web_app"]["url"]).query)["signal_id"], [source_id],
+        )
+        self.assertEqual(signal_archive.load_frozen_signal_geometry(source_id), snapshot)
+        # An archive of another symbol cannot authorize this Editor route.
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://terminal.example.com",
+        }):
+            wrong = monitoring._repost_keyboard("OTHERUSDT", "5", source_id)
+        self.assertFalse(any(
+            b["text"] == "✏️ Редактор" for row in wrong["inline_keyboard"] for b in row
+        ))
 
     @patch("telegram_monitoring._send_text")
     @patch("telegram_monitoring.telegram_bot.send_photo")
@@ -222,6 +432,51 @@ class SignalRepostTests(unittest.TestCase):
         by_id.return_value = {"ok": True}
         self._press([_record(status="CLOSED")])
         by_id.assert_called_once()
+
+    @patch("telegram_monitoring._send_text")
+    @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
+    def test_missing_candidate_copy_uses_exact_scanner_formation_origin(self, by_id, text):
+        origin = "origin:ENAUSDT:5:1792337000000:1792336700000"
+        self._archive(origin, text="ORIGINAL signal", file_id="ORIGIN-PHOTO")
+        by_id.return_value = {"ok": True}
+        self._press([_record("candidate-without-copy", snapshot={
+            "symbol": "ENAUSDT", "timeframe": "5", "pattern": "Falling Wedge",
+            "scanner_formation_id": "1792337000000:1792336700000",
+        })])
+        self.assertEqual(by_id.call_args.args[2], "ORIGIN-PHOTO")
+        self.assertIn("ORIGINAL signal", by_id.call_args.kwargs["caption"])
+        text.assert_not_called()
+
+    @patch("telegram_monitoring._send_text")
+    @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
+    def test_scanner_origin_fallback_rejects_wrong_pattern_or_formation(self, by_id, text):
+        self._archive("origin:ENAUSDT:5:other", file_id="NOT-THE-SIGNAL")
+        self._press([_record("missing-copy", snapshot={
+            "symbol": "ENAUSDT", "timeframe": "5", "pattern": "Rising Wedge",
+            "scanner_formation_id": "other",
+        })])
+        by_id.assert_not_called()
+        self.assertIn("не сохранён", text.call_args.args[1])
+        text.reset_mock()
+        self._press([_record("missing-copy", snapshot={
+            "symbol": "ENAUSDT", "timeframe": "5", "pattern": "Falling Wedge",
+            "scanner_formation_id": "different",
+        })])
+        by_id.assert_not_called()
+        self.assertIn("не сохранён", text.call_args.args[1])
+
+    @patch("telegram_monitoring._send_text")
+    @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")
+    def test_candidate_archive_keeps_priority_over_origin(self, by_id, text):
+        self._archive("cand-ena", text="CANDIDATE source", file_id="CAND-PHOTO")
+        self._archive("origin:ENAUSDT:5:fid", text="ORIGIN source", file_id="ORIGIN-PHOTO")
+        by_id.return_value = {"ok": True}
+        self._press([_record(snapshot={
+            "symbol": "ENAUSDT", "timeframe": "5", "pattern": "Falling Wedge",
+            "scanner_formation_id": "fid",
+        })])
+        self.assertEqual(by_id.call_args.args[2], "CAND-PHOTO")
+        text.assert_not_called()
 
     @patch("telegram_monitoring._send_text")
     @patch("telegram_monitoring.telegram_bot.send_photo_by_file_id")

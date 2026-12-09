@@ -52,6 +52,7 @@ import numpy as np
 import mplfinance as mpf
 
 from timeframe_format import format_timeframe_ru
+from geometry.chart_projection import project_index_boundary
 
 # Owner format 2026-09-23: a wedge's arrow describes its own geometry (the
 # slope of its two trendlines) and never changes after breakout, unlike a
@@ -363,39 +364,8 @@ def draw_chart(
         ):
 
 
-            source_x = np.arange(
-                original_length
-            )
-
-
-            upper_full = (
-                upper_slope * source_x
-                +
-                upper_intercept
-            )
-
-
-            lower_full = (
-                lower_slope * source_x
-                +
-                lower_intercept
-            )
-
-
-            chart_x = np.arange(
-                len(df)
-            )
-
-
-            upper_chart = upper_full[
-                chart_offset:
-            ]
-
-
-            lower_chart = lower_full[
-                chart_offset:
-            ]
-
+            source_x = np.arange(chart_offset, original_length)
+            chart_x = np.arange(len(df))
 
 
             # координаты apex в текущем окне
@@ -419,18 +389,9 @@ def draw_chart(
                     0 <= apex_x < len(df)
                 ):
 
-                    apex_price = (
-
-                        upper_slope
-                        *
-                        apex_original
-
-                        +
-
-                        upper_intercept
-
-                    )
-
+                    apex_price = float(project_index_boundary(
+                        upper_slope, upper_intercept, apex_original
+                    ))
 
 
             # Real geometry anchors
@@ -466,35 +427,17 @@ def draw_chart(
 
             end_x = len(df) - 1
 
-            upper_mask = (
-                chart_x >= upper_start_x
-            ) & (
-                chart_x <= end_x
+            common_mask = (chart_x >= common_start_x) & (chart_x <= end_x)
+            # Original source-bar coordinates, not chart-local indices.
+            upper_plot = project_index_boundary(
+                upper_slope, upper_intercept, source_x,
+                start=upper_start_x + chart_offset, end=original_length - 1,
+            )
+            lower_plot = project_index_boundary(
+                lower_slope, lower_intercept, source_x,
+                start=lower_start_x + chart_offset, end=original_length - 1,
             )
 
-            lower_mask = (
-                chart_x >= lower_start_x
-            ) & (
-                chart_x <= end_x
-            )
-
-            common_mask = (
-                chart_x >= common_start_x
-            ) & (
-                chart_x <= end_x
-            )
-
-            upper_plot = np.where(
-                upper_mask,
-                upper_chart,
-                np.nan
-            )
-
-            lower_plot = np.where(
-                lower_mask,
-                lower_chart,
-                np.nan
-            )
 
             addplots.append(
                 mpf.make_addplot(
@@ -514,9 +457,9 @@ def draw_chart(
 
                 wedge_x = chart_x[common_mask]
 
-                wedge_upper = upper_chart[common_mask]
+                wedge_upper = upper_plot[common_mask]
 
-                wedge_lower = lower_chart[common_mask]
+                wedge_lower = lower_plot[common_mask]
 
 
 

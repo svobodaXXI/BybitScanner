@@ -15,27 +15,35 @@ import {
   type DomViewportGeometry,
   recommendedLadderCenter,
 } from "../marketData/domProjection";
-import type { ChartTimeframe } from "../marketData/timeframes";
+import { BYBIT_INTERVAL_BY_TIMEFRAME, type ChartTimeframe } from "../marketData/timeframes";
+import { marketDataStore } from "../marketData/marketDataStore";
 import { setMarketSymbol, setMarketTimeframe, useMarketData } from "../marketData/useMarketData";
 import { marketApiRoutes } from "../marketData/apiRoutes";
 import {
   requestWorkspaceActivation,
+  matchesNavigationSnapshot, navigationTimingText, type WorkspaceNavigationTiming,
   type WorkspaceSemanticFailure,
+  matchesColdLaunchSnapshot, coldLaunchTimingText, type ColdLaunchTiming,
+  LOGIN_TIMING_KEY, recentLoginTimingText,
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
-import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
-import { appendRetrospectiveCandles, projectVerifiedSignalOverlay, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
+import { parseSignalWorkspaceLink, type SignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
+import { appendRetrospectiveCandles, verifiedPrecedingCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
 import type { Candle } from "../contracts/marketData";
-import type { PaperOpenPosition } from "../contracts/trading";
+import type { LiveMarketCommandRequest, PaperOpenPosition } from "../contracts/trading";
+import { createLiveMarketAction } from "../orders/liveMarketCommand";
 import type { RobotTradeMarker } from "../chart/robotTradeMarkers";
+import { editorEpisodeTradeMarkers } from "../replay/paperEpisodeFacts";
+import { useMainExecutionHistory } from "../accountWorkspace/manualMainReadProjection";
 import { parseRobotPositionOrigin, type RobotPositionOrigin } from "../autopilot/robotPositionOrigin";
 import { useRobotSignalGeometry } from "../autopilot/useRobotSignalGeometry";
 import { RobotExecutionJournal } from "../components/RobotExecutionJournal";
 import type { DrawingObject } from "../chart/drawingModel";
 import {
   createLimitDraft,
+  type LimitDraftAction,
   EMPTY_LIMIT_DRAFT_STATE,
   limitDraftReducer,
   normalizeLimitDraftPrice,
@@ -103,17 +111,40 @@ const sameProtectionPrice = (left: string | null, right: string | null) => {
 };
 
 export function App() {
-  const launchLink = useMemo(() => parseSignalWorkspaceLink(window.location.search), []);
-  // A signal-specific Telegram "Терминал" link opens Robot observation;
-  // a plain Terminal link without a source identity stays manual.
+  const [launchSearch, setLaunchSearch] = useState(() => window.location.search);
+  const launchLink = useMemo(() => parseSignalWorkspaceLink(launchSearch), [launchSearch]);
+  useEffect(() => {
+    // Telegram can resume an existing Mini App document with a new signal URL.
+    // Observe URL changes; never infer a destination from an invalid link.
+    const refreshLaunchSearch = () => {
+      setLaunchSearch((current) => current === window.location.search ? current : window.location.search);
+    };
+    window.addEventListener("popstate", refreshLaunchSearch);
+    window.addEventListener("pageshow", refreshLaunchSearch);
+    window.addEventListener("focus", refreshLaunchSearch);
+    document.addEventListener("visibilitychange", refreshLaunchSearch);
+    // Telegram may reactivate a minimized Mini App without firing DOM focus/pageshow.
+    // Re-read the URL, not an unverified Telegram payload or stale symbol.
+    const webApp = window.Telegram?.WebApp;
+    webApp?.onEvent?.("activated", refreshLaunchSearch);
+    return () => {
+      webApp?.offEvent?.("activated", refreshLaunchSearch);
+      window.removeEventListener("popstate", refreshLaunchSearch);
+      window.removeEventListener("pageshow", refreshLaunchSearch);
+      window.removeEventListener("focus", refreshLaunchSearch);
+      document.removeEventListener("visibilitychange", refreshLaunchSearch);
+    };
+  }, []);
+  // Explicit Telegram mode determines the destination; signal identity only supplies context.
   const [mode, setMode] = useState<WorkspaceMode>(
-    launchLink?.mode === "TERMINAL" && launchLink.signalId ? "AUTOPILOT" : launchLink?.mode ?? "TERMINAL",
+    launchLink?.mode ?? "TERMINAL",
   );
   const [robotPositions, setRobotPositions] = useState<PaperOpenPosition[] | null>(null);
   const [robotMarkers, setRobotMarkers] = useState<{
     symbol: string; tradeId: string; markers: RobotTradeMarker[]; origin: RobotPositionOrigin | null;
   } | null>(null);
-  const [frozenSignal, setFrozenSignal] = useState<{
+  const [loadedFrozenSignal, setFrozenSignal] = useState<{
+    launch: SignalWorkspaceLink;
     candles: Candle[];
     sourceCandles: Candle[];
     sourceBoundaries: TimestampDrawing[];
@@ -122,6 +153,8 @@ export function App() {
     editableDrawings: DrawingObject[];
     signalId: string;
     originalPattern: string | null;
+    mirrorOriginLabel: string | null;
+    mirrorRoleLabel: string | null;
     snapshotRevision: string;
     barsSha256: string;
     savedReviewId: string | null;
@@ -129,12 +162,24 @@ export function App() {
     savedCorrectedPattern: GeometryReviewDraft["corrected_pattern"] | null;
     savedReviewNote: string | null;
   } | null>(null);
-  const [frozenGeometryStatus, setFrozenGeometryStatus] = useState<"loading" | "unavailable" | "ready">("loading");
+  // A render after navigation must never display the previous launch's source,
+  // even before the new effect runs or if the new archive lookup fails.
+  const frozenSignal = loadedFrozenSignal?.launch === launchLink ? loadedFrozenSignal : null;
+  const [geometryReceipt, setGeometryReceipt] = useState<{
+    launch: SignalWorkspaceLink; status: "unavailable" | "ready";
+  } | null>(null);
+  const frozenGeometryStatus = geometryReceipt?.launch === launchLink
+    ? geometryReceipt.status : "loading";
   const [showCurrentEditorChart, setShowCurrentEditorChart] = useState(false);
   const [ownerChartCandles, setOwnerChartCandles] = useState<Candle[] | null>(null);
   const [ownerChartError, setOwnerChartError] = useState("");
   useEffect(() => {
     const link = launchLink;
+    setShowCurrentEditorChart(false);
+    setOwnerChartCandles(null);
+    setOwnerChartError("");
+    setFrozenSignal(null);
+    setGeometryReceipt(null);
     if (!link || !link.signalId) return;
     const controller = new AbortController();
     const load = async () => {
@@ -225,27 +270,59 @@ export function App() {
         }
         if (!controller.signal.aborted) {
           setFrozenSignal({
+            launch: link,
             candles: reviewCandles, sourceCandles: candles,
             sourceBoundaries: boundaries, context: savedContext,
             ...projected, editableDrawings, signalId: link.signalId!,
             originalPattern: typeof payload.original_pattern === "string" && payload.original_pattern.trim()
               ? payload.original_pattern.trim() : null,
+            mirrorOriginLabel: typeof payload.mirror_origin_label === "string" && payload.mirror_origin_label.trim()
+              ? payload.mirror_origin_label : null,
+            mirrorRoleLabel: typeof payload.mirror_role_label === "string" && payload.mirror_role_label.trim()
+              ? payload.mirror_role_label : null,
             snapshotRevision: payload.snapshot_revision, barsSha256: payload.bars_sha256,
             savedReviewId: typeof savedReview?.review_id === "string" ? savedReview.review_id : null,
             savedReviewLabel,
             savedCorrectedPattern: isEditorReviewPattern(restoredPattern) ? restoredPattern : null,
             savedReviewNote: savedReview?.submission?.note ?? null,
           });
-          setFrozenGeometryStatus("ready");
+          setGeometryReceipt({ launch: link, status: "ready" });
         }
       } catch {
         // No live-candle refit or symbol-only fallback for missing source lines.
-        if (!controller.signal.aborted) setFrozenGeometryStatus("unavailable");
+        if (!controller.signal.aborted) setGeometryReceipt({ launch: link, status: "unavailable" });
       }
     };
     void load();
     return () => controller.abort();
   }, [launchLink]);
+  const [editorEpisodeReceipt, setEditorEpisodeReceipt] = useState<{
+    launch: SignalWorkspaceLink; snapshotRevision: string; markers: RobotTradeMarker[] | null;
+  } | null>(null);
+  const editorEpisodeSnapshot = frozenSignal?.snapshotRevision;
+  useEffect(() => {
+    const link = launchLink;
+    setEditorEpisodeReceipt(null);
+    if (link?.mode !== "EDITOR" || !link.signalId || !link.episode || !editorEpisodeSnapshot) return;
+    const controller = new AbortController();
+    const { episodeId, revision } = link.episode;
+    void (async () => {
+      let markers: RobotTradeMarker[] | null = null;
+      try {
+        const response = await fetch(marketApiRoutes.diaryEpisodeFacts("paper", "ROBOT", episodeId, revision),
+          { cache: "no-store", credentials: "same-origin", signal: controller.signal });
+        if (response.ok) markers = editorEpisodeTradeMarkers(await response.json(), {
+          episodeId, revision, symbol: link.symbol, signalId: link.signalId!,
+          snapshotRevision: editorEpisodeSnapshot,
+        });
+      } catch { /* No inferred executions or fallback to the selected account. */ }
+      if (!controller.signal.aborted)
+        setEditorEpisodeReceipt({ launch: link, snapshotRevision: editorEpisodeSnapshot, markers });
+    })();
+    return () => controller.abort();
+  }, [launchLink, editorEpisodeSnapshot]);
+  const editorEpisode = editorEpisodeReceipt?.launch === launchLink &&
+    editorEpisodeReceipt.snapshotRevision === editorEpisodeSnapshot ? editorEpisodeReceipt : null;
   const [accountOpen, setAccountOpen] = useState(false);
   const [marketSidePanelOpen, setMarketSidePanelOpen] = useState(true);
   const [domCompression, setDomCompression] = useState(3);
@@ -258,13 +335,40 @@ export function App() {
   const [instruments, setInstruments] = useState<string[]>([]);
   const [workspaceSwitchError, setWorkspaceSwitchError] = useState<WorkspaceSemanticFailure | null>(null);
   const workspaceSwitchAttempt = useRef(0);
+  const navigationTiming = useRef<WorkspaceNavigationTiming | null>(null);
+  const [navigationTimingOutput, setNavigationTimingOutput] = useState<string | null>(null);
+  const [coldLaunch] = useState<ColdLaunchTiming | null>(() => {
+    if (!launchLink || launchLink.mode === "EDITOR") return null;
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    const bootAt = performance.now();
+    let recentLogin: string | null = null;
+    try {
+      if (navigation?.type === "navigate")
+        recentLogin = recentLoginTimingText(sessionStorage.getItem(LOGIN_TIMING_KEY), performance.timeOrigin);
+    } catch { /* Optional diagnostics must not block launch. */ }
+    return {
+      recentLogin,
+      symbol: launchLink.symbol, interval: BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe],
+      mode: launchLink.mode,
+      bootAt,
+      responseAt: navigation && navigation.responseStart > 0 && navigation.responseStart <= bootAt
+        ? navigation.responseStart : null,
+      activation: "pending",
+    };
+  });
+  useEffect(() => {
+    try { sessionStorage.removeItem(LOGIN_TIMING_KEY); } catch { /* Optional diagnostics. */ }
+  }, []);
+  const coldTiming = useRef(coldLaunch);
+  const [coldOutput, setColdOutput] = useState<string | null>(() => coldLaunch ? coldLaunchTimingText(coldLaunch) : null);
   const [positionSide, setPositionSide] = useState<"Long" | "Short" | "Flat">("Flat");
   const [positionAverageEntry, setPositionAverageEntry] = useState<number | null>(null);
   const [selectedVolumes, setSelectedVolumes] = useState({ Buy: "", Sell: "" });
   const [limitSubmissionFeedback, setLimitSubmissionFeedback] = useState<string | null>(null);
   const selectedVolumeWorkspaceKey = useRef<string | null>(null);
-  const [fastLimitIntent, setFastLimitIntent] = useState<LimitInteractionIntent | null>(null);
-  const [limitDraftState, dispatchLimitDraft] = useReducer(
+  const [fastLimitIntent, setFastLimitIntent] = useState<(LimitInteractionIntent & { authorityKey: string }) | null>(null);
+  const [liveMarketGesture, setLiveMarketGesture] = useState<LiveMarketCommandRequest | null>(null);
+  const [limitDraftState, rawDispatchLimitDraft] = useReducer(
     limitDraftReducer,
     EMPTY_LIMIT_DRAFT_STATE,
   );
@@ -290,12 +394,58 @@ export function App() {
   );
   const market = useMarketData();
   const tradingSymbol = market.book.symbol;
+  useEffect(() => {
+    const timing = coldTiming.current;
+    if (!timing || mode !== timing.mode || BYBIT_INTERVAL_BY_TIMEFRAME[timeframe] !== timing.interval
+        || !matchesColdLaunchSnapshot(timing, market)) return;
+    if (timing.snapshotAt === undefined) {
+      timing.snapshotAt = performance.now();
+      setColdOutput(coldLaunchTimingText(timing));
+    }
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        if (coldTiming.current !== timing || !matchesColdLaunchSnapshot(timing, marketDataStore.getSnapshot())) return;
+        coldTiming.current = null;
+        const transport = marketDataStore.getNavigationTransportTiming?.();
+        setColdOutput(coldLaunchTimingText(timing, performance.now()) + (transport ? ` · ${transport}` : ""));
+      });
+    });
+    return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
+  }, [mode, timeframe, tradingSymbol, market.workspace?.generation, market.workspace?.interval, market.workspace?.state, market.source, market.candles.length > 0, coldOutput]);
+  // Observe the already-accepted market snapshot, not an unvalidated socket event.
+  useEffect(() => marketDataStore.subscribe(() => {
+    const timing = navigationTiming.current;
+    if (!timing || timing.snapshotAt !== undefined || !matchesNavigationSnapshot(timing, marketDataStore.getSnapshot())) return;
+    timing.snapshotAt = performance.now();
+    setNavigationTimingOutput(navigationTimingText(timing));
+  }), []);
+  useEffect(() => {
+    const timing = navigationTiming.current;
+    if (mode !== "TERMINAL" || !timing || timing.snapshotAt === undefined
+        || !matchesNavigationSnapshot(timing, marketDataStore.getSnapshot())
+        || tradingSymbol !== timing.symbol || market.workspace?.generation !== timing.ack?.generation
+        || market.workspace?.interval !== timing.interval || BYBIT_INTERVAL_BY_TIMEFRAME[timeframe] !== timing.interval) return;
+    // Two frame callbacks after React committed the matching chart props.
+    // This is a frame opportunity, not a claim of physical screen paint.
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        if (navigationTiming.current !== timing) return;
+        const transport = marketDataStore.getNavigationTransportTiming?.();
+        const text = navigationTimingText(timing, performance.now()) + (transport ? ` · ${transport}` : "");
+        navigationTiming.current = null;
+        setNavigationTimingOutput(text);
+      });
+    });
+    return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
+  }, [mode, timeframe, tradingSymbol, market.workspace?.generation, market.workspace?.interval, navigationTimingOutput]);
   // Keep verified Scanner source rays and saved Editor corrections in the
   // current-candle view of the SAME linked signal/symbol/timeframe. Never
   // reinterpret a source pivot using a nearby candle or another ticker.
   const currentSignalOverlay = useMemo(() => {
     if (!launchLink?.signalId || !frozenSignal
-        || tradingSymbol !== launchLink.symbol)
+        || frozenSignal.signalId !== launchLink.signalId || tradingSymbol !== launchLink.symbol)
       return null;
     try {
       return projectVerifiedSignalOverlay(
@@ -308,7 +458,7 @@ export function App() {
   }, [launchLink, frozenSignal, tradingSymbol, timeframe, market.candles]);
   const editorCurrentOverlay = useMemo(() => {
     if (!launchLink?.signalId || !frozenSignal
-        || tradingSymbol !== launchLink.symbol)
+        || frozenSignal.signalId !== launchLink.signalId || tradingSymbol !== launchLink.symbol)
       return null;
     if (!ownerChartCandles) return currentSignalOverlay;
     try {
@@ -332,20 +482,18 @@ export function App() {
       ? scopedProjection(mode, selectedModeAccountId,
           accountWorkspace.projection, modeAccountSelection.mainProjection)
       : null;
-  // A Telegram signal is not evidence of another account's geometry.
-  // Reuse the linked rays in Terminal only when its selected account is the
-  // same explicitly scoped account as the Editor source view.
+  // Keep account-specific geometry scoped. A verified immutable Box signal
+  // is public market evidence; its read-only grid does not belong to an account.
   const terminalSignalDrawings = useMemo(() => {
-    const eligible = launchLink?.mode === "TERMINAL"
-      ? mode === "TERMINAL" || mode === "AUTOPILOT"
-      : launchLink?.mode === "EDITOR" && mode === "TERMINAL";
+    const eligible = linkedSignalOverlayEligible(launchLink?.mode, mode);
     if (!eligible || !currentSignalOverlay || accountWorkspace.switching ||
         !modeAccountSelection.ready || modeAccountSelection.pendingMode === mode ||
-        !accountProjection?.account_id ||
-        accountProjection.account_id !== accountWorkspace.projection?.account_id)
+        !accountProjection?.account_id || !accountWorkspace.projection?.account_id)
       return null;
-    return currentSignalOverlay;
-  }, [mode, launchLink, currentSignalOverlay, accountWorkspace.switching,
+    return selectSignalOverlayForAccount(currentSignalOverlay,
+      accountProjection.account_id === accountWorkspace.projection.account_id,
+      mode === "TERMINAL" && timeframe === launchLink?.timeframe);
+  }, [mode, launchLink, timeframe, currentSignalOverlay, accountWorkspace.switching,
       accountWorkspace.projection?.account_id, modeAccountSelection.ready,
       modeAccountSelection.pendingMode, accountProjection?.account_id]);
   const mutationsAllowed = !accountWorkspace.switching
@@ -371,6 +519,31 @@ export function App() {
     && accountProjection.read_only === false
     && accountProjection.capabilities?.stop === true
     && accountProjection.capabilities?.take === true;
+  // A gesture or draft belongs to the exact terminal account, generation and symbol.
+  // Never reinterpret an old MAIN confirmation as PAPER (or the reverse).
+  const draftAuthorityKey = mode === "TERMINAL" && accountProjection
+    && (mutationsAllowed || liveLimitAllowed)
+    ? JSON.stringify([accountProjection.provider, accountProjection.account_id,
+        accountProjection.session_generation, tradingSymbol])
+    : null;
+  const currentDraftAuthorityKey = useRef(draftAuthorityKey);
+  currentDraftAuthorityKey.current = draftAuthorityKey;
+  const dispatchLimitDraft = useCallback((action: LimitDraftAction) => {
+    if (action.type === "begin") {
+      if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
+          || action.draft.symbol !== tradingSymbol) return;
+      rawDispatchLimitDraft({ ...action, draft: { ...action.draft, authorityKey: draftAuthorityKey } });
+    } else {
+      rawDispatchLimitDraft(action);
+    }
+  }, [draftAuthorityKey, tradingSymbol]);
+  useEffect(() => {
+    setFastLimitIntent(null);
+    setLiveMarketGesture(null);
+    rawDispatchLimitDraft({ type: "dismiss-all" });
+  }, [draftAuthorityKey]);
+  const fastLimitActive = !!draftAuthorityKey
+    && fastLimitIntent?.authorityKey === draftAuthorityKey;
   const liveAuthoritySnapshot = useRef({
     projection: accountProjection,
     limitAllowed: liveLimitAllowed,
@@ -496,6 +669,13 @@ export function App() {
     };
   }, [mode, activeRobotTradeId, robotPosition?.symbol]);
 
+  const mainChartAccountId = mode === "TERMINAL" && !accountWorkspace.switching
+    && accountProjection?.provider === "BYBIT" && accountProjection.environment === "MAINNET"
+    && ["READY", "READ_ONLY"].includes(accountProjection.status)
+    ? accountProjection.account_id : null;
+  const mainChartPosition = mainChartAccountId !== null
+    ? projectLiveProtectionPosition(accountProjection, tradingSymbol) : null;
+  const mainExecutionHistory = useMainExecutionHistory(mainChartAccountId, tradingSymbol);
   const liveProtectionPosition = liveProtectionAllowed
     ? projectLiveProtectionPosition(accountProjection, tradingSymbol)
     : null;
@@ -507,8 +687,6 @@ export function App() {
     : liveProtectionPosition?.averageEntry ?? null;
   useEffect(() => {
     if (mutationsAllowed) return;
-    setFastLimitIntent(null);
-    dispatchLimitDraft({ type: "dismiss-all" });
     dispatchStopDraft({ type: "clear" });
     dispatchTakeDraft({ type: "clear" });
     setProtectionSettings(null);
@@ -526,37 +704,88 @@ export function App() {
       .catch(() => {});
     return () => controller.abort();
   }, []);
-  const switchWorkspaceSymbol = useCallback(async (nextSymbol: string) => {
-    if (nextSymbol === tradingSymbol) return;
+  const switchWorkspaceSymbol = useCallback(async (nextSymbol: string, measureMainPosition = false, initialLaunch = false) => {
+    const cold = initialLaunch ? coldTiming.current : null;
+    if (!initialLaunch && coldTiming.current) {
+      coldTiming.current = null;
+      setColdOutput(null);
+    }
+    // Even a switch back to the currently visible symbol invalidates a pending
+    // older request, whose delayed ACK must not select a stale signal.
     const attempt = ++workspaceSwitchAttempt.current;
+    navigationTiming.current = null;
+    setNavigationTimingOutput(null);
+    if (nextSymbol === tradingSymbol) {
+      if (cold) {
+        cold.activation = "not-required";
+        setColdOutput(coldLaunchTimingText(cold));
+      }
+      return;
+    }
+    const timing: WorkspaceNavigationTiming | null = measureMainPosition ? {
+      symbol: nextSymbol.trim().toUpperCase(), interval: BYBIT_INTERVAL_BY_TIMEFRAME[timeframe],
+      startedAt: performance.now(),
+    } : null;
+    if (timing) {
+      navigationTiming.current = timing;
+      setNavigationTimingOutput(navigationTimingText(timing));
+    }
+    if (cold) cold.requestAt = performance.now();
     const result = await requestWorkspaceActivation(nextSymbol, marketApiRoutes.workspaceSymbol);
     if (attempt !== workspaceSwitchAttempt.current) return;
     if (!result.ok) {
+      if (cold && coldTiming.current === cold) {
+        cold.activation = "failed";
+        setColdOutput(coldLaunchTimingText(cold));
+        coldTiming.current = null;
+      }
       setWorkspaceSwitchError(result.error);
+      if (timing && navigationTiming.current === timing) {
+        navigationTiming.current = null;
+        setNavigationTimingOutput(`${timing.symbol} · ошибка ACK через ${Math.round(performance.now() - timing.startedAt)} мс`);
+      }
       return;
     }
     setWorkspaceSwitchError(null);
     setFastLimitIntent(null);
-    dispatchLimitDraft({ type: "dismiss-all" });
+    rawDispatchLimitDraft({ type: "dismiss-all" });
     dispatchStopDraft({ type: "clear" });
     dispatchTakeDraft({ type: "clear" });
     setProtectionSettings(null);
     setLadderCenterPrice(null);
     setPositionSide("Flat");
     setPositionAverageEntry(null);
+    if (timing && navigationTiming.current === timing) {
+      timing.ack = { generation: result.generation, at: performance.now() };
+      setNavigationTimingOutput(navigationTimingText(timing));
+    }
+    if (cold && coldTiming.current === cold) {
+      cold.activation = "ack";
+      cold.ackAt = performance.now();
+      cold.generation = result.generation;
+      setColdOutput(coldLaunchTimingText(cold));
+    }
     setMarketSymbol(result.symbol, result.generation);
-  }, [tradingSymbol]);
-  const initialLinkConsumed = useRef(false);
+  }, [tradingSymbol, timeframe]);
+  const lastAppliedLaunchSearch = useRef<string | null>(null);
   useEffect(() => {
-    if (initialLinkConsumed.current || !launchLink) return;
-    initialLinkConsumed.current = true;
+    if (!launchLink || lastAppliedLaunchSearch.current === launchSearch) return;
+    const initialLaunch = lastAppliedLaunchSearch.current === null
+      && launchLink.symbol === coldTiming.current?.symbol
+      && BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] === coldTiming.current?.interval;
+    lastAppliedLaunchSearch.current = launchSearch;
+    setMode(launchLink.mode);
+    setTimeframe(launchLink.timeframe);
     setMarketTimeframe(launchLink.timeframe);
-    void switchWorkspaceSymbol(launchLink.symbol);
-  }, [launchLink, switchWorkspaceSymbol]);
+    void switchWorkspaceSymbol(launchLink.symbol, false, initialLaunch);
+  }, [launchLink, launchSearch, switchWorkspaceSymbol]);
   useEffect(() => {
     const oneWvUsdt = accountProjection?.one_wv_usdt ?? currentPaperState?.one_wv_usdt ?? null;
     if (!accountProjection || !oneWvUsdt || !isValidSelectedVolume(oneWvUsdt)) return;
-    const workspaceKey = `${accountProjection.account_id}:${accountProjection.session_generation}:${tradingSymbol}`;
+    // MAIN refresh_generation is snapshot freshness, not a new user sizing workspace.
+    const workspaceKey = accountProjection.provider === "BYBIT"
+      ? `MAIN:${accountProjection.account_id}:${tradingSymbol}`
+      : `${accountProjection.account_id}:${accountProjection.session_generation}:${tradingSymbol}`;
     if (selectedVolumeWorkspaceKey.current === workspaceKey) return;
     selectedVolumeWorkspaceKey.current = workspaceKey;
     setSelectedVolumes({ Buy: oneWvUsdt, Sell: oneWvUsdt });
@@ -718,15 +947,19 @@ export function App() {
   }, [takeDraft]);
 
   const changeTimeframe = (next: ChartTimeframe) => {
+    navigationTiming.current = null;
+    setNavigationTimingOutput(null);
     setTimeframe(next);
     setMarketTimeframe(next);
   };
 
   const createFastLimitDraft = useCallback(
-    (price: string) => {
+    (price: string, origin: "chart-fast" | "dom-fast" = "chart-fast") => {
       if (!mutationsAllowed && !liveLimitAllowed) return;
       if (
-        !fastLimitIntent ||
+        !fastLimitIntent || !draftAuthorityKey ||
+        currentDraftAuthorityKey.current !== draftAuthorityKey ||
+        fastLimitIntent.authorityKey !== draftAuthorityKey ||
         market.book.health !== "READY" ||
         market.tickSize === null ||
         !isValidSelectedVolume(fastLimitIntent.volumeUsdt)
@@ -734,13 +967,36 @@ export function App() {
         return;
       }
 
+      if (liveLimitAllowed && !mutationsAllowed) {
+        // Use the same crossing-price classification as PAPER, but only
+        // open the existing explicit MAIN Market confirmation.
+        if (market.book.symbol !== tradingSymbol || !accountProjection ||
+            bestBid === undefined || bestAsk === undefined ||
+            !Number.isFinite(bestBid) || !Number.isFinite(bestAsk) ||
+            bestBid <= 0 || bestAsk < bestBid) return;
+        const normalizedPrice = normalizeLimitDraftPrice(
+          price, String(market.tickSize), fastLimitIntent.side,
+        );
+        if (normalizedPrice === null) return;
+        if (domSelectionRequiresMarket(fastLimitIntent.side, normalizedPrice, bestBid, bestAsk)) {
+          if (!liveMarketAllowed) return;
+          setLiveMarketGesture(createLiveMarketAction({
+            accountId: accountProjection.account_id,
+            sessionGeneration: accountProjection.session_generation,
+            symbol: tradingSymbol, side: fastLimitIntent.side,
+            amount: fastLimitIntent.volumeUsdt, sizingReferencePrice,
+          }));
+          return;
+        }
+      }
+
       dispatchLimitDraft({
         type: "begin",
         draft: createLimitDraft({
-          draftId: `limit-draft-${tradingSymbol}-${fastLimitIntent.side.toLowerCase()}-${Date.now()}`,
+          draftId: `limit-draft-${tradingSymbol}-${fastLimitIntent.side.toLowerCase()}-${globalThis.crypto?.randomUUID?.() ?? Date.now()}`,
           symbol: tradingSymbol,
           side: fastLimitIntent.side,
-          origin: "chart-fast",
+          origin,
           volume: { unit: "usdt", amount: fastLimitIntent.volumeUsdt },
           sizingReferencePrice,
           price,
@@ -749,11 +1005,18 @@ export function App() {
       });
     },
     [
+      accountProjection,
+      bestAsk,
+      bestBid,
+      dispatchLimitDraft,
+      draftAuthorityKey,
       fastLimitIntent,
       market.book.health,
+      market.book.symbol,
       market.tickSize,
       mutationsAllowed,
       liveLimitAllowed,
+      liveMarketAllowed,
       sizingReferencePrice,
       tradingSymbol,
     ],
@@ -772,6 +1035,11 @@ export function App() {
       : limitDraftState.draft;
     if (!draft) {
       setLimitSubmissionFeedback("Limit confirmation unavailable: draft no longer exists.");
+      return;
+    }
+    if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
+        || draft.authorityKey !== draftAuthorityKey || draft.symbol !== tradingSymbol) {
+      setLimitSubmissionFeedback("Limit confirmation unavailable: account or symbol changed.");
       return;
     }
     if (draft.status === "submitting" || draft.status === "ambiguous") return;
@@ -809,9 +1077,16 @@ export function App() {
     return paperTradingStore
       .runMutation(`CREATE_LIMIT:${attempt.clientActionId}`, () => attempt.promise)
       .then(() => undefined);
-  }, [accountWorkspace, currentLiveAuthority, limitDraftState.draft, limitDraftState.drafts, liveLimitAllowed, mutationsAllowed]);
+  }, [accountWorkspace, currentLiveAuthority, dispatchLimitDraft, draftAuthorityKey, limitDraftState.draft, limitDraftState.drafts, liveLimitAllowed, mutationsAllowed, tradingSymbol]);
 
   const submitDomLimit = useCallback(async (price: string) => {
+    if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey
+        || fastLimitIntent?.authorityKey !== draftAuthorityKey) return;
+    if (liveLimitAllowed) {
+      // MAIN uses the shared explicit-confirmation gesture path.
+      createFastLimitDraft(price, "dom-fast");
+      return;
+    }
     if (!mutationsAllowed) return;
     if (!fastLimitIntent || market.tickSize === null) return;
     const volumeUsdt = fastLimitIntent.volumeUsdt;
@@ -880,7 +1155,10 @@ export function App() {
   }, [
     bestAsk,
     bestBid,
+    createFastLimitDraft,
+    draftAuthorityKey,
     fastLimitIntent,
+    liveLimitAllowed,
     market.tickSize,
     mutationsAllowed,
     sizingReferencePrice,
@@ -1442,9 +1720,14 @@ export function App() {
                   decision: record.assessment.decision, reason: record.assessment.reason };
               };
 
-  const visibleLimitDrafts =
-    limitDraftState.drafts ??
-    (limitDraftState.draft ? [limitDraftState.draft] : []);
+  const visibleLimitDrafts = (limitDraftState.drafts ??
+    (limitDraftState.draft ? [limitDraftState.draft] : [])).filter(
+      (draft) => !!draftAuthorityKey && draft.authorityKey === draftAuthorityKey,
+    );
+  const scopedLimitDraftState = {
+    draft: visibleLimitDrafts.find((draft) => draft.draftId === limitDraftState.draft?.draftId) ?? null,
+    drafts: visibleLimitDrafts,
+  };
 
   return (
     <main className={`workspace-shell${mode === "EDITOR" ? " workspace-editor" : ""}`}>
@@ -1458,6 +1741,24 @@ export function App() {
           {workspaceSwitchError.message}
         </output>
       )}
+      {coldOutput && (
+        <output aria-live="polite" role="status" data-testid="cold-launch-timing">
+          {coldOutput}
+          <button type="button" aria-label="Скрыть замер запуска" onClick={() => {
+            coldTiming.current = null;
+            setColdOutput(null);
+          }}>×</button>
+        </output>
+      )}
+      {mode === "TERMINAL" && navigationTimingOutput && (
+        <output aria-live="polite" role="status" data-testid="main-position-navigation-timing">
+          {navigationTimingOutput}
+          <button type="button" aria-label="Скрыть замер перехода" onClick={() => {
+            navigationTiming.current = null;
+            setNavigationTimingOutput(null);
+          }}>×</button>
+        </output>
+      )}
       {limitSubmissionFeedback && (
         <output aria-live="polite" role="status">
           {limitSubmissionFeedback}
@@ -1469,8 +1770,8 @@ export function App() {
           Исходный сигнал не указан в ссылке. Показаны текущие свечи без сохранённых линий паттерна.
         </output>
       )}
-      {((mode === "TERMINAL" && (launchLink?.mode === "TERMINAL" || launchLink?.mode === "EDITOR"))
-        || (mode === "AUTOPILOT" && !robotPosition && launchLink?.mode === "TERMINAL")) && launchLink?.signalId
+      {linkedSignalOverlayEligible(launchLink?.mode, mode)
+        && (mode !== "AUTOPILOT" || !robotPosition) && launchLink?.signalId
         && tradingSymbol === launchLink.symbol && timeframe === launchLink.timeframe && (
           <output role="status" aria-live="polite">
             {terminalSignalDrawings
@@ -1491,6 +1792,14 @@ export function App() {
                 : "Линии исходного сигнала вне текущих свечей или таймфрейм не совпадает."}
         </output>
       ) : null}
+      {mode === "EDITOR" && launchLink?.episode && (
+        <output role="status" aria-live="polite">
+          {editorEpisode?.markers ? "Подтверждены фактические исполнения PAPER: " + editorEpisode.markers.length
+            : editorEpisode || frozenGeometryStatus === "unavailable"
+              ? "Исполнения не подтверждены. Откройте сделку заново из Статистики."
+              : "Проверяю связь исполнений с исходным сигналом…"}
+        </output>
+      )}
       {mode === "EDITOR" && showCurrentEditorChart && frozenSignal && (
         <div className="editor-current-chart-overlay" role="dialog"
           aria-modal="true" aria-label="Актуальный график">
@@ -1575,7 +1884,36 @@ export function App() {
           onShowCurrentEditorChart={mode === "EDITOR" && frozenSignal
             ? () => setShowCurrentEditorChart(true) : undefined}
           retrospectiveContext={mode === "EDITOR" ? frozenSignal?.context ?? null : null}
-          onExtendEditorHistory={mode === "EDITOR" && frozenSignal ? async () => {
+          onLoadPrecedingHistory={mode === "EDITOR" && frozenSignal && launchLink ? async (beforeMs, fromMs) => {
+            const current = frozenSignal;
+            const params = new URLSearchParams({
+              signal_id: current.signalId, source_revision: current.snapshotRevision,
+            });
+            if (beforeMs !== undefined) params.set("before_ms", String(beforeMs));
+            if (fromMs !== undefined) params.set("from_ms", String(fromMs));
+            const response = await fetch(
+              "/api/workspace/signal-geometry/preceding?" + params,
+              { credentials: "same-origin" },
+            );
+            const data = await response.json();
+            if (!response.ok || data.ok !== true ||
+                data.signal_id !== current.signalId ||
+                data.source_revision !== current.snapshotRevision ||
+                data.symbol !== launchLink.symbol ||
+                data.timeframe !== BYBIT_INTERVAL_BY_TIMEFRAME[launchLink.timeframe] ||
+                (fromMs !== undefined && data.from_ms !== fromMs) ||
+                !Array.isArray(data.bars) ||
+                typeof data.bars_sha256 !== "string" ||
+                !/^[0-9a-f]{64}$/.test(data.bars_sha256))
+              throw new Error(data.error || "Нет подтверждённых предшествующих свечей");
+            return {
+              fromMs: data.from_ms, barsSha256: data.bars_sha256,
+              candles: verifiedPrecedingCandles(
+                current.candles, data.bars as RetrospectiveOhlc[], launchLink.timeframe, data.from_ms,
+              ),
+            };
+          } : undefined}
+          onExtendEditorHistory={mode === "EDITOR" && frozenSignal ? async (precedingCount = 0) => {
             const current = frozenSignal;
             const response = await fetch(
               `/api/workspace/signal-geometry/continuation?signal_id=${encodeURIComponent(current.signalId)}${current.context ? `&after_ms=${current.context.asOfMs}` : ""}`,
@@ -1602,8 +1940,10 @@ export function App() {
               throw new Error("История свечей изменилась; текущая разметка сохранена");
             if (expanded.length === current.candles.length)
               throw new Error("Новых закрытых свечей пока нет");
+            if (expanded.length + precedingCount > 2000)
+              throw new Error("Достигнут предел исторического диапазона");
             setFrozenSignal((previous) =>
-              previous?.signalId === current.signalId &&
+              previous?.launch === current.launch && previous.signalId === current.signalId &&
               previous.snapshotRevision === current.snapshotRevision
                 ? { ...previous, candles: expanded, context: {
                     asOfMs: data.as_of_ms, barsSha256: data.bars_sha256,
@@ -1619,6 +1959,8 @@ export function App() {
           editableSeedDrawings={mode === "EDITOR" ? frozenSignal?.editableDrawings ?? [] : []}
           signalIdentity={mode === "EDITOR" ? frozenSignal?.signalId ?? null : null}
           originalPattern={mode === "EDITOR" ? frozenSignal?.originalPattern ?? null : null}
+          originalMirrorOriginLabel={mode === "EDITOR" ? frozenSignal?.mirrorOriginLabel ?? null : null}
+          originalMirrorRoleLabel={mode === "EDITOR" ? frozenSignal?.mirrorRoleLabel ?? null : null}
           snapshotRevision={mode === "EDITOR" ? frozenSignal?.snapshotRevision ?? null : null}
           barsSha256={mode === "EDITOR" ? frozenSignal?.barsSha256 ?? null : null}
           savedReviewId={mode === "EDITOR" ? frozenSignal?.savedReviewId ?? null : null}
@@ -1650,6 +1992,8 @@ export function App() {
                 record?.submission?.idempotency_key !== proposal.idempotency_key ||
                 record?.submission?.context_as_of_ms !== proposal.context_as_of_ms ||
                 record?.submission?.context_bars_sha256 !== proposal.context_bars_sha256 ||
+                record?.submission?.context_from_ms !== proposal.context_from_ms ||
+                record?.submission?.context_prefix_sha256 !== proposal.context_prefix_sha256 ||
                 record?.candidate_created !== false || record?.robot_candidate_id !== null ||
                 typeof record?.assessment?.decision !== "string" ||
                 typeof record?.assessment?.reason !== "string")
@@ -1717,10 +2061,10 @@ export function App() {
           symbol={mode === "EDITOR" && frozenSignal ? launchLink?.symbol ?? market.book.symbol : market.book.symbol}
           timeframe={mode === "EDITOR" && frozenSignal ? launchLink?.timeframe ?? timeframe : timeframe}
           activeLimitOrders={
-            mode === "TERMINAL" && currentPaperState?.ok ? currentPaperState.active_limit_orders :
+            mode === "TERMINAL" ? activeLimitOrders :
             mode === "AUTOPILOT" && robotPosition && currentPaperState?.ok ? currentPaperState.active_limit_orders : []
           }
-          pendingLimitDraft={mode !== "TERMINAL" ? null : limitDraftState.draft}
+          pendingLimitDraft={scopedLimitDraftState.draft}
           liveLimitDrafts={accountProjection?.provider === "BYBIT"}
           pendingLimitDrafts={mode !== "TERMINAL" ? [] : visibleLimitDrafts}
           pendingLimitVolumeValid={{
@@ -1740,7 +2084,7 @@ export function App() {
             dispatchLimitDraft({ type: "update-price", price, draftId })
           }
           onPendingLimitConfirm={submitLimitDraft}
-          fastLimitActive={mode === "TERMINAL" && fastLimitIntent !== null}
+          fastLimitActive={fastLimitActive}
           onFastLimitPriceSelect={createFastLimitDraft}
           onActiveLimitAmend={mode === "TERMINAL" ? amendPaperLimit : undefined}
           onActiveLimitCancel={mode === "TERMINAL" ? cancelPaperLimit : undefined}
@@ -1770,11 +2114,16 @@ export function App() {
           }}
           onTakeEdit={beginTakeEdit}
           onTakeDelete={() => deleteProtection("TAKE")}
-          averageEntryPrice={mode === "TERMINAL" && protectionPositionSide !== "Flat" || mode === "AUTOPILOT" && robotPosition ? protectionAverageEntry : null}
+          averageEntryPrice={mainChartAccountId !== null ? mainChartPosition?.averageEntry ?? null
+            : mode === "TERMINAL" && protectionPositionSide !== "Flat" || mode === "AUTOPILOT" && robotPosition ? protectionAverageEntry : null}
+          editorTradeMarkers={mode === "EDITOR" && frozenSignal ? editorEpisode?.markers ?? [] : []}
+          mainTradeMarkers={mainChartAccountId !== null ? mainExecutionHistory.markers : []}
+          mainHistoryStatus={mainChartAccountId !== null ? mainExecutionHistory.status : undefined}
           readOnly={mode === "AUTOPILOT"}
           positionFooter={mode === "AUTOPILOT" ? (
             <RobotExecutionJournal
               selectedTradeId={activeRobotTradeId}
+              revisions={robotGeometry.revisions}
               markers={robotPosition && robotMarkers?.tradeId === activeRobotTradeId
                 && robotMarkers.symbol === tradingSymbol ? robotMarkers.markers : null}
             />
@@ -1833,7 +2182,7 @@ export function App() {
                     }}
                     compression={domCompression}
                     onCompressionChange={setDomCompression}
-                    fastLimitActive={fastLimitIntent !== null}
+                    fastLimitActive={fastLimitActive}
                     onFastLimitPriceSelect={submitDomLimit}
                     onViewportGeometryChange={setDomViewportGeometry}
                   />
@@ -1862,11 +2211,13 @@ export function App() {
           authoritativeTickSize={
             market.tickSize === null ? null : String(market.tickSize)
           }
-          limitDraftState={limitDraftState}
+          limitDraftState={scopedLimitDraftState}
           dispatchLimitDraft={dispatchLimitDraft}
           onLimitDraftConfirm={submitLimitDraft}
           onFastLimitHoldChange={(intent) =>
-            setFastLimitIntent(intent ? { ...intent, origin: "chart-fast" } : null)
+            setFastLimitIntent(intent && draftAuthorityKey
+              && currentDraftAuthorityKey.current === draftAuthorityKey
+              ? { ...intent, origin: "chart-fast", authorityKey: draftAuthorityKey } : null)
           }
           selectedVolumes={selectedVolumes}
           onSelectedVolumeChange={(side, value) => {
@@ -1923,16 +2274,20 @@ export function App() {
             setProtectionSettings(null);
             dismissTakeDraft();
           }}
-          onWorkspaceSymbolSelect={switchWorkspaceSymbol}
+          onWorkspaceSymbolSelect={(nextSymbol) => void switchWorkspaceSymbol(nextSymbol,
+            mode === "TERMINAL" && accountProjection?.provider === "BYBIT" && accountProjection.environment === "MAINNET") }
           accountOpen={accountOpen}
           onAccountToggle={() => setAccountOpen((open) => !open)}
           accountWorkspaceProjection={accountProjection}
           refreshMain={modeAccountSelection.refreshMain}
           modeAccountId={selectedModeAccountId}
+          otherWorkspaceAccountId={modeAccountSelection.ready
+            ? modeAccountSelection.preferences[mode === "AUTOPILOT" ? "TERMINAL" : "AUTOPILOT"] : null}
           onModeAccountSelect={modeAccountSelection.selectAccount}
           modeAccountError={modeAccountSelection.error}
           mutationsAllowed={mutationsAllowed}
           liveMarketAllowed={liveMarketAllowed}
+          liveMarketGesture={liveMarketGesture}
           liveLimitAllowed={liveLimitAllowed}
           liveProtectionAllowed={liveProtectionAllowed}
         />

@@ -623,6 +623,50 @@ class TestWindowsVpsManager(unittest.TestCase):
         self.assertTrue(all(call.args[0] == command for call in run.call_args_list))
         self.assertNotIn(" submit ", " ".join(map(str, run.call_args_list)))
 
+    def test_gui_watcher_preserves_lost_unit_receipt_instead_of_stale_running(self):
+        req = "a" * 32
+        command = ["ssh", "status-only"]
+        running = subprocess.CompletedProcess(
+            command, 3, "REQUEST_ID=" + req + "\nSTATUS=RUNNING\n", "")
+        for receipt in (
+            "STATUS=UNPROVEN REQUEST_ID=" + req + "\n"
+            "REQUEST_INTENT=RECORDED\nINTENT_ACTION=update-and-start\n"
+            "INTENT_TARGET_SHA=" + "b" * 40 + "\n"
+            "RECOVERY_BOUNDARY=DISPATCH_UNPROVEN; no retry\n",
+            "REQUEST_ID=" + req + "\nSTATUS=UNPROVEN\n",
+        ):
+            with self.subTest(receipt=receipt):
+                unknown = subprocess.CompletedProcess(command, 2, receipt, "")
+                run = Mock(side_effect=[running, unknown, unknown, unknown])
+                state, details = watch_owner_request(
+                    command, req, initially_submitted=True, run=run,
+                    sleep=lambda _: None)
+                self.assertEqual(state, "submitted")  # accepted, outcome unknown
+                self.assertIn(receipt.strip(), details)
+                self.assertNotIn("STATUS=RUNNING", details)
+                self.assertIn("STATUS_UNPROVEN", details)
+                self.assertEqual(run.call_count, 4)
+                self.assertTrue(all(call.args[0] == command for call in run.call_args_list))
+
+    def test_gui_watcher_does_not_preserve_unknown_receipt_for_other_uuid(self):
+        req = "a" * 32
+        command = ["ssh", "status-only"]
+        for receipt in (
+            "STATUS=UNPROVEN REQUEST_ID=" + "c" * 32 + "\n",
+            "REQUEST_ID=" + "c" * 32 + "\nSTATUS=UNPROVEN\n",
+            "STATUS=UNPROVEN REQUEST_ID=" + req + "\nREQUEST_ID=" + "c" * 32 + "\n",
+            "STATUS=UNPROVEN REQUEST_ID=" + req + "\nSTATUS=FINISHED_OK\n",
+        ):
+            with self.subTest(receipt=receipt):
+                run = Mock(return_value=subprocess.CompletedProcess(
+                    command, 2, receipt + "REQUEST_INTENT=RECORDED\n", ""))
+                state, details = watch_owner_request(
+                    command, req, initially_submitted=False, run=run,
+                    sleep=lambda _: None)
+                self.assertEqual(state, "unproven")
+                self.assertNotIn("REQUEST_INTENT=RECORDED", details)
+                self.assertEqual(run.call_count, 3)
+
     def test_gui_watcher_unknown_submission_not_upgraded_to_success(self):
         req = "b" * 32
         command = ["ssh", "status-only"]
@@ -788,6 +832,118 @@ class TestWindowsVpsManager(unittest.TestCase):
         runner.assert_called_once()
         self.assertIs(runner.call_args.args[0], command)
 
+    def test_update_requires_bound_status_proof_and_no_extra_ssh(self):
+        from tools.windows_vps_manager import CONTROL_MODULE
+        request = "1" * 32
+        sha = "b" * 40
+        command = ["ssh", "root@vps", CONTROL_MODULE +
+                   " submit update " + sha + " --request-id " + request]
+        submitted = subprocess.CompletedProcess(
+            command, 0, "REQUEST_ID=" + request +
+            "\nSUBMISSION=ACCEPTED; action continues on VPS independently of SSH\n", "")
+        for observed, receipt, expected in (
+            ("success", "STATUS=FINISHED_OK\nPOSTCHECK=VERIFIED_EDITOR_ONLY", "success"),
+            ("success", "STATUS=FINISHED_OK\nPOSTCHECK=BLOCKED_UNPROVEN", "unproven"),
+            ("unproven", "STATUS=FINISHED_OK\nPOSTCHECK=BLOCKED_UNPROVEN", "unproven"),
+        ):
+            fake = SimpleNamespace(events=queue.Queue())
+            with (patch("tools.windows_vps_manager.precheck_laptop_owner_submit",
+                        return_value=(True, "PREFLIGHT=PROVEN")),
+                  patch("tools.windows_vps_manager.subprocess.run",
+                        return_value=submitted) as send,
+                  patch("tools.windows_vps_manager.watch_owner_request",
+                        return_value=(observed, receipt)) as watcher,
+                  patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery"
+                        ) as postcheck):
+                VPSManager.worker_control(fake, command, "update", request)
+            kind, result = fake.events.get_nowait()
+            self.assertEqual(kind, expected)
+            self.assertIn("REQUEST_ID=" + request, result)
+            send.assert_called_once()
+            watcher.assert_called_once()
+            self.assertIn("status " + request + " --verify-update " + sha,
+                          watcher.call_args.args[0][-1])
+            postcheck.assert_not_called()
+
+    def test_request_context_survives_relaunch_and_rejects_mismatch(self):
+        from tools.windows_vps_manager import recover_last_request_context
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "last_request_id"
+            request, sha = "c" * 32, "d" * 40
+            remember_request_id(request, path, action="update", sha=sha)
+            self.assertEqual(recover_last_request_id(path), request)
+            self.assertEqual(recover_last_request_context(path),
+                             (request, "update", sha))
+            path.write_text(request + "\nupdate\n" + "bad" + "\n", encoding="ascii")
+            self.assertEqual(recover_last_request_context(path),
+                             (request, "", ""))
+            remember_request_id(request, path)
+            self.assertEqual(recover_last_request_context(path),
+                             (request, "", ""))
+
+    def test_only_pending_uuid_is_auto_recovered_and_terminal_receipt_is_durable(self):
+        from tools.windows_vps_manager import (
+            recover_pending_request, recover_last_request_context,
+            mark_request_terminal,
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "last_request_id"
+            request, sha = "c" * 32, "d" * 40
+            remember_request_id(request, path, action="update", sha=sha)
+            self.assertEqual(recover_pending_request(path), (request, "update", sha))
+            # An unrelated request cannot terminate the current durable intent.
+            mark_request_terminal("a" * 32, path)
+            self.assertEqual(recover_pending_request(path), (request, "update", sha))
+            mark_request_terminal(request, path)
+            self.assertEqual(recover_pending_request(path), ("", "", ""))
+            self.assertEqual(recover_last_request_context(path), (request, "update", sha))
+            # Legacy UUID-only and malformed action/SHA must not auto-execute.
+            remember_request_id(request, path)
+            self.assertEqual(recover_pending_request(path), ("", "", ""))
+            path.write_text(request + "\nupdate\nINVALID\nPENDING\n", encoding="ascii")
+            self.assertEqual(recover_pending_request(path), ("", "", ""))
+
+    def test_only_resumed_running_status_watches_same_uuid_without_submit(self):
+        from tools.windows_vps_manager import CONTROL_MODULE
+        request = "a" * 32
+        command = ["ssh", CONTROL_MODULE + " status " + request]
+        response = subprocess.CompletedProcess(
+            command, 3, stdout="REQUEST_ID=" + request +
+            "\nSTATUS=RUNNING\n", stderr="")
+        fake = SimpleNamespace(events=queue.Queue())
+        with (patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
+                    return_value=(response, "")) as probe,
+              patch("tools.windows_vps_manager.watch_owner_request",
+                    return_value=("submitted", "STATUS=RUNNING")) as watcher,
+              patch("tools.windows_vps_manager.subprocess.run") as submit):
+            VPSManager.worker_control(fake, command, "resume", request)
+        self.assertEqual(fake.events.get_nowait()[0], "submitted")
+        probe.assert_called_once()
+        watcher.assert_called_once()
+        self.assertIs(watcher.call_args.args[0], command)
+        submit.assert_not_called()
+
+    def test_watcher_success_is_bound_to_exact_postcheck_sha(self):
+        from tools.windows_vps_manager import CONTROL_MODULE
+        request, sha = "f" * 32, "a" * 40
+        cmd = ["ssh", CONTROL_MODULE + " status " + request +
+               " --verify-update " + sha]
+        for proof, expected in (
+            ("STATUS=FINISHED_OK\nINSTALLED_SHA=" + sha +
+             "\nPOSTCHECK=VERIFIED_EDITOR_ONLY", "success"),
+            ("STATUS=FINISHED_OK\nPOSTCHECK=VERIFIED_EDITOR_ONLY", "unproven"),
+            ("STATUS=FINISHED_OK\nINSTALLED_SHA=" + "b" * 40 +
+             "\nPOSTCHECK=VERIFIED_EDITOR_ONLY", "unproven"),
+        ):
+            reply = subprocess.CompletedProcess(
+                cmd, 0 if "INSTALLED_SHA=" + sha in proof else 2,
+                "REQUEST_ID=" + request + "\n" + proof + "\n", "")
+            with patch("tools.windows_vps_manager.run_readonly_ssh_with_laptop_agent_recovery",
+                       return_value=(reply, "")) as reader:
+                state, _ = watch_owner_request(cmd, request, initially_submitted=False,
+                                               attempts=1)
+            self.assertEqual(state, expected)
+            reader.assert_called_once()
     def test_gui_unknown_submit_checks_status_without_resubmitting(self):
         fake = SimpleNamespace(events=queue.Queue(), host=Mock(), user=Mock(), key=Mock())
         fake.host.get.return_value = "bybitscanner-vps"
@@ -800,7 +956,7 @@ class TestWindowsVpsManager(unittest.TestCase):
         with patch("tools.windows_vps_manager.subprocess.run", side_effect=[submit, status]) as run:
             VPSManager.worker_control(fake, ["ssh", "submit"], "update", request)
         self.assertEqual(run.call_count, 2)
-        self.assertEqual(fake.events.get_nowait()[0], "success")
+        self.assertEqual(fake.events.get_nowait()[0], "unproven")  # no SHA/postcheck evidence
 
     def test_gui_submit_timeout_recovers_existing_uuid_without_resubmit(self):
         request = "a" * 32
@@ -815,7 +971,7 @@ class TestWindowsVpsManager(unittest.TestCase):
                    side_effect=[subprocess.TimeoutExpired("ssh", 35), status]) as remote:
             VPSManager.worker_control(fake, ["ssh", "submit"], "update", request)
         event, details = fake.events.get_nowait()
-        self.assertEqual(event, "success")
+        self.assertEqual(event, "unproven")  # completed UUID alone is insufficient
         self.assertIn("REQUEST_ID=" + request, details)
         self.assertEqual(remote.call_count, 2)
         self.assertEqual(remote.call_args_list[0].args[0], ["ssh", "submit"])
@@ -887,7 +1043,7 @@ class TestWindowsVpsManager(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remember_request_id("invalid", path)
 
-    def test_cli_unknown_ssh_reply_recovers_status_without_resubmission(self):
+    def test_cli_timeout_automatically_recovers_uuid_without_resubmission(self):
         with tempfile.TemporaryDirectory() as folder:
             cached = Path(folder) / "last_request_id"
             request = "f" * 32
@@ -895,24 +1051,39 @@ class TestWindowsVpsManager(unittest.TestCase):
                   patch("tools.windows_vps_manager.preferred_route",
                         return_value=("bybitscanner-vps", "")),
                   patch("tools.windows_vps_manager.subprocess.run",
-                        side_effect=[
-                            subprocess.TimeoutExpired("ssh", 35),
-                            subprocess.CompletedProcess(["ssh"], 0,
-                                                        stdout="REQUEST_ID=" + request
-                                                        + "\nSTATUS=FINISHED_OK\n", stderr=""),
-                        ]) as remote,
+                        side_effect=subprocess.TimeoutExpired("ssh", 35)) as remote,
+                  patch("tools.windows_vps_manager.watch_owner_request",
+                        return_value=("success", "STATUS=FINISHED_OK")) as watcher,
                   patch("sys.stdout", new_callable=io.StringIO) as stdout):
                 self.assertEqual(run_cli(parse_args([
-                    "--operation", "stop", "--request-id", request])), 2)
+                    "--operation", "stop", "--request-id", request])), 0)
                 self.assertEqual(recover_last_request_id(cached), request)
-                self.assertIn("REQUEST_ID=" + request, stdout.getvalue())
-                self.assertEqual(run_cli(parse_args(["--operation", "status"])), 0)
-                self.assertEqual(remote.call_count, 2)
-                self.assertIn("tools.vps_owner_control submit stop installed",
-                              remote.call_args_list[0].args[0][-1])
-                self.assertIn("tools.vps_owner_control status " + request,
-                              remote.call_args_list[1].args[0][-1])
-                self.assertNotIn(" submit ", remote.call_args_list[1].args[0][-1])
+                self.assertIn("OWNER_RESULT=SUCCESS", stdout.getvalue())
+            remote.assert_called_once()
+            watcher.assert_called_once()
+            self.assertIn("tools.vps_owner_control submit stop installed",
+                          remote.call_args.args[0][-1])
+            self.assertIn("tools.vps_owner_control status " + request,
+                          watcher.call_args.args[0][-1])
+            self.assertNotIn(" submit ", watcher.call_args.args[0][-1])
+            self.assertFalse(watcher.call_args.kwargs["initially_submitted"])
+
+    def test_cli_auth_refusal_does_not_poll_or_resubmit(self):
+        request = "e" * 32
+        refused = subprocess.CompletedProcess(
+            ["ssh"], 255, stdout="", stderr="Permission denied (publickey)")
+        with (patch("tools.windows_vps_manager.preferred_route",
+                    return_value=("bybitscanner-vps", "")),
+              patch("tools.windows_vps_manager.subprocess.run",
+                    return_value=refused) as remote,
+              patch("tools.windows_vps_manager.watch_owner_request") as watcher,
+              patch("tools.windows_vps_manager.remember_request_id"),
+              patch("sys.stdout", new_callable=io.StringIO)):
+            self.assertEqual(run_cli(parse_args([
+                "--operation", "update", "--sha", "a" * 40,
+                "--request-id", request])), 2)
+        remote.assert_called_once()
+        watcher.assert_not_called()
 
     def test_cli_status_distinguishes_known_states_from_unknown_ssh(self):
         request = "e" * 32
@@ -1112,6 +1283,60 @@ class TestWindowsVpsManager(unittest.TestCase):
                 self.assertEqual(preferred_key("212.193.14.116", "root"), "")
 
 
+
+
+
+
+class StartReceiptWindowsTests(unittest.TestCase):
+    def test_start_watcher_requires_exact_runtime_receipt_after_reconnect(self):
+        from tools.windows_vps_manager import CONTROL_MODULE, watch_owner_request
+
+        request = "a" * 32
+        target = "b" * 40
+        cmd = ["ssh", CONTROL_MODULE + " status " + request + " --verify-start installed"]
+        base = ("REQUEST_ID=" + request + "\nSTATUS=FINISHED_OK\n"
+                "DESCRIPTION=BybitScanner start " + target + " origin=win-laptop\n"
+                "INSTALLED_SHA=" + target + "\n")
+        for suffix, code, expected in (
+            ("POSTCHECK=VERIFIED_PAPER_READY\n", 0, "success"),
+            ("PAPER_CORE_READINESS=READY\nTELEGRAM_READINESS=NOT_READY\n"
+             "POSTCHECK=VERIFIED_PAPER_CORE_ONLY\n", 0, "degraded"),
+            ("POSTCHECK=VERIFIED_PAPER_CORE_ONLY\n", 0, "unproven"),
+            ("PAPER_CORE_READINESS=READY\nTELEGRAM_READINESS=READY\n"
+             "POSTCHECK=VERIFIED_PAPER_CORE_ONLY\n", 0, "unproven"),
+            ("PAPER_CORE_READINESS=READY\nTELEGRAM_READINESS=NOT_READY\n"
+             "POSTCHECK=VERIFIED_PAPER_CORE_ONLY\nPOSTCHECK=VERIFIED_PAPER_READY\n",
+             0, "unproven"),
+            ("POSTCHECK=BLOCKED_PAPER_READINESS\n", 2, "unproven"),
+            ("", 0, "unproven"),
+            ("POSTCHECK=VERIFIED_EDITOR_ONLY\n", 0, "unproven"),
+        ):
+            runner = Mock(side_effect=[
+                subprocess.TimeoutExpired("ssh", 20),
+                subprocess.CompletedProcess(cmd, code, stdout=base + suffix, stderr=""),
+            ])
+            state, _ = watch_owner_request(
+                cmd, request, initially_submitted=True, run=runner, sleep=lambda _: None,
+            )
+            assert state == expected
+            assert runner.call_count == 2
+            assert all(call.args[0] == cmd for call in runner.call_args_list)
+
+
+    def test_start_status_rejects_wrong_action_or_sha(self):
+        from tools.windows_vps_manager import gui_owner_status
+
+        request, target = "a" * 32, "b" * 40
+        reply = ("REQUEST_ID=" + request + "\nSTATUS=FINISHED_OK\n"
+                 "DESCRIPTION=BybitScanner start " + target + " origin=win-laptop\n"
+                 "INSTALLED_SHA=" + target + "\nPOSTCHECK=VERIFIED_PAPER_READY\n")
+        assert gui_owner_status(reply, 0, request, verify_start_sha=target) == "success"
+        assert gui_owner_status(reply, 0, request, verify_start_sha="c" * 40) == "unproven"
+        assert gui_owner_status(reply.replace("BybitScanner start ", "BybitScanner stop "),
+                                0, request, verify_start_sha="installed") == "unproven"
+        assert gui_owner_status(reply.replace("INSTALLED_SHA=" + target,
+                                "INSTALLED_SHA=" + "c" * 40),
+                                0, request, verify_start_sha="installed") == "unproven"
 
 
 if __name__ == "__main__":

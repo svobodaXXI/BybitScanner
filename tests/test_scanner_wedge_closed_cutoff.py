@@ -96,6 +96,28 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
         self.assertEqual(len(pivots.call_args.args[0]), 60)
 
 
+    def test_gold_pons_strict_upper_rejects_historical_crossing(self):
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+        from tests.geometry_gold import _analyze, _load_frame, load_manifest, run_case
+
+        case = next(c for c in load_manifest()["cases"]
+                    if c["case_id"] == "PONS-formation-fit-positive-anchor")
+        closed = _load_frame(case)
+        start, old_second, end = 143, 178, 186
+        first_high = float(closed.iloc[start]["high"])
+        old_slope = (float(closed.iloc[old_second]["high"]) - first_high) / (old_second - start)
+        old_line = {"anchor_index": start, "second_index": old_second,
+                    "slope": old_slope, "intercept": first_high - old_slope * start}
+        self.assertEqual(evaluate_strict_wedge_wicks(
+            old_line, closed, "upper", end, len(closed) - 1), [158, 167, 168])
+        _, _, geometry = _analyze(closed)
+        self.assertIsNotNone(geometry)
+        self.assertEqual(evaluate_strict_wedge_wicks(
+            geometry.upper_line, closed, "upper", geometry.end_index, len(closed) - 1), [])
+        result = run_case(case)
+        self.assertTrue(result["passed"], result["errors"])
+
+
     def test_gold_real_engine_ignores_forming_candle(self):
         """Run the actual Pivot -> Geometry Engine -> Wedge path on a frozen Gold window."""
         from tests.geometry_gold import _analyze, _load_frame, geometry_identity, load_manifest
@@ -175,6 +197,60 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
 
                 self.assertNotIn(edge_index, [p["index"] for p in result["highs"]])
                 self.assertIs(result["data"], fetched)
+
+
+    def test_auxiliary_double_reversal_uses_exact_host_decision_frame(self):
+        from main import _wedge_auxiliary_reversal_evidence
+
+        top = [
+            (100, 98, 99), (104, 99, 103), (110, 102, 108),
+            (105, 100, 102), (103, 95, 98), (105, 99, 103),
+            (109.8, 102, 107), (106, 98, 101), (103, 94, 94.5),
+        ]
+        for timeframe in ("1", "5"):
+            step = int(timeframe) * 60_000
+            for direction in ("SHORT", "LONG"):
+                with self.subTest(timeframe=timeframe, direction=direction):
+                    values = top if direction == "SHORT" else [
+                        (210 - lo, 210 - hi, 210 - close) for hi, lo, close in top
+                    ]
+                    closed = pd.DataFrame([
+                        {"time": (100 + i) * step, "high": hi, "low": lo,
+                         "open": close, "close": close}
+                        for i, (hi, lo, close) in enumerate(values)
+                    ])
+                    last_open = int(closed.iloc[-1]["time"])
+                    now_ms = last_open + step
+                    host = {"data": closed, "wedge_decision_candles": closed,
+                            "result": {"scanner_source_candle_time_ms": last_open}}
+                    expected = _wedge_auxiliary_reversal_evidence(
+                        "TESTUSDT", timeframe, host, now_ms=now_ms)
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(expected["pattern"],
+                                     "Double Top" if direction == "SHORT" else "Double Bottom")
+                    self.assertEqual(expected["direction"], direction)
+                    self.assertEqual(expected["confirmed_at_ms"], now_ms)
+                    # A fetched later candle cannot replace the host's source,
+                    # even if it has since closed during processing.
+                    later = closed.iloc[[-1]].copy()
+                    later.loc[:, "time"] = now_ms
+                    fetched = pd.concat([closed, later], ignore_index=True)
+                    self.assertEqual(_wedge_auxiliary_reversal_evidence(
+                        "TESTUSDT", timeframe, {**host, "data": fetched},
+                        now_ms=now_ms + step), expected)
+                    # If the neckline crossing is outside the actual host
+                    # decision frame, it is not evidence for that host.
+                    earlier = {**host, "wedge_decision_candles": closed.iloc[:-1],
+                               "result": {"scanner_source_candle_time_ms": last_open - step}}
+                    self.assertIsNone(_wedge_auxiliary_reversal_evidence(
+                        "TESTUSDT", timeframe, earlier, now_ms=now_ms))
+                    for invalid in (
+                        {**host, "wedge_decision_candles": None},
+                        {**host, "result": {}},
+                        {**host, "result": {"scanner_source_candle_time_ms": last_open - step}},
+                    ):
+                        self.assertIsNone(_wedge_auxiliary_reversal_evidence(
+                            "TESTUSDT", timeframe, invalid, now_ms=now_ms))
 
 
 if __name__ == "__main__":

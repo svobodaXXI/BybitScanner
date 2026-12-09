@@ -324,7 +324,7 @@ def test_v3_box_is_one_pattern_and_legacy_box_preserved(tmp_path):
 
 def test_v3_other_shapes_are_archive_only(tmp_path):
     from owner_signal_proposal import record_owner_chart_proposal
-    for index, pattern in enumerate(("Double Top/Bottom", "Head and Shoulders", "G-Shaped")):
+    for index, pattern in enumerate(("Head and Shoulders", "G-Shaped")):
         payload = _owner_chart_payload()
         payload.pop("direction", None)
         payload.update(schema_version=3, pattern=pattern,
@@ -339,6 +339,45 @@ def test_v3_other_shapes_are_archive_only(tmp_path):
         )
         assert saved["candidate_created"] is False
         assert saved["robot_candidate_id"] is None
+
+
+def test_v3_horn_uses_two_rays_without_trading_and_dt_db_is_legacy_only(tmp_path):
+    from owner_signal_proposal import (
+        record_owner_chart_proposal, list_owner_chart_training_examples,
+    )
+    payload = _owner_chart_payload()
+    payload.pop("direction", None)
+    payload.update(
+        schema_version=3, pattern="Broadening", formation_movement="UP",
+        idempotency_key="owner-v3-broadening-000001",
+        proposed_boundaries=[
+            {**line, "id": f"manual_{index + 1}"}
+            for index, line in enumerate(payload["proposed_boundaries"])
+        ],
+    )
+    saved = record_owner_chart_proposal(
+        payload, directory=tmp_path, now_ms=121 * 300_000,
+    )
+    assert saved["submission"]["pattern"] == "Broadening"
+    assert saved["submission"]["formation_movement"] == "UP"
+    assert saved["candidate_created"] is False
+    assert saved["robot_candidate_id"] is None
+    assert len(saved["submission"]["proposed_boundaries"]) == 2
+    assert list_owner_chart_training_examples("Broadening", directory=tmp_path) == [saved]
+    with pytest.raises(OwnerSignalProposalError, match="invalid_owner_chart_geometry"):
+        record_owner_chart_proposal(
+            {**payload, "proposed_boundaries": payload["proposed_boundaries"][:1],
+             "idempotency_key": "owner-v3-broadening-000002"},
+            directory=tmp_path, now_ms=121 * 300_000,
+        )
+    with pytest.raises(OwnerSignalProposalError, match="unsupported_proposed_pattern"):
+        record_owner_chart_proposal(
+            {**payload, "pattern": "Double Top/Bottom",
+             "idempotency_key": "owner-v3-removed-db-000001"},
+            directory=tmp_path, now_ms=121 * 300_000,
+        )
+    # Historical archived auxiliary examples remain discoverable and unchanged.
+    assert list_owner_chart_training_examples("Double Top/Bottom", directory=tmp_path) == []
 
 
 def test_v3_owner_chart_http_accepts_movement_without_trade_side(monkeypatch, tmp_path):
@@ -376,6 +415,95 @@ def test_v3_owner_chart_http_accepts_movement_without_trade_side(monkeypatch, tm
         assert "direction" not in body["proposal"]["submission"]
         assert body["proposal"]["candidate_created"] is False
         assert body["proposal"]["robot_candidate_id"] is None
+    finally:
+        server.shutdown()
+        worker.join(timeout=3)
+        server.server_close()
+
+
+def test_owner_proposal_earlier_anchors_require_verified_prefix(monkeypatch, tmp_path):
+    import copy
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    import retrospective_signal_bars
+    import signal_archive
+    from terminal.runtime.paper_http_server import PaperHttpHandler
+
+    snapshot = source()
+    period = 300_000
+    shift = 100 * period
+    for bar in snapshot["bars"]:
+        bar["open_time_ms"] += shift
+    for boundary in snapshot["boundaries"]:
+        for anchor in boundary["anchors"]:
+            anchor["bar_open_time_ms"] += shift
+    original = copy.deepcopy(snapshot)
+    prefix = [
+        {"open_time_ms": shift - n * period, "open": 100.0,
+         "high": 110.0, "low": 90.0, "close": 100.0}
+        for n in range(10, 0, -1)
+    ]
+    body = proposal(snapshot)
+    for line in body["proposed_boundaries"]:
+        line["anchors"][0]["bar_open_time_ms"] = prefix[0]["open_time_ms"]
+        line["anchors"][1]["bar_open_time_ms"] = shift + period
+        for anchor in line["anchors"]:
+            anchor["price"] = float(anchor["price"])
+    body["context_from_ms"] = prefix[0]["open_time_ms"]
+    body["context_prefix_sha256"] = retrospective_signal_bars.extension_digest(prefix)
+    monkeypatch.setenv("BYBITSCANNER_OWNER_SIGNAL_PROPOSAL_DIR", str(tmp_path))
+    monkeypatch.setattr(signal_archive, "load_frozen_signal_geometry",
+                        lambda signal_id: snapshot if signal_id == snapshot["signal_id"] else None)
+    calls = []
+
+    def fetch(snap, *, from_ms):
+        assert snap == original
+        assert from_ms == prefix[0]["open_time_ms"]
+        calls.append(from_ms)
+        return from_ms, copy.deepcopy(prefix)
+
+    monkeypatch.setattr(retrospective_signal_bars, "fetch_closed_prefix", fetch)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/workspace/owner-signal-proposal"
+
+    def send(payload):
+        req = Request(url, data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen(req, timeout=3) as reply:
+            return json.load(reply)["proposal"]
+
+    try:
+        for invalid, status in (
+            ({**body, "snapshot_revision": "0" * 64}, 409),
+            ({**body, "context_from_ms": "invalid"}, 400),
+        ):
+            with pytest.raises(HTTPError) as exc:
+                send(invalid)
+            assert exc.value.code == status
+        assert calls == []
+        with pytest.raises(HTTPError) as exc:
+            send({**body, "context_prefix_sha256": "0" * 64})
+        assert exc.value.code == 409
+        assert not list(tmp_path.rglob("*.json"))
+        recorded = send(body)
+        assert recorded["candidate_created"] is False
+        assert recorded["robot_candidate_id"] is None
+        assert recorded["preceding_bars"] == prefix
+        assert recorded["submission"]["snapshot_revision"] == source_revision(original)
+        assert recorded["submission"]["proposed_boundaries"] == body["proposed_boundaries"]
+        assert send(body) == recorded
+        assert snapshot == original
+        assert len(list(tmp_path.rglob("*.json"))) == 1
+        invalid = copy.deepcopy(body)
+        invalid["proposed_boundaries"][0]["anchors"][0]["bar_open_time_ms"] -= period
+        with pytest.raises(HTTPError) as exc:
+            send(invalid)
+        assert exc.value.code == 400
     finally:
         server.shutdown()
         worker.join(timeout=3)

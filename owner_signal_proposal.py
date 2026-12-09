@@ -20,7 +20,7 @@ from decimal import Decimal
 from geometry_feedback_store import bars_digest, source_revision
 from signal_archive import archive_dir
 from signal_geometry_snapshot import canonical_bytes, validate_snapshot
-from retrospective_signal_bars import extension_digest, validate_extension, RetrospectiveBarsError
+from retrospective_signal_bars import extension_digest, validate_extension, validate_prefix, RetrospectiveBarsError
 
 PROPOSAL_DIR_ENV = "BYBITSCANNER_OWNER_SIGNAL_PROPOSAL_DIR"
 MAX_REQUEST_BYTES = 32768
@@ -48,9 +48,10 @@ def proposal_directory(directory=None) -> Path:
     return Path(value) if value else archive_dir().parent / "owner_signal_proposals"
 
 
-def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
+def _normalize(payload: dict, snapshot: dict, *, review_bars=None, preceding_bars=None) -> dict:
     context_fields = {"context_as_of_ms", "context_bars_sha256"}
-    if not isinstance(payload, dict) or set(payload) - {"note"} - context_fields != REQUIRED:
+    prefix_fields = {"context_from_ms", "context_prefix_sha256"}
+    if not isinstance(payload, dict) or set(payload) - {"note"} - context_fields - prefix_fields != REQUIRED:
         raise OwnerSignalProposalError("invalid_proposal_fields")
     if payload["schema_version"] != 1:
         raise OwnerSignalProposalError("invalid_proposal_schema")
@@ -79,6 +80,21 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
             raise OwnerSignalProposalConflict("retrospective_context_hash_conflict")
     elif review_bars:
         raise OwnerSignalProposalError("unexpected_retrospective_context")
+    has_prefix = any(field in payload for field in prefix_fields)
+    if has_prefix and not prefix_fields.issubset(payload):
+        raise OwnerSignalProposalError("incomplete_preceding_context")
+    prefix = []
+    if has_prefix:
+        try:
+            prefix = validate_prefix(snapshot, preceding_bars, payload["context_from_ms"])
+        except RetrospectiveBarsError as exc:
+            raise OwnerSignalProposalError(str(exc)) from exc
+        if payload["context_prefix_sha256"] != extension_digest(prefix):
+            raise OwnerSignalProposalConflict("preceding_context_hash_conflict")
+    elif preceding_bars:
+        raise OwnerSignalProposalError("unexpected_preceding_context")
+    if len(prefix) + len(snapshot["bars"]) + len(extension) > 2000:
+        raise OwnerSignalProposalError("retrospective_range_too_large")
     pattern = payload["pattern"]
     if pattern not in PATTERNS:
         raise OwnerSignalProposalError("unsupported_proposed_pattern")
@@ -88,7 +104,7 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
     given = payload["proposed_boundaries"]
     if not isinstance(given, list) or len(given) != 2:
         raise OwnerSignalProposalError("two_complete_rays_required")
-    timestamps = {bar["open_time_ms"] for bar in [*snapshot["bars"], *extension]}
+    timestamps = {bar["open_time_ms"] for bar in [*prefix, *snapshot["bars"], *extension]}
     rays = {}
     for item in given:
         if not isinstance(item, dict) or set(item) != {"id", "type", "anchors"}:
@@ -117,6 +133,8 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
     return {
         **({"context_as_of_ms": payload["context_as_of_ms"],
             "context_bars_sha256": payload["context_bars_sha256"]} if has_context else {}),
+        **({"context_from_ms": payload["context_from_ms"],
+            "context_prefix_sha256": payload["context_prefix_sha256"]} if has_prefix else {}),
         "schema_version": 1,
         "signal_id": signal_id,
         "snapshot_revision": payload["snapshot_revision"],
@@ -128,7 +146,7 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
     }
 
 
-def _assess_geometry(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
+def _assess_geometry(payload: dict, snapshot: dict, *, review_bars=None, preceding_bars=None) -> dict:
     """Conservative Scanner precheck, NOT an executable Robot admission.
 
     Validated user geometry must still originate from a trusted Scanner
@@ -143,7 +161,7 @@ def _assess_geometry(payload: dict, snapshot: dict, *, review_bars=None) -> dict
     if not is_supported_pattern(payload["pattern"]):
         return {"decision": "REJECTED", "reason": "robot_pattern_unsupported"}
 
-    bars = [*snapshot["bars"], *(review_bars or [])]
+    bars = [*(preceding_bars or []), *snapshot["bars"], *(review_bars or [])]
     positions = {bar["open_time_ms"]: index for index, bar in enumerate(bars)}
     upper, lower = find_pivots(pd.DataFrame(bars)[["high", "low"]].copy())
     pivots = {"upper": upper, "lower": lower}
@@ -174,7 +192,7 @@ def _assess_geometry(payload: dict, snapshot: dict, *, review_bars=None) -> dict
 
 
 def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=None, review_bars=None,
-                                 source_kind: str = "SCANNER",
+                                 preceding_bars=None, source_kind: str = "SCANNER",
                                  owner_chart_submission: dict | None = None) -> dict:
     """Durably record a reviewed owner proposal without creating a Robot candidate."""
     try:
@@ -182,7 +200,7 @@ def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=Non
             # Only the separately validated, untrusted owner-chart path can
             # carry a Fibonacci boundary. It must never enter Scanner's
             # trusted two-ray snapshot assessment or Robot admission.
-            if source_kind != "OWNER_CHART_UNVERIFIED" or review_bars is not None:
+            if source_kind != "OWNER_CHART_UNVERIFIED" or review_bars is not None or preceding_bars is not None:
                 raise OwnerSignalProposalError("invalid_owner_chart_authority")
             submission = owner_chart_submission
         else:
@@ -190,7 +208,7 @@ def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=Non
                 snapshot, candidate_id=snapshot["signal_id"],
                 symbol=snapshot["symbol"], timeframe=snapshot["timeframe"],
             )
-            submission = _normalize(payload, snapshot, review_bars=review_bars)
+            submission = _normalize(payload, snapshot, review_bars=review_bars, preceding_bars=preceding_bars)
     except (KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, OwnerSignalProposalError):
             raise
@@ -198,7 +216,7 @@ def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=Non
 
     if source_kind not in {"SCANNER", "OWNER_CHART_UNVERIFIED"}:
         raise OwnerSignalProposalError("unsupported_owner_source_kind")
-    assessment = (_assess_geometry(submission, snapshot, review_bars=review_bars)
+    assessment = (_assess_geometry(submission, snapshot, review_bars=review_bars, preceding_bars=preceding_bars)
                   if source_kind == "SCANNER" else {
                       "decision": "AWAITING_OFFLINE_REPLAY",
                       "reason": "owner_supplied_source_not_scanner_evidence",
@@ -217,6 +235,8 @@ def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=Non
         "submission": submission,
         **({"retrospective_bars": validate_extension(snapshot, review_bars, submission["context_as_of_ms"])}
            if "context_as_of_ms" in submission else {}),
+        **({"preceding_bars": validate_prefix(snapshot, preceding_bars, submission["context_from_ms"])}
+           if "context_from_ms" in submission else {}),
         "assessment": assessment,
         **({"source_kind": source_kind, "owner_source_snapshot": snapshot}
            if source_kind != "SCANNER" else {}),
@@ -248,7 +268,8 @@ def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=Non
                         previous.get("assessment") != assessment or
                         previous.get("source_kind", "SCANNER") != source_kind or
                         (source_kind != "SCANNER" and previous.get("owner_source_snapshot") != snapshot) or
-                        previous.get("retrospective_bars", []) != record.get("retrospective_bars", [])):
+                        previous.get("retrospective_bars", []) != record.get("retrospective_bars", []) or
+                        previous.get("preceding_bars", []) != record.get("preceding_bars", [])):
                     raise ValueError("idempotency_conflict")
             except (OSError, ValueError, AttributeError) as exc:
                 raise OwnerSignalProposalConflict("existing_proposal_conflict") from exc
@@ -260,9 +281,12 @@ def record_owner_signal_proposal(payload: dict, snapshot: dict, *, directory=Non
 
 
 OWNER_CHART_V3_PATTERNS = frozenset({
-    "Wedge", "Ikigai Box", "Triangle", "Double Top/Bottom",
+    "Wedge", "Ikigai Box", "Triangle", "Broadening", "Double Top/Bottom",
     "Head and Shoulders", "G-Shaped",
 })
+# Historical Double Top/Bottom owner examples remain readable by category,
+# but cannot be submitted as new standalone manual examples.
+OWNER_CHART_V3_NEW_PATTERNS = OWNER_CHART_V3_PATTERNS - {"Double Top/Bottom"}
 
 
 def _record_owner_chart_v3(payload: dict, *, directory=None, now_ms: int | None = None) -> dict:
@@ -274,7 +298,7 @@ def _record_owner_chart_v3(payload: dict, *, directory=None, now_ms: int | None 
     if set(payload) - {"note", "wedge_subtype"} != required:
         raise OwnerSignalProposalError("invalid_owner_chart_fields")
     pattern = payload["pattern"]
-    if pattern not in OWNER_CHART_V3_PATTERNS:
+    if pattern not in OWNER_CHART_V3_NEW_PATTERNS:
         raise OwnerSignalProposalError("unsupported_proposed_pattern")
     if payload["formation_movement"] not in ("UP", "DOWN"):
         raise OwnerSignalProposalError("invalid_formation_movement")
@@ -324,7 +348,7 @@ def _record_owner_chart_v3(payload: dict, *, directory=None, now_ms: int | None 
         bars.append({"open_time_ms": at, **values})
     drawings = payload["proposed_boundaries"]
     is_box = pattern == "Ikigai Box"
-    is_two_ray = pattern in ("Wedge", "Triangle")
+    is_two_ray = pattern in ("Wedge", "Triangle", "Broadening")
     if (not isinstance(drawings, list) or not 1 <= len(drawings) <= 8 or
             (is_box and len(drawings) != 1) or
             (is_two_ray and len(drawings) != 2)):

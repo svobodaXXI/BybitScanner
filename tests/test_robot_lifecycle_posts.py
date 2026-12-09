@@ -10,7 +10,7 @@ from robot_lifecycle_posts import (
     collect_new_lifecycle_events, format_lifecycle_caption, load_lifecycle_state,
     mark_notified, save_lifecycle_state,
 )
-from robot_position_view import PositionView
+from robot_position_view import PositionView, format_position_card
 from terminal.domain.models import Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -60,6 +60,17 @@ class LifecycleStateTests(unittest.TestCase):
         self.path.write_text("{broken", encoding="utf-8")
         self.assertEqual(load_lifecycle_state(self.path, INIT_MS + 5).initialized_at_ms, INIT_MS + 5)
 
+    def test_legacy_file_without_watermark_remains_readable(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({
+            "initialized_at_ms": INIT_MS, "opened": [], "closed": ["old"],
+            "retry_after_ms": INIT_MS + 300_000,
+        }), encoding="utf-8")
+        state = load_lifecycle_state(self.path, INIT_MS + 1)
+        self.assertEqual(state.closed, ["old"])
+        self.assertIsNone(state.closed_floor)
+        self.assertEqual(state.retry_after_ms, INIT_MS + 300_000)
+
     def test_mark_notified_keeps_last_200_per_kind(self):
         state = LifecycleState(INIT_MS)
         for index in range(REMEMBERED_TRADE_IDS + 5):
@@ -99,6 +110,101 @@ class CollectLifecycleEventsTests(unittest.TestCase):
         events = collect_new_lifecycle_events(store, LifecycleState(INIT_MS))
         self.assertEqual(_kinds(events), [(EVENT_CLOSED, "t1")])
         self.assertEqual(events[0].exit_reason, "EMERGENCY_CLOSE")
+
+    def test_over_200_delivered_closes_dont_replay_after_restart(self):
+        trades = tuple(_trade(f"t{i:04d}", INIT_MS + i,
+                              INIT_MS + i + 500, exit_reason="EMERGENCY_CLOSE")
+                       for i in range(255))
+        store = _store(*trades)
+        state = LifecycleState(INIT_MS)
+        for event in collect_new_lifecycle_events(store, state):
+            mark_notified(state, event)
+        self.assertEqual(len(state.closed), REMEMBERED_TRADE_IDS)
+        # CollectLifecycleEventsTests has no fixture path; own this file locally.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "lifecycle.json"
+        save_lifecycle_state(self.path, state)
+        restarted = load_lifecycle_state(self.path, INIT_MS + 200000)
+        self.assertEqual(collect_new_lifecycle_events(store, restarted), [])
+        self.assertEqual(restarted.closed_floor, (INIT_MS + 555, "t0055"))
+        save_lifecycle_state(self.path, restarted)
+        self.assertEqual(collect_new_lifecycle_events(
+            store, load_lifecycle_state(self.path, INIT_MS + 300000)), [])
+
+    def test_same_millisecond_closes_use_exact_trade_id_tie_breaker(self):
+        trades = tuple(_trade(f"t{i:04d}", INIT_MS + 1, INIT_MS + 7,
+                              exit_reason="STOP") for i in range(225))
+        state = LifecycleState(INIT_MS)
+        store = _store(*trades)
+        for event in collect_new_lifecycle_events(store, state):
+            mark_notified(state, event)
+        self.assertEqual(collect_new_lifecycle_events(store, state), [])
+        self.assertEqual(state.closed_floor, (INIT_MS + 7, "t0025"))
+
+
+    def test_rotated_legacy_cache_fences_historical_closes_and_keeps_future(self):
+        # Legacy 200-ID bug sends t0..t42 again after sending 243 closes.
+        # The newest 200 entries are therefore NOT ordered by close time:
+        # [t86..t242, t0..t42]. The old min-floor algorithm replays t43..t85.
+        trades = tuple(
+            _trade(f"t{i:04d}", INIT_MS, INIT_MS + 100 + i,
+                   exit_reason="EMERGENCY_CLOSE") for i in range(243))
+        cache = ([f"t{i:04d}" for i in range(86, 243)]
+                 + [f"t{i:04d}" for i in range(43)])
+        self.assertEqual(len(cache), REMEMBERED_TRADE_IDS)
+        store = _store(*trades)
+        state = LifecycleState(INIT_MS, closed=cache)
+        self.assertEqual(collect_new_lifecycle_events(store, state), [])
+        self.assertEqual(state.closed_floor, (INIT_MS + 342, "t0242"))
+
+        # A prior rollout could already have persisted the wrong low floor.
+        state.closed_floor = (INIT_MS + 100, "t0000")
+        self.assertEqual(collect_new_lifecycle_events(store, state), [])
+        self.assertEqual(state.closed_floor, (INIT_MS + 342, "t0242"))
+
+        future = _trade("t0243", INIT_MS, INIT_MS + 343,
+                        exit_reason="TAKE")
+        self.assertEqual(_kinds(collect_new_lifecycle_events(
+            _store(*trades, future), state)), [(EVENT_CLOSED, "t0243")])
+
+    def test_rotated_same_millisecond_cache_suppresses_replay_after_restart(self):
+        trades = tuple(
+            _trade(f"t{i:04d}", INIT_MS, INIT_MS + 500,
+                   exit_reason="STOP") for i in range(243))
+        cache = ([f"t{i:04d}" for i in range(86, 243)]
+                 + [f"t{i:04d}" for i in range(43)])
+        state = LifecycleState(INIT_MS, closed=cache)
+        store = _store(*trades)
+        self.assertEqual(collect_new_lifecycle_events(store, state), [])
+        self.assertEqual(state.closed_floor, (INIT_MS + 500, "t0242"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lifecycle.json"
+            save_lifecycle_state(path, state)
+            restarted = load_lifecycle_state(path, INIT_MS + 1000)
+        self.assertEqual(collect_new_lifecycle_events(store, restarted), [])
+        future = _trade("t0243", INIT_MS, INIT_MS + 500, exit_reason="STOP")
+        self.assertEqual(_kinds(collect_new_lifecycle_events(
+            _store(*trades, future), restarted)), [(EVENT_CLOSED, "t0243")])
+
+    def test_old_late_close_does_not_rewind_watermark(self):
+        trades = [_trade(f"t{i:04d}", INIT_MS + i, INIT_MS + i + 500,
+                         exit_reason="TAKE") for i in range(255)]
+        state = LifecycleState(INIT_MS)
+        for event in collect_new_lifecycle_events(_store(*trades), state):
+            mark_notified(state, event)
+        collect_new_lifecycle_events(_store(*trades), state)
+        floor = state.closed_floor
+        trades.append(_trade("late", INIT_MS, INIT_MS + 1, exit_reason="STOP"))
+        self.assertEqual(collect_new_lifecycle_events(_store(*trades), state), [])
+        self.assertEqual(state.closed_floor, floor)
+
+    def test_missing_retained_trade_id_blocks_unsafe_watermark(self):
+        state = LifecycleState(
+            INIT_MS, closed=[f"t{i:04d}" for i in range(REMEMBERED_TRADE_IDS)])
+        with self.assertRaisesRegex(ValueError, "watermark cannot be verified"):
+            collect_new_lifecycle_events(_store(), state)
 
     def test_restart_skips_sent_and_resends_unsent(self):
         store = _store(_trade("t1", INIT_MS + 1, INIT_MS + 20, exit_reason="STOP"), _trade("t2", INIT_MS + 2))
@@ -165,7 +271,9 @@ class LifecycleCaptionTests(unittest.TestCase):
         )
         opened = LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1)
         self.assertEqual(format_lifecycle_caption(opened, view),
-            "🪞 MIRROR · SAGAUSDT · 5m\nГоризонтальный уровень · смена роли не подтверждена\nПовторный перезаход №1")
+            "🪞 Повторный перезаход №1\nSAGAUSDT · 5m\nГоризонтальный зеркальный уровень\nСмена роли не подтверждена")
+        self.assertEqual(format_lifecycle_caption(opened, replace(view, reentry_attempt_index=None)),
+            "🪞 Сделка открыта\nSAGAUSDT · 5m\nГоризонтальный зеркальный уровень\nСмена роли не подтверждена")
         closed = LifecycleEvent(EVENT_CLOSED, "t1", "SAGAUSDT", 2, "STOP")
         closed_view = replace(
             view, is_open=False, fees_usdt=Decimal("0.0277"),
@@ -178,14 +286,19 @@ class LifecycleCaptionTests(unittest.TestCase):
         closed_caption = format_lifecycle_caption(closed, closed_view)
         self.assertIn("Сделка закрыта · по стопу", closed_caption)
         self.assertIn(
-            "SAGAUSDT · SHORT\nЗеркало\n"
+            "SAGAUSDT · SHORT\nГоризонтальный зеркальный уровень\n"
             "Итог: -0.53 USDT (-20.78%) (комиссия: 0.03 USDT)",
             closed_caption,
         )
         self.assertNotIn("Статус: закрыта", closed_caption)
-        self.assertIn("Горизонтальный уровень", closed_caption)
-        self.assertIn("Зеркальный уровень", format_lifecycle_caption(opened,
+        self.assertIn("Смена роли не подтверждена", closed_caption)
+        self.assertEqual(closed_caption.count("Горизонтальный зеркальный уровень"), 1)
+        self.assertIn("Смена роли подтверждена", format_lifecycle_caption(opened,
             replace(view, mirror_retest_confirmed=True)))
+        self.assertIn("Паттерн: Горизонтальный зеркальный уровень", format_position_card(view))
+        unknown = replace(view, mirror_campaign=False)
+        self.assertIn("Источник не подтверждён", format_lifecycle_caption(opened, unknown))
+        self.assertNotIn("Горизонтальный зеркальный уровень", format_position_card(unknown))
         pattern = replace(view, mirror_level_source="pattern_boundary",
                           mirror_pattern="Rising Wedge", mirror_retest_confirmed=False)
         self.assertIn("Граница паттерна · Rising Wedge", format_lifecycle_caption(opened, pattern))
@@ -317,13 +430,13 @@ class MirrorAttachmentClassificationTests(unittest.TestCase):
             self.assertFalse(not_attached.mirror_campaign)
             self.assertIsNone(not_attached.mirror_level_source)
             self.assertIsNone(not_attached.mirror_boundary)
-            self.assertNotIn("🪞 MIRROR", format_lifecycle_caption(
+            self.assertNotIn("Горизонтальный зеркальный уровень", format_lifecycle_caption(
                 LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1000), not_attached))
             metadata["decision"] = "ATTACHED"
             attached = load_position_view(store, "SAGAUSDT", trade_id="t1", now_ms=2000)
             self.assertTrue(attached.mirror_campaign)
             self.assertEqual(attached.mirror_level_source, "swing_zone")
-            self.assertIn("🪞 MIRROR", format_lifecycle_caption(
+            self.assertIn("Горизонтальный зеркальный уровень", format_lifecycle_caption(
                 LifecycleEvent(EVENT_OPENED, "t1", "SAGAUSDT", 1000), attached))
             metadata.pop("decision")
             absent = load_position_view(store, "SAGAUSDT", trade_id="t1", now_ms=2000)

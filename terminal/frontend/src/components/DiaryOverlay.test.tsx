@@ -1,7 +1,15 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DiaryOverlay, displayTradePnl } from "./DiaryOverlay";
+import { DiaryOverlay, displayTradePnl, detailTimeframeLabel } from "./DiaryOverlay";
+
+it.each([
+  ["1", "1M"], ["5", "5M"], ["15", "15M"],
+  ["60", "1H"], ["240", "4H"], ["D", "1D"],
+  ["M5", "5M"], ["H1", "1H"], ["D1", "1D"],
+])("uses readable timeframe %s as %s in trade detail", (source, expected) => {
+  expect(detailTimeframeLabel(source)).toBe(expected);
+});
 
 const detail = {
   identity: {
@@ -193,6 +201,8 @@ const mirrorResponse = {
       breakout: { direction: "DOWN", campaign_direction: "LONG", open_time_ms: 1792843800000, open: 0.12299, close: 0.12228 },
       breakout_evidence: { kind: "FULL_BODY", body_atr: 2.21 },
       level_label: "Broadening lower",
+      mirror_origin_label: "Граница паттерна · Broadening",
+      mirror_role_label: null,
       level_geometry_text: "наклонная A1 2026-10-24 05:20 UTC 0.12433 → A2 2026-10-24 09:00 UTC 0.1237",
       first_retest_text: "ещё не было (уровень свежий)",
       imbalance_text: "нет (на допуск не влияет)",
@@ -290,10 +300,26 @@ describe("DiaryOverlay", () => {
 
     expect(await screen.findByText("KNCUSDT")).toBeTruthy();
     expect(screen.getByText("КАНДИДАТ")).toBeTruthy();
+    expect(screen.getByText("Граница паттерна · Broadening")).toBeTruthy();
     expect(screen.getByText(/Уровень Broadening lower: наклонная A1/)).toBeTruthy();
     expect(screen.getByText("Ретест: ещё не было (уровень свежий)")).toBeTruthy();
     expect(screen.getByText(/PAPER NOT_AUTHORIZED/)).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith("/api/scanner/mirror-levels");
+  });
+
+  it("renders exact horizontal origin and leaves old payloads unconfirmed, without inferring from aliases", async () => {
+    const base = mirrorResponse.levels[0];
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => ({
+      ok: true, json: async () => ({ ...mirrorResponse, levels: [
+        { ...base, mirror_origin_label: "Горизонтальный зеркальный уровень", mirror_role_label: "Смена роли не подтверждена" },
+        { ...base, level_id: "legacy", mirror_origin_label: undefined, mirror_role_label: undefined },
+      ] }),
+    })));
+    render(<DiaryOverlay accountKey="paper:mirror-origins" initialSection="MIRROR" onClose={() => {}} />);
+    expect(await screen.findByText("Горизонтальный зеркальный уровень")).toBeTruthy();
+    expect(screen.getByText("Смена роли не подтверждена")).toBeTruthy();
+    expect(screen.getByText("Источник не подтверждён")).toBeTruthy();
+    expect(screen.queryByText("Граница паттерна · Broadening")).not.toBeInTheDocument();
   });
 
   it("refetches after active account authority changes", async () => {
@@ -448,7 +474,7 @@ describe("Closed deals / exact episode index", () => {
     expect(loss).toHaveAttribute("aria-pressed", "true");
     expect(orderedSymbols()).toEqual(["ADAUSDT", "BTCUSDT", "XRPUSDT"]);
     expect(screen.getByRole("button", { name: /ADAUSDT/ })).toHaveTextContent("PnL: -12,30 USDT");
-    expect(screen.getByRole("button", { name: /XRPUSDT/ })).toHaveTextContent("PnL: -<0,000001 USDT");
+    expect(screen.getByRole("button", { name: /XRPUSDT/ })).toHaveTextContent("PnL: -<0,01 USDT");
 
     fireEvent.click(long);
     expect(orderedSymbols()).toEqual(["BTCUSDT"]);
@@ -515,17 +541,17 @@ describe("Closed deals / exact episode index", () => {
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
 
     const row = await screen.findByRole("button", { name: /BTCUSDT/ });
-    expect(row).toHaveTextContent("PnL: -0,002614 USDT");
+    expect(row).toHaveTextContent("PnL: -<0,01 USDT");
     expect(screen.getByTitle("-0.0026140884")).toBeInTheDocument();
     const tinyRow = screen.getByRole("button", { name: /XRPUSDT/ });
-    expect(tinyRow).toHaveTextContent("PnL: -<0,000001 USDT");
+    expect(tinyRow).toHaveTextContent("PnL: -<0,01 USDT");
     expect(screen.getByTitle("-0.0000000004")).toBeInTheDocument();
 
     fireEvent.click(row);
-    expect(screen.getByText("-0,002614 USDT")).toHaveAttribute("title", "-0.0026140884");
+    expect(screen.getByText("-<0,01 USDT")).toHaveAttribute("title", "-0.0026140884");
     fireEvent.click(screen.getByRole("button", { name: /К сделкам/ }));
     fireEvent.click(await screen.findByRole("button", { name: /XRPUSDT/ }));
-    expect(screen.getByText("-<0,000001 USDT")).toHaveAttribute("title", "-0.0000000004");
+    expect(screen.getByText("-<0,01 USDT")).toHaveAttribute("title", "-0.0000000004");
   });
 
   it("displays exact robot episode identifiers and keeps shared PnL labelled separately", async () => {
@@ -540,7 +566,7 @@ describe("Closed deals / exact episode index", () => {
     expect(row).toHaveTextContent("-4,80 USDT");
     fireEvent.click(row);
     expect(screen.getByText("robot-episode-42")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("не воспроизведение");
+    expect(screen.getByText(/Это не воспроизведение\./)).toHaveAttribute("role", "status");
     expect(screen.queryByRole("button", { name: /Открыть сделку в Симуляторе/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /К сделкам/ }));
     expect(await screen.findByRole("button", { name: /BTCUSDT/ })).toBeInTheDocument();
@@ -631,50 +657,100 @@ describe("Closed deals / exact episode index", () => {
     }
   });
 
-  it("pairs an existing VPS device slot through a confirmed Windows link only", async () => {
-    const token = "A".repeat(64);
-    const copies = vi.fn().mockResolvedValue(undefined);
-    const linkClicks: string[] = [];
+  it("shows only an expiring owner code, never a reusable token or URI", async () => {
+    const code = "A".repeat(24);
     vi.stubGlobal("navigator", {
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-      clipboard: { writeText: copies },
     });
-    const spy = vi.spyOn(HTMLAnchorElement.prototype, "click")
-      .mockImplementation(function (this: HTMLAnchorElement) {
-        linkClicks.push(this.href);
-      });
-    try {
-      const fetchMock = vi.fn().mockImplementation(async (url: string) => {
-        if (url.endsWith("/simulator-bridge/pair")) return new Response(JSON.stringify({
-          ok: true, device_id: "owner-pc", token,
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith("/simulator-bridge/pair-code"))
+        return new Response(JSON.stringify({
+          ok: true, device_id: "owner-pc", code, expires_in_seconds: 90,
         }), { status: 200 });
+      return new Response(JSON.stringify({
+        ...finrezResponse, closed_episodes: [robotDeal],
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DiaryOverlay accountKey="paper:deals" initialSection="DEALS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /BTCUSDT/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Связать ПК" }));
+    const display = await screen.findByLabelText("Одноразовый код сопряжения");
+    expect(display).toHaveTextContent(code);
+    expect(screen.getByText(/Введите одноразовый код/)).toHaveTextContent("90 секунд");
+    expect(screen.queryByRole("link", { name: "Подтвердить подключение" }))
+      .not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/api/diary/simulator-bridge/pair-code", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: "owner-pc" }),
+    });
+    expect(document.body.innerHTML).not.toContain("bybitscanner-simulator://pair");
+    expect(document.body.innerHTML).not.toContain("A".repeat(64));
+  });
+
+  it.each([
+    [503, "simulator_bridge_disabled", "Мост сопряжения отключён на сервере (HTTP 503)"],
+    [503, "simulator_pairing_device_not_configured", "Это устройство не настроено на сервере (HTTP 503)"],
+    [403, "simulator_bridge_unauthorized", "Сервер отклонил авторизацию или источник Telegram Mini App (HTTP 403)"],
+    [400, "invalid_simulator_bridge_request", "Сервер отклонил формат запроса (HTTP 400)"],
+    [502, "PRIVATE_ERROR_TOKEN", "Сервер отклонил сопряжение (HTTP 502)"],
+  ])("shows only safe in-app pairing error for HTTP %i %s", async (status, error, expected) => {
+    const secret = "SECRET_PAIRING_TOKEN_MUST_NOT_RENDER";
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith("/simulator-bridge/pair-code"))
+        return new Response(JSON.stringify({ ok: false, error, token: secret }), { status });
+      return new Response(JSON.stringify({
+        ...finrezResponse, closed_episodes: [robotDeal],
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DiaryOverlay accountKey="paper:pair-error" initialSection="DEALS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /BTCUSDT/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Связать ПК" }));
+    const notice = await screen.findByText(/Подключение пока недоступно:/);
+    expect(notice).toHaveTextContent(expected);
+    expect(notice).not.toHaveTextContent(secret);
+    expect(notice).not.toHaveTextContent("PRIVATE_ERROR_TOKEN");
+    expect(screen.queryByRole("link", { name: "Подтвердить подключение" }))
+      .not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/api/diary/simulator-bridge/pair-code", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: "owner-pc" }),
+    });
+  });
+
+  it("distinguishes network failure and invalid success without leaking server payloads", async () => {
+    const secret = "SECRET_PAIRING_TOKEN_MUST_NOT_RENDER";
+    const scenarios = [
+      { failure: "Нет ответа сервера (сеть или шлюз)", payload: null },
+      { failure: "Ответ сервера не прошёл проверку (HTTP 200)", payload: { ok: true, device_id: "owner-laptop", token: secret } },
+    ];
+    for (const scenario of scenarios) {
+      vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async (url: string) => {
+        if (url.endsWith("/simulator-bridge/pair-code")) {
+          if (!scenario.payload) throw new TypeError("network " + secret);
+          return new Response(JSON.stringify(scenario.payload), { status: 200 });
+        }
         return new Response(JSON.stringify({
           ...finrezResponse, closed_episodes: [robotDeal],
         }), { status: 200 });
-      });
-      vi.stubGlobal("fetch", fetchMock);
-      render(<DiaryOverlay accountKey="paper:deals" initialSection="DEALS"
+      }));
+      const view = render(<DiaryOverlay accountKey="paper:pair-unknown" initialSection="DEALS"
         statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
       fireEvent.click(await screen.findByRole("button", { name: /BTCUSDT/ }));
       fireEvent.click(screen.getByRole("button", { name: "Связать ПК" }));
-      expect(await screen.findByRole("button", { name: "Подтвердить подключение" }))
-        .toBeInTheDocument();
-      expect(linkClicks).toHaveLength(0); // browser must not auto-open on async request
-      expect(fetchMock).toHaveBeenCalledWith("/api/diary/simulator-bridge/pair", {
-        method: "POST", credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ device_id: "owner-pc" }),
-      });
-      fireEvent.click(screen.getByRole("button", { name: "Подтвердить подключение" }));
-      expect(linkClicks).toEqual([
-        "bybitscanner-simulator://pair?device_id=owner-pc&token=" + token,
-      ]);
-      expect(screen.getByText(/Запрос сопряжения передан Windows/))
-        .toHaveTextContent("Успешное подключение пока не подтверждено.");
-      expect(screen.queryByRole("button", { name: "Подтвердить подключение" }))
+      const notice = await screen.findByText(/Подключение пока недоступно:/);
+      expect(notice).toHaveTextContent(scenario.failure);
+      expect(notice).not.toHaveTextContent(secret);
+      expect(screen.queryByRole("link", { name: "Подтвердить подключение" }))
         .not.toBeInTheDocument();
-    } finally {
-      spy.mockRestore();
+      view.unmount();
     }
   });
 
@@ -800,7 +876,7 @@ describe("Closed deals / exact episode index", () => {
       render(<DiaryOverlay accountKey="paper:export" initialSection="DEALS"
         statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
       fireEvent.click(await screen.findByRole("button", { name: /BTCUSDT/ }));
-      expect(screen.getByRole("status")).toHaveTextContent("только реальные зарегистрированные исполнения");
+      expect(screen.getByText(/только реальные зарегистрированные исполнения/)).toHaveAttribute("role", "status");
       fireEvent.click(screen.getByRole("button", { name: "Скачать JSON исполнений" }));
       await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
         `/api/diary/episode-facts?account_id=paper&owner=ROBOT&trade_episode_id=${episodeId}&source_revision=3`,
@@ -1008,13 +1084,13 @@ describe("Finrez first-screen UI", () => {
     render(<DiaryOverlay accountKey="paper:patterns" initialSection="PATTERNS"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
-    expect(region).toHaveTextContent("Паттерн подтверждён для 4 из 5");
+    expect(region).toHaveTextContent("Подтверждено: 4 из 5");
     expect(region).toHaveTextContent("Робот · сделок: 2 · прибыльных: 1 · убыточных: 1");
-    expect(screen.getByTitle("-1.4012345678 USDT")).toHaveTextContent("-1,4012 USDT");
+    expect(screen.getByTitle("-1.4012345678 USDT")).toHaveTextContent("-1,40 USDT");
     expect(screen.getByTitle("20.2 USDT")).toHaveTextContent("+20,20 USDT");
     const rankedCards = Array.from(region.querySelectorAll(".diary-pattern-card"));
     expect(rankedCards.map((card) => card.querySelector("span[title$='USDT']")?.textContent?.trim()))
-      .toEqual(["+20,20 USDT", "+3,00 USDT", "-1,4012 USDT"]);
+      .toEqual(["+20,20 USDT", "+3,00 USDT", "-1,40 USDT"]);
     const patternDistribution = screen.getByRole("group", { name: "Распределение результатов паттернов" });
     expect(patternDistribution).toHaveTextContent("Прибыльных: 2");
     expect(patternDistribution).toHaveTextContent("Убыточных: 1");
@@ -1025,7 +1101,7 @@ describe("Finrez first-screen UI", () => {
     expect(patternDistribution).toHaveTextContent("Всего: 3");
     fireEvent.click(screen.getByRole("button", { name: "Убыточные паттерны" }));
     expect(region.querySelectorAll(".diary-pattern-card")).toHaveLength(1);
-    expect(region.querySelector(".diary-pattern-card")).toHaveTextContent("-1,4012 USDT");
+    expect(region.querySelector(".diary-pattern-card")).toHaveTextContent("-1,40 USDT");
     fireEvent.click(screen.getByRole("button", { name: "Показать все паттерны" }));
     expect(region.querySelectorAll(".diary-pattern-card")).toHaveLength(3);
     expect(screen.queryByTitle("-999 USDT")).not.toBeInTheDocument();
@@ -1089,7 +1165,7 @@ describe("Finrez first-screen UI", () => {
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
     const cards = () => Array.from(region.querySelectorAll(".diary-pattern-card"));
     expect(cards().map((card) => card.querySelector(".diary-pattern-label strong")?.textContent))
-      .toEqual(["Rising Wedge", "IKIGAI_BOX", "MIRROR", "Triangle Compression",
+      .toEqual(["Rising Wedge", "IKIGAI_BOX", "Источник не подтверждён", "Triangle Compression",
         "L-shape", "Double Top", "Double Bottom", "Falling Wedge"]);
     const bar = screen.getByRole("group", { name: "Распределение результатов паттернов" });
     expect(bar).toHaveTextContent("Прибыльных: 4");
@@ -1107,6 +1183,47 @@ describe("Finrez first-screen UI", () => {
     expect(dealBar).toHaveTextContent("Убыточных: 1");
     expect(screen.getByRole("button", { name: "Убыточные" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("button", { name: /BTCUSDT/ })).toHaveTextContent("Double Bottom");
+  });
+
+  it("splits exact MIRROR origins once, keeps unknown separate, and drills into matching episodes", async () => {
+    const episodes = [
+      ["a", "2", "Горизонтальный зеркальный уровень"],
+      ["b", "-1", "Граница паттерна · Rising Wedge"],
+      ["c", "3", undefined],
+      ["d", "4", "Горизонтальный зеркальный уровень"],
+    ].map(([id, pnl_usdt, label]) => {
+      const eid = "te_" + id!.repeat(24);
+      return {
+        trade_episode_id: eid, symbol: "BTCUSDT", side: "LONG", pnl_usdt,
+        opened_at_ms: 1_793_001_000_000, closed_at_ms: 1_793_002_000_000,
+        execution_count: 2, cohort: "ROBOT", replay_evidence: "EPISODE_INDEX_ONLY",
+        verified_signal: {
+          trade_episode_id: eid, source_revision: 3, candidate_id: "candidate-" + id,
+          pattern: "MIRROR", source_timeframe: "5",
+          provenance: "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+          evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+          status: "PROVEN", mirror_origin_label: label,
+        },
+      };
+    });
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      ...finrezResponse, closed_episodes: episodes,
+      tickers: [{ symbol: "BTCUSDT", pnl_usdt: "8", trade_count: 4 }],
+    }), { status: 200 })));
+    render(<DiaryOverlay accountKey="paper:mirror-origin-groups" initialSection="PATTERNS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
+    expect(region.querySelectorAll(".diary-pattern-card")).toHaveLength(3);
+    expect(region).toHaveTextContent("Подтверждено: 4 из 4");
+    const horizontal = screen.getByRole("button", { name: "Показать все сделки по паттерну Горизонтальный зеркальный уровень" });
+    expect(horizontal).toHaveTextContent("сделок: 2");
+    expect(horizontal).toHaveTextContent("+6,00 USDT");
+    expect(screen.getByRole("button", { name: "Показать все сделки по паттерну Граница паттерна · Rising Wedge" })).toHaveTextContent("-1,00 USDT");
+    expect(screen.getByRole("button", { name: "Показать все сделки по паттерну Источник не подтверждён" })).toHaveTextContent("+3,00 USDT");
+    fireEvent.click(horizontal);
+    expect(await screen.findByRole("combobox", { name: "Выбор паттерна" })).toHaveValue("MIRROR:Горизонтальный зеркальный уровень");
+    expect(screen.getByRole("group", { name: "Распределение результатов сделок" })).toHaveTextContent("Всего: 2");
+    expect(screen.getAllByRole("button", { name: /BTCUSDT/ })).toHaveLength(2);
   });
 
   it("from all-time red patterns opens only the losing episodes of a mixed-result pattern", async () => {
@@ -1184,8 +1301,14 @@ describe("Finrez first-screen UI", () => {
     render(<DiaryOverlay accountKey="paper:unverified-patterns" initialSection="PATTERNS"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
-    expect(region).toHaveTextContent("Паттерн подтверждён для 0 из 1");
-    expect(region).toHaveTextContent("неполное покрытие атрибуции");
+    expect(region).toHaveTextContent("Подтверждено: 0 из 1");
+    const coverage = screen.getByRole("button", { name: "Подтверждено: 0 из 1 сделок" });
+    expect(coverage).toHaveAttribute("aria-expanded", "false");
+    expect(region).not.toHaveTextContent("происхождение части исполнений не подтверждено");
+    fireEvent.click(coverage);
+    expect(region).toHaveTextContent("происхождение части исполнений не подтверждено");
+    fireEvent.click(coverage);
+    expect(region).not.toHaveTextContent("происхождение части исполнений не подтверждено");
     expect(region).toHaveTextContent("Нет сделок с подтверждённым паттерном");
     expect(region).not.toHaveTextContent("0 USDT");
     const emptyPatternBar = screen.getByRole("group", { name: "Распределение результатов паттернов" });
@@ -1196,7 +1319,7 @@ describe("Finrez first-screen UI", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "Поиск по тикеру" }), {
       target: { value: "ETH" },
     });
-    expect(region).toHaveTextContent("Паттерн подтверждён для 0 из 0");
+    expect(region).toHaveTextContent("Подтверждено: 0 из 0");
   });
 
   it("shows the ticker ranking with five periods, reuses the Diary modal and defers other sections", async () => {
@@ -1327,8 +1450,8 @@ describe("Finrez first-screen UI", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<DiaryOverlay accountKey="paper:finrez-filter" initialSection="FINREZ"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
-    expect(await screen.findByText("+7,2012 USDT")).toBeInTheDocument();
-    expect(screen.getByText("-2,5012 USDT")).toBeInTheDocument();
+    expect(await screen.findByText("+7,20 USDT")).toBeInTheDocument();
+    expect(screen.getByText("-2,50 USDT")).toBeInTheDocument();
     expect(screen.queryByText(/2\.5012345678/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Показать сделки по BTCUSDT" }));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
@@ -1446,6 +1569,33 @@ describe("Finrez first-screen UI", () => {
       .toHaveTextContent("Итог+1,00 USDT");
   });
 
+  it("withholds Finrez money when ticker PnL disagrees despite a matching overall net", async () => {
+    // Both sources sum to +1 USDT, but their individual ETH/BTC allocations differ.
+    const episode = (id: string, symbol: string, pnl_usdt: string) => ({
+      trade_episode_id: "te_" + id.repeat(24), symbol, side: "LONG" as const,
+      opened_at_ms: 1_793_001_000_000, closed_at_ms: 1_793_002_000_000,
+      pnl_usdt, execution_count: 2, cohort: "ROBOT" as const,
+      replay_evidence: "EPISODE_INDEX_ONLY" as const,
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      ...finrezResponse,
+      tickers: [
+        { symbol: "ETHUSDT", pnl_usdt: "4", trade_count: 1 },
+        { symbol: "BTCUSDT", pnl_usdt: "-3", trade_count: 1 },
+      ],
+      closed_episodes: [
+        episode("a", "ETHUSDT", "3"),
+        episode("b", "BTCUSDT", "-2"),
+      ],
+    }), { status: 200 })));
+    render(<DiaryOverlay accountKey="paper:finrez-per-symbol-mismatch" initialSection="FINREZ"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    expect(await screen.findByText("Финансовая полоса недоступна")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Финрез: прибыль и убыток в USDT" })).not.toBeInTheDocument();
+    expect(screen.getByText("ETHUSDT")).toBeInTheDocument();
+    expect(screen.getByText("BTCUSDT")).toBeInTheDocument();
+  });
+
   it("withholds an unreconciled Finrez total rather than summing unverified ticker rows", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
       ...finrezResponse,
@@ -1458,7 +1608,7 @@ describe("Finrez first-screen UI", () => {
     }), { status: 200 })));
     render(<DiaryOverlay accountKey="paper:finrez-unreconciled" initialSection="FINREZ"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
-    expect(await screen.findByText(/Суммарный результат недоступен/)).toBeInTheDocument();
+    expect(await screen.findByText(/Финансовая полоса недоступна/)).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Финрез: прибыль и убыток в USDT" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Показать все тикеры" })).not.toBeInTheDocument();
     expect(screen.getByText("ETHUSDT")).toBeInTheDocument();
@@ -1482,11 +1632,11 @@ describe("Finrez first-screen UI", () => {
     render(<DiaryOverlay accountKey="paper:compact" initialSection="FINREZ"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     expect(await screen.findByTitle("GIGADEVICEUSDT")).toHaveTextContent("GIGADEVICEUSDT");
-    expect(screen.getByTitle("4.3583303660000000000004 USDT")).toHaveTextContent("+4,3583 USDT");
-    expect(screen.getByTitle("0.0000000004 USDT")).toHaveTextContent("+<0,000001 USDT");
+    expect(screen.getByTitle("4.3583303660000000000004 USDT")).toHaveTextContent("+4,36 USDT");
+    expect(screen.getByTitle("0.0000000004 USDT")).toHaveTextContent("+<0,01 USDT");
     expect(screen.getByTitle("0 USDT")).toHaveTextContent("0 USDT");
-    expect(screen.getByTitle("-0.0026140884 USDT")).toHaveTextContent("-0,002614 USDT");
-    expect(screen.getByTitle("-1.8162218600000000000000 USDT")).toHaveTextContent("-1,8162 USDT");
+    expect(screen.getByTitle("-0.0026140884 USDT")).toHaveTextContent("-<0,01 USDT");
+    expect(screen.getByTitle("-1.8162218600000000000000 USDT")).toHaveTextContent("-1,82 USDT");
   });
 
   it("never shows foreign-account ranking or silently falls back to manual", async () => {
@@ -1510,7 +1660,7 @@ describe("Finrez first-screen UI", () => {
     expect(await screen.findByRole("region", { name: "Ручные закрытия сделок робота" })).toBeInTheDocument();
     expect(screen.getByText("Робот · ручное вмешательство")).toBeInTheDocument();
     expect(screen.getByText("-4,50 USDT")).toBeInTheDocument();
-    expect(screen.getByText("Нет закрытых сделок этого типа за выбранный период")).toBeInTheDocument();
+    expect(screen.getByText("Сегодня с 00:00 МСК нет подтверждённых закрытых сделок Робота")).toBeInTheDocument();
     expect(screen.getByText(/В PnL полностью роботизированных сделок не включён/)).toBeInTheDocument();
   });
 
@@ -1541,16 +1691,22 @@ describe("Finrez first-screen UI", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<DiaryOverlay accountKey="paper:4" initialSection="FINREZ"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
-    expect(await screen.findByText("Нет закрытых сделок этого типа за выбранный период")).toBeInTheDocument();
+    expect(await screen.findByText("Сегодня с 00:00 МСК нет подтверждённых закрытых сделок Робота")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Всё время" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=ALL"));
-    const coverage = await screen.findByRole("status");
-    expect(coverage).toHaveTextContent("История неполная");
-    expect(coverage).toHaveTextContent("исключено 3 закрытых");
-    expect(coverage).toHaveTextContent("11 исполнений");
-    expect(coverage).toHaveTextContent("не полный результат за период");
+    const coverage = await screen.findByRole("button", { name: "Не все сделки учтены" });
+    expect(coverage).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/Исключено сделок:/)).not.toBeInTheDocument();
+    expect(screen.getByText("Сделки робота")).toBeInTheDocument();
+    fireEvent.click(coverage);
+    const details = screen.getByText(/Исключено сделок:/);
+    expect(details).toHaveTextContent("Исключено сделок: 3");
+    expect(details).toHaveTextContent("11 исполнений");
+    expect(details).toHaveTextContent("только по проверенным сделкам");
+    fireEvent.click(coverage);
+    expect(screen.queryByText(/Исключено сделок:/)).not.toBeInTheDocument();
     expect(screen.getByText(/Нет достоверно атрибутированных закрытых сделок/)).toBeInTheDocument();
-    expect(screen.queryByText("Нет закрытых сделок этого типа за выбранный период")).not.toBeInTheDocument();
+    expect(screen.queryByText("Сегодня с 00:00 МСК нет подтверждённых закрытых сделок Робота")).not.toBeInTheDocument();
   });
 
   it("shows the same shared economic episode in both scopes without claiming either owned it", async () => {
@@ -1567,7 +1723,7 @@ describe("Finrez first-screen UI", () => {
     const section = await screen.findByRole("region", { name: "Совместно управляемые сделки" });
     expect(section).toHaveTextContent("-11,40 USDT");
     expect(section).toHaveTextContent("не складывайте его дважды");
-    expect(screen.getByText("Нет закрытых сделок этого типа за выбранный период")).toBeInTheDocument();
+    expect(screen.getByText("Сегодня с 00:00 МСК нет подтверждённых закрытых сделок Робота")).toBeInTheDocument();
     current.rerender(<DiaryOverlay accountKey="paper:joint-manual" initialSection="FINREZ"
       statisticsScope={{ accountId: "paper", owner: "MANUAL" }} onClose={() => {}} />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
@@ -1640,7 +1796,7 @@ describe("shared statistics trade action standard", () => {
     expect(longRow.querySelector(".diary-trade-heading")).toHaveTextContent("Клин ↘");
     expect(longRow.querySelector(".diary-trade-side.long")).toHaveTextContent("LONG");
     expect(longRow.querySelector(".diary-trade-meta")).toHaveTextContent(/Робот.*→/);
-    expect(longRow).toHaveTextContent("PnL: -0,2727 USDT (-0,63%)");
+    expect(longRow).toHaveTextContent("PnL: -0,27 USDT (-0,63%)");
     expect(longRow).toHaveTextContent("Исполнений: 8");
     expect(longRow).not.toHaveTextContent("Паттерн:");
 
@@ -1648,7 +1804,7 @@ describe("shared statistics trade action standard", () => {
     expect(shortRow).toHaveClass("diary-closed-deal-row", "pnl-positive");
     expect(shortRow.querySelector(".diary-trade-heading")).toHaveTextContent("Клин ↗");
     expect(shortRow.querySelector(".diary-trade-side.short")).toHaveTextContent("SHORT");
-    expect(shortRow).toHaveTextContent("PnL: +1,1684 USDT (+0,62%)");
+    expect(shortRow).toHaveTextContent("PnL: +1,17 USDT (+0,62%)");
   });
 
   it("renders source-verified entry-notional return, not guessed leveraged ROI", async () => {
@@ -1729,7 +1885,7 @@ describe("shared statistics trade action standard", () => {
     expect(await screen.findByText("не установлен")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Подробности сделки" }));
     const section = await screen.findByRole("region", { name: "Связь сделки с паттерном" });
-    await waitFor(() => expect(section).toHaveTextContent("Falling Wedge"));
+    await waitFor(() => expect(section).toHaveTextContent("Нисходящий клин"));
     expect(section).toHaveTextContent("candidate-1");
     expect(section).toHaveTextContent("robot-v2");
     expect(section).toHaveTextContent("не полный журнал решений Робота");
@@ -1807,9 +1963,9 @@ describe("shared statistics trade action standard", () => {
       closed_at_ms: deal.closed_at_ms, pnl_usdt: deal.pnl_usdt,
       replay_evidence: "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
       execution_allocations: [
-        { execution_id: "fill-a", execution_price: "101.259",
+        { execution_id: "fill-a", execution_price: "101.259", order_side: "Buy",
           occurred_at_ms: 1_793_001_010_000 },
-        { execution_id: "fill-b", execution_price: "101.985",
+        { execution_id: "fill-b", execution_price: "101.985", order_side: "Sell",
           occurred_at_ms: 1_793_001_950_000 },
       ],
     };
@@ -1820,10 +1976,12 @@ describe("shared statistics trade action standard", () => {
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     const magnifier = await screen.findByRole("button", { name: "Подробности сделки" });
     fireEvent.click(magnifier);
-    expect(await screen.findByRole("img", {
+    expect(screen.queryByRole("img", {
       name: "Фактические цены исполнений сделки по времени",
-    })).toBeInTheDocument();
-    expect(screen.getByText("График цен исполнений · не свечной график")).toBeInTheDocument();
+    })).not.toBeInTheDocument();
+    expect(screen.queryByText("Цены исполнений")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Показаны только подтверждённые исполнения, без подстановки/))
+      .not.toBeInTheDocument();
     expect(screen.getByText(/Это не воспроизведение/)).toBeInTheDocument();
   });
 
@@ -1924,7 +2082,7 @@ describe("shared statistics trade action standard", () => {
       expect(filmstrip?.querySelectorAll("rect")).toHaveLength(7);
       expect(filmstrip?.querySelectorAll("path")).toHaveLength(1);
     });
-    expect(screen.getByText(/PnL: -1,8162 USDT/)).toHaveAttribute("title", "-1.81622186");
+    expect(screen.getByText(/PnL: -1,82 USDT/)).toHaveAttribute("title", "-1.81622186");
   });
 });
 
@@ -1960,7 +2118,7 @@ describe("Verified Wedge lineage in Statistics", () => {
     render(<DiaryOverlay accountKey="paper:wedge" initialSection="PATTERNS"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
-    expect(region).toHaveTextContent("Паттерн подтверждён для 1 из 1");
+    expect(region).toHaveTextContent("Подтверждено: 1 из 1");
     expect(region).toHaveTextContent("Wedge: 1");
     expect(region).toHaveTextContent("Робот · сделок: 1 · прибыльных: 0 · убыточных: 1");
     expect(screen.getByTitle("-2.5 USDT")).toHaveTextContent("-2,50 USDT");
@@ -1969,8 +2127,50 @@ describe("Verified Wedge lineage in Statistics", () => {
     expect(screen.getByRole("combobox", { name: "Выбор паттерна" })).toHaveValue("Falling Wedge");
     fireEvent.click(screen.getByRole("button", { name: /BTCUSDT/ }));
     expect(screen.getByText("candidate-42")).toBeInTheDocument();
-    expect(screen.getByText(/Не D2, без исходной геометрии/)).toBeInTheDocument();
+    expect(screen.getByText("Нисходящий клин")).toBeInTheDocument();
+    expect(screen.getByText("5M")).toBeInTheDocument();
+    expect(screen.getByText(/Источник: точная цепочка Robot candidate/)).toBeInTheDocument();
     expect(screen.queryByText("Версия стратегии")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["Горизонтальный зеркальный уровень", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Граница паттерна · Rising Wedge", "Наклонная граница", "Наклонная граница"],
+    ["Граница паттерна · L-shape", "Горизонтальная граница", "Горизонтальная граница"],
+    ["Граница паттерна · Rising Wedge", undefined, "Тип не подтверждён"],
+  ] as const)("shows concise MIRROR deal details for %s (%s)", async (origin, boundaryType, expected) => {
+    const example = {
+      ...deal,
+      verified_signal: {
+        ...verified, pattern: "MIRROR",
+        evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+        mirror_origin_label: origin,
+        mirror_role_label: "Смена роли не подтверждена",
+        mirror_boundary_type_label: boundaryType,
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/diary/episode-facts")
+          || url.startsWith("/api/workspace/signal-geometry")) {
+        return new Response("", { status: 404 });
+      }
+      return new Response(JSON.stringify(mockReport([example])), { status: 200 });
+    }));
+    render(<DiaryOverlay accountKey="paper:mirror-detail" initialSection="DEALS"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Подробности сделки" }));
+    const section = await screen.findByRole("region", { name: "Связь сделки с паттерном" });
+    expect(section).toHaveClass("diary-pattern-detail");
+    expect(section.querySelector("dt")?.textContent).toBe("Паттерн");
+    expect(section.querySelector("dd")?.textContent).toBe("Зеркальный уровень");
+    expect(section).toHaveTextContent("Зеркальный уровень");
+    expect(section).toHaveTextContent("Тип паттерна");
+    expect(section).toHaveTextContent(expected);
+    expect(section).toHaveTextContent("5M");
+    expect(section).toHaveTextContent("candidate-42");
+    expect(section).toHaveTextContent("Источник: точная цепочка Robot candidate");
+    expect(section).not.toHaveTextContent("Роль уровня");
+    expect(section).not.toHaveTextContent("Смена роли не подтверждена");
   });
 
   it("accepts exact non-Wedge Robot entry proof without inventing original geometry", async () => {
@@ -1992,7 +2192,7 @@ describe("Verified Wedge lineage in Statistics", () => {
     render(<DiaryOverlay accountKey="paper:nonwedge-source" initialSection="PATTERNS"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
-    expect(region).toHaveTextContent("Паттерн подтверждён для 1 из 1");
+    expect(region).toHaveTextContent("Подтверждено: 1 из 1");
     expect(region).toHaveTextContent("Robot ID: 1");
     fireEvent.click(screen.getByRole("button", { name: "Показать все сделки по паттерну Double Bottom" }));
     expect(await screen.findByRole("combobox", { name: "Выбор паттерна" })).toHaveValue("Double Bottom");
@@ -2000,10 +2200,10 @@ describe("Verified Wedge lineage in Statistics", () => {
     expect(await screen.findByText("candidate-42")).toBeInTheDocument();
     expect(screen.getByText(/точная цепочка Robot candidate/)).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([url]) =>
-      String(url).startsWith("/api/workspace/signal-geometry"))).toBe(false);
+      String(url).startsWith("/api/workspace/signal-geometry"))).toBe(true);
   });
 
-  it("requests an immutable original chart only for exact Robot Wedge lineage", async () => {
+  it("requests an immutable original chart for proven Robot candidate lineage", async () => {
     const fetchMock = vi.fn().mockImplementation(async (url: string) => {
       if (url.startsWith("/api/workspace/signal-geometry")
           || url.startsWith("/api/diary/episode-facts"))
@@ -2016,7 +2216,11 @@ describe("Verified Wedge lineage in Statistics", () => {
     fireEvent.click(await screen.findByRole("button", { name: /BTCUSDT/ }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([url]) =>
       String(url) === "/api/workspace/signal-geometry?signal_id=candidate-42")).toBe(true));
-    expect(screen.getByText("Свечной график · исходный сигнал Робота")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Свечной график сделки" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Рыночный график закрытой сделки" })).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) =>
+      String(url).startsWith("/api/diary/episode-candles?"))).toBe(true));
+    expect(screen.queryByRole("heading", { name: "Свечной график · исходный сигнал Робота" })).not.toBeInTheDocument();
     view.unmount();
 
     fetchMock.mockClear();
@@ -2053,7 +2257,7 @@ describe("Verified Wedge lineage in Statistics", () => {
     render(<DiaryOverlay accountKey="paper:wedge-unproven" initialSection="PATTERNS"
       statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
     const region = await screen.findByRole("region", { name: "Паттерны по подтверждённым сделкам" });
-    expect(region).toHaveTextContent("Паттерн подтверждён для 0 из 7");
+    expect(region).toHaveTextContent("Подтверждено: 0 из 7");
     expect(region).not.toHaveTextContent("-2,50 USDT");
     fireEvent.click(screen.getByRole("button", { name: "Сделки" }));
     expect(await screen.findAllByText("не установлен")).toHaveLength(7);
@@ -2066,7 +2270,7 @@ describe("Verified Wedge lineage in Statistics", () => {
     ), { status: 200 })));
     render(<DiaryOverlay accountKey="paper:manual-wedge" initialSection="PATTERNS"
       statisticsScope={{ accountId: "paper", owner: "MANUAL" }} onClose={() => {}} />);
-    expect(await screen.findByText(/Паттерн подтверждён для 0 из 1/)).toBeInTheDocument();
+    expect(await screen.findByText(/Подтверждено: 0 из 1/)).toBeInTheDocument();
   });
 
   it("keeps an existing exact D2 setup authoritative when Wedge metadata also exists", async () => {
@@ -2091,5 +2295,49 @@ describe("Verified Wedge lineage in Statistics", () => {
     const row = await screen.findByRole("button", { name: /BTCUSDT/ });
     expect(row.querySelector(".diary-deal-pattern")).toHaveTextContent("Triangle Compression");
     expect(row).not.toHaveTextContent("Клин ↘");
+  });
+});
+
+describe("Compact Statistics calendar", () => {
+  it("keeps the applied inclusive range across tabs and rejects inverted draft dates", async () => {
+    const customUrl = "/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=CUSTOM&date_from=2020-01-02&date_to=2020-01-04";
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      const period = params.get("period") ?? "DAY";
+      return new Response(JSON.stringify({
+        ...finrezResponse, period, tickers: [], closed_episodes: [],
+        ...(period === "CUSTOM" ? {
+          date_from: params.get("date_from"), date_to: params.get("date_to"),
+          period_start_ms: Date.parse("2020-01-02T00:00:00+03:00"),
+          period_end_ms: Date.parse("2020-01-05T00:00:00+03:00") - 1,
+        } : {}),
+        attribution_coverage: { status: "PARTIAL", excluded_unattributed_episode_count: 1,
+          excluded_unattributed_execution_count: 1 },
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DiaryOverlay accountKey="paper:calendar" initialSection="FINREZ"
+      statisticsScope={{ accountId: "paper", owner: "ROBOT" }} onClose={() => {}} />);
+    const calendar = screen.getByRole("button", { name: "Выбрать период" });
+    fireEvent.click(calendar);
+    fireEvent.change(screen.getByLabelText("Дата от"), { target: { value: "2020-01-02" } });
+    fireEvent.change(screen.getByLabelText("Дата до"), { target: { value: "2020-01-01" } });
+    expect(screen.getByRole("button", { name: "Применить" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Дата до"), { target: { value: "2020-01-04" } });
+    fireEvent.click(screen.getByRole("button", { name: "Применить" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(customUrl));
+    expect(calendar).toHaveAttribute("aria-pressed", "true");
+    expect(calendar).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Паттерны" }));
+    expect(await screen.findByRole("button", { name: "Подтверждено: 0 из 0 сделок" })).toBeInTheDocument();
+    expect(screen.queryByText(/Кнопка списка открывает/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Сделки" }));
+    const warning = await screen.findByRole("button", { name: "Не все сделки учтены" });
+    expect(warning).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/Киноплёнка передаёт/)).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => url === customUrl)).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: "Месяц" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=MONTH"));
+    expect(calendar).toHaveAttribute("aria-pressed", "false");
   });
 });

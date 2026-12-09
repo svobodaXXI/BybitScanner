@@ -7,6 +7,7 @@ This service never imports Robot, PAPER, admission, STOP/TAKE or private API.
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,9 +18,11 @@ from pathlib import Path
 import re
 from secrets import token_hex
 import threading
+import subprocess
 import sys
 from typing import Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import webbrowser
 
@@ -46,12 +49,25 @@ MAX_RESPONSE_BYTES = 2_000_000
 # browser nor HTTP input may supply arbitrary filesystem paths.
 SIM_DATA = HERE / "simulator-v2-data"
 # Local owner-imported facts; never shared with VPS or trading runtime.
-PAPER_EPISODES = HERE / "paper-episode-facts"
+from research.local_replay_viewer.paper_episode_local_store import release_archive_root
+PAPER_EPISODES = release_archive_root(HERE)
 SIM_LOCK = threading.Lock()
 UPDATE_LOCK = threading.Lock()
 UPDATE_STATE = {"status": "idle", "detail": ""}
 MAX_SIM_REQUEST_BYTES = 4_096
 MAX_SIM_CONFIG_BYTES = 12_000
+
+
+def installed_desktop_sha(release_root: Path) -> str | None:
+    """Local immutable package identity only; never consult a remote release."""
+    marker = release_root / "desktop-build-sha.txt"
+    try:
+        if not marker.is_file() or marker.is_symlink() or marker.stat().st_size > 64:
+            return None
+        sha = marker.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
 
 def local_simulation_status() -> dict[str, object]:
@@ -204,6 +220,64 @@ def run_local_simulation(
 
 
 
+def _windows_public_kline_response(url: str) -> bytes:
+    """One bounded Windows HTTPS GET, restricted to the public Bybit kline API."""
+    parts = urlsplit(url)
+    if (parts.scheme, parts.netloc, parts.path, parts.fragment) != (
+            "https", "api.bybit.com", "/v5/market/kline", ""):
+        raise ValueError("untrusted public market URL")
+    params = parse_qs(parts.query, strict_parsing=True)
+    if (set(params) != {"category", "symbol", "interval", "limit", "end"}
+            or any(len(values) != 1 for values in params.values())
+            or params["category"] != ["linear"] or params["interval"] != ["5"]
+            or not SYMBOL_RE.fullmatch(params["symbol"][0])
+            or not re.fullmatch(r"[0-9]{1,4}", params["limit"][0])
+            or not 1 <= int(params["limit"][0]) <= 1000
+            or not re.fullmatch(r"[0-9]{1,16}", params["end"][0])):
+        raise ValueError("invalid public market URL")
+    # Pass the validated URL as data, not executable shell text. No credentials,
+    # redirects, certificate overrides or exchange writes. Bound body and time.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$request = [Net.HttpWebRequest]::Create($env:BS_PUBLIC_KLINE_URL)
+$request.Method = 'GET'
+$request.AllowAutoRedirect = $false
+$request.Timeout = 30000
+$request.ReadWriteTimeout = 30000
+$request.Accept = 'application/json'
+$request.UserAgent = 'BybitScanner-Local-Research-Replay/1.0'
+$response = $request.GetResponse()
+try {
+    if ([int]$response.StatusCode -ne 200) { throw 'public_market_http_rejected' }
+    $stream = $response.GetResponseStream()
+    $buffer = New-Object byte[] 65536
+    $body = New-Object IO.MemoryStream
+    try {
+        while (($n = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            if ($body.Length + $n -gt 2000000) { throw 'public_market_response_too_large' }
+            $body.Write($buffer, 0, $n)
+        }
+        [Console]::Write([Convert]::ToBase64String($body.ToArray()))
+    } finally {
+        $body.Dispose()
+        $stream.Dispose()
+    }
+} finally { $response.Dispose() }
+"""
+    env = os.environ.copy()
+    env["BS_PUBLIC_KLINE_URL"] = url
+    shell = Path(env["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        env=env, capture_output=True, check=True, timeout=40,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if len(result.stdout) > ((MAX_RESPONSE_BYTES + 2) // 3) * 4:
+        raise ValueError("unexpectedly large public market response")
+    return base64.b64decode(result.stdout, validate=True)
+
+
 def fetch_public_klines(symbol: str, interval: str, limit: int, *, end_ms: int):
     """Public read-only exchange adapter; deliberately no signed/private APIs."""
     if not SYMBOL_RE.fullmatch(symbol) or interval != "5":
@@ -219,8 +293,18 @@ def fetch_public_klines(symbol: str, interval: str, limit: int, *, end_ms: int):
         headers={"User-Agent": "BybitScanner-Local-Research-Replay/1.0", "Accept": "application/json"},
         method="GET",
     )
-    with urlopen(request, timeout=12) as response:
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    try:
+        with urlopen(request, timeout=12) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except (TimeoutError, ConnectionError, URLError) as exc:
+        # On the owner's Windows host urllib stalled while the same public
+        # endpoint returned valid data via PowerShell. Retry transport errors
+        # once through Windows HTTPS; never retry HTTP/TLS rejection.
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        if (os.name != "nt" or isinstance(exc, HTTPError)
+                or not isinstance(reason, (TimeoutError, ConnectionError))):
+            raise
+        raw = _windows_public_kline_response(request.full_url)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ValueError("unexpectedly large public market response")
     payload = json.loads(raw)
@@ -357,8 +441,10 @@ def ready_public_market_snapshot(
 
 
 def handler_factory(static_dir: Path = STATIC_DIR,
-                    history_loader: Callable[..., object] = load_public_history):
+                    history_loader: Callable[..., object] = load_public_history,
+                    *, release_root: Path = HERE):
     resolved_dir = static_dir.resolve()
+    desktop_sha = installed_desktop_sha(release_root)
 
     class LocalReplayHandler(BaseHTTPRequestHandler):
         server_version = "MachineTimeLocal/1.0"
@@ -392,8 +478,19 @@ def handler_factory(static_dir: Path = STATIC_DIR,
                 self._error(403, "Local viewer only")
                 return
             url = urlsplit(self.path)
+            if url.path == "/local-replay/desktop-version":
+                if (url.query or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                        or self.headers.get("Origin") not in (
+                            None, "", f"http://127.0.0.1:{self.server.server_address[1]}",
+                            f"http://localhost:{self.server.server_address[1]}",
+                        )):
+                    self._error(403, "Same-origin desktop identity only")
+                    return
+                self._send(200, json.dumps({"sha": desktop_sha}).encode("ascii"),
+                           "application/json; charset=utf-8")
+                return
             if url.path == "/local-replay/paper-episode":
-                from research.local_replay_viewer.paper_episode_local_store import load_episode
+                from research.local_replay_viewer.paper_episode_local_store import recover_release_episode
                 if (self.headers.get("Sec-Fetch-Site") == "cross-site"
                     or self.headers.get("Origin") not in (
                         None, "", f"http://127.0.0.1:{self.server.server_address[1]}",
@@ -405,7 +502,7 @@ def handler_factory(static_dir: Path = STATIC_DIR,
                     params = parse_qs(url.query, strict_parsing=True)
                     if set(params) != {"trade_episode_id"} or len(params["trade_episode_id"]) != 1:
                         raise ValueError("invalid_episode_lookup")
-                    raw = load_episode(PAPER_EPISODES, params["trade_episode_id"][0])
+                    raw = recover_release_episode(HERE, params["trade_episode_id"][0])
                 except (ValueError, OSError):
                     self._error(422, "Invalid local episode evidence")
                     return
@@ -581,6 +678,46 @@ def handler_factory(static_dir: Path = STATIC_DIR,
                 self._error(403, "Local Wedge SIMULATION only")
                 return
             path = urlsplit(self.path).path
+            if path == "/local-replay/pair-claim":
+                # The local browser submits only an expiring owner-issued code.
+                # The device secret never reaches JavaScript or an HTTP response.
+                from research.local_replay_viewer.launch_bridge_agent import (
+                    AgentConfigError, claim_one_time_pairing_code,
+                )
+                from urllib.error import HTTPError, URLError
+                origin = self.headers.get("Origin")
+                allowed = (f"http://127.0.0.1:{self.server.server_address[1]}",
+                           f"http://localhost:{self.server.server_address[1]}")
+                if (urlsplit(self.path).query or origin not in allowed
+                        or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                        or self.headers.get("X-Local-Pair-Code") != "explicit-click"
+                        or self.headers.get("Content-Type") != "application/json"):
+                    self._error(403, "Explicit same-origin pairing only")
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 2 <= size <= 110:
+                        raise ValueError("invalid_pair_code_size")
+                    payload = json.loads(self.rfile.read(size).decode("utf-8"))
+                    if (not isinstance(payload, dict)
+                            or set(payload) != {"device_id", "code"}
+                            or payload["device_id"] not in {"owner-pc", "owner-laptop"}
+                            or not isinstance(payload["code"], str)
+                            or not re.fullmatch(r"[A-Z2-7]{24}\Z", payload["code"])):
+                        raise ValueError("invalid_pair_code_request")
+                except (ValueError, UnicodeError, TypeError):
+                    self._error(422, "Invalid one-time pairing code")
+                    return
+                try:
+                    claim_one_time_pairing_code(
+                        payload["device_id"], payload["code"])
+                except (AgentConfigError, HTTPError, URLError, OSError,
+                        ValueError):
+                    self._error(409, "Pairing not confirmed; generate a new code")
+                    return
+                self._send(200, b'{"configuration_saved":true}',
+                           "application/json; charset=utf-8")
+                return
             if path == "/local-replay/desktop-update":
                 origin = self.headers.get("Origin")
                 allowed = (f"http://127.0.0.1:{self.server.server_address[1]}",

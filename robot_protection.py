@@ -367,6 +367,365 @@ def plan_wedge_partial_at_two_r(
     return proposed if Decimal(0) < proposed < remaining_quantity else None
 
 
+
+@dataclass(frozen=True, slots=True)
+class WedgeImpulseFadeResearch:
+    """Non-executable, pattern-bound candidate for dynamic partial profit."""
+
+    candidate_id: str
+    source_revision: int
+    symbol: str
+    direction: str
+    observed_at_ms: int
+    source_sha256: str
+    partial_quantity: Decimal
+    quote_price: Decimal
+    estimated_partial_net_usdt: Decimal
+    reason: str = "DIRECTIONAL_PRICE_IMPACT_FADING"
+
+    @property
+    def trading_authorized(self) -> bool:
+        return False
+
+
+def observe_wedge_impulse_fade_partial(
+    record, receipt, *,
+    first_entry_fill_ms: int,
+    average_entry: Decimal,
+    original_quantity: Decimal,
+    remaining_quantity: Decimal,
+    quantity_step: Decimal,
+    total_entry_fees: Decimal,
+    exit_fee_rate: Decimal,
+    executable_price: Decimal,
+    active_stop: Decimal,
+    active_take: Decimal,
+    observed_at_ms: int,
+    adverse_slippage_bps: Decimal,
+) -> WedgeImpulseFadeResearch | None:
+    """Research a fade-triggered first partial, NOT a close or STOP amendment.
+
+    The two certified M1 flow windows must be wholly AFTER the first fill.
+    No fixed percentage threshold triggers exit: only declining impact from
+    continued same-direction takers plus executable after-cost positive PnL.
+    A 25%-maximum FIRST partial reuses the present Wedge BE execution cap.
+    The serialized owner still must attest current trade/position, full
+    actual fill lineage and active STOP/TAKE before any action.
+    """
+    from robot_entry_flow_evidence import CandidateBoundFlowEvidence, FlowTransition
+
+    try:
+        if (record.status != "OPEN"
+                or record.signal_snapshot.get("pattern")
+                   not in ("Falling Wedge", "Rising Wedge")
+                or not isinstance(record.robot_state, Mapping)):
+            return None
+        direction = record.robot_state.get("direction")
+        pattern = record.signal_snapshot.get("pattern")
+        if direction != ("LONG" if pattern == "Falling Wedge" else "SHORT"):
+            return None
+        candidate_id, revision, symbol = (
+            record.candidate_id, record.state_revision, record.symbol.value
+        )
+        if (not isinstance(candidate_id, str) or not candidate_id
+                or type(revision) is not int or revision < 0
+                or not isinstance(symbol, str) or not symbol.endswith("USDT")):
+            return None
+        if (not isinstance(receipt, CandidateBoundFlowEvidence)
+                or receipt.candidate_id != candidate_id
+                or receipt.symbol != symbol or receipt.direction != direction
+                or receipt.state_revision != revision
+                or receipt.source_kind != "BYBIT_TRIPLE_CLOSED_M1_CERTIFIED"
+                or receipt.source_complete is not True
+                or receipt.receipt_cutoff_proven is not True
+                or receipt.transport_generation_proven is not True
+                or not isinstance(receipt.transition, FlowTransition)
+                or type(receipt.closed_at_ms) is not int
+                or receipt.closed_at_ms % 60_000
+                or type(receipt.decision_ms) is not int
+                or receipt.transition.known_at_ms != receipt.decision_ms
+                or type(first_entry_fill_ms) is not int
+                or first_entry_fill_ms < 0
+                or receipt.closed_at_ms - 120_000 <= first_entry_fill_ms
+                or type(observed_at_ms) is not int
+                or not receipt.closed_at_ms <= receipt.decision_ms <= observed_at_ms
+                or observed_at_ms - receipt.closed_at_ms > 120_000):
+            return None
+        digest = receipt.print_facts_sha256
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest.lower())):
+            return None
+        amounts = (
+            average_entry, original_quantity, remaining_quantity,
+            quantity_step, total_entry_fees, exit_fee_rate,
+            executable_price, active_stop, active_take, adverse_slippage_bps,
+        )
+        if any(not isinstance(x, Decimal) or not x.is_finite() for x in amounts):
+            return None
+        if (average_entry <= 0 or original_quantity <= 0
+                or remaining_quantity != original_quantity
+                or quantity_step <= 0 or total_entry_fees < 0
+                or not 0 <= exit_fee_rate < 1 or executable_price <= 0
+                or active_stop <= 0 or active_take <= 0
+                or adverse_slippage_bps < 0):
+            return None
+        if direction == "LONG" and not (
+                active_stop < average_entry < executable_price < active_take):
+            return None
+        if direction == "SHORT" and not (
+                active_take < executable_price < average_entry < active_stop):
+            return None
+        transition = receipt.transition
+        # "Impact fading" requires actual taker activity in both windows;
+        # it is not interchangeable with presumed stops or a static book wall.
+        fading = (
+            transition.buy_impact_fading and not transition.buy_wave_accelerating
+            if direction == "LONG"
+            else transition.sell_impact_fading and not transition.sell_wave_accelerating
+        )
+        if not fading:
+            return None
+        partial = (
+            original_quantity * Decimal("0.25") / quantity_step
+        ).to_integral_value(rounding=ROUND_FLOOR) * quantity_step
+        if not Decimal(0) < partial < remaining_quantity:
+            return None
+        sign = Decimal(1) if direction == "LONG" else Decimal(-1)
+        gross = sign * (executable_price - average_entry) * partial
+        allocated_entry_fee = total_entry_fees * partial / original_quantity
+        projected_exit_fee = executable_price * partial * exit_fee_rate
+        adverse_slippage = (
+            executable_price * partial * adverse_slippage_bps / Decimal(10_000)
+        )
+        net = gross - allocated_entry_fee - projected_exit_fee - adverse_slippage
+        if net <= 0:
+            return None
+        return WedgeImpulseFadeResearch(
+            candidate_id, revision, symbol, direction, observed_at_ms,
+            digest, partial, executable_price, net,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class WedgeCatapultObservation:
+    """An exact candidate-bound decision, not authority to submit a close."""
+
+    candidate_id: str
+    state_revision: int
+    closed_at_ms: int
+    book_received_at_ms: int
+    source_sha256: str
+    full_quantity: Decimal
+    executable_vwap: Decimal
+    projected_net_usdt: Decimal
+    projected_remaining_net_usdt: Decimal | None = None
+    projected_stop_net_usdt: Decimal | None = None
+
+
+def observe_wedge_catapult(
+    record, receipt, candle, book, *,
+    first_entry_fill_ms: int,
+    average_entry: Decimal,
+    original_quantity: Decimal,
+    remaining_quantity: Decimal,
+    total_entry_fees: Decimal,
+    exit_fee_rate: Decimal,
+    active_stop: Decimal,
+    active_take: Decimal,
+    observed_at_ms: int,
+    max_book_age_ms: int,
+    _partial: AttestedPartialEconomics | None = None,
+) -> WedgeCatapultObservation | None:
+    """Prove the narrow full-exit criterion; remainder uses the same causal gates.
+
+    The default unsplit policy is unchanged. The separate remainder wrapper
+    supplies actual owned partial economics, not arbitrary caller estimates.
+
+    Caller must independently attest ownership, actual entry fills, protection,
+    current position/version and absence of competing intents. No IO or orders.
+    The same immutable book is required for subsequent owner dispatch.
+    """
+    from robot_entry_flow_evidence import CandidateBoundFlowEvidence, FlowTransition
+    from robot_state_machine import boundary_price
+    from scanner_geometry_cursor import project_latest_geometry_index, ScannerGeometryCursorError
+    from terminal.domain.models import Quantity
+    from terminal.market_data.models import BookHealth
+    from terminal.paper.matching import (
+        PaperBookUnavailable, PaperInsufficientLiquidity, match_market_order,
+    )
+
+    try:
+        snapshot, state = record.signal_snapshot, record.robot_state
+        pattern = snapshot.get("pattern")
+        direction = state.get("direction")
+        if (record.status != "OPEN" or record.trading_account_id.value != "paper"
+                or pattern not in ("Falling Wedge", "Rising Wedge")
+                or direction != ("LONG" if pattern == "Falling Wedge" else "SHORT")
+                or not record.candidate_id or type(record.state_revision) is not int
+                or record.state_revision < 0):
+            return None
+        if (not isinstance(receipt, CandidateBoundFlowEvidence)
+                or receipt.candidate_id != record.candidate_id
+                or receipt.state_revision != record.state_revision
+                or receipt.symbol != record.symbol.value or receipt.direction != direction
+                or receipt.source_kind != "BYBIT_TRIPLE_CLOSED_M1_CERTIFIED"
+                or receipt.source_complete is not True
+                or receipt.receipt_cutoff_proven is not True
+                or receipt.transport_generation_proven is not True
+                or not isinstance(receipt.transition, FlowTransition)
+                or type(receipt.closed_at_ms) is not int or receipt.closed_at_ms % 60_000
+                or type(receipt.decision_ms) is not int
+                or receipt.transition.known_at_ms != receipt.decision_ms
+                or type(first_entry_fill_ms) is not int or first_entry_fill_ms < 0
+                or receipt.closed_at_ms - 120_000 <= first_entry_fill_ms
+                or type(observed_at_ms) is not int
+                or not receipt.closed_at_ms <= receipt.decision_ms <= observed_at_ms
+                # A newer completed minute invalidates the earlier certificate.
+                or receipt.closed_at_ms != observed_at_ms // 60_000 * 60_000):
+            return None
+        digest = receipt.print_facts_sha256
+        if (not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest.lower())):
+            return None
+        if not (receipt.transition.sell_wave_accelerating is True if direction == "LONG"
+                else receipt.transition.buy_wave_accelerating is True):
+            return None
+        # The closed candle must be exactly the last certified M1 interval.
+        opened = candle.get("time_ms")
+        if type(opened) is not int or opened != receipt.closed_at_ms - 60_000:
+            return None
+        high, low = Decimal(str(candle["high"])), Decimal(str(candle["low"]))
+        if not (high.is_finite() and low.is_finite() and high >= low > 0):
+            return None
+
+        # Do not silently use native M5 slopes in the Robot M1 coordinate.
+        source_tf = str(snapshot.get("scanner_source_timeframe", "1"))
+        geometry = snapshot.get("robot_geometry")
+        if geometry is None:
+            if source_tf != "1":
+                return None
+            geometry = snapshot.get("geometry")
+        elif (geometry.get("robot_coordinate_timeframe") != "1"
+                or str(geometry.get("scanner_source_timeframe")) != source_tf):
+            return None
+        apex = geometry["apex"]
+        apex_index = Decimal(str(apex["index"]))
+        if apex.get("valid_intersection") is not True or not apex_index.is_finite():
+            return None
+        side = "upper" if direction == "LONG" else "lower"
+        index = project_latest_geometry_index(snapshot, latest_closed_candle_time_ms=opened)
+        if geometry["current_index"] != snapshot["scanner_geometry_cursor"]["geometry_index"]:
+            return None
+        def price_at(i):
+            return Decimal(str(boundary_price(snapshot, side=side, geometry_index=i)))
+        start, end = price_at(index), price_at(index + 1)
+        if not (start.is_finite() and end.is_finite() and min(start, end) > 0
+                and index + 1 < apex_index):
+            return None
+        if not (high < min(start, end) if direction == "LONG" else low > max(start, end)):
+            return None
+
+        amounts = (average_entry, original_quantity, remaining_quantity,
+                   total_entry_fees, exit_fee_rate, active_stop, active_take)
+        if (any(not isinstance(x, Decimal) or not x.is_finite() for x in amounts)
+                or average_entry <= 0 or original_quantity <= 0
+                or total_entry_fees < 0 or not 0 <= exit_fee_rate < 1):
+            return None
+        if _partial is None:
+            if (remaining_quantity != original_quantity
+                    or not (0 < active_stop < average_entry < active_take if direction == "LONG"
+                            else 0 < active_take < average_entry < active_stop)):
+                return None
+        elif (not isinstance(_partial, AttestedPartialEconomics)
+                or any(not isinstance(x, Decimal) or not x.is_finite() for x in (
+                    _partial.average_entry, _partial.original_quantity,
+                    _partial.closed_quantity, _partial.remaining_quantity,
+                    _partial.realized_gross_pnl, _partial.total_entry_fees,
+                    _partial.realized_exit_fees))
+                or _partial.average_entry != average_entry
+                or _partial.original_quantity != original_quantity
+                or _partial.remaining_quantity != remaining_quantity
+                or not 0 < _partial.closed_quantity < original_quantity
+                or _partial.closed_quantity + remaining_quantity != original_quantity
+                or _partial.total_entry_fees != total_entry_fees
+                or _partial.realized_exit_fees < 0
+                or type(_partial.latest_partial_fill_ms) is not int
+                or not first_entry_fill_ms < _partial.latest_partial_fill_ms < receipt.closed_at_ms - 120_000
+                or not (0 < active_stop < active_take if direction == "LONG"
+                        else 0 < active_take < active_stop)):
+            return None
+        if (book.symbol != record.symbol or book.health is not BookHealth.READY
+                or type(max_book_age_ms) is not int or max_book_age_ms < 0
+                or type(book.received_at_ms) is not int
+                or not receipt.decision_ms <= book.received_at_ms <= observed_at_ms
+                or observed_at_ms - book.received_at_ms > max_book_age_ms
+                or any(type(value) is not int or value < 0 for value in (
+                    book.source_generation, book.source_sequence, book.source_update_id))
+                or not book.bids or not book.asks):
+            return None
+        bid, ask = book.bids[0].price.value, book.asks[0].price.value
+        if not 0 < bid < ask:
+            return None
+        quote = bid if direction == "LONG" else ask
+        # Evaluate the same frozen line at the actual book receipt time.
+        book_open = book.received_at_ms // 60_000 * 60_000
+        book_index = project_latest_geometry_index(snapshot, latest_closed_candle_time_ms=book_open)
+        elapsed = Decimal(book.received_at_ms - book_open) / Decimal(60_000)
+        # Both the book and the owner decision must precede the frozen apex.
+        # The latest-minute guard above ensures they share this M1 index.
+        if (Decimal(book_index) + elapsed >= apex_index
+                or (apex_index - Decimal(book_index)) * Decimal(60_000)
+                   <= observed_at_ms - book_open):
+            return None
+        a, b = price_at(book_index), price_at(book_index + 1)
+        boundary = a + (b - a) * elapsed
+        if not boundary.is_finite() or boundary <= 0:
+            return None
+        if not (active_stop < quote < min(boundary, active_take) if direction == "LONG"
+                else max(boundary, active_take) < quote < active_stop):
+            return None
+        match = match_market_order(
+            book, side=OrderSide.SELL if direction == "LONG" else OrderSide.BUY,
+            quantity=Quantity(remaining_quantity),
+        )
+        vwap = match.vwap.value
+        if not (active_stop < vwap < active_take if direction == "LONG"
+                else active_take < vwap < active_stop):
+            return None
+        sign = Decimal(1) if direction == "LONG" else Decimal(-1)
+        gross = sign * (vwap - average_entry) * remaining_quantity
+        exit_fee = vwap * remaining_quantity * exit_fee_rate
+        net = gross - total_entry_fees - exit_fee
+        if _partial is None:
+            if net > 0:
+                return None
+            return WedgeCatapultObservation(
+                record.candidate_id, record.state_revision, receipt.closed_at_ms,
+                book.received_at_ms, digest, original_quantity, vwap, net,
+            )
+        # Whole-lot net includes the earlier realized partial exactly once.
+        # The remaining-leg view allocates entry fees pro rata for display.
+        net += _partial.realized_gross_pnl - _partial.realized_exit_fees
+        remainder_net = gross - exit_fee - total_entry_fees * remaining_quantity / original_quantity
+        stop_net = (
+            _partial.realized_gross_pnl - _partial.realized_exit_fees - total_entry_fees
+            + sign * (active_stop - average_entry) * remaining_quantity
+            - active_stop * remaining_quantity * exit_fee_rate
+        )
+        if net <= stop_net:
+            return None
+        return WedgeCatapultObservation(
+            record.candidate_id, record.state_revision, receipt.closed_at_ms,
+            book.received_at_ms, digest, remaining_quantity, vwap, net,
+            remainder_net, stop_net,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
+            ScannerGeometryCursorError, PaperBookUnavailable, PaperInsufficientLiquidity):
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class AttestedPartialEconomics:
     """Fill arithmetic only; an owner must independently attest order ownership."""
@@ -380,6 +739,18 @@ class AttestedPartialEconomics:
     realized_exit_fees: Decimal
     first_entry_ms: int
     latest_partial_fill_ms: int
+
+
+def observe_wedge_remainder_catapult(record, receipt, candle, book, *,
+                                      partial: AttestedPartialEconomics, **facts):
+    """Research/owner observation of a settled Wedge remainder, no mutation.
+
+    The owner must independently prove exact current quantity, partial fills,
+    durable confirmed STOP, ownership and absence of competing work.
+    """
+    if not isinstance(partial, AttestedPartialEconomics):
+        return None
+    return observe_wedge_catapult(record, receipt, candle, book, _partial=partial, **facts)
 
 
 def summarize_attested_robot_partial(
@@ -782,6 +1153,124 @@ def post_fill_net_rr(
     return reward / risk
 
 
+@dataclass(frozen=True)
+class TriangleProtectionPreview:
+    """Price/cost estimate only; contains no execution request or authority."""
+
+    stop_price: Decimal
+    take_price: Decimal
+    net_rr: Decimal
+    min_net_rr: Decimal
+
+
+def triangle_latest_opposite_extreme(
+    signal_snapshot: Mapping[str, Any], direction: str,
+) -> Decimal:
+    """Last counted opposite-side native M5 touch, not a refit or a raw wick.
+
+    The frozen Scanner snapshot is the only source. Missing, future or
+    ambiguous counted touch provenance rejects the preview; an earlier
+    more distant extreme must not silently replace the latest confirmed one.
+    """
+    from robot_state_machine import TRIANGLE_PATTERN, triangle_targeting_context
+
+    try:
+        if (signal_snapshot.get("pattern") != TRIANGLE_PATTERN
+                or direction not in (DIRECTION_LONG, DIRECTION_SHORT)):
+            raise RobotProtectionError("Triangle structural direction unavailable")
+        geometry = signal_snapshot["geometry"]
+        current = geometry["current_index"]
+        if type(current) is not int or current < 0:
+            raise RobotProtectionError("Triangle native geometry index invalid")
+        # Reuse canonical handoff and convergence validation; the last M5
+        # constituent must be inside the frozen pattern.
+        triangle_targeting_context(signal_snapshot, geometry_index=current + 4)
+        side = "lower_touch_points" if direction == DIRECTION_LONG else "upper_touch_points"
+        points = geometry["touches"][side]
+        if not isinstance(points, (list, tuple)):
+            raise RobotProtectionError("Triangle counted touch evidence missing")
+        by_index = {}
+        for point in points:
+            if not isinstance(point, Mapping):
+                raise RobotProtectionError("Triangle touch evidence invalid")
+            if point.get("counted") is not True:
+                continue
+            index = point["index"]
+            price = _decimal(point["price"], "Triangle opposite touch price")
+            if type(index) is not int or not 0 <= index <= current:
+                raise RobotProtectionError("Triangle counted touch index invalid")
+            if index in by_index and by_index[index] != price:
+                raise RobotProtectionError("Triangle counted touch is ambiguous")
+            by_index[index] = price
+        if not by_index:
+            raise RobotProtectionError("Triangle counted opposite touch missing")
+        return by_index[max(by_index)]
+    except RobotProtectionError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError) as exc:
+        raise RobotProtectionError("Triangle frozen structural provenance invalid") from exc
+
+
+def _triangle_protection_preview(
+    signal_snapshot, direction, extreme, *, proposed_entry, quantity,
+    tick_size, estimated_entry_fee,
+) -> TriangleProtectionPreview:
+    reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
+    take = frozen_take_90(
+        direction, frozen_signal_reference_price=reference,
+        frozen_scanner_target_price=target,
+    )
+    stop = structural_stop(
+        direction, average_entry=proposed_entry,
+        structural_extreme=extreme, tick_size=tick_size,
+    )
+    rr = post_fill_net_rr(
+        direction, average_entry=proposed_entry, quantity=quantity,
+        entry_fee=estimated_entry_fee, stop_price=stop, take_price=take,
+    )
+    return TriangleProtectionPreview(stop, take, rr, max(MIN_ENTRY_RR, min_entry_rr()))
+
+
+def preview_triangle_impulse_protection(
+    signal_snapshot: Mapping[str, Any], direction: str, *,
+    proposed_entry: Decimal, quantity: Decimal, tick_size: Decimal,
+    estimated_entry_fee: Decimal,
+) -> TriangleProtectionPreview:
+    """Owner-approved pre-retest STOP; shared 1.5% cap, frozen 90% TAKE and RR.
+
+    Direction comes from the independently checked impulse receipt. No candle
+    trigger, admission, live source assertion, order or fill is created here.
+    """
+    extreme = triangle_latest_opposite_extreme(signal_snapshot, direction)
+    return _triangle_protection_preview(
+        signal_snapshot, direction, extreme, proposed_entry=proposed_entry,
+        quantity=quantity, tick_size=tick_size, estimated_entry_fee=estimated_entry_fee,
+    )
+
+
+def preview_triangle_retest_protection(
+    signal_snapshot: Mapping[str, Any], state: Mapping[str, Any], *,
+    proposed_entry: Decimal, quantity: Decimal, tick_size: Decimal,
+    estimated_entry_fee: Decimal,
+) -> TriangleProtectionPreview:
+    """Optional geometry preview when a confirmed retest is available.
+
+    Entry independently requires fresh L2/publicTrade evidence. This preview
+    neither imposes a mandatory retest nor replaces actual-fill risk checks.
+    """
+    from robot_state_machine import triangle_retest_context, RobotStateMachineError
+
+    try:
+        direction, extreme = triangle_retest_context(signal_snapshot, state)
+    except RobotStateMachineError as exc:
+        raise RobotProtectionError(str(exc)) from exc
+    return _triangle_protection_preview(
+        signal_snapshot, direction, _decimal(extreme, "Triangle retest extreme"),
+        proposed_entry=proposed_entry, quantity=quantity, tick_size=tick_size,
+        estimated_entry_fee=estimated_entry_fee,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BoxStopTerms:
     """Pure terms only; not an order, a fill proof, or execution approval."""
@@ -883,13 +1372,15 @@ def box_stop_for_actual_entry(
         raise RobotProtectionError("actual Box entry is not on the loss side of frozen TAKE")
 
     current = frozen_stop if existing_stop is None else _decimal(existing_stop, "existing Box STOP")
+    # A confirmed LIMIT fill may improve to P4 or beyond it. The STOP
+    # must protect both the frozen grid boundary and the actual fill.
     if direction == DIRECTION_LONG:
-        if not current < p4 < entry:
+        if not (current < p4 and current < entry):
             raise RobotProtectionError("LONG Box STOP/P4/entry geometry is invalid")
         if existing_stop is not None and current < frozen_stop:
             raise RobotProtectionError("existing LONG Box STOP widens frozen risk")
     else:
-        if not current > p4 > entry:
+        if not (current > p4 and current > entry):
             raise RobotProtectionError("SHORT Box STOP/P4/entry geometry is invalid")
         if existing_stop is not None and current > frozen_stop:
             raise RobotProtectionError("existing SHORT Box STOP widens frozen risk")
@@ -914,6 +1405,7 @@ def box_stop_for_actual_entry(
             stop > 0
             and stop % tick == 0
             and sign * (p4 - stop) > 0
+            and sign * (entry - stop) > 0
             and risk(stop) > 0
             and Decimal(2) * risk(stop) <= reward
         )
@@ -1133,6 +1625,7 @@ def build_l_shape_protection_plan(
     *,
     average_entry: Decimal,
     tick_size: Decimal | None = None,
+    existing_stop: Decimal | None = None,
 ) -> ProtectionPlan:
     """Build shared protection requests from immutable L-shape STOP/target terms.
 
@@ -1163,6 +1656,8 @@ def build_l_shape_protection_plan(
     except robot_l_shape.RobotLShapeError as exc:
         raise RobotProtectionError(str(exc)) from exc
     stop = limited_stop(direction, entry_price=entry, preferred_stop=preferred)
+    if existing_stop is not None:
+        stop = tighten_stop(direction, existing_stop=existing_stop, proposed_stop=stop)
     take = terms.target
     if direction == DIRECTION_LONG and not (stop < entry < take):
         raise RobotProtectionError("LONG L-shape protection geometry is invalid")

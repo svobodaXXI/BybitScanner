@@ -68,7 +68,7 @@ class ScannerProgressCompletionTests(unittest.TestCase):
             on_disk = json.loads(self.progress_file.read_text(encoding="utf-8"))
             events.append(("mirror", on_disk["symbols_done"], on_disk["status"],
                            on_disk["timeframes_done"], on_disk["mirror_candidates"]))
-            self.assertEqual(set(snapshots), {"5", "1"})
+            self.assertEqual(set(snapshots), {"5"})
             return 1, 1, 0
 
         def progress(report):
@@ -79,12 +79,12 @@ class ScannerProgressCompletionTests(unittest.TestCase):
         self.assertEqual(events, [
             ("progress", 0, "RUNNING", 1, 0),
             ("mirror", 0, "RUNNING", 1, 0),
-            ("progress", 1, "COMPLETE", 2, 1),
+            ("progress", 1, "COMPLETE", 1, 1),
         ])
         self.assertEqual(final["symbols_done"], 1)
         self.assertEqual(final["symbols_total"], 1)
-        self.assertEqual(final["timeframes_done"], 2)
-        self.assertEqual(final["timeframes_total"], 2)
+        self.assertEqual(final["timeframes_done"], 1)
+        self.assertEqual(final["timeframes_total"], 1)
         self.assertEqual(final["sent_to_telegram"], 1)
 
     def test_two_symbols_never_count_an_unfinished_symbol(self):
@@ -104,9 +104,9 @@ class ScannerProgressCompletionTests(unittest.TestCase):
         self.assertEqual(mirrors, [("AAAUSDT", 0), ("BBBUSDT", 1)])
         self.assertEqual(events, [
             ("AAAUSDT", "5", 0, 1, "RUNNING"),
-            ("AAAUSDT", "1", 1, 2, "RUNNING"),
-            ("BBBUSDT", "5", 1, 3, "RUNNING"),
-            ("BBBUSDT", "1", 2, 4, "COMPLETE"),
+            ("AAAUSDT", "5", 1, 1, "RUNNING"),
+            ("BBBUSDT", "5", 1, 2, "RUNNING"),
+            ("BBBUSDT", "5", 2, 2, "COMPLETE"),
         ])
         self.assertEqual(final["symbols_done"], 2)
 
@@ -164,6 +164,18 @@ class ScannerProgressReadOnlyProjectionTests(ScannerProgressCompletionTests):
         self.assertEqual(response["scope"], "last_written_snapshot_only")
         self.assertEqual(response["progress"], projected)
         self.assertEqual(response["progress"]["status"], "COMPLETE")
+
+    def test_historical_dual_progress_is_readable_but_m1_primary_is_rejected(self):
+        from horn_scanner import read_progress
+        original = self._run()
+        historical = {**original, "timeframe": "1",
+                      "timeframes_total": 2, "timeframes_done": 2}
+        self.progress_file.write_text(json.dumps(historical), encoding="utf-8")
+        self.assertEqual(read_progress()["timeframe"], "1")
+        self.progress_file.write_text(json.dumps({**original, "timeframe": "1"}),
+                                      encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "timeframe invalid"):
+            read_progress()
 
     def test_no_progress_file_is_explicitly_unavailable(self):
         code, response = self._get_projection()

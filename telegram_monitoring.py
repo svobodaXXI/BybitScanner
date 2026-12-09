@@ -58,6 +58,7 @@ from terminal.domain.models import TradingAccountId
 from terminal.persistence.sqlite_store import RobotCandidateRecord, SQLiteStore
 from tradingview_bridge import create_tradingview_url
 from notification import build_tradingview_keyboard
+from telegram_market import MarketRadar, RADAR_INTERVAL_SECONDS
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -106,6 +107,88 @@ def _scanner_request(action=None):
 
 def _send_text(chat_id, text, **kwargs):
     return telegram_bot.send_message(config.TELEGRAM_TOKEN, chat_id, text, **kwargs)
+
+
+_MARKET_REQUEST_LOCK = threading.Lock()
+_MARKET_RADAR = MarketRadar()
+
+
+def _send_market(chat_id):
+    """Read the prepared card; the Telegram poller stays responsive."""
+    if not _MARKET_REQUEST_LOCK.acquire(blocking=False):
+        return
+    try:
+        threading.Thread(target=_market_worker, args=(chat_id,),
+                         name="telegram-market-request", daemon=True).start()
+    except Exception:
+        _MARKET_REQUEST_LOCK.release()
+        raise
+
+
+def _market_worker(chat_id):
+    try:
+        if not _SHUTDOWN_REQUESTED.is_set():
+            _send_text(chat_id, _MARKET_RADAR.card(int(time.time() * 1000)))
+    finally:
+        _MARKET_REQUEST_LOCK.release()
+
+
+def _run_market_radar(stop):
+    """Existing Telegram worker only; follow Scanner state read-only.
+
+    Periodic public-trade slices share the candle worker; no permanent
+    subscription or separate service. Pause/stop clears both caches.
+    """
+    from telegram_market_burst import sample_public_burst
+    source = None
+    running = False
+    next_probe = 0.0
+
+    def should_continue():
+        nonlocal running, next_probe
+        if stop.is_set() or _SHUTDOWN_REQUESTED.is_set():
+            return False
+        if time.monotonic() >= next_probe:
+            try:
+                running = (_scanner_request()["mode"] == "SCANNER_RUNNING")
+            except Exception:
+                running = False
+            next_probe = time.monotonic() + 5
+        return running
+
+    try:
+        while not stop.is_set() and not _SHUTDOWN_REQUESTED.is_set():
+            started = time.monotonic()
+            if not should_continue():
+                _MARKET_RADAR.clear()
+                stop.wait(1)
+                continue
+            try:
+                if source is None:
+                    from bybit_api import PublicRadarSource
+                    source = PublicRadarSource()
+                if source.backoff_remaining() > 0:
+                    stop.wait(1)
+                    continue
+                _MARKET_RADAR.step(source.symbols, source.candles, sample_public_burst,
+                                   now_ms=int(time.time() * 1000),
+                                   monotonic_now=time.monotonic(),
+                                   should_continue=should_continue)
+            except Exception:
+                # A public-data failure never exits the Telegram/Scanner loop.
+                stop.wait(5)
+            stop.wait(max(0, RADAR_INTERVAL_SECONDS - (time.monotonic() - started)))
+    finally:
+        _MARKET_RADAR.clear()
+        if source is not None:
+            source.close()
+
+
+def start_market_thread(stop):
+    worker = threading.Thread(target=_run_market_radar, args=(stop,),
+                              name="telegram-market-radar", daemon=True)
+    worker.start()
+    return worker
 
 
 def _send_scanner_control(chat_id):
@@ -434,12 +517,16 @@ def poll_lifecycle_once(now_ms: int | None = None) -> None:
     state = load_lifecycle_state(LIFECYCLE_STATE_FILE, now_ms)
     if now_ms < state.retry_after_ms:
         return  # Durable suppression after restart; no replay during cooldown.
+    before_floors = (state.opened_floor, state.closed_floor)
     with _robot_store() as store:
         events = collect_new_lifecycle_events(store, state)
         pending = [
             (event, load_position_view(store, event.symbol, trade_id=event.trade_id))
             for event in events
         ]
+    if before_floors != (state.opened_floor, state.closed_floor):
+        # Persist the validated cursor before any further notifications.
+        save_lifecycle_state(LIFECYCLE_STATE_FILE, state)
     blocked = set()
     for event, view in pending:
         # The trade may close between event selection and this read. Never
@@ -779,17 +866,60 @@ def _signal_archive_ids(record: RobotCandidateRecord) -> list[str]:
     return ids
 
 
+def _load_archived_candidate_source(record: RobotCandidateRecord) -> dict | None:
+    """Exact candidate archive first, then the Scanner's same-formation origin.
+
+    A Scanner writes origin:<symbol>:<timeframe>:<formation_id> alongside
+    source-original.  Older/partially archived candidates may lack their own
+    copy.  Never search by ticker alone or accept another pattern's origin.
+    """
+    original = signal_archive.load_original_signal(_signal_archive_ids(record))
+    if original is not None:
+        return original
+    snapshot = record.signal_snapshot
+    formation_id = snapshot.get("scanner_formation_id")
+    timeframe = snapshot.get("timeframe")
+    pattern = snapshot.get("pattern")
+    if (not isinstance(formation_id, str) or not formation_id
+            or len(formation_id) > 256
+            or not isinstance(pattern, str) or not pattern
+            or str(snapshot.get("symbol", "")) != record.symbol.value
+            or str(timeframe or "") not in {"1", "5"}):
+        return None
+    origin_id = f"origin:{record.symbol.value}:{timeframe}:{formation_id}"
+    original = signal_archive.load_original_signal([origin_id])
+    if (original is None
+            or original.get("candidate_id") != origin_id
+            or original.get("symbol") != record.symbol.value
+            or str(original.get("timeframe")) != str(timeframe)
+            or original.get("pattern") != pattern):
+        return None
+    return original
+
+
 def _format_signal_time(ms) -> str:
     return datetime.fromtimestamp(int(ms) / 1000, timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
 
 
 def _repost_keyboard(symbol: str, timeframe: str, signal_id: str | None = None) -> dict:
-    """Restore normal navigation without reactivating Robot admission."""
+    """Repost the exact source, without inventing an Editor route for a PNG-only archive."""
+    # _repost_editor_source_id resolves lineage but can intentionally fall back
+    # to an image-only candidate/archive ID. A link must carry validated frozen
+    # geometry of this specific symbol/timeframe, never just a ticker.
+    frozen = (signal_archive.load_frozen_signal_geometry(signal_id)
+              if isinstance(signal_id, str) and signal_id else None)
+    exact_source = bool(
+        isinstance(frozen, Mapping)
+        and frozen.get("signal_id") == signal_id
+        and frozen.get("symbol") == symbol
+        and str(frozen.get("timeframe")) == str(timeframe)
+    )
     try:
         rows = build_tradingview_keyboard(
             symbol, timeframe, include_review_actions=True,
             robot_candidate_id=None, robot_status_button=False,
-            signal_id=signal_id,
+            signal_id=signal_id if exact_source else None,
+            editor_available=exact_source,
         )["inline_keyboard"]
     except Exception as exc:
         print("[SIGNAL REPOST NAV ERROR]", symbol, exc)
@@ -802,11 +932,12 @@ def _repost_editor_source_id(original: Mapping) -> str | None:
     """Prefer the original immutable Editor history, never a ticker match.
 
     The live Scanner card and the later Robot candidate repost have different
-    archive IDs. Only direct Scanner-recorded lineage with matching original
-    image, text, pattern and symbol may point a duplicate at the same Editor
-    geometry/review. Pre-lineage candidate archives can still use their own
-    validated frozen geometry. If neither exists, keep the archived ID so the
-    Editor reports missing evidence instead of silently opening live candles.
+    archive IDs. Direct Scanner-recorded lineage, or a unique integrity-checked
+    legacy frozen source with identical image/text/pattern and near send time,
+    may point to the original Editor history. Pre-lineage candidate archives
+    with their own validated frozen geometry retain their own identity.
+    If neither exists, retain the archive identity for provenance; the
+    keyboard independently hides Editor unless the exact geometry validates.
     """
     own_id = str(original.get("candidate_id") or "").strip() or None
     linked = original.get("source_formation_ids")
@@ -828,6 +959,14 @@ def _repost_editor_source_id(original: Mapping) -> str | None:
                     and frozen.get("symbol") == original.get("symbol")
                     and str(frozen.get("timeframe")) == str(original.get("timeframe"))):
                 return source_id
+    # Pre-lineage archives can be unlinked despite containing an intact
+    # source-original from the same immutable Telegram signal. Search only
+    # when no lineage was recorded and this record lacks its own frozen rays.
+    if (not linked and own_id and not own_id.startswith("source-original:")
+            and signal_archive.load_frozen_signal_geometry(own_id) is None):
+        unique = signal_archive.find_unique_legacy_frozen_source_id(original)
+        if unique is not None:
+            return unique
     if own_id:
         return own_id
     return None
@@ -881,7 +1020,7 @@ def _send_source_signal_card(chat_id, token: str) -> None:
         _send_text(chat_id, "Исходный сигнал не найден или ссылка неоднозначна.")
         return
     symbol = record.symbol.value
-    original = signal_archive.load_original_signal(_signal_archive_ids(record))
+    original = _load_archived_candidate_source(record)
     if original is not None:
         if _repost_original_signal(chat_id, original):
             return
@@ -1119,6 +1258,8 @@ def _process_message(message) -> bool:
     text = str(message.get("text", "")).strip()
     command = text.split("@", 1)[0]
     handlers = {
+        "/market": _send_market,
+        "Рынок": _send_market,
         "/terminal": _send_workspace,
         "/scanner": _send_scanner_control,
         "/scanner_stop": _send_scanner_stop,
@@ -1217,6 +1358,7 @@ def refresh_command_menu() -> None:
             {"command": "scanner", "description": scanner_label},
             {"command": "scanner_stop", "description": "⏹ Остановить сканер"},
             {"command": "terminal", "description": "Терминал"},
+            {"command": "market", "description": "Рынок"},
         ],
         ensure_ascii=False,
     )
@@ -1405,10 +1547,19 @@ def poll_updates_once(offset):
     _POLLING_READY.set()
 
     for update in result.get("result", []):
+        # The ordinary worker is only an untrusted courier. It cannot sign
+        # approval grants or invoke the owner monolith.
+        from tools.telegram_release_inbox import relay
+        release_relay = relay(update)
         update_id = update.get("update_id")
         if update_id is not None:
             offset = update_id + 1
             _save_offset(offset)
+        if release_relay is not None:
+            callback_id = (update.get("callback_query") or {}).get("id")
+            _answer_callback(callback_id, "Передано на проверку" if release_relay
+                             else "Подтверждение не доказано")
+            continue
 
         callback_query = update.get("callback_query")
         if callback_query:
@@ -1477,6 +1628,7 @@ def run() -> int:
     print("=" * 60)
     offset = _load_offset()
     owned = False
+    radar_stop = threading.Event()
 
     while not _SHUTDOWN_REQUESTED.is_set():
         try:
@@ -1490,9 +1642,11 @@ def run() -> int:
                 # Menu and lifecycle posts only after getUpdates proved stream ownership.
                 owned = True
                 start_lifecycle_thread()
+                start_market_thread(radar_stop)
                 configure_monitoring_menu()
         except TelegramUpdateConflict as exc:
             print("[MONITORING TELEGRAM CONFLICT] another getUpdates consumer is active:", exc)
+            radar_stop.set()
             _release_worker_singleton(server)
             return 1
         except KeyboardInterrupt:
@@ -1504,6 +1658,7 @@ def run() -> int:
             _SHUTDOWN_REQUESTED.wait(3)
     if _SHUTDOWN_REQUESTED.is_set():
         print("Monitoring listener stopped by canonical runtime shutdown.")
+    radar_stop.set()
     _release_worker_singleton(server)
     return 0
 

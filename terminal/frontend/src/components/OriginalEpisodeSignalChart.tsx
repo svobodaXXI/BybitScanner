@@ -1,20 +1,31 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
-  CandlestickSeries, ColorType, CrosshairMode, LineSeries, createChart,
+  CandlestickSeries, ColorType, CrosshairMode, createChart,
   type IChartApi, type ISeriesApi, type Time, type UTCTimestamp,
 } from "lightweight-charts";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
+import { DrawingOverlay } from "../chart/DrawingOverlay";
+import type { DrawingObject } from "../chart/drawingModel";
+import { projectArchivedBoundary, type ArchivedBoundary } from "../chart/archivedBoundaryDrawings";
+import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
+import { tradeTrianglePoints, tradeMarkerPaint } from "../chart/robotTradeMarkers";
+import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
+import type { ChartTimeframe } from "../marketData/timeframes";
 
 /** Read-only historical evidence in the TERMINAL Statistics view.
  * This component must NEVER import geometry feedback/review drawings.
  */
 type Bar = { open_time_ms: number; open: number; high: number; low: number; close: number };
 type Anchor = { bar_open_time_ms: number; price: number };
-type Boundary = { boundary_id: string; kind: "ray" | "segment" | "horizontal" | "horizontal-ray"; anchors: Anchor[] };
+type Boundary = ArchivedBoundary & { anchors: Anchor[] };
 type FrozenSignal = { signal_id: string; symbol: string; timeframe: string; bars: Bar[]; boundaries: Boundary[] };
 type OriginalEvidence = { snapshot: FrozenSignal; revision: string; intervalMs: number };
 
-type Execution = { at: number; price: number };
+export type TradeExecutionPoint = { at: number; price: number; orderSide: "Buy" | "Sell" };
+type EpisodeMarketScope = {
+  episodeId: string; accountId: string; owner: "ROBOT" | "MANUAL"; revision: number;
+};
 export type OriginalSignalChartProps = {
   candidateId: string | null;
   symbol: string;
@@ -23,7 +34,8 @@ export type OriginalSignalChartProps = {
   side: "LONG" | "SHORT";
   openedAtMs: number;
   closedAtMs: number;
-  executions: readonly Execution[];
+  executions: readonly TradeExecutionPoint[];
+  marketScope?: EpisodeMarketScope;
 };
 
 function frameMs(frame: string): number | null {
@@ -82,16 +94,14 @@ export function parseOriginalTradeSignal(
   const sourceTimes = new Set(bars.map(bar => bar.open_time_ms));
   const seenIds = new Set<string>();
   const boundaries: Boundary[] = [];
-  const countByKind: Record<string, number> = {
-    ray: 2, segment: 2, horizontal: 1, "horizontal-ray": 1,
-  };
   for (const raw of source.boundaries) {
     if (!raw || typeof raw !== "object") return null;
     const row = raw as Record<string, unknown>;
     const id = row.boundary_id, kind = row.kind;
+    const count = nativeBoundaryAnchorCount(kind);
     if (typeof id !== "string" || !id || id.length > 128 || seenIds.has(id)
-        || typeof kind !== "string" || !Object.hasOwn(countByKind, kind)
-        || !Array.isArray(row.anchors) || row.anchors.length !== countByKind[kind]) return null;
+        || count === undefined
+        || !Array.isArray(row.anchors) || row.anchors.length !== count) return null;
     const anchors: Anchor[] = [];
     for (const item of row.anchors) {
       if (!item || typeof item !== "object") return null;
@@ -178,61 +188,68 @@ function timeframeLabel(frame: string): string {
 
 const utc = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp;
 
-/** Draw immutable source geometry only over genuine, loaded candle timestamps.
- * Distant anchors must never add whitespace to the chart's time scale.
- * A higher timeframe may have fewer than two supporting candles: omit that
- * projected segment rather than invent candles or distort the source rays.
+/** Shared locked primitives on genuine loaded native candle times.
+ * Alternate timeframes remain market context; the caller controls this gate.
  */
-export function visibleOriginalBoundarySegments(
+export function visibleOriginalBoundaryDrawings(
   boundaries: readonly Boundary[], bars: readonly Bar[],
-): Array<{ boundaryId: string; points: Array<{ time: UTCTimestamp; value: number }> }> {
-  if (bars.length < 2) return [];
-  const first = bars[0].open_time_ms;
-  const last = bars[bars.length - 1].open_time_ms;
-  const projected: Array<{ boundaryId: string; points: Array<{ time: UTCTimestamp; value: number }> }> = [];
-  for (const boundary of boundaries) {
-    const a = boundary.anchors[0];
-    const b = boundary.anchors[1];
-    if (!a) continue;
-    const start = boundary.kind === "horizontal" ? first : a.bar_open_time_ms;
-    const end = boundary.kind === "segment" ? b?.bar_open_time_ms : last;
-    if (end == null || end <= start) continue;
-    const supported = bars.filter(bar => bar.open_time_ms >= start && bar.open_time_ms <= end);
-    if (supported.length < 2) continue;
-    const priceAt = (time: number) => b
-      ? a.price + (b.price - a.price) * (time - a.bar_open_time_ms)
-        / (b.bar_open_time_ms - a.bar_open_time_ms)
-      : a.price;
-    const begin = supported[0].open_time_ms;
-    const finish = supported[supported.length - 1].open_time_ms;
-    const values = [priceAt(begin), priceAt(finish)];
-    if (values.every(value => Number.isFinite(value) && value > 0)) {
-      projected.push({
-        boundaryId: boundary.boundary_id,
-        points: [
-          { time: utc(begin), value: values[0] },
-          { time: utc(finish), value: values[1] },
-        ],
-      });
-    }
-  }
-  return projected;
+): DrawingObject[] {
+  const times = bars.map(bar => bar.open_time_ms);
+  return boundaries.flatMap(boundary => {
+    const drawing = projectArchivedBoundary(boundary, times, time => time,
+      "diary-original:" + boundary.boundary_id);
+    // Retain the previous Statistics positive-price guard.
+    return drawing && drawing.anchors.every(anchor => anchor.price > 0) ? [drawing] : [];
+  });
 }
 
+const noDrawingAction = () => {};
+
+/** Read-only overlay never receives editable objects or commits. */
 /** Same lightweight-charts engine / Moscow axis as Terminal, but without orders or drawing tools. */
-function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true, chartLabel }: {
-  original: OriginalEvidence; bars: readonly Bar[]; frame: string;
-  executions: readonly Execution[]; side: OriginalSignalChartProps["side"];
-  showGeometry?: boolean; chartLabel?: string;
+function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true, chartLabel, marketScope }: {
+  original: OriginalEvidence | null; bars: readonly Bar[]; frame: string;
+  executions: readonly TradeExecutionPoint[]; side: OriginalSignalChartProps["side"];
+  showGeometry?: boolean; chartLabel?: string; marketScope?: EpisodeMarketScope;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<IChartApi | null>(null);
   const series = useRef<ISeriesApi<"Candlestick", Time> | null>(null);
-  const overlays = useRef<Array<ISeriesApi<"Line", Time>>>([]);
   const previousFrame = useRef<string | null>(null);
   const focusedExecutions = useRef(false);
   const [markerCount, setMarkerCount] = useState(0);
-  const [visibleLines, setVisibleLines] = useState(0);
+  const referenceDrawings = useMemo(() => showGeometry && original
+    ? visibleOriginalBoundaryDrawings(original.snapshot.boundaries, bars) : [],
+    [original, bars, showGeometry]);
+  const [fullscreen, setFullscreen] = useState(false);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const fillMarkers = useRef<Array<{
+    time: UTCTimestamp; price: number; side: "Buy" | "Sell";
+  }>>([]);
+  const [triangles, setTriangles] = useState<Array<{
+    x: number; y: number; side: "Buy" | "Sell";
+  }>>([]);
+
+  const refreshTriangles = () => {
+    const chart = api.current, candles = series.current;
+    if (!chart || !candles) return;
+    setTriangles(fillMarkers.current.flatMap(fill => {
+      const x = chart.timeScale().timeToCoordinate(fill.time);
+      const y = candles.priceToCoordinate(fill.price);
+      return x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)
+        ? [] : [{ x, y, side: fill.side }];
+    }));
+  };
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    closeButton.current?.focus();
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [fullscreen]);
 
   useEffect(() => {
     if (!host.current) return;
@@ -265,15 +282,23 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       wickUpColor: "#5ac7aa", wickDownColor: "#f0747d",
       borderVisible: false,
     });
+    const onViewportChange = () => refreshTriangles();
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onViewportChange);
+    chart.subscribeCrosshairMove(onViewportChange);
+    const resize = typeof ResizeObserver === "undefined" ? null
+      : new ResizeObserver(onViewportChange);
+    if (host.current) resize?.observe(host.current);
     return () => {
-      overlays.current = [];
+      resize?.disconnect();
+      chart.unsubscribeCrosshairMove(onViewportChange);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onViewportChange);
       series.current = null;
       api.current = null;
       previousFrame.current = null;
       focusedExecutions.current = false;
       chart.remove();
     };
-  }, []);
+  }, [fullscreen]);
 
   useEffect(() => {
     const chart = api.current, candles = series.current;
@@ -285,45 +310,23 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       time: utc(bar.open_time_ms),
       open: bar.open, high: bar.high, low: bar.low, close: bar.close,
     })));
-    for (const overlay of overlays.current) chart.removeSeries(overlay);
-    overlays.current = [];
-    const addOverlay = (points: Array<{ time: UTCTimestamp; value: number }>, color: string, marker = false) => {
-      if (!points.length) return;
-      const line = chart.addSeries(LineSeries, {
-        color, lineWidth: marker ? 1 : 2, lineVisible: !marker,
-        pointMarkersVisible: marker, pointMarkersRadius: marker ? 5 : 0,
-        crosshairMarkerVisible: marker, lastValueVisible: false,
-        priceLineVisible: false,
-        // Source projections and execution markers cannot set the candle scale.
-        autoscaleInfoProvider: () => null,
-      });
-      line.setData(points);
-      overlays.current.push(line);
-    };
-    // Only the native source interval has sufficient temporal resolution to
-    // represent the original pattern faithfully. Alternate frames are market
-    // context, not reconstructed detector geometry.
-    const lines = showGeometry
-      ? visibleOriginalBoundarySegments(original.snapshot.boundaries, bars) : [];
-    setVisibleLines(lines.length);
-    for (const line of lines) addOverlay(line.points, "#e1b653");
     const candleTimes = new Set(bars.map(bar => bar.open_time_ms));
     const period = frameMs(frame)!;
-    let found = 0;
-    executions.forEach((fill, index) => {
+    const markers: typeof fillMarkers.current = [];
+    for (const fill of executions) {
       const candle = Math.floor(fill.at / period) * period;
-      if (!candleTimes.has(candle) || !Number.isFinite(fill.price) || fill.price <= 0) return;
-      const opening = index === 0;
-      const color = opening ? (side === "SHORT" ? "#f0747d" : "#5ac7aa")
-        : index === executions.length - 1 ? (side === "SHORT" ? "#5ac7aa" : "#f0747d")
-          : "#f5d68f";
-      addOverlay([{ time: utc(candle), value: fill.price }], color, true);
-      found++;
-    });
+      if (!candleTimes.has(candle) || !Number.isFinite(fill.price) || fill.price <= 0 ||
+          (fill.orderSide !== "Buy" && fill.orderSide !== "Sell")) continue;
+      markers.push({ time: utc(candle), price: fill.price, side: fill.orderSide });
+    }
+    fillMarkers.current = markers;
+    const found = markers.length;
     setMarkerCount(found);
     // Focus a proven trade only after its actual execution candles are loaded.
     // Never invent bars, and preserve subsequent owner panning/zoom.
-    if (executions.length > 0 && found === executions.length && !focusedExecutions.current) {
+    if (fullscreen) {
+      chart.timeScale().fitContent();
+    } else if (executions.length > 0 && found === executions.length && !focusedExecutions.current) {
       const firstFill = Math.floor(Math.min(...executions.map(fill => fill.at)) / period) * period;
       const lastFill = Math.floor(Math.max(...executions.map(fill => fill.at)) / period) * period;
       const from = Math.max(bars[0].open_time_ms, firstFill - 8 * period);
@@ -341,23 +344,154 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       else chart.timeScale().fitContent();
     }
     previousFrame.current = frame;
-  }, [original, bars, frame, executions, side, showGeometry]);
+    refreshTriangles();
+  }, [original, bars, frame, executions, side, showGeometry, fullscreen]);
 
-  return (
+  const sourceFrame = original && ({
+    "1": "1m", "5": "5m", "15": "15m", "60": "1h", "D": "1d",
+  } as Record<string, ChartTimeframe>)[original.snapshot.timeframe];
+  const proposedEditorHref = original && sourceFrame
+    ? "?" + new URLSearchParams({
+      mode: "EDITOR", symbol: original.snapshot.symbol,
+      timeframe: sourceFrame, signal_id: original.snapshot.signal_id,
+      ...(marketScope?.accountId === "paper" && marketScope.owner === "ROBOT"
+        ? { episode_id: marketScope.episodeId, episode_revision: String(marketScope.revision) }
+        : {}),
+    }).toString()
+    : null;
+  const editorHref = proposedEditorHref && parseSignalWorkspaceLink(proposedEditorHref)
+    ? proposedEditorHref : null;
+  const chartBody = (
     <div className="diary-original-signal-plot">
-      <div ref={host} className="diary-interactive-trade-chart" role="application"
-        aria-label={chartLabel ?? "Интерактивный свечной график сделки"} />
-      {showGeometry && visibleLines === 0 && <small role="status">
+      <div className="diary-trade-chart-host">
+        <div ref={host} className="diary-interactive-trade-chart" role="application"
+          aria-label={chartLabel ?? "Интерактивный свечной график сделки"} />
+        {referenceDrawings.length > 0 && (
+          <div className="diary-archive-drawing-layer" aria-hidden="true">
+            <DrawingOverlay drawings={[]} referenceDrawings={referenceDrawings}
+              selectedId={null} tool="crosshair" magnet={false} candles={[]}
+              priceScaleWidth={api.current?.priceScale("right").width() ?? 64}
+              coordinates={{
+                logicalToX: time => api.current?.timeScale().timeToCoordinate(utc(time)) ?? null,
+                priceToY: price => series.current?.priceToCoordinate(price) ?? null,
+                xToLogical: () => null, yToPrice: () => null,
+              }}
+              priceFormatter={price => String(Number(price.toPrecision(10)))}
+              onCommit={noDrawingAction} onSelect={noDrawingAction}
+              onDrawingGesture={noDrawingAction} onDrawingComplete={noDrawingAction} />
+          </div>
+        )}
+        <svg className="diary-chart-triangle-overlay" aria-label="Треугольные маркеры исполнений"
+          role="img" aria-hidden="true">
+          {triangles.map((mark, index) => <polygon key={index}
+            points={tradeTrianglePoints(mark.x, mark.y, mark.side)}
+            {...tradeMarkerPaint(mark.side, true)} />)}
+        </svg>
+      </div>
+      {showGeometry && referenceDrawings.length === 0 && <small role="status">
         Исходная геометрия недоступна на загруженных свечах; линии не дорисовываются.
       </small>}
       <div className="diary-trade-chart-controls">
-        <span>{showGeometry ? "Жёлтые линии: исходная геометрия · МСК" : "Закрытые свечи выбранного ТФ · МСК"}</span>
-        <button type="button" onClick={() => api.current?.timeScale().fitContent()}>
-          Весь график
-        </button>
+        <div className="diary-trade-chart-actions">
+          {!fullscreen && <button type="button" onClick={() => setFullscreen(true)}>
+            Весь график
+          </button>}
+          {editorHref && <a href={editorHref} target="_blank" rel="noopener noreferrer">
+            Открыть в Редакторе
+          </a>}
+        </div>
+        <small>Исполнения: {markerCount}/{executions.length}</small>
       </div>
-      <small>Фактические исполнения на загруженных свечах: {markerCount}/{executions.length}.
-        Удерживайте палец для перекрестия; двигайте и масштабируйте график двумя пальцами.</small>
+    </div>
+  );
+  return fullscreen ? createPortal(
+    <div className="diary-chart-fullscreen" role="dialog" aria-modal="true"
+      aria-label="Полноэкранный график сделки">
+      <header>
+        <strong>{chartLabel ?? "График сделки"}</strong>
+        <button ref={closeButton} type="button" aria-label="Закрыть полноэкранный график"
+          onClick={() => setFullscreen(false)}>×</button>
+      </header>
+      {chartBody}
+    </div>, document.body,
+  ) : chartBody;
+}
+
+type MarketEvidence = { frame: string; bars: Bar[]; complete: boolean };
+
+/** A public-market view is distinct from immutable source geometry. */
+export function parseEpisodeMarketContext(raw: unknown, props: OriginalSignalChartProps): MarketEvidence | null {
+  const scope = props.marketScope;
+  if (!scope || !raw || typeof raw !== "object") return null;
+  const payload = raw as Record<string, unknown>;
+  if (payload.ok !== true || payload.schema !== "BYBITSCANNER_CLOSED_EPISODE_MARKET_V1"
+      || payload.market_source !== "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC"
+      || payload.account_id !== scope.accountId || payload.owner !== scope.owner
+      || payload.trade_episode_id !== scope.episodeId || payload.source_revision !== scope.revision
+      || payload.symbol !== props.symbol || payload.side !== props.side
+      || payload.opened_at_ms !== props.openedAtMs || payload.closed_at_ms !== props.closedAtMs
+      || typeof payload.interval !== "string"
+      || !TIMEFRAMES.some(item => item.id === payload.interval)
+      || !Array.isArray(payload.bars) || !payload.bars.length || payload.bars.length > 500) return null;
+  const period = frameMs(payload.interval)!;
+  const first = Math.max(0, Math.floor(props.openedAtMs / period) * period - 8 * period);
+  const exitOpen = Math.floor(props.closedAtMs / period) * period;
+  const bars: Bar[] = [];
+  for (const entry of payload.bars) {
+    const bar = asBar(entry);
+    if (!bar || bar.open_time_ms !== first + bars.length * period
+        || bar.open_time_ms > exitOpen + 8 * period) return null;
+    bars.push(bar);
+  }
+  const last = bars[bars.length - 1].open_time_ms;
+  if (payload.last_open_ms !== last || payload.complete_through_close !== (last >= exitOpen)) return null;
+  return { frame: payload.interval, bars, complete: last >= exitOpen };
+}
+
+function EpisodeMarketFallback(props: OriginalSignalChartProps) {
+  const { marketScope, symbol, side, openedAtMs, closedAtMs, executions } = props;
+  const [result, setResult] = useState<MarketEvidence | null>(null);
+  const [message, setMessage] = useState("Загружаю свечи сделки…");
+  useEffect(() => {
+    if (!marketScope) return;
+    const controller = new AbortController();
+    let active = true;
+    setResult(null);
+    setMessage("Загружаю свечи сделки…");
+    const params = new URLSearchParams({
+      account_id: marketScope.accountId, owner: marketScope.owner,
+      trade_episode_id: marketScope.episodeId, source_revision: String(marketScope.revision),
+    });
+    void (async () => {
+      try {
+        const response = await fetch("/api/diary/episode-candles?" + params.toString(),
+          { cache: "no-store", signal: controller.signal });
+        if (response.status === 409) {
+          if (active) setMessage("История обновилась — откройте Статистику заново.");
+          return;
+        }
+        if (!response.ok) throw new Error("market_history_unavailable");
+        const evidence = parseEpisodeMarketContext(await response.json(), props);
+        if (!evidence) throw new Error("market_history_mismatch");
+        if (!active) return;
+        setResult(evidence);
+        setMessage(evidence.complete ? "" : "Свеча закрытия сделки ещё не закрыта.");
+      } catch {
+        if (active) setMessage("Подтверждённые рыночные свечи сделки недоступны.");
+      }
+    })();
+    return () => { active = false; controller.abort(); };
+  }, [marketScope?.episodeId, marketScope?.accountId, marketScope?.owner,
+      marketScope?.revision, symbol, side, openedAtMs, closedAtMs]);
+  return (
+    <div className="diary-trade-panel" role="region" aria-label="Рыночный график закрытой сделки">
+      {result && <>
+        <h4>Свечи Bybit · {timeframeLabel(result.frame)}</h4>
+        <InteractiveTradeChart original={null} bars={result.bars} frame={result.frame}
+          executions={executions} side={side} showGeometry={false}
+          chartLabel="Рыночный свечной график сделки" />
+      </>}
+      {message && <p className="diary-finrez-basis" role="status">{message}</p>}
     </div>
   );
 }
@@ -365,6 +499,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
 export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
   const { candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, executions, side } = props;
   const [original, setOriginal] = useState<OriginalEvidence | null>(null);
+  const [archiveUnavailable, setArchiveUnavailable] = useState(false);
   const [barsByFrame, setBarsByFrame] = useState<Record<string, Bar[]>>({});
   const [frame, setFrame] = useState("");
   const [loading, setLoading] = useState(false);
@@ -374,10 +509,12 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
   useEffect(() => {
     activeRequest.current?.abort();
     setOriginal(null);
+    setArchiveUnavailable(false);
     setBarsByFrame({});
     setFrame("");
     setLoading(false);
     if (!candidateId || !timeframe || !pattern) {
+      setArchiveUnavailable(true);
       setMessage("Исходная геометрия недоступна: нет доказанной связи сделки с исходным сигналом Робота.");
       return;
     }
@@ -405,12 +542,13 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
         if (!active) return;
         setBarsByFrame({ [evidence.snapshot.timeframe]: loaded.bars });
         setMessage(loaded.complete
-          ? "Рыночные свечи до завершения сделки подтверждены."
-          : "До завершения сделки загружена только часть проверенных свечей. Можно продолжить кнопкой.");
+          ? ""
+          : "До завершения сделки загружена только часть проверенных свечей.");
         setLoading(false);
       } catch {
         if (active) {
           setLoading(false);
+          setArchiveUnavailable(true);
           setMessage("Исходная геометрия недоступна или не совпадает с сигналом сделки.");
         }
       }
@@ -469,7 +607,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
     const previous = frame;
     setFrame(next);
     if (barsByFrame[next]) {
-      setMessage("Показаны ранее загруженные закрытые свечи.");
+      setMessage("");
       return;
     }
     if (next === original.snapshot.timeframe) return;
@@ -487,8 +625,8 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
       if (!loaded.bars.length) throw new Error("verified_candles_unavailable");
       setBarsByFrame(prior => ({ ...prior, [next]: loaded.bars }));
       setMessage(loaded.complete
-        ? "Рыночные свечи до завершения сделки подтверждены."
-        : "До завершения сделки загружена только часть проверенных свечей. Можно продолжить кнопкой.");
+        ? ""
+        : "До завершения сделки загружена только часть проверенных свечей.");
     } catch {
       setFrame(previous);
       setMessage("Для этого таймфрейма проверенные свечи пока недоступны.");
@@ -517,7 +655,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
         if (!current.length || current[current.length - 1].open_time_ms !== last) return prior;
         return { ...prior, [frame]: [...current, ...rows] };
       });
-      setMessage("Следующие закрытые свечи добавлены.");
+      setMessage("");
     } catch {
       setMessage("Не удалось получить следующую подтверждённую порцию свечей.");
     } finally {
@@ -533,7 +671,9 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
   const alternateFrame = !!original && !!frame && frameMs(frame) !== frameMs(original.snapshot.timeframe);
   return (
     <section className="diary-detail-section" aria-label="Исходный сигнал сделки">
-      <h3>Свечной график · исходный сигнал Робота</h3>
+      <h3>{archiveUnavailable && props.marketScope
+        ? "Свечной график сделки" : "Свечной график · исходный сигнал Робота"}</h3>
+      {archiveUnavailable && props.marketScope && <EpisodeMarketFallback {...props} />}
       {original && (
         <div className="diary-trade-timeframes" role="group" aria-label="Таймфрейм сделки">
           {TIMEFRAMES.map(option => <button key={option.id} type="button"
@@ -541,39 +681,23 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
             onClick={() => void selectFrame(option.id)}>{option.label}</button>)}
         </div>
       )}
-      {original && alternateFrame && <p className="diary-finrez-basis">
-        Выбранный {timeframeLabel(frame)} показывает реальные свечи для контекста.
-        Исходная фигура сохраняется отдельно на {timeframeLabel(original.snapshot.timeframe)}:
-        перенос её линий на другой масштаб изменил бы смысл исходных координат.
-      </p>}
       {original && candles.length > 0 && (
         <div className="diary-trade-panel" role="region"
           aria-label={alternateFrame ? "Рыночный контекст " + timeframeLabel(frame) : "График исходного сигнала"}>
           {alternateFrame && <h4>Рыночный контекст · {timeframeLabel(frame)}</h4>}
           <InteractiveTradeChart original={original} bars={candles} frame={frame}
-            executions={executions} side={side}
+            executions={executions} side={side} marketScope={props.marketScope}
             showGeometry={!alternateFrame}
             chartLabel={alternateFrame ? "Рыночный контекст " + timeframeLabel(frame) : undefined} />
         </div>
       )}
-      {original && alternateFrame && (
-        <div className="diary-trade-panel" role="region" aria-label="Исходная фигура сделки">
-          <h4>Исходная фигура · {timeframeLabel(original.snapshot.timeframe)}</h4>
-          <InteractiveTradeChart original={original}
-            bars={barsByFrame[original.snapshot.timeframe] ?? original.snapshot.bars}
-            frame={original.snapshot.timeframe} executions={executions} side={side}
-            chartLabel="Исходный график сигнала" />
-        </div>
-      )}
-      {original && (
+      {original && (canExtend || loading) && (
         <button className="diary-detail-back" type="button" disabled={!canExtend}
           onClick={() => void addMore()}>
           {loading ? "Загрузка…" : "Показать следующие свечи"}
         </button>
       )}
-      <p className="diary-finrez-basis" aria-live="polite">{message}</p>
-      <small>Только неизменяемый архив сигнала и настоящие закрытые свечи.
-        Изменения Редактора и неподтверждённые исполнения не подставляются.</small>
+      {message && <p className="diary-finrez-basis" aria-live="polite">{message}</p>}
     </section>
   );
 }

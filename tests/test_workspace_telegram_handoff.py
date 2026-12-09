@@ -87,6 +87,44 @@ class WorkspaceTelegramHandoffTests(unittest.TestCase):
         self.assertIn('target.searchParams.set("timeframe",timeframe)', LOGIN_HTML)
         self.assertNotIn("CF-Access", repr(send.call_args))
 
+    def test_robot_callback_delivers_autopilot_tab_not_manual_terminal(self):
+        from urllib.parse import parse_qs, urlsplit
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://83.217.213.181",
+            "TELEGRAM_CHAT_ID": "42",
+        }, clear=True), patch.object(handoff.requests, "get", side_effect=[
+            SimpleNamespace(status_code=200), SimpleNamespace(status_code=401),
+        ]), patch.object(handoff.telegram_gateway_client, "configured", return_value=True), \
+                patch.object(handoff.telegram_gateway_client, "send_text", return_value={"ok": True}) as send:
+            handoff.deliver_workspace_link("42", mode="AUTOPILOT", symbol="BTCUSDT", timeframe="5m")
+        button = send.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["text"], "🤖 Открыть Автопилот")
+        self.assertNotIn("url", button)
+        link = urlsplit(button["web_app"]["url"])
+        self.assertEqual(link.path, "/login")
+        self.assertEqual(parse_qs(link.query), {
+            "mode": ["AUTOPILOT"], "symbol": ["BTCUSDT"], "timeframe": ["5m"],
+        })
+        self.assertIn("Открыть вкладку Автопилот через Telegram.", send.call_args.args[1])
+        self.assertNotIn("Открыть защищённый Terminal", send.call_args.args[1])
+        self.assertIn('target.searchParams.set("mode",mode)', LOGIN_HTML)
+
+    def test_direct_signal_robot_button_is_not_the_manual_terminal(self):
+        from notification import build_tradingview_keyboard
+        from urllib.parse import parse_qs, urlsplit
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://83.217.213.181/login",
+        }, clear=True):
+            rows = build_tradingview_keyboard("BTCUSDT", "5", include_review_actions=True)["inline_keyboard"]
+        robot = next(button for row in rows for button in row if button["text"] == "🤖 Робот")
+        terminal = next(button for row in rows for button in row if button["text"] == "🖥 Терминал")
+        robot_query = parse_qs(urlsplit(robot["web_app"]["url"]).query)
+        manual_query = parse_qs(urlsplit(terminal["web_app"]["url"]).query)
+        self.assertEqual(robot_query["mode"], ["AUTOPILOT"])
+        self.assertEqual(manual_query["mode"], ["TERMINAL"])
+        self.assertEqual(robot_query["symbol"], ["BTCUSDT"])
+        self.assertEqual(robot_query["timeframe"], ["5m"])
+
     def test_editor_login_keeps_exact_signal_id_after_owner_auth(self):
         # The Telegram login page must forward the immutable Scanner identity
         # to App; otherwise App silently loads only current symbol candles.
@@ -113,6 +151,81 @@ class WorkspaceTelegramHandoffTests(unittest.TestCase):
                            "BTCUSDT", "5m", signal_id="mirror-origin:abc"),
             "https://83.217.213.181/?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=mirror-origin%3Aabc",
         )
+
+    def test_robot_button_preserves_exact_source_direct_and_callback(self):
+        from notification import build_tradingview_keyboard
+        from urllib.parse import parse_qs, urlsplit
+        for prefix, kind in (("source-original", "S"), ("mirror-origin", "M")):
+            source_id = prefix + ":" + "a" * 24
+            with self.subTest(prefix=prefix):
+                with patch.dict("os.environ", {
+                    "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://83.217.213.181/login",
+                }, clear=True):
+                    rows = build_tradingview_keyboard("BTCUSDT", "5", signal_id=source_id)["inline_keyboard"]
+                    robot = next(b for row in rows for b in row if b["text"] == "🤖 Робот")
+                    self.assertEqual(parse_qs(urlsplit(robot["web_app"]["url"]).query), {
+                        "mode": ["AUTOPILOT"], "symbol": ["BTCUSDT"],
+                        "timeframe": ["5m"], "signal_id": [source_id],
+                    })
+                with patch.dict("os.environ", {}, clear=True):
+                    rows = build_tradingview_keyboard("BTCUSDT", "5", signal_id=source_id)["inline_keyboard"]
+                    robot = next(b for row in rows for b in row if b["text"] == "🤖 Робот")
+                self.assertEqual(robot["callback_data"], f"workspace:AUTOPILOT:{kind}:" + "a" * 24)
+                self.assertLessEqual(len(robot["callback_data"].encode("utf-8")), 64)
+                parsed = telegram_review._parse_workspace_callback(robot["callback_data"])
+                with (
+                    patch("signal_archive.load_frozen_signal_geometry", return_value={
+                        "signal_id": source_id, "symbol": "BTCUSDT", "timeframe": "5",
+                    }),
+                    patch.object(handoff, "deliver_workspace_link", return_value={"ok": True}) as deliver,
+                    patch.object(telegram_review, "_answer_callback"),
+                ):
+                    telegram_review._run_workspace_callback(
+                        {"id": "cb", "message": {"chat": {"id": 42}}}, parsed,
+                    )
+                deliver.assert_called_once_with("42", mode="AUTOPILOT", symbol="BTCUSDT",
+                                               timeframe="5m", signal_id=source_id)
+
+    def test_single_character_base_asset_keeps_exact_editor_source(self):
+        from notification import build_tradingview_keyboard
+        from urllib.parse import parse_qs, urlsplit
+
+        source_id = "source-original:" + "6f901d718136681f03aa8414"
+        expected = {"mode": ["EDITOR"], "symbol": ["MUSDT"],
+                    "timeframe": ["5m"], "signal_id": [source_id]}
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://83.217.213.181/login",
+        }, clear=True):
+            editor = build_tradingview_keyboard("MUSDT", "5", signal_id=source_id)["inline_keyboard"][-1][0]
+        self.assertEqual(parse_qs(urlsplit(editor["web_app"]["url"]).query), expected)
+
+        with patch.dict("os.environ", {}, clear=True):
+            editor = build_tradingview_keyboard("MUSDT", "5", signal_id=source_id)["inline_keyboard"][-1][0]
+        self.assertEqual(editor["callback_data"], "workspace:EDITOR:S:" + source_id.split(":")[1])
+        parsed = telegram_review._parse_workspace_callback(editor["callback_data"])
+        with patch.dict("os.environ", {
+            "BYBITSCANNER_TERMINAL_HTTPS_URL": "https://83.217.213.181/login",
+            "TELEGRAM_CHAT_ID": "42",
+        }, clear=True), patch("signal_archive.load_frozen_signal_geometry", return_value={
+            "signal_id": source_id, "symbol": "MUSDT", "timeframe": "5",
+        }), patch.object(handoff.requests, "get", side_effect=[
+            SimpleNamespace(status_code=200), SimpleNamespace(status_code=401),
+        ]), patch.object(handoff.telegram_gateway_client, "configured", return_value=True), \
+                patch.object(handoff.telegram_gateway_client, "send_text", return_value={"ok": True}) as send, \
+                patch.object(telegram_review, "_answer_callback") as answer:
+            telegram_review._run_workspace_callback({"id": "cb", "message": {"chat": {"id": 42}}}, parsed)
+        button = send.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(parse_qs(urlsplit(button["web_app"]["url"]).query), expected)
+        answer.assert_called_once_with("cb", "Ссылка на редактор/терминал отправлена в чат")
+
+        # The authenticated login must forward the same valid ticker.
+        import re
+        match = re.search(r"!/([^/]+)/\.test\(symbol\|\|\"\"\)", LOGIN_HTML)
+        self.assertIsNotNone(match)
+        self.assertIsNotNone(re.fullmatch(match.group(1), "MUSDT"))
+        self.assertIsNone(re.fullmatch(match.group(1), "USDT"))
+        self.assertIsNotNone(telegram_review._parse_workspace_callback("workspace:EDITOR:MUSDT:5m"))
+        self.assertIsNone(telegram_review._parse_workspace_callback("workspace:EDITOR:USDT:5m"))
 
     def test_terminal_source_callback_preserves_signal_after_archive_lookup(self):
         from notification import _owner_workspace_button
@@ -202,6 +315,15 @@ class WorkspaceTelegramHandoffTests(unittest.TestCase):
         deliver.assert_called_once_with("42", mode="EDITOR", symbol="BTCUSDT", timeframe="5m")
         pc.assert_not_called()
         answer.assert_called_once_with("callback-1", "Ссылка на редактор/терминал отправлена в чат")
+
+    def test_linux_robot_callback_retains_autopilot_destination_and_confirmation(self):
+        callback = {"id": "callback-robot", "message": {"chat": {"id": 42}}}
+        parsed = {"mode": "AUTOPILOT", "symbol": "BTCUSDT", "timeframe": "5m"}
+        with patch.object(handoff, "deliver_workspace_link", return_value={"ok": True}) as deliver, \
+                patch.object(telegram_review, "_answer_callback") as answer:
+            telegram_review._run_workspace_callback(callback, parsed)
+        deliver.assert_called_once_with("42", mode="AUTOPILOT", symbol="BTCUSDT", timeframe="5m")
+        answer.assert_called_once_with("callback-robot", "Ссылка на Автопилот отправлена в чат")
 
     def test_linux_callback_denies_unverified_connection(self):
         callback = {"id": "callback-1", "message": {"chat": {"id": 42}}}

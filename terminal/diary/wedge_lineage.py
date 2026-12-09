@@ -97,9 +97,49 @@ def _verified_wedge_entry_risk(
     }
 
 
+class _CandidateOrderIndex:
+    """Request-local exact order lookup; preserve distinct candidate rows."""
+
+    def __init__(self, candidates):
+        self.by_order = {}
+        for index, candidate in enumerate(candidates):
+            if candidate.get("trading_account_id") != "paper":
+                continue
+            if not candidate.get("robot_state_json"):
+                continue
+            try:
+                ids = _order_ids(candidate)
+            except WedgeLineageUnproven:
+                # Unrelated rejected/legacy candidates prove no entry identity.
+                continue
+            for order_id in ids:
+                self.by_order.setdefault(order_id, []).append((index, candidate, ids))
+
+    def matches(self, opening_order_ids):
+        # A multi-order candidate may occur in multiple buckets. Deduplicate
+        # only by source row position, never by candidate ID or row equality.
+        matched = {}
+        for order_id in opening_order_ids:
+            for index, candidate, ids in self.by_order.get(order_id, ()):
+                matched[index] = (candidate, ids)
+        return list(matched.values())
+
+
 def project_selected_paper_wedge(
     snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
     trade_episode_id: str, source_revision: int,
+) -> dict[str, object]:
+    """Prove exactly one completed Wedge episode, preserving actual fills/fees."""
+    return _project_selected_paper_wedge(
+        snapshot, account_id=account_id, owner=owner,
+        trade_episode_id=trade_episode_id, source_revision=source_revision,
+    )
+
+
+def _project_selected_paper_wedge(
+    snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
+    trade_episode_id: str, source_revision: int,
+    candidate_index: _CandidateOrderIndex | None = None,
 ) -> dict[str, object]:
     """Prove exactly one completed Wedge episode, preserving actual fills/fees.
 
@@ -122,9 +162,8 @@ def project_selected_paper_wedge(
     allocations = episode.allocations
     if (len(allocations) < 2 or allocations[0].role is not AllocationRole.OPEN
             or allocations[-1].role is not AllocationRole.CLOSE
-            or any(a.role not in {AllocationRole.OPEN, AllocationRole.INCREASE, AllocationRole.CLOSE}
-                   for a in allocations)
-            or any(a.role is AllocationRole.CLOSE for a in allocations[:-1])):
+            or any(a.role not in {AllocationRole.INCREASE, AllocationRole.REDUCE}
+                   for a in allocations[1:-1])):
         _deny("wedge_episode_allocations_unproven")
     if any(snapshot.origins.get(a.execution_key) is not Origin.ROBOT for a in allocations):
         _deny("wedge_mixed_controller")
@@ -144,7 +183,25 @@ def project_selected_paper_wedge(
                 or execution.quantity.value != a.quantity or execution.fee != a.fee):
             _deny("wedge_partial_or_unmatched_execution")
         rows.append((a, execution))
-    opening_order_ids = {e.order_id.value for a, e in rows[:-1]}
+    # A Wedge fee-aware BE partial is a REDUCE, not another ENTRY order.
+    # Prove the exact reduction against the outstanding quantity before
+    # checking candidate identity; otherwise its close order corrupts lineage.
+    remaining_quantity = Decimal(0)
+    for allocation, _ in rows:
+        if allocation.role in {AllocationRole.OPEN, AllocationRole.INCREASE}:
+            remaining_quantity += allocation.quantity
+        else:
+            remaining_quantity -= allocation.quantity
+        if (remaining_quantity < 0 or
+                (remaining_quantity == 0 and allocation.role is not AllocationRole.CLOSE)):
+            _deny("wedge_quantity_lifecycle_unproven")
+    if remaining_quantity != 0:
+        _deny("wedge_quantity_lifecycle_unproven")
+    opening_rows = [
+        (allocation, execution) for allocation, execution in rows
+        if allocation.role in {AllocationRole.OPEN, AllocationRole.INCREASE}
+    ]
+    opening_order_ids = {e.order_id.value for _, e in opening_rows}
     if not opening_order_ids:
         _deny("wedge_entry_missing")
     # Robot origin alone never proves candidate ownership. Both a persisted
@@ -155,23 +212,9 @@ def project_selected_paper_wedge(
     }
     if not opening_order_ids.issubset(robot_orders):
         _deny("wedge_robot_entry_ownership_unproven")
-    candidates = []
-    for candidate in evidence["candidates"]:
-        if candidate.get("trading_account_id") != "paper":
-            continue
-        if not candidate.get("robot_state_json"):
-            continue
-        try:
-            ids = _order_ids(candidate)
-        except WedgeLineageUnproven:
-            # A candidate without exact persisted entry-order identity proves
-            # nothing about this episode. Do not let unrelated rejected/legacy
-            # candidates globally veto other independent exact-ID evidence.
-            # An affected episode still remains UNPROVEN unless one unique
-            # candidate and Robot entry ledger match its actual opening orders.
-            continue
-        if ids & opening_order_ids:
-            candidates.append((candidate, ids))
+    if candidate_index is None:
+        candidate_index = _CandidateOrderIndex(evidence["candidates"])
+    candidates = candidate_index.matches(opening_order_ids)
     if len(candidates) != 1 or candidates[0][1] != opening_order_ids:
         _deny("wedge_candidate_order_ambiguous")
     candidate, _ = candidates[0]
@@ -230,7 +273,7 @@ def project_selected_paper_wedge(
         "pnl_usdt": str(episode.realized_price_pnl - episode.execution_fees),
         "execution_allocations": fills,
         "entry_risk": _verified_wedge_entry_risk(
-            trade, rows[:-1], direction=trade["direction"],
+            trade, opening_rows, direction=trade["direction"],
         ),
         "decisions_coverage": "NOT_PROVIDED",
         "market_candles_coverage": "NOT_PROVIDED",
@@ -253,16 +296,23 @@ def attach_verified_wedge_signals(
     if not isinstance(rows, list):
         return report
     enriched = []
+    # The report and all proofs share this one immutable source snapshot.
+    # No cross-request caching or source-revision-only invalidation.
+    evidence = snapshot.wedge_evidence
+    candidate_index = None
+    if "candidates" in evidence:
+        candidate_index = _CandidateOrderIndex(evidence["candidates"])
     for row in rows:
         if (not isinstance(row, dict) or row.get("cohort") != "ROBOT"
                 or not isinstance(row.get("trade_episode_id"), str)):
             enriched.append(row)
             continue
         try:
-            proof = project_selected_paper_wedge(
+            proof = _project_selected_paper_wedge(
                 snapshot, account_id="paper", owner="ROBOT",
                 trade_episode_id=row["trade_episode_id"],
                 source_revision=snapshot.source_revision,
+                candidate_index=candidate_index,
             )
         except WedgeLineageUnproven:
             enriched.append(row)

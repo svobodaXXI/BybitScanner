@@ -34,7 +34,7 @@ from tradingview_bridge import (
 from pattern_robot_integration import prepare_robot_handoff
 
 from signal_archive import load_frozen_signal_geometry, record_original_signal
-from signal_geometry_producer import build_wedge_geometry_snapshot
+from signal_geometry_producer import build_box_geometry_snapshot, build_wedge_geometry_snapshot
 from signal_geometry_snapshot import canonical_bytes
 
 from timeframe_format import format_timeframe_ru
@@ -129,7 +129,8 @@ CHARTS_DIR = "charts"
 
 
 def archive_source_chart(*, symbol, timeframe, pattern, text, chart_path,
-                         formation_id=None, geometry=None, frozen_candles=None):
+                         formation_id=None, geometry=None, frozen_candles=None,
+                         box_formation=None):
     """Archive the exact original chart for identity-based Telegram navigation.
 
     Returns (callback token or None, PNG bytes or None). This is presentation
@@ -150,8 +151,12 @@ def archive_source_chart(*, symbol, timeframe, pattern, text, chart_path,
     # OHLC and rays in the deterministic handle; retries of the same source
     # still resolve to exactly one archived record.
     provisional_id = "source-original:" + "0" * 24
-    frozen = build_wedge_geometry_snapshot(
-        provisional_id, symbol, timeframe, geometry, frozen_candles,
+    frozen = (
+        build_box_geometry_snapshot(
+            provisional_id, symbol, timeframe, box_formation, frozen_candles,
+        ) if box_formation is not None else build_wedge_geometry_snapshot(
+            provisional_id, symbol, timeframe, geometry, frozen_candles,
+        )
     )
     token_input = (
         f"{symbol}|{timeframe}|".encode("utf-8")
@@ -173,6 +178,7 @@ def archive_source_chart(*, symbol, timeframe, pattern, text, chart_path,
             f"origin:{symbol}:{timeframe}:{formation_id}",
             symbol=symbol, timeframe=timeframe,
             pattern=pattern, text=text, image_bytes=image,
+            reuse_image_from=source_id,
         )
     # An image can be archived when source geometry is invalid or unavailable.
     # Never give Telegram an exact handle that Editor cannot reopen.
@@ -418,12 +424,13 @@ def _owner_workspace_button(mode, symbol, timeframe, signal_id=None):
             pass
     # Preserve the immutable signal identity even when only a callback can be
     # delivered; a 24-hex source handle fits Telegram's 64-byte callback limit.
-    if mode in ("EDITOR", "TERMINAL") and isinstance(signal_id, str):
+    if mode in ("EDITOR", "TERMINAL", "AUTOPILOT") and isinstance(signal_id, str):
         import re
         match = re.fullmatch(r"(source-original|mirror-origin):([0-9a-f]{24})", signal_id)
         if match:
             source_kind = "S" if match.group(1) == "source-original" else "M"
-            return {"text": "✏️ Редактор" if mode == "EDITOR" else "🖥 Терминал",
+            return {"text": {"EDITOR": "✏️ Редактор", "TERMINAL": "🖥 Терминал",
+                             "AUTOPILOT": "🤖 Робот"}[mode],
                     "callback_data": f"workspace:{mode}:{source_kind}:{match.group(2)}"}
     label = {"EDITOR": "✏️ Редактор", "TERMINAL": "🖥 Терминал",
              "AUTOPILOT": "🤖 Робот"}[mode]
@@ -438,6 +445,7 @@ def build_tradingview_keyboard(
     robot_candidate_id=None,
     robot_status_button=False,
     signal_id=None,
+    editor_available=True,
 ):
     """Telegram inline keyboard for TradingView and read-only owner navigation."""
 
@@ -483,16 +491,19 @@ def build_tradingview_keyboard(
     # is view-only navigation and must never approve or create a candidate.
     tf = {"1": "1m", "5": "5m", "15": "15m", "60": "1h", "D": "1d"}.get(timeframe, timeframe)
     if include_review_actions and tf in ("15s", "1m", "5m", "15m", "1h", "1d"):
-        keyboard.append([_owner_workspace_button("AUTOPILOT", symbol, tf)])
+        keyboard.append([_owner_workspace_button("AUTOPILOT", symbol, tf, signal_id=signal_id)])
 
     # Owner callback targets the listener on the PC, not the phone browser.
     # The listener prepares the local UI; HTTPS/QR are delivered separately.
     if include_review_actions:
         if tf in ("15s", "1m", "5m", "15m", "1h", "1d"):
-            keyboard.append([
-                _owner_workspace_button("EDITOR", symbol, tf, signal_id=signal_id),
-                _owner_workspace_button("TERMINAL", symbol, tf, signal_id=signal_id),
-            ])
+            # A MIRROR source without verified immutable Editor geometry must
+            # never offer a symbol-only Editor button leading to live candles.
+            buttons = []
+            if editor_available:
+                buttons.append(_owner_workspace_button("EDITOR", symbol, tf, signal_id=signal_id))
+            buttons.append(_owner_workspace_button("TERMINAL", symbol, tf, signal_id=signal_id))
+            keyboard.append(buttons)
 
     return {
         "inline_keyboard": keyboard
@@ -648,6 +659,7 @@ def send_signal(
             pattern=result.get("pattern", ""), text=message,
             image_bytes=archived_image, photo_response=owner_photo_response,
             geometry_snapshot=candidate_geometry,
+            reuse_image_from=(f"source-original:{source_token}" if source_token else None),
             # Keep the original Editor identity alongside the candidate copy.
             # A duplicate must reopen the same reviewed frozen source, not
             # create an independent per-candidate correction history.

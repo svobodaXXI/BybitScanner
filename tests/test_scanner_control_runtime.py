@@ -6,6 +6,7 @@ import unittest
 
 from terminal.domain.models import TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
+from terminal.runtime.scanner_process import ScannerReadTimeout
 from terminal.runtime.paper_runtime import (
     SCANNER_PAUSED,
     SCANNER_RUNNING,
@@ -299,6 +300,75 @@ class ScannerControlRuntimeRealThreadTests(unittest.TestCase):
                 runtime.stop_scanner()
             finally:
                 runtime.close()
+
+    def test_repeated_typed_timeout_exhausts_retry_and_stops(self):
+        with tempfile.TemporaryDirectory() as temp:
+            calls = []
+            def failed_scan(*, child_started, **_callbacks):
+                if child_started(8282 + len(calls)):
+                    calls.append(True)
+                    raise ScannerReadTimeout("Bybit read timeout")
+            runtime = ScannerControlRuntime(
+                lambda: SQLiteStore.open(Path(temp) / "terminal.db"), ACCOUNT_ID,
+                scan_pass=failed_scan, clock_ms=lambda: int(time.time() * 1000),
+                scan_interval_s=0.05,
+            )
+            runtime.start()
+            try:
+                runtime.start_scanner()
+                deadline = time.monotonic() + 5.0
+                while not runtime.worker_quiescent() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(runtime.worker_quiescent())
+                self.assertEqual(runtime.status().mode, SCANNER_STOPPED)
+                self.assertEqual(runtime.status().reason, "scanner_process_error:ScannerReadTimeout")
+                self.assertEqual(len(calls), 2)
+            finally:
+                runtime.close()
+
+    def test_stop_or_pause_after_timeout_does_not_start_a_retry(self):
+        for command in ("stop_scanner", "pause_scanner"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as temp:
+                failed = threading.Event()
+                release = threading.Event()
+                calls = []
+                def scan(*, child_started, stop_requested, **_callbacks):
+                    if not child_started(8282 + len(calls)):
+                        return
+                    calls.append(True)
+                    if len(calls) == 1:
+                        failed.set()
+                        release.wait(5)
+                        raise ScannerReadTimeout("Bybit read timeout")
+                    while not stop_requested():
+                        time.sleep(0.01)
+                runtime = ScannerControlRuntime(
+                    lambda: SQLiteStore.open(Path(temp) / "terminal.db"), ACCOUNT_ID,
+                    scan_pass=scan, clock_ms=lambda: int(time.time() * 1000),
+                    scan_interval_s=0.05,
+                )
+                runtime.start()
+                try:
+                    runtime.start_scanner()
+                    self.assertTrue(failed.wait(5))
+                    getattr(runtime, command)()
+                    release.set()
+                    time.sleep(0.30)
+                    self.assertEqual(len(calls), 1)
+                    if command == "pause_scanner":
+                        self.assertEqual(runtime.status().mode, SCANNER_PAUSED)
+                        runtime.resume_scanner()
+                        deadline = time.monotonic() + 5
+                        while len(calls) < 2 and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertEqual(len(calls), 2)
+                        runtime.stop_scanner()
+                    else:
+                        self.assertEqual(runtime.status().mode, SCANNER_STOPPED)
+                        self.assertTrue(runtime.worker_quiescent())
+                finally:
+                    release.set()
+                    runtime.close()
 
     def test_child_error_stops_session_without_retry(self):
         with tempfile.TemporaryDirectory() as temp:

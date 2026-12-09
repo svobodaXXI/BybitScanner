@@ -20,6 +20,18 @@ def test_caption_does_not_claim_paper_authorization_or_denial():
     }
     for kind in ("breakout", "first_retest"):
         caption = mirror_caption(row, kind)
-        assert "PAPER-допуск и исполнение проверяются отдельно" in caption
-        assert "PAPER-допуск MIRROR не авторизован" not in caption
-        assert "MIRROR · 0GUSDT 5m" in caption
+        assert "PAPER-допуск" not in caption
+        assert "🪞 0GUSDT · 5m\nИсточник не подтверждён" == caption
+
+
+def test_caption_origin_is_independent_of_retest_and_slope():
+    row = {"symbol": "OGUSDT", "timeframe": "5",
+           "level": {"source": "swing_zone"}}
+    assert mirror_caption(row, "breakout") == (
+        "🪞 OGUSDT · 5m\nГоризонтальный зеркальный уровень\nСмена роли не подтверждена"
+    )
+    row["level"] = {"source": "pattern_boundary", "pattern": "Rising Wedge",
+                    "boundary": {"slope_per_ms": 0}}
+    assert mirror_caption(row, "breakout") == (
+        "🪞 OGUSDT · 5m\nГраница паттерна · Rising Wedge"
+    )

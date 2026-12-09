@@ -1,12 +1,12 @@
 [CmdletBinding()]
 param(
  [ValidateSet("EDITOR","TERMINAL","AUTOPILOT")][string]$Mode,
- [ValidatePattern('^[A-Z0-9]{2,32}USDT$')][string]$Symbol,
+ [ValidatePattern('^[A-Z0-9]{1,32}USDT$')][string]$Symbol,
  [ValidateSet("15s","1m","5m","15m","1h","1d")][string]$Timeframe,
- [ValidatePattern('^source-original:[0-9a-f]{24}$')][string]$SignalId
+ [ValidatePattern('^(source-original|mirror-origin):[0-9a-f]{24}$')][string]$SignalId
 )
 $ErrorActionPreference = "Stop"
-if ($SignalId -and $Mode -ne "EDITOR") { throw "Signal identity is only valid in EDITOR mode" }
+if ($SignalId -and ($Mode -notin @("EDITOR", "AUTOPILOT") -or ($Mode -eq "EDITOR" -and $SignalId -notmatch '^source-original:'))) { throw "Invalid signal identity for workspace mode" }
 $port = 4173
 $root = Split-Path -Parent $PSScriptRoot
 $launcher = Join-Path $PSScriptRoot "start_workspace_web.ps1"

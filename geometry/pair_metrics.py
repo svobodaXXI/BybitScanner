@@ -16,6 +16,7 @@ upper / lower geometry candidates.
 
 
 from .compression import calculate_compression
+from .envelope_metrics import evaluate_formation_body_fit, evaluate_strict_wedge_wicks
 
 
 def line_value(
@@ -311,6 +312,264 @@ def _triangle_impulse_leg(
     )
 
 
+def _confirmed_plateau_reversal(side, first, stop, candles, current_index):
+    """Last contact of the first confirmed equal-price extremum plateau.
+
+    Owner rule: use the latest equal low (mirrored equal high) in a
+    contiguous plateau, not the earliest. This avoids leaving the later
+    equal low below a rising lower ray, or the later equal high above a
+    falling upper ray.
+
+    Local evidence only: never inserts a structural pivot or creates a
+    line anchor. The whole plateau and both strict neighborhoods must
+    be closed, and confirmation must precede the next same-side swing.
+    """
+    from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
+
+    if candles is None or current_index is None or side not in ("high", "low"):
+        return None
+    if not 0 <= current_index < len(candles) or side not in candles.columns:
+        return None
+    from pivots import confirmed_equal_extrema
+    values = candles[side].iloc[:current_index+1].to_numpy(dtype=float)
+    # The complete plateau must begin inside the requested episode.
+    for p in confirmed_equal_extrema(values, side, PIVOT_LEFT, PIVOT_RIGHT):
+        j = p["index"]
+        i = j
+        while i > 0 and values[i-1] == values[j]:
+            i -= 1
+        if first <= i and j+PIVOT_RIGHT < stop:
+            return j, p["price"]
+    return None
+
+
+def _countertrend_start_witness(side, a, pa, b, pb, same, opposite, candles, current_index):
+    """A proved intermediate countertrend pivot, not a universal impulse-size gate.
+
+    Reuse the coarse impulse origin. Only reject A when a prior more extreme
+    same-side pivot, a weaker incoming leg, continuation to a new opposite
+    extreme B, and a confirmed contracting B/C/D episode all agree.
+    No witness (including incomplete history) leaves the legacy gate intact.
+    """
+    if candles is None or a is None or b is None or pa is None or pb is None:
+        return None
+    other = "low" if side == "high" else "high"
+    sign = 1 if side == "high" else -1
+    def points(source):
+        return sorted((p["index"], float(p["price"])) for p in (source or [])
+                      if p.get("index") is not None and p.get("price") is not None
+                      and p["index"] <= current_index)
+    sp, op = points(same), points(opposite)
+    pa, pb = float(pa), float(pb)
+    if (a, pa) not in sp or (b, pb) not in op:
+        return None
+    if not any(i < a and sign * (p - pa) > 0 for i, p in sp):
+        return None
+    if next((i for i, _ in op if i > a), None) != b:
+        return None
+    origin, _ = _triangle_impulse_leg(side, a, pa, pb, same, opposite)
+    if origin is None:
+        return None
+    po = dict(op).get(origin)
+    if po is None or not (abs(pa-po) < abs(pb-pa) and sign * (pb-po) < 0):
+        return None
+    c = next(((i,p) for i,p in sp if i > b), None)
+    if c is None:
+        return None
+    d = next(((i,p) for i,p in op if i > c[0]), None)
+    if not sign * (c[1]-pb) > 0:
+        return None
+    # The strict pivot detector deliberately excludes equal-price turns.
+    # Only when its next opposite point cannot even witness a reversal,
+    # use a closed, strictly bounded plateau before the next same-side
+    # swing. Do not substitute for a real but non-contracting reversal.
+    if d is None or not sign * (c[1]-d[1]) > 0:
+        next_same = next((i for i,_ in sp if i > c[0]), current_index+1)
+        stop = min(next_same, d[0] if d is not None else current_index+1)
+        d = _confirmed_plateau_reversal(other, c[0]+1, stop, candles, current_index)
+    if (d is None or not sign * (c[1]-d[1]) > 0
+            or not abs(d[1]-c[1]) < abs(c[1]-pb)):
+        return None
+    _, dominates = _triangle_impulse_leg(other, b, pb, c[1], opposite, same)
+    if not dominates:
+        return None
+    # The new impulse terminal B must be the actual extreme through C.
+    if not _is_leg_extreme(other, pb, a, c[0], candles, opposite):
+        return None
+    try:
+        if any(float(candles.iloc[i][s]) != p for i,p,s in
+               ((a,pa,side),(origin,po,other),(b,pb,other),
+                (c[0],c[1],side),(d[0],d[1],other))):
+            return None
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    return b
+
+
+def first_wave_extension_valid(upper_line, lower_line, highs, lows):
+    """Recognize a confirmed extension of A->B, not an arbitrary skipped pivot.
+
+    The chronological first anchor A is immutable. A later opposite anchor
+    B can replace the nearest opposite pivot only if it strictly extends
+    every earlier opposite contact, with an intervening confirmed counter
+    pivot that never returns to A. Both anchors must be real confirmed
+    pivots and the established coarse incoming leg must dominate A->B.
+    The full evaluator additionally verifies the closed-candle extremes
+    and the normal A/B/C contraction. No future pivots or new thresholds.
+    """
+    try:
+        upper = (upper_line["anchor_index"], float(upper_line["anchor_price"]))
+        lower = (lower_line["anchor_index"], float(lower_line["anchor_price"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if upper[0] == lower[0]:
+        return False
+    if upper[0] < lower[0]:
+        a, b, side, same, opposite, sign = upper, lower, "high", highs, lows, -1
+    else:
+        a, b, side, same, opposite, sign = lower, upper, "low", lows, highs, 1
+    same = same or []
+    opposite = opposite or []
+    def points(source):
+        return [(p["index"], float(p["price"])) for p in source
+                if isinstance(p, dict) and p.get("index") is not None
+                and p.get("price") is not None]
+    sp, op = points(same), points(opposite)
+    if a not in sp or b not in op or sign * (b[1] - a[1]) <= 0:
+        return False
+    earlier = [(i, p) for i, p in op if a[0] < i < b[0]]
+    if not earlier or any(sign * (b[1] - p) <= 0 for i, p in earlier):
+        return False
+    counter = [(i, p) for i, p in sp if a[0] < i < b[0]]
+    if not any(min(i for i, _ in earlier) < i for i, _ in counter):
+        return False
+    if any(sign * (p - a[1]) <= 0 for _, p in counter):
+        return False
+    _, valid = _triangle_impulse_leg(side, a[0], a[1], b[1], same, opposite)
+    return valid
+
+
+def _confirmed_triangle_wick_extension(side, skipped, b, points, candles, end, current_index):
+    """A dominant skipped outer contact and nested turns, replaced by a confirmed extreme.
+
+    A triangle ray from the earlier contact cannot contain either wick,
+    even at the horizontal limiting slope. Both bodies must stay inside
+    that limit, and the new confirmed B must be the outer extreme.
+    Not a general waiver for an isolated spike or a later unrelated swing.
+    The caller has already established clean enclosing candidate rays.
+    """
+    from .triangle_boundaries import PIVOT_LEFT, PIVOT_RIGHT
+    import math
+
+    if not skipped or not 0 <= b-PIVOT_LEFT < b < b+PIVOT_RIGHT <= end <= current_index:
+        return False
+    col, sign = ("high", 1) if side == "upper" else ("low", -1)
+    # The first outer contact must dominate all intermediate same-side
+    # pivots. A smaller nested turn does not create a new outer boundary.
+    # Prove impossibility against the most permissive horizontal limit.
+    old = min(skipped, key=lambda p:p["index"])
+    if any(p["index"] != old["index"] and sign*(float(p["price"])-float(old["price"])) >= 0
+           for p in skipped):
+        return False
+    new = next((p for p in points if p["index"] == b), None)
+    if new is None:
+        return False
+    try:
+        i, price = old["index"], float(old["price"])
+        new_price = float(new["price"])
+        if not (0 <= i < b and math.isfinite(price) and math.isfinite(new_price)
+                and price > 0 and sign*(new_price-price)>0):
+            return False
+        if float(candles[col].iloc[i]) != price or float(candles[col].iloc[b]) != new_price:
+            return False
+        # Independently verify the real closed 3/3 extreme, not merely a
+        # candidate point. The neighboring excess is not a second pivot.
+        neighborhood = candles[col].iloc[b-PIVOT_LEFT:b+PIVOT_RIGHT+1]
+        if len(neighborhood) != PIVOT_LEFT+PIVOT_RIGHT+1 or any(
+                not math.isfinite(float(v)) or sign*(new_price-float(v)) <= 0
+                for j,v in enumerate(neighborhood,b-PIVOT_LEFT) if j != b):
+            return False
+        excess = []
+        for j in range(i+1,end+1):
+            row = candles.iloc[j]
+            wick, o, c = float(row[col]), float(row.open), float(row.close)
+            if not all(math.isfinite(v) and v>0 for v in (wick,o,c)):
+                return False
+            if sign*(o-price)>0 or sign*(c-price)>0:
+                return False
+            if sign*(wick-price)>0:
+                excess.append(j)
+        return excess == [b,b+1]
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
+
+
+def _extension_has_outer_contour_evidence(upper_candidate, lower_candidate,
+                                          highs, lows, candles, current_index):
+    """Prove the earlier B cannot enclose this episode, not merely a worse fit.
+
+    Hold the opposite boundary fixed. A converging upper ray cannot be
+    steeper than the lower ray; a converging lower ray cannot be flatter
+    than the upper ray. For a triangle the moved side also has its own
+    required slope sign. The limiting slope is therefore the most outward
+    possible ray through the skipped pivot, NOT a published boundary.
+    A later structural contact within a multi-body breach run beyond that
+    limit proves every admissible ray through the skipped pivot fails.
+    For triangles, a confirmed replacement extreme with two adjacent
+    excess wicks and no excess body can also disprove that limiting ray.
+    Require the proposed two real rays to enclose all candles to their
+    actual supporting END. No candle evidence, no exception to A/B.
+    """
+    if candles is None:
+        return False
+    upper, lower = upper_candidate["line"], lower_candidate["line"]
+    try:
+        ui, li = upper["anchor_index"], lower["anchor_index"]
+        us, ls = upper["slope"], lower["slope"]
+        end = max(p["index"] for candidate in (upper_candidate, lower_candidate)
+                  for p in (candidate.get("points") or []))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not (us < ls and ((us < 0 and ls < 0) or (0 < us and 0 < ls)
+                         or (us < 0 < ls))):
+        return False
+    if end > current_index:
+        return False
+    if any(evaluate_strict_wedge_wicks(line, candles, side, end, current_index) != []
+           for side, line in (("upper", upper), ("lower", lower))):
+        return False
+    if li < ui:
+        side, a, b, points = "upper", li, ui, highs or []
+        limit = 0 if us < 0 < ls else ls
+    else:
+        side, a, b, points = "lower", ui, li, lows or []
+        limit = 0 if us < 0 < ls else us
+    # Must contain a subsequent confirmed structural contact, not just
+    # the new B or an isolated wick. Keep the existing ATR body measure.
+    later = {p["index"] for p in points if b < p["index"] <= end}
+    skipped = [p for p in points if a < p["index"] < b]
+    if not later or not skipped:
+        return False
+    for p in skipped:
+        i, price = p["index"], float(p["price"])
+        bound = dict(anchor_index=i, slope=limit, intercept=price-limit*i)
+        bound_upper, bound_lower = (bound, lower) if side == "upper" else (upper, bound)
+        fit = evaluate_formation_body_fit(bound_upper, bound_lower, candles, end)
+        if fit is None or not any(
+                last >= max(first, b+1)+1
+                and any(max(first, b+1) <= k <= last for k in later)
+                for first, last in fit[side]["breach_runs"]):
+            # Only triangles: the horizontal limiting ray also fails
+            # when a confirmed replacement extreme and its adjacent
+            # closed wick both exceed it. Keep the existing sustained-body
+            # route unchanged, including its wedge behavior.
+            return (us < 0 < ls
+                    and first_wave_extension_valid(upper, lower, highs, lows)
+                    and _confirmed_triangle_wick_extension(
+                        side, skipped, b, points, candles, end, current_index))
+    return True
+
+
 def calculate_pair_metrics(
     upper_candidate,
     lower_candidate,
@@ -496,6 +755,9 @@ def calculate_pair_metrics(
     secondary_anchor = None
     expected_secondary_index = None
     sequence_valid = False
+    extended_first_wave = False
+    extension_outer_contour_valid = None
+    countertrend_start_witness = None
 
     if (
         upper_slope > 0
@@ -593,10 +855,27 @@ def calculate_pair_metrics(
                 else None
             )
 
-        # The second anchor must be the immediate next confirmed
-        # opposite-side pivot after the first anchor -- not merely any
-        # later opposite-side pivot skipped forward to from a
-        # different, later episode.
+        # Default: the next confirmed opposite-side pivot. A later B is
+        # allowed only with shared evidence of an extending first wave.
+        if (secondary_anchor != expected_secondary_index
+                and first_wave_extension_valid(upper_line, lower_line, highs, lows)):
+            extended_first_wave = True
+
+        # Do not let a later pivot mask an earlier, more extreme candle.
+        # Pivots establish the extension; closed candle prices attest it.
+        extension_terminal = not extended_first_wave or _is_leg_extreme(
+            "low" if primary_side == "high" else "high",
+            float(secondary_price), primary_anchor, secondary_anchor,
+            candles, opposite_points
+        )
+        if extended_first_wave:
+            extension_outer_contour_valid = _extension_has_outer_contour_evidence(
+                upper_candidate, lower_candidate, highs, lows, candles, current_index
+            )
+            # The proposed extension is not the expected structural B
+            # until its terminal extreme and enclosing contour are proven.
+            if extension_terminal and extension_outer_contour_valid:
+                expected_secondary_index = secondary_anchor
 
         # The first anchor must END the preceding impulse: the impulse leg
         # starts at the last confirmed opposite-side pivot before it and
@@ -707,6 +986,18 @@ def calculate_pair_metrics(
                     opposite_points
                 )
 
+        # A/B/C alone can accept a small countertrend leg inside the
+        # preceding directional impulse. Reject only a proven continuation
+        # and already confirmed subsequent contracting episode, not all
+        # wedges whose coarse incoming leg is shorter than A->B.
+        if (anchor_family in ("rising", "falling")
+                and first_anchor_terminal and swing_contraction_valid
+                and not extended_first_wave):
+            countertrend_start_witness = _countertrend_start_witness(
+                primary_side, primary_anchor, primary_price, secondary_anchor,
+                secondary_price, same_points, opposite_points, candles, current_index
+            )
+
         # TRI-WAVE-1: a triangle's first wave A->B is one swing -- A and B
         # are adjacent opposite-type confirmed pivots, so no confirmed pivot
         # on A's side lies strictly between them (owner case KERNELUSDT 5m:
@@ -745,8 +1036,15 @@ def calculate_pair_metrics(
             and first_anchor_terminal
             and swing_contraction_valid
             and impulse_leg_valid
-            and first_wave_single
+            and (first_wave_single or extended_first_wave)
+            and extension_terminal
+            and (not extended_first_wave or extension_outer_contour_valid)
         )
+        # Only a candidate that passed every preexisting sequence gate can
+        # supply countertrend comparison evidence. The witness is not admission.
+        if not sequence_valid:
+            countertrend_start_witness = None
+        sequence_valid = sequence_valid and countertrend_start_witness is None
 
     else:
 
@@ -795,6 +1093,15 @@ def calculate_pair_metrics(
 
         "first_wave_single":
             first_wave_single,
+
+        "countertrend_start_witness":
+            countertrend_start_witness,
+
+        "extended_first_wave":
+            extended_first_wave,
+
+        "extension_outer_contour_valid":
+            extension_outer_contour_valid,
 
         "valid":
             sequence_valid

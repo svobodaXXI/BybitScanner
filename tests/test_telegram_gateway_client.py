@@ -240,5 +240,54 @@ class TelegramGatewayTests(unittest.TestCase):
 
 
 
+
+    @patch("telegram_gateway_client.requests.Session")
+    def test_owner_approval_unknown_send_never_retries(self, session_cls):
+        session_cls.return_value.post.side_effect = gateway.requests.ConnectTimeout("lost")
+        with self.assertRaises(gateway.requests.ConnectTimeout):
+            gateway.send_text("12345", "Exact PAPER approval", retry=False)
+        self.assertEqual(session_cls.return_value.post.call_count, 1)
+
+
+    @patch("telegram_gateway_client.requests.Session")
+    def test_scanner_transport_backoff_shared_by_text_and_photo(self, session_cls):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        accepted = MagicMock(status_code=200, headers={})
+        accepted.json.return_value = {"ok": True, "result": {"message_id": 7}}
+        post = session_cls.return_value.post
+        post.side_effect = [gateway.requests.ReadTimeout("lost"), accepted]
+        with TemporaryDirectory() as root:
+            file = Path(root) / "immutable.png"
+            file.write_bytes(b"png")
+            with patch("time.monotonic", return_value=100.0) as clock:
+                with gateway.scanner_delivery_budget():
+                    with self.assertRaisesRegex(gateway.TelegramGatewayError, "TRANSIENT_TRANSPORT"):
+                        gateway.send_text("12345", "signal")
+                    with self.assertRaisesRegex(gateway.TelegramGatewayError, "SCANNER_TRANSPORT_BACKOFF"):
+                        gateway.send_photo_upload("12345", file)
+                    self.assertEqual(post.call_count, 1)
+                    clock.return_value = 160.0
+                    self.assertTrue(gateway.send_photo_upload("12345", file)["ok"])
+                self.assertEqual(post.call_count, 2)
+
+    @patch("telegram_gateway_client.requests.Session")
+    def test_scanner_http_backoff_does_not_leak_to_other_callers(self, session_cls):
+        failed = MagicMock(status_code=503, headers={})
+        post = session_cls.return_value.post
+        post.return_value = failed
+        with patch("time.monotonic", return_value=100.0):
+            with gateway.scanner_delivery_budget():
+                with self.assertRaisesRegex(gateway.TelegramGatewayError, "TRANSIENT_HTTP"):
+                    gateway.send_text("12345", "signal")
+                with self.assertRaisesRegex(gateway.TelegramGatewayError, "SCANNER_TRANSPORT_BACKOFF"):
+                    gateway.send_text("12345", "next signal")
+                self.assertEqual(post.call_count, 1)
+            with patch("time.sleep"):
+                with self.assertRaisesRegex(gateway.TelegramGatewayError, "TRANSIENT_HTTP"):
+                    gateway.send_text("12345", "ordinary notice")
+            self.assertEqual(post.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

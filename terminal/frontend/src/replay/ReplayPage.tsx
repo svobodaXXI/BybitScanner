@@ -4,17 +4,20 @@ import {
 } from "lightweight-charts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  completeHourlyCandles, nextClosedCandleCursor, parseReplayDocument, syntheticReplay, simulationActionJournal, visibleReplay, visibleGeometry, visibleGeometryHistory, visibleEarlyGeometry, earlyGeometryTimeline, visibleEarlyGeometryTimeline, visiblePriorLevels, visiblePriorBreaks, visibleDmi, visibleObservations,
+  replayPricePrecision, completeHourlyCandles, nextClosedCandleCursor, parseReplayDocument, syntheticReplay, simulationActionJournal, visibleReplay, visibleGeometry, visibleGeometryHistory, visibleEarlyGeometry, earlyGeometryTimeline, visibleEarlyGeometryTimeline, visiblePriorLevels, visiblePriorBreaks, visibleDmi, visibleObservations,
   visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy,
   type ReplayDocument, type ReplayEvent, type PublicScannerObservation,
 } from "./replayModel";
-import { visibleExecutionMarkers, TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR } from "./executionMarkers";
+import { visibleExecutionMarkers } from "./executionMarkers";
+import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visibleBoxPlanTimeline, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
-import { rayEndPoint } from "../chart/drawingGeometry";
+import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
+import { verifiedEpisodeHistoryWindow } from "./paperEpisodeWindow";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
+import { drawingTools, DrawingToolIcon } from "../chart/drawingToolCatalog";
 import type { DrawingObject, DrawingTool } from "../chart/drawingModel";
 import { chartLogicalAtTime, drawingLogicalToTime, timeAtChartLogical, timeToDrawingLogical } from "./replayDrawingCoordinates";
 import { RunSetupPanel } from "./RunSetupPanel";
@@ -33,40 +36,6 @@ function evidenceTimestampUtc(timeMs: number): string {
 }
 import "./replay.css";
 
-// The replay tools share the terminal's compact icon-first interaction, with
-// real vector pictograms rather than font-dependent textual approximations.
-const REPLAY_DRAWING_TOOLS: Array<{ tool: DrawingTool; label: string }> = [
-  { tool: "crosshair", label: "Курсор / сдвиг" },
-  { tool: "select", label: "Редактировать" },
-  { tool: "trend", label: "Трендовая" },
-  { tool: "horizontal", label: "Горизонталь" },
-  { tool: "ray", label: "Луч" },
-  { tool: "horizontal-ray", label: "Горизонтальный луч" },
-  { tool: "vertical", label: "Вертикаль" },
-  { tool: "fibonacci", label: "Fibonacci" },
-  { tool: "ruler", label: "Линейка" },
-  { tool: "rectangle", label: "Прямоугольник" },
-];
-const REPLAY_TOOL_PATHS: Record<DrawingTool | "delete" | "undo", string> = {
-  crosshair: "M12 2v20M2 12h20M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6",
-  select: "M4 3l5 17 3.4-6.6L19 10z",
-  trend: "M4 20L20 4M4 17v3h3M17 4h3v3",
-  horizontal: "M3 12h18M3 9v6M21 9v6",
-  ray: "M3 20L20 3M14 3h6v6",
-  "horizontal-ray": "M3 12h18M15 6l6 6-6 6",
-  vertical: "M12 3v18M9 3h6M9 21h6",
-  fibonacci: "M4 3v18M3 18h18M5 14h16M7 10h14M10 6h11",
-  ruler: "M4 19L19 4l2 2L6 21zM10 14l-2-2M13 11l-2-2M16 8l-2-2",
-  rectangle: "M4 5h16v14H4zM4 9v2M20 13v2",
-  delete: "M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 10v7M14 10v7",
-  undo: "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-2",
-};
-function ReplayToolIcon({ tool }: { tool: DrawingTool | "delete" | "undo" }) {
-  return <svg className="replay-tool-icon" viewBox="0 0 24 24"
-    data-tool-icon={tool} aria-hidden="true" focusable="false">
-    <path d={REPLAY_TOOL_PATHS[tool]} />
-  </svg>;
-}
 const PLAYER_PATHS = {
   play: "M7 4L20 12L7 20Z",
   pause: "M6 4h4v16H6zM14 4h4v16h-4z",
@@ -108,6 +77,15 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   const shown = useMemo(() => visibleReplay(document.events, cursor), [document, cursor]);
   const displayCandles = useMemo(() => timeframe === "1h"
     ? completeHourlyCandles(shown.candles) : shown.candles, [shown.candles, timeframe]);
+  const pricePrecision = useMemo(() => replayPricePrecision(shown.candles), [shown.candles]);
+  const paperFibonacci = useMemo(() => visiblePaperFibonacci(
+    paperFacts, paperOverlay, shown.lastTimeMs,
+  ), [paperFacts, paperOverlay, shown.lastTimeMs]);
+  const paperBoundaries = useMemo(() => visiblePaperBoundaryDrawings(
+    paperFacts, paperOverlay, shown.lastTimeMs, displayCandles,
+  ), [paperFacts, paperOverlay, shown.lastTimeMs, displayCandles]);
+  const paperReferenceDrawings = useMemo(() => [...paperBoundaries, ...paperFibonacci],
+    [paperBoundaries, paperFibonacci]);
   // Build a frozen visual-only record once per archive. Each already
   // revealed provisional line persists as drawn; rewinding masks its future.
   const earlyTimeline = useMemo(() => earlyGeometryTimeline(document), [document]);
@@ -196,6 +174,12 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   }, []);
 
   useEffect(() => {
+    series.current?.applyOptions({
+      priceFormat: { type: "price", precision: pricePrecision, minMove: 10 ** -pricePrecision },
+    });
+  }, [pricePrecision]);
+
+  useEffect(() => {
     const candleSeries = series.current;
     if (!candleSeries) return;
     candleSeries.setData(displayCandles.map((c) => ({
@@ -259,7 +243,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
 
       // Reuse the terminal's existing two-anchor ray projection. Source
       // anchors/time of knowledge come from the frozen causal geometry feed;
-      // DrawingOverlay's rayEndPoint extends the line to the price pane edge.
+      // The shared boundary primitive extends rays to the price pane edge.
       // Never refit the line to the replayed price candles.
       const knownLines = showTrendGeometry ? visibleGeometry(document, shown.lastTimeMs) : [];
       const historicalLines = showTrendGeometry ? visibleGeometryHistory(document, shown.lastTimeMs) : [];
@@ -286,8 +270,8 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
           ? displayCandles.slice().reverse().find(bar => bar.start_ms < retiredAt)
           : displayCandles.at(-1);
         if (!startingBar || !endingBar || startingBar.start_ms >= endingBar.start_ms) continue;
-        const priceAt = (at_ms: number) => line.from_price +
-          (line.to_price - line.from_price) * (at_ms - line.from_ms) / (line.to_ms - line.from_ms);
+        const priceAt = (at_ms: number) => frozenLinePriceAt(
+          line.from_ms, line.from_price, line.to_ms, line.to_price, at_ms);
         const x1 = api.timeScale().timeToCoordinate((startingBar.start_ms / 1000) as UTCTimestamp);
         const x2 = api.timeScale().timeToCoordinate((endingBar.start_ms / 1000) as UTCTimestamp);
         const y1 = candleSeries.priceToCoordinate(priceAt(startingBar.start_ms));
@@ -298,68 +282,44 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         const tailPx = retiredAt === undefined ? 0 : Math.max(0, Math.min(8, priceWidth - x2));
         const end = retiredAt !== undefined
           ? { x: x2 + tailPx, y: y2 + (x2 > x1 ? (y2 - y1) * tailPx / (x2 - x1) : 0) }
-          : rayEndPoint(
-              { x: x1, y: y1 }, { x: x2, y: y2 },
-              { width: priceWidth, height: paneHeight },
-            );
+          : { x: x2, y: y2 };
         context.beginPath();
         // Main H1 and reference M5 stay solid and fully opaque in the archive.
         // Dashed yellow exclusively identifies a TARGET_1H line.
         context.strokeStyle = line.kind === "REFERENCE_5M" ? "#57aaff" : "#f6dc59";
         context.lineWidth = 1;
         context.setLineDash(line.kind === "TARGET_1H" ? [6, 4] : []);
-        context.moveTo(x1, y1);
-        context.lineTo(end.x, end.y);
+        appendBoundaryPath(context, { x: x1, y: y1 }, end,
+          retiredAt === undefined ? { width: priceWidth, height: paneHeight } : undefined);
         context.stroke();
         paintedGeometry += 1;
       }
       context.setLineDash([]);
-      // Source-original detector geometry is read-only archive evidence and
-      // DISTINCT from the dynamically computed yellow H1 / blue M5 lines.
-      // The exact anchors are never refitted to candles; no pre-signal leak.
-      const original = paperOverlay.status === "MATCHED" &&
-        paperFacts?.setup_context?.status === "EXACT_D2_LINK" &&
-        paperFacts.setup_context.geometry_status === "ORIGINAL_ARCHIVE_HASH_VERIFIED"
-        ? paperFacts.setup_context.original_geometry : undefined;
-      let paintedOriginal = 0;
-      if (original && shown.lastTimeMs !== null && shown.lastTimeMs >= original.sent_at_ms
-          && displayCandles.length >= 2) {
-        const oldest = displayCandles[0].start_ms;
-        const newest = displayCandles[displayCandles.length - 1].start_ms;
-        for (const boundary of original.boundaries) {
-          const first = boundary.anchors[0];
-          const last = boundary.anchors[boundary.anchors.length - 1];
-          const startAt = boundary.kind === "horizontal"
-            ? oldest : Math.max(oldest, first.bar_open_time_ms);
-          const endAt = boundary.kind === "segment"
-            ? Math.min(newest, last.bar_open_time_ms) : newest;
-          // Map only to actual already-revealed chart bars; original time
-          // prices still come from the immutable anchor formula.
-          const leftBar = displayCandles.find(bar => bar.start_ms >= startAt);
-          const rightBar = displayCandles.slice().reverse().find(bar => bar.start_ms <= endAt);
-          if (!leftBar || !rightBar || leftBar.start_ms >= rightBar.start_ms) continue;
-          const priceAt = (at: number) => boundary.anchors.length === 1 ? first.price :
-            first.price + (last.price - first.price) *
-              (at - first.bar_open_time_ms) / (last.bar_open_time_ms - first.bar_open_time_ms);
-          const x1 = api.timeScale().timeToCoordinate((leftBar.start_ms / 1000) as UTCTimestamp);
-          const x2 = api.timeScale().timeToCoordinate((rightBar.start_ms / 1000) as UTCTimestamp);
-          const y1 = candleSeries.priceToCoordinate(priceAt(leftBar.start_ms));
-          const y2 = candleSeries.priceToCoordinate(priceAt(rightBar.start_ms));
-          if (x1 === null || x2 === null || y1 === null || y2 === null ||
-              !Number.isFinite(x1) || !Number.isFinite(x2) ||
-              !Number.isFinite(y1) || !Number.isFinite(y2)) continue;
-          const to = boundary.kind === "ray" || boundary.kind === "horizontal-ray"
-            ? rayEndPoint({ x: x1, y: y1 }, { x: x2, y: y2 },
-                { width: priceWidth, height: paneHeight })
-            : { x: x2, y: y2 };
-          context.beginPath();
-          context.strokeStyle = "#d08cf0";
-          context.lineWidth = 1.25;
-          context.setLineDash([3, 4]);
-          context.moveTo(x1, y1);
-          context.lineTo(to.x, to.y);
-          context.stroke();
-          paintedOriginal++;
+      // Separately labelled original saved PLAN geometry, never the Telegram
+      // archive or reconstructed pattern boundaries. No pre-decision leak.
+      const boxPlan = visibleBoxPlan(paperFacts, paperOverlay, shown.lastTimeMs);
+      let paintedBoxPlan = 0;
+      if (boxPlan && displayCandles.length >= 2) {
+        const xAt = (at: number) => {
+          const logical = chartLogicalAtTime(at, displayCandles);
+          return logical === null ? null : api.timeScale().logicalToCoordinate(logical as Logical);
+        };
+        const xb = xAt(boxPlan.b_time_ms);
+        context.strokeStyle = "#d08cf0";
+        context.fillStyle = "#d08cf0";
+        context.lineWidth = 1.25;
+        context.font = "11px sans-serif";
+        context.setLineDash([3, 4]);
+        // These are the actual frozen planned entry prices, not Fibonacci
+        // coefficients. Keep them separate from the native shared grid.
+        const levels = boxPlan.limit_prices.map((price, i): [string, string] => ["P" + (i + 1), price]);
+        if (xb !== null) for (const [label, price] of levels) {
+          const y = candleSeries.priceToCoordinate(Number(price));
+          if (y === null || xb >= priceWidth) continue;
+          context.beginPath(); context.moveTo(Math.max(0, xb), y);
+          context.lineTo(priceWidth, y); context.stroke();
+          context.fillText(label, Math.max(0, priceWidth - 49), y - 3);
+          paintedBoxPlan++;
         }
         context.setLineDash([]);
       }
@@ -388,8 +348,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         context.lineWidth = 1;
         context.strokeStyle = historical ? "rgba(177, 123, 239, 0.65)" : "#b17bef";
         context.setLineDash(historical ? [3, 4] : []);
-        context.moveTo(x1, y);
-        context.lineTo(x2, y);
+        appendBoundaryPath(context, { x: x1, y }, { x: x2, y });
         context.stroke();
         paintedPriors += 1;
       }
@@ -441,22 +400,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
             || x < -7 || x > width + 7 || y < -7 || y > paneHeight + 7) {
           continue; // Never move an off-screen fill to a fictitious price.
         }
-        context.beginPath();
-        if (fill.side === "Buy") {
-          context.moveTo(x, y - 7);
-          context.lineTo(x - 7, y + 6);
-          context.lineTo(x + 7, y + 6);
-        } else {
-          context.moveTo(x, y + 7);
-          context.lineTo(x - 7, y - 6);
-          context.lineTo(x + 7, y - 6);
-        }
-        context.closePath();
-        context.fillStyle = fill.side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-        context.fill();
-        context.lineWidth = 0.8;
-        context.strokeStyle = "#000000";
-        context.stroke();
+        paintFilledTradeTriangle(context, x, y, fill.side);
         rendered += 1;
       }
       // PAPER execution facts are a separate, read-only overlay. These are
@@ -472,26 +416,45 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         const y = candleSeries.priceToCoordinate(fill.price);
         if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y) ||
             x < 0 || x > priceWidth || y < 0 || y > paneHeight) continue;
-        context.beginPath();
-        // Same true-price Buy ^ / Sell v geometry and colors as Telegram
-        // Robot position cards. Imported PAPER fills remain separate from
-        // SIMULATION accounting and are never promoted to virtual executions.
-        if (fill.order_side === "Buy") {
-          context.moveTo(x, y - 7);
-          context.lineTo(x - 7, y + 6);
-          context.lineTo(x + 7, y + 6);
-        } else {
-          context.moveTo(x, y + 7);
-          context.lineTo(x - 7, y - 6);
-          context.lineTo(x + 7, y - 6);
-        }
-        context.closePath();
-        context.fillStyle = fill.order_side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-        context.fill();
-        context.lineWidth = 0.8;
-        context.strokeStyle = "#000000";
-        context.stroke();
+        // PAPER remains a distinct evidence stream; only the primitive is shared.
+        paintFilledTradeTriangle(context, x, y, fill.order_side);
         paintedPaper++;
+      }
+      // A resolved exit proves only the winning trigger at closure, never
+      // the historical interval during which the protective leg was active.
+      const protection = visiblePaperCampaignContext(
+        paperFacts, paperOverlay, shown.candles, shown.lastTimeMs,
+      );
+      if (protection.exitTriggerPrice && protection.exitReason) {
+        const marker = revealedPaperMarkers(paperOverlay, shown.candles).find(
+          fill => fill.execution_id === paperFacts?.campaign_context?.exit_execution_id,
+        );
+        if (marker) {
+          const stamp = timeframe === "1h"
+            ? Math.floor(marker.candle_start_ms / 3_600_000) * 3_600_000
+            : marker.candle_start_ms;
+          const x = api.timeScale().timeToCoordinate((stamp / 1000) as UTCTimestamp);
+          const y = candleSeries.priceToCoordinate(Number(protection.exitTriggerPrice));
+          if (displayCandles.some(bar => bar.start_ms === stamp)
+              && x !== null && y !== null && Number.isFinite(x) && Number.isFinite(y)
+              && x >= 0 && x <= priceWidth && y >= 0 && y <= paneHeight) {
+            context.save();
+            context.strokeStyle = context.fillStyle =
+              protection.exitReason === "STOP" ? "#ef5350" : "#26a69a";
+            context.lineWidth = 1.5;
+            context.setLineDash([3, 3]);
+            context.beginPath();
+            context.moveTo(Math.max(0, x - 12), y);
+            context.lineTo(Math.min(priceWidth, x + 12), y);
+            context.stroke();
+            context.setLineDash([]);
+            context.font = "11px sans-serif";
+            context.textAlign = x > priceWidth - 80 ? "right" : "left";
+            context.fillText(protection.exitReason + " (уровень)",
+              x > priceWidth - 80 ? x - 14 : x + 14, Math.max(11, y - 4));
+            context.restore();
+          }
+        }
       }
       // Scanner research observations remain in the chronological journal only.
       // MARKET_ONLY contains no factual executions: never paint diamonds,
@@ -500,7 +463,7 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
       canvas.dataset.visibleScannerObservations = "0";
       canvas.dataset.visibleFills = String(rendered);
       canvas.dataset.visiblePaperFills = String(paintedPaper);
-      canvas.dataset.visibleOriginalGeometry = String(paintedOriginal);
+      canvas.dataset.visibleBoxPlanGeometry = String(paintedBoxPlan);
       canvas.dataset.visibleGeometry = String(knownLines.length);
       canvas.dataset.visibleEarlyGeometry = String(showTrendGeometry ? earlyGeometry.length : 0);
       canvas.dataset.visiblePriors = String(knownPriors.length);
@@ -540,11 +503,12 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
         <div className="replay-chart" ref={container}
           aria-label="Свечной график и нижняя панель ADX DMI" />
         <canvas ref={executionCanvas} className="replay-execution-overlay"
-          aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-visible-original-geometry="0" data-visible-observations="0" data-visible-blue-risk="0" />
+          aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-projected-original-geometry={paperBoundaries.length} data-visible-observations="0" data-visible-blue-risk="0" />
         {pricePaneHeight > 0 && displayCandles.length > 0 &&
           <div className={`replay-drawing-layer tool-${drawingTool}`} style={{ height: pricePaneHeight }}
-            data-drawing-count={drawings.length}>
-            <DrawingOverlay drawings={drawings} selectedId={selectedId} tool={drawingTool}
+            data-drawing-count={drawings.length} data-paper-fibonacci-count={paperFibonacci.length}>
+            <DrawingOverlay drawings={drawings} referenceDrawings={paperReferenceDrawings}
+              priceFormatter={price => price.toFixed(pricePrecision)} selectedId={selectedId} tool={drawingTool}
               magnet={false} candles={[]} coordinates={drawingCoordinates}
               onCommit={onDrawingsChange} onSelect={onSelectDrawing}
               onDrawingGesture={onDrawingGesture} onDrawingComplete={() => {}} />
@@ -601,6 +565,22 @@ export function ReplayPage() {
   // PAPER evidence is never inserted into document.events or VirtualAccount.
   const [paperFacts, setPaperFacts] = useState<PaperEpisodeFacts | null>(null);
   const [localEpisodeMessage, setLocalEpisodeMessage] = useState("");
+  // Use the same bounded, CLOSED M5 context window as exact-ID lookup.
+  // Source pattern is trusted only for an independently validated exact D2 link.
+  const episodeDefaults = useMemo(() => {
+    if (!paperFacts) return null;
+    const { startMs, endExclusive } = verifiedEpisodeHistoryWindow(paperFacts, Date.now());
+    if (endExclusive <= startMs) return null;
+    return {
+      trade_episode_id: paperFacts.trade_episode_id,
+      symbol: paperFacts.symbol,
+      start: new Date(startMs).toISOString().slice(0, 16),
+      end: new Date(endExclusive - 60_000).toISOString().slice(0, 16),
+      pattern: paperFacts.setup_context?.status === "EXACT_D2_LINK"
+        ? paperFacts.setup_context.setup.pattern : paperFacts.candidate_geometry?.pattern ??
+          (paperFacts.box_plan_geometry ? "IKIGAI_BOX" : null),
+    };
+  }, [paperFacts]);
   const paperOverlay = useMemo(
     () => matchPaperFactsToMarket(paperFacts, document), [paperFacts, document],
   );
@@ -608,7 +588,29 @@ export function ReplayPage() {
   const [simulationGraphPending, setSimulationGraphPending] = useState(true);
   const [runLoading, setRunLoading] = useState(false);
   const [desktopUpdate, setDesktopUpdate] = useState("idle");
+  const [desktopSha, setDesktopSha] = useState<string | null>(null);
+  const [pairCodeInput, setPairCodeInput] = useState("");
+  const [pairDevice, setPairDevice] = useState<"owner-pc" | "owner-laptop">("owner-pc");
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairMessage, setPairMessage] = useState("");
+
   const [runWaitingSeconds, setRunWaitingSeconds] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    void fetch("/local-replay/desktop-version", { cache: "no-store" })
+      .then(response => response.ok ? response.json() as Promise<unknown> : null)
+      .then(data => {
+        if (!active || !data || typeof data !== "object" || !("sha" in data)) return;
+        const sha = (data as { sha: unknown }).sha;
+        if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return;
+        setDesktopSha(sha);
+        window.document.title = `Машина времени · v${sha.slice(0, 8)}`;
+      })
+      .catch(() => { /* A source checkout has no release identity. */ });
+    return () => { active = false; };
+  }, []);
+
 
   useEffect(() => {
     if (!runLoading) { setRunWaitingSeconds(0); return; }
@@ -663,6 +665,10 @@ export function ReplayPage() {
       ? paperFacts.setup_context.decisions.filter(e => e.occurred_at_ms <= shown.lastTimeMs!)
       : [], [paperFacts, paperOverlay, shown.lastTimeMs]);
 
+  const paperCampaignVisible = useMemo(() =>
+    visiblePaperCampaignContext(paperFacts, paperOverlay, shown.candles, shown.lastTimeMs),
+    [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs]);
+
   // Do not mix actual PAPER executions or independent D2 observations
   // with virtual Scanner/Robot SIMULATION events. A factual fill becomes
   // visible only after its matching original M5 candle has closed.
@@ -677,14 +683,32 @@ export function ReplayPage() {
       INCREASE: "Увеличение позиции", REDUCE: "Сокращение позиции",
       CLOSE: "Закрытие позиции",
     };
+    const actionName = {
+      WEDGE_PARTIAL: "Автоматическая частичная фиксация",
+      CATAPULT_FULL: "Катапультирование",
+      CATAPULT_REMAINDER: "Катапультирование остатка",
+    } as const;
     const executions = paperFacts.execution_allocations
       .filter(item => visibleExecutionIds.has(item.execution_id))
       .map((item, index) => ({
         id: "paper:" + index + ":" + item.execution_id,
+        executionId: item.execution_id,
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
-        summary: roleName[item.allocation_role] + " · " + item.order_side +
-          (item.allocation_role === "CLOSE" ? " · причина STOP/TAKE не подтверждена" : ""),
+        summary: (item.robot_exit_action === "WEDGE_PARTIAL"
+          ? item.robot_partial_reason === "PLUS_TWO_R" ? "Частичная фиксация по +2R"
+            : item.robot_partial_reason === "IMPULSE_FADE" ? "Частичная фиксация при затухании импульса"
+              : "Автоматическая частичная фиксация · причина неизвестна"
+          : item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
+          (item.allocation_role === "OPEN" && paperCampaignVisible.attemptIndex !== undefined
+            ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
+          (item.allocation_role === "CLOSE" && !item.robot_exit_action
+            ? " · " + (paperCampaignVisible.exitReason
+              ? paperCampaignVisible.exitReason + " (подтверждено исполнением защиты)" +
+                (paperCampaignVisible.exitTriggerPrice
+                  ? " · уровень " + paperCampaignVisible.exitTriggerPrice
+                  : " · уровень неизвестен")
+              : "причина STOP/TAKE не подтверждена") : ""),
         details: "Цена " + item.execution_price + " · количество " + item.allocated_quantity +
           " · комиссия " + item.allocated_fee + " USDT",
         provenance: "Контроллер " + item.controller + " · order_id " + item.order_id +
@@ -699,10 +723,49 @@ export function ReplayPage() {
       details: "Контроллер " + item.controller + " · источник " + item.origin,
       provenance: "decision_event_id " + item.decision_event_id,
     }));
-    return [...executions, ...observations].sort((a, b) =>
-      a.timeMs - b.timeMs || a.id.localeCompare(b.id));
-  }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations]);
+    const revisions = visibleGeometryRevisions(paperFacts, shown.lastTimeMs).map(item => ({
+      id: "geometry:" + item.revision + ":" + item.source_trade_id,
+      timeMs: item.event_time_ms,
+      category: "Robot · наблюдение геометрии",
+      summary: "Паттерн перестроен · ревизия " + item.revision,
+      details: "Экстремум " + item.previous_extreme + " → " + item.trigger_price +
+        " · " + (item.reason === "CONTROL_CONTACT" ? "контрольный анкер" : "внешняя граница"),
+      provenance: "publicTrade " + item.source_trade_id + " · локально наблюдавшийся поток",
+    }));
+    const signal = paperCampaignVisible.signal;
+    const signalEvents = signal ? [{
+      id: "campaign-signal:" + signal.candidate_id,
+      timeMs: signal.signal_time_ms,
+      category: "PAPER · сохранённые метаданные сигнала Robot",
+      summary: signal.signal_pattern + " · " + signal.signal_timeframe,
+      details: "Связь с исполненной попыткой · не исходная геометрия и не решение Admission",
+      provenance: "candidate_id " + signal.candidate_id,
+    }] : [];
+    const stop = paperFacts.robot_breakeven_stop;
+    const stopEvents = stop && stop.occurred_at_ms <= shown.lastTimeMs &&
+      visibleExecutionIds.has(stop.partial_execution_id) ? [{
+        id: "stop:" + stop.action_id,
+        timeMs: stop.occurred_at_ms,
+        category: "PAPER · подтверждённое изменение защиты",
+        summary: "STOP перенесён в безубыток",
+        details: "Уровень " + stop.previous_stop + " → " + stop.stop_price,
+        provenance: "action_id " + stop.action_id + " · partial execution_id " + stop.partial_execution_id,
+      }] : [];
+    const sufficient = paperFacts.robot_breakeven_stop_unchanged;
+    const sufficientEvents = sufficient && sufficient.occurred_at_ms <= shown.lastTimeMs &&
+      visibleExecutionIds.has(sufficient.partial_execution_id) ? [{
+        id: "stop:unchanged:" + sufficient.partial_execution_id,
+        timeMs: sufficient.occurred_at_ms,
+        category: "PAPER · подтверждённое решение по защите",
+        summary: "STOP уже достаточен для безубытка — перенос не потребовался",
+        details: "Уровень " + sufficient.stop_price + " · не факт итогового безубыточного выхода",
+        provenance: "NO_CHANGE · partial execution_id " + sufficient.partial_execution_id,
+      }] : [];
+    return orderPaperTimeline([...visibleBoxPlanTimeline(paperFacts, paperOverlay, shown.lastTimeMs), ...signalEvents, ...executions, ...stopEvents, ...sufficientEvents, ...observations, ...revisions], paperFacts);
+  }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
+  const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),
+    [paperFacts, paperOverlay, shown.candles]);
   const total = document.events.length;
   const progress = total > 0 ? Math.round(100 * cursor / total) : 0;
   const expectedM5 = useMemo(() => requestedWindow
@@ -1028,13 +1091,23 @@ export function ReplayPage() {
       setLocalEpisodeMessage("Сделка найдена локально.");
       // PUBLIC market history is fetched locally, never embedded in the PAPER
       // payload or loaded from a VPS candle archive. No Scanner/Robot runs.
-      const m5 = 300_000;
-      const startMs = Math.max(m5, Math.floor((parsed.opened_at_ms - 3_600_000) / m5) * m5);
-      const endExclusive = Math.ceil((parsed.closed_at_ms + 3_600_000) / m5) * m5;
+      // Same source-bound and M5-closed period as the visible episode controls.
+      // The archive may predate the Robot entry by more than one hour.
+      const window = verifiedEpisodeHistoryWindow(parsed, Date.now());
+      const { startMs, endExclusive, episodeEndExclusive } = window;
+      if (endExclusive < episodeEndExclusive) {
+        setError("Последняя свеча M5 со временем закрытия сделки ещё не закрылась. " +
+          "Повторите загрузку после её закрытия; факты PAPER сохранены локально.");
+        return;
+      }
       if (endExclusive - startMs > 7 * 86_400_000 || endExclusive <= startMs) {
         setError("Исполнения загружены, но публичный интервал превышает 7 суток. " +
           "Выберите проверенную историю вручную; исходная цепочка Robot не реконструирована.");
         return;
+      }
+      if (window.originalAnchorsOutsideWindow) {
+        setLocalEpisodeMessage("Сделка найдена, но исходные опоры старше предела публичной истории в 7 суток. " +
+          "Исполнения сохраняются; исходные линии вне доступного периода не восстанавливаются.");
       }
       const utc = (ms: number) => new Date(ms).toISOString().slice(0, 16);
       await loadLocalHistory(parsed.symbol, utc(startMs), utc(endExclusive - 60_000), []);
@@ -1200,11 +1273,39 @@ export function ReplayPage() {
     }
   }
 
+  async function confirmOneTimePairing() {
+    if (pairBusy || !/^[A-Z2-7]{24}$/.test(pairCodeInput)) return;
+    setPairBusy(true);
+    setPairMessage("");
+    try {
+      const response = await fetch("/local-replay/pair-claim", {
+        method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json",
+                   "X-Local-Pair-Code": "explicit-click" },
+        body: JSON.stringify({ device_id: pairDevice, code: pairCodeInput }),
+      });
+      const result = await response.json() as { configuration_saved?: unknown };
+      if (!response.ok || result.configuration_saved !== true) throw new Error("pair-not-confirmed");
+      setPairCodeInput("");
+      setPairMessage("Настройки подключения сохранены. Проверка доставки — при открытии сделки из Статистики.");
+    } catch {
+      setPairMessage("Сопряжение не подтверждено. Получите новый одноразовый код в Telegram.");
+    } finally {
+      setPairBusy(false);
+    }
+  }
+
   return (
     <main className="replay-shell">
       <header className="replay-header">
         <div>
-          <h1>Машина времени</h1>
+          <div className="replay-title">
+            <h1>Машина времени</h1>
+            <span className="replay-build-version" title={desktopSha ?? "Идентификатор сборки недоступен"}
+              aria-label={desktopSha ? `Версия ${desktopSha}` : "Версия не определена"}>
+              {desktopSha ? `v${desktopSha.slice(0, 8)}` : "версия не определена"}
+            </span>
+          </div>
         </div>
         <div className="replay-desktop-update">
           <button type="button" disabled={desktopUpdate === "checking" || desktopUpdate === "restarting"}
@@ -1215,7 +1316,31 @@ export function ReplayPage() {
         </div>
       </header>
 
-      <RunSetupPanel symbol={symbol} onHistoryPreparation={onHistoryPreparation}
+      {/\bWindows\b/i.test(navigator.userAgent) && (
+        <details className="replay-device-pairing">
+          <summary>Связать ПК с Telegram</summary>
+          <label>Устройство
+            <select aria-label="Устройство для сопряжения" value={pairDevice}
+              onChange={e => setPairDevice(e.target.value as "owner-pc" | "owner-laptop")}>
+              <option value="owner-pc">ПК</option>
+              <option value="owner-laptop">Ноутбук</option>
+            </select>
+          </label>
+          <label>Одноразовый код из Статистики Telegram
+            <input aria-label="Одноразовый код из Telegram"
+              autoComplete="off" spellCheck={false} maxLength={24}
+              value={pairCodeInput}
+              onChange={e => setPairCodeInput(e.target.value.trim().toUpperCase())} />
+          </label>
+          <button type="button" onClick={() => void confirmOneTimePairing()}
+            disabled={pairBusy || !/^[A-Z2-7]{24}$/.test(pairCodeInput)}>
+            {pairBusy ? "Проверяю…" : "Подключить"}
+          </button>
+          {pairMessage && <p role="status">{pairMessage}</p>}
+        </details>
+      )}
+
+      <RunSetupPanel symbol={symbol} episode={episodeDefaults} onHistoryPreparation={onHistoryPreparation}
         onPasteSymbol={onPasteSymbol} onSimulationStart={onSimulationStart}
         onSimulationReady={onSimulationReady} onSimulationAppend={onSimulationAppend}
         onSimulationComplete={onSimulationComplete}
@@ -1292,11 +1417,29 @@ export function ReplayPage() {
           `${item.allocation_role} (${item.order_side}): ${item.allocated_fee} USDT`).join("; ")}
         {paperFacts.execution_allocations.length > 8
           ? `; ещё ${paperFacts.execution_allocations.length - 8} исполнений в исходном JSON` : ""}
-        {" · "}CLOSE не доказывает STOP или TAKE: причина закрытия отсутствует в экспорте.
+        {" · "}{paperCampaignVisible.exitReason
+          ? "Причина закрытия: " + paperCampaignVisible.exitReason + " (точное исполнение защиты)."
+          : paperFacts.campaign_context
+            ? "Причина закрытия будет показана при воспроизведении соответствующего исполнения."
+            : "CLOSE не доказывает STOP или TAKE: причина закрытия не подтверждена."}
+        {paperCampaignVisible.exitReason && paperFacts.campaign_context &&
+          (" · Состояние на момент выгрузки: " +
+            (paperFacts.campaign_context.campaign_terminal_state === "PROVEN"
+              ? "завершённость кампании подтверждена"
+              : "завершённость кампании не доказана") +
+            ". Остальные попытки не воспроизводятся в этой сделке; история решений Robot не предоставлена.")}
         {" · "}JSON без криптографической подписи; не виртуальные сделки и не решения Robot.
+        {paperFacts.box_plan_geometry && (paperFacts.box_plan_geometry.original_geometry
+          ? " · Fibonacci: проверенный оригинал Telegram; P1–P4 — сохранённый план Box, не исполнения"
+          : " · Fibonacci из проверенных A/B, P1–P4 — сохранённый план Box (не архив Telegram, не фактические исполнения). Если уровни противоречат анкерам, сетка не рисуется")}
         {paperSetupContext && (
           paperSetupContext.status !== "EXACT_D2_LINK"
-            ? " · D2: нет подтверждённой связи с исходным setup"
+            ? " · D2: нет подтверждённой связи с исходным setup" +
+              (paperFacts?.candidate_geometry
+                ? (shown.lastTimeMs !== null && shown.lastTimeMs >= paperFacts.candidate_geometry.geometry.sent_at_ms
+                  ? " · лиловая пунктирная: архив исходного кандидата (без журнала решений D2)"
+                  : " · архивная геометрия появится после времени исходного сигнала")
+                : "")
             : paperSetupVisible
               ? ` · D2: ${paperSetupContext.setup.pattern} · ${paperSetupContext.setup.timeframe} · версия ${paperSetupContext.setup.strategy_version}` +
                 (paperSetupContext.geometry_status !== "ORIGINAL_ARCHIVE_HASH_VERIFIED"
@@ -1311,13 +1454,17 @@ export function ReplayPage() {
         </details>
       </div>}
       <section className="replay-meta" aria-label="Состояние симулятора">
-        <div><span>Источник</span><strong>{fileLabel}</strong></div>
+        <div><span>Источник</span><strong>{paperFacts && document.mode === "MARKET_ONLY"
+          ? fileLabel.replace("без сделок", "без виртуальных сделок") : fileLabel}</strong></div>
         <div><span>Время рынка</span><strong>{simulationGraphPending ? "До начала прогона" :
           shown.lastTimeMs === null ? "До первого события" :
           new Date(shown.lastTimeMs).toLocaleString("ru-RU", { timeZone: "UTC" }) + " UTC"}</strong></div>
-        <div><span>Свечи / входы / выходы</span>
+        <div><span>Свечи / виртуальные входы / выходы</span>
           <strong>{simulationGraphPending ? "0 / 0 / 0" :
             `${shown.candles.length} / ${shown.fills.length} / ${shown.exits.length}`}</strong></div>
+        {paperFacts && <div aria-label="Фактические исполнения PAPER"><span>Исполнения PAPER · входы / выходы</span>
+          <strong>{paperOverlay.status !== "MATCHED" ? "Ожидание свечей M5" :
+            simulationGraphPending ? "0 / 0" : `${paperCounts.entries} / ${paperCounts.exits}`}</strong></div>}
       </section>
       {!simulationGraphPending && <>
       <div className="replay-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100}
@@ -1325,7 +1472,7 @@ export function ReplayPage() {
         <div style={{ width: progress + "%" }} />
       </div>
       {document.mode === "MARKET_ONLY" && <p className="replay-note" role="status" aria-label="Статус выбранных стратегий">
-        РЕАЛЬНЫЕ СВЕЧИ BYBIT · БЕЗ СДЕЛОК:
+        {paperFacts ? "РЕАЛЬНЫЕ СВЕЧИ BYBIT · БЕЗ ВИРТУАЛЬНЫХ СДЕЛОК:" : "РЕАЛЬНЫЕ СВЕЧИ BYBIT · БЕЗ СДЕЛОК:"}
         {" "}{document.market_data_source === "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M"
           ? "исторические сделки из официального публичного архива, агрегированные в закрытые 5m OHLCV"
           : "публичные свечи API Bybit"}
@@ -1469,11 +1616,11 @@ export function ReplayPage() {
             </div>
           </div>
           <div className="replay-drawing-tools" role="group" aria-label="Инструменты рисования">
-            {REPLAY_DRAWING_TOOLS.map(({ tool, label }) => (
+            {drawingTools("replay").map(({ tool, label, icon }) => (
               <button type="button" key={tool} title={label} aria-label={label}
                 aria-pressed={drawingTool === tool}
                 onClick={() => { setDrawingTool(tool); setSelectedDrawing(null); }}>
-                <ReplayToolIcon tool={tool} />
+                <DrawingToolIcon tool={icon} className="replay-tool-icon" />
               </button>
             ))}
             <button type="button" disabled={drawings.length === 0}
@@ -1482,13 +1629,13 @@ export function ReplayPage() {
                 setDrawings(current => current.slice(0, -1));
                 setSelectedDrawing(null);
               }} title="Отменить последнюю фигуру" aria-label="Отменить последнюю фигуру">
-              <ReplayToolIcon tool="undo" />
+              <DrawingToolIcon tool="undo" className="replay-tool-icon" />
             </button>
             <button type="button" disabled={!selectedDrawing}
               onClick={() => {
                 setDrawings(current => current.filter(d => d.id !== selectedDrawing));
                 setSelectedDrawing(null);
-              }} title="Удалить выбранное" aria-label="Удалить выбранное"><ReplayToolIcon tool="delete" /></button>
+              }} title="Удалить выбранное" aria-label="Удалить выбранное"><DrawingToolIcon tool="delete" className="replay-tool-icon" /></button>
             <span className="replay-drawing-count" aria-live="polite">Ручных линий: {drawings.length}</span>
           </div>
           {simulationGraphPending
@@ -1522,16 +1669,29 @@ export function ReplayPage() {
               <p>Ожидаю события Scanner и Robot</p>}
             {paperTimeline.length > 0 && (
               <section aria-label="Хронология PAPER и D2" className="replay-d2-observations">
-                <strong>Фактические исполнения PAPER и наблюдения D2 · не полный журнал команд Robot</strong>
-                {paperTimeline.map(item => (
-                  <div className="replay-events-item replay-evidence-event" key={item.id}>
-                    <time>{evidenceTimestampUtc(item.timeMs)}</time>
-                    <strong>{item.category}</strong>
-                    <span>{item.summary}</span>
-                    <span>{item.details}</span>
-                    <span>{item.provenance}</span>
-                  </div>
-                ))}
+                <strong>Фактические исполнения PAPER, наблюдения D2 и геометрии · не полный журнал команд Robot</strong>
+                {paperTimeline.map(item => {
+                  const target = paperEvidenceCursor(document, paperOverlay, cursor, item.timeMs,
+                    "executionId" in item && typeof item.executionId === "string" ? item.executionId : undefined);
+                  return (
+                    <div className="replay-events-item replay-evidence-event" key={item.id}>
+                      <time>{evidenceTimestampUtc(item.timeMs)}</time>
+                      <strong>{item.category}</strong>
+                      <span>{item.summary}</span>
+                      <span>{item.details}</span>
+                      <span>{item.provenance}</span>
+                      <button type="button" disabled={target === null || historyLoading || runLoading}
+                        onClick={() => {
+                          if (target === null) return;
+                          setPlaying(false);
+                          setTimeframe("5m");
+                          setCursor(target);
+                        }}>
+                        К событию на M5
+                      </button>
+                    </div>
+                  );
+                })}
               </section>
             )}
             {journal.map(item => <div className="replay-events-item" key={item.sequence}>

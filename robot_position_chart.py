@@ -11,6 +11,7 @@ executions (Buy up, Sell down); a hollow triangle is a resting limit order.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from decimal import Decimal, InvalidOperation
@@ -23,10 +24,17 @@ mpl.use("Agg")
 
 import matplotlib.pyplot as plt  # noqa: E402
 import matplotlib.transforms as mtransforms  # noqa: E402
+from matplotlib.path import Path as MarkerPath  # noqa: E402
 import mplfinance as mpf  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from geometry.chart_projection import project_index_boundary  # noqa: E402
+from geometry.ikigai_box_chart import (  # noqa: E402
+    draw_fibonacci_grid, fibonacci_visual_levels, TERMINAL_LINE_COLOR,
+)
+
+from mirror_event_chart import project_frozen_boundary_points  # noqa: E402
 from robot_position_view import (  # noqa: E402
     CHART_MAX_CANDLES, PositionView, format_price,
 )
@@ -40,8 +48,14 @@ logging.getLogger("matplotlib").setLevel(logging.ERROR)
 CHARTS_DIR = Path(__file__).resolve().parent / "charts" / "robot"
 MSK_OFFSET = pd.Timedelta(hours=3)
 EXIT_DEDUP_MS = 2_000
-BUY_COLOR = "#00a152"
-SELL_COLOR = "#d50000"
+# One tracked visual specification shared with Terminal/Editor/Statistics/replay.
+# The Gitless release includes tracked frontend sources; this is not runtime data.
+TRADE_MARKER_STYLE = json.loads(
+    (Path(__file__).resolve().parent / "terminal/frontend/src/chart/tradeMarkerStyle.json")
+    .read_text(encoding="utf-8")
+)
+BUY_COLOR = TRADE_MARKER_STYLE["buyColor"]
+SELL_COLOR = TRADE_MARKER_STYLE["sellColor"]
 ENTRY_COLOR = "#1e88e5"
 STOP_COLOR = "#d50000"
 TAKE_COLOR = "#00a152"
@@ -126,11 +140,13 @@ def _pattern_lines(view: PositionView, times: np.ndarray) -> list[np.ndarray]:
         if not isinstance(line, Mapping):
             continue
         try:
-            values = float(line["slope"]) * indices + float(line["intercept"])
+            slope, intercept = float(line["slope"]), float(line["intercept"])
         except (KeyError, TypeError, ValueError):
             continue
-        values = values.astype(float)
-        values[(indices < _line_start_index(geometry, line)) | (indices > apex_index)] = np.nan
+        values = project_index_boundary(
+            slope, intercept, indices,
+            start=_line_start_index(geometry, line), end=apex_index,
+        )
         if np.isfinite(values).any():
             lines.append(values)
     return lines
@@ -142,17 +158,9 @@ def _mirror_boundary_line(view: PositionView, times: np.ndarray) -> np.ndarray |
     if not isinstance(boundary, Mapping):
         return None
     try:
-        anchor_time = int(boundary["anchor_time_ms"])
-        anchor_price = float(boundary["anchor_price"])
-        slope = float(boundary["slope_per_ms"])
-        confirmed = int(boundary["as_of_time_ms"])
-        if not all(math.isfinite(v) for v in (anchor_price, slope)):
-            return None
-        result = np.array([
-            anchor_price + slope * (int(t) - anchor_time)
-            if int(t) >= anchor_time and int(t) >= confirmed else np.nan
-            for t in times
-        ], dtype=float)
+        result = np.full(len(times), np.nan, dtype=float)
+        for index, price in project_frozen_boundary_points(boundary, times, confirmed_only=True):
+            result[index] = price
         return result if np.isfinite(result).any() else None
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
@@ -167,20 +175,35 @@ def _candle_position(times: np.ndarray, time_ms: int, candle_ms: int) -> int | N
 
 
 def _draw_marker(ax, x: int, price: float, side: str, *, filled: bool) -> None:
+    style = TRADE_MARKER_STYLE
     color = BUY_COLOR if side == "Buy" else SELL_COLOR
+    sign = 1 if side == "Buy" else -1
+    # Browser coordinates grow downwards; Matplotlib grows upwards. Its
+    # MarkerStyle normalizes custom paths to +/-0.5; restore the exact
+    # canonical pixel extent at the PNG's output DPI.
+    vertices = [(dx, -dy * sign) for dx, dy in style["buyVertices"]]
+    marker = MarkerPath(vertices + [vertices[0]], [
+        MarkerPath.MOVETO, MarkerPath.LINETO, MarkerPath.LINETO, MarkerPath.CLOSEPOLY,
+    ])
+    extent = 2 * max(abs(v) for point in vertices for v in point)
+    points_per_pixel = 72 / ax.figure.dpi
     ax.scatter(
-        [x], [price],
-        marker="^" if side == "Buy" else "v",
-        s=140,
+        [x], [price], marker=marker, s=(extent * points_per_pixel) ** 2,
         facecolors=color if filled else "none",
-        edgecolors="black" if filled else color,
-        linewidths=0.8 if filled else 1.8,
+        edgecolors=style["filledStroke"] if filled else color,
+        linewidths=points_per_pixel * (
+            style["filledStrokeWidth"] if filled else style["hollowStrokeWidth"]
+        ),
         zorder=6,
     )
 
 
 def _draw_level(ax, price: float, label: str, color: str, style: str) -> None:
     ax.axhline(price, color=color, linestyle=style, linewidth=1.2, zorder=4)
+    _draw_level_label(ax, price, label, color)
+
+
+def _draw_level_label(ax, price: float, label: str, color: str) -> None:
     transform = mtransforms.blended_transform_factory(ax.transAxes, ax.transData)
     ax.text(
         0.015, price, f"{label} {format_price(price)}",
@@ -235,6 +258,44 @@ def _frozen_box_levels(view: PositionView) -> tuple[tuple[Decimal, str], ...]:
         (levels[0], "F1.0"), (levels[1], "F1.618"), (levels[2], "F2.618"),
         *((price, f"P{i}") for i, price in enumerate(entries, start=1)),
     )
+
+
+def _frozen_box_visual_grid(view: PositionView, box_levels, times):
+    """Exact saved plan anchors, not a claim of original Telegram archive.
+    Legacy plan-only levels may still be shown, never inferred into A/B.
+    """
+    try:
+        snapshot = view.signal_snapshot
+        identity = snapshot["identity"]
+        anchors = snapshot["anchors"]
+        if (identity["symbol"] != view.symbol
+                or identity["direction"] != view.direction
+                or identity["timeframe"] not in {"1", "5"}):
+            return None
+        a_time, b_time, decision = (identity["a_time_ms"], identity["b_time_ms"],
+                                    snapshot["decision_time_ms"])
+        if (not all(type(t) is int for t in (a_time, b_time, decision))
+                or view.entry_time_ms is None
+                or not 0 <= a_time < b_time <= decision <= view.entry_time_ms
+                or (view.exit_time_ms is not None and view.exit_time_ms < view.entry_time_ms)
+                or b_time > int(times[-1])):
+            return None
+        first, second = (Decimal(str(anchors["a_price"])),
+                         Decimal(str(anchors["b_price"])))
+        if (not all(p.is_finite() and p > 0 for p in (first, second))
+                or second != box_levels[0][0]
+                or (second - first) * (1 if view.direction == "SHORT" else -1) <= 0):
+            return None
+        levels = fibonacci_visual_levels(float(first), float(second))
+        by_level = dict(levels)
+        if (not all(math.isfinite(price) for _, price in levels)
+                or not all(math.isclose(by_level[coefficient], float(price), rel_tol=1e-8)
+                           for coefficient, (price, _) in zip((1, 1.618, 2.618), box_levels[:3]))):
+            return None
+        start = int(np.searchsorted(times, a_time, side="left"))
+        return levels, start
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError, IndexError):
+        return None
 
 
 def _price_viewport(df: pd.DataFrame, view: PositionView) -> tuple[float, float]:
@@ -300,6 +361,8 @@ def render_position_chart(
         plot_kwargs["addplot"] = addplots
     fig, axes = mpf.plot(df[["open", "high", "low", "close"]], **plot_kwargs)
     try:
+        # Draw the shared marker sizes in the same pixel space as savefig.
+        fig.set_dpi(120 if wide else 100)
         ax = axes[0]
         ax.set_xlabel("Время (МСК)")
 
@@ -323,15 +386,43 @@ def render_position_chart(
                 edge = "above" if price > limits[1] else "below"
                 _draw_offscreen_level(ax, price, label, color, limits, offscreen[edge])
                 offscreen[edge] += 1
-        if view.pattern == "IKIGAI_BOX" and view.trade is not None and view.exit_time_ms is None:
-            # Shade only the immutable, validated originating Fibonacci Box grid.
-            box_levels = _frozen_box_levels(view)
-            ordered = sorted({float(price) for price, _ in box_levels})
-            zone_colors = ("#e4f4e8", "#fff1d9", "#e4eef9", "#f1e7f9")
-            for index, (bottom, top) in enumerate(zip(ordered, ordered[1:])):
-                ax.axhspan(bottom, top, color=zone_colors[index % len(zone_colors)],
-                           alpha=0.46, zorder=0)
-            for level, label in box_levels:
+        if view.pattern == "IKIGAI_BOX" and view.trade is not None:
+            try:
+                box_levels = _frozen_box_levels(view)
+            except PositionChartError:
+                # Preserve the existing fail-closed open-card contract.
+                if view.exit_time_ms is None:
+                    raise
+                box_levels = ()
+            grid = _frozen_box_visual_grid(view, box_levels, times) if box_levels else None
+            if grid is not None:
+                native_levels, start = grid
+                ax.set_ylim(*limits)
+                key_levels = [(coefficient, float(price))
+                              for coefficient, (price, _) in zip((1, 1.618, 2.618), box_levels[:3])]
+                draw_fibonacci_grid(ax, native_levels, start, len(df) - 1,
+                                    key_levels=key_levels)
+                # Preserve the three stored key-level labels, without a
+                # second horizontal painter. Remote labels do not expand Y.
+                for level, label in box_levels[:3]:
+                    price = float(level)
+                    if limits[0] <= price <= limits[1]:
+                        _draw_level_label(ax, price, label, TERMINAL_LINE_COLOR)
+                    else:
+                        edge = "above" if price > limits[1] else "below"
+                        _draw_offscreen_level(ax, price, label, TERMINAL_LINE_COLOR,
+                                              limits, offscreen[edge])
+                        offscreen[edge] += 1
+                ax.set_title("Fibonacci: сохранённый план Box", fontsize=10)
+            elif box_levels:
+                # No A/B proof: preserve recorded plan levels, not a fabricated
+                # native grid or zones between executable entry prices.
+                for level, label in box_levels[:3]:
+                    show_level(float(level), label, TERMINAL_LINE_COLOR, ":")
+                ax.set_title("План Box: исходные A/B недоступны", fontsize=10)
+            else:
+                ax.set_title("Геометрия Box недоступна", fontsize=10)
+            for level, label in box_levels[3:]:
                 show_level(float(level), label, LINE_COLOR, ":")
         for price, label, color, style in levels:
             if price is not None:

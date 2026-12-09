@@ -93,6 +93,34 @@ class BoundedAdmissionTests(unittest.TestCase):
                 self.assertEqual(ap.daily_loss_gate_facts(equity, rows, enabled=enabled),
                                  ap.daily_loss_gate_facts(equity, full, enabled=enabled))
 
+    def test_admission_indexes_upgrade_preserves_rows_and_targets_subsets(self):
+        store = self.db.store
+        conn = store._connection
+        # Simulate an existing database before the two read-only access paths
+        # were installed; no audit rows or trading state are changed.
+        for name in ("robot_auto_decisions_shadow_allow",
+                     "robot_auto_decisions_daily_latch"):
+            conn.execute("DROP INDEX " + name)
+        before = bounded(store, "history", self.original.source_identity)
+        count = store.count_robot_auto_decisions(ACCOUNT)
+        SQLiteStore._ensure_auto_decision_read_indexes(conn)
+        traced = []
+        conn.set_trace_callback(traced.append)
+        try:
+            after = bounded(store, "history", self.original.source_identity)
+        finally:
+            conn.set_trace_callback(None)
+        self.assertEqual(after, before)
+        self.assertEqual(store.count_robot_auto_decisions(ACCOUNT), count)
+        query = next(sql for sql in traced
+                     if "json_group_array" in sql and "daily_loss_gate" in sql)
+        plan = "\\n".join(str(row[3]) for row in
+                         conn.execute("EXPLAIN QUERY PLAN " + query))
+        self.assertIn("robot_auto_decisions_shadow_allow", plan)
+        self.assertIn("robot_auto_decisions_daily_latch", plan)
+        # Reopen/steady-state initialization is idempotent.
+        SQLiteStore._ensure_auto_decision_read_indexes(conn)
+
     def test_malformed_latest_latch_is_not_silently_discarded(self):
         store = self.db.store
         _wedge(self.db.candidates, "fresh", symbol="FRESHUSDT")
@@ -125,7 +153,7 @@ class BoundedAdmissionTests(unittest.TestCase):
         self.assertIsNone(ap._previous_latch(tomorrow, "2026-10-15"))
 
     def test_full_and_bounded_admissions_have_identical_audit_and_side_effects(self):
-        for scenario in ("allow", "wait", "reject", "ambiguous", "cap", "latch"):
+        for scenario in ("allow", "wait", "reject", "ambiguous", "pending", "cap", "latch"):
             outcomes = []
             for full in (True, False):
                 with self.subTest(scenario=scenario, full=full), tempfile.TemporaryDirectory() as tmp:
@@ -139,12 +167,17 @@ class BoundedAdmissionTests(unittest.TestCase):
                                 "INSERT INTO trading_commands VALUES ('stuck','stuck','paper',"
                                 "'linear','STUCKUSDT',0,'create_market','Buy','250',NULL,'1',"
                                 "'terminal_manual','manual','submitting',2,NULL,1,2)")
-                        if scenario == "cap":
+                        if scenario == "pending":
                             for i in range(19):
                                 db.store.create_robot_candidate(
                                     candidate_id=f"physical-{i}", trading_account_id=ACCOUNT,
                                     symbol=Symbol(f"PH{i}USDT"), status="APPROVED",
                                     signal_snapshot={"id":i}, approved_at_ms=1, updated_at_ms=1)
+                        if scenario == "cap":
+                            # Legacy over-cap position fixture, not a new permitted fill.
+                            db.store._connection.execute(
+                                "INSERT INTO position_projections VALUES ('paper','linear','LEGACYUSDT',0,"
+                                "'Long','4751','1','0','0','4751','synced',1,10)")
                         loader = (lambda account, **kw: db.store.load_robot_auto_decisions(account)
                                   ) if full else db.store.load_robot_auto_decisions_for_admission
                         with patch.object(db.store, "load_robot_auto_decisions_for_admission", loader), \
@@ -165,14 +198,14 @@ class BoundedAdmissionTests(unittest.TestCase):
                         self.assertEqual(snapshot, footprint(db.store))
                         self.assertEqual(json.loads(first.decision.facts_json)["portfolio_facts"]
                                          ["audit_sequence"], 302)
-                        expected = {"allow":"ALLOW", "reject":"REJECT"}.get(scenario, "WAIT")
+                        expected = {"allow":"ALLOW", "pending":"ALLOW", "reject":"REJECT"}.get(scenario, "WAIT")
                         self.assertEqual(first.result.outcome, expected)
                         outcomes.append((first.result, first.decision, snapshot))
                     finally:
                         db.store.close()
             self.assertEqual(outcomes[0], outcomes[1], scenario)
 
-    def test_two_connections_serialize_last_ro_and_audit_sequence(self):
+    def test_two_connections_admit_pending_ideas_and_serialize_audit_sequence(self):
         self.path = Path(self.tmp.name) / "paper.sqlite3"
         for i in range(18):
             self.db.store.create_robot_candidate(
@@ -186,10 +219,12 @@ class BoundedAdmissionTests(unittest.TestCase):
             first, second = concurrency.AdmissionConcurrencyTests.race(
                 self, lambda s: admit(self.db, s, "a"), lambda s: admit(self.db, s, "b"))
         self.assertEqual((first.result.outcome, second.result.reason_code),
-                         ("ALLOW", "PORTFOLIO_AGGREGATE_CAP"))
+                         ("ALLOW", "ELIGIBLE"))
         self.assertEqual([json.loads(r.decision.facts_json)["portfolio_facts"]["audit_sequence"]
                           for r in (first, second)], [302, 303])
-        self.assertIsNone(self.db.store.get_robot_candidate("b"))
+        self.assertIsNotNone(self.db.store.get_robot_candidate("b"))
+        for result in (first, second):
+            self.assertEqual(json.loads(result.decision.facts_json)["portfolio_facts"]["open_exposure_usdt"], "0")
         self.assertEqual(self.db.store.count_robot_auto_decisions(ACCOUNT), 303)
 
 

@@ -8,9 +8,10 @@
  * with local SIMULATION events.
  */
 import type { ReplayCandle, ReplayEvent } from "./replayModel";
+import style from "../chart/tradeMarkerStyle.json";
 
-export const TELEGRAM_BUY_COLOR = "#00a152";
-export const TELEGRAM_SELL_COLOR = "#d50000";
+export const TELEGRAM_BUY_COLOR = style.buyColor;
+export const TELEGRAM_SELL_COLOR = style.sellColor;
 
 export type ReplayExecutionMarker = {
   time_ms: number;

@@ -6,9 +6,9 @@ execution fees. It is not full equity or an assertion that all external costs
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from typing import Iterable
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, localcontext
+from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from .models import AllocationRole, TradeEpisode
@@ -40,15 +40,37 @@ def period_start_ms(*, period: str, now_ms: int) -> int:
     return int((start.astimezone(timezone.utc) - _EPOCH).total_seconds() * 1000)
 
 
+def custom_period_bounds_ms(*, date_from: str, date_to: str, now_ms: int) -> tuple[int, int]:
+    """Inclusive Moscow calendar dates, bounded by the report observation time."""
+    try:
+        if type(now_ms) is not int or now_ms < 0:
+            raise ValueError("invalid_finrez_range")
+        first = date.fromisoformat(date_from)
+        last = date.fromisoformat(date_to)
+        today = (_EPOCH + timedelta(milliseconds=now_ms)).astimezone(_MSK).date()
+        if (first.isoformat() != date_from or last.isoformat() != date_to
+                or first > last or last > today or first < date(1970, 1, 2)):
+            raise ValueError("invalid_finrez_range")
+        start = datetime.combine(first, time.min, tzinfo=_MSK)
+        end = datetime.combine(last + timedelta(days=1), time.min, tzinfo=_MSK)
+        return (int((start - _EPOCH).total_seconds() * 1000),
+                min(now_ms, int((end - _EPOCH).total_seconds() * 1000) - 1))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid_finrez_range") from exc
+
+
 def aggregate_ticker_pnl(
     episodes: Iterable[TradeEpisode], *, period: str, now_ms: int,
+    window: tuple[int, int] | None = None,
 ) -> tuple[int, list[dict[str, object]]]:
     """Rank closed episodes by close timestamp, never by entry or device time."""
-    start_ms = period_start_ms(period=period, now_ms=now_ms)
+    start_ms, end_ms = window if window is not None else (
+        period_start_ms(period=period, now_ms=now_ms), now_ms,
+    )
     totals: dict[str, tuple[Decimal, int]] = {}
     for episode in episodes:
         closed_at = episode.closed_at_ms
-        if closed_at is None or not (start_ms <= closed_at <= now_ms):
+        if closed_at is None or not (start_ms <= closed_at <= end_ms):
             continue
         # TradeEpisode guarantees finite, allocation-derived Decimal amounts.
         pnl = episode.realized_price_pnl - episode.execution_fees
@@ -56,8 +78,15 @@ def aggregate_ticker_pnl(
             raise ValueError("invalid_finrez_pnl")
         symbol = episode.position_key.symbol.value
         total, count = totals.get(symbol, (Decimal("0"), 0))
-        totals[symbol] = (total + pnl, count + 1)
-    ranked = sorted(totals.items(), key=lambda item: (-item[1][0], item[0]))
+        # The UI reconciles exact decimal episode strings against ticker totals.
+        # Preserve every digit of each emitted episode PnL during aggregation;
+        # the ambient Decimal context can otherwise drop low-order digits.
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, max(total.adjusted(), pnl.adjusted())
+                           - min(total.as_tuple().exponent, pnl.as_tuple().exponent) + 2)
+            combined = total + pnl
+        totals[symbol] = (combined, count + 1)
+    ranked = sorted(totals.items(), key=lambda item: (item[1][0].copy_negate(), item[0]))
     return start_ms, [
         {"symbol": symbol, "pnl_usdt": str(total), "trade_count": count}
         for symbol, (total, count) in ranked
@@ -93,6 +122,7 @@ def index_closed_episodes(
 
 def _classified_finrez_episodes(
     snapshot: PaperSourceSnapshot, *, account_id: str, period: str, now_ms: int,
+    window: tuple[int, int] | None = None,
 ) -> tuple[
     tuple[TradeEpisode, ...], tuple[TradeEpisode, ...], tuple[TradeEpisode, ...],
     tuple[TradeEpisode, ...], tuple[TradeEpisode, ...], int,
@@ -116,7 +146,9 @@ def _classified_finrez_episodes(
     unattributed: list[TradeEpisode] = []
     unattributed_execution_count = 0
     seen_ids: set[str] = set()
-    start_ms = period_start_ms(period=period, now_ms=now_ms)
+    start_ms, end_ms = window if window is not None else (
+        period_start_ms(period=period, now_ms=now_ms), now_ms,
+    )
     for episode in snapshot.episodes:
         if not isinstance(episode, TradeEpisode):
             raise StatisticsScopeError("invalid_trade_episode")
@@ -127,7 +159,7 @@ def _classified_finrez_episodes(
         seen_ids.add(episode.trade_episode_id.value)
 
         closed_at = episode.closed_at_ms
-        if closed_at is None or not (start_ms <= closed_at <= now_ms):
+        if closed_at is None or not (start_ms <= closed_at <= end_ms):
             continue
 
         attributed: list[str] = []
@@ -374,15 +406,11 @@ class EpisodeFactsSourceChanged(StatisticsScopeError):
     """The statistics index has changed since the selected episode was listed."""
 
 
-def project_paper_closed_episode_facts(
+def _select_paper_closed_episode(
     snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
     trade_episode_id: str, source_revision: int, now_ms: int,
-) -> dict[str, object]:
-    """Export only persisted fill evidence, by exact, controller-proven episode ID.
-
-    Reuses the Finrez classifier; does NOT synthesize strategy decisions, candle
-    history, order-intent chronology, exchange fills or Simulator PnL.
-    """
+) -> tuple[TradeEpisode, str]:
+    """Resolve a closed episode under the exact Finrez controller scope."""
     if account_id != "paper" or owner not in {"ROBOT", "MANUAL"}:
         raise ValueError("unsupported_episode_scope")
     if not isinstance(trade_episode_id, str) or (
@@ -411,6 +439,40 @@ def project_paper_closed_episode_facts(
     if not episode.is_closed or episode.closed_at_ms is None:
         raise EpisodeFactsNotFound("episode_not_closed")
 
+    return episode, cohort
+
+
+def project_paper_closed_episode_market_locator(
+    snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
+    trade_episode_id: str, source_revision: int, now_ms: int,
+) -> dict[str, object]:
+    """Identity of a proven closed episode; independent of execution-price evidence."""
+    episode, cohort = _select_paper_closed_episode(
+        snapshot, account_id=account_id, owner=owner, trade_episode_id=trade_episode_id,
+        source_revision=source_revision, now_ms=now_ms,
+    )
+    return {
+        "account_id": account_id, "owner": owner, "trade_episode_id": trade_episode_id,
+        "source_revision": source_revision, "symbol": episode.position_key.symbol.value,
+        "side": episode.side.value.upper(), "opened_at_ms": episode.opened_at_ms,
+        "closed_at_ms": episode.closed_at_ms,
+    }
+
+
+def project_paper_closed_episode_facts(
+    snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
+    trade_episode_id: str, source_revision: int, now_ms: int,
+) -> dict[str, object]:
+    """Export only persisted fill evidence, by exact, controller-proven episode ID.
+
+    Reuses the Finrez classifier; does NOT synthesize strategy decisions, candle
+    history, order-intent chronology, exchange fills or Simulator PnL.
+    """
+    episode, cohort = _select_paper_closed_episode(
+        snapshot, account_id=account_id, owner=owner, trade_episode_id=trade_episode_id,
+        source_revision=source_revision, now_ms=now_ms,
+    )
+
     # Source-consistent execution facts were read in the SAME SQLite snapshot
     # as the allocations and controller origins; never join a later DB read.
     evidence = {}
@@ -424,6 +486,8 @@ def project_paper_closed_episode_facts(
     if not evidence:
         raise StatisticsScopeError("execution_evidence_not_available")
     allocations: list[dict[str, object]] = []
+    exit_actions: list[dict[str, object]] = []
+    be_stops: list[Mapping[str, object]] = []
     total_fees = Decimal("0")
     for item in episode.allocations:
         execution = evidence.get(item.execution_key)
@@ -445,6 +509,25 @@ def project_paper_closed_episode_facts(
             "allocation_role": item.role.value,
             "controller": controller,
         })
+        action = (snapshot.robot_exit_actions or {}).get(item.execution_key)
+        if (owner == "ROBOT" and controller == "ROBOT"
+                and execution.quantity.value == item.quantity and execution.fee == item.fee
+                and ((action == "WEDGE_PARTIAL" and item.role is AllocationRole.REDUCE)
+                     or (action in {"CATAPULT_FULL", "CATAPULT_REMAINDER"} and item.role is AllocationRole.CLOSE))):
+            reason = (snapshot.robot_partial_reasons or {}).get(item.execution_key)
+            exit_actions.append({
+                "execution_id": item.execution_key.exec_id.value,
+                "order_id": execution.order_id.value,
+                "action": action,
+                **({"partial_reason": reason} if action == "WEDGE_PARTIAL"
+                   and reason in {"PLUS_TWO_R", "IMPULSE_FADE"} else {}),
+            })
+            if action == "WEDGE_PARTIAL" and cohort == "ROBOT":
+                stop = (snapshot.robot_be_stops or {}).get(item.execution_key)
+                if (stop is not None
+                        and stop["partial_execution_id"] == item.execution_key.exec_id.value
+                        and item.occurred_at_ms <= stop["occurred_at_ms"] <= episode.closed_at_ms):
+                    be_stops.append(dict(stop))
     if len(allocations) != len(episode.allocations) or total_fees != episode.execution_fees:
         raise StatisticsScopeError("episode_allocation_fees_mismatch")
     return {
@@ -466,31 +549,44 @@ def project_paper_closed_episode_facts(
         "pnl_basis": "REALIZED_PRICE_MINUS_EXECUTION_FEES",
         "replay_evidence": "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
         "execution_allocations": allocations,
+        **({"robot_exit_actions": exit_actions} if exit_actions else {}),
+        **({
+            ("robot_breakeven_stop_unchanged" if be_stops[0].get("kind") == "NO_CHANGE"
+             else "robot_breakeven_stop"): be_stops[0],
+        } if len(be_stops) == 1 else {}),
     }
 
 
 def project_paper_ticker_pnl(
     snapshot: PaperSourceSnapshot, *, account_id: str, owner: str,
-    period: str, now_ms: int,
+    period: str, now_ms: int, date_from: str | None = None, date_to: str | None = None,
 ) -> dict[str, object]:
     """Use the existing strict execution-origin attribution before summing."""
     if account_id != "paper" or owner not in {"ROBOT", "MANUAL"}:
         raise ValueError("unsupported_finrez_scope")
+    if period == "CUSTOM":
+        if date_from is None or date_to is None:
+            raise ValueError("invalid_finrez_range")
+        window = custom_period_bounds_ms(date_from=date_from, date_to=date_to, now_ms=now_ms)
+    else:
+        if date_from is not None or date_to is not None:
+            raise ValueError("invalid_finrez_range")
+        window = None
     robot, manual, assisted, joint, unattributed, unattributed_execution_count = (
         _classified_finrez_episodes(
-            snapshot, account_id=account_id, period=period, now_ms=now_ms,
+            snapshot, account_id=account_id, period=period, now_ms=now_ms, window=window,
         )
     )
     start_ms, tickers = aggregate_ticker_pnl(
-        robot if owner == "ROBOT" else manual, period=period, now_ms=now_ms,
+        robot if owner == "ROBOT" else manual, period=period, now_ms=now_ms, window=window,
     )
     _, manual_interventions = aggregate_ticker_pnl(
-        assisted if owner == "ROBOT" else (), period=period, now_ms=now_ms,
+        assisted if owner == "ROBOT" else (), period=period, now_ms=now_ms, window=window,
     )
     # Shared economic episodes are exposed for both views, but are excluded
     # from BOTH scoped totals and must never be summed once per controller.
     _, joint_management = aggregate_ticker_pnl(
-        joint, period=period, now_ms=now_ms,
+        joint, period=period, now_ms=now_ms, window=window,
     )
     selected = robot if owner == "ROBOT" else manual
     eligible: list[tuple[TradeEpisode, str]] = [
@@ -505,6 +601,8 @@ def project_paper_ticker_pnl(
         "owner": owner,
         "period": period,
         "period_start_ms": start_ms,
+        **({"period_end_ms": window[1], "date_from": date_from, "date_to": date_to}
+           if window is not None else {}),
         "as_of_ms": now_ms,
         "source_revision": snapshot.source_revision,
         "source": "PAPER_EXECUTIONS_ATTRIBUTED",

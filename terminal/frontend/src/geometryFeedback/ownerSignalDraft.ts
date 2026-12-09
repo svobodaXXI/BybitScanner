@@ -13,6 +13,8 @@ export type OwnerSignalDraft = {
   idempotency_key: string;
   context_as_of_ms?: number;
   context_bars_sha256?: string;
+  context_from_ms?: number;
+  context_prefix_sha256?: string;
 };
 
 /** New geometry is separate from the Scanner correction. Never reuse the
@@ -29,6 +31,7 @@ export function buildOwnerSignalDraft(input: {
   idempotencyKey: string;
   contextAsOfMs?: number | null;
   contextBarsSha256?: string | null;
+  precedingContext?: { fromMs: number; barsSha256: string } | null;
 }): OwnerSignalDraft {
   if (!input.signalId || !/^[0-9a-f]{64}$/i.test(input.snapshotRevision) ||
       !/^[0-9a-f]{64}$/i.test(input.barsSha256))
@@ -62,7 +65,15 @@ export function buildOwnerSignalDraft(input: {
       (!Number.isSafeInteger(input.contextAsOfMs) ||
        !/^[0-9a-f]{64}$/i.test(input.contextBarsSha256 ?? "")))
     throw new Error("Неверный контекст поздних свечей");
+  if (input.precedingContext && (!Number.isSafeInteger(input.precedingContext.fromMs) ||
+      input.precedingContext.fromMs < 0 ||
+      !/^[0-9a-f]{64}$/.test(input.precedingContext.barsSha256)))
+    throw new Error("Неверный контекст предшествующих свечей");
   return {
+    ...(input.precedingContext ? {
+      context_from_ms: input.precedingContext.fromMs,
+      context_prefix_sha256: input.precedingContext.barsSha256,
+    } : {}),
     ...(input.contextAsOfMs != null ? {
       context_as_of_ms: input.contextAsOfMs,
       context_bars_sha256: input.contextBarsSha256!,
@@ -195,7 +206,7 @@ export function buildOwnerChartDraft(input: {
  * Manual patterns are unverified examples, not Scanner/Robot admissions.
  */
 export const OWNER_CHART_PATTERNS_V3 = [
-  "Wedge", "Ikigai Box", "Triangle", "Double Top/Bottom",
+  "Wedge", "Ikigai Box", "Triangle", "Broadening",
   "Head and Shoulders", "G-Shaped",
 ] as const;
 export type OwnerChartPatternV3 = typeof OWNER_CHART_PATTERNS_V3[number];
@@ -282,12 +293,12 @@ export function buildOwnerChartDraftV3(input: {
       input.drawings.some((drawing) => drawing.hidden))
     throw new Error("Нарисуйте от одного до восьми видимых инструментов");
   const isBox = input.pattern === "Ikigai Box";
-  const isTwoRay = input.pattern === "Wedge" || input.pattern === "Triangle";
+  const isTwoRay = input.pattern === "Wedge" || input.pattern === "Triangle" || input.pattern === "Broadening";
   if (isBox && (input.drawings.length !== 1 || input.drawings[0].type !== "fibonacci"))
     throw new Error("Для Коробки нарисуйте одну сетку Фибоначчи первого импульса");
   if (isTwoRay && (input.drawings.length !== 2 ||
       input.drawings.some((drawing) => drawing.type !== "ray")))
-    throw new Error("Для клина или треугольника нарисуйте два луча");
+    throw new Error("Для клина, треугольника или рупора нарисуйте два луча");
   if (input.note.length > 1024)
     throw new Error("Комментарий слишком длинный");
   if (lines.some((line) => line.anchors.length === 2 &&

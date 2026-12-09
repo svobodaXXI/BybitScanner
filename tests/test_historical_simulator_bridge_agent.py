@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
+from urllib.request import HTTPSHandler, ProxyHandler
 
 from research.local_replay_viewer import launch_bridge_agent as agent
 
@@ -38,6 +39,146 @@ class PairedAdapterTests(unittest.TestCase):
             "origin": "https://example.test", "device_id": "owner-pc",
             "token": "A" * 64,
         }
+
+    def test_desktop_flat_and_nested_imports_share_pairing_and_facts_root(self):
+        import shutil
+        import subprocess
+        import sys
+        from research.local_replay_viewer import protocol_launcher as protocol
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "MachineTime"
+            nested = root / "research" / "local_replay_viewer"
+            nested.mkdir(parents=True)
+            for module in (protocol, agent):
+                source = Path(module.__file__)
+                shutil.copyfile(source, root / source.name)
+                shutil.copyfile(source, nested / source.name)
+            for name in ("START_LOCAL.cmd", "server.py"):
+                (root / name).touch()
+            (root / "desktop-build-sha.txt").write_text("a" * 40 + "\n", encoding="ascii")
+            (root / "trusted-statistics-origin.txt").write_text(
+                "https://example.test\n", encoding="ascii")
+            script = """
+import launch_bridge_agent as flat
+from research.local_replay_viewer import launch_bridge_agent as nested
+from pathlib import Path
+root = Path.cwd()
+assert flat.HERE == nested.HERE == root
+assert flat.CONFIG_PATH == nested.CONFIG_PATH == root / "simulator-v2-data" / "launch-bridge.json"
+assert flat._trusted_statistics_origin() == nested._trusted_statistics_origin() == "https://example.test"
+assert flat._expected_autostart_command() == nested._expected_autostart_command()
+assert flat.HERE / "paper-episode-facts" == nested.HERE / "paper-episode-facts"
+"""
+            subprocess.run([sys.executable, "-B", "-c", script],
+                           cwd=root, check=True, timeout=15)
+            self.assertFalse((nested / "simulator-v2-data").exists())
+
+    def test_installed_release_pairing_recovery_and_conflict_refusal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            releases = root / "BybitScanner" / "MachineTime" / "releases"
+            def release(sha):
+                app = releases / sha / "MachineTime"
+                app.mkdir(parents=True)
+                (app / "desktop-build-sha.txt").write_text(sha, encoding="ascii")
+                (app / "trusted-statistics-origin.txt").write_text(
+                    "https://example.test\n", encoding="ascii")
+                return app
+            old, new = release("a"*40), release("b"*40)
+            old_config = old / "simulator-v2-data" / "launch-bridge.json"
+            old_config.parent.mkdir()
+            original = json.dumps({"schema": agent.SCHEMA, **self.config})
+            old_config.write_text(original, encoding="utf-8")
+            with patch.dict("os.environ", {"LOCALAPPDATA": str(root)}):
+                shared = agent._config_path(new)
+                self.assertEqual(shared, agent._config_path(old))
+                with patch.object(agent, "HERE", new), patch.object(agent, "CONFIG_PATH", shared):
+                    other = new / "simulator-v2-data" / "launch-bridge.json"
+                    other.parent.mkdir()
+                    other.write_text(json.dumps({"schema": agent.SCHEMA, **self.config,
+                                                 "token": "B"*64}), encoding="utf-8")
+                    with self.assertRaisesRegex(agent.AgentConfigError, "conflicting_legacy_pairings"):
+                        agent.read_config()
+                    self.assertFalse(shared.exists())
+                    other.unlink()
+                    self.assertEqual(agent.read_config(), self.config)
+                    self.assertEqual(old_config.read_text(encoding="utf-8"), original)
+                    self.assertTrue(shared.is_file())
+                with patch.object(agent, "HERE", old), patch.object(agent, "CONFIG_PATH", shared):
+                    self.assertEqual(agent.read_config(), self.config)
+
+    def test_default_relay_transport_honors_configured_proxy_and_keeps_tls(self):
+        from types import SimpleNamespace
+        with patch.dict("os.environ", {"https_proxy": "http://127.0.0.1:1"}), \
+                patch.object(agent, "os", SimpleNamespace(name="posix")):
+            opener = agent._relay_https_opener()
+        self.assertTrue(any(isinstance(h, ProxyHandler) and
+                            h.proxies.get("https") == "http://127.0.0.1:1"
+                            for h in opener.handlers))
+        self.assertTrue(any(isinstance(h, agent._NoRedirect)
+                            for h in opener.handlers))
+        self.assertTrue(any(isinstance(h, HTTPSHandler)
+                            for h in opener.handlers))
+
+    def test_windows_native_opener_uses_only_fixed_script_and_stdin(self):
+        import base64
+        from types import SimpleNamespace
+        from urllib.error import HTTPError, URLError
+        from urllib.request import Request
+        url = self.config["origin"] + "/api/diary/simulator-bridge/pair-claim"
+        code = "C" * 24
+        body = json.dumps({"device_id": "owner-pc", "code": code}).encode()
+        request = Request(url, data=body, headers={
+            "Content-Type": "application/json", "X-BybitScanner-Local-Pair-Claim": "v1",
+        })
+        def reply(status, data):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "status": status, "body": base64.b64encode(data).decode(),
+            }).encode())
+        with patch.dict("os.environ", {"SystemRoot": "C:/Windows"}), \
+                patch.object(agent.subprocess, "run", return_value=reply(200, b'{"ok":true}')) as run:
+            with agent._WindowsRelayOpener().open(request, 5) as response:
+                self.assertEqual(response.read(), b'{"ok":true}')
+            run.assert_called_once()
+            args, kwargs = run.call_args
+            self.assertNotIn(code, str(args))
+            self.assertNotIn(url, str(args))
+            self.assertNotIn("env", kwargs)
+            self.assertEqual(json.loads(kwargs["input"])["url"], url)
+            self.assertEqual(base64.b64decode(json.loads(kwargs["input"])["body"]), body)
+            self.assertEqual(kwargs["timeout"], 20)
+            script = base64.b64decode(args[0][-1]).decode("utf-16-le")
+            self.assertIn("AllowAutoRedirect = $false", script)
+            self.assertNotIn("CertificateValidationCallback", script)
+            for status in (302, 403):
+                run.reset_mock()
+                run.return_value = reply(status, b"rejected")
+                with self.assertRaises(HTTPError) as error:
+                    agent._WindowsRelayOpener().open(request, 5)
+                self.assertEqual(error.exception.code, status)
+                run.assert_called_once()
+            run.reset_mock()
+            run.return_value = SimpleNamespace(returncode=3, stdout=b"")
+            with self.assertRaises(URLError):
+                agent._WindowsRelayOpener().open(request, 5)
+            run.assert_called_once()
+            run.reset_mock()
+            with self.assertRaises(agent.AgentConfigError):
+                agent._WindowsRelayOpener().open(Request("http://example.test/api/diary/simulator-bridge/poll"), 5)
+            run.assert_not_called()
+
+    def test_windows_selects_native_transport(self):
+        from types import SimpleNamespace
+        with patch.object(agent, "os", SimpleNamespace(name="nt")):
+            self.assertIsInstance(agent._relay_https_opener(), agent._WindowsRelayOpener)
+
+    def test_send_uses_configured_transport_without_injected_opener(self):
+        opener = MockOpener([{"ok": True, "state": "IDLE"}])
+        with patch.object(agent, "_relay_https_opener", return_value=opener) as factory:
+            self.assertEqual(agent._send(self.config, path="/api/diary/simulator-bridge/poll"),
+                             {"ok": True, "state": "IDLE"})
+        factory.assert_called_once_with()
 
     def test_default_remains_disabled_without_config(self):
         with tempfile.TemporaryDirectory() as root:
@@ -237,6 +378,60 @@ class PairedAdapterTests(unittest.TestCase):
         ])
         with self.assertRaises(agent.AgentConfigError):
             agent.poll_once(self.config, opener=opener, launch=lambda _: None)
+
+
+    def test_old_poller_retires_after_successor_registers_without_killing_process(self):
+        from types import SimpleNamespace
+        kernel = SimpleNamespace(CloseHandle=Mock())
+        with patch.object(agent, "_acquire_windows_singleton", return_value=123), \
+             patch.object(agent, "_this_release_still_registered",
+                          side_effect=[True, False]) as registered, \
+             patch.object(agent, "poll_once", return_value="IDLE") as poll, \
+             patch.object(agent.ctypes, "windll",
+                          SimpleNamespace(kernel32=kernel), create=True), \
+             patch.object(agent.time, "sleep") as sleep:
+            agent.run_poll_loop(self.config)
+        self.assertEqual(registered.call_count, 2)
+        poll.assert_called_once_with(self.config)
+        sleep.assert_called_once_with(agent.POLL_SECONDS)
+        kernel.CloseHandle.assert_called_once_with(123)
+
+    def test_new_poller_waits_for_old_mutex_and_never_runs_in_parallel(self):
+        from types import SimpleNamespace
+        kernel = SimpleNamespace(
+            CreateMutexW=Mock(side_effect=[11, 22]),
+            GetLastError=Mock(side_effect=[183, 0]),
+            CloseHandle=Mock(),
+        )
+        with patch.object(agent, "os", SimpleNamespace(name="nt")), \
+             patch.object(agent.ctypes, "windll",
+                          SimpleNamespace(kernel32=kernel), create=True), \
+             patch.object(agent.time, "sleep") as sleep:
+            acquired = agent._acquire_windows_singleton()
+        self.assertEqual(acquired, 22)
+        kernel.CloseHandle.assert_called_once_with(11)
+        sleep.assert_called_once_with(agent.POLL_SECONDS)
+
+    def test_registered_run_entry_is_exact_release_identity(self):
+        from types import SimpleNamespace
+        import sys
+        reg = SimpleNamespace(HKEY_CURRENT_USER=1, REG_SZ=1)
+        reg.OpenKey = MagicMock()
+        reg.OpenKey.return_value.__enter__ = lambda self: self
+        reg.OpenKey.return_value.__exit__ = lambda self, *args: False
+        reg.QueryValueEx = Mock(return_value=("current-release-command", 1))
+        with patch.dict(sys.modules, {"winreg": reg}), \
+             patch.object(agent, "os", SimpleNamespace(name="nt")), \
+             patch.object(agent, "_expected_autostart_command",
+                          return_value="current-release-command"):
+            self.assertTrue(agent._this_release_still_registered())
+            reg.QueryValueEx.return_value = ("older-release-command", 1)
+            self.assertFalse(agent._this_release_still_registered())
+        reg.OpenKey.assert_called_with(
+            reg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        )
+
 
 
 if __name__ == "__main__":

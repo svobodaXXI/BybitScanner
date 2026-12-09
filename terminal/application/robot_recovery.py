@@ -12,7 +12,7 @@ from robot_state_machine import RobotStateMachineError
 from scanner_geometry_cursor import ScannerGeometryCursorError
 
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from robot_restart_recovery import (
     EXPIRED_AT_APEX,
@@ -26,12 +26,16 @@ from robot_restart_recovery import (
 )
 from scanner_geometry_cursor import default_scanner_geometry_cursor_provider
 from terminal.domain.models import Category, PositionKey, PositionSide, TradingAccountId
+from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
 from terminal.persistence.sqlite_store import (
     ConcurrentUpdate,
     PersistenceError,
     RobotRuntimeStateRecord,
     SQLiteStore,
 )
+
+if TYPE_CHECKING:
+    from terminal.exchange.events import InstrumentSnapshot
 
 RECONCILING = "RECONCILING"
 READY = "READY"
@@ -66,6 +70,7 @@ class RobotRecoveryCoordinator:
         *,
         latest_geometry_index_provider: Callable[[str, Mapping[str, object]], int] | None = None,
         clock_ms: Callable[[], int],
+        instrument_provider: Callable[[str], InstrumentSnapshot] | None = None,
     ) -> None:
         self._store = store
         self._account_id = trading_account_id
@@ -73,6 +78,7 @@ class RobotRecoveryCoordinator:
             latest_geometry_index_provider or default_scanner_geometry_cursor_provider()
         )
         self._clock_ms = clock_ms
+        self._instrument_provider = instrument_provider
 
     def recover(self) -> RobotRecoveryResult:
         now_ms = self._now_ms()
@@ -209,7 +215,50 @@ class RobotRecoveryCoordinator:
                 raise RobotRecoveryError(f"unexpected restart status: {status}")
             decisions = list(position_decisions)
             for candidate in approved:
+                staged_triangle = self._is_staged_triangle(candidate)
+                if staged_triangle and (
+                    not self._store.prove_approved_candidate_never_traded(candidate)
+                    or self._store.get_robot_reentry_attempt_index(
+                        self._account_id, candidate.candidate_id) is not None
+                    or self._store.get_protection_projection(PositionKey(
+                        self._account_id, Category.LINEAR, candidate.symbol, 0)) is not None
+                ):
+                    raise RobotRecoveryError("Triangle targeting has unproven execution lineage")
                 try:
+                    if staged_triangle:
+                        from robot_state_machine import (
+                            initialize_triangle_from_m5, triangle_snapshot_live_at,
+                            PHASE_EXPIRED_AT_APEX, EVENT_EXPIRED_AT_APEX,
+                        )
+                        canonical, _ = initialize_triangle_from_m5(self._candidate_payload(candidate))
+                        current = dict(candidate.robot_state)
+                        current.pop("revision", None)
+                        # Validate the new admission-owned capital marker
+                        # independently, then compare the entire geometry state.
+                        comparable = dict(current)
+                        if "entry_capital_stage" in comparable:
+                            from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                            marker = comparable.pop("entry_capital_stage")
+                            if marker != {"stage": TARGETING_CAPITAL_STAGE,
+                                          "snapshot_sha256": candidate.snapshot_sha256}:
+                                raise RobotRecoveryError("Triangle targeting capital marker is invalid")
+                        if comparable != canonical or candidate.signal_snapshot.get("symbol") != candidate.symbol.value:
+                            raise RobotRecoveryError("Triangle staged targeting state is not canonical")
+                        # A directionless targeting host never consumes missed
+                        # candles. The next entry still requires fresh native flow.
+                        live = triangle_snapshot_live_at(candidate.signal_snapshot, self._now_ms())
+                        state = current if live else {
+                            **current, "phase": PHASE_EXPIRED_AT_APEX,
+                            "last_event": EVENT_EXPIRED_AT_APEX,
+                        }
+                        decisions.append(RestartDecision(
+                            RESUME_WAITING if live else EXPIRED_AT_APEX,
+                            candidate_id=candidate.candidate_id,
+                            reason="TRIANGLE_TARGETING_NO_REPLAY" if live else EVENT_EXPIRED_AT_APEX,
+                            state=state,
+                        ))
+                        continue
+                    self._validate_pending_boundary_entry(candidate, hold_reconciling=hold_reconciling)
                     indices = self._latest_geometry_indices((candidate,))
                     candidate_status, candidate_decisions = reconcile_restart(
                         durable_mode=ROBOT_RUNNING,
@@ -416,6 +465,22 @@ class RobotRecoveryCoordinator:
                 else PositionSide.SHORT if trade.direction == "SHORT"
                 else None
             )
+            execution = (candidate.robot_state or {}).get("execution") or {}
+            catapult = execution.get("wedge_catapult_intent") if isinstance(execution, Mapping) else None
+            if isinstance(catapult, Mapping) and catapult.get("version") in (2, 3):
+                raise RobotRecoveryError(
+                    f"Robot remainder catapult requires reconciliation for {candidate.symbol.value}"
+                )
+            if (isinstance(execution, Mapping)
+                    and "wedge_be_partial_intent" in execution):
+                prove_wedge_partial_remainder(
+                    self._store, trade, position,
+                    self._store.get_protection_projection(position_key),
+                    tick_size=(self._instrument_provider(trade.symbol.value).tick_size
+                               if self._instrument_provider is not None else None),
+                )
+                continue
+
             if (
                 expected_side is None
                 or position is None
@@ -439,6 +504,53 @@ class RobotRecoveryCoordinator:
                     f"Robot protection is incomplete for {candidate.symbol.value}"
                 )
 
+    def _validate_pending_boundary_entry(self, candidate, *, hold_reconciling):
+        phase = (candidate.robot_state or {}).get("phase")
+        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+            return
+        from terminal.application.triangle_impulse_entry import (
+            triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
+            l_shape_owned_order_identity_valid, mirror_owned_order_identity_valid,
+        )
+
+        wedge = phase == "WEDGE_IMPULSE_ENTRY"
+        l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
+        mirror = phase == "MIRROR_IMPULSE_ENTRY"
+        identity_valid = (mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
+                          wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
+        family = "MIRROR" if mirror else "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
+        try:
+            intent = candidate.robot_state["execution"]["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+            order = self._store.get_robot_paper_limit_by_create_action(
+                self._account_id, candidate.symbol, intent["client_action_id"])
+            if order is None or not identity_valid(candidate, order):
+                raise RobotRecoveryError(f"{family} pending entry ownership is unproven")
+            if order.filled_quantity > 0:
+                # A crash between fill and protection must never be treated
+                # as a flat candidate or a new entry. Explicit reconciliation
+                # runs the canonical pending-entry protection path.
+                if not hold_reconciling:
+                    raise RobotRecoveryError(f"{family} pending fill requires protection reconciliation")
+                return
+            position = self._store.get_position_projection(
+                PositionKey(self._account_id, Category.LINEAR, candidate.symbol, 0))
+            if (self._store.load_executions_for_order(self._account_id, order.order_id)
+                    or (position is not None and
+                        (position.side is not PositionSide.FLAT or position.quantity.value != 0))):
+                raise RobotRecoveryError(f"{family} unfilled entry flat evidence is unproven")
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            raise RobotRecoveryError(f"{family} pending entry ownership is unproven") from exc
+
+    @staticmethod
+    def _is_staged_triangle(candidate) -> bool:
+        state = candidate.robot_state or {}
+        return (
+            candidate.signal_snapshot.get("pattern") == "Triangle Compression"
+            and state.get("phase") == "WAITING_BREAKOUT"
+            and state.get("execution") in (None, {})
+        )
+
     @staticmethod
     def _needs_geometry_evidence(candidate) -> bool:
         """True if recovery asks the geometry-index provider about this candidate."""
@@ -449,6 +561,9 @@ class RobotRecoveryCoordinator:
                 and candidate.robot_state.get("phase") == "BOX_ENTRY_READY"
             )
             or robot_l_shape.is_l_shape_snapshot(candidate.signal_snapshot)
+            or RobotRecoveryCoordinator._is_staged_triangle(candidate)
+            or (candidate.robot_state or {}).get("phase") in (
+                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
         )
 
     def symbols_needing_geometry_evidence(self) -> tuple[str, ...]:

@@ -41,6 +41,37 @@ def _price(candle: Mapping[str, object], key: str) -> Decimal:
         raise ValueError("invalid closed OHLC bar") from exc
 
 
+def _double_pairs(highs, lows, direction, pivot_span, before_index,
+                  max_extreme_difference_fraction, min_neck_depth_fraction):
+    """Existing distinct pivot/depth rules; right neighbor must precede before_index."""
+    prices = highs if direction == "SHORT" else lows
+    opposite = lows if direction == "SHORT" else highs
+    cmp_pivot = max if direction == "SHORT" else min
+    pivots = [
+        i for i in range(pivot_span, before_index - pivot_span)
+        if prices[i] == cmp_pivot(prices[i - pivot_span:i + pivot_span + 1])
+        and all(prices[i] != prices[j] for j in range(i - pivot_span, i + pivot_span + 1) if j != i)
+    ]
+    for second in reversed(pivots):
+        if second + pivot_span >= before_index:
+            continue
+        for first in reversed([i for i in pivots if i + pivot_span + 1 < second]):
+            extreme_a, extreme_b = prices[first], prices[second]
+            if abs(extreme_a - extreme_b) / max(extreme_a, extreme_b) > max_extreme_difference_fraction:
+                continue
+            interior = range(first + 1, second)
+            if not interior:
+                continue
+            neck_index = (min(interior, key=lambda j: lows[j])
+                          if direction == "SHORT" else max(interior, key=lambda j: highs[j]))
+            neck = opposite[neck_index]
+            extreme = max(extreme_a, extreme_b) if direction == "SHORT" else min(extreme_a, extreme_b)
+            depth = extreme - neck if direction == "SHORT" else neck - extreme
+            if depth <= 0 or depth / extreme < min_neck_depth_fraction:
+                continue
+            yield first, neck_index, second, neck, extreme, depth
+
+
 def detect_confirmed_double_extremum(
     closed_candles: Sequence[Mapping[str, object]], *,
     pivot_span: int = 1,
@@ -76,50 +107,29 @@ def detect_confirmed_double_extremum(
     confirm = n - 1
     # A second extremum must be a proven pivot BEFORE the confirming candle.
     for direction in ("SHORT", "LONG"):
-        prices = highs if direction == "SHORT" else lows
-        opposite = lows if direction == "SHORT" else highs
-        cmp_pivot = max if direction == "SHORT" else min
-        pivots = [
-            i for i in range(pivot_span, n - pivot_span - 1)
-            if prices[i] == cmp_pivot(prices[i - pivot_span:i + pivot_span + 1])
-            and all(prices[i] != prices[j] for j in range(i - pivot_span, i + pivot_span + 1) if j != i)
-        ]
-        for second in reversed(pivots):
-            if second + pivot_span >= confirm:
+        for first, neck_index, second, neck, extreme, depth in _double_pairs(
+            highs, lows, direction, pivot_span, confirm,
+            max_extreme_difference_fraction, min_neck_depth_fraction,
+        ):
+            if direction == "SHORT":
+                if not (closes[-2] >= neck and closes[-1] < neck):
+                    continue
+                stop = extreme
+                target = neck - depth
+            else:
+                if not (closes[-2] <= neck and closes[-1] > neck):
+                    continue
+                stop = extreme
+                target = neck + depth
+            if target <= 0:
                 continue
-            for first in reversed([i for i in pivots if i + pivot_span + 1 < second]):
-                extreme_a, extreme_b = prices[first], prices[second]
-                if abs(extreme_a - extreme_b) / max(extreme_a, extreme_b) > max_extreme_difference_fraction:
-                    continue
-                interior = range(first + 1, second)
-                if not interior:
-                    continue
-                neck_index = (min(interior, key=lambda j: lows[j])
-                              if direction == "SHORT" else max(interior, key=lambda j: highs[j]))
-                neck = opposite[neck_index]
-                extreme = max(extreme_a, extreme_b) if direction == "SHORT" else min(extreme_a, extreme_b)
-                depth = extreme - neck if direction == "SHORT" else neck - extreme
-                if depth <= 0 or depth / extreme < min_neck_depth_fraction:
-                    continue
-                if direction == "SHORT":
-                    if not (closes[-2] >= neck and closes[-1] < neck):
-                        continue
-                    stop = extreme
-                    target = neck - depth
-                else:
-                    if not (closes[-2] <= neck and closes[-1] > neck):
-                        continue
-                    stop = extreme
-                    target = neck + depth
-                if target <= 0:
-                    continue
-                return DoubleExtremum(
-                    pattern="Double Top" if direction == "SHORT" else "Double Bottom",
-                    direction=direction,
-                    first_pivot_index=first, neck_index=neck_index,
-                    second_pivot_index=second, confirmed_index=confirm,
-                    neckline=neck, extreme=extreme, target=target, stop=stop,
-                )
+            return DoubleExtremum(
+                pattern="Double Top" if direction == "SHORT" else "Double Bottom",
+                direction=direction,
+                first_pivot_index=first, neck_index=neck_index,
+                second_pivot_index=second, confirmed_index=confirm,
+                neckline=neck, extreme=extreme, target=target, stop=stop,
+            )
     return None
 
 
@@ -298,19 +308,140 @@ def attach_auxiliary_reversal(
         direction = AUXILIARY_HOST_DIRECTIONS.get(pattern)
     source_id = evidence.get("source_id")
     confirmed_at, expires_at = evidence.get("confirmed_at_ms"), evidence.get("expires_at_ms")
+    # Re-read evidence as untrusted context. An impossible TOP/LONG or
+    # BOTTOM/SHORT pair and a forged long expiry must never be attached to
+    # another pattern's immutable trading snapshot.
+    expected_reversal_direction = {
+        "Double Top": "SHORT", "Double Bottom": "LONG",
+    }.get(evidence.get("pattern"))
+    source_tf = str(evidence.get("source_timeframe"))
     if (pattern not in ("IKIGAI_BOX", "L-shape", "MIRROR", *AUXILIARY_HOST_DIRECTIONS)
             or evidence.get("version") != AUXILIARY_REVERSAL_VERSION
             or evidence.get("kind") != "DOUBLE_REVERSAL_AUXILIARY"
-            or evidence.get("pattern") not in ("Double Top", "Double Bottom")
-            or direction != evidence.get("direction")
+            or expected_reversal_direction is None
+            or direction != expected_reversal_direction
+            or evidence.get("direction") != expected_reversal_direction
             or host_symbol != evidence.get("symbol")
-            or str(host_tf) != str(evidence.get("source_timeframe"))
+            or source_tf not in {"1", "5"}
+            or str(host_tf) != source_tf
             or not isinstance(source_id, str)
             or len(source_id) != len("double-reversal:") + 64
             or not source_id.startswith("double-reversal:")
             or any(c not in "0123456789abcdef" for c in source_id[16:])
             or type(confirmed_at) is not int or type(expires_at) is not int
+            or confirmed_at % (int(source_tf) * 60_000)
+            or expires_at != confirmed_at + AUXILIARY_MAX_AGE_BARS * int(source_tf) * 60_000
             or not (0 < confirmed_at <= now_ms < expires_at)):
         return result
     result["auxiliary_reversal"] = dict(evidence)
     return result
+
+
+def observe_box_level_double_extremum(
+    snapshot: Mapping[str, object], symbol: str, timeframe: str,
+    closed_candles: Sequence[Mapping[str, object]], *, now_ms: int,
+) -> dict[str, object] | None:
+    """Optional geometry facts, on the second pivot's first confirmed close.
+
+    The caller owns exact durable host identity and raw source provenance.
+    Reuses the existing double-extremum rules, not a second detector. Both
+    pivot candle ranges must contain the same frozen extension exactly;
+    no inferred zone width or intrabar ordering. A multi-level match is
+    ambiguous. This is intentionally a sufficient observation, not a veto
+    on other reversals. F1 contact after the decision candle is descriptive,
+    not proof of actual TAKE, executable freshness, or order eligibility.
+    """
+    if (not isinstance(snapshot, Mapping) or type(now_ms) is not int
+            or timeframe not in ("1", "5")
+            or not isinstance(symbol, str) or not symbol.endswith("USDT")
+            or not symbol.isupper() or not isinstance(closed_candles, (list, tuple))
+            or len(closed_candles) < 8):
+        return None
+    interval = int(timeframe) * 60_000
+    try:
+        identity = snapshot["identity"]
+        if (snapshot["pattern"] != "IKIGAI_BOX"
+                or snapshot["environment"] != "PAPER"
+                or snapshot["execution_authorized"] is not False
+                or identity["symbol"] != symbol or identity["timeframe"] != timeframe
+                or identity["venue"] != "bybit" or identity["market"] != "linear"):
+            return None
+        direction = identity["direction"]
+        if direction not in ("LONG", "SHORT"):
+            return None
+        a, b = identity["a_time_ms"], identity["b_time_ms"]
+        decision = snapshot["decision_time_ms"]
+        if (any(type(t) is not int or t <= 0 or t % interval for t in (a, b, decision))
+                or not a < b < decision):
+            return None
+        fib = snapshot["fibonacci"]
+        if any(not isinstance(fib[k], str) for k in ("f1", "f1618", "f2618")):
+            return None
+        f1, f1618, f2618 = (_price(fib, k) for k in ("f1", "f1618", "f2618"))
+        if not (f2618 < f1618 < f1 if direction == "LONG" else f1 < f1618 < f2618):
+            return None
+        times, highs, lows, closes = [], [], [], []
+        digest_bars = []
+        for bar in closed_candles:
+            opened = bar["time"]
+            if (type(opened) is not int or opened <= 0 or opened % interval
+                    or (times and opened != times[-1] + interval)):
+                return None
+            o, h, lo, c = (_price(bar, k) for k in ("open", "high", "low", "close"))
+            if not (lo <= o <= h and lo <= c <= h):
+                return None
+            times.append(opened)
+            highs.append(h)
+            lows.append(lo)
+            closes.append(c)
+            digest_bars.append([opened, str(o), str(h), str(lo), str(c)])
+        confirmed = times[-1] + interval
+        if not (decision in times and decision + interval <= confirmed <= now_ms
+                < confirmed + AUXILIARY_MAX_AGE_BARS * interval):
+            return None
+
+        for first, neck_i, second, neck, extreme, _ in _double_pairs(
+            highs, lows, direction, 1, len(times), Decimal("0.005"), Decimal("0.003"),
+        ):
+            # Exactly the first causal confirmation of the second pivot.
+            if second + 1 != len(times) - 1 or times[first] <= b:
+                continue
+            if (any(c > neck for c in closes[second:]) if direction == "LONG"
+                    else any(c < neck for c in closes[second:])):
+                continue
+            levels = [(name, level) for name, level in
+                      (("F1.618", f1618), ("F2.618", f2618))
+                      if all(lows[i] <= level <= highs[i] for i in (first, second))]
+            if len(levels) != 1:
+                continue
+            level_name, level = levels[0]
+            prices = lows if direction == "LONG" else highs
+            facts = {
+                "kind": "BOX_DOUBLE_LEVEL_CONTACT",
+                "identity": dict(identity),
+                "decision_time_ms": decision,
+                "fibonacci": {k: fib[k] for k in ("f1", "f1618", "f2618")},
+                "source_timeframe": timeframe,
+                "level": level_name,
+                "level_price": str(level),
+                "pivot_open_times_ms": [times[first], times[second]],
+                "pivot_prices": [str(prices[first]), str(prices[second])],
+                "neck_open_time_ms": times[neck_i],
+                "neckline": str(neck),
+                "confirmed_at_ms": confirmed,
+                "expires_at_ms": confirmed + AUXILIARY_MAX_AGE_BARS * interval,
+                "f1_touched_after_decision": any(
+                    (highs[i] >= f1 if direction == "LONG" else lows[i] <= f1)
+                    for i, t in enumerate(times) if t > decision),
+                "neckline_confirmed": False,
+                "source_complete": False,
+                "trading_authorized": False,
+            }
+            source = json.dumps({"facts": facts, "bars": digest_bars},
+                                sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            facts["evidence_id"] = "box-double-contact:" + hashlib.sha256(
+                source.encode("utf-8")).hexdigest()
+            return facts
+    except (KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
+        return None
+    return None

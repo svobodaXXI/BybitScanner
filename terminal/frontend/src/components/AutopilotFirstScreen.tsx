@@ -395,15 +395,16 @@ export function AutopilotFirstScreen({
         ) : (
           <dl>
             <div><dt>Сигнал</dt><dd>{verifiedOrigin.pattern || "Не указан"}</dd></div>
-            <div><dt>Источник</dt><dd>{verifiedOrigin.mirror_campaign ? "MIRROR" : "Сигнал робота"}</dd></div>
+            <div><dt>Источник</dt><dd>{
+              verifiedOrigin.mirror_campaign || verifiedOrigin.pattern === "MIRROR"
+                ? verifiedOrigin.mirror_origin_label || "Источник не подтверждён"
+                : "Сигнал робота"
+            }</dd></div>
             {verifiedOrigin.signal_timeframe_minutes !== null ? (
               <div><dt>Таймфрейм сигнала</dt><dd>{verifiedOrigin.signal_timeframe_minutes}м</dd></div>
             ) : null}
-            {verifiedOrigin.mirror_pattern ? (
-              <div><dt>Основа MIRROR</dt><dd>{verifiedOrigin.mirror_pattern}</dd></div>
-            ) : null}
-            {verifiedOrigin.mirror_level_source ? (
-              <div><dt>Уровень MIRROR</dt><dd>{verifiedOrigin.mirror_level_source}</dd></div>
+            {verifiedOrigin.mirror_campaign && verifiedOrigin.mirror_origin_label && verifiedOrigin.mirror_role_label ? (
+              <div><dt>Роль уровня</dt><dd>{verifiedOrigin.mirror_role_label}</dd></div>
             ) : null}
             {verifiedOrigin.reentry_attempt_index !== null ? (
               <div><dt>Попытка входа</dt><dd>№{verifiedOrigin.reentry_attempt_index}</dd></div>

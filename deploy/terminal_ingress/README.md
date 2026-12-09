@@ -1,8 +1,8 @@
-# Terminal Telegram Mini App ingress (not deployed)
+# Terminal Telegram Mini App ingress
 
 ## Status and boundaries
 
-This is **development-only**. No public URL is assigned, no VPS deployment is authorized, and `BYBITSCANNER_WORKSPACE_URL` must remain unset until security acceptance. The existing internal Terminal (`127.0.0.1:8080`) and PAPER API (`127.0.0.1:8765`) remain loopback-only. No runtime or trading modules are changed.
+**Observed 2026-11-29:** the protected ingress and `bybitscanner-terminal-auth.service` are running on the owner VPS. Owner accepted Robot → Autopilot after the isolated auth-sidecar recovery ([#1311](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254767108)). The provisioning steps below are historical templates for separately authorized deployment; they do not grant new host, trading or security authority. The existing internal Terminal (`127.0.0.1:8080`) and PAPER API (`127.0.0.1:8765`) remain loopback-only. No runtime or trading modules are changed.
 
 ### Request path
 
@@ -27,12 +27,12 @@ Telegram bot `/terminal` already sends an inline `web_app` button. Once approved
 3. Confirm valid Telegram Mini App user reaches Terminal and can read expected PAPER views. Confirm no direct network access to internal Nginx, backend or auth sidecar; ingress path remains limited to authenticated Nginx.
 4. Only after explicit permission, assign an actual HTTPS hostname and ingress provider, set secrets in protected configuration, install sidecar/nginx, and set workspace URL. Do not restart backend/Robot/Scanner or mutate PAPER DB. LIVE prohibited.
 
-No provider/hostname has been verified yet; **do not infer a publicly accessible Terminal from this PR**.
+For new hosts, independently verify the authorized origin and all ingress boundaries; this historical provisioning text is not evidence of current runtime state.
 
 
 ## Direct IP HTTPS — no Tailscale, no domain, no Cloudflare
 
-The approved architectural direction avoids a third-party tunnel. Public HTTPS terminates on the **existing VPS** at `https://83.217.213.181`, directly in Nginx. The gateway for Telegram messages remains a separate existing service. This PR is **code only**, not a deployed/configured endpoint.
+The approved architectural direction avoids a third-party tunnel. Public HTTPS terminates on the **existing VPS** at `https://83.217.213.181`, directly in Nginx. The gateway for Telegram messages remains a separate existing service. The instructions below describe initial provisioning, not permission to repeat it on an existing host.
 
 1. Only after owner-authorized VPS work, preflight: verify the exact VPS IP, Nginx socket inventory, current upstream config, firewall restrictions, `nginx -V` auth_request, available RAM/disk, and no existing service bound to :80/:443. Never overwrite another owner's Nginx site. Save an isolated rollback copy.
 2. Run **127.0.0.1-only** auth sidecar (`:8091`) and protected Nginx listener (`:8081`) from PR #687. Validate no-cookie denial, forged owner, stale/invalid Telegram `initData`, cross-origin unsafe methods, WebSocket upgrades, sidecar outage fail-closed, and no accidental unprotected route. Do not touch `:8080` or `:8765`.
@@ -47,3 +47,10 @@ The approved architectural direction avoids a third-party tunnel. Public HTTPS t
 Official references:
 - https://letsencrypt.org/2026/03/11/shorter-certs-certbot
 - https://core.telegram.org/bots/webapps
+
+
+## Effective login after Gitless releases (2026-11-29)
+
+A new backend SHA, active auth unit and HTTP 204 from `/_telegram_auth` do not prove that the running sidecar loaded the new `LOGIN_HTML`. On the accepted SPACEUSDT incident, the old allowlist rejected AUTOPILOT and redirected to bare `/`. The auth-sidecar restart alone restored the correct route.
+
+The existing canonical gateway postcondition must compare the entire HTTP 200 bootstrap from protected loopback `127.0.0.1:8081/login` with the installed, exact-release `LOGIN_HTML` literal, without executing that source, sending credentials or changing sessions. Preserve anonymous 401/403 proof. Mismatch, unavailable or ambiguous evidence blocks a READY claim for the gateway/release. It does not authorize repeating STOP, restarting trading services or changing authentication. See [known-failure fast path](../../DOCUMENTS/RUNTIME_KNOWN_FAILURE_FAST_PATH.md#telegram-ui--robot-opens-manual-terminal-2026-11-29). Owner-authorized 04.12.2026 (#1291): the canonical exact-release prepare phase may refresh only the existing auth sidecar once after anonymous denial and a valid mismatching login body also served directly by the sidecar. Require the trusted host unit's effective interpreter/script, service identity, isolation, no drop-ins/hooks, and current running PID; after restart require changed PID, unchanged unit, exact served login and anonymous denial again. No restart on an already matching login, proxy-only mismatch, unknown evidence, or failed security gate; no retry of an uncertain restart. On the observed Ubuntu systemd 255 host, omitted empty Exec hook properties require a successful exact typed zero-length array read via the auth unit's Service D-Bus object; missing non-hook properties and nonempty/unknown hook results still block. The observed standard `Wants=tmp.mount` is permitted only as a weak mount dependency, not as a service or new Requires edge. The independent manual MAIN lifecycle does not inherit this authority. Successful gateway proof continues the already authorized normal PAPER START through existing readiness and protection gates; no new trading or credential authority.
