@@ -20,6 +20,7 @@ from tools.SwordCounter.connection import ConnectionController
 from tools.SwordCounter.setup_keys import CheckResult
 from tools.SwordCounter import settings_store as store
 from tools.SwordCounter import view_model as vm
+from tools.SwordCounter.bybit_positions import AccountBalances
 from tools.SwordCounter.settings_store import AppSettings, parse_total_swords
 from tools.SwordCounter.swords import (
     STATUS_NO_CONNECTION, STATUS_OK, STATUS_UNAVAILABLE, SwordCount,
@@ -28,10 +29,10 @@ from tools.SwordCounter.swords import (
 REPO = Path(__file__).resolve().parents[1]
 
 
-def result(status=STATUS_OK, used=3, free=17, total=20, size="5", over=False, equity=None):
+def result(status=STATUS_OK, used=3, free=17, total=20, size="5", over=False, wallet_balance=None):
     numbers = status == STATUS_OK
     return SwordCount(status=status, total_swords=total, sword_size_usdt=Decimal(size) if numbers else None,
-                      equity_usdt=None if equity is None else Decimal(equity),
+                      wallet_balance_usdt=None if wallet_balance is None else Decimal(wallet_balance),
                       positions_count=2 if numbers else None,
                       occupied_margin_usdt=Decimal("12") if numbers else None,
                       used_swords=used if numbers else None, free_swords=free if numbers else None,
@@ -119,9 +120,26 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(d.header, "1 РО = — USDT")   # never an invented RO cost
         self.assertEqual(vm.header_text(), "1 РО = — USDT")
 
-    def test_status_line_shows_the_equity_the_ro_comes_from(self):
-        d = vm.build_display(self.S, result(equity="106.22345059"), age_s=1)
-        self.assertIn("Equity 106.22", d.status_text)
+    def test_status_line_shows_full_deposit_from_wallet_balance(self):
+        d = vm.build_display(self.S, result(wallet_balance="106.22345059"), age_s=1)
+        self.assertIn("Общий депозит: 106.22 USDT", d.status_text)
+
+    def test_five_status_lines_and_last_line_is_full_deposit(self):
+        snapshot = AccountBalances(wallet_balance=Decimal("147.14"), equity=Decimal("89.33"),
+                                   available_balance=Decimal("72.10"), initial_margin=Decimal("17.23"))
+        r = result(used=52, free=0, size="7", over=True, wallet_balance="147.14")
+        from dataclasses import replace
+        r = replace(r, account_balances=snapshot)
+        display = vm.build_display(self.S, r, age_s=1)
+        self.assertEqual(display.status_text.splitlines(), [
+            "Превышение лимита: 52 из 20",
+            "Капитал (с учетом P&L): 89.33 USDT",
+            "Доступно: 72.10 USDT",
+            "Занятая маржа: 17.23 USDT",
+            "Общий депозит: 147.14 USDT",
+        ])
+        self.assertLessEqual(len(display.status_text.splitlines()[1]), 36)
+        self.assertEqual(display.header, "1 РО = 7 USDT")
 
     def test_ok_shows_green_free_and_red_used(self):
         d = vm.build_display(self.S, result(used=3, free=17), age_s=1)
@@ -225,6 +243,100 @@ class RefresherTests(unittest.TestCase):
                     self.assertNotIn(forbidden, source)
 
 
+class DeadlandsWarningTests(unittest.TestCase):
+    def test_only_fresh_observed_excursions_trigger_the_warning(self):
+        from tools.SwordCounter.deadlands_warning import DeadlandsWarning
+
+        # Exercise the actual apply_result wiring, without Tk or the network.
+        gui = app_module.SwordCounterApp.__new__(app_module.SwordCounterApp)
+        gui.settings = AppSettings()
+        gui._warning = DeadlandsWarning(mock.Mock())
+        with mock.patch.object(gui._warning, "show") as show:
+            gui.apply_result(result(used=20, free=0))
+            gui.apply_result(result(used=21, free=0, over=True),
+                             time.monotonic() - vm.STALE_AFTER_S - 1)
+            gui.apply_result(result(total=12, used=22, free=0, over=True))
+            self.assertEqual(show.call_count, 0)
+            gui.apply_result(result(used=21, free=0, over=True))
+            gui.apply_result(result(used=30, free=0, over=True))
+            gui.apply_result(result(status=STATUS_NO_CONNECTION))
+            gui.apply_result(result(used=25, free=0, over=True))
+            self.assertEqual(show.call_count, 1)
+            gui.apply_result(result(used=20, free=0))
+            gui.apply_result(result(used=21, free=0, over=True))
+            self.assertEqual(show.call_count, 2)
+
+    def test_startup_over_limit_and_fixed_twenty_rule(self):
+        from tools.SwordCounter.deadlands_warning import ThresholdLatch
+        latch = ThresholdLatch()
+        self.assertTrue(latch.observe(21))
+        self.assertFalse(latch.observe(None))
+        self.assertFalse(latch.observe(22))
+        self.assertFalse(latch.observe(20))
+        self.assertTrue(latch.observe(21))
+
+    def test_warning_bundle_contains_valid_artwork_and_audio(self):
+        import io
+        import wave
+        import zipfile
+        from PIL import Image
+        from tools.SwordCounter.deadlands_warning import ASSETS, GREED_ARTWORK
+        with Image.open(GREED_ARTWORK) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(image.size, (1672, 941))
+            image.verify()
+        with zipfile.ZipFile(ASSETS) as archive:
+            self.assertIsNone(archive.testzip())
+            with Image.open(io.BytesIO(archive.read("deadlands_warning.jpg"))) as image:
+                self.assertEqual(image.format, "JPEG")
+                self.assertEqual(image.size, (1448, 1086))
+                image.verify()
+            with wave.open(io.BytesIO(archive.read("deadlands_bell_raven.wav"))) as sound:
+                self.assertAlmostEqual(sound.getnframes() / sound.getframerate(), 7.5, places=2)
+
+    def test_primary_close_opens_secondary_once(self):
+        import tkinter
+        from tools.SwordCounter.deadlands_warning import DeadlandsWarning
+        try:
+            root = tkinter.Tk()
+        except tkinter.TclError:
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        warning = DeadlandsWarning(root)
+        with mock.patch("tools.SwordCounter.deadlands_warning.threading.Thread") as sound_thread:
+            warning.observe(21)
+            self.assertEqual(sound_thread.call_count, 1)
+            primary = warning.window
+            self.assertIsNotNone(primary)
+            self.assertTrue(bool(primary.attributes("-topmost")))
+            warning.observe(22)
+            self.assertIs(warning.window, primary)
+            warning._dismiss_primary(primary)
+            secondary = warning.window
+            self.assertIsNot(secondary, primary)
+            self.assertFalse(primary.winfo_exists())
+            self.assertEqual(secondary.title(), "Жадность порождает бедность")
+            self.assertTrue(bool(secondary.attributes("-topmost")))
+            self.assertEqual(sound_thread.call_count, 1)
+            secondary.update_idletasks()
+            self.assertEqual(secondary.winfo_width(), int(root.winfo_screenwidth() * 0.9))
+            self.assertEqual(secondary.winfo_height(), int(root.winfo_screenheight() * 0.9))
+            frame = secondary.winfo_children()[0]
+            self.assertTrue(any(isinstance(child, tkinter.Label) and child.cget("image")
+                                for child in frame.winfo_children()))
+            self.assertTrue(any(isinstance(child, tkinter.Button) and child.cget("text") == "×"
+                                for child in frame.winfo_children()))
+            warning._dismiss_primary(primary)
+            self.assertIs(warning.window, secondary)
+            warning._remove_window()
+            warning.observe(24)
+            self.assertIsNone(warning.window)
+            warning.observe(20)
+            warning.observe(21)
+            self.assertIsNotNone(warning.window)
+
+
 class GuiSmokeTests(unittest.TestCase):
     def test_window_builds_shows_values_and_is_always_on_top(self):
         try:
@@ -239,7 +351,7 @@ class GuiSmokeTests(unittest.TestCase):
                                              counter_factory=lambda get: (lambda: result(used=4, free=16)),
                                              interval_s=60, start_worker=False)
             try:
-                self.assertEqual(root.title(), "SwordCounter")
+                self.assertEqual(root.title(), "Treasury Guardian")
                 self.assertTrue(bool(root.attributes("-topmost")))
                 self.assertTrue(app_module.ICON_PATH.is_file())
                 self.assertEqual(app_module.ICON_PATH.read_bytes()[:4], bytes((0, 0, 1, 0)))   # a real .ico
@@ -272,6 +384,50 @@ class GuiSmokeTests(unittest.TestCase):
                 self.assertEqual(gui.free_value.cget("text"), "9")
                 with self.assertRaises(ValueError):
                     gui.save_settings_from_text("0")
+            finally:
+                gui.close()
+
+    def test_compact_financial_panel_has_colored_values_only_when_fresh(self):
+        try:
+            import tkinter
+            root = tkinter.Tk()
+        except Exception as error:
+            self.skipTest(f"Tk unavailable: {type(error).__name__}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory() as tmp:
+            gui = app_module.SwordCounterApp(root, settings_path=Path(tmp) / "settings.json",
+                                             counter_factory=lambda get: (lambda: result()),
+                                             start_worker=False)
+            try:
+                from dataclasses import replace
+                balances = AccountBalances(wallet_balance=Decimal("146.98"), equity=Decimal("89.36"),
+                                           available_balance=Decimal("81.17"),
+                                           initial_margin=Decimal("7.77"))
+                gui.apply_result(replace(result(used=30, free=0, size="7", over=True),
+                                         account_balances=balances))
+                gui.render()
+                panel = gui.status_label
+                self.assertEqual(app_module.COUNT_FONT_PT, 23)
+                self.assertEqual(app_module.STATUS_FONT_PT, 10)
+                self.assertEqual(panel.get("1.0", "end-1c").splitlines(), [
+                    "Превышение лимита: 30 из 20",
+                    "Капитал (с учетом P&L): 89.36 USDT",
+                    "Доступно: 81.17 USDT",
+                    "Занятая маржа: 7.77 USDT",
+                    "Общий депозит: 146.98 USDT",
+                ])
+                def tagged(tag):
+                    start, end = panel.tag_ranges(tag)
+                    return panel.get(start, end)
+                self.assertEqual(tagged("limit_over"), "30")
+                self.assertEqual(tagged("deposit_balance"), "146.98 USDT")
+                self.assertEqual(panel.tag_cget("limit_over", "foreground").lower(), vm.RED.lower())
+                self.assertEqual(panel.tag_cget("deposit_balance", "foreground").lower(), vm.GREEN.lower())
+                self.assertEqual(int(panel.cget("height")), 5)
+                gui.apply_result(result(status=STATUS_NO_CONNECTION))
+                gui.render()
+                self.assertFalse(panel.tag_ranges("limit_over"))
+                self.assertFalse(panel.tag_ranges("deposit_balance"))
             finally:
                 gui.close()
 

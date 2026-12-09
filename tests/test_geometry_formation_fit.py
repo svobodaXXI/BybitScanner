@@ -4,6 +4,7 @@ No exchange, Scanner, Telegram or Robot calls. Original disputed line equations
 and candle runs remain alongside new expectations; no ignored-fixture skips.
 """
 import contextlib
+import copy
 import io
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import pandas as pd
 import geometry.engine as engine
-from geometry.envelope_metrics import evaluate_formation_body_fit, evaluate_body_zone_breaches, line_value
+from geometry.envelope_metrics import evaluate_formation_body_fit, evaluate_body_zone_breaches, evaluate_strict_wedge_wicks, line_value
 from confirmation import calculate_atr
 from pivots import find_pivots
 from wedge.analyzer import _freshness_predicate
@@ -62,6 +63,135 @@ class HistoricalFormationFitTest(unittest.TestCase):
             with self.subTest(symbol=name):
                 geometry = self.winners[name]
                 want = case["expected"]
+                # Pinned pre-change baseline 8cd852a / CI 45374861702:
+                # INJ and XRP already returned None; their archived triangle
+                # lines are historical evidence, not current admitted pairs.
+                if name in ("INJ", "XRP"):
+                    if geometry is not None:
+                        frame = self.frames[name]
+                        highs, lows = find_pivots(frame.copy())
+                        with patch.object(engine, "build_wedge_hull_support_lines", return_value=([], [])), contextlib.redirect_stdout(io.StringIO()):
+                            baseline = engine.analyze_geometry(highs, lows, len(frame)-1, frame, _freshness_predicate)
+                        seq = geometry.pair_metrics["anchor_sequence"]
+                        fit = geometry.envelope_metrics["formation_body_fit"]
+                        result = detect_structure(geometry, candles=frame)
+                        print("HULL_REGRESSION", json.dumps(dict(
+                            symbol=name, baseline=identity(baseline),
+                            selected=identity(geometry),
+                            anchors=seq,
+                            slopes=[geometry.upper_line["slope"], geometry.lower_line["slope"]],
+                            contacts=[geometry.upper_line["confirmations"], geometry.lower_line["confirmations"]],
+                            strict_wicks={side:evaluate_strict_wedge_wicks(
+                                getattr(geometry, side+"_line"),frame,side,geometry.end_index,len(frame)-1)
+                                for side in ("upper","lower")},
+                            fit={side:fit[side]["body_breach_indices"] for side in ("upper","lower")},
+                            fresh=_freshness_predicate(geometry.start_index,geometry.end_index,
+                                geometry.apex["index"],geometry.current_index),
+                            apex=geometry.apex, compression=geometry.compression,
+                            detected=result.get("detected"), detection=result,
+                            historical_reference=case["disputed_reference"]["geometry"]["anchors"],
+                            highs=[(p["index"],p["price"]) for p in highs],
+                            lows=[(p["index"],p["price"]) for p in lows]
+                        ),default=str,sort_keys=True))
+                    self.assertIsNone(geometry)
+                    continue
+                if name in ("WLD", "AAVE"):
+                    # Explicit dispositions measured in the same baseline/PR
+                    # comparison, not automatic refresh of archived winners.
+                    frame = self.frames[name]
+                    if name == "WLD":
+                        # The preceding baseline rising wedge U80/165 L89/177
+                        # violates its strict lower side at seven candles.
+                        # LOW147 is even below LOW89: no rising line through
+                        # the structural lower anchor can enclose this episode.
+                        a, b = 89, 177
+                        pa, pb = float(frame.iloc[a].low), float(frame.iloc[b].low)
+                        slope = (pb-pa)/(b-a)
+                        old_lower = {"anchor_index": a, "slope": slope,
+                                     "intercept": pa-slope*a}
+                        self.assertEqual(evaluate_strict_wedge_wicks(
+                            old_lower, frame, "lower", 190, len(frame)-1
+                        ), [145,146,147,148,149,153,154])
+                        self.assertLess(frame.iloc[147].low, pa)
+                        expected = [39,117,43,89,39,117]
+                        lower_breaches = [61,62,63]
+                    else:
+                        # No selected baseline geometry. The new local support
+                        # yields a stale falling diagnostic, not a signal.
+                        expected = [38,79,40,91,38,91]
+                        lower_breaches = [44,45,46,47,48,49,52,53,54,55]
+                    self.assertEqual(identity(geometry), expected)
+                    sequence = geometry.pair_metrics["anchor_sequence"]
+                    self.assertEqual(sequence["family"], "falling")
+                    self.assertTrue(sequence["valid"])
+                    for side, a, b in (("upper", expected[0], expected[1]),
+                                       ("lower", expected[2], expected[3])):
+                        line = getattr(geometry, side + "_line")
+                        column = "high" if side == "upper" else "low"
+                        self.assertAlmostEqual(line_value(line, a), frame.iloc[a][column], places=12)
+                        self.assertAlmostEqual(line_value(line, b), frame.iloc[b][column], places=12)
+                    self.assertEqual(evaluate_strict_wedge_wicks(
+                        geometry.upper_line, frame, "upper", geometry.end_index,
+                        len(frame)-1
+                    ), [])
+                    fit = geometry.envelope_metrics["formation_body_fit"]
+                    self.assertEqual(fit["upper"]["body_breach_indices"], [])
+                    self.assertEqual(fit["lower"]["body_breach_indices"], lower_breaches)
+                    self.assertLess(fit["lower"]["max_consecutive_breaches"], 7)
+                    self.assertFalse(_freshness_predicate(
+                        geometry.start_index, geometry.end_index,
+                        geometry.apex["index"], geometry.current_index
+                    ))
+                    self.assertFalse(detect_structure(geometry, candles=frame)["detected"])
+                    continue
+                if name == "PONS":
+                    # Explicit owner strict-boundary revision, not a rewrite
+                    # of the archived historical fixture. The old upper ray
+                    # crosses three highs, including two candle bodies.
+                    frame = self.frames[name]
+                    old = want["geometry"]
+                    self.assertEqual(evaluate_strict_wedge_wicks(
+                        old["lines"][0], frame, "upper", old["end"], len(frame)-1
+                    ), [158, 167, 168])
+                    want = copy.deepcopy(want)
+                    g = want["geometry"]
+                    upper = g["lines"][0]
+                    first, second = 143, 167
+                    a, b = float(frame.iloc[first].high), float(frame.iloc[second].high)
+                    slope = (b-a)/(second-first)
+                    upper.update(anchor_index=first, second_index=second,
+                                 anchor_price=a, second_price=b,
+                                 slope=slope, intercept=a-slope*first)
+                    g["anchors"][1] = second
+                    g["widths"] = [line_value(upper, i)-line_value(g["lines"][1], i)
+                                   for i in (g["start"], g["end"])]
+                    want["fit"][0] = {"indices": [], "runs": [], "max_run": 0}
+                    self.assertEqual(evaluate_strict_wedge_wicks(
+                        upper, frame, "upper", g["end"], len(frame)-1
+                    ), [])
+                if identity(geometry) != expected_identity(want):
+                    # Isolate recovery generation from the changed context
+                    # on the very same historical input. Do not refresh the
+                    # frozen expectations merely because a new path wins.
+                    frame = self.frames[name]
+                    highs, lows = find_pivots(frame.copy())
+                    def replay():
+                        return engine.analyze_geometry(
+                            highs, lows, len(frame)-1, frame, _freshness_predicate
+                        )
+                    with patch.object(engine, "_recovered_start_lines", return_value=[]):
+                        context_only = replay()
+                        with patch.object(engine, "_uses_recovered_start", return_value=False):
+                            baseline = replay()
+                    print("ANCHOR_RECOVERY_BOUNDARY", json.dumps({
+                        "symbol": name,
+                        "expected": expected_identity(want),
+                        "baseline": identity(baseline),
+                        "context_only": identity(context_only),
+                        "full": identity(geometry),
+                        "full_sequence": geometry.pair_metrics.get("anchor_sequence") if geometry else None,
+                        "full_detected": detect_structure(geometry, candles=frame).get("detected") if geometry else None,
+                    }, default=str, sort_keys=True))
                 self.assertEqual(identity(geometry), expected_identity(want))
                 if geometry is None:
                     continue
@@ -80,6 +210,21 @@ class HistoricalFormationFitTest(unittest.TestCase):
                 for index, width in zip((geometry.start_index, geometry.end_index), want["geometry"]["widths"]):
                     self.assertAlmostEqual(line_value(geometry.upper_line, index)-line_value(geometry.lower_line, index), width, places=12)
                 self.assertEqual(detect_structure(geometry, candles=self.frames[name])["detected"], want["detected"])
+
+    def test_recovered_starts_must_end_a_coarse_directional_leg(self):
+        from geometry.triangle_boundaries import local_alternation_pivots
+        for symbol, upper_index, lower_index in (
+                ("AEVO", 89, 72), ("POL", 74, 85)):
+            with self.subTest(symbol=symbol):
+                frame = self.frames[symbol]
+                highs, lows = local_alternation_pivots(frame, len(frame)-1)
+                upper = {"anchor_index": upper_index,
+                         "anchor_price": float(frame.iloc[upper_index].high)}
+                lower = {"anchor_index": lower_index,
+                         "anchor_price": float(frame.iloc[lower_index].low)}
+                self.assertFalse(engine._recovered_impulse_valid(
+                    upper, lower, highs, lows
+                ))
 
     def test_old_boundaries_have_the_recorded_candle_defects_not_just_changed_indices(self):
         expected_runs = {"AZTEC": 16, "HIMS": 10, "QQQ": 45, "CHIP": 8,
@@ -139,7 +284,12 @@ class HistoricalFormationFitTest(unittest.TestCase):
                 with self.subTest(symbol=name,cutoff=cutoff):
                     with patch.object(engine,"GEOMETRY_MAX_BODY_BREACH_RUN",cutoff), patch.object(engine,"build_candidate_lines",side_effect=[[None],[None]*len(pool)]), patch.object(engine,"filter_candidates",side_effect=lambda x:x), patch.object(engine,"evaluate_candidate_pair",side_effect=pool), contextlib.redirect_stdout(io.StringIO()):
                         winner=engine.analyze_geometry([{}]*4,[{}]*4,199,freshness_predicate=_freshness_predicate)
-                    self.assertEqual(identity(winner),identity(self.winners[name]))
+                    # AAVE's measured six-bar non-strict body run is
+                    # admitted only under the existing cutoff 7 or above.
+                    # Below that, the historical comparison proved no winner.
+                    # All other PR winners remain stable across this range.
+                    expected = None if name == "AAVE" and cutoff <= 6 else identity(self.winners[name])
+                    self.assertEqual(identity(winner), expected)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ an attempt reservation. No second order or financial journal is introduced.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import hashlib
 import json
@@ -13,6 +13,10 @@ from typing import Mapping, Any
 
 import robot_l_shape
 import robot_state_machine
+from robot_entry_flow_evidence import (
+    CandidateBoundFlowEvidence, PatternImpulseTimingResearch,
+    observe_post_breakout_impulse_timing,
+)
 from scanner_geometry_cursor import CURSOR_VERSION
 from terminal.application.robot_reentry_thesis import verified_same_thesis
 from terminal.application.robot_admission import RobotReentryAdmissionRequest
@@ -25,6 +29,14 @@ from terminal.persistence.sqlite_store import SQLiteStore, PersistenceError
 # two-sided PAPER maker/taker fee; this is a risk reservation, not fill PnL.
 REENTRY_ADVERSE_SLIPPAGE_FRACTION = Decimal("0.002")
 CAMPAIGN_MAX_TRADES = 3
+
+
+class ReentryProposalRejected(PersistenceError):
+    """Existing refusal with a stable, audit-only classification."""
+
+    def __init__(self, reason_code: str, message: str):
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +57,10 @@ def proven_pattern_entry(
     if not isinstance(snapshot, Mapping):
         return None
     pattern = str(snapshot.get("pattern", "")).strip()
+    # Versioned double reversal can inform a host Wedge/Box/L-shape/MIRROR,
+    # but must never create a new independent STOP reentry campaign.
+    if pattern in robot_l_shape.DOUBLE_PATTERNS:
+        return None
     if pattern == "IKIGAI_BOX":
         # This is the immutable *canonical Box plan*, never a mutable scanner
         # observation. The source reader verifies its hash and BOX_PLAN_ONLY
@@ -113,12 +129,15 @@ def proven_pattern_entry(
             return None
         stamp = cursor.get("source_candle_time_ms")
         index = cursor.get("geometry_index")
+        source_interval_ms = int(source_tf) * 60_000
         if (cursor.get("version") != CURSOR_VERSION or cursor.get("timeframe") != "1"
-                or type(stamp) is not int or stamp <= 0 or stamp % 60_000 != 0
+                or type(stamp) is not int or stamp <= 0 or stamp % source_interval_ms != 0
                 or type(index) is not int or index < 0
                 or geometry.get("current_index") != index):
             return None
-        confirmation = stamp + 60_000
+        # The M1 projection is anchored at the opening of the native
+        # Scanner candle. It does not shorten that candle's confirmation.
+        confirmation = stamp + source_interval_ms
         if confirmation > now_ms:
             return None
         try:
@@ -194,6 +213,64 @@ def proven_pattern_entry(
         return None
 
 
+def observe_post_stop_campaign_renewal(
+    proposal: RobotReentryAdmissionRequest | None,
+    record: Any,
+    evidence: CandidateBoundFlowEvidence | None,
+    *,
+    previous_stop_at_ms: int,
+    breakout_known_at_ms: int,
+    decision_ms: int,
+) -> PatternImpulseTimingResearch | None:
+    """Research a renewed impulse on an EXISTING, canonically linked STOP retry.
+
+    The trusted Robot Admission transaction must independently establish the
+    STOP execution, FLAT, no obligations, same-thesis lineage and risk budget.
+    This read-only overlay never grants admission, creates a candidate/order,
+    or alters the canonical retry; its output is non-executable by definition.
+    The previous and current FULL M1 flow windows must be wholly post-STOP
+    AND post new-pattern confirmation. A post-STOP print alone is not enough.
+    """
+    if (not isinstance(proposal, RobotReentryAdmissionRequest)
+            or not isinstance(proposal.previous_stop_exec_id, str)
+            or not proposal.previous_stop_exec_id
+            or proposal.original_risk_budget_usdt is not None
+            or proposal.strategy_confirmation_proven is not True
+            or not isinstance(proposal.campaign_id, str)
+            or not proposal.campaign_id
+            or type(proposal.confirmed_at_ms) is not int
+            or type(previous_stop_at_ms) is not int
+            or previous_stop_at_ms <= 0
+            or proposal.confirmed_at_ms <= previous_stop_at_ms
+            or type(breakout_known_at_ms) is not int
+            or breakout_known_at_ms < proposal.confirmed_at_ms):
+        return None
+
+    research = observe_post_breakout_impulse_timing(
+        record, evidence,
+        breakout_known_at_ms=breakout_known_at_ms,
+        decision_ms=decision_ms,
+    )
+    if research is None or research.direction != proposal.direction:
+        return None
+    if research.outcome != "IMPULSE_ENTRY_RESEARCH":
+        return research
+    # The certified transition contains TWO complete closed M1 windows.
+    # Reject a pre-STOP/pre-pattern first minute even if the second accelerates.
+    if (not isinstance(evidence, CandidateBoundFlowEvidence)
+            or evidence.closed_at_ms - 120_000 < max(
+                previous_stop_at_ms, proposal.confirmed_at_ms,
+            )):
+        return replace(
+            research, outcome="WAIT_SOURCE",
+            reason="RENEWED_FLOW_WINDOWS_NOT_POST_STOP_AND_PATTERN",
+        )
+    return replace(
+        research, outcome="REENTRY_IMPULSE_RESEARCH",
+        reason="CANONICAL_STOP_RETRY_WITH_NEW_CAUSAL_TAKER_WAVE",
+    )
+
+
 def automatic_reentry_proposal(
     store: SQLiteStore, account: TradingAccountId, *,
     candidate_id: str,
@@ -212,7 +289,146 @@ def automatic_reentry_proposal(
     if not store.in_robot_admission_transaction():
         raise PersistenceError("automatic reentry requires Robot admission transaction")
     evidence = proven_pattern_entry(snapshot, now_ms=now_ms)
-    if evidence is None or not candidate_id:
+    if evidence is None:
+        return None
+    return _campaign_proposal_from_proven_entry(
+        store, account, candidate_id=candidate_id, symbol=symbol,
+        snapshot=snapshot, evidence=evidence, now_ms=now_ms)
+
+
+def read_reserved_native_stop_retry(
+    store: SQLiteStore, account: TradingAccountId, *, record,
+    flow_start_ms: int, flow_end_ms: int, now_ms: int,
+) -> Decimal | None:
+    """Re-attest a previously admitted native fixed-direction STOP retry, without reserving again.
+
+    Only the original campaign's canonical closed STOP proof and remaining
+    budget count. A new pattern plus a later complete native flow window may
+    time the existing attempt; neither can mint a replacement campaign.
+    Called solely inside the existing serialized Admission transaction.
+    """
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("native retry requires Robot admission transaction")
+    try:
+        if (account.value != "paper" or record.trading_account_id != account
+                or record.status != "APPROVED"
+                or record.signal_snapshot.get("pattern") not in (
+                    "L-shape", "Falling Wedge", "Rising Wedge", "MIRROR", "IKIGAI_BOX")
+                or store.get_robot_candidate(record.candidate_id) != record
+                or any(type(stamp) is not int for stamp in (
+                    flow_start_ms, flow_end_ms, now_ms, record.approved_at_ms, record.updated_at_ms))):
+            return None
+        evidence = proven_pattern_entry(record.signal_snapshot, now_ms=now_ms)
+        if (evidence is None or evidence.direction != record.robot_state.get("direction")
+                or not evidence.confirmed_at_ms <= record.approved_at_ms <= record.updated_at_ms
+                       < flow_start_ms < flow_end_ms <= now_ms):
+            return None
+        attempt = store._connection.execute(
+            """SELECT * FROM robot_reentry_attempts
+               WHERE trading_account_id=? AND candidate_id=?""",
+            (account.value, record.candidate_id),
+        ).fetchone()
+        if (attempt is None or attempt["attempt_index"] not in (2, 3)
+                or not attempt["previous_stop_exec_id"]
+                or not evidence.confirmed_at_ms <= attempt["reserved_at_ms"] < flow_start_ms):
+            return None
+        campaign = store._connection.execute(
+            """SELECT * FROM robot_reentry_campaigns
+               WHERE trading_account_id=? AND campaign_id=?""",
+            (account.value, attempt["campaign_id"]),
+        ).fetchone()
+        if (campaign is None or campaign["symbol"] != record.symbol.value
+                or campaign["direction"] != evidence.direction):
+            return None
+        rows = store._connection.execute(
+            """SELECT * FROM robot_reentry_attempts
+               WHERE trading_account_id=? AND campaign_id=? ORDER BY attempt_index""",
+            (account.value, attempt["campaign_id"]),
+        ).fetchall()
+        if (len(rows) != attempt["attempt_index"]
+                or any(row["attempt_index"] != i + 1 for i, row in enumerate(rows))
+                or rows[-1]["candidate_id"] != record.candidate_id):
+            return None
+        # Reuse the canonical settled financial/STOP evidence validator used
+        # by reserve_robot_stop_reentry. No alternate risk or exit policy.
+        spent, exit_ms, stop_exec, contains_catapult = (
+            store._prove_closed_reentry_campaign_spend(account, campaign, rows[:-1]))
+        if (contains_catapult or exit_ms is None or stop_exec != attempt["previous_stop_exec_id"]
+                or not exit_ms < evidence.confirmed_at_ms < flow_start_ms):
+            return None
+        parent = store.get_robot_candidate(rows[-2]["candidate_id"])
+        if (parent is None or parent.trading_account_id != account or parent.symbol != record.symbol
+                or not verified_same_thesis(
+                    previous_candidate_id=parent.candidate_id,
+                    previous_snapshot_sha256=parent.snapshot_sha256,
+                    previous_snapshot=parent.signal_snapshot,
+                    new_snapshot=record.signal_snapshot,
+                    direction=evidence.direction)):
+            return None
+        risk = store.get_robot_reentry_attempt_risk(account, record.candidate_id)
+        budget = Decimal(campaign["original_risk_budget_usdt"])
+        if (risk is None or not budget.is_finite() or not 0 < risk <= budget
+                or spent + risk > budget):
+            return None
+        return risk
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, PersistenceError):
+        return None
+
+
+def triangle_first_impulse_campaign_proposal(
+    store: SQLiteStore, account: TradingAccountId, *, record, receipt, intent,
+    ready_version: int, now_ms: int,
+) -> RobotReentryAdmissionRequest | None:
+    """Select a directional campaign only after a fresh Triangle impulse.
+
+    A retry requires a newly closed M5 formation after the settled STOP,
+    then a new exact native wave after the targeting revision. Direction is
+    provided only by that wave, not by the candle or frozen geometry.
+    """
+    from robot_entry_limit import triangle_impulse_intent_matches_source
+
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("Triangle impulse requires Robot admission transaction")
+    if account.value != "paper":
+        return None
+    try:
+        if (record.trading_account_id != account or record.status != "APPROVED"
+                or record.signal_snapshot["pattern"] != "Triangle Compression"
+                or type(now_ms) is not int
+                or not intent["decision_ms"] <= now_ms <= intent["expires_at_ms"]
+                or not triangle_impulse_intent_matches_source(
+                    intent, record, receipt, ready_version=ready_version)):
+            return None
+        # Same conservative one-RO reservation as the approved non-Box policy.
+        evidence = ProvenPatternEntry(
+            pattern="Triangle Compression", direction=receipt.absorption.direction,
+            confirmed_at_ms=receipt.available_at_ms,
+            risk_reservation_usdt=Decimal(RO_USDT) * (
+                Decimal("0.015") + Decimal("2") * robot_l_shape.PAPER_ROBOT_FEE_RATE
+                + REENTRY_ADVERSE_SLIPPAGE_FRACTION),
+        )
+        source_close = record.signal_snapshot["scanner_source_candle_time_ms"] + 300_000
+        if not (source_close <= record.approved_at_ms <= record.updated_at_ms
+                < receipt.start_ms < receipt.end_ms <= receipt.available_at_ms <= now_ms):
+            return None
+        return _campaign_proposal_from_proven_entry(
+            store, account, candidate_id=record.candidate_id, symbol=record.symbol,
+            snapshot=record.signal_snapshot, evidence=evidence, now_ms=now_ms,
+            post_stop_confirmed_at_ms=source_close,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _campaign_proposal_from_proven_entry(
+    store: SQLiteStore, account: TradingAccountId, *, candidate_id: str,
+    symbol: Symbol, snapshot: Mapping[str, Any], evidence: ProvenPatternEntry,
+    now_ms: int, post_stop_confirmed_at_ms: int | None = None,
+) -> RobotReentryAdmissionRequest | None:
+    """One existing canonical lineage/budget selection for every trusted adapter."""
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("automatic reentry requires Robot admission transaction")
+    if not candidate_id:
         return None
     declared_symbol = (snapshot.get("identity") or {}).get("symbol") if (
         evidence.pattern == "IKIGAI_BOX" and isinstance(snapshot.get("identity"), Mapping)
@@ -225,13 +441,22 @@ def automatic_reentry_proposal(
            ORDER BY created_at_ms DESC""",
         (account.value, symbol.value, evidence.direction),
     ).fetchall()
+    # A reservation is not an executed trade. A fresh independent thesis
+    # requires proof of ALL prior initial-only retirements: never-submitted
+    # or exact cancelled zero-fill orders with fully explained symbol history.
+    # Preserve every old row; never bypass the actual STOP retry budget.
+    if matches and store.prove_never_submitted_initial_reservations(
+        account, symbol, confirmed_at_ms=evidence.confirmed_at_ms, now_ms=now_ms,
+        allow_proven_cancelled=True,
+    ):
+        matches = []
     # Only the latest campaign is eligible. Older campaigns can exist after
     # independently completed TAKE closures; they are historical Diary rows.
     if matches:
         parent = matches[0]
         rows = store._connection.execute(
             """SELECT a.candidate_id, a.attempt_index,
-                      t.exit_reason, t.exit_time_ms, o.exec_id
+                      t.trade_id, t.exit_reason, t.exit_time_ms, o.exec_id
                FROM robot_reentry_attempts a
                LEFT JOIN robot_trades t ON t.candidate_id=a.candidate_id
                                       AND t.trading_account_id=a.trading_account_id
@@ -241,13 +466,24 @@ def automatic_reentry_proposal(
             (account.value, parent["campaign_id"]),
         ).fetchall()
         if not rows:
-            raise PersistenceError("campaign has no original attempt")
+            raise ReentryProposalRejected("CAMPAIGN_ORIGIN_MISSING", "campaign has no original attempt")
         last = rows[-1]
-        if last["exit_time_ms"] is None or evidence.confirmed_at_ms <= int(last["exit_time_ms"]):
-            raise PersistenceError("new pattern was not confirmed after previous close")
+        # Audit-only split of the existing refusal. Missing trade history
+        # is not evidence that a reservation never submitted or filled.
+        if last["trade_id"] is None:
+            raise ReentryProposalRejected("LAST_ATTEMPT_TRADE_UNPROVEN", "last attempt has no durable trade")
+        if last["exit_time_ms"] is None:
+            raise ReentryProposalRejected("LAST_TRADE_UNCLOSED", "last durable trade has no proven close")
+        if evidence.confirmed_at_ms <= int(last["exit_time_ms"]):
+            raise ReentryProposalRejected("CONFIRMATION_NOT_POST_CLOSE", "new pattern was not confirmed after previous close")
         if last["exit_reason"] == "STOP":
+            confirmation = (evidence.confirmed_at_ms if post_stop_confirmed_at_ms is None
+                            else post_stop_confirmed_at_ms)
+            if confirmation <= int(last["exit_time_ms"]):
+                raise ReentryProposalRejected("CONFIRMATION_NOT_POST_CLOSE",
+                                              "new frozen formation was not confirmed after STOP")
             if last["exec_id"] is None:
-                raise PersistenceError("STOP protection execution not proven")
+                raise ReentryProposalRejected("STOP_EXECUTION_UNPROVEN", "STOP protection execution not proven")
             previous = store.get_robot_candidate(last["candidate_id"])
             if (previous is None
                     or previous.trading_account_id != account
@@ -259,21 +495,21 @@ def automatic_reentry_proposal(
                         new_snapshot=snapshot,
                         direction=evidence.direction,
                     )):
-                raise PersistenceError("cross-pattern frozen thesis lineage unproven")
+                raise ReentryProposalRejected("FROZEN_LINEAGE_UNPROVEN", "cross-pattern frozen thesis lineage unproven")
             if len(rows) >= CAMPAIGN_MAX_TRADES:
-                raise PersistenceError("STOP reentry campaign exhausted")
+                raise ReentryProposalRejected("CAMPAIGN_ATTEMPTS_EXHAUSTED", "STOP reentry campaign exhausted")
             return RobotReentryAdmissionRequest(
                 campaign_id=parent["campaign_id"], direction=evidence.direction,
                 frozen_thesis_sha256=parent["frozen_thesis_sha256"],
                 reserved_risk_usdt=evidence.risk_reservation_usdt,
                 previous_stop_exec_id=last["exec_id"],
-                confirmed_at_ms=evidence.confirmed_at_ms,
+                confirmed_at_ms=confirmation,
                 strategy_confirmation_proven=True,
             )
         # A verified TAKE closes the old directional campaign; a later new
         # formation starts a NEW independently frozen thesis and risk budget.
         if last["exit_reason"] != "TAKE":
-            raise PersistenceError("previous campaign is not safely terminal")
+            raise ReentryProposalRejected("PRIOR_EXIT_NOT_ELIGIBLE", "previous campaign is not safely terminal")
     # Prevent even a *historical* unlinked STOP from being silently turned
     # into a brand-new budget merely because the most recent campaign took
     # profit. The latest actual executed trade must be the terminal TAKE of
@@ -288,19 +524,20 @@ def automatic_reentry_proposal(
     ).fetchone()
     if newest_trade is not None:
         if newest_trade["exit_time_ms"] is None:
-            raise PersistenceError("unresolved Robot trade blocks new campaign")
+            raise ReentryProposalRejected("PRIOR_TRADE_UNRESOLVED", "unresolved Robot trade blocks new campaign")
         if matches:
             terminal = rows[-1]
             if (newest_trade["candidate_id"] != terminal["candidate_id"]
                     or newest_trade["exit_reason"] != "TAKE"):
-                raise PersistenceError("unlinked trade after campaign requires lineage proof")
+                raise ReentryProposalRejected("UNLINKED_TRADE_AFTER_CAMPAIGN", "unlinked trade after campaign requires lineage proof")
         elif newest_trade["exit_reason"] != "TAKE":
             # A pre-v26/unlinked trade has no durable campaign identity.  Only
             # an authoritative TAKE proves that the old idea ended without a
             # STOP retry budget to preserve.  MANUAL/TAKEOVER/emergency exits
             # (and any future terminal reason) are ambiguous for automatic
             # lineage and must never mint a fresh three-attempt budget.
-            raise PersistenceError(
+            raise ReentryProposalRejected(
+                "UNLINKED_PRIOR_TRADE",
                 "unlinked prior trade requires canonical TAKE or lineage proof"
             )
     # New independent idea only when the last campaign closed at TAKE or no

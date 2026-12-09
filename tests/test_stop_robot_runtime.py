@@ -607,6 +607,151 @@ class FullShutdownTests(unittest.TestCase):
         self.assertIn("listener is alive but exact ownership cannot be proven", result.message)
         self.assertTrue(runtime.backend_alive)
 
+    def test_release_reprobes_transient_initial_health_before_sealing_stop(self):
+        runtime = FakeRuntime(robot=READY)
+        original_get = runtime.get
+        attempts = 0
+
+        def transient_health(url, timeout):
+            nonlocal attempts
+            if url == BACKEND + "/api/health":
+                attempts += 1
+                if attempts == 1:
+                    raise shutdown.Unreachable("initial timeout")
+            return original_get(url, timeout)
+
+        runtime.get = transient_health
+        result = runtime.orchestrator().run(
+            "all", before_mutation=lambda: runtime.calls.append("STOP_INTENT") or True,
+        )
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(runtime.calls, [
+            "resolve:backend:127.0.0.1:8765", "STOP_INTENT",
+            "scanner:stop", "robot:stop", "backend:shutdown", "telegram:shutdown",
+        ])
+
+    def test_release_unproven_initial_health_does_not_seal_or_mutate(self):
+        runtime = FakeRuntime(robot=READY)
+        original_get = runtime.get
+        attempts = 0
+
+        def unavailable_health(url, timeout):
+            nonlocal attempts
+            if url == BACKEND + "/api/health":
+                attempts += 1
+                raise shutdown.Unreachable("timeout")
+            return original_get(url, timeout)
+
+        runtime.get = unavailable_health
+        seal = mock.Mock(return_value=True)
+        result = runtime.orchestrator().run("all", before_mutation=seal)
+        self.assertFalse(result.ok)
+        self.assertEqual(attempts, 2)
+        seal.assert_not_called()
+        self.assertEqual(runtime.calls, ["resolve:backend:127.0.0.1:8765"] * 2)
+        self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+
+    def test_release_absent_backend_with_active_robot_never_seals_stop(self):
+        for state in (READY, RECON):
+            with self.subTest(state=state):
+                runtime = FakeRuntime(robot=state, backend=False)
+                seal = mock.Mock(return_value=True)
+                result = runtime.orchestrator().run("all", before_mutation=seal)
+                self.assertFalse(result.ok)
+                self.assertIn("PAPER backend is unavailable to stop it", result.message)
+                seal.assert_not_called()
+                self.assertEqual(runtime.calls, [])
+                self.assertTrue(runtime.telegram_alive)
+
+    def test_release_identity_mismatch_and_unsealed_intent_never_mutate(self):
+        for wrong_identity in (True, False):
+            with self.subTest(wrong_identity=wrong_identity):
+                runtime = FakeRuntime(robot=READY)
+                if wrong_identity:
+                    runtime.backend_health["database_identity"] = "foreign"
+                seal = mock.Mock(return_value=False)
+                result = runtime.orchestrator().run("all", before_mutation=seal)
+                self.assertFalse(result.ok)
+                self.assertEqual(seal.call_count, 0 if wrong_identity else 1)
+                self.assertEqual(runtime.calls, [])
+                self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+
+    def test_release_initial_autopilot_read_failure_leaves_intent_unsealed(self):
+        runtime = FakeRuntime(robot=READY)
+        runtime.autopilot_mode = "PAPER_AUTO"
+        original_get = runtime.get
+        unavailable = True
+
+        def get(url, timeout):
+            if unavailable and url == BACKEND + "/api/robot/autopilot":
+                raise shutdown.Unreachable("read timeout")
+            return original_get(url, timeout)
+
+        runtime.get = get
+        seal = mock.Mock(side_effect=lambda: runtime.calls.append("STOP_INTENT") or True)
+        result = runtime.orchestrator().run("all", before_mutation=seal)
+        self.assertFalse(result.ok)
+        self.assertIn("Autopilot state unavailable", result.message)
+        seal.assert_not_called()
+        self.assertEqual(runtime.calls, [])
+        self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+
+        unavailable = False
+        result = runtime.orchestrator().run("all", before_mutation=seal)
+        self.assertTrue(result.ok, result.message)
+        seal.assert_called_once()
+        self.assertEqual(runtime.calls, [
+            "STOP_INTENT", "autopilot:off", "scanner:stop", "robot:stop",
+            "backend:shutdown", "telegram:shutdown",
+        ])
+
+    def test_release_autopilot_off_observation_is_revalidated_after_seal(self):
+        runtime = FakeRuntime(robot=READY)
+        runtime.autopilot_mode = "OFF"
+
+        def seal():
+            runtime.calls.append("STOP_INTENT")
+            runtime.autopilot_mode = "PAPER_AUTO"
+            return True
+
+        result = runtime.orchestrator().run("all", before_mutation=seal)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(runtime.calls, [
+            "STOP_INTENT", "autopilot:off", "scanner:stop", "robot:stop",
+            "backend:shutdown", "telegram:shutdown",
+        ])
+
+    def test_release_autopilot_postcheck_read_failure_retains_sealed_intent(self):
+        runtime = FakeRuntime(robot=READY)
+        runtime.autopilot_mode = "PAPER_AUTO"
+        original_get = runtime.get
+
+        def get(url, timeout):
+            if url == BACKEND + "/api/robot/autopilot" and "autopilot:off" in runtime.calls:
+                raise shutdown.Unreachable("postcheck timeout")
+            return original_get(url, timeout)
+
+        runtime.get = get
+        seal = mock.Mock(side_effect=lambda: runtime.calls.append("STOP_INTENT") or True)
+        result = runtime.orchestrator().run("all", before_mutation=seal)
+        self.assertFalse(result.ok)
+        seal.assert_called_once()
+        self.assertEqual(runtime.calls, ["STOP_INTENT", "autopilot:off"])
+        self.assertEqual(runtime.autopilot_mode, "OFF")
+        self.assertEqual(runtime.scanner_mode, "SCANNER_RUNNING")
+        self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+
+    def test_release_unknown_first_mutation_is_not_retried(self):
+        runtime = FakeRuntime(robot=READY)
+        runtime.autopilot_mode = "PAPER_AUTO"
+        runtime.autopilot_off_reply = OSError("lost response")
+        result = runtime.orchestrator().run(
+            "all", before_mutation=lambda: runtime.calls.append("STOP_INTENT") or True,
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(runtime.calls, ["STOP_INTENT", "autopilot:off"])
+        self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+
     def test_robot_needing_backend_authority_keeps_runtime_alive(self):
         for robot in (("ROBOT_STOPPED", "RECONCILIATION_REQUIRED"), ("ROBOT_WEIRD", "X")):
             with self.subTest(robot=robot):
@@ -799,6 +944,64 @@ class FullShutdownTests(unittest.TestCase):
             "scanner:stop", "robot:pause", "robot:stop",
             "backend:shutdown", "telegram:shutdown",
         ])
+
+    def test_known_drain_continuation_only_completes_remaining_frozen_phases(self):
+        runtime = FakeRuntime(robot=PAUSED)
+        runtime.scanner_mode = "SCANNER_STOPPED"
+        runtime.robot_ownership_open = False
+        runtime.backend_health.update({"build_sha": "b" * 40, "paper_live_safe": True})
+        result = runtime.orchestrator().continue_known_natural_drain("b" * 40)
+        self.assertTrue(result.ok, result.message)
+        self.assertTrue(result.runtime_stopped)
+        self.assertEqual(runtime.calls, [
+            "robot:stop", "backend:shutdown", "telegram:shutdown",
+        ])
+        self.assertEqual(runtime.robot, STOPPED)
+
+    def test_known_drain_continuation_refuses_open_or_changed_ownership(self):
+        for state, ownership_open, protected in (
+            (PAUSED, True, False),
+            (READY, False, False),
+            (STOPPED, False, False),
+            (PAUSED, False, True),
+        ):
+            with self.subTest(state=state, open=ownership_open, protected=protected):
+                runtime = FakeRuntime(robot=state)
+                runtime.scanner_mode = "SCANNER_STOPPED"
+                runtime.robot_ownership_open = ownership_open
+                runtime.backend_health.update({"build_sha": "b" * 40, "paper_live_safe": True})
+                if protected:
+                    runtime.protection.update({
+                        "covered_symbols": ["XUSDT"],
+                        "coverage_roles": {"XUSDT": "EXPOSURE"},
+                    })
+                result = runtime.orchestrator().continue_known_natural_drain("b" * 40)
+                self.assertFalse(result.ok)
+                self.assertFalse(result.runtime_stopped)
+                self.assertEqual(runtime.calls, [])
+                self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+
+    def test_known_drain_continuation_requires_frozen_ingress_and_identity(self):
+        for drift in ("scanner", "autopilot", "backend", "build_sha", "live"):
+            with self.subTest(drift=drift):
+                runtime = FakeRuntime(robot=PAUSED)
+                runtime.scanner_mode = "SCANNER_STOPPED"
+                runtime.robot_ownership_open = False
+                if drift == "scanner":
+                    runtime.scanner_mode = "SCANNER_RUNNING"
+                elif drift == "autopilot":
+                    runtime.autopilot_mode = "PAPER_AUTO"
+                elif drift == "backend":
+                    runtime.backend_health["database_identity"] = "foreign"
+                runtime.backend_health.update({
+                    "build_sha": "c" * 40 if drift == "build_sha" else "b" * 40,
+                    "paper_live_safe": drift != "live",
+                })
+                result = runtime.orchestrator().continue_known_natural_drain("b" * 40)
+                self.assertFalse(result.ok)
+                self.assertFalse(result.runtime_stopped)
+                self.assertEqual(runtime.calls, [])
+                self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
 
     def test_paused_open_trade_timeout_never_repauses_or_stops_backend(self):
         runtime = FakeRuntime(robot=PAUSED)

@@ -81,20 +81,39 @@ LOGIN_HTML = """<!doctype html><html lang="ru"><meta charset="utf-8">
 <body><p id="status">Авторизация через Telegram…</p>
 <script>
 (async()=>{
+ const timingKey="bybitscanner.login-timing.v1";
+ try{sessionStorage.removeItem(timingKey);}catch(e){}
  const w=window.Telegram&&Telegram.WebApp;
  if(!w||!w.initData){document.getElementById("status").textContent="Откройте Терминал через Telegram.";return;}
  try{
+  const authStartedAt=performance.now();
   const r=await fetch("/_telegram_auth",{method:"POST",credentials:"same-origin",
    headers:{"Content-Type":"text/plain"},body:w.initData,cache:"no-store"});
   if(!r.ok)throw Error("auth");
+  const authFinishedAt=performance.now();
+  const redirect=(url)=>{
+   // Optional local diagnostics only. Never persist URLs, initData or cookies.
+   try{
+    const n=performance.getEntriesByType("navigation")[0];
+    const response=n&&n.responseStart>0&&n.responseStart<=authStartedAt?n.responseStart:null;
+    const tls=n&&n.secureConnectionStart>0&&n.connectEnd>=n.secureConnectionStart
+      ?n.connectEnd-n.secureConnectionStart:null;
+    const redirectAt=performance.timeOrigin+performance.now();
+    sessionStorage.setItem(timingKey,JSON.stringify({
+     response, tls, boot:response===null?null:authStartedAt-response,
+     auth:authFinishedAt-authStartedAt, redirectAt
+    }));
+   }catch(e){}
+   location.replace(url);
+  };
   const params=new URLSearchParams(location.search);
   const view=params.get("view");
   const mode=params.get("mode"), symbol=params.get("symbol"), timeframe=params.get("timeframe");
-  if(view==="positions" && !mode){location.replace("/?view=positions");return;}
-  if(!["EDITOR","TERMINAL"].includes(mode) ||
-     !/^[A-Z0-9]{2,32}USDT$/.test(symbol||"") ||
+  if(view==="positions" && !mode){redirect("/?view=positions");return;}
+  if(!["EDITOR","TERMINAL","AUTOPILOT"].includes(mode) ||
+     !/^[A-Z0-9]{1,32}USDT$/.test(symbol||"") ||
      !["15s","1m","5m","15m","1h","1d"].includes(timeframe)){
-    location.replace("/");return;
+    redirect("/");return;
   }
   const target=new URL("/",location.origin);
   target.searchParams.set("mode",mode);
@@ -107,7 +126,7 @@ LOGIN_HTML = """<!doctype html><html lang="ru"><meta charset="utf-8">
     }
     target.searchParams.set("signal_id",signalId);
   }
-  location.replace(target.pathname+target.search);
+  redirect(target.pathname+target.search);
  }catch(e){document.getElementById("status").textContent="Доступ не разрешён.";}
 })();
 </script></body></html>"""

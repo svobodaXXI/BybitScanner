@@ -7,7 +7,10 @@ from unittest.mock import patch
 
 import robot_position_chart as chart
 from robot_position_chart import PositionChartError, render_position_chart
-from tests.test_robot_position_card import _candles, _trade, _view
+from tests.test_robot_position_card import _candles, _trade, _view, CANDLES_START_MS, FIVE_MIN_MS
+from geometry.ikigai_box_chart import (
+    fibonacci_visual_levels, TERMINAL_BAND_RGB, TERMINAL_BAND_ALPHA,
+)
 
 
 def box_snapshot(direction="LONG"):
@@ -103,6 +106,72 @@ class FrozenBoxChartTests(unittest.TestCase):
                 render_position_chart(view, _candles(20), Path(directory) / "box.png")
         self.assertEqual(labels[:7], ["F1.0", "F1.618", "F2.618", "P1", "P2", "P3", "P4"])
         self.assertEqual(labels[-3:], ["Entry", "SL", "TP"])
+
+    def test_shared_native_grid_for_open_and_closed_both_directions(self):
+        from matplotlib.patches import Rectangle
+        for direction, first in (("LONG", "110"), ("SHORT", "90")):
+            for closed in (False, True):
+                with self.subTest(direction=direction, closed=closed):
+                    snapshot = box_snapshot(direction)
+                    # Consistent exact A/B and recorded F-levels, with ordered plan.
+                    levels = dict(fibonacci_visual_levels(float(first), 100))
+                    snapshot["fibonacci"].update(
+                        f1618=str(levels[1.618]), f2618=str(levels[2.618]))
+                    snapshot["plan"].update(
+                        frozen_f1618=str(levels[1.618]),
+                        limit_prices=(["95", "94.5", "94", "93"] if direction == "LONG"
+                                      else ["105", "105.5", "106", "107"]))
+                    snapshot["anchors"] = {"a_price": first, "b_price": "100"}
+                    snapshot["identity"].update(symbol="SAGAUSDT", timeframe="5",
+                        a_time_ms=CANDLES_START_MS, b_time_ms=CANDLES_START_MS+FIVE_MIN_MS)
+                    snapshot["decision_time_ms"] = CANDLES_START_MS+2*FIVE_MIN_MS
+                    trade = _trade(pattern="IKIGAI_BOX", direction=direction,
+                        entry_time_ms=CANDLES_START_MS+4*FIVE_MIN_MS,
+                        average_entry=Decimal("95" if direction == "LONG" else "105"),
+                        exit_time_ms=CANDLES_START_MS+16*FIVE_MIN_MS if closed else None,
+                        exit_price=Decimal("100") if closed else None)
+                    view = _view(pattern="IKIGAI_BOX", direction=direction,
+                                 signal_snapshot=snapshot, trade=trade, is_open=not closed)
+                    candles = _candles(20)
+                    candles[["open", "high", "low", "close"]] *= 3900
+                    with tempfile.TemporaryDirectory() as directory:
+                        with patch.object(chart, "draw_fibonacci_grid", wraps=chart.draw_fibonacci_grid) as painter:
+                            path = render_position_chart(view, candles, Path(directory)/"box.png")
+                            self.assertTrue(path.exists())
+                            painter.assert_called_once()
+                            ax, native, start, end = painter.call_args.args
+                            self.assertEqual(native, fibonacci_visual_levels(float(first),100))
+                            self.assertEqual((start,end),(0,19))
+                            bands = [p for p in ax.patches if isinstance(p, Rectangle)
+                                     and p.get_zorder() == 0.5]
+                            self.assertEqual(len(bands), len(native)-1)
+                            for index, band in enumerate(bands):
+                                rgb = TERMINAL_BAND_RGB[index % len(TERMINAL_BAND_RGB)]
+                                self.assertEqual(band.get_facecolor(),
+                                    (*[v/255 for v in rgb], TERMINAL_BAND_ALPHA))
+                            self.assertIn("сохранённый план", ax.get_title())
+                    if closed:
+                        from dataclasses import replace
+                        invalid_trade = _trade(pattern="IKIGAI_BOX", direction=direction,
+                            entry_time_ms=trade.entry_time_ms,
+                            exit_time_ms=trade.entry_time_ms-1, exit_price=Decimal("100"))
+                        invalid = replace(view, trade=invalid_trade)
+                        self.assertIsNone(chart._frozen_box_visual_grid(
+                            invalid, chart._frozen_box_levels(invalid), candles["time"].to_numpy()))
+
+    def test_missing_or_inconsistent_anchors_never_invent_native_grid(self):
+        snapshot = box_snapshot()
+        view = _view(pattern="IKIGAI_BOX", signal_snapshot=snapshot,
+                     trade=_trade(pattern="IKIGAI_BOX"))
+        times = _candles(20)["time"].to_numpy()
+        levels = chart._frozen_box_levels(view)
+        self.assertIsNone(chart._frozen_box_visual_grid(view, levels, times))
+        snapshot["anchors"] = {"a_price":"110", "b_price":"100"}
+        snapshot["identity"].update(symbol="SAGAUSDT", timeframe="5",
+            a_time_ms=CANDLES_START_MS, b_time_ms=CANDLES_START_MS+FIVE_MIN_MS)
+        snapshot["decision_time_ms"] = CANDLES_START_MS+2*FIVE_MIN_MS
+        # Recorded 80/47.64 conflicts with A=110/B=100.
+        self.assertIsNone(chart._frozen_box_visual_grid(view, levels, times))
 
     def test_unproven_open_box_never_invents_grid(self):
         view = _view(pattern="IKIGAI_BOX", signal_snapshot={"pattern": "IKIGAI_BOX"},

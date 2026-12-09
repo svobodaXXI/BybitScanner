@@ -6,6 +6,9 @@ export type RobotPositionOrigin = {
   mirror_campaign: boolean;
   mirror_level_source: string | null;
   mirror_pattern: string | null;
+  /** Rendered by the shared backend origin projection, not reclassified in the UI. */
+  mirror_origin_label?: string | null;
+  mirror_role_label?: string | null;
   reentry_attempt_index: number | null;
 };
 
@@ -17,6 +20,8 @@ export function parseRobotPositionOrigin(value: unknown): RobotPositionOrigin | 
   if (typeof item.candidate_id !== "string" || item.candidate_id.length === 0 ||
       !optionalText(item.pattern) || !optionalText(item.mirror_level_source) ||
       !optionalText(item.mirror_pattern) || typeof item.mirror_campaign !== "boolean" ||
+      (item.mirror_origin_label !== undefined && !optionalText(item.mirror_origin_label)) ||
+      (item.mirror_role_label !== undefined && !optionalText(item.mirror_role_label)) ||
       (item.signal_timeframe_minutes !== null &&
         (!Number.isSafeInteger(item.signal_timeframe_minutes) || Number(item.signal_timeframe_minutes) <= 0)) ||
       (item.reentry_attempt_index !== null &&

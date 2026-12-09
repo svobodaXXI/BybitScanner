@@ -3,17 +3,21 @@ import { createPortal } from "react-dom";
 import type { AccountWorkspaceProjection } from "../accountWorkspace/accountWorkspaceStore";
 import { formatPositionPnlPercent, positionPnlPercentFromEntryNotional } from "../marketData/positionPnl";
 import { baseAssetFromSymbol } from "../marketData/symbol";
+import { formatWorkingVolume, mainPositionWorkingVolume, mainPositionEntryNotional, mainEntryWorkingVolume, totalWorkingVolumes, workingVolumeTotalClass } from "../marketData/positionWorkingVolume";
 
 const text = (value: unknown) => typeof value === "string" && value ? value : "—";
 const side = (value: unknown) => {
   const normalized = text(value).toUpperCase();
   return normalized === "LONG" || normalized === "SHORT" ? normalized : "—";
 };
-const pnlTone = (value: unknown) => {
+// Match the main position badge: absent or invalid PnL is not zero.
+const readPnl = (value: unknown): number | null => {
+  if (typeof value !== "string" || !value.trim()) return null;
   const numeric = Number(value);
-  return Number.isFinite(numeric) && numeric > 0
-    ? "profit" : Number.isFinite(numeric) && numeric < 0 ? "loss" : "";
+  return Number.isFinite(numeric) ? numeric : null;
 };
+const pnlTone = (numeric: number | null) =>
+  numeric !== null && numeric > 0 ? "profit" : numeric !== null && numeric < 0 ? "loss" : "";
 
 const formatUsdt = (value: unknown) => {
   const numeric = Number(value);
@@ -33,13 +37,6 @@ const formatPrice = (value: unknown) => {
 const positionValue = (position: Record<string, unknown>) => {
   const value = Math.abs(Number(position.size) * Number(position.mark_price));
   return Number.isFinite(value) ? value : 0;
-};
-
-const authoritativeEngagedWv = (value: unknown) => {
-  if (typeof value !== "string" && typeof value !== "number") return null;
-  if (typeof value === "string" && !value.trim()) return null;
-  const numeric = Number(value);
-  return Number.isFinite(numeric) ? numeric : null;
 };
 
 export function LiveAccountInventory({
@@ -64,14 +61,14 @@ export function LiveAccountInventory({
       });
   }, [activeSymbol, projection]);
   const activePositionPinned = positions.length > 1 && text(positions[0]?.position.symbol) === activeSymbol;
-  const totalPositionValue = positions.reduce((total, item) => total + positionValue(item.position), 0);
-  const engagedValues = positions
-    .map(({ position }) => authoritativeEngagedWv(position.engaged_wv))
-    .filter((value): value is number => value !== null);
-  const totalEngagedWv = positions.length === 0
-    ? 0
-    : engagedValues.length > 0
-      ? engagedValues.reduce((total, value) => total + value, 0) : null;
+  const mainEntryAmounts = projection?.environment === "MAINNET";
+  const displayedValues = positions.map(({ position }) =>
+    mainEntryAmounts ? mainPositionEntryNotional(position) : positionValue(position));
+  const totalPositionValue = totalWorkingVolumes(displayedValues);
+  const engagedValues = positions.map(({ position }) =>
+    mainEntryAmounts ? mainEntryWorkingVolume(position, projection?.one_wv_usdt)
+      : mainPositionWorkingVolume(position, projection?.one_wv_usdt));
+  const totalEngagedWv = totalWorkingVolumes(engagedValues);
   return createPortal(
     <div className="live-positions-surface" data-testid="live-positions-surface" role="presentation">
       <section aria-label="Открытые позиции" role="dialog">
@@ -82,7 +79,7 @@ export function LiveAccountInventory({
         {projection ? <div className="live-positions-summary" aria-label="Сводка активного счёта">
           <span>Wallet<strong>{formatUsdt(projection.wallet_balance_usdt)}</strong></span>
           <span>Equity<strong>{formatUsdt(projection.total_equity_usdt)}</strong></span>
-          <span>⚔ {totalEngagedWv === null ? "—" : totalEngagedWv.toFixed(1)}<strong>{formatUsdt(totalPositionValue)} USDT</strong></span>
+          <span><b className={workingVolumeTotalClass(totalEngagedWv)} aria-label="Всего рабочих объёмов">⚔ {formatWorkingVolume(totalEngagedWv)}</b><strong>{totalPositionValue === null ? "—" : formatUsdt(totalPositionValue)} USDT</strong></span>
         </div> : null}
         <div className="live-positions-scroll">
           {!projection ? <p role="status">Позиции временно недоступны</p>
@@ -90,10 +87,11 @@ export function LiveAccountInventory({
               : positions.map(({ position, originalIndex }, index) => {
                 const symbol = text(position.symbol);
                 const normalizedSide = side(position.side);
-                const percent = positionPnlPercentFromEntryNotional(
-                  Number(position.unrealized_pnl), Number(position.size), Number(position.average_entry),
+                const pnl = readPnl(position.unrealized_pnl);
+                const percent = pnl === null ? null : positionPnlPercentFromEntryNotional(
+                  pnl, Number(position.size), Number(position.average_entry),
                 );
-                const value = positionValue(position);
+                const value = displayedValues[index];
                 const navigate = () => symbol !== "—" && onNavigate(symbol);
                 return <article
                   className={`live-position-row ${normalizedSide.toLowerCase()} ${symbol === activeSymbol ? "active-symbol" : ""} ${index === 0 && activePositionPinned ? "active-separated" : ""}`}
@@ -102,13 +100,14 @@ export function LiveAccountInventory({
                   <button aria-label={`Открыть ${symbol} в Trading Workspace`}
                     className="live-position-select" onClick={navigate} type="button" />
                   <span className="live-position-primary"><strong>{symbol}</strong><b>{normalizedSide}</b></span>
-                  <span className={`live-position-pnl ${pnlTone(position.unrealized_pnl)}`}>
-                    <strong>{formatUsdt(position.unrealized_pnl)} USDT</strong>
+                  <span className={`live-position-pnl ${pnlTone(pnl)}`}>
+                    <strong>{pnl === null ? "—" : formatUsdt(pnl)} USDT</strong>
                     <small>{percent === null ? "—" : formatPositionPnlPercent(percent)}</small>
                   </span>
                   <span className="live-position-details">
                     Объём {text(position.size)} {baseAssetFromSymbol(symbol)}
-                    {positionValue(position) > 0 ? ` · ${formatUsdt(value)} USDT` : ""}
+                    {value === null ? " · — USDT" : value > 0 ? ` · ${formatUsdt(value)} USDT` : ""}
+                    {` · ⚔ ${formatWorkingVolume(engagedValues[index])}`}
                   </span>
                   <span className="live-position-mark">
                     <span>Цена {formatPrice(position.average_entry)}</span>

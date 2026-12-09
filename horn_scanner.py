@@ -34,8 +34,8 @@ PROGRESS_FILE = "progress.json"
 
 
 def horn_observation_enabled():
-    """On by default; BYBITSCANNER_HORN_OBSERVATION=0 switches it off."""
-    return os.environ.get("BYBITSCANNER_HORN_OBSERVATION", "1") != "0"
+    """Owner-paused by default; only an explicit 1 opts back in."""
+    return os.environ.get("BYBITSCANNER_HORN_OBSERVATION", "0") == "1"
 
 
 def evidence_root():
@@ -95,10 +95,14 @@ def read_progress(root=None):
     )
     if any(type(value.get(k)) is not int or value[k] < 0 for k in fields):
         raise ValueError("scanner progress counters invalid")
-    if not (value["symbols_done"] <= value["symbols_total"] <= 100000
-            and value["timeframes_total"] == 2 * value["symbols_total"]
+    # Historical dual-discovery snapshots remain readable as last-written
+    # evidence. Current discovery has exactly one primary timeframe per symbol.
+    symbols_total = value["symbols_total"]
+    passes = 1 if value["timeframes_total"] == symbols_total else 2
+    if not (value["symbols_done"] <= symbols_total <= 100000
+            and value["timeframes_total"] == passes * symbols_total
             and value["timeframes_done"] <= value["timeframes_total"]
-            and value["symbols_done"] * 2 <= value["timeframes_done"]):
+            and value["symbols_done"] * passes <= value["timeframes_done"]):
         raise ValueError("scanner progress counts inconsistent")
     status = value.get("status")
     if status not in ("RUNNING", "COMPLETE", "INTERRUPTED"):
@@ -115,7 +119,7 @@ def read_progress(root=None):
     if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9]{0,35}", symbol):
         raise ValueError("scanner progress symbol invalid")
     timeframe = value.get("timeframe")
-    if timeframe not in ("", "1", "5"):
+    if timeframe not in (("", "5") if passes == 1 else ("", "1", "5")):
         raise ValueError("scanner progress timeframe invalid")
     # Never return unrecognized fields from a file: it might contain secrets,
     # error text, or local filesystem details. API output is a fixed schema.
@@ -216,6 +220,11 @@ def observe_broadening(symbol, candles, *, timeframe, wedge_result=None, chart_d
     os.makedirs(os.path.dirname(chart), exist_ok=True)
     render_broadening_chart(closed, formation, chart, symbol=symbol, timeframe=timeframe)
     observation["formation"] = formation
+    # Owner Editor must reopen the exact CLOSED detector frame, never refetch
+    # current symbol candles or infer geometry from the rendered PNG. Keep this
+    # private in-process only: the durable event above contains paths/indices,
+    # not a second unbounded candle serialization.
+    observation["_frozen_geometry_candles"] = closed.copy(deep=True)
     return observation
 
 
@@ -244,10 +253,27 @@ def send_broadening_observation(symbol, observation, *, timeframe, test_mode=Fal
     owner_id = get_telegram_owner_chat_id()
     source_token = None
     if owner_id and not test_mode:
+        frozen = observation.get("_frozen_geometry_candles")
+        geometry = None
+        if hasattr(frozen, "itertuples"):
+            try:
+                geometry = {
+                    side + "_line": {
+                        "model": "anchor",
+                        "anchor_index": int(observation[side + "_line"]["anchor_index"]),
+                        "second_index": int(observation[side + "_line"]["second_index"]),
+                        "anchor_price": float(observation[side + "_line"]["anchor_price"]),
+                        "second_price": float(observation[side + "_line"]["second_price"]),
+                    }
+                    for side in ("upper", "lower")
+                }
+            except (KeyError, TypeError, ValueError, OverflowError):
+                geometry = None
         source_token, _ = archive_source_chart(
             symbol=symbol, timeframe=timeframe, pattern="Broadening",
             text=caption, chart_path=observation["chart_path"],
             formation_id=observation.get("identity"),
+            geometry=geometry, frozen_candles=frozen,
         )
 
     all_ok, sent_new = True, False
@@ -259,7 +285,17 @@ def send_broadening_observation(symbol, observation, *, timeframe, test_mode=Fal
         try:
             is_owner = bool(owner_id and chat_id == owner_id)
             markup = build_tradingview_keyboard(
-                symbol, timeframe, include_review_actions=is_owner)
+                symbol, timeframe, include_review_actions=is_owner,
+                signal_id=(f"source-original:{source_token}" if is_owner and source_token else None),
+            )
+            if is_owner and not source_token:
+                # No exact verified OHLC/rays means no Editor action: a
+                # symbol-only link would misleadingly show today's candles.
+                markup["inline_keyboard"] = [
+                    [button for button in row if button.get("text") != "✏️ Редактор"]
+                    for row in markup["inline_keyboard"]
+                ]
+                markup["inline_keyboard"] = [row for row in markup["inline_keyboard"] if row]
             if is_owner and source_token:
                 markup["inline_keyboard"].insert(0, [{
                     "text": "↩️ К сигналу",

@@ -1,6 +1,69 @@
+# Cloudflare direct Gateway — canonical operating route
+
+**Current architecture:** VPS → existing Cloudflare Worker `bybitscanner-gateway` → Telegram Bot API directly. The old Vercel proxy was retired by [PR #964](https://github.com/svobodaXXI/BybitScanner/pull/964) on 09.11.2026; the owner reaffirmed NO VERCEL on [19.11.2026](https://github.com/svobodaXXI/BybitScanner/issues/684#issuecomment-6998160892). [Production evidence on 19.11](https://github.com/svobodaXXI/BybitScanner/issues/684#issuecomment-6998764374) confirmed direct Worker subrequests to Telegram. This is historical deployment evidence, not proof of today's availability or delivery.
+
+Do not propose Vercel checks, deployments, quota changes, or restoration of the retired route for current Gateway incidents. The old HTTP 402 is historical, not a current diagnosis. Keep the existing VPS URL and single Telegram consumer.
+
+VPS endpoint: `https://bybitscanner-gateway.svoboda21vekaru.workers.dev`. A timeout on `/health` must be diagnosed against current VPS → Cloudflare reachability and existing Worker production state; verify Telegram delivery separately. No domain purchase or provider switch is implied.
+
+- Source: `cloudflare_proxy_worker.mjs` re-exports the existing tested
+  `worker.mjs` API handler; Wrangler bundles the local module. The deployed
+  Cloudflare version must be attested separately. No Vercel fetch or env is
+  required.
+- Existing Worker name: `bybitscanner-gateway`. Existing VPS URL is unchanged.
+  Do **not** create a second bot/Worker/getUpdates consumer.
+- **Source and host are separate authorities.** Upload a staged Cloudflare version
+  from an exact reviewed GitHub checkout of `stable/adfb50b-forward` on the
+  authorized workstation/CI, not the VPS installation. The installed VPS
+  Backend SHA can legitimately lag GitHub stable and is not a condition for
+  `wrangler versions upload`. In particular, `STABLE_SHA_UNAVAILABLE_ON_VPS`
+  must not block **Cloudflare staging**; diagnose a real SSH/host routing issue
+  only when a VPS-dependent action is explicitly authorized. Do not transfer
+  or install GitHub source onto VPS just to stage the Worker.
+  Cloudflare version ID and **active deployment** are separate facts:
+  uploaded != production; verify both independently and never infer cutover
+  from `/health=200`.
+- **Before any deploy**, verify the three required Cloudflare Worker **Secrets** (not plain
+  variables) under the existing Worker; provision only missing bindings under separate owner authorization: `GATEWAY_SHARED_SECRET` (exactly the
+  current VPS gateway secret), `TELEGRAM_BOT_TOKEN` (existing bot token),
+  `TELEGRAM_CHAT_ID` (fixed existing owner destination). Use owner-controlled
+  secret storage; never paste values into PRs, chats, CI logs, or repo files.
+  `wrangler.toml` declares these bindings required: absent secrets block the
+  deployment. Setting secrets may create a new Worker version; coordinate
+  any such rollout with separate owner authorization.
+- CI always runs the focused direct-routing/auth/single-consumer-safe tests.
+  **Merging a PR does not deploy.** After a separate owner deploy authorization,
+  dispatch the existing `Cloudflare Telegram Gateway deploy` workflow on
+  `stable/adfb50b-forward` with its protected Cloudflare environment; it
+  publishes the existing Worker, not a new worker. Cloudflare credentials for
+  the GitHub environment must be configured; the workflow never reads private
+  Telegram secret values. The Worker deploy must preserve dashboard vars and
+  existing secrets.
+- Verify existing VPS Telegram health `127.0.0.1:8766/health` reaches HTTP
+  200 `status=ready` and matching DB identity **without a restart**, then
+  confirm real authorized Telegram delivery/menu/callback under owner control.
+  A public `/health` HTTP 200 only proves Worker transport availability;
+  it is not Telegram delivery or EDITOR_ONLY readiness.
+- On any unknown, remain BLOCKED with original VPS release, Backend, PAPER DB,
+  receipts, current Scanner/Robot/Autopilot state and LIVE gates unchanged. Do not
+  re-run STOP, launch a second poller, restore the retired Vercel route,
+  or fall back directly from VPS to Telegram API. Cloudflare Workers Free has
+  resource limits; real polling and photo delivery remain runtime acceptance
+  gates.
+
+## Recovery invariants (unchanged)
+
+- VPS machine-local `/etc/bybitscanner/paper.env` retains `BYBITSCANNER_TELEGRAM_GATEWAY_URL` and private `BYBITSCANNER_TELEGRAM_GATEWAY_SECRET`; never print or screenshot secret values. For direct route diagnosis use `curl --noproxy '*'`; do not revive the old Windows SOCKS route.
+- The Gateway is not a trading authority. Preserve Admission, reconciliation, STOP/TAKE, PAPER/LIVE and current protected runtime. `bybitscanner-paper-start.service` is not a Telegram-only health command: resolve its actual entrypoint and obtain separate owner authorization for any runtime transition.
+- Use one bounded, separately authorized acceptance operation for text/photo and safe callbacks, with truthful per-stage results. Never automatically replay a confirmed photo or a sealed one-shot delivery; no synthetic orders, SQL edits, or trading restart as a transport test.
+- Batch necessary Gateway changes into one approved deployment; if the deployed Worker already supports the required contract, do not redeploy. Keep required CI and release gates. Do not treat GitHub merge or public health as real Telegram acceptance.
+- Suspected exposed credentials require separate owner-controlled handling; do not print secret values or claim the historical exposure resolved without evidence.
+
+---
+
 # Telegram Gateway — минимальный маршрут (#684)
 
-**Историческая спецификация MVP #684.** По состоянию на 2026-10-30 проверены VPS → Cloudflare → Vercel → Telegram (реально получены текст и PNG); кнопки/callback и полный PAPER E2E пока не приняты. Актуальная схема, адреса, восстановление и подтверждённые факты: [TELEGRAM_CLOUDFLARE_VPS_PROVEN_ROUTE_20261030.md](../../DOCUMENTS/TELEGRAM_CLOUDFLARE_VPS_PROVEN_ROUTE_20261030.md). Этот файл сохраняет проектный контракт, не является текущим отчётом о развертывании.
+**Контракт MVP #684.** Действующая схема и правила восстановления — в верхнем разделе этого README. Отчёт от 30.10.2026 сохраняется только как [историческая запись](../../DOCUMENTS/TELEGRAM_CLOUDFLARE_VPS_PROVEN_ROUTE_20261030.md); он не задаёт текущий маршрут или статус приёмки.
 
 ## Цель
 Вместо старого Windows SOCKS/SSH-туннеля использовать один HTTPS Gateway на внешней площадке, которая имеет доступ к Telegram API. Торговая логика остаётся на VPS. Telegram не блокирует открытие/закрытие PAPER-сделок и защиту STOP/TAKE.
@@ -18,7 +81,7 @@
 
 Новый `POST /v1/photo-card` принимает multipart `photo` PNG/JPEG (до 2 МБ), `caption` UTF-8 (до 1024 символов) и `reply_markup` JSON с существующей allowlist inline-кнопок; также принимает JSON `file_id`, `caption`, `reply_markup` для репоста архива. Gateway делает **ровно один** вызов Telegram `sendPhoto`; нет отдельного сообщения «Навигация», нет потери связи фото/подпись/кнопки. Только фиксированный авторизованный chat_id. Не добавлять торговые команды, прямой Telegram fallback, новый consumer или перезапись исходного архива.
 
-**Порядок развёртывания обязателен:** сначала обновить Vercel Gateway на новый endpoint и Cloudflare Worker allowlist, подтвердить доступность нового маршрута без отправки реальных сигналов; **только потом** включать новый VPS Python-клиент при безопасном операционном переходе. До обновления обоих внешних компонентов VPS остаётся на старом коде, не следует переключать клиент отдельно: он fail-closed по HTTP 404. Старый /v1/photo-upload сохранён для обратной совместимости на время перехода. Не перезапускать Scanner/Robot с открытыми PAPER-позициями без защиты и согласованного переключения. Нельзя считать GitHub CI доказательством доставки в Telegram. После deployment проверить одно реальное фото с подписью и кнопками в **одном message_id**, затем карточку MIRROR/Robot с точным campaign lineage; до этого acceptance открыта.
+**Порядок развёртывания обязателен при изменении endpoint:** проверить, что существующий прямой Cloudflare Worker поддерживает новый endpoint; при необходимости отдельно разрешённым штатным выпуском обновить только Worker и подтвердить доступность маршрута без отправки реальных сигналов. **Только потом**, если требуется изменение клиента, выполнять отдельно разрешённый безопасный VPS-релиз. Не переключать несовместимый клиент: он fail-closed по HTTP 404. Старый /v1/photo-upload сохранён для обратной совместимости на время перехода. Не перезапускать Scanner/Robot с открытыми PAPER-позициями без защиты и согласованного переключения. Нельзя считать GitHub CI доказательством доставки в Telegram. После deployment проверить одно реальное фото с подписью и кнопками в **одном message_id**, затем карточку MIRROR/Robot с точным campaign lineage; до этого acceptance открыта.
 
 ## Границы и критерии приёмки
 1. Выбран и разрешён реальный хостинг. Проверены VPS → конкретный HTTPS endpoint и Gateway → Telegram API. Общий NETWORK_READY с GitHub/Google не заменяет эту проверку.

@@ -1,8 +1,31 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DrawingToolbar } from "./DrawingToolbar";
+import { drawingTools, DrawingToolIcon } from "./drawingToolCatalog";
 
 describe("drawing toolbar", () => {
+  it("preserves each surface's approved tools and shares the vector pictograms", () => {
+    const replay = drawingTools("replay");
+    expect(replay.map(item => item.tool)).toEqual([
+      "crosshair", "select", "trend", "horizontal", "ray", "horizontal-ray",
+      "vertical", "fibonacci", "ruler", "rectangle",
+    ]);
+    const terminal = drawingTools("terminal");
+    expect(terminal.map(item => item.tool)).toEqual([
+      "select", "trend", "horizontal", "ray", "horizontal-ray", "ruler", "fibonacci",
+    ]);
+    expect(terminal[0].icon).toBe("crosshair");
+    expect(replay[1].icon).toBe("select");
+    const { container } = render(<>
+      <DrawingToolIcon tool={terminal.find(item => item.tool === "trend")!.icon} />
+      <DrawingToolIcon tool={replay.find(item => item.tool === "trend")!.icon} className="replay-tool-icon" />
+    </>);
+    const paths = container.querySelectorAll("svg path");
+    expect(paths).toHaveLength(2);
+    expect(paths[0].getAttribute("d")).toBeTruthy();
+    expect(paths[0].getAttribute("d")).toBe(paths[1].getAttribute("d"));
+  });
+
   it("exposes only the approved drawing controls", () => {
     const onTool = vi.fn();
     const onMagnet = vi.fn();
@@ -13,6 +36,7 @@ describe("drawing toolbar", () => {
         selected={false}
         onTool={onTool}
         onMagnet={onMagnet}
+        canUndo={true}
         onUndo={vi.fn()}
         onDelete={vi.fn()}
         onClear={vi.fn()}
@@ -61,6 +85,7 @@ describe("drawing toolbar", () => {
         selected={true}
         onTool={vi.fn()}
         onMagnet={vi.fn()}
+        canUndo={true}
         onUndo={vi.fn()}
         onDelete={onDelete}
         onClear={vi.fn()}
@@ -78,6 +103,7 @@ describe("drawing toolbar", () => {
         selected={false}
         onTool={vi.fn()}
         onMagnet={vi.fn()}
+        canUndo={true}
         onUndo={vi.fn()}
         onDelete={vi.fn()}
         onClear={vi.fn()}

@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 import requests
@@ -16,12 +19,91 @@ def configured() -> bool:
     return bool(os.getenv("BYBITSCANNER_TELEGRAM_GATEWAY_URL", "").strip())
 
 
-def send_text(chat_id, text, *, reply_markup=None):
-    """Preserve Telegram send_message response shape for plain text only.
+_SCANNER_RETRY_DELAY_S = 60.0
+_scanner_delivery = ContextVar("scanner_gateway_delivery", default=None)
 
-    Gateway has a fixed authorized destination; interactive keyboards and photos
-    are deliberately unsupported until their complete transport contract exists.
+
+@contextmanager
+def scanner_delivery_budget():
+    """Limit repeated transport failures during one sequential Scanner pass.
+
+    A deferred card stays a failed delivery; candidate handoff and existing
+    signal-memory retry remain independent. Other Gateway callers retain
+    their original retry policy, including the owner-release path.
     """
+    token = _scanner_delivery.set([0.0])
+    try:
+        yield
+    finally:
+        _scanner_delivery.reset(token)
+
+
+def _send_outbound(post):
+    """Bounded notice retry, sanitized classification, no trading side effects."""
+    budget = _scanner_delivery.get()
+    if budget is not None and time.monotonic() < budget[0]:
+        raise TelegramGatewayError(
+            "Gateway delivery not confirmed: class=SCANNER_TRANSPORT_BACKOFF"
+        )
+
+    for attempt in range(2):
+        try:
+            response = post()
+        except requests.RequestException as exc:
+            if budget is not None:
+                budget[0] = time.monotonic() + _SCANNER_RETRY_DELAY_S
+            elif attempt == 0:
+                time.sleep(0.25)
+                continue
+            raise TelegramGatewayError(
+                "Gateway delivery not confirmed: class=TRANSIENT_TRANSPORT, "
+                "status=unavailable, exception=" + type(exc).__name__
+            ) from None
+
+        status = response.status_code
+        if status == 200:
+            return response
+        if status in (401, 403):
+            code = "PERMANENT_AUTH"
+        elif status in (400, 404, 405, 413, 422):
+            code = "PERMANENT_CONFIG"
+        elif status == 429:
+            code = "RATE_LIMIT"
+            value = response.headers.get("Retry-After") if hasattr(response.headers, "get") else None
+            delay = int(value) if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 4 else None
+            if attempt == 0 and delay is not None and delay <= 2:
+                time.sleep(delay)
+                continue
+        elif isinstance(status, int) and status >= 500:
+            code = "TRANSIENT_HTTP"
+            if budget is not None:
+                budget[0] = time.monotonic() + _SCANNER_RETRY_DELAY_S
+            elif attempt == 0:
+                time.sleep(0.25)
+                continue
+        else:
+            code = "PERMANENT_REJECTION"
+        raise TelegramGatewayError(
+            f"Gateway delivery not confirmed: class={code}, status={status}"
+            + (f", retry_after={delay}s" if code == "RATE_LIMIT" and delay is not None else "")
+        )
+    raise TelegramGatewayError("Gateway delivery not confirmed: class=UNKNOWN_DELIVERY")
+
+
+def _gateway_json(response):
+    try:
+        value = response.json()
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        raise TelegramGatewayError(
+            "Gateway delivery not confirmed: class=UNKNOWN_DELIVERY, status=200"
+        )
+    return value
+
+
+def send_text(chat_id, text, *, reply_markup=None, retry=True):
+    """Preserve the Telegram response shape; no direct fallback."""
     url = os.getenv("BYBITSCANNER_TELEGRAM_GATEWAY_URL", "").strip()
     key = os.getenv("BYBITSCANNER_TELEGRAM_GATEWAY_SECRET", "").strip()
     owner = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -35,30 +117,32 @@ def send_text(chat_id, text, *, reply_markup=None):
     if reply_markup is not None and not isinstance(reply_markup, dict):
         raise TelegramGatewayError("Invalid Gateway keyboard")
     event_id = secrets.token_urlsafe(24)
-    last_error = None
-    for attempt in range(2):
-        try:
-            session = requests.Session()
-            session.trust_env = False
-            response = session.post(
-                url.rstrip("/") if parsed.path.rstrip("/") == "/v1/send" else url.rstrip("/") + "/v1/send",
-                json={"event_id": event_id, "text": text, **({"reply_markup": reply_markup} if reply_markup is not None else {})},
-                headers={"Authorization": "Bearer " + key},
-                timeout=12, allow_redirects=False,
-            )
-            result = response.json()
-            if (isinstance(result, dict) and response.status_code == 200 and
-                    result.get("ok") is True and result.get("event_id") == event_id and
-                    result.get("stage") == "accepted_by_telegram_api"):
-                return {"ok": True, "result": {"message_id": result.get("telegram_message_id")},
-                        "delivery_stage": "accepted_by_telegram_api"}
-            last_error = "gateway_rejected"
-            # Never retry a definite validation/authentication failure.
-            if response.status_code < 500:
-                break
-        except (requests.RequestException, ValueError):
-            last_error = "transport_unavailable"
-    raise TelegramGatewayError("Gateway delivery not confirmed: " + str(last_error))
+    endpoint = url.rstrip("/") if parsed.path.rstrip("/") == "/v1/send" else url.rstrip("/") + "/v1/send"
+
+    def post():
+        session = requests.Session()
+        session.trust_env = False
+        return session.post(
+            endpoint,
+            json={"event_id": event_id, "text": text,
+                  **({"reply_markup": reply_markup} if reply_markup is not None else {})},
+            headers={"Authorization": "Bearer " + key},
+            timeout=12, allow_redirects=False,
+        )
+
+    # Owner-release approval prompts must never be duplicated after an
+    # ambiguous network response. Ordinary monitoring notices retain retry.
+    response = _send_outbound(post) if retry else post()
+    if response.status_code != 200:
+        raise TelegramGatewayError("Gateway text outcome unproven")
+    result = _gateway_json(response)
+    if (result.get("ok") is not True or result.get("event_id") != event_id
+            or result.get("stage") != "accepted_by_telegram_api"):
+        raise TelegramGatewayError(
+            "Gateway delivery not confirmed: class=UNKNOWN_DELIVERY, status=200"
+        )
+    return {"ok": True, "result": {"message_id": result.get("telegram_message_id")},
+            "delivery_stage": "accepted_by_telegram_api"}
 
 def get_updates(**params):
     """Relay polling through Gateway; VPS remains sole update consumer."""
@@ -84,11 +168,30 @@ def get_updates(**params):
         response = session.post(endpoint + "/v1/get-updates", json=params,
                                 headers={"Authorization": "Bearer " + key},
                                 timeout=42, allow_redirects=False)
+    except requests.RequestException as exc:
+        raise TelegramGatewayError(
+            "Gateway poll unavailable: exception=" + type(exc).__name__ +
+            ", status=unavailable, content_type=unavailable"
+        ) from exc
+    content_type = str(response.headers.get("content-type", "")).split(";", 1)[0].strip().lower()
+    if not content_type:
+        content_type = "missing"
+    elif (len(content_type) > 127 or
+          not all(char.isascii() and (char.isalnum() or char in "/.+-_")
+                  for char in content_type)):
+        content_type = "invalid"
+    try:
         result = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise TelegramGatewayError("Gateway poll unavailable") from exc
+    except ValueError as exc:
+        raise TelegramGatewayError(
+            "Gateway poll unavailable: exception=" + type(exc).__name__ +
+            f", status={response.status_code}, content_type={content_type}"
+        ) from exc
     if response.status_code != 200 or not isinstance(result, dict):
-        raise TelegramGatewayError("Gateway poll rejected")
+        raise TelegramGatewayError(
+            "Gateway poll rejected: exception=none, " +
+            f"status={response.status_code}, content_type={content_type}"
+        )
     return result
 
 def bot_method(method, **params):
@@ -141,21 +244,22 @@ def send_photo_file_id(chat_id, file_id, caption="", reply_markup=None):
     endpoint = url.rstrip("/")
     if endpoint.endswith("/v1/send"):
         endpoint = endpoint[:-len("/v1/send")]
-    try:
+    def post():
         session = requests.Session()
         session.trust_env = False
-        response = session.post(
+        return session.post(
             endpoint + "/v1/photo-card",
             json={"file_id": file_id, "caption": caption,
                   **({"reply_markup": reply_markup} if reply_markup is not None else {})},
             headers={"Authorization": "Bearer " + secret},
             timeout=25, allow_redirects=False,
         )
-        result = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise TelegramGatewayError("Gateway photo transport unavailable") from exc
-    if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
-        raise TelegramGatewayError("Gateway photo rejected")
+
+    result = _gateway_json(_send_outbound(post))
+    if result.get("ok") is not True:
+        raise TelegramGatewayError(
+            "Gateway delivery not confirmed: class=UNKNOWN_DELIVERY, status=200"
+        )
     return result
 
 
@@ -194,21 +298,27 @@ def send_photo_upload(chat_id, photo_path, caption="", reply_markup=None):
         photo = path.read_bytes()
         if not photo or len(photo) > 2000000:
             raise TelegramGatewayError("invalid photo size")
-        media_type = "image/png" if suffix == ".png" else "image/jpeg"
+    except OSError:
+        raise TelegramGatewayError("Gateway photo: class=CHART_NOT_READY") from None
+    media_type = "image/png" if suffix == ".png" else "image/jpeg"
+    data = {"caption": caption,
+            **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)}
+               if reply_markup is not None else {})}
+
+    def post():
         session = requests.Session()
         session.trust_env = False
-        response = session.post(
+        return session.post(
             endpoint + "/v1/photo-card",
             files={"photo": ("chart.png", photo, media_type)},
-            data={"caption": caption,
-                  **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)}
-                     if reply_markup is not None else {})},
+            data=data,
             headers={"Authorization": "Bearer " + key},
             timeout=25, allow_redirects=False,
         )
-        result = response.json()
-    except (OSError, requests.RequestException, ValueError) as exc:
-        raise TelegramGatewayError("Gateway photo upload unavailable") from exc
-    if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
-        raise TelegramGatewayError("Gateway photo upload rejected")
+
+    result = _gateway_json(_send_outbound(post))
+    if result.get("ok") is not True:
+        raise TelegramGatewayError(
+            "Gateway delivery not confirmed: class=UNKNOWN_DELIVERY, status=200"
+        )
     return result

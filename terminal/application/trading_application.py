@@ -32,7 +32,7 @@ from terminal.persistence.sqlite_store import CommandRecord, SQLiteStore
 from terminal.persistence.sqlite_store import ProtectionIntentRecord, ProtectionProjectionRecord
 from terminal.application.models import ProtectionState
 from terminal.market_data.models import NormalizedOrderBook
-from terminal.paper.executor import PaperMarketExecutor
+from terminal.paper.executor import PaperMarketExecutor, PaperOpenExposureBlocked
 from terminal.application.protection import (
     ManualProtectionIntent, ProtectionApplicationResult, validate_manual_protection,
 )
@@ -156,16 +156,28 @@ class TradingApplication:
             command = self._persist_submitting(prepared)
 
         if paper_market:
-            paper = self.paper_market_executor.execute(
-                trading_account_id=request.trading_account_id,
-                symbol=Symbol(request.symbol),
-                side=request.side,
-                quantity=Quantity(request.final_quantity),
-                order_link_id=request.identity.order_link_id,
-                order_id=OrderId(f"paper-order-{request.identity.order_link_id}"),
-                exec_id=ExecutionId(f"paper-exec-{request.identity.order_link_id}"),
-                **({} if market_book is PROVIDER_BOOK else {"book": market_book}),
-            )
+            try:
+                paper = self.paper_market_executor.execute(
+                    trading_account_id=request.trading_account_id,
+                    symbol=Symbol(request.symbol),
+                    side=request.side,
+                    quantity=Quantity(request.final_quantity),
+                    order_link_id=request.identity.order_link_id,
+                    order_id=OrderId(f"paper-order-{request.identity.order_link_id}"),
+                    exec_id=ExecutionId(f"paper-exec-{request.identity.order_link_id}"),
+                    **({} if market_book is PROVIDER_BOOK else {"book": market_book}),
+                )
+            except PaperOpenExposureBlocked as error:
+                # The same writer transaction rejected this command without
+                # recording a fill; never manufacture an ACK or execution.
+                rejected = self.store.get_command(command.command_id)
+                if rejected is None or rejected.current_state is not CommandState.REJECTED:
+                    raise
+                outcome = MutationOutcome(
+                    MutationKind.CREATE, MutationDisposition.REJECTED,
+                    order_link_id=request.identity.order_link_id, reason=str(error),
+                )
+                return ApplicationResult(decision, rejected, outcome)
             outcome = MutationOutcome(
                 MutationKind.CREATE,
                 MutationDisposition.ACKNOWLEDGED,

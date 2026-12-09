@@ -300,6 +300,101 @@ button {
 .editor-correction-export output {
   flex-basis: 100%;
 }
+.editor-correction-export .editor-review-success {
+  color: #43d67b;
+  font-weight: 700;
+  font-size: 0.85rem;
+}
+.editor-review-fields {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+  min-width: 0;
+  width: 100%;
+}
+.editor-review-fields > select,
+.editor-review-fields > input,
+.editor-review-fields > button {
+  width: 100%;
+  min-width: 0;
+}
+.editor-review-fields > small {
+  overflow-wrap: anywhere;
+}
+.editor-correction-export > button.editor-reject-signal,
+.editor-correction-export .editor-review-fields > button.editor-owner-signal-save-error {
+  color: #ff7373;
+  border-color: #ff7373;
+  font-weight: 700;
+}
+.editor-correction-export .editor-review-fields > button.editor-owner-signal-save-success {
+  color: #43d67b;
+  border-color: #43d67b;
+  font-weight: 700;
+}
+.editor-correction-export .editor-review-fields > .editor-owner-signal-error-detail {
+  display: block;
+  width: 100%;
+  color: #ff7373;
+  font-weight: 700;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.editor-correction-export.editor-review-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 46%);
+  align-items: stretch;
+  column-gap: 0.4rem;
+  padding-right: 0.4rem;
+}
+.editor-review-layout > .editor-review-fields {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: start;
+}
+.editor-review-layout > .editor-bottom-actions {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  justify-self: end;
+  align-self: end;
+  gap: 0.35rem;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  /* The two navigation icons remain at the upper-right of this panel. */
+  padding-top: 5.3rem;
+}
+.editor-review-layout > .editor-bottom-actions > button {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.editor-review-layout > .editor-reject-signal {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: stretch;
+  align-self: end;
+  margin-top: 0.4rem;
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.editor-review-layout > .editor-restore-original {
+  grid-column: 1;
+  grid-row: 2;
+  justify-self: start;
+  align-self: end;
+  margin-top: 0.4rem;
+  max-width: 100%;
+  text-align: left;
+}
 
 .drawing-tools-panel {
   grid-column: 1;
@@ -344,6 +439,32 @@ button {
 .drawing-overlay.tool-select {
   cursor: default;
 }
+.chart-candle-close {
+  position: absolute;
+  z-index: 4;
+  right: 0;
+  box-sizing: border-box;
+  width: var(--chart-price-scale-width, 64px);
+  min-width: 0;
+  padding: 2px;
+  border-radius: 2px;
+  background: #1d4825;
+  color: #e9ffec;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.chart-candle-close.stale {
+  background: #453224;
+  color: #ffdcaa;
+  font-size: 10px;
+}
+
 .drawing-tools-panel {
   z-index: 5;
   align-self: start;
@@ -1499,14 +1620,49 @@ button {
 .account-card.status-reconciling small { color: #e0b862; }
 .account-card {
   padding: 0.65rem;
+  border: 1px solid #394653;
+  border-radius: 0.35rem;
+  background: #171d24;
+}
+.account-card.is-current { border-color: #8c7138; background: #252014; }
+.account-card.is-verified-current:not(.status-disconnected):not(.status-error):not(.status-reconciling) {
+  border-color: #3c7757;
+  background: #14231c;
+}
+.account-card span { color: #e0b862; font-size: 0.65rem; }
+.account-card.is-verified-current:not(.status-disconnected):not(.status-error):not(.status-reconciling) span { color: #70d49a; }
+.account-card .account-ready-status { color: #70d49a; }
+.account-card .account-robot-role { color: #a5b2bf; }
+.account-card .account-role-connected { color: #70d49a; }
+.account-card.is-verified-current .account-robot-role:not(.account-role-connected) { color: #a5b2bf; }
+.account-card.manual-main-account:not(.is-current) { cursor: default; }
+.account-refresh-button { justify-self: start; cursor: pointer; }
+.account-menu .manual-main-account button:not(:disabled) {
+  min-height: 2.75rem;
+  color: #d7e0e8;
+  border-color: #657383;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.account-menu .manual-main-account button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.account-refresh-error { color: #e88888 !important; }
+.account-add-button { cursor: pointer !important; color: #d7e0e8 !important; }
+.account-dialog .account-add-submit-button {
+  min-height: 2.7rem;
   border: 1px solid #3c7757;
   border-radius: 0.35rem;
   background: #14231c;
+  color: #8ce0ad;
+  font-weight: 700;
+  cursor: pointer;
 }
-.account-card span { color: #70d49a; font-size: 0.65rem; }
-.account-refresh-button { justify-self: start; cursor: pointer; }
-.account-refresh-error { color: #e88888 !important; }
-.account-add-button { cursor: pointer !important; color: #d7e0e8 !important; }
+.account-dialog .account-add-submit-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
 .account-dialog-backdrop {
   position: fixed;
   inset: 0;
@@ -3255,6 +3411,9 @@ button {
 .live-positions-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.35rem; margin-bottom: 0.7rem; }
 .live-positions-summary span { display: grid; gap: 0.15rem; padding: 0.5rem; border: 1px solid #303c47; border-radius: 0.4rem; color: #91a0ad; font-size: 0.68rem; }
 .live-positions-summary strong { overflow-wrap: anywhere; color: #e0e6eb; font-size: 0.78rem; }
+.working-volume-total { color: #91a0ad; }
+.working-volume-total.is-normal { color: #fff; }
+.working-volume-total.is-high { color: var(--trade-sell); }
 .live-positions-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .live-positions-scroll > p { color: #91a0ad; text-align: center; }
 .live-position-row { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; gap: 0.25rem 0.6rem; margin-bottom: 0.45rem; padding: 0.7rem; border: 1px solid #303c47; border-radius: 0.45rem; background: #151d24; color: #d8e0e7; text-align: left; }
@@ -3676,6 +3835,73 @@ button {
   grid-template-rows: minmax(33rem, 1fr) auto;
 }
 
+/* Current-chart view uses the same top-anchored chart as other workspaces.
+   Labels/actions belong below the plot, never in an oversized header. */
+.editor-current-chart-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 0.4rem;
+  min-height: 0;
+  padding: 0.55rem;
+  background: var(--chart-bg);
+  color: #d7e0e8;
+}
+.editor-current-chart-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  max-height: 34vh;
+  overflow-y: auto;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  font-size: 0.8rem;
+}
+.editor-current-chart-toolbar strong {
+  flex: 1 1 100%;
+  font-size: 0.8rem;
+}
+.editor-current-chart-toolbar button {
+  flex: 1 1 auto;
+  min-height: 2.3rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid #394653;
+  border-radius: 0.35rem;
+  background: #171d24;
+  color: inherit;
+  font-size: inherit;
+  touch-action: manipulation;
+}
+.editor-current-chart-toolbar output {
+  flex: 1 1 100%;
+}
+.editor-current-chart-overlay .chart-panel {
+  min-height: 0;
+  height: 100%;
+  grid-template-rows: minmax(0, 1fr);
+}
+.editor-current-chart-overlay .chart-content-row {
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.editor-current-chart-overlay .chart-stage {
+  grid-row: 1;
+  min-height: 0;
+}
+.editor-current-chart-overlay .chart-engine {
+  min-height: 0;
+}
+.editor-current-chart-overlay .editor-correction-export {
+  grid-row: 2;
+  align-self: stretch;
+  margin: 0.35rem 0 0;
+  padding-right: 2.9rem;
+  max-height: 46dvh;
+  overflow-y: auto;
+}
 .workspace-market-row {
   position: relative;
   display: grid;
@@ -3787,8 +4013,42 @@ button {
   .workspace-editor .workspace-market-row {
     min-height: 0;
   }
+  /* Keep review/actions below the drawing area. The toolbar and controls
+     must not occupy the same mobile grid cell. */
+  .workspace-editor .chart-content-row {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .workspace-editor .editor-correction-export {
+    grid-row: 2;
+    align-self: stretch;
+    margin: 0.35rem 0 0;
+    max-height: 46dvh;
+    overflow-y: auto;
+  }
   .workspace-editor .chart-stage,
   .workspace-editor .chart-engine {
     min-height: 0;
   }
+}
+
+/* Owner create mode: controls remain below the chart and Save stays visible. */
+.editor-new-signal-title {
+  display: block;
+  font-weight: 700;
+  color: #d7e0e8;
+  font-size: 0.88rem;
+  margin-top: 0.2rem;
+}
+.editor-correction-export .editor-return-to-correction {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.55rem;
+  width: 100%;
+  margin-top: 0.35rem;
+  text-align: left;
+}
+.editor-return-to-correction span {
+  font-size: 1.1rem;
+  font-weight: 700;
 }

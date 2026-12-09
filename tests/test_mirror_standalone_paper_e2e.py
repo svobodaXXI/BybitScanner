@@ -329,7 +329,24 @@ class MirrorStandalonePaperE2E(MirrorStandaloneHarness):
             tick = instrument.tick_size
             self.assertEqual((order.side, order.price), (OrderSide.BUY, Decimal("105.2") + 2 * tick))
 
-            # 4. Fill through the real PAPER matcher.
+            # 4. Same real matcher: a marketable book at the planned STOP
+            # cannot enter, even with research observation disabled.
+            stop = Decimal(attached["stop_price"])
+            crossed = _event_book(SYMBOL, bid=stop, ask=stop + tick)
+            count = runtime.call(lambda owner: owner._match_limits_only(
+                Symbol(SYMBOL), crossed, "mirror-shield-cross",
+            ))
+            self.assertEqual(count, 0)
+            self.assertEqual(limit().filled_quantity, 0)
+            self.assertIsNone(runtime.call(lambda owner:
+                owner.store.get_open_robot_trade_for_symbol(ACCOUNT, Symbol(SYMBOL))))
+            unknown = replace(crossed, source_generation=None)
+            count = runtime.call(lambda owner: owner._match_limits_only(
+                Symbol(SYMBOL), unknown, "mirror-shield-unknown",
+            ))
+            self.assertEqual(count, 0)
+            self.assertEqual(limit().filled_quantity, 0)
+            # A fresh ROOM book still executes via the ordinary matcher.
             book.set(SYMBOL, bid=order.price - tick, ask=order.price)
             key = PositionKey(ACCOUNT, Category.LINEAR, Symbol(SYMBOL), 0)
             trade = _wait_until(lambda: runtime.call(
@@ -673,3 +690,29 @@ class MirrorStandaloneBudget(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_liquidity_shield_closing_side_equality_and_freshness():
+    from terminal.application.mirror_liquidity_observer import classify_planned_stop
+
+    symbol = Symbol(SYMBOL)
+    for direction, bid, ask in (
+        ("LONG", "100", "100.01"),
+        ("SHORT", "99.99", "100"),
+    ):
+        book = _event_book(SYMBOL, bid=Decimal(bid), ask=Decimal(ask))
+        kwargs = dict(symbol=symbol, direction=direction, stop=Decimal("100"),
+                      decided=book.received_at_ms, now_ms=book.received_at_ms)
+        assert classify_planned_stop(book, **kwargs) == "CROSS"
+        assert classify_planned_stop(book, **(kwargs | {
+            "now_ms": book.received_at_ms + 2001,
+        })) == "UNKNOWN"
+        assert classify_planned_stop(replace(book, source_sequence=None), **kwargs) == "UNKNOWN"
+    for direction, bid, ask in (
+        ("LONG", "100.01", "100.02"), ("SHORT", "99.98", "99.99"),
+    ):
+        book = _event_book(SYMBOL, bid=Decimal(bid), ask=Decimal(ask))
+        assert classify_planned_stop(
+            book, symbol=symbol, direction=direction, stop=Decimal("100"),
+            decided=book.received_at_ms, now_ms=book.received_at_ms,
+        ) == "ROOM"

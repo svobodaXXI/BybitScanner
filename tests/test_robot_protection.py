@@ -26,8 +26,17 @@ from robot_protection import (
     limited_stop,
     stop_within_limit,
     tighten_stop,
+    fee_aware_break_even_stop,
+    summarize_attested_robot_partial,
+    build_wedge_be_partial_intent,
+    restore_wedge_be_partial_intent,
+    plan_wedge_partial_at_two_r,
 )
 from robot_state_machine import DIRECTION_LONG, DIRECTION_SHORT
+from terminal.domain.models import (
+    Category, Execution, ExecutionDedupKey, ExecutionId,
+    OrderId, OrderSide, Price, Quantity, Symbol, TradingAccountId,
+)
 
 
 def _candidate(pattern="Falling Wedge"):
@@ -197,6 +206,56 @@ class RobotProtectionTests(unittest.TestCase):
                 average_entry=Decimal("106.5"),
                 existing_stop=Decimal("110.5"),
             )
+
+    def test_box_confirmed_fill_at_or_beyond_p4_keeps_valid_stop(self):
+        for direction, prices, stop, take, entries, invalid in (
+            ("LONG", ["94", "93.2", "92.4", "91.6"], "89.6", "99.2",
+             ("91.6", "91.5"), ("89.6", "89.5")),
+            ("SHORT", ["106", "106.8", "107.6", "108.4"], "110.4", "100.8",
+             ("108.4", "108.5"), ("110.4", "110.5")),
+        ):
+            snapshot = {
+                "pattern": "IKIGAI_BOX",
+                "identity": {"symbol": "TESTUSDT"},
+                "plan": {
+                    "direction": direction, "limit_prices": prices,
+                    "limit_quantities": ["2"] * 4,
+                    "take_price": take, "stop_price": stop,
+                },
+                "inputs": {
+                    "tick_size": "0.01", "entry_fee_rate": "0.00055",
+                    "target_fee_rate": "0.0002", "stop_fee_rate": "0.00055",
+                },
+            }
+            candidate = {"candidate_id": "box-fill", "status": "APPROVED",
+                         "signal_snapshot": snapshot}
+            for entry in entries:
+                for existing in (None, Decimal(stop)):
+                    with self.subTest(direction=direction, entry=entry, existing=existing):
+                        plan = build_box_stop_only_plan(
+                            candidate, {"direction": direction},
+                            average_entry=Decimal(entry),
+                            confirmed_position_quantity=Decimal("2"),
+                            existing_stop=existing,
+                        )
+                        self.assertEqual(plan.stop_price, Decimal(stop))
+                        self.assertEqual(plan.take_price, Decimal(take))
+                        self.assertGreaterEqual(plan.actual_fill_net_rr, Decimal("2"))
+            for entry in invalid:
+                for existing in (None, Decimal(stop)):
+                    with self.subTest(direction=direction, invalid=entry, existing=existing):
+                        with self.assertRaisesRegex(RobotProtectionError, "STOP/P4/entry"):
+                            build_box_stop_only_plan(
+                                candidate, {"direction": direction},
+                                average_entry=Decimal(entry),
+                                confirmed_position_quantity=Decimal("2"),
+                                existing_stop=existing,
+                            )
+            with self.assertRaisesRegex(RobotProtectionError, "STOP/P4/entry"):
+                box_stop_for_actual_entry(
+                    snapshot, average_entry=Decimal(prices[0]),
+                    existing_stop=Decimal(prices[-1]),
+                )
 
     def test_box_stop_terms_are_fixed_and_follow_confirmed_exposure(self):
         def snapshot(direction):
@@ -520,6 +579,373 @@ class RobotProtectionTests(unittest.TestCase):
         self.assertGreater(below_entry, Decimal("100"))
 
 
+
+class WedgePartialCausalPlanTests(unittest.TestCase):
+    def _case(self, direction="LONG", **overrides):
+        params = dict(
+            pattern="Falling Wedge",
+            average_entry=Decimal("100"),
+            initial_stop=Decimal("98") if direction == "LONG" else Decimal("102"),
+            active_stop=Decimal("98") if direction == "LONG" else Decimal("102"),
+            active_take=Decimal("110") if direction == "LONG" else Decimal("90"),
+            original_quantity=Decimal("10"),
+            remaining_quantity=Decimal("10"),
+            quantity_step=Decimal("0.1"),
+            entry_fill_ms=59000,
+            candle_open_ms=60000,
+            candle_end_ms=120000,
+            candle_high=Decimal("104") if direction == "LONG" else Decimal("100"),
+            candle_low=Decimal("100") if direction == "LONG" else Decimal("96"),
+            available_at_ms=120000,
+        )
+        params.update(overrides)
+        return plan_wedge_partial_at_two_r(direction, **params)
+
+    def test_exact_two_r_and_step_floor_for_both_directions(self):
+        self.assertEqual(self._case(), Decimal("2.5"))
+        self.assertEqual(self._case("SHORT", pattern="Rising Wedge"), Decimal("2.5"))
+        self.assertEqual(self._case(original_quantity=Decimal("9.9"),
+                                    remaining_quantity=Decimal("9.9")),
+                         Decimal("2.4"))
+
+    def test_unreached_trigger_and_ambiguous_stop_take_bar_do_not_partial(self):
+        self.assertIsNone(self._case(candle_high=Decimal("103.99")))
+        self.assertIsNone(self._case("SHORT", candle_low=Decimal("96.01")))
+        self.assertIsNone(self._case(candle_low=Decimal("98")))
+        self.assertIsNone(self._case(candle_high=Decimal("110")))
+        self.assertIsNone(self._case("SHORT", candle_high=Decimal("102")))
+        self.assertIsNone(self._case("SHORT", candle_low=Decimal("90")))
+
+    def test_unfilled_or_not_yet_closed_bar_is_rejected_not_replayed(self):
+        cases = [
+            {"entry_fill_ms": 60001}, {"available_at_ms": 119999},
+            {"candle_open_ms": 60001},
+            {"candle_end_ms": 120001}, {"entry_fill_ms": True},
+            {"available_at_ms": -1},
+        ]
+        for updates in cases:
+            with self.subTest(updates=updates):
+                with self.assertRaises(RobotProtectionError):
+                    self._case(**updates)
+
+    def test_unknown_protection_or_duplicate_partial_is_rejected(self):
+        cases = [
+            {"remaining_quantity": Decimal("7.5")},
+            {"initial_stop": Decimal("100")},
+            {"active_stop": Decimal("102")},
+            {"active_take": Decimal("99")},
+            {"quantity_step": Decimal("0")},
+            {"candle_high": Decimal("NaN")},
+            {"pattern": "IKIGAI_BOX"},
+        ]
+        for updates in cases:
+            with self.subTest(updates=updates):
+                with self.assertRaises(RobotProtectionError):
+                    self._case(**updates)
+        with self.assertRaises(RobotProtectionError):
+            self._case("INVALID")
+
+    def test_non_executable_round_down_returns_none(self):
+        self.assertIsNone(self._case(
+            original_quantity=Decimal("0.3"),
+            remaining_quantity=Decimal("0.3"),
+        ))
+
+
+
+class AttestedPartialEconomicsTests(unittest.TestCase):
+    def _fill(self, tag, oid, side, qty, price, fee, ms,
+              account="PAPER", symbol="TESTUSDT"):
+        return Execution(
+            dedup_key=ExecutionDedupKey(
+                TradingAccountId(account), Category.LINEAR, ExecutionId(tag),
+            ),
+            order_id=OrderId(oid), symbol=Symbol(symbol),
+            side=side, quantity=Quantity(Decimal(qty)),
+            price=Price(Decimal(price)), fee=Decimal(fee),
+            exchange_timestamp_ms=ms,
+        )
+
+    def _source(self, direction="LONG", **overrides):
+        own_side = OrderSide.BUY if direction == "LONG" else OrderSide.SELL
+        exit_side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
+        inputs = dict(
+            trading_account_id=TradingAccountId("PAPER"),
+            symbol=Symbol("TESTUSDT"),
+            entry_order_ids=("entry-a", "entry-b"),
+            partial_order_id="partial-1",
+            entry_executions=(
+                self._fill("entry-exec-a", "entry-a", own_side, "6", "99", "0.36", 1000),
+                self._fill("entry-exec-b", "entry-b", own_side, "4", "101.5", "0.24", 1001),
+            ),
+            partial_executions=(
+                self._fill("partial-exec-a", "partial-1", exit_side, "1", "104", "0.0624", 2000),
+                self._fill("partial-exec-b", "partial-1", exit_side, "1.5", "105", "0.0945", 2001),
+            ),
+            actual_remaining_quantity=Decimal("7.5"),
+        )
+        inputs.update(overrides)
+        return summarize_attested_robot_partial(direction, **inputs)
+
+    def test_long_exact_two_entry_and_two_partial_fills(self):
+        facts = self._source()
+        self.assertEqual(facts.original_quantity, Decimal("10"))
+        self.assertEqual(facts.closed_quantity, Decimal("2.5"))
+        self.assertEqual(facts.remaining_quantity, Decimal("7.5"))
+        self.assertEqual(facts.average_entry, Decimal("100"))
+        self.assertEqual(facts.realized_gross_pnl, Decimal("11.5"))
+        self.assertEqual(facts.total_entry_fees, Decimal("0.60"))
+        self.assertEqual(facts.realized_exit_fees, Decimal("0.1569"))
+        stop = fee_aware_break_even_stop(
+            "LONG", average_entry=facts.average_entry,
+            original_quantity=facts.original_quantity,
+            closed_quantity=facts.closed_quantity,
+            remaining_quantity=facts.remaining_quantity,
+            realized_gross_pnl=facts.realized_gross_pnl,
+            total_entry_fees=facts.total_entry_fees,
+            realized_exit_fees=facts.realized_exit_fees,
+            stop_exit_fee_rate=Decimal("0.001"),
+            tick_size=Decimal("0.01"), current_stop=Decimal("98"),
+            executable_price=Decimal("105"),
+            worst_case_slippage_ticks=2,
+        )
+        self.assertGreater(stop, Decimal("98"))
+
+    def test_short_exact_partial_has_short_gross_sign(self):
+        entry_side = OrderSide.SELL
+        exit_side = OrderSide.BUY
+        entries = (
+            self._fill("short-in-1", "entry-a", entry_side, "6", "99", "0.36", 1000),
+            self._fill("short-in-2", "entry-b", entry_side, "4", "101.5", "0.24", 1001),
+        )
+        exits = (
+            self._fill("short-out-1", "partial-1", exit_side, "2.5", "96", "0.144", 2000),
+        )
+        facts = self._source(
+            "SHORT", entry_executions=entries, partial_executions=exits,
+        )
+        self.assertEqual(facts.realized_gross_pnl, Decimal("10"))
+        self.assertEqual(facts.latest_partial_fill_ms, 2000)
+
+    def test_foreign_ambiguous_duplicate_or_incomplete_evidence_fails_closed(self):
+        own = self._fill(
+            "partial-exec-a", "partial-1", OrderSide.SELL,
+            "1", "104", "0.0624", 2000,
+        )
+        cases = (
+            {"partial_executions": (own, own)},
+            {"partial_executions": (self._fill(
+                "foreign-account", "partial-1", OrderSide.SELL,
+                "2.5", "104", "0.1", 2000, account="OTHER",
+            ),)},
+            {"partial_executions": (self._fill(
+                "wrong-side", "partial-1", OrderSide.BUY, "2.5", "104", "0.1", 2000,
+            ),)},
+            {"partial_executions": (self._fill(
+                "wrong-symbol", "partial-1", OrderSide.SELL, "2.5",
+                "104", "0.1", 2000, symbol="OTHERUSDT",
+            ),)},
+            {"partial_executions": (self._fill(
+                "wrong-order", "foreign-exit", OrderSide.SELL,
+                "2.5", "104", "0.1", 2000,
+            ),)},
+            {"partial_executions": (self._fill(
+                "out-of-order", "partial-1", OrderSide.SELL,
+                "2.5", "104", "0.1", 999,
+            ),)},
+            {"entry_order_ids": ("entry-a", "entry-b", "unfilled-order")},
+            {"entry_order_ids": ("entry-a", "entry-a")},
+            {"partial_order_id": "entry-b"},
+            {"actual_remaining_quantity": Decimal("7.6")},
+            {"actual_remaining_quantity": Decimal("0")},
+            {"partial_executions": ()},
+        )
+        for updates in cases:
+            with self.subTest(updates=updates):
+                with self.assertRaises(RobotProtectionError):
+                    self._source(**updates)
+
+
+class DurableWedgePartialIntentTests(unittest.TestCase):
+    def _case(self, **updates):
+        values = dict(
+            account_id="paper-main", trade_id="robot-trade-c1",
+            candidate_id="c1", symbol="TESTUSDT", direction="LONG",
+            original_quantity=Decimal("10"), remaining_quantity=Decimal("10"),
+            partial_quantity=Decimal("2.5"), executable_price=Decimal("104.5"),
+            trigger_candle_end_ms=120000,
+        )
+        values.update(updates)
+        return values
+
+    def test_deterministic_unique_intent_and_canonical_order_identity(self):
+        a = build_wedge_be_partial_intent(**self._case())
+        b = build_wedge_be_partial_intent(**self._case())
+        self.assertEqual(a, b)
+        self.assertTrue(a["reduce_only_required"])
+        self.assertEqual(a["side"], "Sell")
+        self.assertTrue(a["order_link_id"].startswith("tw_"))
+        self.assertEqual(len(a["order_link_id"]), 36)
+        self.assertEqual(
+            a,
+            restore_wedge_be_partial_intent(
+                a, **{k: v for k, v in self._case().items()
+                      if k not in ("partial_quantity", "executable_price",
+                                   "trigger_candle_end_ms")},
+            ),
+        )
+        changed_price = build_wedge_be_partial_intent(
+            **self._case(executable_price=Decimal("105.0")),
+        )
+        self.assertEqual(changed_price["client_action_id"], a["client_action_id"])
+        self.assertEqual(changed_price["order_link_id"], a["order_link_id"])
+        self.assertNotEqual(changed_price, a)
+        self.assertNotEqual(
+            build_wedge_be_partial_intent(**self._case(trade_id="robot-trade-c2"))[
+                "client_action_id"
+            ],
+            a["client_action_id"],
+        )
+
+    def test_short_intent_uses_buy_and_correct_quantity(self):
+        intent = build_wedge_be_partial_intent(
+            **self._case(direction="SHORT", partial_quantity=Decimal("2.4")),
+        )
+        self.assertEqual(intent["side"], "Buy")
+        self.assertEqual(intent["partial_quantity"], "2.4")
+
+    def test_restart_rejects_mutation_and_changed_authoritative_position(self):
+        intact = build_wedge_be_partial_intent(**self._case())
+        base = {k: v for k, v in self._case().items()
+                if k not in ("partial_quantity", "executable_price",
+                             "trigger_candle_end_ms")}
+        for mutation in (
+            {"trade_id": "robot-trade-other"},
+            {"partial_quantity": "5"},
+            {"executable_price": "103"},
+            {"trigger_candle_end_ms": 60000},
+            {"client_action_id": "unexpected"},
+            {"command_id": "cmd_foreign"},
+            {"order_link_id": "tw_foreign"},
+            {"reduce_only_required": False},
+            {"side": "Buy"},
+            {"version": 2},
+            {"extra": "unexpected"},
+        ):
+            with self.subTest(mutation=mutation):
+                with self.assertRaises(RobotProtectionError):
+                    restore_wedge_be_partial_intent(
+                        {**intact, **mutation}, **base,
+                    )
+        with self.assertRaises(RobotProtectionError):
+            restore_wedge_be_partial_intent(
+                intact, **{**base, "remaining_quantity": Decimal("7.5")},
+            )
+
+    def test_unproven_quantities_time_and_identity_fail_closed(self):
+        for invalid in (
+            {"remaining_quantity": Decimal("7.5")},
+            {"partial_quantity": Decimal("2.6")},
+            {"partial_quantity": Decimal("0")},
+            {"partial_quantity": Decimal("10")},
+            {"partial_quantity": Decimal("NaN")},
+            {"executable_price": Decimal("0")},
+            {"trigger_candle_end_ms": 100001},
+            {"trigger_candle_end_ms": True},
+            {"account_id": "OTHER" + chr(0) + "PAPER"},
+            {"symbol": "testusdt"},
+            {"direction": "SIDEWAYS"},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(RobotProtectionError):
+                    build_wedge_be_partial_intent(**self._case(**invalid))
+
+
+class FeeAwareBreakEvenPlannerTests(unittest.TestCase):
+    def _case(self, direction="LONG", **overrides):
+        data = dict(
+            average_entry=Decimal("100"),
+            original_quantity=Decimal("10"),
+            closed_quantity=Decimal("2.5"),
+            remaining_quantity=Decimal("7.5"),
+            realized_gross_pnl=Decimal("5"),
+            total_entry_fees=Decimal("1"),
+            realized_exit_fees=Decimal("0.15"),
+            stop_exit_fee_rate=Decimal("0.001"),
+            tick_size=Decimal("0.01"),
+            current_stop=Decimal("98") if direction == "LONG" else Decimal("102"),
+            executable_price=Decimal("104") if direction == "LONG" else Decimal("96"),
+            worst_case_slippage_ticks=1,
+        )
+        data.update(overrides)
+        return fee_aware_break_even_stop(direction, **data)
+
+    def test_long_stop_covers_all_fees_and_one_tick_adverse_slippage(self):
+        stop = self._case()
+        self.assertGreater(stop, Decimal("98"))
+        self.assertLess(stop, Decimal("104"))
+        fill = stop - Decimal("0.01")
+        net = (
+            Decimal("5") + (fill - Decimal("100")) * Decimal("7.5")
+            - Decimal("1.15") - fill * Decimal("7.5") * Decimal("0.001")
+        )
+        self.assertGreaterEqual(net, 0)
+
+    def test_short_stop_covers_all_fees_and_one_tick_adverse_slippage(self):
+        stop = self._case("SHORT")
+        self.assertLess(stop, Decimal("102"))
+        self.assertGreater(stop, Decimal("96"))
+        fill = stop + Decimal("0.01")
+        net = (
+            Decimal("5") + (Decimal("100") - fill) * Decimal("7.5")
+            - Decimal("1.15") - fill * Decimal("7.5") * Decimal("0.001")
+        )
+        self.assertGreaterEqual(net, 0)
+
+    def test_repeated_proposal_never_loosens_existing_stop(self):
+        long_stop = self._case()
+        short_stop = self._case("SHORT")
+        self.assertEqual(self._case(current_stop=long_stop + Decimal("0.01")),
+                         long_stop + Decimal("0.01"))
+        self.assertEqual(self._case("SHORT", current_stop=short_stop - Decimal("0.01")),
+                         short_stop - Decimal("0.01"))
+
+    def test_partial_must_be_proven_and_exactly_match_remaining_position(self):
+        for updates in (
+            {"closed_quantity": Decimal("0")},
+            {"remaining_quantity": Decimal("0")},
+            {"remaining_quantity": Decimal("8")},
+            {"original_quantity": Decimal("0")},
+            {"total_entry_fees": Decimal("-1")},
+            {"realized_exit_fees": Decimal("-0.1")},
+            {"stop_exit_fee_rate": Decimal("1")},
+            {"tick_size": Decimal("0")},
+            {"realized_gross_pnl": Decimal("NaN")},
+            {"worst_case_slippage_ticks": -1},
+            {"worst_case_slippage_ticks": True},
+        ):
+            with self.subTest(updates=updates):
+                with self.assertRaises(RobotProtectionError):
+                    self._case(**updates)
+
+    def test_gapped_or_unexecutable_stop_never_replaces_armed_protection(self):
+        for direction, updates in (
+            ("LONG", {"executable_price": Decimal("98")}),
+            ("SHORT", {"executable_price": Decimal("102")}),
+            ("LONG", {"executable_price": Decimal("99")}),
+            ("SHORT", {"executable_price": Decimal("101")}),
+        ):
+            with self.subTest(direction=direction, updates=updates):
+                with self.assertRaises(RobotProtectionError):
+                    self._case(direction, **updates)
+
+    def test_refuses_unsupported_direction_and_nonfinite_price(self):
+        with self.assertRaises(RobotProtectionError):
+            self._case("SIDEWAYS")
+        with self.assertRaises(RobotProtectionError):
+            self._case(average_entry=Decimal("Infinity"))
+
+
 class MinEntryRrTests(unittest.TestCase):
     def _threshold(self, value):
         import robot_protection
@@ -546,15 +972,362 @@ class MinEntryRrTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(self._threshold(raw), Decimal("1.5"))
 
-    def test_late_admission_shares_nonweakening_wedge_two_r_floor(self):
+    def test_late_admission_shares_owner_approved_one_and_half_wedge_floor(self):
         import robot_protection
         from terminal.application.robot_late_admission import MIN_LATE_ADMISSION_RR
 
-        self.assertEqual(MIN_LATE_ADMISSION_RR, Decimal("2"))
+        self.assertEqual(MIN_LATE_ADMISSION_RR, Decimal("1.5"))
         with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "0"}):
-            self.assertEqual(robot_protection.wedge_min_entry_rr(), Decimal("2"))
+            self.assertEqual(robot_protection.wedge_min_entry_rr(), Decimal("1.5"))
+        with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "1.54"}):
+            self.assertEqual(robot_protection.wedge_min_entry_rr(), Decimal("1.54"))
         with patch.dict(os.environ, {"ROBOT_MIN_ENTRY_RR": "5"}):
             self.assertEqual(robot_protection.wedge_min_entry_rr(), Decimal("5"))
+
+
+
+
+class WedgeImpulseFadePartialResearchTests(unittest.TestCase):
+    """No hard percentage target, no order or STOP permission from a flow cue."""
+
+    @staticmethod
+    def case(direction="LONG"):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from robot_entry_flow_evidence import CandidateBoundFlowEvidence, FlowTransition
+
+        pattern = "Falling Wedge" if direction == "LONG" else "Rising Wedge"
+        host = SimpleNamespace(
+            status="OPEN", candidate_id="wedge-1", state_revision=4,
+            symbol=SimpleNamespace(value="BTCUSDT"),
+            signal_snapshot={"pattern": pattern},
+            robot_state={"direction": direction, "phase": "WAITING_RETEST"},
+        )
+        original_flow = FlowTransition(
+            known_at_ms=360_100,
+            current_delta_fraction=Decimal("0.21" if direction == "LONG" else "-0.21"),
+            current_price_change_bps=Decimal("3" if direction == "LONG" else "-3"),
+            buy_wave_accelerating=False, sell_wave_accelerating=False,
+            buy_impact_fading=(direction == "LONG"),
+            sell_impact_fading=(direction == "SHORT"),
+            bid_refill_observed=None, ask_refill_observed=None,
+            buy_absorption_candidate=None, sell_absorption_candidate=None,
+        )
+        receipt = CandidateBoundFlowEvidence(
+            candidate_id="wedge-1", symbol="BTCUSDT",
+            direction=direction, state_revision=4,
+            source_kind="BYBIT_TRIPLE_CLOSED_M1_CERTIFIED",
+            closed_at_ms=360_000, decision_ms=360_100,
+            print_facts_sha256="a" * 64,
+            source_complete=True, receipt_cutoff_proven=True,
+            transport_generation_proven=True,
+            transition=original_flow,
+        )
+        return host, receipt
+
+    @staticmethod
+    def evaluate(host, receipt, **overrides):
+        from robot_protection import observe_wedge_impulse_fade_partial
+
+        defaults = {
+            "first_entry_fill_ms": 180_000,
+            "average_entry": Decimal("100"),
+            "original_quantity": Decimal("4"),
+            "remaining_quantity": Decimal("4"),
+            "quantity_step": Decimal("0.1"),
+            "total_entry_fees": Decimal("0.24"),
+            "exit_fee_rate": Decimal("0.0006"),
+            "executable_price": Decimal("100.15") if receipt.direction == "LONG"
+                                else Decimal("99.85"),
+            "active_stop": Decimal("99") if receipt.direction == "LONG"
+                           else Decimal("101"),
+            "active_take": Decimal("104") if receipt.direction == "LONG"
+                           else Decimal("96"),
+            "observed_at_ms": 360_200,
+            "adverse_slippage_bps": Decimal("1"),
+        }
+        defaults.update(overrides)
+        return observe_wedge_impulse_fade_partial(host, receipt, **defaults)
+
+    def test_long_and_short_partial_respond_to_fade_below_third_percent(self):
+        for side in ("LONG", "SHORT"):
+            with self.subTest(side=side):
+                host, flow = self.case(side)
+                choice = self.evaluate(host, flow)
+                self.assertIsNotNone(choice)
+                self.assertEqual(choice.partial_quantity, Decimal("1.0"))
+                self.assertGreater(choice.estimated_partial_net_usdt, Decimal("0"))
+                self.assertFalse(choice.trading_authorized)
+                self.assertEqual(choice.candidate_id, host.candidate_id)
+
+    def test_no_partial_if_costs_or_slippage_absorb_the_move(self):
+        host, flow = self.case()
+        for kwargs in (
+            {"executable_price": Decimal("100.12")},
+            {"adverse_slippage_bps": Decimal("5")},
+            {"total_entry_fees": Decimal("0.8")},
+            {"exit_fee_rate": Decimal("0.001")},
+            {"remaining_quantity": Decimal("3")},
+            {"quantity_step": Decimal("2")},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assertIsNone(self.evaluate(host, flow, **kwargs))
+
+    def test_fading_not_just_delta_or_acceleration_is_required(self):
+        from dataclasses import replace
+
+        host, receipt = self.case()
+        for transition in (
+            replace(receipt.transition, buy_impact_fading=False),
+            replace(receipt.transition, buy_wave_accelerating=True),
+        ):
+            with self.subTest(transition=transition):
+                self.assertIsNone(self.evaluate(
+                    host, replace(receipt, transition=transition),
+                ))
+
+    def test_open_owner_and_causal_source_binding_never_guess(self):
+        from dataclasses import replace
+
+        host, receipt = self.case()
+        for changed in (
+            {"candidate_id": "foreign"},
+            {"state_revision": 5},
+            {"symbol": "ETHUSDT"},
+            {"direction": "SHORT"},
+            {"source_complete": False},
+            {"receipt_cutoff_proven": False},
+            {"transport_generation_proven": False},
+            {"closed_at_ms": 240_000},
+            {"decision_ms": 360_201},
+            {"print_facts_sha256": "bad"},
+        ):
+            with self.subTest(changed=changed):
+                self.assertIsNone(self.evaluate(host, replace(receipt, **changed)))
+        host.status = "APPROVED"
+        self.assertIsNone(self.evaluate(host, receipt))
+
+    def test_no_fade_on_early_or_unprotected_position(self):
+        host, flow = self.case()
+        for args in (
+            {"first_entry_fill_ms": 240_000},
+            {"observed_at_ms": 480_001},
+            {"active_stop": Decimal("100.25")},
+            {"active_take": Decimal("100.10")},
+            {"executable_price": Decimal("99.99")},
+        ):
+            with self.subTest(args=args):
+                self.assertIsNone(self.evaluate(host, flow, **args))
+
+
+class WedgeCatapultObservationTests(unittest.TestCase):
+    def case(self, direction="LONG", source_tf="5"):
+        from dataclasses import replace
+        from robot_protection import observe_wedge_catapult
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+        from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
+
+        host, receipt = WedgeImpulseFadePartialResearchTests.case(direction)
+        host.symbol = Symbol("BTCUSDT")
+        host.trading_account_id = TradingAccountId("paper")
+        receipt = replace(receipt, transition=replace(
+            receipt.transition, buy_wave_accelerating=(direction == "SHORT"),
+            sell_wave_accelerating=(direction == "LONG"),
+        ))
+        geometry = {
+            "current_index": 100,
+            "upper_line": {"slope": -0.5, "intercept": 150.5},
+            "lower_line": {"slope": 0.5, "intercept": 49.5},
+            "apex": {"index": 101.5, "valid_intersection": True},
+        }
+        # The fixture has a 5m source, an already projected 1m cursor, and
+        # a frozen boundary near 100. No refit or native-slope reuse.
+        geometry["apex"]["index"] = 110
+        host.signal_snapshot.update({
+            "scanner_source_timeframe": source_tf, "geometry": geometry,
+            "robot_geometry": project_frozen_geometry_to_robot_1m(
+                geometry, source_timeframe=source_tf),
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=100, source_candle_time_ms=240_000, timeframe="1"),
+        })
+        def level(price, qty="4"):
+            return PriceLevel(Price(Decimal(price)), Quantity(Decimal(qty)))
+        book = NormalizedOrderBook(
+            symbol=host.symbol, health=BookHealth.READY, received_at_ms=360_150,
+            bids=(level("99.7" if direction == "LONG" else "100.2"),),
+            asks=(level("99.8" if direction == "LONG" else "100.3"),),
+            available_depth=1, source_generation=1, source_sequence=2, source_update_id=3,
+        )
+        candle = {"time_ms": 300_000,
+                  "high": "99.9" if direction == "LONG" else "100.5",
+                  "low": "99.5" if direction == "LONG" else "100.1"}
+        values = dict(first_entry_fill_ms=180_000, average_entry=Decimal("100"),
+                      original_quantity=Decimal("4"), remaining_quantity=Decimal("4"),
+                      total_entry_fees=Decimal("0.24"), exit_fee_rate=Decimal("0.0006"),
+                      active_stop=Decimal("99" if direction == "LONG" else "101"),
+                      active_take=Decimal("104" if direction == "LONG" else "96"),
+                      observed_at_ms=360_200, max_book_age_ms=1000)
+        return observe_wedge_catapult, host, receipt, candle, book, values
+
+    def test_full_adverse_rule_mirrored_and_projected(self):
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                choice = evaluate(host, receipt, candle, book, **values)
+                self.assertIsNotNone(choice)
+                self.assertEqual(choice.full_quantity, Decimal("4"))
+                self.assertLess(choice.projected_net_usdt, 0)
+                self.assertEqual(choice.state_revision, host.state_revision)
+
+    def test_remainder_catapult_uses_actual_partial_profit_and_exact_depth(self):
+        from dataclasses import replace
+        from robot_protection import AttestedPartialEconomics, observe_wedge_remainder_catapult
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                partial = AttestedPartialEconomics(
+                    Decimal("100"), Decimal("4"), Decimal("1"), Decimal("3"),
+                    Decimal("4"), Decimal("0.24"), Decimal("0.06"), 180_000, 200_000,
+                )
+                values = values | {"remaining_quantity": Decimal("3")}
+                # Full original lot cannot fit, exact remaining lot can.
+                book = replace(book, bids=(replace(book.bids[0], quantity=Quantity(Decimal("3"))),),
+                               asks=(replace(book.asks[0], quantity=Quantity(Decimal("3"))),))
+                self.assertIsNone(evaluate(host, receipt, candle, book, **values))
+                choice = observe_wedge_remainder_catapult(
+                    host, receipt, candle, book, partial=partial, **values,
+                )
+                self.assertIsNotNone(choice)
+                self.assertEqual(choice.full_quantity, Decimal("3"))
+                sign = Decimal(1) if direction == "LONG" else Decimal(-1)
+                gross = sign * (choice.executable_vwap - Decimal("100")) * 3
+                fee = choice.executable_vwap * 3 * Decimal("0.0006")
+                self.assertEqual(choice.projected_net_usdt, gross + Decimal("4") - Decimal("0.30") - fee)
+                self.assertEqual(choice.projected_remaining_net_usdt, gross - fee - Decimal("0.18"))
+                self.assertGreater(choice.projected_net_usdt, 0)
+                self.assertGreater(choice.projected_net_usdt, choice.projected_stop_net_usdt)
+                for bad_partial in (
+                    replace(partial, latest_partial_fill_ms=240_000),
+                    replace(partial, remaining_quantity=Decimal("2")),
+                    replace(partial, realized_exit_fees=Decimal("-1")),
+                ):
+                    self.assertIsNone(observe_wedge_remainder_catapult(
+                        host, receipt, candle, book, partial=bad_partial, **values,
+                    ))
+                crossed = Decimal("99.7" if direction == "LONG" else "100.3")
+                self.assertIsNone(observe_wedge_remainder_catapult(
+                    host, receipt, candle, book, partial=partial,
+                    **(values | {"active_stop": crossed}),
+                ))
+                shallow = replace(book, bids=(replace(book.bids[0], quantity=Quantity(Decimal("2"))),),
+                                  asks=(replace(book.asks[0], quantity=Quantity(Decimal("2"))),))
+                self.assertIsNone(observe_wedge_remainder_catapult(
+                    host, receipt, candle, shallow, partial=partial, **values,
+                ))
+
+    def test_owner_decision_must_precede_apex_even_with_pre_apex_book(self):
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                host.signal_snapshot["robot_geometry"]["apex"]["index"] = 102.003
+                self.assertIsNotNone(evaluate(host, receipt, candle, book,
+                                              **(values | {"observed_at_ms": 360_179})))
+                for now in (360_180, 360_200):
+                    self.assertIsNone(evaluate(host, receipt, candle, book,
+                                               **(values | {"observed_at_ms": now})))
+
+    def test_newly_closed_minute_invalidates_previous_flow_certificate(self):
+        from dataclasses import replace
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                evaluate, host, receipt, candle, book, values = self.case(direction)
+                # Same still-fresh book; only the owner clock crosses the minute.
+                book = replace(book, received_at_ms=419_999)
+                self.assertIsNotNone(evaluate(host, receipt, candle, book,
+                                              **(values | {"observed_at_ms": 419_999})))
+                self.assertIsNone(evaluate(host, receipt, candle, book,
+                                           **(values | {"observed_at_ms": 420_000})))
+
+    def test_missing_or_noncausal_evidence_never_requests_exit(self):
+        from dataclasses import replace
+        evaluate, host, receipt, candle, book, values = self.case()
+        cases = (
+            (replace(receipt, source_complete=False), candle, book, {}),
+            (replace(receipt, state_revision=5), candle, book, {}),
+            (replace(receipt, transition=replace(receipt.transition, sell_wave_accelerating=False)), candle, book, {}),
+            (receipt, dict(candle, time_ms=240_000), book, {}),
+            (receipt, dict(candle, high="100.3"), book, {}),
+            (receipt, candle, replace(book, received_at_ms=359_999), {}),
+            (receipt, candle, replace(book, bids=(replace(book.bids[0], quantity=Quantity(Decimal("1"))),)), {}),
+            (receipt, candle, book, {"remaining_quantity": Decimal("3")}),
+            (receipt, candle, book, {"first_entry_fill_ms": 240_000}),
+            (receipt, candle, book, {"active_stop": Decimal("99.8")}),
+        )
+        for flow, bar, evidence, changes in cases:
+            with self.subTest(changes=changes, flow=flow, bar=bar):
+                self.assertIsNone(evaluate(host, flow, bar, evidence, **(values | changes)))
+        host.signal_snapshot["robot_geometry"]["apex"]["index"] = 102
+        self.assertIsNone(evaluate(host, receipt, candle, book, **values))
+        del host.signal_snapshot["robot_geometry"]
+        self.assertIsNone(evaluate(host, receipt, candle, book, **values))
+
+
+class WedgeCatapultIdentityTests(unittest.TestCase):
+    def test_exact_filled_command_and_flat_only(self):
+        from types import SimpleNamespace as NS
+        from terminal.application.robot_manual_close_proof import (
+            build_catapult_intent, prove_robot_catapult_close, prove_robot_manual_close,
+        )
+        from terminal.domain.models import CommandId, Controller, Origin, PositionKey, PositionSide
+        from terminal.domain.states import CommandState
+
+        evaluate, candidate, receipt, candle, book, values = WedgeCatapultObservationTests().case()
+        choice = evaluate(candidate, receipt, candle, book, **values)
+        self.assertIsNotNone(choice)
+        account, symbol = candidate.trading_account_id, candidate.symbol
+        trade = NS(trading_account_id=account, symbol=symbol, pattern="Falling Wedge",
+                   trade_id="trade-1", candidate_id=candidate.candidate_id,
+                   direction="LONG", entry_quantity=Decimal("4"), entry_position_version=7,
+                   entry_time_ms=180_000, exit_time_ms=None, average_entry=Decimal("100"))
+        intent = build_catapult_intent(trade=trade, candidate=candidate, observation=choice)
+        self.assertEqual(intent, build_catapult_intent(trade=trade, candidate=candidate, observation=choice))
+        candidate.robot_state["execution"] = {"wedge_catapult_intent": intent}
+        candidate.state_revision += 1
+        link = intent["order_link_id"]
+        order_id = OrderId("paper-order-" + link)
+        fill = NS(dedup_key=ExecutionDedupKey(account, Category.LINEAR, ExecutionId("paper-exec-" + link)),
+                  order_id=order_id, symbol=symbol, side=OrderSide.SELL, quantity=Quantity(Decimal("4")),
+                  price=Price(choice.executable_vwap), fee=Decimal("0.24"), exchange_timestamp_ms=360_200)
+        position = NS(position_key=PositionKey(account, Category.LINEAR, symbol, 0),
+                      side=PositionSide.FLAT, quantity=NS(value=Decimal(0)), version=8,
+                      sync_state="synced", updated_at_ms=360_200)
+        command = NS(command_id=CommandId(intent["command_id"]), controller=Controller.MANUAL,
+                     origin=Origin.TERMINAL_MANUAL,
+                     current_state=CommandState.FILLED, trading_account_id=account, category=Category.LINEAR,
+                     position_idx=0, symbol=symbol, command_kind="create_market", side=OrderSide.SELL,
+                     order_link_id=link, normalized_quantity=Quantity(Decimal("4")), exchange_order_id=order_id)
+        def proof():
+            return prove_robot_catapult_close(trade=trade, candidate=candidate, position=position,
+                                              command=command, fill=fill, entry_fees=Decimal("0.24"))
+        result = proof()
+        self.assertIsNotNone(result)
+        self.assertEqual(result.fees_costs_usdt, Decimal("0.48"))
+        self.assertIsNone(prove_robot_manual_close(trade=trade, candidate=candidate, position=position,
+                                                  fills=(fill,), entry_fees=Decimal("0.24")))
+        for obj, attr, bad in ((position, "version", 9),
+                               (position, "side", PositionSide.LONG),
+                               (command, "controller", Controller.ROBOT),
+                               (command, "order_link_id", "foreign"),
+                               (fill, "quantity", Quantity(Decimal("3")))):
+            old = getattr(obj, attr)
+            setattr(obj, attr, bad)
+            self.assertIsNone(proof())
+            setattr(obj, attr, old)
+        candidate.robot_state["execution"]["wedge_be_partial_intent"] = {}
+        self.assertIsNone(proof())
 
 
 if __name__ == "__main__":

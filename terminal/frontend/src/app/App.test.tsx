@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { setMarketSymbol } from "../marketData/useMarketData";
+import { setMarketSymbol, setMarketTimeframe } from "../marketData/useMarketData";
 
 const marketFixture = vi.hoisted(() => ({
   candles: [] as Array<{ time: string; open: number; high: number; low: number; close: number }>,
@@ -15,14 +15,19 @@ afterEach(() => {
 
 vi.mock("../components/AccountMenu", () => ({ AccountMenu: () => null }));
 vi.mock("../components/DomPanel", () => ({
-  DomPanel: () => <div data-testid="dom-panel" />,
+  DomPanel: ({ fastLimitActive, onFastLimitPriceSelect }: { fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) =>
+    <div data-testid="dom-panel"><button type="button" disabled={!fastLimitActive}
+      onClick={() => onFastLimitPriceSelect?.("98")}>Choose DOM price</button><button type="button" disabled={!fastLimitActive}
+      onClick={() => onFastLimitPriceSelect?.("102")}>Choose crossing DOM price</button></div>,
 }));
 vi.mock("../components/ModePanel", () => ({
-  ModePanel: ({ mode, onModeChange }: { mode: "TERMINAL" | "AUTOPILOT" | "EDITOR"; onModeChange: (mode: "TERMINAL" | "AUTOPILOT" | "EDITOR") => void }) => (
+  ModePanel: ({ mode, onModeChange, onFastLimitHoldChange, liveLimitAllowed, liveMarketGesture }: { mode: "TERMINAL" | "AUTOPILOT" | "EDITOR"; onModeChange: (mode: "TERMINAL" | "AUTOPILOT" | "EDITOR") => void; onFastLimitHoldChange?: (intent: { side: "Buy"; volumeUsdt: string }) => void; liveLimitAllowed?: boolean; liveMarketGesture?: { symbol: string; side: string; volume: { amount: string } } | null }) => (
     <div><span data-testid="active-workspace-mode">{mode}</span>
       <button onClick={() => onModeChange("TERMINAL")} type="button">Open Terminal</button>
       <button onClick={() => onModeChange("AUTOPILOT")} type="button">Open Autopilot</button>
       <button onClick={() => onModeChange("EDITOR")} type="button">Open Editor</button>
+      <button disabled={!liveLimitAllowed} onClick={() => onFastLimitHoldChange?.({ side: "Buy", volumeUsdt: "10" })} type="button">Hold MAIN buy</button>
+      {liveMarketGesture && <span data-testid="market-gesture">{liveMarketGesture.side} {liveMarketGesture.symbol} {liveMarketGesture.volume.amount}</span>}
     </div>
   ),
 }));
@@ -40,11 +45,13 @@ vi.mock("../telegram/TelegramMiniAppBridge", () => ({
   TelegramMiniAppBridge: () => null,
 }));
 vi.mock("../components/ChartPanel", () => ({
-  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[] }) => (
+  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm, fastLimitActive, onFastLimitPriceSelect }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void; fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) => (
     <div data-testid="chart-region">
       {workspaceControls as ReactNode}
       <span data-testid="active-limit-count">{activeLimitOrders.length}</span>
       <span data-testid="source-line-count">{referenceDrawings.length}</span>
+      <button type="button" disabled={!fastLimitActive} onClick={() => onFastLimitPriceSelect?.("102")}>Choose crossing chart price</button>
+      {pendingLimitDraft && <button type="button" onClick={() => onPendingLimitConfirm?.(pendingLimitDraft.draftId)}>{`Confirm ${pendingLimitDraft.origin} ${pendingLimitDraft.price}`}</button>}
     </div>
   ),
 }));
@@ -119,6 +126,43 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   await waitFor(() => {
     expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
   }, { timeout: 3000 });
+});
+
+it("renders only selected writable MAIN limit orders in the manual chart", async () => {
+  const accountId = "bybit-chart";
+  const order = (symbol: string, order_id: string, status = "open") => ({
+    account_id: accountId, symbol, order_id, status, side: "Buy",
+    order_type: "Limit", price: "99", quantity: "1",
+  });
+  const reply = (body: unknown, ok = true) => ({ ok, json: async () => body });
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/manual-main/terminal-preference")
+      return reply({ ok: true, account_id: accountId });
+    if (url === "/api/accounts/mode-preferences")
+      return reply({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
+    if (url === "/api/manual-main/accounts")
+      return reply({ ok: true, accounts: [{ id: accountId, provider: "BYBIT",
+        environment: "MAINNET", status: "READY" }] });
+    if (url === "/api/manual-main/accounts/" + accountId + "/refresh" && options?.method === "POST")
+      return reply({ ok: true });
+    if (url === "/api/manual-main/accounts/" + accountId + "/summary")
+      return reply({ ok: true, summary: {
+        account_id: accountId, environment: "MAINNET", status: "READY",
+        refresh_generation: 1, trading_enabled: true, wallet_balance_usdt: "100",
+        total_equity_usdt: "100", available_balance_usdt: "100", positions: [],
+        orders: [order("BTCUSDT", "active"), order("ETHUSDT", "other"),
+          order("BTCUSDT", "closed", "cancelled")],
+      } });
+    return reply({}, false);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+  expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
+  fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
 });
 
 it("collapses and restores one DOM plus Smart Tape side panel", () => {
@@ -220,8 +264,84 @@ it("changes the local symbol only after the backend authoritative switch succeed
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("opens a Telegram signal in read-only Autopilot with immutable lines and live candles", async () => {
-  window.history.replaceState({}, "", "/?mode=TERMINAL&symbol=BTCUSDT&timeframe=5m&signal_id=source-original%3Aabc");
+it("reused Telegram Mini App reopens Autopilot with the new signal ticker and timeframe", async () => {
+  window.history.replaceState({}, "", "/?mode=TERMINAL&symbol=BTCUSDT&timeframe=5m");
+  vi.mocked(setMarketSymbol).mockClear();
+  vi.mocked(setMarketTimeframe).mockClear();
+  const posts: string[] = [];
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/workspace/symbol") {
+      const body = JSON.parse(String(init?.body)) as { symbol: string };
+      posts.push(body.symbol);
+      return { ok: true, json: async () => ({
+        ok: true, symbol: body.symbol, generation: 41,
+      }) };
+    }
+    return { ok: false, json: async () => ({}) };
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("TERMINAL");
+
+  // Telegram may reuse a WebView: the URL changes without remounting React.
+  window.history.replaceState({}, "", "/?mode=AUTOPILOT&symbol=COTIUSDT&timeframe=1m");
+  fireEvent(window, new Event("pageshow"));
+  await waitFor(() => expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("AUTOPILOT"));
+  await waitFor(() => expect(setMarketSymbol).toHaveBeenCalledWith("COTIUSDT", 41));
+  expect(setMarketTimeframe).toHaveBeenCalledWith("1m");
+  expect(posts).toEqual(["COTIUSDT"]);
+  expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+});
+
+it("reactivated Telegram Mini App applies the fresh signal without DOM focus or pageshow", async () => {
+  window.history.replaceState({}, "", "/?mode=TERMINAL&symbol=ONGUSDT&timeframe=1m");
+  vi.mocked(setMarketSymbol).mockClear();
+  vi.mocked(setMarketTimeframe).mockClear();
+  const listeners = new Map<string, () => void>();
+  const onEvent = vi.fn((event: string, handler: () => void) => {
+    listeners.set(event, handler);
+  });
+  const offEvent = vi.fn((event: string, handler: () => void) => {
+    if (listeners.get(event) === handler) listeners.delete(event);
+  });
+  vi.stubGlobal("Telegram", { WebApp: { expand: vi.fn(), ready: vi.fn(), onEvent, offEvent } });
+  const posts: string[] = [];
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/workspace/symbol") {
+      const body = JSON.parse(String(init?.body)) as { symbol: string };
+      posts.push(body.symbol);
+      return { ok: true, json: async () => ({
+        ok: true, symbol: body.symbol, generation: posts.length + 40,
+      }) };
+    }
+    return { ok: false, json: async () => ({}) };
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const { unmount } = render(<App />);
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("TERMINAL");
+  await waitFor(() => expect(posts).toContain("ONGUSDT"));
+  expect(onEvent).toHaveBeenCalledWith("activated", expect.any(Function));
+
+  // Telegram can restore the same document without dispatching DOM navigation events.
+  window.history.replaceState({}, "", "/?mode=AUTOPILOT&symbol=PIEVERSEUSDT&timeframe=5m");
+  act(() => listeners.get("activated")?.());
+  await waitFor(() => expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("AUTOPILOT"));
+  await waitFor(() => expect(posts).toContain("PIEVERSEUSDT"));
+  expect(setMarketTimeframe).toHaveBeenCalledWith("5m");
+  expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+
+  // A subsequent Terminal button includes the signal identity, not an Autopilot request.
+  window.history.replaceState({}, "", "/?mode=TERMINAL&symbol=PIEVERSEUSDT&timeframe=5m&signal_id=source-original%3Aabc");
+  act(() => listeners.get("activated")?.());
+  await waitFor(() => expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("TERMINAL"));
+  expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+
+  unmount();
+  expect(offEvent).toHaveBeenCalledWith("activated", expect.any(Function));
+});
+
+it.each(["TERMINAL", "AUTOPILOT"] as const)("opens a Telegram signal in explicit %s mode with immutable lines and live candles", async (mode) => {
+  window.history.replaceState({}, "", `/?mode=${mode}&symbol=BTCUSDT&timeframe=5m&signal_id=source-original%3Aabc`);
   marketFixture.candles = [
     { time: "2026-10-19T00:00:00.000Z", open: 10, high: 12, low: 8, close: 11 },
     { time: "2026-10-19T00:05:00.000Z", open: 11, high: 14, low: 9, close: 13 },
@@ -247,8 +367,111 @@ it("opens a Telegram signal in read-only Autopilot with immutable lines and live
   });
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
-  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("AUTOPILOT");
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent(mode);
   await waitFor(() => expect(screen.getByTestId("source-line-count")).toHaveTextContent("1"));
   expect(screen.getByText(/Исходная геометрия сигнала: Falling Wedge/)).toBeInTheDocument();
   expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+});
+
+it("retains exact immutable signal lines when leaving Editor for manual Terminal", async () => {
+  window.history.replaceState({}, "", "/?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=source-original%3Aabc");
+  marketFixture.candles = [
+    { time: "2026-10-19T00:00:00.000Z", open: 10, high: 12, low: 8, close: 11 },
+    { time: "2026-10-19T00:05:00.000Z", open: 11, high: 14, low: 9, close: 13 },
+  ];
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url.startsWith("/api/workspace/signal-geometry?")) return { ok: true, json: async () => ({
+      ok: true, snapshot_revision: "a".repeat(64), bars_sha256: "b".repeat(64),
+      original_pattern: "Falling Wedge", latest_review: null,
+      snapshot: { signal_id: "source-original:abc", symbol: "BTCUSDT", timeframe: "5",
+        bars: marketFixture.candles.map((bar) => ({
+          open_time_ms: Date.parse(bar.time), open: bar.open, high: bar.high, low: bar.low, close: bar.close,
+        })),
+        boundaries: [{ boundary_id: "lower-ray", kind: "ray", anchors: [
+          { bar_open_time_ms: Date.parse(marketFixture.candles[0].time), price: 9 },
+          { bar_open_time_ms: Date.parse(marketFixture.candles[1].time), price: 10 },
+        ] }],
+      },
+    }) };
+    if (url === "/api/workspace/symbol") return { ok: true, json: async () => ({
+      ok: true, symbol: "BTCUSDT", generation: 7,
+    }) };
+    return { ok: false, json: async () => ({}) };
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("EDITOR");
+  await waitFor(() => expect(screen.getByTestId("source-line-count")).toHaveTextContent("1"));
+  fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("TERMINAL");
+  await waitFor(() => expect(screen.getByTestId("source-line-count")).toHaveTextContent("1"));
+  expect(screen.getByText(/Исходная геометрия сигнала: Falling Wedge/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+  expect(screen.getByTestId("active-workspace-mode")).toHaveTextContent("AUTOPILOT");
+  await waitFor(() => expect(screen.getByTestId("source-line-count")).toHaveTextContent("0"));
+  expect(fetchMock.mock.calls.some(([url]) => url === "/api/market" || url === "/api/close-all")).toBe(false);
+});
+
+
+it("MAIN DOM creates a confirmed Limit only and discards it on workspace change", async () => {
+  const accountId = "bybit-dom";
+  const reply = (body: unknown, ok = true) => ({ ok, json: async () => body });
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/manual-main/terminal-preference")
+      return reply({ ok: true, account_id: accountId });
+    if (url === "/api/accounts/mode-preferences")
+      return reply({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
+    if (url === "/api/manual-main/accounts")
+      return reply({ ok: true, accounts: [{ id: accountId, provider: "BYBIT",
+        environment: "MAINNET", status: "READY" }] });
+    if (url === "/api/manual-main/accounts/" + accountId + "/refresh" && options?.method === "POST")
+      return reply({ ok: true });
+    if (url === "/api/manual-main/accounts/" + accountId + "/summary")
+      return reply({ ok: true, summary: {
+        account_id: accountId, environment: "MAINNET", status: "READY",
+        refresh_generation: 1, trading_enabled: true, wallet_balance_usdt: "100",
+        total_equity_usdt: "100", available_balance_usdt: "100", positions: [], orders: [],
+      } });
+    if (url === "/api/manual-main/trade/limit")
+      return reply({ status: "rejected", reason_code: "test_only", command_id: null });
+    return reply({}, false);
+  });
+  const tradeCalls = () => fetchMock.mock.calls.filter(([url]) => url.includes("/trade/"));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  const hold = screen.getByRole("button", { name: "Hold MAIN buy" });
+  await waitFor(() => expect(hold).toBeEnabled());
+  for (const gesture of ["Choose crossing DOM price", "Choose crossing chart price"]) {
+    fireEvent.click(hold);
+    fireEvent.click(screen.getByRole("button", { name: gesture }));
+    expect(screen.getByTestId("market-gesture")).toHaveTextContent("Buy BTCUSDT 10");
+    expect(screen.queryByRole("button", { name: /Confirm (dom|chart)-fast/ })).toBeNull();
+    expect(tradeCalls()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+    expect(screen.queryByTestId("market-gesture")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+    await waitFor(() => expect(hold).toBeEnabled());
+    expect(screen.queryByTestId("market-gesture")).toBeNull();
+  }
+  fireEvent.click(hold);
+  fireEvent.click(screen.getByRole("button", { name: "Choose DOM price" }));
+  const confirm = screen.getByRole("button", { name: "Confirm dom-fast 98" });
+  expect(tradeCalls()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
+  expect(screen.queryByRole("button", { name: "Confirm dom-fast 98" })).toBeNull();
+  fireEvent.click(confirm);
+  fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+  await waitFor(() => expect(hold).toBeEnabled());
+  expect(screen.queryByRole("button", { name: "Confirm dom-fast 98" })).toBeNull();
+  expect(tradeCalls()).toHaveLength(0);
+  fireEvent.click(hold);
+  fireEvent.click(screen.getByRole("button", { name: "Choose DOM price" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm dom-fast 98" }));
+  await waitFor(() => expect(tradeCalls()).toHaveLength(1));
+  const [[url, options]] = tradeCalls();
+  expect(url).toBe("/api/manual-main/trade/limit");
+  expect(JSON.parse(String(options?.body))).toMatchObject({
+    account_id: accountId, session_generation: 1, symbol: "BTCUSDT",
+    side: "Buy", confirmed: true, volume: { unit: "usdt", amount: "10" },
+  });
 });

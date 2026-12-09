@@ -56,12 +56,32 @@ from terminal.api.models import (
 from terminal.domain.models import OrderSide
 from terminal.domain.models import Price, Quantity, Symbol, TradingAccountId
 from terminal.diary.models import DiaryEnvironment
+from terminal.diary.episode_context import (
+    attach_verified_original_geometry, project_episode_d2_context_read_only,
+    project_exact_candidate_archive_geometry,
+    project_exact_mirror_original_geometry,
+    project_exact_box_plan_geometry,
+)
 from terminal.diary.presentation import project_trade_episode_list
 from terminal.diary.service import TradeEpisodeReadService
 from terminal.diary.setup_runtime import decision_store_path, project_setup_store
 from terminal.diary.statistics_endpoint import project_active_account_statistics
 from terminal.diary.scoped_statistics_archive import (
     StatisticsScopeError, load_latest_scoped_statistics_read_only,
+)
+from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
+from terminal.diary.campaign_lineage import (
+    CampaignLineageUnproven, project_selected_paper_campaign, project_selected_campaign_context,
+)
+from terminal.diary.wedge_lineage import (
+    WedgeLineageUnproven, attach_verified_wedge_signals, project_selected_paper_wedge,
+)
+from terminal.diary.robot_pattern_lineage import attach_verified_robot_pattern_signals
+from terminal.diary.ticker_finrez import (
+    EpisodeFactsNotFound, EpisodeFactsSourceChanged,
+    attach_verified_entry_notional_returns, attach_verified_episode_patterns,
+    custom_period_bounds_ms, project_paper_closed_episode_facts,
+    project_paper_closed_episode_market_locator, project_paper_ticker_pnl,
 )
 from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
 from terminal.market_data.hub import MarketDataHub, SymbolContext
@@ -267,7 +287,7 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
     An immutable trade ID must still be the single current Robot association
     for the selected PAPER position. Never attribute by ticker proximity alone.
     """
-    from robot_position_view import load_position_view
+    from robot_position_view import load_position_view, mirror_position_labels
 
     account = TradingAccountId("paper")
     active_trade = runtime.store.get_open_robot_trade_for_symbol(account, Symbol(symbol))
@@ -280,6 +300,9 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
             or view.trade.trade_id != trade_id or view.quantity is None
             or view.quantity <= 0):
         return {"ok": False, "error": "unproven_robot_position"}
+    candidate_id = getattr(view.trade, "candidate_id", None)
+    origin_proven = isinstance(candidate_id, str) and bool(candidate_id)
+    mirror_labels = mirror_position_labels(view) if origin_proven else None
     return {
         "ok": True, "account_id": "paper",
         "source": "robot_position_view.TradeMarker",
@@ -296,9 +319,10 @@ def _robot_position_markers(runtime: PaperRuntime, symbol: str, trade_id: str, n
             "mirror_campaign": getattr(view, "mirror_campaign", False),
             "mirror_level_source": getattr(view, "mirror_level_source", None),
             "mirror_pattern": getattr(view, "mirror_pattern", None),
+            "mirror_origin_label": mirror_labels[0] if mirror_labels else None,
+            "mirror_role_label": (mirror_labels[1] or None) if mirror_labels else None,
             "reentry_attempt_index": getattr(view, "reentry_attempt_index", None),
-        } if isinstance(getattr(view.trade, "candidate_id", None), str)
-          and view.trade.candidate_id else None),
+        } if origin_proven else None),
         "markers": [
             {
                 "time_ms": marker.time_ms, "price": str(marker.price),
@@ -1521,7 +1545,8 @@ class SerializedPaperRuntime:
                     raise RuntimeError("protection ingress pending during shutdown proof")
                 self._shutdown_sealed = True
 
-    def start_robot_monitor(self) -> None:
+    def start_robot_monitor(self, *, private_box_research_snapshot=None,
+                            private_box_capture=None, wedge_geometry_observer=None) -> None:
         """Bind self.call as the owned PaperRuntime's Robot command dispatcher
         and start RobotBreakoutMonitor's background thread.
 
@@ -1530,7 +1555,11 @@ class SerializedPaperRuntime:
         the factory runs before this object's own __init__ has returned and
         nothing is pulling the request queue yet.
         """
-        self.call(lambda runtime: runtime.start_robot_monitor(self.call))
+        self.call(lambda runtime: runtime.start_robot_monitor(
+            self.call, private_box_research_snapshot=private_box_research_snapshot,
+            private_box_capture=private_box_capture,
+            wedge_geometry_observer=wedge_geometry_observer,
+        ))
 
     def enqueue_book_update(self, book_update_id: str) -> None:
         if not book_update_id:
@@ -2611,6 +2640,13 @@ class RobotProtectionCoverageManager:
         with self._lock:
             self._covered[symbol] = context
 
+    def box_impulse_coverage_ready(self, symbol: str) -> bool:
+        """Read-only proof of attached healthy protection, including pending arm."""
+        normalized = symbol.strip().upper()
+        with self._lock:
+            return (not self._stop.is_set() and normalized in self._covered
+                    and normalized in self._roles and not self._unhealthy)
+
     def arm_entry_coverage(self, symbol: str) -> bool:
         """Synchronously cover ``symbol`` before a resting entry LIMIT is created.
 
@@ -3078,6 +3114,68 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
 
+        if parsed.path == "/api/diary/simulator-bridge/facts":
+            # Bound read-only export, not a general device-accessible PAPER API.
+            # An owner-authenticated request must first have been DELIVERED
+            # to this exact paired device; no bearer token can select a ticker,
+            # account, revision, episode, arbitrary file or private Bybit data.
+            from terminal.diary.simulator_launch_relay import (
+                RelayForbidden, RelayInvalid,
+            )
+            relay = getattr(self.server, "simulator_launch_relay", None)
+            if relay is None:
+                self._json_response(503, {"ok": False, "error": "simulator_bridge_disabled"})
+                return
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (set(params) != {"device_id", "request_id"}
+                    or any(len(v) != 1 for v in params.values())):
+                self._json_response(400, {"ok": False, "error": "invalid_simulator_fact_request"})
+                return
+            try:
+                facts = relay.authorized_facts_payload(
+                    device=params["device_id"][0],
+                    token=self.headers.get("X-BybitScanner-Simulator-Device-Token", ""),
+                    request_id=params["request_id"][0],
+                )
+            except RelayForbidden:
+                self._json_response(403, {"ok": False, "error": "simulator_device_unauthorized"})
+                return
+            except RelayInvalid:
+                self._json_response(404, {"ok": False, "error": "episode_fact_request_unavailable"})
+                return
+            self._json_response(200, json.loads(facts))
+            return
+
+        if parsed.path == "/api/diary/simulator-bridge/poll":
+            # A paired local device initiates an outbound GET. No Nginx owner
+            # credentials or trading secrets are shared with the device.
+            from terminal.diary.simulator_launch_relay import (
+                RelayForbidden, RelayInvalid,
+            )
+            relay = getattr(self.server, "simulator_launch_relay", None)
+            if relay is None:
+                self._json_response(503, {"ok": False, "error": "simulator_bridge_disabled"})
+                return
+            try:
+                params = parse_qs(parsed.query, keep_blank_values=True)
+                if (set(params) != {"device_id", "viewer_running"}
+                        or any(len(values) != 1 for values in params.values())
+                        or params["viewer_running"][0] not in {"0", "1"}):
+                    raise RelayInvalid("invalid_simulator_device")
+                event = relay.poll(
+                    device=params["device_id"][0],
+                    token=self.headers.get("X-BybitScanner-Simulator-Device-Token", ""),
+                    viewer_running=params["viewer_running"][0] == "1",
+                )
+            except RelayForbidden:
+                self._json_response(403, {"ok": False, "error": "simulator_device_unauthorized"})
+                return
+            except RelayInvalid:
+                self._json_response(400, {"ok": False, "error": "invalid_simulator_device"})
+                return
+            self._json_response(200, {"ok": True, **event})
+            return
+
         if parsed.path == OPERATOR_DIAGNOSTICS_PATH:
             if not self._operator_authorized():
                 self._json_response(403, {"ok": False, "error": "operator_unauthorized"})
@@ -3090,6 +3188,21 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 self._json_response(503, {"ok": False, "error": "operator_diagnostics_unavailable"})
                 return
             self._json_response(200, {"ok": True, **diagnostics})
+            return
+
+        if parsed.path == "/api/robot/wedge-breakeven-evidence":
+            # Fixed redacted proof on the existing local backend; run the
+            # bounded query-only read outside the serialized trading owner.
+            from terminal.application.robot_breakeven_evidence import read_wedge_breakeven_evidence
+            try:
+                build_sha = self.server.runtime.call(
+                    lambda runtime: runtime.live_limit_acceptance_diagnostics()["build_sha"]
+                )
+                result = read_wedge_breakeven_evidence(self.server.diary_source_db_path)
+            except Exception:
+                self._json_response(503, {"ok": False, "error": "breakeven_evidence_unavailable"})
+                return
+            self._json_response(200, {"ok": True, "build_sha": build_sha, "result": result})
             return
 
         if parsed.path == "/api/robot/protection-health":
@@ -3210,6 +3323,22 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             # existing response shape. Modern runtimes expose a real bool.
             if type(settled) is bool:
                 snapshot["worker_quiescent"] = settled
+            # Passive read-only view of EXISTING hub subscriptions only.
+            # Never subscribe, invoke PAPER owner for market data, or infer
+            # complete taker flow / Impulse order admission from this status.
+            hub = getattr(getattr(self.server, "market_data", None), "_hub", None)
+            read_impulse = getattr(hub, "impulse_source_diagnostics", None)
+            if callable(read_impulse):
+                try:
+                    snapshot["impulse_source"] = read_impulse()
+                except Exception:
+                    LOGGER.exception("Passive Scanner Impulse source status unavailable")
+                    snapshot["impulse_source"] = {
+                        "scope": "EXISTING_HUB_SUBSCRIPTIONS_ONLY",
+                        "state": "UNAVAILABLE",
+                        "source_complete": False,
+                        "trading_authorized": False,
+                    }
             self._json_response(200, snapshot)
             return
 
@@ -3301,6 +3430,250 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             self._json_response(200, {"ok": True, **projection})
             return
 
+        if parsed.path == "/api/diary/ticker-finrez":
+            # Read-only PAPER execution/attribution projection. This backend is
+            # never a source of MAIN-account history or unscoped robot PnL.
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            custom = params.get("period") == ["CUSTOM"]
+            required = {"account_id", "owner", "period"}
+            if custom:
+                required |= {"date_from", "date_to"}
+            if (set(params) != required
+                    or any(len(values) != 1 for values in params.values())
+                    or params["period"][0] not in {"TODAY", "DAY", "WEEK", "MONTH", "YEAR", "ALL", "CUSTOM"}
+                    or params["owner"][0] not in {"MANUAL", "ROBOT"}):
+                self._json_response(400, {"ok": False, "error": "finrez_scope_required"})
+                return
+            if params["account_id"][0] != "paper":
+                self._json_response(404, {"ok": False, "error": "finrez_scope_unavailable"})
+                return
+            now_ms = int(time.time() * 1000)
+            range_args = {}
+            if custom:
+                range_args = {"date_from": params["date_from"][0], "date_to": params["date_to"][0]}
+                try:
+                    custom_period_bounds_ms(now_ms=now_ms, **range_args)
+                except ValueError:
+                    self._json_response(400, {"ok": False, "error": "finrez_range_invalid"})
+                    return
+            try:
+                snapshot = load_paper_source_snapshot(
+                    self.server.diary_source_db_path,
+                    include_wedge_evidence=params["owner"][0] == "ROBOT",
+                )
+                projection = project_paper_ticker_pnl(
+                    snapshot, account_id="paper", owner=params["owner"][0],
+                    period=params["period"][0], now_ms=now_ms, **range_args,
+                )
+                projection = attach_verified_entry_notional_returns(snapshot, projection)
+                projection = attach_verified_episode_patterns(
+                    snapshot, projection,
+                    d2_path=getattr(self.server, "diary_setup_store_path", None),
+                )
+                projection = attach_verified_wedge_signals(snapshot, projection)
+                projection = attach_verified_robot_pattern_signals(snapshot, projection)
+            except (StatisticsScopeError, ValueError):
+                self._json_response(503, {"ok": False, "error": "finrez_evidence_unavailable"})
+                return
+            except Exception:
+                LOGGER.exception("Ticker Finrez projection unavailable")
+                self._json_response(503, {"ok": False, "error": "finrez_evidence_unavailable"})
+                return
+            self._json_response(200, {"ok": True, **projection})
+            return
+
+        if parsed.path in {"/api/diary/episode-facts", "/api/diary/episode-candles"}:
+            market_context = parsed.path == "/api/diary/episode-candles"
+            # Exactly one selected closed PAPER episode. Read-only evidence
+            # from the same source snapshot as the Finrez episode index;
+            # never dispatch to Scanner/Robot or query a private exchange API.
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (set(params) != {"account_id", "owner", "trade_episode_id", "source_revision"}
+                    or any(len(v) != 1 for v in params.values())
+                    or params["owner"][0] not in {"ROBOT", "MANUAL"}):
+                self._json_response(400, {"ok": False, "error": "episode_facts_scope_required"})
+                return
+            if params["account_id"][0] != "paper":
+                self._json_response(404, {"ok": False, "error": "episode_facts_scope_unavailable"})
+                return
+            episode_id, revision = params["trade_episode_id"][0], params["source_revision"][0]
+            if (len(episode_id) != 27 or not episode_id.startswith("te_")
+                    or any(char not in "0123456789abcdef" for char in episode_id[3:])
+                    or not 1 <= len(revision) <= 20 or not revision.isascii()
+                    or not revision.isdecimal() or revision[0] == "0"):
+                self._json_response(400, {"ok": False, "error": "episode_facts_identity_invalid"})
+                return
+            try:
+                snapshot = (load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=False,
+                ) if market_context else load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=True,
+                    include_optional_campaign_evidence=params["owner"][0] == "ROBOT",
+                ))
+                project_episode = (project_paper_closed_episode_market_locator if market_context
+                                   else project_paper_closed_episode_facts)
+                projection = project_episode(
+                    snapshot, account_id="paper", owner=params["owner"][0],
+                    trade_episode_id=episode_id, source_revision=int(revision),
+                    now_ms=int(time.time() * 1000),
+                )
+                if market_context:
+                    from retrospective_signal_bars import (
+                        RetrospectiveBarsError, fetch_closed_episode_market_window,
+                    )
+                    try:
+                        market = fetch_closed_episode_market_window(
+                            symbol=projection["symbol"],
+                            opened_at_ms=projection["opened_at_ms"],
+                            closed_at_ms=projection["closed_at_ms"],
+                            now_ms=int(time.time() * 1000),
+                        )
+                    except RetrospectiveBarsError:
+                        self._json_response(503, {"ok": False, "error": "episode_market_history_unavailable"})
+                        return
+                    self._json_response(200, {
+                        "ok": True, "schema": "BYBITSCANNER_CLOSED_EPISODE_MARKET_V1",
+                        "account_id": projection["account_id"], "owner": projection["owner"],
+                        "trade_episode_id": projection["trade_episode_id"],
+                        "source_revision": projection["source_revision"],
+                        "symbol": projection["symbol"], "side": projection["side"],
+                        "opened_at_ms": projection["opened_at_ms"],
+                        "closed_at_ms": projection["closed_at_ms"], **market,
+                    })
+                    return
+                campaign_context = project_selected_campaign_context(snapshot, projection)
+                if campaign_context is not None:
+                    projection["campaign_context"] = campaign_context
+                # The optional D2 setup/decision database is independent from
+                # PAPER. It is read only by exact episode ID, never initialized.
+                # Its lack of a link is explicitly NOT proof of a Robot signal.
+                d2_context = project_episode_d2_context_read_only(
+                    getattr(self.server, "diary_setup_store_path", None),
+                    trade_episode_id=episode_id, account_id="paper",
+                    symbol=projection["symbol"], side=projection["side"],
+                    opening_controller=projection["execution_allocations"][0]["controller"],
+                )
+                projection["setup_context"] = attach_verified_original_geometry(
+                    d2_context, symbol=projection["symbol"],
+                    opened_at_ms=projection["opened_at_ms"],
+                )
+                candidate_geometry = project_exact_candidate_archive_geometry(
+                    snapshot, projection, d2_context,
+                )
+                if candidate_geometry is not None:
+                    projection["candidate_geometry"] = candidate_geometry
+                else:
+                    mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+                    if mirror_geometry is not None:
+                        projection["mirror_original_geometry"] = mirror_geometry
+                    box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
+                    if box_geometry is not None:
+                        projection["box_plan_geometry"] = box_geometry
+                from terminal.diary.episode_context import project_wedge_revision_history
+                revisions = project_wedge_revision_history(self.server.diary_source_db_path, projection)
+                if revisions is not None:
+                    projection["geometry_revisions"] = revisions
+            except EpisodeFactsSourceChanged:
+                self._json_response(409, {"ok": False, "error": "episode_facts_source_changed"})
+                return
+            except EpisodeFactsNotFound:
+                self._json_response(404, {"ok": False, "error": "episode_not_in_scope"})
+                return
+            except (StatisticsScopeError, ValueError):
+                self._json_response(503, {"ok": False, "error": "episode_facts_evidence_unavailable"})
+                return
+            except Exception:
+                LOGGER.exception("Closed episode facts projection unavailable")
+                self._json_response(503, {"ok": False, "error": "episode_facts_evidence_unavailable"})
+                return
+            self._json_response(200, {"ok": True, **projection})
+            return
+
+        if parsed.path == "/api/diary/campaign-lineage":
+            # Proven, read-only Robot campaign genealogy only. Does not
+            # claim to provide historical decisions, geometry or candles.
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (set(params) != {"account_id", "owner", "trade_episode_id", "source_revision"}
+                    or any(len(v) != 1 for v in params.values())
+                    or params["owner"][0] not in {"ROBOT", "MANUAL"}):
+                self._json_response(400, {"ok": False, "error": "campaign_lineage_scope_required"})
+                return
+            if params["account_id"][0] != "paper" or params["owner"][0] != "ROBOT":
+                self._json_response(404, {"ok": False, "error": "campaign_lineage_scope_unavailable"})
+                return
+            episode_id, revision = params["trade_episode_id"][0], params["source_revision"][0]
+            if (len(episode_id) != 27 or not episode_id.startswith("te_")
+                    or any(char not in "0123456789abcdef" for char in episode_id[3:])
+                    or not 1 <= len(revision) <= 20 or not revision.isascii()
+                    or not revision.isdecimal() or revision[0] == "0"):
+                self._json_response(400, {"ok": False, "error": "campaign_lineage_identity_invalid"})
+                return
+            try:
+                snapshot = load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_campaign_evidence=True,
+                    include_wedge_evidence=True,
+                )
+                projection = project_selected_paper_campaign(
+                    snapshot, account_id="paper", owner="ROBOT",
+                    trade_episode_id=episode_id, source_revision=int(revision),
+                )
+            except CampaignLineageUnproven:
+                # Missing entry ownership / historical reentry is not a
+                # fabricated empty campaign or a plausible ticker-based join.
+                self._json_response(409, {"ok": False, "error": "campaign_lineage_unproven"})
+                return
+            except (StatisticsScopeError, ValueError):
+                self._json_response(503, {"ok": False, "error": "campaign_lineage_source_unavailable"})
+                return
+            except Exception:
+                LOGGER.exception("Verified campaign lineage unavailable")
+                self._json_response(503, {"ok": False, "error": "campaign_lineage_source_unavailable"})
+                return
+            self._json_response(200, {"ok": True, **projection})
+            return
+
+        if parsed.path == "/api/diary/wedge-lineage":
+            # Exact-ID, read-only Robot Wedge episode proof. Same source
+            # transaction provides fills, origins, candidate state and orders.
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (set(params) != {"account_id", "owner", "trade_episode_id", "source_revision"}
+                    or any(len(v) != 1 for v in params.values())
+                    or params["owner"][0] not in {"ROBOT", "MANUAL"}):
+                self._json_response(400, {"ok": False, "error": "wedge_lineage_scope_required"})
+                return
+            if params["account_id"][0] != "paper" or params["owner"][0] != "ROBOT":
+                self._json_response(404, {"ok": False, "error": "wedge_lineage_scope_unavailable"})
+                return
+            episode_id, revision = params["trade_episode_id"][0], params["source_revision"][0]
+            if (len(episode_id) != 27 or not episode_id.startswith("te_")
+                    or any(char not in "0123456789abcdef" for char in episode_id[3:])
+                    or not 1 <= len(revision) <= 20 or not revision.isascii()
+                    or not revision.isdecimal() or revision[0] == "0"):
+                self._json_response(400, {"ok": False, "error": "wedge_lineage_identity_invalid"})
+                return
+            try:
+                snapshot = load_paper_source_snapshot(
+                    self.server.diary_source_db_path, include_wedge_evidence=True,
+                )
+                projection = project_selected_paper_wedge(
+                    snapshot, account_id="paper", owner="ROBOT",
+                    trade_episode_id=episode_id, source_revision=int(revision),
+                )
+            except WedgeLineageUnproven:
+                # Includes changed source revision, absent ownership and
+                # ambiguous lineage. Never guess from symbol or timestamps.
+                self._json_response(409, {"ok": False, "error": "wedge_lineage_unproven"})
+                return
+            except (StatisticsScopeError, ValueError):
+                self._json_response(503, {"ok": False, "error": "wedge_lineage_source_unavailable"})
+                return
+            except Exception:
+                LOGGER.exception("Verified Wedge lineage unavailable")
+                self._json_response(503, {"ok": False, "error": "wedge_lineage_source_unavailable"})
+                return
+            self._json_response(200, {"ok": True, **projection})
+            return
+
         if parsed.path == "/api/diary/scoped-statistics":
             # This endpoint never creates or fills the archive; the separate
             # read-only source reporter owns materialization after owner approval.
@@ -3353,6 +3726,122 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             self._json_response(200, {"ok": True, **projection})
             return
 
+        if parsed.path == "/api/workspace/owner-training-examples":
+            # Read-only, pattern-filtered OWNER charts. Never trading source.
+            from owner_signal_proposal import (
+                OwnerSignalProposalError, list_owner_chart_training_examples,
+            )
+            params = parse_qs(parsed.query)
+            patterns = params.get("pattern", [])
+            if set(params) != {"pattern"} or len(patterns) != 1:
+                self._json_response(400, {"ok": False, "error": "owner_pattern_required"})
+                return
+            try:
+                examples = list_owner_chart_training_examples(patterns[0])
+            except OwnerSignalProposalError as exc:
+                self._json_response(400, {"ok": False, "error": str(exc)})
+                return
+            except (OSError, ValueError):
+                self._json_response(503, {"ok": False, "error": "owner_examples_unavailable"})
+                return
+            self._json_response(200, {
+                "ok": True, "category": "OWNER_CHART_UNVERIFIED",
+                "pattern": patterns[0], "examples": examples,
+                "training_authorized": False,
+            })
+            return
+
+        if parsed.path == "/api/workspace/signal-geometry/candles":
+            # Opt-in trade chart, separate from immutable source geometry and
+            # PAPER execution evidence. Owner-authenticated, public closed OHLC.
+            import re
+            from signal_archive import load_frozen_signal_geometry
+            from geometry_feedback_store import source_revision
+            from retrospective_signal_bars import (
+                RetrospectiveBarsError, extension_digest, fetch_closed_trade_timeframe,
+            )
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (set(params) != {"signal_id", "interval", "after_ms"}
+                    or any(len(v) != 1 for v in params.values())
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", params["signal_id"][0])
+                    or params["interval"][0] not in {"1", "5", "15", "60", "240", "D"}
+                    or not re.fullmatch(r"[0-9]{1,16}", params["after_ms"][0])):
+                self._json_response(400, {"ok": False, "error": "invalid_trade_candle_request"})
+                return
+            snapshot = load_frozen_signal_geometry(params["signal_id"][0])
+            if snapshot is None:
+                self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
+                return
+            try:
+                as_of_ms, bars = fetch_closed_trade_timeframe(
+                    snapshot, interval=params["interval"][0],
+                    after_ms=int(params["after_ms"][0]),
+                )
+            except RetrospectiveBarsError as exc:
+                error = str(exc)
+                status = 503 if error in {
+                    "retrospective_history_unavailable", "retrospective_history_incomplete",
+                    "retrospective_history_invalid",
+                } else 409
+                self._json_response(status, {"ok": False, "error": error})
+                return
+            self._json_response(200, {
+                "ok": True, "signal_id": params["signal_id"][0],
+                "source_revision": source_revision(snapshot),
+                "interval": params["interval"][0], "as_of_ms": as_of_ms,
+                "bars_sha256": extension_digest(bars), "bars": bars,
+            })
+            return
+
+        if parsed.path == "/api/workspace/signal-geometry/preceding":
+            # Owner-authenticated public historical OHLC; the source archive
+            # stays immutable. Bind the request and response to its revision.
+            import re
+            from signal_archive import load_frozen_signal_geometry
+            from geometry_feedback_store import source_revision
+            from retrospective_signal_bars import (
+                RetrospectiveBarsError, extension_digest, fetch_closed_prefix,
+            )
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if (not {"signal_id", "source_revision"}.issubset(params)
+                    or set(params) - {"signal_id", "source_revision", "before_ms", "from_ms"}
+                    or {"before_ms", "from_ms"}.issubset(params)
+                    or any(len(v) != 1 for v in params.values())
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", params["signal_id"][0])
+                    or not re.fullmatch(r"[a-f0-9]{64}", params["source_revision"][0])
+                    or any(not re.fullmatch(r"[0-9]{1,16}", params[name][0])
+                           for name in ("before_ms", "from_ms") if name in params)):
+                self._json_response(400, {"ok": False, "error": "invalid_preceding_request"})
+                return
+            signal_id = params["signal_id"][0]
+            snapshot = load_frozen_signal_geometry(signal_id)
+            if snapshot is None:
+                self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
+                return
+            revision = source_revision(snapshot)
+            if revision != params["source_revision"][0]:
+                self._json_response(409, {"ok": False, "error": "source_snapshot_revision_conflict"})
+                return
+            try:
+                from_ms, bars = fetch_closed_prefix(
+                    snapshot, **({"from_ms": int(params["from_ms"][0])} if "from_ms" in params
+                                 else {"before_ms": int(params["before_ms"][0]) if "before_ms" in params else None}),
+                )
+            except RetrospectiveBarsError as exc:
+                error = str(exc)
+                status = 503 if error in {
+                    "retrospective_history_unavailable", "retrospective_history_incomplete",
+                    "retrospective_history_invalid",
+                } else 409
+                self._json_response(status, {"ok": False, "error": error})
+                return
+            self._json_response(200, {
+                "ok": True, "signal_id": signal_id, "source_revision": revision,
+                "symbol": snapshot["symbol"], "timeframe": str(snapshot["timeframe"]),
+                "from_ms": from_ms, "bars_sha256": extension_digest(bars), "bars": bars,
+            })
+            return
+
         if parsed.path == "/api/workspace/signal-geometry/continuation":
             # Explicit owner-initiated historical extension; archival source
             # stays immutable, only fully closed Bybit candles are returned.
@@ -3361,16 +3850,23 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             from retrospective_signal_bars import (
                 RetrospectiveBarsError, extension_digest, fetch_closed_extension,
             )
-            ids = parse_qs(parsed.query).get("signal_id", [])
-            if len(ids) != 1 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", ids[0]):
-                self._json_response(400, {"ok": False, "error": "signal_id_required"})
+            params = parse_qs(parsed.query)
+            ids = params.get("signal_id", [])
+            after = params.get("after_ms", [])
+            if (set(params) - {"signal_id", "after_ms"} or len(ids) != 1
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", ids[0])
+                    or len(after) > 1
+                    or (after and not re.fullmatch(r"[0-9]{1,16}", after[0]))):
+                self._json_response(400, {"ok": False, "error": "invalid_continuation_request"})
                 return
             snapshot = load_frozen_signal_geometry(ids[0])
             if snapshot is None:
                 self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
                 return
             try:
-                as_of_ms, extra = fetch_closed_extension(snapshot)
+                as_of_ms, extra = fetch_closed_extension(
+                    snapshot, after_ms=int(after[0]) if after else None,
+                )
             except RetrospectiveBarsError as exc:
                 self._json_response(409 if str(exc) != "retrospective_history_unavailable" else 503,
                                     {"ok": False, "error": str(exc)})
@@ -3407,13 +3903,41 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 LOGGER.exception("Geometry feedback lookup failed")
                 self._json_response(503, {"ok": False, "error": "geometry_review_unavailable"})
                 return
-            self._json_response(200, {
+            meta = load_original_signal([ids[0]]) or {}
+            digest = source_revision(snapshot)
+            response = {
                 "ok": True, "snapshot": snapshot,
-                "original_pattern": (load_original_signal([ids[0]]) or {}).get("pattern"),
-                "snapshot_revision": source_revision(snapshot),
+                "original_pattern": meta.get("pattern"),
+                "snapshot_revision": digest,
                 "bars_sha256": bars_digest(snapshot),
                 "latest_review": review,
-            })
+            }
+            # Source labels are read-only; never substitute them for the
+            # original pattern used in review identity or Wedge lineage.
+            if "mirror_origin" in snapshot or ids[0].startswith(("mirror-origin:", "mirror-first:")):
+                from telegram_labels import mirror_origin_label, mirror_role_label
+
+                origin = snapshot.get("mirror_origin") or {}
+                response["mirror_origin_label"] = mirror_origin_label(
+                    origin.get("source"), origin.get("pattern"),
+                )
+                response["mirror_role_label"] = mirror_role_label(
+                    origin.get("source"), retest_confirmed=origin.get("retest_confirmed") is True,
+                ) or None
+            side = {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}.get(meta.get("pattern"))
+            path = getattr(self.server, "diary_source_db_path", None)
+            if (path is not None and side is not None
+                    and meta.get("candidate_id") == ids[0]
+                    and meta.get("geometry_sha256") == digest
+                    and meta.get("symbol") == snapshot.get("symbol")):
+                from terminal.diary.episode_context import project_source_wedge_revisions
+                revisions = project_source_wedge_revisions(
+                    path, {"signal_id": ids[0], "sha256": digest, "snapshot": snapshot},
+                    symbol=snapshot["symbol"], side=side, through_ms=int(time.time()*1000),
+                )
+                if revisions is not None:
+                    response["geometry_revisions"] = revisions
+            self._json_response(200, response)
             return
 
         if parsed.path == "/api/workspace/account":
@@ -3867,8 +4391,189 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         except Exception:
             LOGGER.warning("Robot candle cache warm-up failed", exc_info=True)
 
+    def _prepare_simulator_facts(self, episode_id: str, owner: str, revision: int) -> dict:
+        from terminal.diary.simulator_launch_relay import RelayUnavailable
+        try:
+            return self._project_simulator_facts(episode_id, owner, revision)
+        except (EpisodeFactsSourceChanged, EpisodeFactsNotFound):
+            raise
+        except Exception:
+            LOGGER.exception("Paired episode facts unavailable")
+            raise RelayUnavailable("episode_facts_evidence_unavailable") from None
+
+    def _project_simulator_facts(self, episode_id: str, owner: str, revision: int) -> dict:
+        # Freeze exact verified evidence at owner request time, not device poll time.
+        snapshot = load_paper_source_snapshot(
+            self.server.diary_source_db_path, include_wedge_evidence=True,
+            include_optional_campaign_evidence=owner == "ROBOT",
+        )
+        projection = project_paper_closed_episode_facts(
+            snapshot, account_id="paper", owner=owner,
+            trade_episode_id=episode_id, source_revision=revision,
+            now_ms=int(time.time() * 1000),
+        )
+        campaign_context = project_selected_campaign_context(snapshot, projection)
+        if campaign_context is not None:
+            projection["campaign_context"] = campaign_context
+        # The paired device receives the same exact-ID, read-only D2
+        # and immutable archived signal geometry as the owner export.
+        # No fallback ticker/time correlation or geometry refitting.
+        d2_context = project_episode_d2_context_read_only(
+            getattr(self.server, "diary_setup_store_path", None),
+            trade_episode_id=episode_id, account_id="paper",
+            symbol=projection["symbol"], side=projection["side"],
+            opening_controller=projection["execution_allocations"][0]["controller"],
+        )
+        projection["setup_context"] = attach_verified_original_geometry(
+            d2_context, symbol=projection["symbol"],
+            opened_at_ms=projection["opened_at_ms"],
+        )
+        candidate_geometry = project_exact_candidate_archive_geometry(
+            snapshot, projection, d2_context,
+        )
+        if candidate_geometry is not None:
+            projection["candidate_geometry"] = candidate_geometry
+        else:
+            mirror_geometry = project_exact_mirror_original_geometry(snapshot, projection, d2_context)
+            if mirror_geometry is not None:
+                projection["mirror_original_geometry"] = mirror_geometry
+            box_geometry = project_exact_box_plan_geometry(snapshot, projection, d2_context)
+            if box_geometry is not None:
+                projection["box_plan_geometry"] = box_geometry
+        from terminal.diary.episode_context import project_wedge_revision_history
+        revisions = project_wedge_revision_history(self.server.diary_source_db_path, projection)
+        if revisions is not None:
+            projection["geometry_revisions"] = revisions
+        return {"ok": True, **projection}
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path in {
+            "/api/diary/simulator-bridge/request",
+            "/api/diary/simulator-bridge/status",
+            "/api/diary/simulator-bridge/pair",
+            "/api/diary/simulator-bridge/pair-code",
+            "/api/diary/simulator-bridge/pair-claim",
+            "/api/diary/simulator-bridge/ack",
+        }:
+            # Owner-facing routes rely on existing Nginx owner authentication
+            # AND pinned same-origin browser checks. Device ACK has its own
+            # independent token and never receives PAPER or operator authority.
+            from terminal.diary.simulator_launch_relay import (
+                RelayForbidden, RelayInvalid, RelayUnavailable,
+            )
+            relay = getattr(self.server, "simulator_launch_relay", None)
+            if relay is None:
+                self._json_response(503, {"ok": False, "error": "simulator_bridge_disabled"})
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= size <= 320:
+                    raise RelayInvalid("invalid_simulator_bridge_payload_size")
+                if path.endswith("/request"):
+                    payload = self._payload(
+                        {"episode_id"}, frozenset({"owner", "source_revision"}),
+                    )
+                    result = relay.enqueue(
+                        payload["episode_id"],
+                        owner=payload.get("owner"),
+                        source_revision=payload.get("source_revision"),
+                        prepare_facts=self._prepare_simulator_facts,
+                        request_origin=self.headers.get("Origin", ""),
+                        fetch_site=self.headers.get("Sec-Fetch-Site", ""),
+                    )
+                elif path.endswith("/status"):
+                    payload = self._payload({"request_id"})
+                    result = relay.status(
+                        payload["request_id"],
+                        request_origin=self.headers.get("Origin", ""),
+                        fetch_site=self.headers.get("Sec-Fetch-Site", ""),
+                    )
+                elif path.endswith("/pair"):
+                    # Legacy owner-authenticated flow; do not use in new UI.
+                    payload = self._payload({"device_id"})
+                    result = relay.pairing_credentials(
+                        device_id=payload["device_id"],
+                        request_origin=self.headers.get("Origin", ""),
+                        fetch_site=self.headers.get("Sec-Fetch-Site", ""),
+                    )
+                elif path.endswith("/pair-code"):
+                    # Owner-authenticated by the existing /api/ Nginx gate.
+                    payload = self._payload({"device_id"})
+                    result = relay.issue_pair_code(
+                        device_id=payload["device_id"],
+                        request_origin=self.headers.get("Origin", ""),
+                        fetch_site=self.headers.get("Sec-Fetch-Site", ""),
+                    )
+                elif path.endswith("/pair-claim"):
+                    # Only exact no-cookie Nginx route; code grants no PAPER
+                    # reads or commands and expires in 90 seconds.
+                    if (self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site")
+                            or self.headers.get("X-BybitScanner-Local-Pair-Claim") != "v1"
+                            or self.headers.get("Content-Type") != "application/json"):
+                        raise RelayForbidden("untrusted_local_pair_claim")
+                    payload = self._payload({"device_id", "code"})
+                    result = relay.claim_pair_code(
+                        device_id=payload["device_id"], code=payload["code"],
+                        origin=self.headers.get("Origin", ""),
+                        fetch_site=self.headers.get("Sec-Fetch-Site", ""),
+                    )
+                else:
+                    payload = self._payload({"device_id", "request_id", "launched"})
+                    result = relay.acknowledge(
+                        device=payload["device_id"],
+                        token=self.headers.get("X-BybitScanner-Simulator-Device-Token", ""),
+                        request_id=payload["request_id"], launched=payload["launched"],
+                    )
+            except EpisodeFactsSourceChanged:
+                self._json_response(409, {"ok": False, "error": "episode_facts_source_changed"})
+                return
+            except EpisodeFactsNotFound:
+                self._json_response(404, {"ok": False, "error": "episode_not_in_scope"})
+                return
+            except RelayForbidden:
+                self._json_response(403, {"ok": False, "error": "simulator_bridge_unauthorized"})
+                return
+            except RelayUnavailable as exc:
+                self._json_response(503, {"ok": False, "error": str(exc)})
+                return
+            except (RelayInvalid, ValueError, TypeError, KeyError,
+                    json.JSONDecodeError):
+                self._json_response(400, {"ok": False, "error": "invalid_simulator_bridge_request"})
+                return
+            self._json_response(200, {"ok": True, **result})
+            return
+
+        if path == "/api/workspace/owner-unscanned-signal":
+            # Standalone, untrusted owner chart evidence in the existing
+            # append-only proposal archive. No Scanner or Robot admission.
+            from owner_signal_proposal import (
+                MAX_REQUEST_BYTES, OwnerSignalProposalError,
+                OwnerSignalProposalConflict, record_owner_chart_proposal,
+            )
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if size <= 0 or size > MAX_REQUEST_BYTES:
+                    raise OwnerSignalProposalError("invalid_owner_chart_size")
+                payload = self._payload({
+                    "schema_version", "source_kind", "symbol", "timeframe",
+                    "pattern", "bars", "proposed_boundaries", "idempotency_key",
+                }, frozenset({"note", "direction", "formation_movement", "wedge_subtype"}))
+                proposal = record_owner_chart_proposal(payload)
+            except OwnerSignalProposalConflict as exc:
+                self._json_response(409, {"ok": False, "error": str(exc)})
+                return
+            except (OwnerSignalProposalError, ValueError, TypeError,
+                    json.JSONDecodeError) as exc:
+                self._json_response(400, {"ok": False, "error": str(exc)})
+                return
+            except Exception:
+                LOGGER.exception("Owner unscanned signal archival failed")
+                self._json_response(503, {"ok": False, "error": "owner_chart_unavailable"})
+                return
+            self._json_response(200, {"ok": True, "proposal": proposal})
+            return
+
         if path == "/api/workspace/owner-signal-proposal":
             # Browser-authenticated owner proposal only; never Robot admission,
             # candidate persistence, PAPER mutation, or strategy authority.
@@ -3885,7 +4590,8 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     "schema_version", "signal_id", "snapshot_revision",
                     "bars_sha256", "pattern", "proposed_boundaries",
                     "idempotency_key",
-                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256"}))
+                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256",
+                              "context_from_ms", "context_prefix_sha256"}))
                 source = payload.get("signal_id")
                 import re
                 if (not isinstance(source, str) or
@@ -3895,6 +4601,24 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 if snapshot is None:
                     self._json_response(404, {"ok": False, "error": "source_geometry_not_found"})
                     return
+                preceding = None
+                if "context_from_ms" in payload or "context_prefix_sha256" in payload:
+                    from geometry_feedback_store import bars_digest, source_revision
+                    from retrospective_signal_bars import RetrospectiveBarsError, fetch_closed_prefix
+                    if (payload["snapshot_revision"] != source_revision(snapshot)
+                            or payload["bars_sha256"] != bars_digest(snapshot)):
+                        raise OwnerSignalProposalConflict("source_snapshot_revision_conflict")
+                    if ("context_from_ms" not in payload or "context_prefix_sha256" not in payload
+                            or type(payload["context_from_ms"]) is not int
+                            or not isinstance(payload["context_prefix_sha256"], str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", payload["context_prefix_sha256"])):
+                        raise OwnerSignalProposalError("invalid_preceding_context")
+                    try:
+                        _, preceding = fetch_closed_prefix(
+                            snapshot, from_ms=payload["context_from_ms"],
+                        )
+                    except RetrospectiveBarsError as exc:
+                        raise OwnerSignalProposalError(str(exc)) from exc
                 extension = None
                 if "context_as_of_ms" in payload:
                     from retrospective_signal_bars import (
@@ -3907,7 +4631,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                     except RetrospectiveBarsError as exc:
                         raise OwnerSignalProposalError(str(exc)) from exc
                 proposal = record_owner_signal_proposal(
-                    payload, snapshot, review_bars=extension,
+                    payload, snapshot, review_bars=extension, preceding_bars=preceding,
                 )
             except OwnerSignalProposalConflict as exc:
                 self._json_response(409, {"ok": False, "error": str(exc)})
@@ -3935,7 +4659,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 payload = self._payload({
                     "schema_version", "signal_id", "snapshot_revision", "bars_sha256",
                     "label", "corrected_boundaries", "idempotency_key",
-                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256"}))
+                }, frozenset({"note", "context_as_of_ms", "context_bars_sha256", "corrected_pattern"}))
                 signal_id = payload.get("signal_id")
                 import re
                 if not isinstance(signal_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", signal_id):
@@ -4825,6 +5549,15 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
         return
 
 
+def wedge_remainder_catapult_paper_enabled(environ=None) -> bool:
+    """Independent default-off PAPER opt-in; existing flow gates stay required."""
+    from terminal.market_data.pattern_flow_observer import impulse_early_paper_enabled
+
+    values = os.environ if environ is None else environ
+    return (values.get("BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO") == "1"
+            and impulse_early_paper_enabled(values))
+
+
 def create_configured_paper_runtime(
     database_path: Path, *, book_provider, instrument_snapshot, instrument_provider,
     credential_store_factory=create_credential_store,
@@ -4847,6 +5580,11 @@ def create_configured_paper_runtime(
     robot_closed_candle_provider=None,
     robot_latest_geometry_index_provider=None,
     robot_tick_interval_s: float = DEFAULT_ROBOT_TICK_INTERVAL_S,
+    wedge_be_auto_paper_enabled: bool = False,
+    impulse_early_paper_enabled: bool = False,
+    impulse_fade_paper_enabled: bool = False,
+    wedge_remainder_catapult_paper_enabled: bool = False,
+    box_impulse_paper_enabled: bool = False,
 ) -> PaperRuntime:
     return PaperRuntime(
         database_path,
@@ -4879,6 +5617,11 @@ def create_configured_paper_runtime(
         robot_closed_candle_provider=robot_closed_candle_provider,
         robot_latest_geometry_index_provider=robot_latest_geometry_index_provider,
         robot_tick_interval_s=robot_tick_interval_s,
+        wedge_be_auto_paper_enabled=wedge_be_auto_paper_enabled,
+        impulse_early_paper_enabled=impulse_early_paper_enabled,
+        impulse_fade_paper_enabled=impulse_fade_paper_enabled,
+        wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled,
+        box_impulse_paper_enabled=box_impulse_paper_enabled,
     )
 
 
@@ -4957,6 +5700,39 @@ def _route_console_text_to_log_queue() -> None:
     sys.stderr = _QueuedConsoleText("console.stderr", logging.WARNING)
 
 
+def _paper_flow_hub(instruments, *, enabled: bool):
+    # Eight passive slots validated on VPS public sources (2026-12-08).
+    # Source capacity only; capture-only stays at one.
+    return MarketDataHub(
+        instruments, create_symbol_context,
+        connection_factory=create_bybit_websocket_connection,
+        flow_only_capacity=8 if enabled else 1,
+    )
+
+
+def _paper_flow_observer(hub, database_path, *, enabled: bool,
+                         wedge_capture: bool, box_capture: bool):
+    from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+    if not (enabled or wedge_capture or box_capture):
+        return None
+    observer = PatternFlowObserver(
+        hub, create_bybit_rest_session(), database_path,
+        wedge_capture_path=(database_path.with_suffix(".wedge-pre-breakout.json")
+                            if wedge_capture else None),
+        box_capture_path=(database_path.with_suffix(".box-l2-passive.json")
+                          if box_capture else None),
+        capture_only=not enabled,
+    )
+    if enabled:
+        from terminal.application.robot_portfolio import read_native_monitor_selection
+        # One fresh query-only capital snapshot per observer pass, not per
+        # lease. No unproven ETA or score is passed as near-entry evidence.
+        observer.bind_native_monitor_selection(
+            lambda candidates: read_native_monitor_selection(database_path, candidates),
+        )
+    return observer
+
+
 def main() -> None:
     _install_console_log_queue(
         os.environ.get("BYBITSCANNER_LOG_LEVEL", "INFO").upper(),
@@ -4978,11 +5754,11 @@ def main() -> None:
         instruments = InstrumentRegistry(rest_session)
         instruments.refresh()
         instrument_snapshot = instruments.get("ONGUSDT")
-        hub = MarketDataHub(
-            instruments,
-            create_symbol_context,
-            connection_factory=create_bybit_websocket_connection,
+        from terminal.market_data.pattern_flow_observer import (
+            pattern_flow_enabled, impulse_early_paper_enabled,
         )
+        robot_pattern_flow_enabled = pattern_flow_enabled()
+        hub = _paper_flow_hub(instruments, enabled=robot_pattern_flow_enabled)
         initial_market = hub.subscribe("ONGUSDT")
         hub.start()
         book_provider = LiveOrderBookProvider(
@@ -4990,6 +5766,7 @@ def main() -> None:
             rest_session=rest_session,
             hub=hub,
         )
+        # Independent opt-ins: passive source alone does NOT enable new entries.
         runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
             database_path,
             book_provider=book_provider,
@@ -5006,6 +5783,17 @@ def main() -> None:
             ),
             live_limit_build_sha=os.environ.get("BYBITSCANNER_BUILD_SHA", ""),
             deployment_identity=os.environ.get("BYBITSCANNER_DEPLOYMENT_IDENTITY", "local"),
+            # Wedge fee-aware BE is part of normal PAPER Robot position management.
+            # No separate owner env flag or VPS Manager activation action.
+            # Actual trading still requires canonical protected PAPER admission/start.
+            wedge_be_auto_paper_enabled=True,
+            impulse_early_paper_enabled=impulse_early_paper_enabled(),
+            # Dynamic fade belongs to the same explicitly opted-in Wedge release.
+            impulse_fade_paper_enabled=impulse_early_paper_enabled(),
+            wedge_remainder_catapult_paper_enabled=wedge_remainder_catapult_paper_enabled(),
+            # Separate default-OFF PAPER activation. A missing source when
+            # explicitly enabled blocks new standalone Box entries.
+            box_impulse_paper_enabled=os.environ.get("BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER") == "1",
         ))
         initial_market.add_update_listener(
             WorkspaceMarketDataManager._WORKSPACE_LISTENER, runtime.enqueue_book_update,
@@ -5026,18 +5814,64 @@ def main() -> None:
         runtime.call(lambda owned: owned.bind_robot_entry_coverage(
             robot_protection_coverage.arm_entry_coverage,
             robot_protection_coverage.release_entry_coverage,
+            box_impulse_ready=robot_protection_coverage.box_impulse_coverage_ready,
         ))
         runtime.call(lambda owned: owned.bind_autopilot_protection_health(
             make_autopilot_protection_health(robot_protection_coverage, runtime),
         ))
-        runtime.start_robot_monitor()
+        # An internal, read-only observer of EXISTING hub subscriptions only.
+        # Zero extra WebSocket subscriptions, candidates or order authority.
+        # It reads APPROVED candidate identities from SQLite mode=ro; REST
+        # certification runs off the serialized PAPER owner. The Robot's
+        # canonical pre-entry gates remain the sole trade authority.
+        # DEFAULT OFF: even passive flow evidence can DEFER a real entry.
+        # It must never alter PAPER decisions without an independent,
+        # owner-approved activation. OFF creates no session/thread/DB reads.
+        pattern_flow_observer = _paper_flow_observer(
+            hub, database_path, enabled=robot_pattern_flow_enabled,
+            wedge_capture=os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1",
+            box_capture=os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1",
+        )
+        if robot_pattern_flow_enabled:
+            # The existing PAPER gate and canonical owner binding are unchanged.
+            runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
+                pattern_flow_observer.get,
+                box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
+                box_impulse_observer=pattern_flow_observer,
+            ))
+        # One canonical Robot-start request also binds optional PRIVATE Box
+        # inspection; no extra owner RPC, capture, subscription or public API.
+        from terminal.market_data.private_box_host_evidence import PrivateBoxCapture
+        # Owner-authorized (#1253) ONE private sample. Lifecycle is the existing
+        # PAPER Robot monitor; no extra process, subscription or start command.
+        # Source changes have no effect until separately authorized installation.
+        from geometry.wedge_runtime_observer import WedgeRuntimeObserver
+        runtime.start_robot_monitor(
+            wedge_geometry_observer=WedgeRuntimeObserver(hub, database_path),
+            private_box_research_snapshot=hub.private_protected_research_snapshot,
+            private_box_capture=(PrivateBoxCapture(hub),
+                                 database_path.with_suffix(".box-l2-private.json")),
+        )
+        if pattern_flow_observer is not None:
+            pattern_flow_observer.start()
 
         server.operator_token = os.environ.get("BYBITSCANNER_OPERATOR_TOKEN", "").strip()
         server.autopilot_owner_token = os.environ.get(AUTOPILOT_OWNER_TOKEN_ENV, "").strip()
+        from terminal.diary.simulator_launch_relay import (
+            SimulatorLaunchRelay, RelayInvalid,
+        )
+        try:
+            server.simulator_launch_relay = SimulatorLaunchRelay.from_environment()
+        except RelayInvalid:
+            # An invalid optional research relay must never prevent the
+            # protected PAPER runtime from starting or force a STOP.
+            LOGGER.warning("Optional simulator launch relay disabled: configuration invalid")
+            server.simulator_launch_relay = None
         server.runtime = runtime
         server.market_data = market_data
         server.robot_protection_coverage = robot_protection_coverage
         server.runtime_intent_lock = threading.Lock()
+        server.diary_source_db_path = database_path.resolve()
         server.diary_setup_store_path = decision_store_path(database_path)
         server.diary_factor_store_path = server.diary_setup_store_path
 
@@ -5046,6 +5880,8 @@ def main() -> None:
             print("Bybit public market data streams: active workspace symbol (initial ONGUSDT)")
             server.serve_forever()
         finally:
+            if pattern_flow_observer is not None:
+                pattern_flow_observer.close()
             robot_protection_coverage.close()
             market_data.close()
             runtime.close()

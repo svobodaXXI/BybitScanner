@@ -96,6 +96,89 @@ amendment resolves the conflict.
 chooses a setup and creates intent. Risk admits or rejects exposure. Execution determines actual order and fill
 behavior. No detector owns sizing, STOP, TAKE or execution, and no strategy relabels geometric identity.
 
+
+## 1.3 Universal pattern-bound entry confluence — «Охота за импульсом» (owner 2026-11-19)
+
+**`ACCEPTED DESIGN` — ONLY PATTERNS EMIT SIGNALS.** The existing approved canonical
+pattern is the *only* trading signal and identity. A background Robot entry-quality
+observer evaluates optional auxiliary evidence for that **same** pattern and may
+eventually help choose a better entry moment; no auxiliary factor can produce a
+separate signal, strategy, candidate, Telegram signal card, order, position,
+independent entry path, or new Scanner → Robot handoff. This applies to all
+supported host patterns, including Wedge, Ikigai Box, L-shape, Mirror and
+Triangle, and future patterns after their own strategy contracts exist.
+Legacy Double Top/Bottom standalone execution remains prohibited (PR #1153).
+
+**`ACCEPTED DESIGN` — a common reusable evidence catalogue (independent
+arguments, not jointly mandatory gates):**
+
+* **Executed public-trade tape:** buy/sell aggressor pressure, acceleration,
+  signed imbalance, change in impact, and fading of opposing pressure; label
+  absorption/refill only from complete verified L2 events, not inference.
+* **Impulse fading/exhaustion:** observable slowdown or inability of opposing
+  movement to continue; this is directional context, not a guaranteed reversal.
+* **Exchange liquidations:** causal symbol/side/event/receipt evidence when
+  actually available, not a synthetic surrogate or proof of future direction.
+* **Open interest (OI):** rising/falling/flat open-contract count and its change
+  as known at decision time; OI cannot identify net LONG versus SHORT openings
+  on its own. Missing or stale values remain UNKNOWN.
+* **ADX/DMI and leading observations:** Wilder +DI, −DI and ADX on closed bars,
+  crossings +DI↔−DI, each DI↔ADX and each DI↔numerical 20; their directions,
+  same-bar/near-bar clusters, and *observed* convergence before a future cross
+  as a testable precursor. Do not use a future crossing before it occurs; DI
+  crossing numerical 20 differs from ADX itself exceeding 20.
+* **Reversal structures and candles:** Double Top/Bottom (auxiliary structures),
+  bullish/bearish engulfing, hammer, hanging man, Morning/Evening Star and
+  other **versioned, context-matched** reversal evidence. Doji is an added
+  **indecision-only** candle observation, never directional confirmation alone.
+  These observations enhance existing host entries only and never become
+  independent trading signal families or orders. The current Geometry exception
+  implements only bullish engulfing, Morning Star and smooth arc for a Falling
+  Wedge lower-edge case; the full initial catalog remains unresolved under
+  CR-TRADING-INTELLIGENCE-001. Reuse existing recognition before extending the
+  catalog; one underlying OHLC event has one PRICE_REVERSAL evidence group.
+
+**`ACCEPTED DESIGN` — pattern first, entry second.** Keep frozen host
+`candidate_id`, symbol, direction, geometry/realization-side breakout
+boundary or level, state revision, time, original risk, STOP/TAKE and execution
+ownership. For «Охота за импульсом», inspect these background factors **after
+price exits the relevant approved pattern boundary in its realization
+direction**, using each host family's authoritative breakout/entry lifecycle.
+A generic Wedge boundary or retest rule must not be imposed on Box/Mirror/
+L-shape/Triangle. Before any earlier entry becomes executable, separate
+versioned entry-timing rules must preserve canonical Admission, risk, protected
+entry, STOP/TAKE, fee-aware economics, no duplicate orders and current
+trade/runtime authority. Factors do not bypass any of these gates.
+
+**`ACCEPTED DESIGN` — each factor is an optional vote, not an automatic
+trigger or hard veto.** Attach each observation to the exact host candidate
+with direction (supports / contradicts / neutral / UNKNOWN), original source,
+observation/receipt/availability times, version and freshness. A single
+causally available argument can strengthen the entry case; more *independent*
+supporting arguments might improve entry quality, **but a greater count is
+not proof of higher win rate or lower STOP frequency**. Correlated events
+(same market move represented as trades, a candle and DI crossing, or repeated
+higher-TF aggregates) must not be counted as independent confirmations.
+Contradictory evidence remains visible. Do not invent factor weights, cutoffs,
+minimum votes, mandatory presence, cross lookahead or an entry score that is
+presented as a calibrated probability.
+
+**`HYPOTHESIS / NEEDS VALIDATION`:** Evaluate matched, already-approved host
+candidates and frozen boundaries under the current entry baseline versus
+candidate early post-breakout entry. Measure entry timing, misses, false
+starts, STOP rate, MFE/MAE and **after-cost** PnL/drawdown by pattern/side/
+timeframe, including ablation of each factor and its incremental value
+beyond correlated companions. Use only facts known at the time, independent
+holdouts and realistic execution. No factor may authorize trading merely
+because its computation or synthetic CI passes. Research-only until separate
+owner permission for any PAPER/robot deployment.
+
+**Existing source authority:** ADX/DMI owner hypotheses H-017/H-018 below,
+merged PRs #870/#871; time-causal publicTrade and OI research PRs #1025/#1116;
+auxiliary Double Top/Bottom non-executable correction PR #1153.
+These older research scopes do **not** independently authorize general
+Robot runtime use; this section states the owner's latest common design.
+
 ---
 
 # 2. CAPITAL AND POSITION MODEL
@@ -956,6 +1039,54 @@ explicit unique ID and evidence plan.
 | H-016 | Unprepared Breakout Deep Retest / "Naked" Breakout Candle | `HYPOTHESIS` | Cross-pattern breakout/retest behavior | Abrupt breakout without preceding accumulation may have a higher near-term deep-retest or failed-breakout probability than matched prepared breakouts. | Accumulation score, boundary/level metadata, breakout candle/volume/velocity, return timing, penetration, acceptance side, MAE/MFE and costs. | Matched-control event study by level/pattern/regime, then holdout, walk-forward and sensitivity analysis. | Stable economically actionable difference versus frozen matched prepared-breakout controls without hindsight-dependent definitions. | Effect disappears under controls/costs, definition is unstable/look-ahead-dependent, or no robust actionable difference remains. |
 | H-017 | Hourly Trendline / 5m Reference-Slope Trades | `HYPOTHESIS` | Converging hourly lines and 5m slope entries | Distinct bounce, breakout, continuation and target-reversal modes can add after-cost value if built without hindsight. | Frozen hourly/5m lines, pivots, break/open, wave/potential, prior, event times, costs, MFE/MAE. | Mode-specific matched controls, no-look-ahead replay, holdout and walk-forward. | Stable after-cost improvement and implementable confirmed geometry with acceptable risk. | Hindsight dependency, unstable line rules, no incremental post-cost result. |
 | H-018 | Experimental-Robot DMI Crossings and 4h Impulse Context | `HYPOTHESIS` | Experimental trendline strategy (second local PAPER Robot) | Standard ADX/DMI crossings and 4h context may improve selection of experimental 5m signals; raw OHLC precursors and shared use across other robots are deferred research. | Time-causal 5m/1h/4h OHLC, Wilder DI/ADX, cross events, lead times, top-tail impulse labels, costs, setup identity. | Matched DMI-only/no-4h controls, crossover ablations, raw-input feature study, holdout/walk-forward. | Stable out-of-sample lead and incremental after-cost signal value without harmful missed opportunities. | Lag-only explanation, poor precision, leakage, nonrobust features or no improvement. |
+
+
+## 12.1 Research knowledge retention and reuse — owner 2026-12-01
+
+[Owner decision and initial evidence index](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7307187419):
+retain negative, inconclusive and positive findings from every research direction. A failed promotion gate
+rejects the tested variant under its documented conditions, not every possible use of its component features.
+
+Use existing owning issues/PRs and `DOCUMENTS/research/` for evidence and reusable artifacts. This registry links
+to those records rather than duplicating reports or introducing another database or execution engine.
+Record the exact hypothesis/rule version, source data and availability, experiment/code/config identity,
+population and period, causal decision clock, baseline/holdout, measured results and actual or missing cost
+assumptions, limitations, and potential reuse. Distinguish `NOT_SUPPORTED_IN_TESTED_CONDITIONS`,
+`INSUFFICIENT_EVIDENCE` and supported findings; these are research-result descriptors, not production permissions.
+Keep compact reproducible artifacts and verified dataset locations/checksums when available. Do not claim that
+unverified local archives are retained, commit bulky raw feeds to Git, or publish private account data/secrets.
+Preserve original findings when testing a different version or application.
+
+Before a new investigation, consult relevant earlier findings. Reuse causal feature definitions, validated data
+processing and appropriate evidence for new combinations, risk controls, entry or exit mechanisms, but do not
+promote an unsuccessful feature as a trading rule without fresh applicable validation. Reused data is not an
+untouched holdout. Repeat a parked experiment only for a materially new question, independent evidence or a
+changed mechanism; never retune a failed holdout and present it as independent proof.
+
+Initial pointers (full methods and limits in owning records):
+
+- Liquidation decay/counterflow: [minute experiment](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7305607472),
+  [frozen 10-second holdout](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7306617384).
+  No incremental net edge demonstrated; park the tested variants, retain data and protocol.
+- Forced-flow price-impact collapse / L2 replenishment: [exploratory event](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7306944522)
+  and [L2 inspection](https://github.com/svobodaXXI/BybitScanner/pull/321#issuecomment-7307156680).
+  Insufficient independent evidence; possible future absorption context, not proof of participant intent.
+- [Box early exit](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7303245681):
+  tested aggregate exit result worsened; possible different use in pending-entry management remains unproven.
+- [Turnover decay](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304797418),
+  [relative strength](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304933503),
+  [hourly concentration](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305161259):
+  no reproducible incremental benefit demonstrated in tested cohorts.
+- H-018: [cascade result](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305680294)
+  and [causal calculation reuse](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305773935);
+  distinguish reusable computational correctness evidence from unproven trading edge.
+- [Risk research and integration proposals](https://github.com/svobodaXXI/BybitScanner/issues/1306#issuecomment-7303697019):
+  retain negative results alongside prospective changes.
+
+Owning tracks maintain their records; the shared index stays compact. No automatic reactivation, additional
+research gate, runtime authority, release, LIVE or reward follows from retention. Preserve existing approval
+and safety requirements and continue current delivery priorities.
+
 
 ---
 

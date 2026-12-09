@@ -85,6 +85,9 @@ class RobotAutoAdmissionFacts:
     # The concrete parent identity is revalidated by the canonical admission
     # boundary and by the Robot monitor before any Box order can exist.
     linked_mirror_parent_candidate_id: str | None = None
+    # Audit only: a classified refusal of the existing reentry proposal.
+    # Old decisions and other outcomes keep their original facts encoding.
+    reentry_blocker: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +153,23 @@ def evaluate_auto_admission(
     portfolio = facts.portfolio_facts
     if not portfolio or portfolio.get("available") is not True:
         return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+    if facts.autopilot_mode == "PAPER_AUTO":
+        # Owner 04.12: the 19 RO ceiling measures executed positions only.
+        # Pending orders and ideas continue to prove ownership/commitments.
+        # The atomic fill gate, not this staging decision, enforces new exposure.
+        from terminal.application.robot_portfolio import CAP_RO, RO_USDT
+        value = portfolio.get("open_exposure_usdt")
+        if not isinstance(value, str):
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+        try:
+            exposure = Decimal(value)
+        except (ValueError, ArithmeticError):
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+        if not exposure.is_finite() or exposure < 0:
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_DATA_UNAVAILABLE)
+        if exposure > CAP_RO * RO_USDT:
+            return RobotAutoAdmissionResult(OUTCOME_WAIT, REASON_PORTFOLIO_AGGREGATE_CAP)
+        return RobotAutoAdmissionResult(OUTCOME_ALLOW, REASON_ELIGIBLE)
     occupied = portfolio.get("occupied_ro")
     new_reserve = portfolio.get("new_reserve_ro", 1)
     if (type(occupied) is not int or occupied < 0
@@ -268,6 +288,9 @@ def record_auto_decision(
         )
     )
     decision_id = "auto-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    audit_facts = asdict(facts)
+    if facts.reentry_blocker is None:
+        audit_facts.pop("reentry_blocker")
     record = RobotAutoDecisionRecord(
         decision_id=decision_id,
         trading_account_id=trading_account_id,
@@ -283,6 +306,6 @@ def record_auto_decision(
         reason_code=result.reason_code,
         evaluated_at_ms=evaluated_at_ms,
         resulting_candidate_id=resulting_candidate_id,
-        facts_json=json.dumps(asdict(facts), sort_keys=True, separators=(",", ":")),
+        facts_json=json.dumps(audit_facts, sort_keys=True, separators=(",", ":")),
     )
     return store.append_robot_auto_decision(record)

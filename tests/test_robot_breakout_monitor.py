@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import robot_l_shape
 import robot_protection
@@ -35,7 +35,7 @@ from terminal.domain.models import (
     TradingAccountId,
 )
 from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
-from terminal.persistence.sqlite_store import PositionProjectionUpdate, SQLiteStore
+from terminal.persistence.sqlite_store import ConcurrentUpdate, PositionProjectionUpdate, SQLiteStore
 from tests.test_box_plan_persistence import snapshot as box_snapshot
 
 
@@ -291,10 +291,17 @@ class _FakeActionExecutor:
 
     def full_close(self, request):
         self.protection_calls.append(("full_close", request))
-        if self.full_close_status == CommandResultStatus.COMPLETED and self.full_close_flattens:
-            self._flatten(request.symbol)
+        command_id = None
+        if self.full_close_status == CommandResultStatus.COMPLETED:
+            from terminal.application.command_identity import robot_emergency_close_identity
+            command_id = robot_emergency_close_identity(
+                request.client_action_id.value, request.symbol,
+            ).command_id.value
+            if self.full_close_flattens:
+                self._flatten(request.symbol)
         return CommandResult(
             request.client_action_id.value, self.full_close_status, "closed", "full close",
+            command_id,
         )
 
     def fill_resting_limit(self, order_id_str, symbol, side, quantity, price):
@@ -373,6 +380,63 @@ class _Clock:
 
 
 class RobotBreakoutMonitorTests(unittest.TestCase):
+    def test_market_match_does_not_fence_proven_unstarted_box(self):
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        data = box_snapshot()
+        data["identity"]["symbol"] = SYMBOL
+        source, _ = self.store.save_box_plan_only(snapshot=data, created_at_ms=3001)
+        candidate, _ = self.store.handoff_box_plan_to_robot(
+            source.candidate_id, symbol=source.symbol,
+            expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=3002,
+        )
+        runtime = PaperRuntime.__new__(PaperRuntime)
+        runtime.store = self.store
+        runtime._paper_account_id = ACCOUNT_ID
+        runtime._match_limits_only = Mock(return_value=0)
+        runtime.evaluate_robot_protection_crossing = Mock(return_value=None)
+        runtime.fence_robot_protection_continuity_loss = Mock()
+        symbol, book = Symbol(SYMBOL), _ready_book()
+
+        # Real store has a frozen handoff but no baseline or trading lineage.
+        self.assertTrue(self.store.prove_box_never_started_flat(source.candidate_id))
+        self.assertEqual(runtime._match_symbol(symbol, book, "early", None), 0)
+        runtime._match_limits_only.assert_not_called()
+        runtime.process_robot_market_event(
+            SYMBOL, book, event_id="early-event", received_at_ms=4000,
+        )
+        runtime._match_limits_only.assert_called_once_with(
+            symbol, book, "early-event", allowed_order_ids=set(),
+        )
+        runtime.fence_robot_protection_continuity_loss.assert_not_called()
+        self.assertEqual(self.store.get_robot_candidate(candidate.candidate_id), candidate)
+        self.assertEqual(self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY")
+
+        # A missing baseline must NOT be waved through if a working order
+        # exists on the symbol, even when the linked candidate looks unstarted.
+        self.store.create_paper_limit(
+            client_action_id="foreign-box-limit", request_fingerprint="foreign-box-fp",
+            order_id=OrderId("foreign-box-limit"), order_link_id="foreign-box-link",
+            trading_account_id=ACCOUNT_ID, symbol=symbol, side=OrderSide.BUY,
+            price=Decimal("94"), quantity=Decimal("2"), created_at_ms=4001,
+        )
+        runtime._match_limits_only.reset_mock()
+        self.assertEqual(runtime._match_symbol(symbol, book, "ambiguous", None), 0)
+        runtime._match_limits_only.assert_not_called()
+        runtime.fence_robot_protection_continuity_loss.assert_called_once_with(
+            SYMBOL, "box_ownership_unproven_in_match_fallback",
+        )
+        runtime.fence_robot_protection_continuity_loss.reset_mock()
+        runtime.process_robot_market_event(
+            SYMBOL, book, event_id="ambiguous-event", received_at_ms=4002,
+        )
+        runtime.fence_robot_protection_continuity_loss.assert_called_once_with(
+            SYMBOL, "box_ownership_unproven_before_limit_match",
+        )
+        runtime._match_limits_only.assert_called_once_with(
+            symbol, book, "ambiguous-event", allowed_order_ids=set(),
+        )
+
     def test_box_late_catchup_on_pristine_symbol_markets_crossed_slot_and_limits_rest(self):
         # AVNTUSDT/NEARUSDT shape: never traded on PAPER -- no projection row and
         # no executions -- is a provable FLAT base for the same catch-up path.
@@ -450,6 +514,35 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
                          (PositionSide.LONG, Decimal("2"), 1))
         proof = self.store.prove_box_owned_position(source.candidate_id)
         self.assertEqual(proof.entry_by_slot, (Decimal("2"), Decimal(0), Decimal(0), Decimal(0)))
+
+    def test_box_native_grid_does_not_depend_on_impulse_observer(self):
+        """The Box remains on its native grid; reversal timing is research-only."""
+        data = box_snapshot()
+        data["identity"]["symbol"] = SYMBOL
+        source, _ = self.store.save_box_plan_only(snapshot=data, created_at_ms=3001)
+        candidate, _ = self.store.handoff_box_plan_to_robot(
+            source.candidate_id,
+            symbol=source.symbol,
+            expected_snapshot_sha256=source.snapshot_sha256,
+            approved_at_ms=3002,
+        )
+        self.clock.value = 4000
+        self.monitor._get_market_book = lambda symbol: _ready_book("95")
+        calls = []
+
+        def unavailable_flow(record):
+            calls.append(record.candidate_id)
+            return None
+
+        self.monitor.bind_pattern_flow_observer(unavailable_flow)
+        self.assertEqual(self.monitor.tick(), (candidate.candidate_id,))
+        planned = self.store.get_robot_candidate(candidate.candidate_id)
+        self.assertIn("box_catchup", planned.robot_state["execution"])
+        self.assertEqual(self.store.load_box_order_ownership(source.candidate_id), ())
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.monitor.tick(), (candidate.candidate_id,))
+        self.assertEqual(len(self.store.load_box_order_ownership(source.candidate_id)), 4)
+        self.assertEqual(calls, [])
 
     def test_box_mixed_catchup_market_then_slot_take_cancels_untouched_entries(self):
         data = box_snapshot()
@@ -604,6 +697,843 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             ["cancelled", "cancelled", "cancelled"],
         )
 
+    def _prove_real_closed_box_stop_for_stale_take(self, *, reason="STOP"):
+        """Canonical SQLiteStore: Box entry, resolved STOP, CLOSED trade/candidate.
+
+        Preserve a stale OPEN snapshot from immediately before STOP won.
+        No production SQLite rows are modified; this fixture is isolated.
+        """
+        raw = box_snapshot()
+        raw["identity"]["symbol"] = SYMBOL
+        source, _ = self.store.save_box_plan_only(
+            snapshot=raw, created_at_ms=3001,
+        )
+        candidate, _ = self.store.handoff_box_plan_to_robot(
+            source.candidate_id, symbol=source.symbol,
+            expected_snapshot_sha256=source.snapshot_sha256,
+            approved_at_ms=3002,
+        )
+        self.clock.value = 4000
+        self.monitor._get_market_book = lambda symbol: _ready_book("95")
+        self.assertEqual(self.monitor.tick(), (candidate.candidate_id,))
+        self.assertEqual(self.monitor.tick(), (candidate.candidate_id,))
+        working = self.store.get_robot_candidate(candidate.candidate_id)
+        entry_ids = tuple(working.robot_state["execution"]["limit_order_ids"])
+        self.executor.fill_resting_limit(
+            entry_ids[0], SYMBOL, OrderSide.BUY, Decimal("2"), Decimal("94"),
+        )
+        self.assertEqual(
+            self.monitor.process_authoritative_fill(SYMBOL),
+            (candidate.candidate_id,),
+        )
+        stale_open = self.store.get_robot_candidate(candidate.candidate_id)
+        self.assertEqual(stale_open.status, "OPEN")
+        trade_id = f"robot-trade-{candidate.candidate_id}"
+        trade = self.store.get_robot_trade(trade_id)
+        self.assertIsNotNone(trade)
+
+        # The canonical STOP obligation is an independently durably latched
+        # order with a stable exact execution identity.
+        self.clock.value = 4900
+        obligation, _ = self.store.latch_paper_protection_obligation(
+            trade_id=trade_id, protection_version=1, winning_leg="STOP",
+            trigger_price=trade.stop_price, observed_exit_price=Decimal("90"),
+            observed_quantity=Decimal("2"), market_event_id=f"{SYMBOL}:50:51",
+            source_generation=1, source_sequence=50, source_update_id=51,
+            source_event_at_ms=4950, source_matching_engine_cts_ms=4949,
+            observed_bid_price=Decimal("90"), observed_ask_price=Decimal("90.1"),
+            source_received_at_ms=4960, latched_at_ms=4961,
+        )
+        self.store.reserve_box_order_identity(
+            source.candidate_id, order_id=obligation.order_id, role="EXIT", slot=0,
+        )
+        # STOP has already settled before this stale TAKE callback: complete
+        # every remaining active order owned by the exact Box source, including
+        # a resting aggregate EXIT/TAKE (not only its four ENTRY limits).
+        # A foreign active limit remains a negative case, never bypassed.
+        owned_ids = {
+            item.order_id.value for item in
+            self.store.load_box_order_ownership(source.candidate_id)
+        }
+        self.assertTrue(set(entry_ids) <= owned_ids)
+        for active in self.store.load_active_paper_limits(
+            ACCOUNT_ID, Symbol(SYMBOL),
+        ):
+            oid = active.order_id.value
+            self.assertIn(oid, owned_ids)
+            self.store.cancel_paper_limit(
+                client_action_id=f"test-stop-cancel-{oid}",
+                request_fingerprint=f"test-fp-{oid}", order_id=active.order_id,
+                trading_account_id=ACCOUNT_ID, updated_at_ms=4980,
+            )
+        self.assertFalse(self.store.load_active_paper_limits(
+            ACCOUNT_ID, Symbol(SYMBOL),
+        ))
+        position_key = PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
+        old = self.store.get_position_projection(position_key)
+        self.assertEqual(old.quantity.value, Decimal("2"))
+        from terminal.domain.models import ExecutionDedupKey
+        stop_at = 5000
+        self.store.apply_execution_once(
+            Execution(
+                dedup_key=ExecutionDedupKey(
+                    ACCOUNT_ID, Category.LINEAR, obligation.exec_id,
+                ),
+                order_id=obligation.order_id, symbol=Symbol(SYMBOL),
+                side=OrderSide.SELL, price=Price(Decimal("90")),
+                quantity=Quantity(Decimal("2")), fee=Decimal("0"),
+                exchange_timestamp_ms=stop_at,
+            ),
+            PositionProjectionUpdate(
+                position_key=position_key, side=PositionSide.FLAT,
+                quantity=Quantity(Decimal("0")), average_entry=None,
+                realized_pnl=Decimal("-8"), accumulated_fee=Decimal("0"),
+                engaged_notional=Notional(Decimal("0")), sync_state="synced",
+                expected_version=old.version, updated_at_ms=stop_at,
+            ),
+        )
+        dispatched = self.store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="TRIGGERED",
+            next_status="DISPATCHING", expected_version=obligation.version,
+            updated_at_ms=stop_at+1,
+        )
+        self.store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="DISPATCHING",
+            next_status="RESOLVED", expected_version=dispatched.version,
+            updated_at_ms=stop_at+2,
+        )
+        # Match the canonical Box protection finalizer's immutable tuple
+        # exactly. A rounded/stale fixture percentage would mask a bug.
+        close_proof = self.store.prove_box_owned_position(source.candidate_id)
+        self.assertIsNotNone(close_proof.average_exit)
+        self.assertGreater(close_proof.entry_notional, Decimal("0"))
+        close_pct = (
+            (close_proof.realized_pnl - close_proof.accumulated_fee)
+            / close_proof.entry_notional * Decimal("100")
+        )
+        self.store.close_robot_trade(
+            trade_id, exit_time_ms=close_proof.last_execution_at_ms,
+            exit_price=close_proof.average_exit, exit_reason=reason,
+            realized_pnl_usdt=close_proof.realized_pnl,
+            realized_pnl_pct=close_pct,
+            fees_costs_usdt=close_proof.accumulated_fee,
+            updated_at_ms=stop_at+3,
+        )
+        closed = self.store.get_robot_candidate(candidate.candidate_id)
+        self.assertEqual(closed.status, "CLOSED")
+        proof = self.store.prove_box_owned_position(source.candidate_id)
+        self.assertEqual(proof.remaining_quantity, Decimal("0"))
+        self.assertEqual(proof.entry_quantity, proof.exit_quantity)
+        self.assertIn(obligation.exec_id.value, proof.execution_ids)
+        # Use the same real owner store when re-entering from stale memory.
+        self.monitor._store = lambda: self.store
+        return stale_open, source, proof, trade_id, obligation
+
+    def _prove_real_closed_wedge_stop_for_stale_fill(self):
+        """Existing Wedge monitor entry, authoritative STOP, immutable closed lot."""
+        self._create_candidate()
+        self._drive_to_retest_detected()
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        created = self.store.get_robot_candidate("candidate-1")
+        order_id = created.robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
+        self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ("candidate-1",))
+        stale = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(stale.status, "OPEN")
+        trade_id = "robot-trade-candidate-1"
+        trade = self.store.get_robot_trade(trade_id)
+        self.assertIsNotNone(trade)
+        position_key = PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
+        position = self.store.get_position_projection(position_key)
+        self.assertEqual(position.quantity.value, trade.entry_quantity)
+        stop_at = max(self.clock() + 100, trade.entry_time_ms + 100)
+        exit_price = trade.stop_price
+        obligation, _ = self.store.latch_paper_protection_obligation(
+            trade_id=trade_id,
+            protection_version=self.store.get_protection_projection(position_key).version,
+            winning_leg="STOP",
+            trigger_price=trade.stop_price, observed_exit_price=exit_price,
+            observed_quantity=trade.entry_quantity, market_event_id="wedge-stop-10",
+            source_generation=1, source_sequence=10, source_update_id=11,
+            source_event_at_ms=stop_at-10, source_matching_engine_cts_ms=stop_at-11,
+            observed_bid_price=exit_price, observed_ask_price=exit_price + Decimal("0.1"),
+            source_received_at_ms=stop_at-5, latched_at_ms=stop_at-4,
+        )
+        self.store.apply_execution_once(
+            Execution(
+                dedup_key=ExecutionDedupKey(ACCOUNT_ID, Category.LINEAR, obligation.exec_id),
+                order_id=obligation.order_id, symbol=Symbol(SYMBOL),
+                side=OrderSide.SELL, price=Price(exit_price),
+                quantity=Quantity(trade.entry_quantity), fee=Decimal("0"),
+                exchange_timestamp_ms=stop_at,
+            ),
+            PositionProjectionUpdate(
+                position_key=position_key, side=PositionSide.FLAT,
+                quantity=Quantity(Decimal("0")), average_entry=None,
+                realized_pnl=(exit_price - trade.average_entry) * trade.entry_quantity,
+                accumulated_fee=position.accumulated_fee,
+                engaged_notional=Notional(Decimal("0")), sync_state="synced",
+                expected_version=position.version, updated_at_ms=stop_at,
+            ),
+        )
+        dispatching = self.store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="TRIGGERED",
+            next_status="DISPATCHING", expected_version=obligation.version,
+            updated_at_ms=stop_at+1,
+        )
+        self.store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="DISPATCHING",
+            next_status="RESOLVED", expected_version=dispatching.version,
+            updated_at_ms=stop_at+2,
+        )
+        gross = (exit_price - trade.average_entry) * trade.entry_quantity
+        self.store.close_robot_trade(
+            trade_id, exit_time_ms=stop_at, exit_price=exit_price, exit_reason="STOP",
+            realized_pnl_usdt=gross,
+            realized_pnl_pct=gross / (trade.average_entry * trade.entry_quantity) * 100,
+            fees_costs_usdt=position.accumulated_fee,
+            updated_at_ms=stop_at+3,
+        )
+        self.assertEqual(self.store.get_robot_candidate(stale.candidate_id).status, "CLOSED")
+        # The monitor shares this isolated owner ledger during callback injection.
+        self.monitor._store = lambda: self.store
+        return stale, trade_id, obligation
+
+    def _settled_emergency_unknown_receipt(self):
+        """Reproduce the VPS CLOSED L-shape with a retained pre-dispatch intent."""
+        from terminal.application.command_identity import robot_emergency_close_identity
+        from terminal.domain.models import Controller, Origin
+        from terminal.domain.states import CommandState
+        from terminal.persistence.sqlite_store import CommandRecord
+
+        candidate, _ = self.store.create_robot_candidate(
+            candidate_id="candidate-emergency", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=_l_shape_snapshot(), approved_at_ms=1, updated_at_ms=1,
+        )
+        key = PositionKey(ACCOUNT_ID, Category.LINEAR, candidate.symbol, 0)
+        entry_order = OrderId("emergency-entry")
+        self.executor._apply_fill(
+            SYMBOL, OrderSide.BUY, Decimal("40"), Decimal("3.7465"), order_id=entry_order,
+        )
+        first, = self.store.load_executions_for_order(ACCOUNT_ID, entry_order)
+        position = self.store.get_position_projection(key)
+        entry_at = first.exchange_timestamp_ms
+        trade_id = "robot-trade-" + candidate.candidate_id
+        self.store.create_robot_trade(
+            trade_id=trade_id, trading_account_id=ACCOUNT_ID, candidate_id=candidate.candidate_id,
+            symbol=candidate.symbol, direction="LONG", pattern="L-shape", source_timeframe="1",
+            signal_time_ms=1, entry_time_ms=entry_at, entry_path="LIMIT", actual_wv=Decimal("0.6"),
+            average_entry=first.price.value, stop_price=Decimal("3.72"), take_price=Decimal("3.82"),
+            entry_quantity=first.quantity.value, entry_position_version=position.version,
+            created_at_ms=entry_at+2,
+        )
+        candidate = self.store.get_robot_candidate(candidate.candidate_id)
+        action = robot_protection.emergency_close_request(candidate.candidate_id, SYMBOL).client_action_id.value
+        identity = robot_emergency_close_identity(action, SYMBOL)
+        intent = {
+            "candidate_id": candidate.candidate_id, "account_id": "paper", "symbol": SYMBOL,
+            "direction": "LONG", "entry_path": "LIMIT", "entry_order_ids": [entry_order.value],
+            "entry_execution_ids": [first.dedup_key.exec_id.value], "entry_quantity": "40",
+            "average_entry": "3.7465", "entry_position_version": position.version,
+            "client_action_id": action, "command_id": identity.command_id.value,
+            "order_link_id": identity.order_link_id, "dispatch_outcome": "UNKNOWN",
+        }
+        attempted = entry_at+5
+        candidate = self.store.save_robot_candidate_state(
+            candidate.candidate_id, status="OPEN", expected_revision=candidate.state_revision,
+            updated_at_ms=attempted, robot_state={"execution": {
+                "emergency_close_pending": True, "emergency_close_attempted_at_ms": attempted,
+                "emergency_close_intent": intent,
+            }},
+        )
+        order = OrderId("paper-order-" + identity.order_link_id)
+        self.store.persist_command_before_submit(CommandRecord(
+            identity.command_id, identity.order_link_id, ACCOUNT_ID, Category.LINEAR,
+            candidate.symbol, 0, "create_market", OrderSide.SELL,
+            Notional(Decimal("149.86")), None, Quantity(Decimal("40")),
+            Origin.TERMINAL_MANUAL, Controller.MANUAL, CommandState.ADMITTED, 1, None,
+            attempted+1, attempted+1,
+        ))
+        for version, previous, following in (
+            (1, CommandState.ADMITTED, CommandState.SUBMITTING),
+            (2, CommandState.SUBMITTING, CommandState.ACKNOWLEDGED),
+        ):
+            self.store.transition_command_state(
+                identity.command_id, previous, following, expected_version=version,
+                reason="fixture", occurred_at_ms=attempted+version+1,
+                exchange_order_id=order if following is CommandState.ACKNOWLEDGED else None,
+            )
+        exit_at = attempted+4
+        last = Execution(
+            ExecutionDedupKey(ACCOUNT_ID, Category.LINEAR, ExecutionId("exact-close")),
+            order, candidate.symbol, OrderSide.SELL, Price(Decimal("3.73073")),
+            Quantity(Decimal("40")), Decimal("0"), exit_at,
+        )
+        self.store.apply_execution_once(last, PositionProjectionUpdate(
+            position_key=key, side=PositionSide.FLAT, quantity=Quantity(Decimal("0")),
+            average_entry=None, realized_pnl=Decimal("-0.6308"), accumulated_fee=Decimal("0"),
+            engaged_notional=Notional(Decimal("0")), sync_state="synced",
+            expected_version=position.version, updated_at_ms=exit_at,
+        ), command_id=identity.command_id)
+        self.store.transition_command_state(
+            identity.command_id, CommandState.ACKNOWLEDGED, CommandState.FILLED,
+            expected_version=3, reason="fixture", occurred_at_ms=exit_at+1,
+        )
+        self.store.close_robot_trade(
+            trade_id, exit_time_ms=exit_at, exit_price=last.price.value, exit_reason="MANUAL",
+            realized_pnl_usdt=Decimal("-0.6308"), realized_pnl_pct=Decimal("-0.42"),
+            fees_costs_usdt=Decimal("0"), updated_at_ms=exit_at+2,
+        )
+        return candidate, identity, key, first, last
+
+    def test_closed_emergency_unknown_receipt_retires_only_derived_fence(self):
+        candidate, identity, key, first, last = self._settled_emergency_unknown_receipt()
+        before = self.store.get_robot_candidate(candidate.candidate_id)
+        self.assertEqual(before.status, "CLOSED")
+        self.assertEqual(self.store.robot_account_quarantines(ACCOUNT_ID), {})
+        reader = SQLiteStore.open_reader(self.db_path)
+        try:
+            self.assertEqual(reader.robot_account_quarantines(ACCOUNT_ID), {})
+            with reader.read_snapshot():
+                self.assertEqual(reader.robot_account_quarantines(ACCOUNT_ID), {})
+        finally:
+            reader.close()
+        self.assertEqual(self.store.get_robot_candidate(candidate.candidate_id), before)
+        # A later, independent fill must not resurrect the old marker.
+        self.clock.value = last.exchange_timestamp_ms + 100
+        self.executor._apply_fill(
+            SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("4"), order_id=OrderId("new-lot"),
+        )
+        self.assertEqual(self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, key.symbol), ())
+
+    def test_closed_emergency_unknown_receipt_rejects_contradictory_evidence(self):
+        from dataclasses import replace
+        from terminal.domain.states import CommandState
+
+        candidate, identity, key, first, last = self._settled_emergency_unknown_receipt()
+        command = self.store.get_command(identity.command_id)
+        position = self.store.get_position_projection(key)
+        trade = self.store.get_robot_trade("robot-trade-" + candidate.candidate_id)
+        expected = (candidate.candidate_id,)
+        for method, value in (
+            ("get_command", None),
+            ("get_command", replace(command, current_state=CommandState.UNKNOWN)),
+            ("get_command", replace(command, normalized_quantity=Quantity(Decimal("39")))),
+            ("get_position_projection", replace(position, version=position.version+1)),
+            ("get_position_projection", replace(position, sync_state="unknown")),
+            ("get_robot_trade", replace(trade, exit_time_ms=last.exchange_timestamp_ms+1)),
+            ("get_robot_trade", replace(trade, entry_quantity=Decimal("39"))),
+            ("load_executions_for_symbol", (first, replace(last, order_id=OrderId("foreign-close")))),
+            ("load_executions_for_symbol", (first, replace(last, quantity=Quantity(Decimal("39"))))),
+            ("load_executions_for_symbol", (first, replace(first, exchange_timestamp_ms=first.exchange_timestamp_ms+1), last)),
+        ):
+            with self.subTest(method=method, value=value), patch.object(self.store, method, return_value=value):
+                self.assertEqual(self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, key.symbol), expected)
+
+    def test_box_emergency_intent_quarantines_exact_symbol_across_status(self):
+        """An unproven Box EXIT-0 is durable even if candidate becomes terminal."""
+        raw = box_snapshot()
+        raw["identity"]["symbol"] = SYMBOL
+        source, _ = self.store.save_box_plan_only(snapshot=raw, created_at_ms=3001)
+        candidate, _ = self.store.handoff_box_plan_to_robot(
+            source.candidate_id, symbol=source.symbol,
+            expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=3002,
+        )
+        intent = {
+            "slot": 0, "symbol": SYMBOL, "order_id": "box-emergency-unknown",
+            "quantity": "2", "side": "Sell",
+        }
+        state = {
+            "phase": "BOX_ENTRY_READY", "direction": "LONG",
+            "execution": {"box_emergency_close_intent": intent},
+        }
+        prepared = self.store.save_robot_candidate_state(
+            candidate.candidate_id, status="APPROVED", robot_state=state,
+            expected_revision=candidate.state_revision, updated_at_ms=3003,
+        )
+        for status in ("APPROVED", "INVALIDATED"):
+            self.assertEqual(
+                self.store.get_robot_candidate(candidate.candidate_id).status, status,
+            )
+            self.assertEqual(
+                self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, Symbol(SYMBOL)),
+                (candidate.candidate_id,),
+            )
+            self.assertEqual(
+                self.store.robot_account_quarantines(ACCOUNT_ID),
+                {SYMBOL: (candidate.candidate_id,)},
+            )
+            self.assertEqual(
+                self.store.robot_symbol_quarantine_candidate_ids(
+                    ACCOUNT_ID, Symbol("OTHERUSDT"),
+                ), (),
+            )
+            self.assertEqual(
+                self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+            )
+            if status == "APPROVED":
+                self.store.save_robot_candidate_state(
+                    candidate.candidate_id, status="INVALIDATED", robot_state=state,
+                    expected_revision=prepared.state_revision, updated_at_ms=3005,
+                )
+
+    def test_box_emergency_intent_malformed_does_not_disappear(self):
+        """Bad Box dispatch evidence cannot be treated as safe non-execution."""
+        from terminal.persistence.sqlite_store import PersistenceError
+        raw = box_snapshot()
+        raw["identity"]["symbol"] = SYMBOL
+        source, _ = self.store.save_box_plan_only(snapshot=raw, created_at_ms=3001)
+        candidate, _ = self.store.handoff_box_plan_to_robot(
+            source.candidate_id, symbol=source.symbol,
+            expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=3002,
+        )
+        for index, malformed_intent in enumerate(("bad", None)):
+            with self.subTest(malformed_intent=malformed_intent):
+                fresh = self.store.get_robot_candidate(candidate.candidate_id)
+                self.store.save_robot_candidate_state(
+                    candidate.candidate_id, status="APPROVED",
+                    robot_state={"execution": {
+                        "box_emergency_close_intent": malformed_intent,
+                    }},
+                    expected_revision=fresh.state_revision, updated_at_ms=3003 + index,
+                )
+                with self.assertRaises(PersistenceError):
+                    self.store.robot_symbol_quarantine_candidate_ids(
+                        ACCOUNT_ID, Symbol(SYMBOL),
+                    )
+
+    def test_unresolved_stop_obligation_quarantines_only_owned_symbol(self):
+        """An UNKNOWN protection close fences its symbol even if Robot is READY."""
+        self._create_candidate()
+        self._drive_to_retest_detected()
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        record = self.store.get_robot_candidate("candidate-1")
+        order_id = record.robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
+        self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ("candidate-1",))
+        trade = self.store.get_robot_trade("robot-trade-candidate-1")
+        self.assertIsNotNone(trade)
+        key = PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
+        projection = self.store.get_protection_projection(key)
+        self.assertIsNotNone(projection)
+        obligation, created = self.store.latch_paper_protection_obligation(
+            trade_id=trade.trade_id, protection_version=projection.version,
+            winning_leg="STOP", trigger_price=trade.stop_price,
+            observed_exit_price=trade.stop_price, observed_quantity=trade.entry_quantity,
+            market_event_id="unresolved-stop-evt", source_generation=1,
+            source_sequence=1, source_update_id=1,
+            source_event_at_ms=10100, source_matching_engine_cts_ms=10099,
+            observed_bid_price=trade.stop_price,
+            observed_ask_price=trade.stop_price + Decimal("0.1"),
+            source_received_at_ms=10101, latched_at_ms=10102,
+        )
+        self.assertTrue(created)
+        self.assertEqual(obligation.status, "TRIGGERED")
+        self.assertEqual(
+            self.store.robot_symbol_quarantine_candidate_ids(
+                ACCOUNT_ID, Symbol(SYMBOL),
+            ),
+            ("candidate-1",),
+        )
+        self.assertEqual(
+            self.store.robot_account_quarantines(ACCOUNT_ID),
+            {SYMBOL: ("candidate-1",)},
+        )
+        self.assertEqual(
+            self.store.robot_symbol_quarantine_candidate_ids(
+                ACCOUNT_ID, Symbol("OTHERUSDT"),
+            ),
+            (),
+        )
+        other = self._create_candidate("other-b", symbol="OTHERUSDT")
+        same = self._create_candidate("same-a2", symbol=SYMBOL, reference_price=101.0)
+        self.assertIn(
+            "ROBOT_SYMBOL_QUARANTINED",
+            self.monitor._pre_entry_block_reason(same),
+        )
+        # No arbitrary cross-symbol block is added to this symbol predicate.
+        # This does NOT authorize B if the account-wide risk is unproven.
+        self.assertNotIn(
+            "ROBOT_SYMBOL_QUARANTINED",
+            self.monitor._pre_entry_block_reason(other) or "",
+        )
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+
+    def test_resolved_stop_does_not_leave_historical_symbol_quarantine(self):
+        """The already-settled STOP remains in history, not in active fences."""
+        stale, trade_id, obligation = self._prove_real_closed_wedge_stop_for_stale_fill()
+        self.assertEqual(stale.status, "OPEN")
+        self.assertEqual(
+            self.store.get_paper_protection_obligation(obligation.obligation_id).status,
+            "RESOLVED",
+        )
+        self.assertEqual(
+            self.store.robot_symbol_quarantine_candidate_ids(
+                ACCOUNT_ID, Symbol(SYMBOL),
+            ),
+            (),
+        )
+        self.assertEqual(self.store.robot_account_quarantines(ACCOUNT_ID), {})
+
+    def test_stale_fill_callback_after_settled_stop_keeps_peer_ready(self):
+        """True late Wedge OPEN attestation has no matching OPEN trade after STOP."""
+        stale, trade_id, obligation = self._prove_real_closed_wedge_stop_for_stale_fill()
+        peer = self._create_candidate("peer-b", symbol="OTHERUSDT")
+        old_trade = self.store.get_robot_trade(trade_id)
+        old_obligation = self.store.get_paper_protection_obligation(obligation.obligation_id)
+        with patch.object(
+            self.store, "load_robot_candidates_for_symbol", return_value=(stale,),
+        ):
+            self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ())
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+        self.assertEqual(self.store.get_robot_trade(trade_id), old_trade)
+        self.assertEqual(
+            self.store.get_paper_protection_obligation(obligation.obligation_id),
+            old_obligation,
+        )
+        self.assertEqual(self.monitor.tick(), (peer.candidate_id,))
+        self.assertEqual(self.store.get_robot_candidate(peer.candidate_id).status, "APPROVED")
+
+    def test_stale_fill_callback_with_foreign_limit_still_fences_account(self):
+        """Resolved STOP cannot hide a later competing LIMIT."""
+        stale, _, _ = self._prove_real_closed_wedge_stop_for_stale_fill()
+        order, _ = self.store.create_paper_limit(
+            client_action_id="foreign-after-stop",
+            request_fingerprint="foreign-after-stop",
+            order_id=OrderId("foreign-after-stop"),
+            order_link_id="foreign-after-stop-link",
+            trading_account_id=ACCOUNT_ID, symbol=stale.symbol,
+            side=OrderSide.BUY, price=Decimal("80"), quantity=Decimal("1"),
+            created_at_ms=7000,
+        )
+        with patch.object(
+            self.store, "load_robot_candidates_for_symbol", return_value=(stale,),
+        ):
+            self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ())
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
+        self.assertEqual(
+            self.store.get_paper_limit(order.order_id.value, ACCOUNT_ID).status, "open",
+        )
+
+    def test_stale_fill_callback_does_not_mask_unrelated_runtime_error(self):
+        """A generic exception still fences, even with a perfectly settled STOP."""
+        stale, _, _ = self._prove_real_closed_wedge_stop_for_stale_fill()
+        with patch.object(
+            self.store, "load_robot_candidates_for_symbol", return_value=(stale,),
+        ), patch.object(
+            self.monitor, "_refresh_open_trade_entry_attestation",
+            side_effect=RuntimeError("shared ledger failure"),
+        ):
+            self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), ())
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
+
+    def test_closed_stop_before_stale_box_take_is_no_mutation(self):
+        record, source, proof, trade_id, obligation = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        fresh = self.store.get_robot_candidate(record.candidate_id)
+        settled = self.store.get_robot_trade(trade_id)
+        stop = self.store.get_paper_protection_obligation_for_trade(trade_id)
+        actual = self.store.get_execution(ExecutionDedupKey(
+            ACCOUNT_ID, Category.LINEAR, stop.exec_id,
+        ))
+        position = self.store.get_position_projection(PositionKey(
+            ACCOUNT_ID, Category.LINEAR, record.symbol, 0,
+        ))
+        expected = {
+            "host": record.status == "OPEN" and fresh.status == "CLOSED"
+                and fresh.snapshot_sha256 == record.snapshot_sha256
+                and fresh.updated_at_ms >= record.updated_at_ms,
+            "source": record.signal_snapshot.get("source_box_candidate_id") == source.candidate_id
+                and source.status == "BOX_PLAN_ONLY",
+            "flat_proof": proof.candidate_id == source.candidate_id
+                and proof.entry_quantity == proof.exit_quantity
+                and proof.remaining_quantity == 0,
+            "trade": settled.exit_reason == "STOP"
+                and settled.exit_time_ms == proof.last_execution_at_ms
+                and settled.pattern == "IKIGAI_BOX",
+            "obligation": stop.status == "RESOLVED"
+                and stop.winning_leg == "STOP"
+                and stop.exec_id.value in proof.execution_ids,
+            "execution": actual is not None
+                and actual.order_id == stop.order_id
+                and actual.exchange_timestamp_ms == settled.exit_time_ms,
+            "projection": position.side is PositionSide.FLAT
+                and position.quantity.value == 0
+                and position.sync_state == "synced"
+                and position.version == proof.position_version,
+            "no_open_trade": not any(x.symbol == record.symbol
+                for x in self.store.load_open_robot_trades(ACCOUNT_ID)),
+            "no_active_candidate": not self.store.load_active_robot_candidates_for_symbol(
+                ACCOUNT_ID, record.symbol),
+            "no_active_limit": not self.store.load_active_paper_limits(ACCOUNT_ID, record.symbol),
+            "no_unfinished_command": not any(x.symbol == record.symbol
+                for x in self.store.load_unfinished_commands()),
+            "no_unresolved_obligation": not any(x.symbol == record.symbol
+                for x in self.store.load_unresolved_paper_protection_obligations(ACCOUNT_ID)),
+        }
+        self.assertTrue(all(expected.values()), expected)
+        before = (
+            self.store.get_robot_candidate(record.candidate_id),
+            self.store.get_robot_trade(trade_id),
+            self.store.get_paper_protection_obligation(obligation.obligation_id),
+            self.store.get_position_projection(PositionKey(
+                ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0,
+            )),
+        )
+        self.monitor._escalate_reconciliation = Mock()
+        self.monitor._release_entry_coverage = Mock()
+        with (patch.object(self.store, "cancel_paper_limit") as cancel,
+              patch.object(self.store, "clear_paper_protection_for_flat") as clear):
+            for _ in range(2):
+                self.assertTrue(self.monitor._finalize_box_take_if_flat(
+                    record, source, proof,
+                ))
+            cancel.assert_not_called()
+            clear.assert_not_called()
+        self.monitor._release_entry_coverage.assert_not_called()
+        self.monitor._escalate_reconciliation.assert_not_called()
+        after = (
+            self.store.get_robot_candidate(record.candidate_id),
+            self.store.get_robot_trade(trade_id),
+            self.store.get_paper_protection_obligation(obligation.obligation_id),
+            self.store.get_position_projection(PositionKey(
+                ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0,
+            )),
+        )
+        self.assertEqual(before, after)
+        self.assertEqual(self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY")
+
+    def test_stale_box_take_non_stop_close_retains_fence_without_side_effects(self):
+        record, source, proof, trade_id, obligation = (
+            self._prove_real_closed_box_stop_for_stale_take(reason="TAKE")
+        )
+        original = self.store.get_robot_trade(trade_id)
+        self.monitor._escalate_reconciliation = Mock()
+        with (patch.object(self.store, "cancel_paper_limit") as cancel,
+              patch.object(self.store, "clear_paper_protection_for_flat") as clear):
+            self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                record, source, proof,
+            ))
+            cancel.assert_not_called()
+            clear.assert_not_called()
+        self.monitor._escalate_reconciliation.assert_called_once()
+        self.assertEqual(self.store.get_robot_trade(trade_id), original)
+
+    def test_stale_box_take_wrong_stop_economics_retains_fence(self):
+        """STOP winning-leg is not enough without the immutable close tuple."""
+        from dataclasses import replace
+        record, source, proof, trade_id, obligation = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        store = self.store
+        trade = store.get_robot_trade(trade_id)
+        self.assertEqual(trade.exit_price, proof.average_exit)
+        self.assertEqual(trade.realized_pnl_usdt, proof.realized_pnl)
+        self.assertEqual(trade.fees_costs_usdt, proof.accumulated_fee)
+        self.assertEqual(
+            trade.realized_pnl_pct,
+            (proof.realized_pnl - proof.accumulated_fee)
+            / proof.entry_notional * Decimal("100"),
+        )
+
+        incorrect = (
+            ("exit_price", {"exit_price": trade.exit_price + Decimal("0.01")}),
+            ("gross_pnl", {"realized_pnl_usdt": trade.realized_pnl_usdt + Decimal("0.01")}),
+            ("fees", {"fees_costs_usdt": trade.fees_costs_usdt + Decimal("0.01")}),
+            ("net_percent", {"realized_pnl_pct": trade.realized_pnl_pct + Decimal("0.01")}),
+            ("missing_exit_price", {"exit_price": None}),
+            ("missing_net_percent", {"realized_pnl_pct": None}),
+            ("missing_gross_pnl", {"realized_pnl_usdt": None}),
+            ("missing_fees", {"fees_costs_usdt": None}),
+        )
+        candidate_before = store.get_robot_candidate(record.candidate_id)
+        obligation_before = store.get_paper_protection_obligation(obligation.obligation_id)
+        self.monitor._escalate_reconciliation = Mock()
+        with (patch.object(store, "cancel_paper_limit") as cancel,
+              patch.object(store, "clear_paper_protection_for_flat") as clear):
+            for name, delta in incorrect:
+                with self.subTest(mismatch=name), patch.object(
+                    store, "get_robot_trade",
+                    return_value=replace(trade, **delta),
+                ):
+                    self.monitor._escalate_reconciliation.reset_mock()
+                    self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                        record, source, proof,
+                    ))
+                    self.monitor._escalate_reconciliation.assert_called_once()
+                    cancel.assert_not_called()
+                    clear.assert_not_called()
+        self.assertEqual(store.get_robot_trade(trade_id), trade)
+        self.assertEqual(store.get_robot_candidate(record.candidate_id), candidate_before)
+        self.assertEqual(
+            store.get_paper_protection_obligation(obligation.obligation_id),
+            obligation_before,
+        )
+
+    def test_stale_box_take_invalid_economic_proof_retains_fence(self):
+        """Missing, negative, non-finite or unusable notional fails closed."""
+        from dataclasses import replace
+        record, source, proof, trade_id, _ = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        before = self.store.get_robot_trade(trade_id)
+        invalid_proofs = (
+            ("missing_average_exit", replace(proof, average_exit=None)),
+            ("zero_average_exit", replace(proof, average_exit=Decimal("0"))),
+            ("missing_entry_notional", replace(proof, entry_notional=None)),
+            ("zero_entry_notional", replace(proof, entry_notional=Decimal("0"))),
+            ("negative_entry_notional", replace(proof, entry_notional=Decimal("-1"))),
+            ("infinite_entry_notional", replace(proof, entry_notional=Decimal("Infinity"))),
+            ("missing_realized_pnl", replace(proof, realized_pnl=None)),
+            ("nan_realized_pnl", replace(proof, realized_pnl=Decimal("NaN"))),
+            ("missing_accumulated_fee", replace(proof, accumulated_fee=None)),
+            ("negative_fee", replace(proof, accumulated_fee=Decimal("-0.01"))),
+        )
+        self.monitor._escalate_reconciliation = Mock()
+        with (patch.object(self.store, "cancel_paper_limit") as cancel,
+              patch.object(self.store, "clear_paper_protection_for_flat") as clear):
+            for name, altered in invalid_proofs:
+                with self.subTest(missing=name):
+                    self.monitor._escalate_reconciliation.reset_mock()
+                    self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                        record, source, altered,
+                    ))
+                    self.monitor._escalate_reconciliation.assert_called_once()
+                    cancel.assert_not_called()
+                    clear.assert_not_called()
+        self.assertEqual(self.store.get_robot_trade(trade_id), before)
+
+    def test_stale_box_take_incomplete_stop_evidence_retains_fence(self):
+        """Only exact resolved STOP + same execution + synced FLAT is inert.
+
+        All negative variations reuse the real SQLiteStore STOP scenario, but
+        inject one missing/contradicting read at a time. No fake journal writes
+        and no order/protection side effects are permitted.
+        """
+        from dataclasses import replace
+        record, source, proof, trade_id, _ = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        store = self.store
+        stop = store.get_paper_protection_obligation_for_trade(trade_id)
+        self.assertIsNotNone(stop)
+        cases = (
+            ("missing_stop_obligation", "get_paper_protection_obligation_for_trade", None),
+            ("unresolved_stop_obligation", "get_paper_protection_obligation_for_trade",
+             replace(stop, status="DISPATCHING")),
+            ("wrong_stop_leg", "get_paper_protection_obligation_for_trade",
+             replace(stop, winning_leg="TAKE")),
+            ("missing_matching_stop_execution", "get_execution", None),
+            ("unproven_flat_projection", "get_position_projection", None),
+            ("another_active_robot_owner", "load_active_robot_candidates_for_symbol",
+             (record,)),
+            ("unresolved_symbol_obligation", "load_unresolved_paper_protection_obligations",
+             (stop,)),
+            ("unfinished_symbol_command", "load_unfinished_commands",
+             (SimpleNamespace(symbol=record.symbol),)),
+        )
+        before_trade = store.get_robot_trade(trade_id)
+        before_candidate = store.get_robot_candidate(record.candidate_id)
+        self.monitor._escalate_reconciliation = Mock()
+        with (patch.object(store, "cancel_paper_limit") as cancel,
+              patch.object(store, "clear_paper_protection_for_flat") as clear):
+            for label, method, result in cases:
+                with self.subTest(evidence=label), patch.object(
+                    store, method, return_value=result,
+                ):
+                    self.monitor._escalate_reconciliation.reset_mock()
+                    self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                        record, source, proof,
+                    ))
+                    self.monitor._escalate_reconciliation.assert_called_once()
+                    cancel.assert_not_called()
+                    clear.assert_not_called()
+        from dataclasses import replace as copy_record
+        bad_proof = copy_record(proof, remaining_quantity=Decimal("1"))
+        self.monitor._escalate_reconciliation.reset_mock()
+        with (patch.object(store, "cancel_paper_limit") as cancel,
+              patch.object(store, "clear_paper_protection_for_flat") as clear):
+            self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                record, source, bad_proof,
+            ))
+            self.monitor._escalate_reconciliation.assert_called_once()
+            cancel.assert_not_called()
+            clear.assert_not_called()
+        self.assertEqual(store.get_robot_trade(trade_id), before_trade)
+        self.assertEqual(store.get_robot_candidate(record.candidate_id), before_candidate)
+
+    def test_completed_stop_does_not_clear_preexisting_required_fence(self):
+        """No-mutation stale TAKE success is not operator reconciliation."""
+        record, source, proof, _, _ = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        runtime = self.store.get_robot_runtime_state(ACCOUNT_ID)
+        self.store.update_robot_runtime_state(
+            ACCOUNT_ID, mode="ROBOT_RUNNING",
+            recovery_status="RECONCILIATION_REQUIRED",
+            reason="prior_protection_incident",
+            expected_version=runtime.version,
+            updated_at_ms=8000,
+        )
+        self.monitor._escalate_reconciliation = Mock()
+        self.assertTrue(self.monitor._finalize_box_take_if_flat(
+            record, source, proof,
+        ))
+        after = self.store.get_robot_runtime_state(ACCOUNT_ID)
+        self.assertEqual(after.recovery_status, "RECONCILIATION_REQUIRED")
+        self.assertEqual(after.reason, "prior_protection_incident")
+        self.monitor._escalate_reconciliation.assert_not_called()
+
+    def test_stale_box_take_mismatched_source_or_active_limit_retains_fence(self):
+        record, source, proof, trade_id, obligation = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        self.monitor._escalate_reconciliation = Mock()
+        from dataclasses import replace
+        wrong_source = replace(source, candidate_id="wrong-box-source")
+        with (patch.object(self.store, "cancel_paper_limit") as cancel,
+              patch.object(self.store, "clear_paper_protection_for_flat") as clear):
+            self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                record, wrong_source, proof,
+            ))
+            cancel.assert_not_called()
+            clear.assert_not_called()
+        self.monitor._escalate_reconciliation.assert_called_once()
+        self.monitor._escalate_reconciliation.reset_mock()
+        # A still-live limit prevents the read-only STOP shortcut.
+        self.store.create_paper_limit(
+            client_action_id="foreign-stale-stop-limit",
+            request_fingerprint="foreign-stale-stop-fp",
+            order_id=OrderId("foreign-stale-stop-limit"),
+            order_link_id="foreign-stale-stop-link",
+            trading_account_id=ACCOUNT_ID, symbol=Symbol(SYMBOL),
+            side=OrderSide.BUY, price=Decimal("89"),
+            quantity=Decimal("1"), created_at_ms=5200,
+        )
+        with (patch.object(self.store, "cancel_paper_limit") as cancel,
+              patch.object(self.store, "clear_paper_protection_for_flat") as clear):
+            self.assertFalse(self.monitor._finalize_box_take_if_flat(
+                record, source, proof,
+            ))
+            cancel.assert_not_called()
+            clear.assert_not_called()
+        self.monitor._escalate_reconciliation.assert_called_once()
     def test_box_entry_ready_runs_four_limit_grid_into_shared_trade(self):
         source_snapshot = {
             "contract_version": 1,
@@ -790,6 +1720,21 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertTrue(created)
         return candidate
 
+    def _create_invalid_frozen_candidate(
+        self, candidate_id="faulted-a", *, symbol="BADUSDT",
+    ):
+        # Genuine immutable, supported Wedge snapshot. Its frozen apex
+        # fails at Robot initialization before any execution intent exists.
+        snapshot = _snapshot(symbol=symbol)
+        snapshot["geometry"]["apex"]["valid_intersection"] = False
+        candidate, created = self.store.create_robot_candidate(
+            candidate_id=candidate_id, trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(symbol), status="APPROVED",
+            signal_snapshot=snapshot, approved_at_ms=1, updated_at_ms=1,
+        )
+        self.assertTrue(created)
+        return candidate
+
     def _drive_to_retest_detected(self, candidate_id="candidate-1", *, push_followup_candle=True):
         """Init, breakout, retest -- reaches RETEST_DETECTED (no LIMIT submitted yet)."""
         self.monitor.tick()  # initialize
@@ -807,6 +1752,474 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             # it will submit the initial LIMIT on the next tick.
             self.feed.push(SYMBOL, _candle_at(104, high=99, low=97, close=98))
         return record
+
+    def _setup_impulse_early_wedge_owner(self):
+        """Original APPROVED Wedge and real PAPER store, no retest candle."""
+        from dataclasses import replace
+        from robot_entry_flow_evidence import CandidateBoundFlowEvidence
+        from tests.test_robot_entry_limit import PostBreakoutWedgeImpulseQuoteTests
+
+        self._create_candidate()
+        self.monitor.tick()
+        self.feed.push(SYMBOL, _candle_at(101, high=96, low=94, close=95))
+        self.monitor.tick()
+        self.feed.push(SYMBOL, _candle_at(102, high=106, low=97, close=105))
+        self.monitor.tick()
+        host = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(host.robot_state["phase"], "WAITING_RETEST")
+        self.clock.value = T0_MS + 3 * 60_000 + 100
+        now = self.clock.value
+
+        template = PostBreakoutWedgeImpulseQuoteTests.receipt()
+        proof = replace(
+            template, candidate_id=host.candidate_id,
+            state_revision=host.state_revision,
+            symbol=SYMBOL, closed_at_ms=now - 100,
+            decision_ms=now - 90,
+            transition=replace(template.transition, known_at_ms=now - 90),
+        )
+        # The closed M1 proof must be minute-aligned, known AFTER breakout.
+        proof = replace(proof, closed_at_ms=(now // 60_000) * 60_000)
+        self.monitor._get_pattern_flow_evidence = lambda _record: proof
+        book = NormalizedOrderBook(
+            symbol=Symbol(SYMBOL),
+            bids=(PriceLevel(Price(Decimal("99.0")), Quantity(Decimal("10"))),),
+            asks=(PriceLevel(Price(Decimal("99.1")), Quantity(Decimal("10"))),),
+            health=BookHealth.READY, received_at_ms=now - 50,
+            available_depth=1,
+        )
+        self.monitor._get_market_book = lambda _symbol: book
+        self.monitor._impulse_early_paper_enabled = True
+
+        def robot_create_limit(req):
+            self.executor.limit_calls.append(req)
+            self.executor._order_counter += 1
+            oid = OrderId(f"test-impulse-{self.executor._order_counter}")
+            self.store.create_paper_limit(
+                client_action_id=req.client_action_id.value,
+                request_fingerprint=f"verified-early-{self.executor._order_counter}",
+                order_id=oid, order_link_id=f"test-impulse-link-{self.executor._order_counter}",
+                trading_account_id=ACCOUNT_ID,
+                symbol=Symbol(req.symbol), side=req.side,
+                price=req.limit_price, quantity=req.volume.amount,
+                created_at_ms=self.clock(), robot_entry=True,
+            )
+            return PaperLimitMutationResult(
+                req.client_action_id.value, CommandResultStatus.COMPLETED,
+                "created", oid.value,
+            )
+
+        self.executor.create_limit = robot_create_limit
+        return host, proof
+
+    def _setup_impulse_early_l_shape_owner(self):
+        """Approved L-shape, no retest yet, original PAPER execution owner."""
+        from dataclasses import replace
+        from robot_entry_flow_evidence import CandidateBoundFlowEvidence
+        from tests.test_robot_pattern_flow_overlay import certificate, transition
+
+        snapshot = _l_shape_snapshot()
+        candidate, created = self.store.create_robot_candidate(
+            candidate_id="l-shape-early-1", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=snapshot, approved_at_ms=1, updated_at_ms=1,
+        )
+        self.assertTrue(created)
+        self.assertEqual(self.monitor.tick(), (candidate.candidate_id,))
+        host = self.store.get_robot_candidate(candidate.candidate_id)
+        self.assertEqual(host.robot_state["phase"], "L_SHAPE_WAITING_RETEST")
+        self.clock.value = T0_MS + 9 * 60_000 + 100
+        now = self.clock.value
+        closed = (now // 60_000) * 60_000
+        proof = replace(
+            certificate(), candidate_id=host.candidate_id,
+            symbol=SYMBOL, state_revision=host.state_revision,
+            closed_at_ms=closed, decision_ms=closed + 10,
+            transition=transition(known_at_ms=closed + 10),
+        )
+        self.monitor._get_pattern_flow_evidence = lambda _: proof
+        self.monitor._get_market_book = lambda _: NormalizedOrderBook(
+            symbol=Symbol(SYMBOL),
+            bids=(PriceLevel(Price(Decimal("101.0")), Quantity(Decimal("10"))),),
+            asks=(PriceLevel(Price(Decimal("101.1")), Quantity(Decimal("10"))),),
+            health=BookHealth.READY, received_at_ms=self.clock.value - 10,
+            available_depth=1,
+        )
+        self.monitor._impulse_early_paper_enabled = True
+        self.monitor._impulse_l_shape_paper_enabled = True
+
+        def robot_create_limit(request):
+            self.executor.limit_calls.append(request)
+            self.executor._order_counter += 1
+            ordinal = self.executor._order_counter
+            oid = OrderId(f"test-lshape-impulse-{ordinal}")
+            self.store.create_paper_limit(
+                client_action_id=request.client_action_id.value,
+                request_fingerprint=f"lshape-impulse-{ordinal}",
+                order_id=oid, order_link_id=f"lshape-impulse-link-{ordinal}",
+                trading_account_id=ACCOUNT_ID, symbol=Symbol(request.symbol),
+                side=request.side, price=request.limit_price,
+                quantity=request.volume.amount, created_at_ms=self.clock(),
+                robot_entry=True,
+            )
+            return PaperLimitMutationResult(
+                request.client_action_id.value, CommandResultStatus.COMPLETED,
+                "created", oid.value,
+            )
+
+        self.executor.create_limit = robot_create_limit
+        return host
+
+    def test_first_release_does_not_submit_early_l_shape(self):
+        host = self._setup_impulse_early_l_shape_owner()
+        self.monitor._impulse_l_shape_paper_enabled = False
+        self.monitor.tick()
+        self.assertEqual(self.executor.limit_calls, [])
+        record = self.store.get_robot_candidate(host.candidate_id)
+        self.assertNotIn("impulse_entry_intent", record.robot_state.get("execution") or {})
+
+    def test_l_shape_early_impulse_owner_fills_and_protects_without_fake_retest(self):
+        host = self._setup_impulse_early_l_shape_owner()
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        record = self.store.get_robot_candidate(host.candidate_id)
+        self.assertEqual(record.robot_state["phase"], "L_SHAPE_WAITING_RETEST")
+        owned = record.robot_state["execution"]
+        self.assertEqual(owned["entry_mode"], "IMPULSE_EARLY_LIMIT")
+        self.assertFalse(owned["impulse_entry_intent"]["trading_authorized"])
+        self.assertEqual(owned["impulse_entry_intent"]["quoted_price"], "101.1")
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(len(self.executor.limit_calls), 1)
+
+        order_id = owned["limit_order_id"]
+        self.assertEqual(
+            self.store.get_robot_paper_limit_by_create_action(
+                ACCOUNT_ID, Symbol(SYMBOL),
+                owned["impulse_entry_intent"]["client_action_id"],
+            ).order_id.value, order_id,
+        )
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("101.1"),
+        )
+        self.assertEqual(self.monitor.process_authoritative_fill(SYMBOL), (host.candidate_id,))
+        trade = self.store.get_robot_trade(f"robot-trade-{host.candidate_id}")
+        self.assertEqual(trade.pattern, "L-shape")
+        self.assertEqual(trade.entry_quantity, Decimal("1"))
+        self.assertEqual(self.store.get_robot_candidate(host.candidate_id).status, "OPEN")
+        self.assertEqual(
+            {name for name, _ in self.executor.protection_calls},
+            {"create_stop", "create_take"},
+        )
+
+    def test_l_shape_early_impulse_unknown_submit_never_retries(self):
+        host = self._setup_impulse_early_l_shape_owner()
+        attempts = []
+        def lost_ack(request):
+            attempts.append(request)
+            raise RuntimeError("lost transport acknowledgement")
+        self.executor.create_limit = lost_ack
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        state = self.store.get_robot_candidate(host.candidate_id).robot_state
+        self.assertIn("impulse_entry_intent", state["execution"])
+        self.assertNotIn("limit_order_id", state["execution"])
+        self.monitor._impulse_early_paper_enabled = False
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.executor.protection_calls)
+
+    def test_l_shape_early_impulse_stale_unfilled_order_is_cancelled(self):
+        import robot_entry_limit
+        host = self._setup_impulse_early_l_shape_owner()
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        order_id = self.store.get_robot_candidate(host.candidate_id).robot_state[
+            "execution"]["limit_order_id"]
+        self.clock.advance(robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS + 200)
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        self.assertEqual(self.store.get_paper_limit(order_id, ACCOUNT_ID).status, "cancelled")
+        self.assertEqual(self.store.get_robot_candidate(host.candidate_id).status, "INVALIDATED")
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertEqual(len(self.executor.cancel_calls), 1)
+        self.assertFalse(self.executor.protection_calls)
+
+    def test_l_shape_early_owner_relinks_lost_cas_without_second_order(self):
+        from terminal.persistence.sqlite_store import ConcurrentUpdate
+
+        host = self._setup_impulse_early_l_shape_owner()
+        store = self.monitor._store()
+        original_save = store.save_robot_candidate_state
+        saves = [0]
+        def lost_order_link(*args, **kwargs):
+            saves[0] += 1
+            if saves[0] == 2:
+                raise ConcurrentUpdate("order created, candidate link CAS unavailable")
+            return original_save(*args, **kwargs)
+        store.save_robot_candidate_state = lost_order_link
+        try:
+            self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        finally:
+            store.save_robot_candidate_state = original_save
+        candidate = self.store.get_robot_candidate(host.candidate_id)
+        intent = candidate.robot_state["execution"]["impulse_entry_intent"]
+        self.assertNotIn("limit_order_id", candidate.robot_state["execution"])
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertIsNotNone(self.store.get_robot_paper_limit_by_create_action(
+            ACCOUNT_ID, Symbol(SYMBOL), intent["client_action_id"],
+        ))
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        candidate = self.store.get_robot_candidate(host.candidate_id)
+        self.assertIn("limit_order_id", candidate.robot_state["execution"])
+        self.assertEqual(len(self.executor.limit_calls), 1)
+
+    def test_l_shape_early_limit_uses_native_admission_epoch_and_wave_expiry(self):
+        from terminal.runtime.paper_runtime import PaperRuntime
+        import robot_entry_limit
+
+        host = self._setup_impulse_early_l_shape_owner()
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        candidate = self.store.get_robot_candidate(host.candidate_id)
+        order_id = candidate.robot_state["execution"]["limit_order_id"]
+        # Native monitor records the current READY epoch before matching.
+        self.assertEqual(self.monitor.tick(), ())
+        # The real runtime keeps its account-id property read-only; exercise
+        # only the actual gate methods with an explicit PAPER test context.
+        owner = SimpleNamespace(
+            store=self.store, _account_id=ACCOUNT_ID,
+            _paper_account_id=ACCOUNT_ID,
+        )
+        owner._robot_linked_entry_limits = (
+            lambda symbol: PaperRuntime._robot_linked_entry_limits(owner, symbol)
+        )
+        symbol = Symbol(SYMBOL)
+        self.assertIn(order_id, owner._robot_linked_entry_limits(symbol))
+        active = self.store.load_active_paper_limits(ACCOUNT_ID, symbol)
+        now = self.clock.value
+        self.assertNotIn(order_id, PaperRuntime._robot_entry_limit_ids_fenced_by_admission(
+            owner, symbol, active, event_received_at_ms=now,
+        ))
+        self.assertIn(order_id, PaperRuntime._robot_entry_limit_ids_fenced_by_admission(
+            owner, symbol, active,
+            event_received_at_ms=now + robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS + 1,
+        ))
+
+    def test_l_shape_early_impulse_partial_fill_gets_native_protection(self):
+        import robot_entry_limit
+        host = self._setup_impulse_early_l_shape_owner()
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        order_id = self.store.get_robot_candidate(host.candidate_id).robot_state[
+            "execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("0.5"), Decimal("101.1"),
+        )
+        self.clock.advance(robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS + 200)
+        self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+        self.assertEqual(self.store.get_paper_limit(order_id, ACCOUNT_ID).status, "cancelled")
+        self.assertEqual(self.store.get_robot_candidate(host.candidate_id).status, "OPEN")
+        self.assertEqual(
+            {name for name, _ in self.executor.protection_calls},
+            {"create_stop", "create_take"},
+        )
+
+    def test_impulse_missing_receipt_and_rr_rejection_are_distinguishable(self):
+        import robot_entry_limit
+        host, proof = self._setup_impulse_early_wedge_owner()
+        record = self.store.get_robot_candidate(host.candidate_id)
+        original = record.state_revision
+        with patch.object(self.monitor, "_get_pattern_flow_evidence", return_value=None):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertFalse(self.monitor._advance_impulse_early_limit(record))
+        self.assertIn("reason=FLOW_RECEIPT_MISSING", output.getvalue())
+        with patch.object(self.monitor, "_get_pattern_flow_evidence", return_value=proof):
+            with patch.object(robot_entry_limit, "build_post_breakout_wedge_impulse_limit_research",
+                              side_effect=robot_entry_limit.RobotEntryLimitError(
+                                  "after-fee Wedge RR below post-fill owner floor")):
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertFalse(self.monitor._advance_impulse_early_limit(record))
+        self.assertIn("reason=NET_RR_BELOW_FLOOR", output.getvalue())
+        self.assertEqual(self.store.get_robot_candidate(host.candidate_id).state_revision, original)
+        self.assertFalse(self.executor.limit_calls)
+        self.assertFalse(self.executor.protection_calls)
+
+    def test_synthetic_source_parity_to_native_protected_wedge_fill(self):
+        """Drive real source certification, host binding and native entry together.
+
+        The market transport and fills are synthetic; the observer constructs
+        the receipt itself, and the existing monitor and PAPER store own entry.
+        No injected pre-certified evidence reaches the monitor.
+        """
+        from dataclasses import replace
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+        from tests.test_robot_pattern_flow_observer import _Context, _REST
+        from tests.test_robot_pattern_flow_source import PatternFlowSourceTests
+
+        host, _unused = self._setup_impulse_early_wedge_owner()
+        closed = self.clock.value // 60_000 * 60_000
+        self.clock.value = closed + 5_000
+        observed, recent, previous, current = PatternFlowSourceTests.source(close_ms=closed)
+        observed["symbol"] = SYMBOL
+        for row in recent["result"]["list"]:
+            row["symbol"] = SYMBOL
+        for kline in (previous, current):
+            kline["result"]["symbol"] = SYMBOL
+        context = _Context(observed)
+        context.symbol = SYMBOL
+        rest = _REST(recent, previous, current)
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: (context,)), rest, "unused",
+            clock_ms=self.clock,
+            get_candidates=lambda: self.store.load_robot_candidates_by_status(
+                ACCOUNT_ID, ("APPROVED", "OPEN"),
+            ),
+        )
+        initial_book = self.monitor._get_market_book(SYMBOL)
+        self.monitor._get_market_book = lambda _: replace(
+            initial_book, received_at_ms=self.clock.value - 50,
+        )
+        self.monitor._get_pattern_flow_evidence = None
+        self.monitor.bind_pattern_flow_observer(observer.get)
+        try:
+            self.assertIsNone(observer.get(host))
+            self.assertFalse(self.monitor._advance_impulse_early_limit(host))
+            self.assertEqual(self.executor.limit_calls, [])
+            with patch.object(PatternFlowSourceTests, "CLOSE", closed):
+                self.assertEqual(observer.once(), 1)
+            self.assertEqual(len(rest.requests), 3)
+            receipt = observer.get(host)
+            self.assertIsNotNone(receipt)
+            self.assertEqual(receipt.candidate_id, host.candidate_id)
+            self.assertEqual(receipt.state_revision, host.state_revision)
+            self.assertEqual(receipt.source_kind, "BYBIT_TRIPLE_CLOSED_M1_CERTIFIED")
+            self.assertEqual(self.monitor.tick(), (host.candidate_id,))
+            owned = self.store.get_robot_candidate(host.candidate_id)
+            self.assertEqual(owned.robot_state["phase"], "WAITING_RETEST")
+            execution = owned.robot_state["execution"]
+            self.assertEqual(execution["entry_mode"], "IMPULSE_EARLY_LIMIT")
+            self.assertEqual(len(self.executor.limit_calls), 1)
+            self.executor.fill_resting_limit(
+                execution["limit_order_id"], SYMBOL, OrderSide.BUY,
+                Decimal("1"), Decimal("99.1"),
+            )
+            self.monitor.process_authoritative_fill(SYMBOL)
+            opened = self.store.get_robot_candidate(host.candidate_id)
+            self.assertEqual(opened.status, "OPEN")
+            self.assertEqual(
+                {name for name, _ in self.executor.protection_calls},
+                {"create_stop", "create_take"},
+            )
+            self.assertEqual(len(self.executor.limit_calls), 1)
+        finally:
+            observer.close()
+
+    def test_impulse_early_limit_executes_once_and_uses_native_stop_take(self):
+        host, proof = self._setup_impulse_early_wedge_owner()
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        record = self.store.get_robot_candidate(host.candidate_id)
+        self.assertEqual(record.robot_state["phase"], "WAITING_RETEST")
+        owned = record.robot_state["execution"]
+        self.assertEqual(owned["entry_mode"], "IMPULSE_EARLY_LIMIT")
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertIs(owned["impulse_entry_intent"]["trading_authorized"], False)
+        order_id = owned["limit_order_id"]
+        order = self.store.get_robot_paper_limit_by_create_action(
+            ACCOUNT_ID, Symbol(SYMBOL), owned["impulse_entry_intent"]["client_action_id"],
+        )
+        self.assertEqual(order.order_id.value, order_id)
+        self.assertEqual(order.price, Decimal("99.1"))
+        self.assertEqual(order.status, "open")
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(len(self.executor.limit_calls), 1)
+
+        # Authoritative PAPER fill uses original candidate / existing STOP+TAKE.
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("99.1"),
+        )
+        self.monitor.process_authoritative_fill(SYMBOL)
+        record = self.store.get_robot_candidate(host.candidate_id)
+        self.assertEqual(record.status, "OPEN")
+        self.assertTrue(any(name == "create_stop" for name, _ in self.executor.protection_calls))
+        self.assertTrue(any(name == "create_take" for name, _ in self.executor.protection_calls))
+        self.assertEqual(len(self.executor.limit_calls), 1)
+
+    def test_impulse_uncertain_dispatch_is_durable_and_never_retried(self):
+        host, _proof = self._setup_impulse_early_wedge_owner()
+        def lost_ack(_req):
+            raise RuntimeError("transport outcome unknown")
+        self.executor.create_limit = lost_ack
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        candidate = self.store.get_robot_candidate(host.candidate_id)
+        self.assertIn("impulse_entry_intent", candidate.robot_state["execution"])
+        self.assertNotIn("limit_order_id", candidate.robot_state["execution"])
+        self.monitor._impulse_early_paper_enabled = False
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertIsNone(self.store.get_robot_paper_limit_by_create_action(
+            ACCOUNT_ID, Symbol(SYMBOL),
+            candidate.robot_state["execution"]["impulse_entry_intent"]["client_action_id"],
+        ))
+
+    def test_expired_impulse_limit_is_cancelled_without_new_trade(self):
+        import robot_entry_limit
+
+        host, _proof = self._setup_impulse_early_wedge_owner()
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        record = self.store.get_robot_candidate(host.candidate_id)
+        order_id = record.robot_state["execution"]["limit_order_id"]
+        self.clock.advance(robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS + 200)
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        order = self.store.get_paper_limit(order_id, ACCOUNT_ID)
+        self.assertEqual(order.status, "cancelled")
+        record = self.store.get_robot_candidate(host.candidate_id)
+        self.assertEqual(record.status, "INVALIDATED")
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertEqual(len(self.executor.cancel_calls), 1)
+        self.assertFalse(self.executor.protection_calls)
+
+    def test_expired_impulse_partial_fill_is_protected_by_original_owner(self):
+        import robot_entry_limit
+
+        host, _proof = self._setup_impulse_early_wedge_owner()
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        row = self.store.get_robot_candidate(host.candidate_id)
+        order_id = row.robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("0.5"), Decimal("99.1"),
+        )
+        self.clock.advance(robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS + 200)
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        row = self.store.get_robot_candidate(host.candidate_id)
+        self.assertEqual(row.status, "OPEN")
+        self.assertEqual(
+            self.store.get_paper_limit(order_id, ACCOUNT_ID).status, "cancelled",
+        )
+        self.assertTrue(any(k == "create_stop" for k, _ in self.executor.protection_calls))
+        self.assertTrue(any(k == "create_take" for k, _ in self.executor.protection_calls))
+
+    def test_impulse_order_is_correlated_after_lost_candidate_link(self):
+        host, _proof = self._setup_impulse_early_wedge_owner()
+        native_create = self.executor.create_limit
+        self.executor.create_limit = native_create
+        normal_save = self.monitor._store().save_robot_candidate_state
+        # The durable first intent is saved; only the post-create link CAS
+        # is unavailable. Next tick must correlate action without resubmission.
+        saves = [0]
+        def intermittent_save(*args, **kwargs):
+            saves[0] += 1
+            if saves[0] == 2:
+                from terminal.persistence.sqlite_store import ConcurrentUpdate
+                raise ConcurrentUpdate("simulated link conflict")
+            return normal_save(*args, **kwargs)
+        self.monitor._store().save_robot_candidate_state = intermittent_save
+        try:
+            self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        finally:
+            self.monitor._store().save_robot_candidate_state = normal_save
+        c = self.store.get_robot_candidate(host.candidate_id)
+        self.assertNotIn("limit_order_id", c.robot_state["execution"])
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        c = self.store.get_robot_candidate(host.candidate_id)
+        self.assertIn("limit_order_id", c.robot_state["execution"])
+        self.assertEqual(len(self.executor.limit_calls), 1)
 
     def test_unsupported_pattern_without_state_is_invalidated_once_and_unblocks_recovery(self):
         from contextlib import redirect_stdout
@@ -838,14 +2251,36 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(result.runtime_state.recovery_status, "READY")
         self.assertEqual(result.decisions, ())
 
-    def test_supported_pattern_state_error_is_not_invalidated(self):
+    def test_supported_pattern_invalid_immutable_geometry_is_quarantined_when_inert(self):
+        # The owner P1 scope now isolates deterministic invalid *frozen*
+        # M1 candidates once canonical ledger proof establishes zero effect.
         self._create_candidate(apex_index="broken")
+        self.assertEqual(self.monitor.tick(), ("candidate-1",))
+        record = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(record.status, "INVALIDATED")
+        self.assertEqual(
+            record.robot_state["paper_quarantine"]["reason"], "FROZEN_INIT_INVALID",
+        )
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+        self.assertEqual(self.store.load_executions_for_symbol(ACCOUNT_ID, record.symbol), ())
 
-        self.assertEqual(self.monitor.tick(), ())
-
+    def test_supported_pattern_transient_initialization_error_does_not_quarantine(self):
+        # Same exception class is not itself proof that immutable source is
+        # corrupted. An independently valid frozen signal stays APPROVED.
+        self._create_candidate()
+        with patch.object(
+            robot_state_machine, "initialize_state",
+            side_effect=robot_state_machine.RobotStateMachineError("transient state error"),
+        ):
+            self.assertEqual(self.monitor.tick(), ())
         record = self.store.get_robot_candidate("candidate-1")
         self.assertEqual(record.status, "APPROVED")
         self.assertIsNone(record.robot_state)
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
 
     def _seed_finished_history(self, count):
         """``count`` CLOSED/EXPIRED/INVALIDATED candidates on other symbols."""
@@ -915,7 +2350,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.load_robot_candidates_by_status(ACCOUNT_ID, ("DONE",))
 
-    # --- Wedge retest LIMIT hard >=2R take/stop filter -----------------------------------
+    # --- Wedge retest LIMIT owner-approved >=1.5R take/stop filter -----------------------
 
     def _rr_check(self, direction, *, reference, extreme, entry="1000", env=None):
         """Call the pre-placement filter directly with a planned entry of ``entry``.
@@ -950,7 +2385,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(
             {key: Decimal(value) for key, value in long_skip[1].items()},
             {
-                "entry_price": Decimal("1000"), "min_rr": Decimal("2"),
+                "entry_price": Decimal("1000"), "min_rr": Decimal("1.5"),
                 "stop_price": Decimal("990"), "take_price": Decimal("1014"), "rr": Decimal("1.4"),
             },
         )
@@ -962,39 +2397,43 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             (Decimal("1010"), Decimal("986"), Decimal("1.4")),
         )
 
-    def test_wedge_2r_owner_floor_both_sides_and_exact_boundary(self):
+    def test_wedge_owner_1point5_floor_both_sides_and_exact_boundary(self):
         for direction, extreme, weak_reference, valid_reference in (
-            ("LONG", 990.1, 1006.0, 1011.0),  # 1.5R and exactly 2R
-            ("SHORT", 1009.9, 994.0, 989.0),
+            ("LONG", 990.1, 1005.9, 1006.0),  # 1.49R and exactly 1.5R
+            ("SHORT", 1009.9, 994.1, 994.0),
         ):
             with self.subTest(direction=direction):
                 skipped = self._rr_check(direction, reference=weak_reference, extreme=extreme)
                 self.assertEqual(skipped[0], "SKIPPED_POOR_RR")
-                self.assertEqual(Decimal(skipped[1]["rr"]), Decimal("1.5"))
-                self.assertEqual(Decimal(skipped[1]["min_rr"]), Decimal("2"))
+                self.assertLess(Decimal(skipped[1]["rr"]), Decimal("1.5"))
+                self.assertEqual(Decimal(skipped[1]["min_rr"]), Decimal("1.5"))
                 self.assertIsNone(self._rr_check(
                     direction, reference=valid_reference, extreme=extreme,
                 ))
 
-    def test_environment_cannot_lower_wedge_2r_floor_but_can_raise_it(self):
+    def test_environment_cannot_lower_owner_1point5_floor_but_can_raise_it(self):
         for raw in (None, "0", "1.4", "1.6", "abc", "-1", "11", "NaN", ""):
             with self.subTest(env=raw):
                 skipped = self._rr_check("LONG", reference=1006.0, extreme=990.1, env=raw)
-                self.assertEqual(skipped[0], "SKIPPED_POOR_RR")
-                self.assertEqual(Decimal(skipped[1]["min_rr"]), Decimal("2"))
+                if raw == "1.6":
+                    self.assertEqual(skipped[0], "SKIPPED_POOR_RR")
+                    self.assertEqual(Decimal(skipped[1]["min_rr"]), Decimal("1.6"))
+                else:
+                    self.assertIsNone(skipped)
         self.assertIsNone(self._rr_check("LONG", reference=1011.0, extreme=990.1, env="2"))
         stricter = self._rr_check("LONG", reference=1011.0, extreme=990.1, env="2.5")
         self.assertEqual(stricter[0], "SKIPPED_POOR_RR")
         self.assertEqual(Decimal(stricter[1]["min_rr"]), Decimal("2.5"))
 
-    def test_owner_bbusdt_example_is_not_wedge_eligible(self):
+    def test_owner_bbusdt_example_is_not_rejected_solely_for_rr_1point54(self):
         from robot_market_confirmation import risk_reward_ratio
         rr = risk_reward_ratio(
             "LONG", entry_price=Decimal("0.00891976"),
             stop_price=Decimal("0.008756"), take_price=Decimal("0.009172"),
         )
         self.assertGreater(rr, Decimal("1.5"))
-        self.assertLess(rr, robot_protection.wedge_min_entry_rr())
+        self.assertGreaterEqual(rr, robot_protection.wedge_min_entry_rr())
+        # Other admission and protection gates remain independent.
 
     def test_entry_rr_unavailable_blocks_initial_entry(self):
         # A zero-width frozen target cannot yield a valid TAKE.
@@ -1009,7 +2448,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             skipped = self.monitor._entry_rr_skip(record, plan)
         self.assertEqual(skipped[0], "SKIPPED_RR_UNAVAILABLE")
         self.assertEqual(skipped[1]["entry_price"], "100")
-        self.assertEqual(skipped[1]["min_rr"], "2")
+        self.assertEqual(skipped[1]["min_rr"], "1.5")
         self.assertIn("error", skipped[1])
         self.assertIn("[ROBOT ENTRY RR UNAVAILABLE]", output.getvalue())
 
@@ -1037,7 +2476,7 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         skipped = self._rr_check("LONG", reference=991.0, extreme=990.1, env="0")
         self.assertEqual(skipped[0], "SKIPPED_POOR_RR")
         self.assertEqual(Decimal(skipped[1]["rr"]), Decimal("0"))
-        self.assertEqual(skipped[1]["min_rr"], "2")
+        self.assertEqual(skipped[1]["min_rr"], "1.5")
 
     def test_poor_rr_candidate_places_no_limit_and_is_terminated_with_reason(self):
         # start_width=1 keeps the frozen take close: rr is about 1.9 (default fixture is above 10).
@@ -1100,6 +2539,141 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(record.robot_state["execution"]["limit_order_id"], "test-limit-1")
         self.assertEqual(self.armed_entry_coverage, [SYMBOL])
         self.assertEqual(self.released_entry_coverage, [])
+
+    def test_existing_pattern_flow_can_defer_wedge_entry_without_new_signal(self):
+        from robot_entry_flow_evidence import (
+            CandidateBoundFlowEvidence, FlowTransition,
+        )
+        from dataclasses import replace
+        self._create_candidate()
+        record = self._drive_to_retest_detected(push_followup_candle=False)
+        receipt_time = 1_800_000
+        positive = FlowTransition(
+            known_at_ms=receipt_time, current_delta_fraction=Decimal("0.5"),
+            current_price_change_bps=Decimal("10"),
+            buy_wave_accelerating=True, sell_wave_accelerating=False,
+            sell_impact_fading=False, buy_impact_fading=False,
+            bid_refill_observed=None, ask_refill_observed=None,
+            sell_absorption_candidate=None, buy_absorption_candidate=None,
+        )
+        receipt = CandidateBoundFlowEvidence(
+            candidate_id=record.candidate_id, symbol=record.symbol.value,
+            direction="LONG", state_revision=record.state_revision,
+            source_kind="BYBIT_TRIPLE_CLOSED_M1_CERTIFIED",
+            closed_at_ms=receipt_time, decision_ms=receipt_time,
+            print_facts_sha256="a" * 64,
+            source_complete=True, receipt_cutoff_proven=True,
+            transport_generation_proven=True, transition=positive,
+        )
+        # A foreign revision cannot place the existing candidate's order.
+        self.monitor.bind_pattern_flow_observer(
+            lambda _: replace(receipt, state_revision=receipt.state_revision - 1),
+        )
+        self.feed.push(SYMBOL, _candle_at(104, high=99, low=97, close=98))
+        self.clock.value = receipt_time + 500
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.store.get_robot_candidate(record.candidate_id).status, "APPROVED")
+
+        # A missing certified observation cannot restore an old-pattern
+        # entry while flow opt-in is active. A valid SAME-ID receipt admits
+        # the original LIMIT owner, not a new IMPULSE_FLOW strategy.
+        self.monitor._get_pattern_flow_evidence = lambda _: None
+        self.feed.push(SYMBOL, _candle_at(105, high=99, low=97, close=98))
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.executor.limit_calls, [])
+        self.monitor._get_pattern_flow_evidence = lambda _: receipt
+        self.feed.push(SYMBOL, _candle_at(106, high=99, low=97, close=98))
+        self.assertEqual(self.monitor.tick(), (record.candidate_id,))
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        self.assertEqual(self.executor.limit_calls[0].symbol, SYMBOL)
+
+    def test_compatible_pattern_flow_preserves_canonical_entry_limit(self):
+        from robot_entry_flow_evidence import CandidateBoundFlowEvidence, FlowTransition
+        self._create_candidate()
+        record = self._drive_to_retest_detected()
+        self.clock.value = 1_800_500
+        transition = FlowTransition(
+            known_at_ms=1_800_000, current_delta_fraction=Decimal("0.4"),
+            current_price_change_bps=Decimal("8"),
+            buy_wave_accelerating=True, sell_wave_accelerating=False,
+            sell_impact_fading=False, buy_impact_fading=False,
+            bid_refill_observed=None, ask_refill_observed=None,
+            sell_absorption_candidate=None, buy_absorption_candidate=None,
+        )
+        receipt = CandidateBoundFlowEvidence(
+            candidate_id=record.candidate_id, symbol=record.symbol.value,
+            direction="LONG", state_revision=record.state_revision,
+            source_kind="BYBIT_TRIPLE_CLOSED_M1_CERTIFIED",
+            closed_at_ms=1_800_000, decision_ms=1_800_000,
+            print_facts_sha256="b" * 64, source_complete=True,
+            receipt_cutoff_proven=True, transport_generation_proven=True,
+            transition=transition,
+        )
+        self.monitor.bind_pattern_flow_observer(lambda _: receipt)
+        self.assertEqual(self.monitor.tick(), (record.candidate_id,))
+        self.assertEqual(len(self.executor.limit_calls), 1)
+        record = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(record.robot_state["execution"]["limit_order_id"], "test-limit-1")
+
+    def test_l_shape_retest_flow_defers_only_before_first_canonical_limit(self):
+        self.monitor._impulse_l_shape_paper_enabled = True
+        snap = _l_shape_snapshot()
+        record, _ = self.store.create_robot_candidate(
+            candidate_id="lshape-flow-1", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot=snap, approved_at_ms=1, updated_at_ms=1,
+        )
+        state, _ = robot_l_shape.initialize_state({
+            "candidate_id": record.candidate_id, "status": "APPROVED",
+            "timeframe": "5", "signal_snapshot": snap,
+        })
+        self.store.save_robot_candidate_state(
+            record.candidate_id, status="APPROVED", robot_state=state,
+            expected_revision=record.state_revision, updated_at_ms=2,
+        )
+        self.feed.push(
+            SYMBOL, {"time_ms": T0_MS + 60_000, "high": Decimal("101"),
+                     "low": Decimal("99.5"), "close": Decimal("100.4")},
+        )
+        self.monitor.tick()
+        record = self.store.get_robot_candidate(record.candidate_id)
+        self.assertEqual(record.robot_state["phase"], "RETEST_DETECTED")
+        # First-release scope leaves native L-shape timing unchanged.
+        self.monitor._impulse_l_shape_paper_enabled = False
+        self.monitor.bind_pattern_flow_observer(lambda _: None)
+        self.assertTrue(self.monitor._pattern_flow_allows_entry(record))
+        self.monitor._get_pattern_flow_evidence = None
+        self.monitor._impulse_l_shape_paper_enabled = True
+        # Exact-ID mismatch cannot create the L-shape entry order.
+        from robot_entry_flow_evidence import CandidateBoundFlowEvidence
+        from tests.test_robot_pattern_flow_overlay import transition
+        bad = CandidateBoundFlowEvidence(
+            candidate_id="wrong-owner", symbol=record.symbol.value,
+            direction="LONG", state_revision=record.state_revision,
+            source_kind="BYBIT_TRIPLE_CLOSED_M1_CERTIFIED",
+            closed_at_ms=1_800_000, decision_ms=1_800_010,
+            print_facts_sha256="a" * 64, source_complete=True,
+            receipt_cutoff_proven=True, transport_generation_proven=True,
+            transition=transition(known_at_ms=1_800_010),
+        )
+        self.clock.value = 1_800_500
+        self.monitor.bind_pattern_flow_observer(lambda _: bad)
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.executor.limit_calls, [])
+        self.assertEqual(self.store.get_robot_candidate(record.candidate_id).status,
+                         "APPROVED")
+        self.monitor._get_pattern_flow_evidence = lambda _: None
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.executor.limit_calls, [])
+        # Only the bound original L-shape receipt may unlock the existing
+        # protected 1-WV LIMIT and its ordinary STOP/TAKE lifecycle.
+        from dataclasses import replace
+        self.monitor._get_pattern_flow_evidence = lambda _: replace(
+            bad, candidate_id=record.candidate_id,
+        )
+        self.assertEqual(self.monitor.tick(), (record.candidate_id,))
+        self.assertEqual(len(self.executor.limit_calls), 1)
 
     def test_resting_entry_limit_is_never_created_without_armed_coverage(self):
         # RVL-R4: a refused arm, or no bound arm at all, leaves the candidate pre-LIMIT.
@@ -1738,8 +3312,11 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         position_key = PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
         self.assertEqual(self.store.get_position_projection(position_key).side, PositionSide.LONG)
 
-    def test_post_fill_rr_below_two_keeps_protection_and_closes_without_open_trade(self):
-        """A safely admitted LIMIT can fill at a price that collapses Net RR."""
+    def test_post_fill_rr_below_two_keeps_protected_owned_trade_without_emergency_close(self):
+        """Below-2R after a real fill is a recorded economics exception,
+        NEVER evidence that proven STOP/TAKE failed. The exact fill remains an
+        OPEN Robot trade (no phantom exit, no second Market command).
+        """
         self._create_candidate()
         self._drive_to_retest_detected()
         self.monitor.tick()
@@ -1755,21 +3332,68 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         ):
             self.monitor.tick()
         record = self.store.get_robot_candidate("candidate-1")
-        self.assertEqual(record.status, "INVALIDATED")
-        self.assertIsNone(self.store.get_robot_trade("robot-trade-candidate-1"))
+        self.assertEqual(record.status, "OPEN")
+        trade = self.store.get_robot_trade("robot-trade-candidate-1")
+        self.assertIsNotNone(trade)
+        self.assertEqual(trade.entry_quantity, Decimal("1"))
+        self.assertEqual(trade.average_entry, Decimal("81"))
+        self.assertIsNone(trade.exit_time_ms)
         self.assertEqual(
             [name for name, _ in self.executor.protection_calls],
-            ["create_stop", "create_take", "full_close"],
+            ["create_stop", "create_take"],
         )
-        self.assertIn(
-            "POST_FILL_NET_RR_BELOW_2",
-            record.robot_state["execution"]["protection_failure"],
-        )
+        exception = record.robot_state["execution"]["post_fill_policy_exception"]
+        self.assertEqual(exception["reason"], "POST_FILL_NET_RR_BELOW_2")
+        self.assertLess(Decimal(exception["actual_net_rr"]), Decimal("2"))
         self.assertEqual(
             self.store.get_position_projection(
                 PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
             ).side,
-            PositionSide.FLAT,
+            PositionSide.LONG,
+        )
+        self.monitor.tick()  # OPEN does not retry a Market close.
+        self.assertNotIn("full_close", [n for n, _ in self.executor.protection_calls])
+
+    def test_post_fill_low_rr_requires_confirmed_active_protection_not_just_prices(self):
+        """A stale/unconfirmed STOP/TAKE projection must not create OPEN ownership."""
+        from dataclasses import replace
+        self._create_candidate()
+        self._drive_to_retest_detected()
+        self.monitor.tick()
+        order_id = self.store.get_robot_candidate(
+            "candidate-1"
+        ).robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81")
+        )
+        # The monitor owns a distinct thread-local SQLiteStore connection;
+        # patching the fixture writer connection does not affect its reads.
+        monitor_store = self.monitor._store()
+        original = monitor_store.get_protection_projection
+
+        def unconfirmed_after_submit(key):
+            projection = original(key)
+            if (projection is not None and projection.stop_loss is not None
+                    and projection.take_profit is not None):
+                return replace(projection, status="unknown")
+            return projection
+
+        with patch.object(
+            RobotBreakoutMonitor, "_frozen_prices",
+            return_value=(Decimal("80"), Decimal("82")),
+        ), patch.object(
+            monitor_store, "get_protection_projection",
+            side_effect=unconfirmed_after_submit,
+        ):
+            self.monitor.tick()
+        self.assertIsNone(self.store.get_robot_trade("robot-trade-candidate-1"))
+        self.assertEqual(
+            self.store.get_robot_candidate("candidate-1").status,
+            "INVALIDATED",
+        )
+        self.assertEqual(
+            [name for name, _ in self.executor.protection_calls],
+            ["create_stop", "create_take", "full_close"],
         )
 
     def test_aioz_short_fee_aware_actual_fill_rr_regression(self):
@@ -1955,52 +3579,193 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         position_key = PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
         self.assertEqual(self.store.get_position_projection(position_key).side, PositionSide.LONG)
 
-    def test_repeated_tick_during_pending_emergency_close_is_idempotent_and_no_new_entry(self):
-        """While an emergency close is pending (ambiguous outcome), repeated
-        ticks must keep reconciling the same close -- never open a new entry
-        -- and once the close genuinely completes and reads back FLAT, the
-        candidate becomes terminal exactly once."""
+    def test_full_close_already_flat_without_exact_command_receipt_stays_fenced(self):
+        """The API's COMPLETED/already_flat response has no actual Market command."""
         self._create_candidate(start_width=0.0)
         self._drive_to_retest_detected()
-        self._place_legacy_unfiltered_limit()  # reproduce an older, already-admitted order
+        self._place_legacy_unfiltered_limit()
         order_id = self.store.get_robot_candidate("candidate-1").robot_state["execution"]["limit_order_id"]
-        self.executor.fill_resting_limit(order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"))
-        limit_calls_before = list(self.executor.limit_calls)
-        market_calls_before = list(self.executor.market_calls)
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
 
-        self.executor.full_close_status = CommandResultStatus.REJECTED
-        first_advance = self.monitor.tick()
-        self.assertEqual(first_advance, ("candidate-1",))
+        def misleading_already_flat(request):
+            self.executor._flatten(request.symbol)
+            return CommandResult(
+                request.client_action_id.value, CommandResultStatus.COMPLETED,
+                "already_flat", "position is already flat",
+            )
+
+        with patch.object(self.executor, "full_close", side_effect=misleading_already_flat) as close:
+            self.monitor.tick()
+        self.assertEqual(close.call_count, 1)
         record = self.store.get_robot_candidate("candidate-1")
         self.assertEqual(record.status, "APPROVED")
-        self.assertEqual(self.executor.limit_calls, limit_calls_before)  # no duplicate LIMIT
-        self.assertEqual(self.executor.market_calls, market_calls_before)  # no duplicate Market entry
-
-        # Recovery: the exchange/runtime now genuinely accepts the close.
-        self.executor.full_close_status = CommandResultStatus.COMPLETED
-        second_advance = self.monitor.tick()
-
-        self.assertEqual(second_advance, ("candidate-1",))
-        record = self.store.get_robot_candidate("candidate-1")
-        self.assertEqual(record.status, "INVALIDATED")
-        self.assertIsNone(self.store.get_robot_trade("robot-trade-candidate-1"))
+        self.assertTrue(record.robot_state["execution"]["emergency_close_pending"])
         self.assertEqual(
-            [name for name, _ in self.executor.protection_calls],
-            ["full_close", "full_close"],
+            self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, Symbol(SYMBOL)),
+            ("candidate-1",),
         )
-        # Both attempts used the exact same deterministic action id.
-        first_request, second_request = (
-            call[1] for call in self.executor.protection_calls
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
         )
-        self.assertEqual(first_request.client_action_id, second_request.client_action_id)
-        self.assertEqual(self.executor.limit_calls, limit_calls_before)
-        self.assertEqual(self.executor.market_calls, market_calls_before)
 
-        # Terminal: a further tick must not attempt yet another close.
-        third_advance = self.monitor.tick()
-        self.assertEqual(third_advance, ())
-        self.assertEqual(len(self.executor.protection_calls), 2)
+    def test_full_close_foreign_command_receipt_stays_fenced_even_if_flat(self):
+        """COMPLETED for another command cannot retire this persisted intent."""
+        self._create_candidate(start_width=0.0)
+        self._drive_to_retest_detected()
+        self._place_legacy_unfiltered_limit()
+        order_id = self.store.get_robot_candidate("candidate-1").robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
 
+        def foreign_command(request):
+            self.executor._flatten(request.symbol)
+            return CommandResult(
+                request.client_action_id.value, CommandResultStatus.COMPLETED,
+                "closed", "some other command completed", "cmd_foreign",
+            )
+
+        with patch.object(self.executor, "full_close", side_effect=foreign_command):
+            self.monitor.tick()
+        record = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(record.status, "APPROVED")
+        self.assertTrue(record.robot_state["execution"]["emergency_close_pending"])
+        self.assertEqual(
+            self.store.robot_symbol_quarantine_candidate_ids(ACCOUNT_ID, Symbol(SYMBOL)),
+            ("candidate-1",),
+        )
+
+    def test_repeated_tick_during_pending_emergency_close_is_idempotent_and_no_new_entry(self):
+        """Unknown close outcome holds the candidate; a repeated tick never
+        sends another aggregate full_close, regardless of the stable label."""
+        self._create_candidate(start_width=0.0)
+        self._drive_to_retest_detected()
+        self._place_legacy_unfiltered_limit()
+        order_id = self.store.get_robot_candidate("candidate-1").robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
+        self.executor.full_close_status = CommandResultStatus.REJECTED
+        self.monitor.tick()
+        record = self.store.get_robot_candidate("candidate-1")
+        intent = record.robot_state["execution"]["emergency_close_intent"]
+        self.assertTrue(record.robot_state["execution"]["emergency_close_pending"])
+        self.assertEqual(intent["entry_order_ids"], [order_id])
+        self.assertEqual(intent["entry_quantity"], "1")
+        self.assertEqual(intent["symbol"], SYMBOL)
+        self.assertEqual(intent["account_id"], "paper")
+        self.assertEqual(intent["dispatch_outcome"], "UNKNOWN")
+        self.assertEqual(len(intent["entry_execution_ids"]), 1)
+        self.assertEqual(len([x for x in self.executor.protection_calls if x[0] == "full_close"]), 1)
+
+        # A later tick cannot repeat even if the transport would now succeed.
+        self.executor.full_close_status = CommandResultStatus.COMPLETED
+        self.monitor.tick()
+        self.monitor.tick()
+        self.assertEqual(self.store.get_robot_candidate("candidate-1").status, "APPROVED")
+        self.assertEqual(len([x for x in self.executor.protection_calls if x[0] == "full_close"]), 1)
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
+        self.assertEqual(
+            self.store.get_position_projection(
+                PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
+            ).side, PositionSide.LONG,
+        )
+
+    def test_emergency_intent_is_durable_before_first_full_close(self):
+        self._create_candidate(start_width=0.0)
+        self._drive_to_retest_detected()
+        self._place_legacy_unfiltered_limit()
+        order_id = self.store.get_robot_candidate("candidate-1").robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
+        original_close = self.executor.full_close
+
+        def assert_prepared(request):
+            persisted = self.store.get_robot_candidate("candidate-1")
+            self.assertEqual(persisted.status, "APPROVED")
+            execution = persisted.robot_state["execution"]
+            self.assertTrue(execution["emergency_close_pending"])
+            intent = execution["emergency_close_intent"]
+            self.assertEqual(intent["client_action_id"], request.client_action_id.value)
+            from terminal.application.command_identity import robot_emergency_close_identity
+            identity = robot_emergency_close_identity(
+                request.client_action_id.value, request.symbol,
+            )
+            self.assertEqual(intent["command_id"], identity.command_id.value)
+            self.assertEqual(intent["order_link_id"], identity.order_link_id)
+            self.assertEqual(intent["entry_order_ids"], [order_id])
+            self.assertEqual(intent["entry_position_version"],
+                             self.store.get_position_projection(
+                                 PositionKey(ACCOUNT_ID, Category.LINEAR, Symbol(SYMBOL), 0)
+                             ).version)
+            self.assertEqual(len(intent["entry_execution_ids"]), 1)
+            return original_close(request)
+
+        with patch.object(self.executor, "full_close", side_effect=assert_prepared) as close:
+            self.monitor.tick()
+        self.assertEqual(close.call_count, 1)
+        self.assertEqual(self.store.get_robot_candidate("candidate-1").status, "INVALIDATED")
+
+    def test_emergency_close_transport_loss_remains_fenced_across_ticks(self):
+        self._create_candidate(start_width=0.0)
+        self._drive_to_retest_detected()
+        self._place_legacy_unfiltered_limit()
+        order_id = self.store.get_robot_candidate("candidate-1").robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
+        with patch.object(
+            self.executor, "full_close", side_effect=RuntimeError("unknown transport result"),
+        ) as close:
+            self.monitor.tick()
+            self.monitor.tick()
+            self.assertEqual(close.call_count, 1)
+        candidate = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(candidate.status, "APPROVED")
+        self.assertTrue(candidate.robot_state["execution"]["emergency_close_pending"])
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
+
+    def test_emergency_intent_persist_failure_prevents_close_dispatch(self):
+        """A failed durable write cannot trigger any aggregate close."""
+        self._create_candidate(start_width=0.0)
+        self._drive_to_retest_detected()
+        self._place_legacy_unfiltered_limit()
+        order_id = self.store.get_robot_candidate("candidate-1").robot_state["execution"]["limit_order_id"]
+        self.executor.fill_resting_limit(
+            order_id, SYMBOL, OrderSide.BUY, Decimal("1"), Decimal("81"),
+        )
+        # Monitor keeps its own per-thread SQLiteStore connection.
+        monitor_store = self.monitor._store()
+        original_save = monitor_store.save_robot_candidate_state
+
+        def fail_intent(candidate_id, **kwargs):
+            if (kwargs["robot_state"].get("execution") or {}).get("emergency_close_intent"):
+                raise RuntimeError("durable intent write failed")
+            return original_save(candidate_id, **kwargs)
+
+        with patch.object(monitor_store, "save_robot_candidate_state", side_effect=fail_intent):
+            self.monitor.tick()
+        self.assertEqual(
+            [name for name, _ in self.executor.protection_calls if name == "full_close"],
+            [],
+        )
+        candidate = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(candidate.status, "APPROVED")
+        self.assertNotIn("emergency_close_intent", candidate.robot_state["execution"])
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
 
     def test_finalize_trade_fences_without_protection_when_entry_projection_is_missing(self):
         self._create_candidate()
@@ -2359,6 +4124,198 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         current = self.store.get_robot_candidate(record.candidate_id)
         self.assertEqual(current.state_revision, 1)
 
+    def test_invalid_frozen_candidate_isolated_before_independent_protected_box_stop(self):
+        """Real SQLiteStore: invalid A is inert, B can fill and finish via STOP."""
+        faulted = self._create_invalid_frozen_candidate()
+        before = self.store.get_robot_candidate(faulted.candidate_id)
+        self.assertEqual(self.monitor.tick(), (faulted.candidate_id,))
+        after = self.store.get_robot_candidate(faulted.candidate_id)
+        self.assertEqual(after.status, "INVALIDATED")
+        self.assertEqual(
+            after.robot_state["paper_quarantine"]["reason"], "FROZEN_INIT_INVALID",
+        )
+        self.assertEqual(after.snapshot_sha256, before.snapshot_sha256)
+        self.assertEqual(after.signal_snapshot, before.signal_snapshot)
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+        self.assertIsNone(
+            self.store.get_robot_trade(f"robot-trade-{faulted.candidate_id}")
+        )
+        self.assertFalse(self.store.load_executions_for_symbol(
+            ACCOUNT_ID, faulted.symbol,
+        ))
+
+        # The existing full Box lifecycle uses a different symbol, the same
+        # serialized owner and true store writes: entry fill, STOP execution,
+        # linked RESOLVED obligation and immutable closed PnL.
+        stale_b, source_b, proof_b, trade_id_b, obligation_b = (
+            self._prove_real_closed_box_stop_for_stale_take()
+        )
+        healthy_b = self.store.get_robot_trade(trade_id_b)
+        self.assertEqual(healthy_b.exit_reason, "STOP")
+        self.assertEqual(healthy_b.exit_price, proof_b.average_exit)
+        self.assertEqual(healthy_b.realized_pnl_usdt, proof_b.realized_pnl)
+        self.assertEqual(healthy_b.fees_costs_usdt, proof_b.accumulated_fee)
+        self.assertEqual(
+            self.store.get_paper_protection_obligation(
+                obligation_b.obligation_id,
+            ).status, "RESOLVED",
+        )
+        self.assertEqual(self.store.get_robot_candidate(stale_b.candidate_id).status, "CLOSED")
+        self.assertEqual(self.store.get_robot_candidate(faulted.candidate_id), after)
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+
+        # A remains excluded even on subsequent ticks; there is no retry
+        # of its malformed frozen geometry or fresh trade.
+        self.monitor.tick()
+        self.assertEqual(self.store.get_robot_candidate(faulted.candidate_id), after)
+
+    def test_invalid_frozen_with_foreign_active_limit_fences_account(self):
+        """Unknown execution on A must never be called an inert candidate."""
+        faulted = self._create_invalid_frozen_candidate()
+        order, _ = self.store.create_paper_limit(
+            client_action_id="fault-a-foreign-limit",
+            request_fingerprint="fault-a-foreign-limit",
+            order_id=OrderId("fault-a-foreign-limit"),
+            order_link_id="fault-a-foreign-limit-link",
+            trading_account_id=ACCOUNT_ID,
+            symbol=faulted.symbol, side=OrderSide.BUY,
+            price=Decimal("94"), quantity=Decimal("1"), created_at_ms=1,
+        )
+        self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.store.get_robot_candidate(faulted.candidate_id).status, "APPROVED")
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
+        self.assertEqual(
+            self.store.get_paper_limit(order.order_id.value, ACCOUNT_ID).status,
+            "open",
+        )
+
+    def test_invalid_frozen_unresolved_account_obligation_fences(self):
+        """A seemingly flat symbol is not independent of unknown account risk."""
+        faulted = self._create_invalid_frozen_candidate()
+        monitor_store = self.monitor._store()
+        with patch.object(
+            monitor_store,
+            "load_unresolved_paper_protection_obligations",
+            return_value=(SimpleNamespace(symbol=Symbol("ELSEUSDT")),),
+        ):
+            self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.store.get_robot_candidate(faulted.candidate_id).status, "APPROVED")
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status,
+            "RECONCILIATION_REQUIRED",
+        )
+
+    def test_invalid_frozen_cas_conflict_never_claims_quarantine(self):
+        """A racing candidate update cannot be invalidated from stale proof."""
+        faulted = self._create_invalid_frozen_candidate()
+        monitor_store = self.monitor._store()
+        with patch.object(
+            monitor_store, "save_robot_candidate_state",
+            side_effect=ConcurrentUpdate("other owner changed candidate"),
+        ):
+            self.assertEqual(self.monitor.tick(), ())
+        self.assertEqual(self.store.get_robot_candidate(faulted.candidate_id).status, "APPROVED")
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+
+    def test_invalid_frozen_quarantine_write_failure_fences_account(self):
+        """Quarantine write failure cannot be treated as local isolation."""
+        faulted = self._create_invalid_frozen_candidate()
+        peer = self._create_candidate("healthy-b", symbol="GOODUSDT")
+        monitor_store = self.monitor._store()
+        with patch.object(
+            monitor_store, "save_robot_candidate_state",
+            side_effect=OSError("injected quarantine write failure"),
+        ):
+            self.assertNotIn(faulted.candidate_id, self.monitor.tick())
+        self.assertEqual(self.store.get_robot_candidate(faulted.candidate_id).status, "APPROVED")
+        runtime = self.store.get_robot_runtime_state(ACCOUNT_ID)
+        self.assertEqual(runtime.recovery_status, "RECONCILIATION_REQUIRED")
+        self.assertIn("ROBOT_FROZEN_INIT_QUARANTINE_PERSIST_UNPROVEN", runtime.reason)
+        self.assertFalse(self.monitor._read_admission_gate()[0])
+        self.assertIsNone(self.store.get_robot_trade(f"robot-trade-{peer.candidate_id}"))
+        self.assertEqual(self.executor.limit_calls, [])
+
+    def test_repeated_inert_candidate_fault_is_quarantined_without_stopping_peers(self):
+        self._create_candidate("candidate-a", symbol=SYMBOL)
+        self._create_candidate("candidate-b", symbol="OTHERUSDT")
+        self.monitor.tick()  # Initialize both candidates without execution.
+        original_advance = self.monitor._advance_one
+
+        def failing_one(record):
+            if record.candidate_id == "candidate-a":
+                raise robot_state_machine.RobotStateMachineError("invalid frozen candidate state")
+            return original_advance(record)
+
+        with patch.object(self.monitor, "_advance_one", side_effect=failing_one):
+            for _ in range(3):
+                self.monitor.tick()
+
+        quarantined = self.store.get_robot_candidate("candidate-a")
+        healthy = self.store.get_robot_candidate("candidate-b")
+        self.assertEqual(quarantined.status, "INVALIDATED")
+        self.assertEqual(
+            quarantined.robot_state["paper_quarantine"]["reason"],
+            "REPEATED_CANDIDATE_ERROR",
+        )
+        self.assertEqual(healthy.status, "APPROVED")
+        self.assertEqual(
+            self.store.get_robot_runtime_state(ACCOUNT_ID).recovery_status, "READY",
+        )
+
+    def test_repeated_error_with_resting_limit_does_not_quarantine(self):
+        self._create_candidate()
+        self.monitor.tick()
+        self.store.create_paper_limit(
+            client_action_id="paper-candidate-test-limit",
+            request_fingerprint="paper-candidate-test-limit",
+            order_id=OrderId("paper-candidate-test-limit"),
+            order_link_id="paper-candidate-test-link",
+            trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL),
+            side=OrderSide.BUY,
+            price=Decimal("80"),
+            quantity=Decimal("1"),
+            created_at_ms=self.clock(),
+        )
+        with patch.object(
+            self.monitor, "_advance_one",
+            side_effect=robot_state_machine.RobotStateMachineError("stuck"),
+        ):
+            for _ in range(3):
+                self.monitor.tick()
+        candidate = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(candidate.status, "APPROVED")
+        self.assertNotIn("paper_quarantine", candidate.robot_state)
+
+    def test_repeated_error_with_execution_intent_does_not_quarantine(self):
+        self._create_candidate()
+        self.monitor.tick()
+        record = self.store.get_robot_candidate("candidate-1")
+        state = dict(record.robot_state)
+        state["execution"] = {"late_market_intent": {"command_id": "pending"}}
+        self.store.save_robot_candidate_state(
+            record.candidate_id, status="APPROVED", robot_state=state,
+            expected_revision=record.state_revision, updated_at_ms=self.clock(),
+        )
+        with patch.object(
+            self.monitor, "_advance_one",
+            side_effect=robot_state_machine.RobotStateMachineError("stuck"),
+        ):
+            for _ in range(3):
+                self.monitor.tick()
+        candidate = self.store.get_robot_candidate("candidate-1")
+        self.assertEqual(candidate.status, "APPROVED")
+        self.assertNotIn("paper_quarantine", candidate.robot_state)
+
     def test_two_candidates_on_different_symbols_are_independent(self):
         self._create_candidate("candidate-a", symbol=SYMBOL)
         self._create_candidate("candidate-b", symbol="OTHERUSDT")
@@ -2418,6 +4375,29 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
             ACCOUNT_ID, mode=mode, recovery_status=recovery_status,
             reason=None, expected_version=current.version, updated_at_ms=self.clock(),
         )
+
+    def test_pre_entry_guard_fences_unproven_emergency_symbol_not_sibling(self):
+        self._create_candidate()
+        self._create_candidate(candidate_id="candidate-peer", symbol="SOLUSDT")
+        record = self.store.get_robot_candidate("candidate-1")
+        old, _ = self.store.create_robot_candidate(
+            candidate_id="old-uncertain", trading_account_id=ACCOUNT_ID,
+            symbol=Symbol(SYMBOL), status="APPROVED",
+            signal_snapshot={"symbol": SYMBOL, "pattern": "Falling Wedge", "old": True},
+            approved_at_ms=1001, updated_at_ms=1001,
+        )
+        self.store.save_robot_candidate_state(
+            old.candidate_id, status="INVALIDATED",
+            robot_state={"execution": {"emergency_close_intent": {
+                "candidate_id": old.candidate_id, "dispatch_outcome": "UNKNOWN",
+            }}},
+            expected_revision=0, updated_at_ms=1002,
+        )
+        reason = self.monitor._pre_entry_block_reason(record)
+        self.assertIn("ROBOT_SYMBOL_QUARANTINED", reason)
+        self.assertIn("old-uncertain", reason)
+        peer = self.store.get_robot_candidate("candidate-peer")
+        self.assertIsNone(self.monitor._pre_entry_block_reason(peer))
 
     def test_pre_entry_guard_allows_multiple_owned_limits_but_blocks_foreign(self):
         self._create_candidate()
@@ -2955,6 +4935,106 @@ class RobotBreakoutMonitorTests(unittest.TestCase):
         self.assertEqual(trade.take_price, Decimal("110"))
 
 
+class RobotBoxSourceAccountFenceTests(unittest.TestCase):
+    """A durable Box source belongs to the same Robot trading account."""
+
+    def test_recovered_box_source_must_match_monitor_account(self):
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitorError
+
+        monitor = object.__new__(RobotBreakoutMonitor)
+        monitor._account_id = TradingAccountId("paper")
+        source_id = "box-plan-original"
+        record = SimpleNamespace(
+            candidate_id="approved-box-child", symbol=Symbol(SYMBOL),
+            signal_snapshot={"pattern": "IKIGAI_BOX", "source_box_candidate_id": source_id},
+            robot_state={"source_box_candidate_id": source_id},
+        )
+        store = Mock()
+        monitor._store = lambda: store
+
+        for account in (TradingAccountId("other-paper"), TradingAccountId("paper")):
+            source = SimpleNamespace(
+                candidate_id=source_id, status="BOX_PLAN_ONLY",
+                symbol=Symbol(SYMBOL), trading_account_id=account,
+                signal_snapshot={"pattern": "IKIGAI_BOX", "identity": {"symbol": SYMBOL}},
+            )
+            store.get_robot_candidate.return_value = source
+            with self.subTest(source_account=account):
+                if account != monitor._account_id:
+                    with self.assertRaisesRegex(
+                        RobotBreakoutMonitorError, "Box source plan is unavailable or mismatched",
+                    ):
+                        monitor._box_source(record, {})
+                else:
+                    self.assertIs(monitor._box_source(record, {}), source)
+                store.get_robot_candidate.assert_called_with(source_id)
+
+        # Even a same-account plan never belongs to a different symbol.
+        store.get_robot_candidate.return_value = SimpleNamespace(
+            status="BOX_PLAN_ONLY", symbol=Symbol("OTHERUSDT"),
+            trading_account_id=monitor._account_id,
+            signal_snapshot={"pattern": "IKIGAI_BOX", "identity": {"symbol": "OTHERUSDT"}},
+        )
+        with self.assertRaises(RobotBreakoutMonitorError):
+            monitor._box_source(record, {})
+
+
+
+    def test_mutable_box_state_cannot_redirect_immutable_source(self):
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitorError
+
+        monitor = object.__new__(RobotBreakoutMonitor)
+        monitor._account_id = ACCOUNT_ID
+        store = Mock()
+        monitor._store = lambda: store
+        source_id = "box-plan-original"
+        record = SimpleNamespace(
+            symbol=Symbol(SYMBOL),
+            signal_snapshot={"pattern": "IKIGAI_BOX", "source_box_candidate_id": source_id},
+            robot_state={"source_box_candidate_id": source_id},
+        )
+        original_source = SimpleNamespace(
+            candidate_id=source_id, status="BOX_PLAN_ONLY",
+            symbol=Symbol(SYMBOL), trading_account_id=ACCOUNT_ID,
+            signal_snapshot={"pattern": "IKIGAI_BOX", "identity": {"symbol": SYMBOL}},
+        )
+        store.get_robot_candidate.return_value = original_source
+
+        # A valid normal handoff still resolves the exact immutable source.
+        self.assertIs(monitor._box_source(record, {}), original_source)
+        self.assertIs(monitor._box_source(
+            record, {"source_box_candidate_id": source_id},
+        ), original_source)
+
+        # Even another plan for the same account/symbol must never replace
+        # the immutable snapshot's chosen source during replay or recovery.
+        store.get_robot_candidate.reset_mock()
+        record.robot_state = {"source_box_candidate_id": "box-plan-other"}
+        with self.assertRaisesRegex(RobotBreakoutMonitorError, "conflicts with frozen"):
+            monitor._box_source(record, {})
+        store.get_robot_candidate.assert_not_called()
+
+        record.robot_state = {"source_box_candidate_id": source_id}
+        with self.assertRaisesRegex(RobotBreakoutMonitorError, "conflicts with frozen"):
+            monitor._box_source(record, {"source_box_candidate_id": "box-plan-other"})
+        store.get_robot_candidate.assert_not_called()
+
+        # The source must remain an actual Box, not a different pattern
+        # reusing the same account/symbol and source candidate ID.
+        store.get_robot_candidate.return_value = SimpleNamespace(
+            status="BOX_PLAN_ONLY", symbol=Symbol(SYMBOL),
+            trading_account_id=ACCOUNT_ID,
+            signal_snapshot={"pattern": "MIRROR", "identity": {"symbol": SYMBOL}},
+        )
+        with self.assertRaises(RobotBreakoutMonitorError):
+            monitor._box_source(record, {})
+
+        # A candidate without its frozen source identity is unprovable.
+        record.signal_snapshot = {"pattern": "IKIGAI_BOX"}
+        with self.assertRaisesRegex(RobotBreakoutMonitorError, "lacks source plan identity"):
+            monitor._box_source(record, {})
+
+
 class RobotBreakoutMonitorRealThreadTests(unittest.TestCase):
     """Post-closure regression test for the CR-ROBOT-BREAKOUT-MONITOR-001
     SQLiteStore thread-ownership bug (see DOCUMENTS/ROBOT_RUN_INDEX.md): the
@@ -3017,6 +5097,287 @@ class RobotBreakoutMonitorRealThreadTests(unittest.TestCase):
             )
             self.assertEqual(record.robot_state["phase"], robot_state_machine.PHASE_WAITING_BREAKOUT)
             self.assertGreaterEqual(record.state_revision, 1)
+
+
+
+
+class ImpulseNativeMarketMatcherAgeFenceTests(unittest.TestCase):
+    """Native owner must NEVER execute a stale GTC from a completed impulse."""
+
+    def test_ready_robot_matches_only_within_exact_quote_lifetime(self):
+        import robot_entry_limit
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        order_id = OrderId("robot-impulse-order-1")
+        candidate = SimpleNamespace(
+            status="APPROVED", robot_state={
+                "phase": "WAITING_RETEST",
+                "execution": {
+                    "entry_mode": "IMPULSE_EARLY_LIMIT",
+                    "limit_order_id": order_id.value,
+                    "impulse_entry_intent": {"decision_ms": 180_000},
+                    "entry_admission_version": 5,
+                },
+            },
+        )
+        account = TradingAccountId("paper")
+        runtime = SimpleNamespace(
+            _paper_account_id=account, _account_id=account,
+            store=SimpleNamespace(
+                load_active_robot_entry_orders=lambda _account, _symbol: {
+                    order_id.value: (Symbol(SYMBOL), 5),
+                },
+                load_active_robot_candidates_for_symbol=lambda _account, _symbol: (candidate,),
+                get_robot_runtime_state=lambda _account: SimpleNamespace(
+                    mode="ROBOT_RUNNING", recovery_status="READY", version=5,
+                ),
+                robot_symbol_quarantine_candidate_ids=lambda _account, _symbol: (),
+            ),
+            _robot_linked_entry_limits=lambda _symbol: {order_id.value: 5},
+        )
+        active = (SimpleNamespace(order_id=order_id),)
+        match = lambda at: PaperRuntime._robot_entry_limit_ids_fenced_by_admission(
+            runtime, Symbol(SYMBOL), active, event_received_at_ms=at,
+        )
+        self.assertEqual(match(179_999), frozenset({order_id.value}))
+        self.assertEqual(match(180_000), frozenset())
+        runtime.store.robot_symbol_quarantine_candidate_ids = lambda _account, _symbol: ("quarantined",)
+        self.assertEqual(match(180_000), frozenset({order_id.value}))
+        runtime.store.robot_symbol_quarantine_candidate_ids = lambda _account, _symbol: ()
+        self.assertEqual(match(
+            180_000 + robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS
+        ), frozenset())
+        self.assertEqual(match(
+            180_001 + robot_entry_limit.IMPULSE_ENTRY_LIMIT_MAX_AGE_MS
+        ), frozenset({order_id.value}))
+        self.assertEqual(match(None), frozenset({order_id.value}))
+        candidate.robot_state["execution"]["impulse_entry_intent"] = {}
+        self.assertEqual(match(180_001), frozenset({order_id.value}))
+
+
+class ImpulseEntryProtectionCoverageTests(unittest.TestCase):
+    """Protect the real early entry even though its phase is not RETEST_DETECTED."""
+
+    def test_native_runtime_roles_keep_early_limit_coverage(self):
+        from terminal.runtime.paper_runtime import PaperRuntime
+
+        record = SimpleNamespace(
+            status="APPROVED", symbol=Symbol(SYMBOL),
+            robot_state={
+                "phase": "WAITING_RETEST",
+                "execution": {
+                    "entry_mode": "IMPULSE_EARLY_LIMIT",
+                    "limit_order_id": "native-impulse-limit-1",
+                },
+            },
+        )
+        order = SimpleNamespace(status="open", filled_quantity=Decimal("0"))
+        runtime = object.__new__(PaperRuntime)
+        runtime._paper_account_id = ACCOUNT_ID
+        runtime.store = SimpleNamespace(
+            load_active_robot_candidate_states=lambda _acct: (record,),
+            load_unresolved_paper_protection_obligations=lambda _acct: (),
+            get_paper_limit=lambda _oid, _acct: order,
+        )
+        self.assertEqual(
+            runtime.robot_protection_coverage_roles(), {SYMBOL: "ENTRY_PENDING"},
+        )
+        order.status = "cancelled"
+        self.assertEqual(runtime.robot_protection_coverage_roles(), {})
+        order.filled_quantity = Decimal("0.5")
+        self.assertEqual(
+            runtime.robot_protection_coverage_roles(), {SYMBOL: "ENTRY_PENDING"},
+        )
+        record.status = "OPEN"
+        self.assertEqual(runtime.robot_protection_coverage_roles(), {SYMBOL: "EXPOSURE"})
+
+
+class ImpulseEarlyWedgeResearchOwnerTests(unittest.TestCase):
+    """Protected Robot's owner observes early timing but never places an order."""
+
+    @staticmethod
+    def harness(*, paper=True, with_flow=True, admitted=True):
+        from tests.test_robot_entry_limit import PostBreakoutWedgeImpulseQuoteTests
+
+        fixture = PostBreakoutWedgeImpulseQuoteTests
+        holder = object.__new__(RobotBreakoutMonitor)
+        holder._account_id = TradingAccountId("paper" if paper else "live")
+        holder._impulse_early_paper_enabled = False
+        holder._wedge_native_first_entry = False
+        holder._get_pattern_flow_evidence = (
+            (lambda _r: fixture.receipt()) if with_flow else None
+        )
+        holder._get_market_book = lambda _s: fixture.book()
+        holder._tick_size_provider = lambda _s: Decimal("0.01")
+        holder._clock_ms = lambda: 180_100
+        holder._late_market_max_book_age_ms = 1_000
+        holder._read_admission_gate = lambda: (admitted, False)
+        holder._active_other_owner_candidate_ids = lambda _r: ()
+        holder._pre_entry_block_reason = lambda _r: None
+        saved = []
+        holder._store = lambda: SimpleNamespace(
+            save_robot_candidate_state=lambda *args, **kwargs:
+                saved.append(dict(kwargs["robot_state"])),
+        )
+        holder._get_closed_candle = lambda _s: None
+        holder._action_executor = None  # Unexpected order dispatch must crash.
+        return holder, fixture.host(), saved
+
+    def test_wedge_monitor_persists_one_pre_retest_proposal_without_order(self):
+        from robot_entry_limit import verify_frozen_post_breakout_impulse_quote
+
+        owner, host, saved = self.harness()
+        self.assertTrue(owner._advance_one(host))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["phase"], "WAITING_RETEST")
+        self.assertEqual(saved[0]["breakout_index"], host.robot_state["breakout_index"])
+        self.assertNotIn("execution", saved[0])
+        quote = saved[0]["impulse_entry_research"]
+        self.assertIs(quote["trading_authorized"], False)
+        self.assertTrue(verify_frozen_post_breakout_impulse_quote(host, quote))
+        host.robot_state = saved[0]
+        host.state_revision += 1
+        self.assertTrue(verify_frozen_post_breakout_impulse_quote(host, quote))
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(len(saved), 1)
+
+    def test_no_paper_admission_flow_or_book_never_persists_proposal(self):
+        for opts in (
+            {"paper": False},
+            {"with_flow": False},
+            {"admitted": False},
+        ):
+            with self.subTest(opts=opts):
+                owner, host, saved = self.harness(**opts)
+                self.assertFalse(owner._advance_one(host))
+                self.assertEqual(saved, [])
+        owner, host, saved = self.harness()
+        owner._get_market_book = lambda _s: None
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(saved, [])
+
+    def test_optional_source_outage_and_cas_failure_do_not_quarantine(self):
+        owner, host, saved = self.harness()
+        def broken_source(_record):
+            raise RuntimeError("temporary ws disconnected")
+        owner._get_pattern_flow_evidence = broken_source
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(saved, [])
+
+        owner, host, saved = self.harness()
+        def conflicting_save(**_kwargs):
+            raise RuntimeError("concurrent candidate revision")
+        owner._store = lambda: SimpleNamespace(
+            save_robot_candidate_state=conflicting_save,
+        )
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(saved, [])
+
+    def test_foreign_position_and_book_uncertainty_never_prepare(self):
+        owner, host, saved = self.harness()
+        owner._active_other_owner_candidate_ids = lambda _r: ("foreign-owner",)
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(saved, [])
+        owner, host, saved = self.harness()
+        owner._pre_entry_block_reason = lambda _r: "FOREIGN_POSITION"
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(saved, [])
+        owner, host, saved = self.harness()
+        owner._get_market_book = lambda _s: None
+        self.assertFalse(owner._advance_one(host))
+        self.assertEqual(saved, [])
+
+
+
+class NativeEntryPassInterleaveTests(unittest.TestCase):
+    def test_native_entry_between_steps_skips_stale_record_and_preserves_idle_guard(self):
+        import threading
+
+        monitor = object.__new__(RobotBreakoutMonitor)
+        monitor._tick_pass_lock = threading.Lock()
+        monitor._tick_lock = threading.Lock()
+        monitor._started = True
+        monitor._stop = threading.Event()
+        monitor._account_id = ACCOUNT_ID
+        monitor._box_impulse_paper_enabled = True
+        monitor._wedge_native_first_entry = False
+        peer = SimpleNamespace(candidate_id="peer", status="APPROVED",
+                               trading_account_id=ACCOUNT_ID,
+                               signal_snapshot={"pattern": "Triangle Compression"},
+                               robot_state={}, state_revision=1)
+        host = SimpleNamespace(candidate_id="box", status="APPROVED",
+                               trading_account_id=ACCOUNT_ID,
+                               signal_snapshot={"pattern": "IKIGAI_BOX"},
+                               robot_state={"phase": "BOX_ENTRY_READY"}, state_revision=1)
+        current = {row.candidate_id: row for row in (peer, host)}
+        handoffs = []
+
+        def commit(record, epoch):
+            handoffs.append((record.candidate_id, epoch))
+            current[record.candidate_id] = SimpleNamespace(
+                **{**vars(record), "state_revision": 2})
+            return current[record.candidate_id]
+
+        monitor._action_executor = SimpleNamespace(box_impulse_entry=commit)
+        steps = []
+
+        def advance(record):
+            steps.append(record.candidate_id)
+            # Even a valid handoff cannot interleave with an active step.
+            self.assertFalse(monitor.on_box_impulse_observation(host, 7))
+            return True
+
+        monitor._advance_one = advance
+
+        def candidates(*_):
+            yield peer
+            # The complete pass remains non-idle even between action locks.
+            with self.assertRaisesRegex(RuntimeError, "robot_entry_tick_busy"):
+                with monitor.shutdown_idle_guard():
+                    self.fail("shutdown interleaved with pass")
+            self.assertTrue(monitor.on_box_impulse_observation(host, 7))
+            yield host
+
+        monitor._store = lambda: SimpleNamespace(
+            load_robot_candidates_by_status=candidates,
+            get_robot_candidate=current.get,
+        )
+        self.assertEqual(monitor.tick(), ("peer",))
+        self.assertEqual(steps, ["peer"])
+        self.assertEqual(handoffs, [("box", 7)])
+        with monitor.shutdown_idle_guard():
+            self.assertFalse(monitor.on_box_impulse_observation(host, 7))
+        self.assertEqual(handoffs, [("box", 7)])
+
+
+    def test_failed_fresh_read_does_not_abort_peer_step_or_record_execution_fault(self):
+        import threading
+
+        monitor = object.__new__(RobotBreakoutMonitor)
+        monitor._tick_pass_lock = threading.Lock()
+        monitor._tick_lock = threading.Lock()
+        monitor._wedge_native_first_entry = False
+        monitor._account_id = ACCOUNT_ID
+        first = SimpleNamespace(candidate_id="first", status="APPROVED",
+                                signal_snapshot={}, robot_state={})
+        peer = SimpleNamespace(candidate_id="peer", status="APPROVED",
+                               signal_snapshot={}, robot_state={})
+
+        def read(candidate_id):
+            if candidate_id == first.candidate_id:
+                raise RuntimeError("fresh read unavailable")
+            return peer
+
+        monitor._store = lambda: SimpleNamespace(
+            load_robot_candidates_by_status=lambda *_: (first, peer),
+            get_robot_candidate=read,
+        )
+        monitor._advance_one = Mock(return_value=True)
+        monitor._record_execution_error = Mock()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(monitor.tick(), ("peer",))
+        monitor._advance_one.assert_called_once_with(peer)
+        monitor._record_execution_error.assert_not_called()
 
 
 if __name__ == "__main__":

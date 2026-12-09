@@ -1,7 +1,11 @@
+import fibonacciStyle from "./fibonacciStyle.json";
+
 export const DRAWING_SCHEMA_VERSION = 1;
-export const FIBONACCI_LEVELS = [
-  0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236,
-] as const;
+export const DEFAULT_DRAWING_STYLE = { color: fibonacciStyle.lineColor, lineWidth: fibonacciStyle.lineWidth } as const;
+export const FIBONACCI_LEVELS: readonly number[] = Object.freeze(fibonacciStyle.levels);
+export const FIBONACCI_BAND_COLORS: readonly string[] = Object.freeze(
+  fibonacciStyle.bandRgb.map(rgb => `rgb(${rgb.join(" ")} / ${fibonacciStyle.bandOpacity.darkCanvas * 100}%)`),
+);
 
 export type DrawingTool =
   | "select"
@@ -26,6 +30,10 @@ export interface DrawingObject {
   style: { color: string; lineWidth: number };
   locked: boolean;
   hidden: boolean;
+  /** Only for read-only projected overlays; original Scanner reference stays dashed. */
+  referenceStroke?: "solid" | "dashed";
+  /** Price-only historical Fibonacci grid in a current-candle reference layer. */
+  referenceExtendRight?: true;
 }
 export interface DrawingDocument {
   version: 1;
@@ -45,7 +53,7 @@ export const createDrawing = (
     `drawing-${Date.now()}-${Math.random()}`,
   type,
   anchors: [anchor],
-  style: { color: "#e0b45b", lineWidth: 1.5 },
+  style: { ...DEFAULT_DRAWING_STYLE },
   locked: false,
   hidden: false,
 });
@@ -117,27 +125,68 @@ export function rulerMeasurement(
   };
 }
 
+/** Reset only editable lines from the verified immutable Scanner reference. */
+export function originalEditableDrawings(reference: readonly DrawingObject[]): DrawingObject[] {
+  return reference.map((drawing) => ({
+    ...drawing,
+    id: `editable:${drawing.id}`,
+    anchors: drawing.anchors.map((anchor) => ({ ...anchor })),
+    style: { ...DEFAULT_DRAWING_STYLE },
+    locked: false,
+    hidden: false,
+    referenceStroke: undefined,
+  }));
+}
+
+const snapshotDrawings = (drawings: readonly DrawingObject[]): DrawingObject[] =>
+  drawings.map((drawing) => ({
+    ...drawing,
+    anchors: drawing.anchors.map((anchor) => ({ ...anchor })),
+    style: { ...drawing.style },
+  }));
+
 export class DrawingHistory {
   private past: DrawingObject[][] = [];
   private future: DrawingObject[][] = [];
-  constructor(public current: DrawingObject[] = []) {}
+  public current: DrawingObject[];
+  constructor(initial: DrawingObject[] = []) {
+    this.current = snapshotDrawings(initial);
+  }
+  /** Reindex the entire undo/redo history when candles are prepended. Prices
+   * and the actual candle identities must remain unchanged. */
+  prependCandles(count: number) {
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error("Invalid candle prefix");
+    if (count === 0) return this.current;
+    const shift = (drawings: DrawingObject[]) => drawings.map((drawing) => ({
+      ...drawing,
+      anchors: drawing.anchors.map((anchor) => ({ ...anchor, logical: anchor.logical + count })),
+    }));
+    this.past = this.past.map(shift);
+    this.future = this.future.map(shift);
+    this.current = shift(this.current);
+    return this.current;
+  }
+  canUndo() { return this.past.length > 0; }
   commit(next: DrawingObject[]) {
-    this.past.push(this.current);
-    this.current = next;
+    // One pointer gesture / completed drawing = one reversible step.
+    // Ignore ineffective gestures rather than inserting phantom Undo steps.
+    if (JSON.stringify(next) === JSON.stringify(this.current)) return this.current;
+    this.past.push(snapshotDrawings(this.current));
+    this.current = snapshotDrawings(next);
     this.future = [];
     return this.current;
   }
   undo() {
     const value = this.past.pop();
     if (!value) return this.current;
-    this.future.push(this.current);
+    this.future.push(snapshotDrawings(this.current));
     this.current = value;
     return this.current;
   }
   redo() {
     const value = this.future.pop();
     if (!value) return this.current;
-    this.past.push(this.current);
+    this.past.push(snapshotDrawings(this.current));
     this.current = value;
     return this.current;
   }

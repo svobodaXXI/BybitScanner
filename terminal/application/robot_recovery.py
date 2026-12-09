@@ -8,9 +8,11 @@ never submits, retries, amends, cancels, or closes an exchange order.
 from __future__ import annotations
 
 import robot_l_shape
+from robot_state_machine import RobotStateMachineError
+from scanner_geometry_cursor import ScannerGeometryCursorError
 
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 from robot_restart_recovery import (
     EXPIRED_AT_APEX,
@@ -19,10 +21,12 @@ from robot_restart_recovery import (
     ROBOT_RUNNING,
     ROBOT_STOPPED,
     RestartDecision,
+    RobotRestartError,
     reconcile_restart,
 )
 from scanner_geometry_cursor import default_scanner_geometry_cursor_provider
 from terminal.domain.models import Category, PositionKey, PositionSide, TradingAccountId
+from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
 from terminal.persistence.sqlite_store import (
     ConcurrentUpdate,
     PersistenceError,
@@ -30,9 +34,13 @@ from terminal.persistence.sqlite_store import (
     SQLiteStore,
 )
 
+if TYPE_CHECKING:
+    from terminal.exchange.events import InstrumentSnapshot
+
 RECONCILING = "RECONCILING"
 READY = "READY"
 PAUSED = "PAUSED"
+PAPER_CANDIDATE_QUARANTINED = "PAPER_CANDIDATE_QUARANTINED"
 
 
 class RobotRecoveryError(RuntimeError):
@@ -62,6 +70,7 @@ class RobotRecoveryCoordinator:
         *,
         latest_geometry_index_provider: Callable[[str, Mapping[str, object]], int] | None = None,
         clock_ms: Callable[[], int],
+        instrument_provider: Callable[[str], InstrumentSnapshot] | None = None,
     ) -> None:
         self._store = store
         self._account_id = trading_account_id
@@ -69,6 +78,7 @@ class RobotRecoveryCoordinator:
             latest_geometry_index_provider or default_scanner_geometry_cursor_provider()
         )
         self._clock_ms = clock_ms
+        self._instrument_provider = instrument_provider
 
     def recover(self) -> RobotRecoveryResult:
         now_ms = self._now_ms()
@@ -192,18 +202,114 @@ class RobotRecoveryCoordinator:
         try:
             if not hold_reconciling:
                 self._validate_open_trade_integrity()
-            geometry_indices = self._latest_geometry_indices(approved)
-            status, decisions = reconcile_restart(
+            # OPEN positions remain account-level authority. Candidate-only
+            # replay failures are evaluated independently in PAPER; a broken
+            # pre-execution candidate must not discard unrelated opportunities.
+            status, position_decisions = reconcile_restart(
                 durable_mode=ROBOT_RUNNING,
                 open_robot_positions=open_positions,
-                approved_candidates=tuple(self._candidate_payload(item) for item in approved),
-                latest_geometry_index_by_candidate=geometry_indices,
+                approved_candidates=(),
+                latest_geometry_index_by_candidate={},
             )
             if status != ROBOT_RUNNING:
                 raise RobotRecoveryError(f"unexpected restart status: {status}")
+            decisions = list(position_decisions)
+            for candidate in approved:
+                staged_triangle = self._is_staged_triangle(candidate)
+                if staged_triangle and (
+                    not self._store.prove_approved_candidate_never_traded(candidate)
+                    or self._store.get_robot_reentry_attempt_index(
+                        self._account_id, candidate.candidate_id) is not None
+                    or self._store.get_protection_projection(PositionKey(
+                        self._account_id, Category.LINEAR, candidate.symbol, 0)) is not None
+                ):
+                    raise RobotRecoveryError("Triangle targeting has unproven execution lineage")
+                try:
+                    if staged_triangle:
+                        from robot_state_machine import (
+                            initialize_triangle_from_m5, triangle_snapshot_live_at,
+                            PHASE_EXPIRED_AT_APEX, EVENT_EXPIRED_AT_APEX,
+                        )
+                        canonical, _ = initialize_triangle_from_m5(self._candidate_payload(candidate))
+                        current = dict(candidate.robot_state)
+                        current.pop("revision", None)
+                        # Validate the new admission-owned capital marker
+                        # independently, then compare the entire geometry state.
+                        comparable = dict(current)
+                        if "entry_capital_stage" in comparable:
+                            from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                            marker = comparable.pop("entry_capital_stage")
+                            if marker != {"stage": TARGETING_CAPITAL_STAGE,
+                                          "snapshot_sha256": candidate.snapshot_sha256}:
+                                raise RobotRecoveryError("Triangle targeting capital marker is invalid")
+                        if comparable != canonical or candidate.signal_snapshot.get("symbol") != candidate.symbol.value:
+                            raise RobotRecoveryError("Triangle staged targeting state is not canonical")
+                        # A directionless targeting host never consumes missed
+                        # candles. The next entry still requires fresh native flow.
+                        live = triangle_snapshot_live_at(candidate.signal_snapshot, self._now_ms())
+                        state = current if live else {
+                            **current, "phase": PHASE_EXPIRED_AT_APEX,
+                            "last_event": EVENT_EXPIRED_AT_APEX,
+                        }
+                        decisions.append(RestartDecision(
+                            RESUME_WAITING if live else EXPIRED_AT_APEX,
+                            candidate_id=candidate.candidate_id,
+                            reason="TRIANGLE_TARGETING_NO_REPLAY" if live else EVENT_EXPIRED_AT_APEX,
+                            state=state,
+                        ))
+                        continue
+                    self._validate_pending_boundary_entry(candidate, hold_reconciling=hold_reconciling)
+                    indices = self._latest_geometry_indices((candidate,))
+                    candidate_status, candidate_decisions = reconcile_restart(
+                        durable_mode=ROBOT_RUNNING,
+                        open_robot_positions=(),
+                        approved_candidates=(self._candidate_payload(candidate),),
+                        latest_geometry_index_by_candidate=indices,
+                    )
+                    if candidate_status != ROBOT_RUNNING:
+                        raise RobotRecoveryError("unexpected candidate restart status")
+                    decisions.extend(candidate_decisions)
+                except (
+                    RobotRestartError, RobotStateMachineError,
+                    robot_l_shape.RobotLShapeError, ScannerGeometryCursorError,
+                    RobotRecoveryError,
+                ) as exc:
+                    # Missing market-data evidence is not proof of an invalid
+                    # candidate. Do not terminalize a valid setup on a transient
+                    # closed-candle outage.
+                    if isinstance(exc, ScannerGeometryCursorError) and (
+                        # A bad/absent candle timestamp is untrusted external
+                        # evidence, NOT proof that the frozen candidate is bad.
+                        # Keep recovery fenced until fresh evidence exists.
+                        (
+                            "evidence is unavailable" in str(exc)
+                            or "latest closed candle" in str(exc)
+                            or str(exc).startswith((
+                                "Scanner closed 1m candle ",
+                                "closed candle time ",
+                            ))
+                        )
+                    ):
+                        raise
+                    if not self._candidate_is_inert(candidate):
+                        raise
+                    quarantined_state = dict(candidate.robot_state or {})
+                    quarantined_state["paper_quarantine"] = {
+                        "reason": "CANDIDATE_RECOVERY_INVALID",
+                        "error_type": type(exc).__name__,
+                        "at_ms": self._now_ms(),
+                    }
+                    decisions.append(RestartDecision(
+                        PAPER_CANDIDATE_QUARANTINED,
+                        candidate_id=candidate.candidate_id,
+                        reason="isolated pre-execution PAPER candidate",
+                        state=quarantined_state,
+                    ))
             by_candidate = {item.candidate_id: item for item in approved}
             for decision in decisions:
-                if decision.status not in {RESUME_WAITING, EXPIRED_AT_APEX}:
+                if decision.status not in {
+                    RESUME_WAITING, EXPIRED_AT_APEX, PAPER_CANDIDATE_QUARANTINED,
+                }:
                     continue
                 if decision.candidate_id not in by_candidate or decision.state is None:
                     raise RobotRecoveryError("restart decision lacks durable candidate state")
@@ -222,7 +328,11 @@ class RobotRecoveryCoordinator:
                     continue
                 self._store.save_robot_candidate_state(
                     candidate.candidate_id,
-                    status="EXPIRED" if decision.status == EXPIRED_AT_APEX else "APPROVED",
+                    status=(
+                        "INVALIDATED" if decision.status == PAPER_CANDIDATE_QUARANTINED
+                        else "EXPIRED" if decision.status == EXPIRED_AT_APEX
+                        else "APPROVED"
+                    ),
                     robot_state=dict(decision.state),
                     expected_revision=candidate.state_revision,
                     updated_at_ms=self._now_ms(),
@@ -243,7 +353,7 @@ class RobotRecoveryCoordinator:
                     if hold_reconciling else None
                 ),
             )
-            return RobotRecoveryResult(runtime, decisions)
+            return RobotRecoveryResult(runtime, tuple(decisions))
         except Exception as exc:
             runtime = self._mark_reconciliation_required(runtime, exc)
             return RobotRecoveryResult(runtime, ())
@@ -255,6 +365,49 @@ class RobotRecoveryCoordinator:
             and runtime.mode == ROBOT_RUNNING
             and runtime.recovery_status == READY
         )
+
+    def _candidate_is_inert(self, candidate) -> bool:
+        """Prove a failing PAPER candidate has no execution or exposure lineage.
+
+        A candidate label alone is never evidence of zero risk. Existing
+        canonical store reads decide whether the candidate can be locally
+        invalidated; missing evidence raises and retains the global fence.
+        """
+        if self._account_id.value != "paper" or candidate.status != "APPROVED":
+            return False
+        # A persisted command intent can exist before an active limit or
+        # position projection. Never quarantine a candidate that may still
+        # have execution lineage just because the current account is FLAT.
+        execution = (candidate.robot_state or {}).get("execution") or {}
+        if not isinstance(execution, Mapping) or set(execution) - {
+            "last_execution_error", "last_attempt_at_ms",
+            "attempt_count", "paper_candidate_error",
+        }:
+            return False
+        if self._store.get_robot_trade(f"robot-trade-{candidate.candidate_id}") is not None:
+            return False
+        symbol = candidate.symbol
+        if self._store.get_open_robot_trade_for_symbol(self._account_id, symbol):
+            return False
+        if self._store.load_active_robot_entry_orders(self._account_id, symbol):
+            return False
+        if self._store.load_active_paper_limits(self._account_id, symbol):
+            return False
+        if any(
+            command.trading_account_id == self._account_id and command.symbol == symbol
+            for command in self._store.load_unfinished_commands()
+        ):
+            return False
+        position = self._store.get_position_projection(
+            PositionKey(self._account_id, Category.LINEAR, symbol, 0)
+        )
+        if position is not None and (
+            position.side is not PositionSide.FLAT or position.quantity.value != 0
+        ):
+            return False
+        if self._store.load_unresolved_paper_protection_obligations(self._account_id):
+            return False
+        return True
 
     def _validate_open_trade_integrity(self) -> None:
         """Prove durable OPEN Robot lifecycle state before reopening admission.
@@ -312,6 +465,22 @@ class RobotRecoveryCoordinator:
                 else PositionSide.SHORT if trade.direction == "SHORT"
                 else None
             )
+            execution = (candidate.robot_state or {}).get("execution") or {}
+            catapult = execution.get("wedge_catapult_intent") if isinstance(execution, Mapping) else None
+            if isinstance(catapult, Mapping) and catapult.get("version") in (2, 3):
+                raise RobotRecoveryError(
+                    f"Robot remainder catapult requires reconciliation for {candidate.symbol.value}"
+                )
+            if (isinstance(execution, Mapping)
+                    and "wedge_be_partial_intent" in execution):
+                prove_wedge_partial_remainder(
+                    self._store, trade, position,
+                    self._store.get_protection_projection(position_key),
+                    tick_size=(self._instrument_provider(trade.symbol.value).tick_size
+                               if self._instrument_provider is not None else None),
+                )
+                continue
+
             if (
                 expected_side is None
                 or position is None
@@ -335,6 +504,53 @@ class RobotRecoveryCoordinator:
                     f"Robot protection is incomplete for {candidate.symbol.value}"
                 )
 
+    def _validate_pending_boundary_entry(self, candidate, *, hold_reconciling):
+        phase = (candidate.robot_state or {}).get("phase")
+        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+            return
+        from terminal.application.triangle_impulse_entry import (
+            triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
+            l_shape_owned_order_identity_valid, mirror_owned_order_identity_valid,
+        )
+
+        wedge = phase == "WEDGE_IMPULSE_ENTRY"
+        l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
+        mirror = phase == "MIRROR_IMPULSE_ENTRY"
+        identity_valid = (mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
+                          wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
+        family = "MIRROR" if mirror else "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
+        try:
+            intent = candidate.robot_state["execution"]["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
+            order = self._store.get_robot_paper_limit_by_create_action(
+                self._account_id, candidate.symbol, intent["client_action_id"])
+            if order is None or not identity_valid(candidate, order):
+                raise RobotRecoveryError(f"{family} pending entry ownership is unproven")
+            if order.filled_quantity > 0:
+                # A crash between fill and protection must never be treated
+                # as a flat candidate or a new entry. Explicit reconciliation
+                # runs the canonical pending-entry protection path.
+                if not hold_reconciling:
+                    raise RobotRecoveryError(f"{family} pending fill requires protection reconciliation")
+                return
+            position = self._store.get_position_projection(
+                PositionKey(self._account_id, Category.LINEAR, candidate.symbol, 0))
+            if (self._store.load_executions_for_order(self._account_id, order.order_id)
+                    or (position is not None and
+                        (position.side is not PositionSide.FLAT or position.quantity.value != 0))):
+                raise RobotRecoveryError(f"{family} unfilled entry flat evidence is unproven")
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            raise RobotRecoveryError(f"{family} pending entry ownership is unproven") from exc
+
+    @staticmethod
+    def _is_staged_triangle(candidate) -> bool:
+        state = candidate.robot_state or {}
+        return (
+            candidate.signal_snapshot.get("pattern") == "Triangle Compression"
+            and state.get("phase") == "WAITING_BREAKOUT"
+            and state.get("execution") in (None, {})
+        )
+
     @staticmethod
     def _needs_geometry_evidence(candidate) -> bool:
         """True if recovery asks the geometry-index provider about this candidate."""
@@ -345,6 +561,9 @@ class RobotRecoveryCoordinator:
                 and candidate.robot_state.get("phase") == "BOX_ENTRY_READY"
             )
             or robot_l_shape.is_l_shape_snapshot(candidate.signal_snapshot)
+            or RobotRecoveryCoordinator._is_staged_triangle(candidate)
+            or (candidate.robot_state or {}).get("phase") in (
+                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
         )
 
     def symbols_needing_geometry_evidence(self) -> tuple[str, ...]:

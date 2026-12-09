@@ -52,16 +52,26 @@ export function ModePanel({
                 onTradeDetails={setRequestedTradeEpisodeId}
                 onStatistics={() => setStatisticsRequest((value) => value + 1)}
                 onTerminal={() => props.onModeChange("TERMINAL")}
+                onEditor={() => props.onModeChange("EDITOR")}
                 onRobotControls={() => setRobotManagerOpen(true)}
                 accountControl={<AccountMenu open={props.accountOpen ?? false}
                   onToggle={props.onAccountToggle ?? (() => {})}
                   workspaceProjection={props.accountWorkspaceProjection ?? null}
                   mode={props.onModeAccountSelect ? "AUTOPILOT" : undefined} selectedAccountId={props.modeAccountId}
+                  otherWorkspaceAccountId={props.otherWorkspaceAccountId}
                   onSelectAccount={props.onModeAccountSelect}
                   modeAccountError={props.modeAccountError} />}
               />
               <AutopilotDiaryControls
             accountKey={accountKey}
+            accountMenu={{
+              workspaceProjection: props.accountWorkspaceProjection ?? null,
+              mode: props.onModeAccountSelect ? "AUTOPILOT" : undefined,
+              selectedAccountId: props.modeAccountId,
+              otherWorkspaceAccountId: props.otherWorkspaceAccountId,
+              onSelectAccount: props.onModeAccountSelect,
+              modeAccountError: props.modeAccountError,
+            }}
             tradeEpisodeId={autopilotTradeEpisodeId}
             requestedTradeEpisodeId={requestedTradeEpisodeId}
             requestedStatisticsCount={statisticsRequest}

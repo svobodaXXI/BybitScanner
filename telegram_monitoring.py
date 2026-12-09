@@ -34,12 +34,13 @@ import config
 import metascalp_bridge
 import signal_archive
 import telegram_bot
+from telegram_gateway_client import TelegramGatewayError
 import telegram_runtime_intent
 from telegram_labels import SCANNER_EMOJI, ROBOT_EMOJI
 from tools import stop_robot_runtime
 from robot_lifecycle_posts import (
-    build_lifecycle_keyboard, collect_new_lifecycle_events, format_lifecycle_caption,
-    load_lifecycle_state, mark_notified, save_lifecycle_state,
+    EVENT_OPENED, build_lifecycle_keyboard, collect_new_lifecycle_events,
+    format_lifecycle_caption, load_lifecycle_state, mark_notified, save_lifecycle_state,
 )
 from robot_position_chart import render_position_chart
 from robot_position_view import (
@@ -57,12 +58,14 @@ from terminal.domain.models import TradingAccountId
 from terminal.persistence.sqlite_store import RobotCandidateRecord, SQLiteStore
 from tradingview_bridge import create_tradingview_url
 from notification import build_tradingview_keyboard
+from telegram_market import MarketRadar, RADAR_INTERVAL_SECONDS
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 OFFSET_FILE = PROJECT_ROOT / "review_queue" / ".telegram_offset"
 LIFECYCLE_STATE_FILE = PROJECT_ROOT / "review_queue" / ".robot_lifecycle_notified"
 LIFECYCLE_POLL_SECONDS = 10
+LIFECYCLE_RETRY_COOLDOWN_MS = 300_000  # Durable five-minute backoff.
 _CHART_LOCK = threading.Lock()
 PAPER_ACCOUNT_ID = TradingAccountId("paper")
 DB_PATH = Path(os.environ.get("BYBITSCANNER_PAPER_DB", "paper_runtime.sqlite3"))
@@ -104,6 +107,88 @@ def _scanner_request(action=None):
 
 def _send_text(chat_id, text, **kwargs):
     return telegram_bot.send_message(config.TELEGRAM_TOKEN, chat_id, text, **kwargs)
+
+
+_MARKET_REQUEST_LOCK = threading.Lock()
+_MARKET_RADAR = MarketRadar()
+
+
+def _send_market(chat_id):
+    """Read the prepared card; the Telegram poller stays responsive."""
+    if not _MARKET_REQUEST_LOCK.acquire(blocking=False):
+        return
+    try:
+        threading.Thread(target=_market_worker, args=(chat_id,),
+                         name="telegram-market-request", daemon=True).start()
+    except Exception:
+        _MARKET_REQUEST_LOCK.release()
+        raise
+
+
+def _market_worker(chat_id):
+    try:
+        if not _SHUTDOWN_REQUESTED.is_set():
+            _send_text(chat_id, _MARKET_RADAR.card(int(time.time() * 1000)))
+    finally:
+        _MARKET_REQUEST_LOCK.release()
+
+
+def _run_market_radar(stop):
+    """Existing Telegram worker only; follow Scanner state read-only.
+
+    Periodic public-trade slices share the candle worker; no permanent
+    subscription or separate service. Pause/stop clears both caches.
+    """
+    from telegram_market_burst import sample_public_burst
+    source = None
+    running = False
+    next_probe = 0.0
+
+    def should_continue():
+        nonlocal running, next_probe
+        if stop.is_set() or _SHUTDOWN_REQUESTED.is_set():
+            return False
+        if time.monotonic() >= next_probe:
+            try:
+                running = (_scanner_request()["mode"] == "SCANNER_RUNNING")
+            except Exception:
+                running = False
+            next_probe = time.monotonic() + 5
+        return running
+
+    try:
+        while not stop.is_set() and not _SHUTDOWN_REQUESTED.is_set():
+            started = time.monotonic()
+            if not should_continue():
+                _MARKET_RADAR.clear()
+                stop.wait(1)
+                continue
+            try:
+                if source is None:
+                    from bybit_api import PublicRadarSource
+                    source = PublicRadarSource()
+                if source.backoff_remaining() > 0:
+                    stop.wait(1)
+                    continue
+                _MARKET_RADAR.step(source.symbols, source.candles, sample_public_burst,
+                                   now_ms=int(time.time() * 1000),
+                                   monotonic_now=time.monotonic(),
+                                   should_continue=should_continue)
+            except Exception:
+                # A public-data failure never exits the Telegram/Scanner loop.
+                stop.wait(5)
+            stop.wait(max(0, RADAR_INTERVAL_SECONDS - (time.monotonic() - started)))
+    finally:
+        _MARKET_RADAR.clear()
+        if source is not None:
+            source.close()
+
+
+def start_market_thread(stop):
+    worker = threading.Thread(target=_run_market_radar, args=(stop,),
+                              name="telegram-market-radar", daemon=True)
+    worker.start()
+    return worker
 
 
 def _send_scanner_control(chat_id):
@@ -338,6 +423,10 @@ def _with_candles(view, now_ms: int | None = None):
     """One candle request per chart, shared by the position card and lifecycle posts."""
 
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    # Closed lifecycle cards are historical: do not show the market movement
+    # after execution as if it belonged to this trade.
+    exit_ms = view.exit_time_ms if not view.is_open else None
+    as_of_ms = min(now_ms, exit_ms) if exit_ms is not None else now_ms
     minutes = view.chart_candle_minutes
     # Include older same-campaign filled executions when the exchange candle
     # window can reach them; never fetch future or unrelated-symbol history.
@@ -347,12 +436,21 @@ def _with_candles(view, now_ms: int | None = None):
                       if m.filled and (earliest is None or m.time_ms < earliest)]
         if historical:
             earliest = min(historical)
-    limit, entry_before_chart = chart_candle_limit(earliest, now_ms, minutes)
+    limit, entry_before_chart = chart_candle_limit(earliest, as_of_ms, minutes)
     candles = None
     try:
         import bybit_api
 
-        candles = bybit_api.get_candles(view.symbol, str(minutes), limit)
+        if exit_ms is None:
+            candles = bybit_api.get_candles(view.symbol, str(minutes), limit)
+        else:
+            candles = bybit_api.get_candles(
+                view.symbol, str(minutes), limit, end_ms=as_of_ms,
+            )
+            # Do not trust a provider returning post-exit candles despite the
+            # historical end bound; never silently redraw later price action.
+            if candles is not None and "time" in candles.columns:
+                candles = candles.loc[candles["time"] <= as_of_ms].copy()
         if candles is not None and len(candles):
             view = replace(
                 with_last_price(view, candles["close"].iloc[-1]),
@@ -389,8 +487,13 @@ def _send_chart_card(chat_id, view, candles, caption, reply_markup, *, require_c
             if _delivered(response):
                 return True
             raise RuntimeError(f"sendPhoto failed: {response}")
+        except TelegramGatewayError:
+            # An unknown delivery or rejection is not grounds for a second
+            # immediate text send. The lifecycle cooldown owns retries.
+            print("[POSITION CARD PHOTO GATEWAY ERROR]")
+            return False
         except Exception as exc:
-            print("[POSITION CARD PHOTO ERROR]", view.symbol, exc)
+            print("[POSITION CARD PHOTO ERROR]", view.symbol, type(exc).__name__)
     if require_chart:
         return False
     return _delivered(_send_text(chat_id, caption, reply_markup=reply_markup))
@@ -412,14 +515,28 @@ def poll_lifecycle_once(now_ms: int | None = None) -> None:
         return
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     state = load_lifecycle_state(LIFECYCLE_STATE_FILE, now_ms)
+    if now_ms < state.retry_after_ms:
+        return  # Durable suppression after restart; no replay during cooldown.
+    before_floors = (state.opened_floor, state.closed_floor)
     with _robot_store() as store:
         events = collect_new_lifecycle_events(store, state)
         pending = [
             (event, load_position_view(store, event.symbol, trade_id=event.trade_id))
             for event in events
         ]
+    if before_floors != (state.opened_floor, state.closed_floor):
+        # Persist the validated cursor before any further notifications.
+        save_lifecycle_state(LIFECYCLE_STATE_FILE, state)
     blocked = set()
     for event, view in pending:
+        # The trade may close between event selection and this read. Never
+        # render a durable CLOSED view under a stale OPENED notification.
+        # Mark only that obsolete OPENED notification; the CLOSED event remains
+        # eligible (including on the next poll after a concurrent close).
+        if event.kind == EVENT_OPENED and view is not None and not view.is_open:
+            mark_notified(state, event)
+            save_lifecycle_state(LIFECYCLE_STATE_FILE, state)
+            continue
         # "закрыта" never goes out before a failed "открыта" of the same trade.
         if event.trade_id in blocked:
             continue
@@ -429,9 +546,11 @@ def poll_lifecycle_once(now_ms: int | None = None) -> None:
             print("[LIFECYCLE SEND ERROR]", event.kind, event.trade_id, exc)
             sent = False
         if not sent:
-            print("[LIFECYCLE] not delivered, will retry:", event.kind, event.trade_id)
-            blocked.add(event.trade_id)
-            continue
+            state.retry_after_ms = now_ms + LIFECYCLE_RETRY_COOLDOWN_MS
+            save_lifecycle_state(LIFECYCLE_STATE_FILE, state)
+            print("[LIFECYCLE] delivery deferred; cooldown_seconds=300")
+            return  # Stop the batch on first failure; preserve pending IDs.
+        state.retry_after_ms = 0
         mark_notified(state, event)
         save_lifecycle_state(LIFECYCLE_STATE_FILE, state)
         print("[LIFECYCLE]", event.kind, event.symbol, event.trade_id)
@@ -475,15 +594,56 @@ PHASE_LABELS = {
 }
 
 
+_TELEGRAM_METHOD_ERROR_COUNTS: dict[tuple[str, str], int] = {}
+_TELEGRAM_METHOD_NEXT_REPORT = 0.0
+
+
+def _record_telegram_method_error(method: str, code) -> None:
+    """Bounded per-method status counters; never log payloads or identities."""
+    global _TELEGRAM_METHOD_NEXT_REPORT
+    status = str(code) if type(code) is int and 400 <= code <= 599 else "unknown"
+    key = (method, status)
+    _TELEGRAM_METHOD_ERROR_COUNTS[key] = _TELEGRAM_METHOD_ERROR_COUNTS.get(key, 0) + 1
+    now = time.monotonic()
+    if now >= _TELEGRAM_METHOD_NEXT_REPORT:
+        summary = ", ".join(
+            f"{name}:{status}={count}"
+            for (name, status), count in sorted(_TELEGRAM_METHOD_ERROR_COUNTS.items())
+        )
+        print("[TELEGRAM METHOD ERRORS]", summary)
+        _TELEGRAM_METHOD_ERROR_COUNTS.clear()
+        _TELEGRAM_METHOD_NEXT_REPORT = now + 60
+
+
 def _telegram_request(method: str, **params):
     import telegram_gateway_client
-    if telegram_gateway_client.configured():
-        if method == "getUpdates":
-            return telegram_gateway_client.get_updates(**params)
-        return telegram_gateway_client.bot_method(method, **params)
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/{method}"
-    response = requests.get(url, params=params, timeout=40)
-    return response.json()
+    try:
+        if telegram_gateway_client.configured():
+            if method == "getUpdates":
+                result = telegram_gateway_client.get_updates(**params)
+            else:
+                result = telegram_gateway_client.bot_method(method, **params)
+        else:
+            url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/{method}"
+            response = requests.get(url, params=params, timeout=40)
+            result = response.json()
+    except Exception:
+        _record_telegram_method_error(method, None)
+        raise
+    if isinstance(result, dict) and result.get("ok") is False:
+        _record_telegram_method_error(method, result.get("error_code"))
+    return result
+
+
+def _telegram_backoff_seconds(result, *, default=3) -> int:
+    """Bound an API retry_after; no request/data retry of any trading command."""
+    if not isinstance(result, dict) or result.get("error_code") != 429:
+        return default
+    params = result.get("parameters")
+    retry = params.get("retry_after") if isinstance(params, dict) else None
+    if type(retry) is int and retry > 0:
+        return min(max(default, retry), 300)
+    return default
 
 
 def _owner_id() -> str:
@@ -706,23 +866,110 @@ def _signal_archive_ids(record: RobotCandidateRecord) -> list[str]:
     return ids
 
 
+def _load_archived_candidate_source(record: RobotCandidateRecord) -> dict | None:
+    """Exact candidate archive first, then the Scanner's same-formation origin.
+
+    A Scanner writes origin:<symbol>:<timeframe>:<formation_id> alongside
+    source-original.  Older/partially archived candidates may lack their own
+    copy.  Never search by ticker alone or accept another pattern's origin.
+    """
+    original = signal_archive.load_original_signal(_signal_archive_ids(record))
+    if original is not None:
+        return original
+    snapshot = record.signal_snapshot
+    formation_id = snapshot.get("scanner_formation_id")
+    timeframe = snapshot.get("timeframe")
+    pattern = snapshot.get("pattern")
+    if (not isinstance(formation_id, str) or not formation_id
+            or len(formation_id) > 256
+            or not isinstance(pattern, str) or not pattern
+            or str(snapshot.get("symbol", "")) != record.symbol.value
+            or str(timeframe or "") not in {"1", "5"}):
+        return None
+    origin_id = f"origin:{record.symbol.value}:{timeframe}:{formation_id}"
+    original = signal_archive.load_original_signal([origin_id])
+    if (original is None
+            or original.get("candidate_id") != origin_id
+            or original.get("symbol") != record.symbol.value
+            or str(original.get("timeframe")) != str(timeframe)
+            or original.get("pattern") != pattern):
+        return None
+    return original
+
+
 def _format_signal_time(ms) -> str:
     return datetime.fromtimestamp(int(ms) / 1000, timezone.utc).strftime("%d.%m.%Y %H:%M:%S UTC")
 
 
 def _repost_keyboard(symbol: str, timeframe: str, signal_id: str | None = None) -> dict:
-    """Restore normal navigation without reactivating Robot admission."""
+    """Repost the exact source, without inventing an Editor route for a PNG-only archive."""
+    # _repost_editor_source_id resolves lineage but can intentionally fall back
+    # to an image-only candidate/archive ID. A link must carry validated frozen
+    # geometry of this specific symbol/timeframe, never just a ticker.
+    frozen = (signal_archive.load_frozen_signal_geometry(signal_id)
+              if isinstance(signal_id, str) and signal_id else None)
+    exact_source = bool(
+        isinstance(frozen, Mapping)
+        and frozen.get("signal_id") == signal_id
+        and frozen.get("symbol") == symbol
+        and str(frozen.get("timeframe")) == str(timeframe)
+    )
     try:
         rows = build_tradingview_keyboard(
             symbol, timeframe, include_review_actions=True,
             robot_candidate_id=None, robot_status_button=False,
-            signal_id=signal_id,
+            signal_id=signal_id if exact_source else None,
+            editor_available=exact_source,
         )["inline_keyboard"]
     except Exception as exc:
         print("[SIGNAL REPOST NAV ERROR]", symbol, exc)
         rows = []
     rows.append([{"text": "⬅️ К кандидатам", "callback_data": "monitor:list"}])
     return {"inline_keyboard": rows}
+
+
+def _repost_editor_source_id(original: Mapping) -> str | None:
+    """Prefer the original immutable Editor history, never a ticker match.
+
+    The live Scanner card and the later Robot candidate repost have different
+    archive IDs. Direct Scanner-recorded lineage, or a unique integrity-checked
+    legacy frozen source with identical image/text/pattern and near send time,
+    may point to the original Editor history. Pre-lineage candidate archives
+    with their own validated frozen geometry retain their own identity.
+    If neither exists, retain the archive identity for provenance; the
+    keyboard independently hides Editor unless the exact geometry validates.
+    """
+    own_id = str(original.get("candidate_id") or "").strip() or None
+    linked = original.get("source_formation_ids")
+    if isinstance(linked, list):
+        for source_id in linked:
+            if not (isinstance(source_id, str)
+                    and source_id.startswith("source-original:")
+                    and len(source_id) == len("source-original:") + 24
+                    and all(ch in "0123456789abcdef" for ch in source_id[16:])):
+                continue
+            source = signal_archive.load_original_signal([source_id])
+            if source is None:
+                continue
+            match_fields = ("symbol", "timeframe", "pattern", "text", "image_sha256")
+            if any(source.get(field) != original.get(field) for field in match_fields):
+                continue
+            frozen = signal_archive.load_frozen_signal_geometry(source_id)
+            if (frozen is not None and frozen.get("signal_id") == source_id
+                    and frozen.get("symbol") == original.get("symbol")
+                    and str(frozen.get("timeframe")) == str(original.get("timeframe"))):
+                return source_id
+    # Pre-lineage archives can be unlinked despite containing an intact
+    # source-original from the same immutable Telegram signal. Search only
+    # when no lineage was recorded and this record lacks its own frozen rays.
+    if (not linked and own_id and not own_id.startswith("source-original:")
+            and signal_archive.load_frozen_signal_geometry(own_id) is None):
+        unique = signal_archive.find_unique_legacy_frozen_source_id(original)
+        if unique is not None:
+            return unique
+    if own_id:
+        return own_id
+    return None
 
 
 def _repost_caption(original: Mapping) -> str:
@@ -741,7 +988,10 @@ def _repost_original_signal(chat_id, original: Mapping) -> bool:
     The original message is never edited or deleted.
     """
     caption = _repost_caption(original)
-    markup = _repost_keyboard(str(original.get("symbol", "")), str(original.get("timeframe", "")), str(original.get("candidate_id") or "") or None)
+    markup = _repost_keyboard(
+        str(original.get("symbol", "")), str(original.get("timeframe", "")),
+        _repost_editor_source_id(original),
+    )
     file_id = original.get("photo_file_id")
     if file_id:
         try:
@@ -770,7 +1020,7 @@ def _send_source_signal_card(chat_id, token: str) -> None:
         _send_text(chat_id, "Исходный сигнал не найден или ссылка неоднозначна.")
         return
     symbol = record.symbol.value
-    original = signal_archive.load_original_signal(_signal_archive_ids(record))
+    original = _load_archived_candidate_source(record)
     if original is not None:
         if _repost_original_signal(chat_id, original):
             return
@@ -780,7 +1030,9 @@ def _send_source_signal_card(chat_id, token: str) -> None:
             f"{SIGNAL_REPOST_MARK}\nОригинал отправлен: {_format_signal_time(original['sent_at_ms'])}\n\n"
             f"{original.get('text', '')}\n\n"
             "⚠️ Изображение оригинала не удалось отправить повторно.",
-            reply_markup=_repost_keyboard(symbol, str(original.get("timeframe", "")), str(original.get("candidate_id") or "") or None),
+            reply_markup=_repost_keyboard(
+                symbol, str(original.get("timeframe", "")), _repost_editor_source_id(original),
+            ),
         )
         return
     # No archived original (a candidate created before the archive existed, or it was
@@ -1006,6 +1258,8 @@ def _process_message(message) -> bool:
     text = str(message.get("text", "")).strip()
     command = text.split("@", 1)[0]
     handlers = {
+        "/market": _send_market,
+        "Рынок": _send_market,
         "/terminal": _send_workspace,
         "/scanner": _send_scanner_control,
         "/scanner_stop": _send_scanner_stop,
@@ -1080,10 +1334,15 @@ def _process_positions_callback(callback_query) -> bool:
 
 
 _published_commands = None
+_menu_commands_retry_after = 0.0
+_menu_button_check_after = 0.0
+MENU_BUTTON_CHECK_INTERVAL_SECONDS = 300
 
 
 def refresh_command_menu() -> None:
-    global _published_commands
+    global _published_commands, _menu_commands_retry_after
+    if time.monotonic() < _menu_commands_retry_after:
+        return
     try:
         state = _scanner_request()
         scanner_label = SCANNER_ACTIONS[state["mode"]][0]
@@ -1099,38 +1358,67 @@ def refresh_command_menu() -> None:
             {"command": "scanner", "description": scanner_label},
             {"command": "scanner_stop", "description": "⏹ Остановить сканер"},
             {"command": "terminal", "description": "Терминал"},
+            {"command": "market", "description": "Рынок"},
         ],
         ensure_ascii=False,
     )
-    # Cache only successful Telegram publication, never runtime truth.
+    # Cache only successful publication; a failed menu must not starve polling.
     if commands != _published_commands:
-        response = _telegram_request("setMyCommands", commands=commands)
+        try:
+            response = _telegram_request("setMyCommands", commands=commands)
+        except Exception:
+            _menu_commands_retry_after = time.monotonic() + 60
+            return
         if not response.get("ok"):
-            raise RuntimeError("setMyCommands failed")
+            _menu_commands_retry_after = time.monotonic() + _telegram_backoff_seconds(
+                response, default=60
+            )
+            return
         _published_commands = commands
 
 
 def _ensure_commands_menu_button(*, force: bool = False) -> None:
+    global _menu_button_check_after
     owner = _owner_id()
     if not owner:
         return
+    now = time.monotonic()
+    if not force and now < _menu_button_check_after:
+        return
+    # Schedule the next check before a call that might fail or return 429.
+    _menu_button_check_after = now + MENU_BUTTON_CHECK_INTERVAL_SECONDS
     if not force:
-        current = _telegram_request("getChatMenuButton", chat_id=owner)
-        if current.get("ok") and (current.get("result") or {}).get("type") == "commands":
+        try:
+            current = _telegram_request("getChatMenuButton", chat_id=owner)
+        except Exception:
             return
-    response = _telegram_request(
-        "setChatMenuButton",
-        chat_id=owner,
-        menu_button=json.dumps({"type": "commands"}),
-    )
+        if not current.get("ok"):
+            _menu_button_check_after = max(
+                _menu_button_check_after,
+                now + _telegram_backoff_seconds(current, default=60),
+            )
+            return
+        if (current.get("result") or {}).get("type") == "commands":
+            return
+    try:
+        response = _telegram_request(
+            "setChatMenuButton",
+            chat_id=owner,
+            menu_button=json.dumps({"type": "commands"}),
+        )
+    except Exception:
+        return
     if not response.get("ok"):
-        raise RuntimeError(f"setChatMenuButton failed: {response}")
+        _menu_button_check_after = max(
+            _menu_button_check_after,
+            now + _telegram_backoff_seconds(response, default=60),
+        )
 
 
 def _refresh_owner_menu_surface() -> None:
-    """Republish dynamic commands and reassert the visible owner Menu button."""
+    """Republish changed commands; verify button only on the throttled cadence."""
     refresh_command_menu()
-    _ensure_commands_menu_button(force=True)
+    _ensure_commands_menu_button()
 
 
 def configure_monitoring_menu() -> None:
@@ -1250,16 +1538,28 @@ def poll_updates_once(offset):
         _POLLING_READY.clear()
         if result.get("error_code") == 409:
             raise TelegramUpdateConflict(result.get("description") or "getUpdates conflict")
-        print("[MONITORING TELEGRAM ERROR]", result)
-        time.sleep(3)
+        delay = _telegram_backoff_seconds(result)
+        print("[MONITORING TELEGRAM POLL] status=",
+              result.get("error_code") if type(result.get("error_code")) is int else "unknown",
+              "retry_seconds=", delay)
+        time.sleep(delay)
         return offset
     _POLLING_READY.set()
 
     for update in result.get("result", []):
+        # The ordinary worker is only an untrusted courier. It cannot sign
+        # approval grants or invoke the owner monolith.
+        from tools.telegram_release_inbox import relay
+        release_relay = relay(update)
         update_id = update.get("update_id")
         if update_id is not None:
             offset = update_id + 1
             _save_offset(offset)
+        if release_relay is not None:
+            callback_id = (update.get("callback_query") or {}).get("id")
+            _answer_callback(callback_id, "Передано на проверку" if release_relay
+                             else "Подтверждение не доказано")
+            continue
 
         callback_query = update.get("callback_query")
         if callback_query:
@@ -1328,10 +1628,13 @@ def run() -> int:
     print("=" * 60)
     offset = _load_offset()
     owned = False
+    radar_stop = threading.Event()
 
     while not _SHUTDOWN_REQUESTED.is_set():
         try:
             if owned:
+                # Local scanner state may change outside Telegram. The menu
+                # button probe is throttled, and commands publish only on change.
                 refresh_command_menu()
                 _ensure_commands_menu_button()
             offset = poll_updates_once(offset)
@@ -1339,9 +1642,11 @@ def run() -> int:
                 # Menu and lifecycle posts only after getUpdates proved stream ownership.
                 owned = True
                 start_lifecycle_thread()
+                start_market_thread(radar_stop)
                 configure_monitoring_menu()
         except TelegramUpdateConflict as exc:
             print("[MONITORING TELEGRAM CONFLICT] another getUpdates consumer is active:", exc)
+            radar_stop.set()
             _release_worker_singleton(server)
             return 1
         except KeyboardInterrupt:
@@ -1353,6 +1658,7 @@ def run() -> int:
             _SHUTDOWN_REQUESTED.wait(3)
     if _SHUTDOWN_REQUESTED.is_set():
         print("Monitoring listener stopped by canonical runtime shutdown.")
+    radar_stop.set()
     _release_worker_singleton(server)
     return 0
 

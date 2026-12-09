@@ -1,22 +1,26 @@
 """Prepare installed PAPER systemd units before an already authorized start.
 
 Only daemon-reload and conditionally reset an already-loaded failed unit.
-Never starts/stops services, installs files, handles SQL, or touches LIVE.
-Call only after the exact approved release and all four reviewed service files
-are installed and the previous PAPER runtime has been safely stopped.
+Never starts/stops services, installs release files, handles SQL, or touches LIVE.
+The CLI also offers bounded continuation of a previously enabled diagnostic
+pin after a proven owner UPDATE; failure never grants or blocks PAPER authority.
+Call only after the exact approved release is installed and PAPER units are
+stopped. An independent MAIN service may remain active during PAPER start.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
-UNITS = (
+PAPER_UNITS = (
     "bybitscanner-paper-backend.service",
     "bybitscanner-telegram.service",
     "bybitscanner-paper-start.service",
-    # Independent read-only MAIN; no Robot/Scanner/PAPER DB ownership.
-    "bybitscanner-manual-main-read.service",
 )
+# All four tracked units require a protected stop when their release files
+# are replaced. Do not reuse this stricter list for normal PAPER-only START.
+UNITS = PAPER_UNITS + ("bybitscanner-manual-main-read.service",)
 
 
 def prepare_units(*, run=subprocess.run) -> str:
@@ -35,7 +39,7 @@ def prepare_units(*, run=subprocess.run) -> str:
 
     # Do not reset any unit until all reviewed identities are known and loaded.
     states: dict[str, tuple[str, str]] = {}
-    for unit in UNITS:
+    for unit in PAPER_UNITS:
         result = command("show", unit, "--property=LoadState,ActiveState", "--no-pager")
         if result is None or result.returncode != 0:
             return f"BLOCKED: systemd_unit_state_unavailable:{unit}; no reset or start"
@@ -46,7 +50,7 @@ def prepare_units(*, run=subprocess.run) -> str:
             return f"BLOCKED: systemd_unit_not_stopped_and_loaded:{unit}; no reset or start"
         states[unit] = (values["LoadState"], values["ActiveState"])
 
-    for unit in UNITS:
+    for unit in PAPER_UNITS:
         if states[unit][1] != "failed":
             continue
         result = command("reset-failed", unit)
@@ -62,10 +66,30 @@ def prepare_units(*, run=subprocess.run) -> str:
     return "READY: PAPER systemd units loaded; failed state cleared where required; no start performed"
 
 
+def _continue_diagnostic_pin(*, run=subprocess.run, configured=None) -> str:
+    if configured is None:
+        configured = os.path.lexists("/etc/bybitscanner/github-diagnostic")
+    if not configured:
+        return "SKIPPED_UNCONFIGURED"
+    try:
+        result = run([sys.executable, "-m", "tools.github_diagnostic_runtime", "--carry-forward"],
+                     capture_output=True, text=True, timeout=12, check=False)
+        for status in ("ADVANCED", "UNCHANGED", "SKIPPED_DISABLED", "SKIPPED_UNCONFIGURED"):
+            if (result.returncode == 0
+                    and result.stdout.strip() == "DIAGNOSTIC_PIN_CONTINUITY=" + status):
+                return status
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        pass
+    return "BLOCKED"
+
+
 def main() -> int:
     result = prepare_units()
     print(result)
-    return 0 if result.startswith("READY:") else 2
+    if result.startswith("READY:"):
+        print("DIAGNOSTIC_PIN_CONTINUITY=" + _continue_diagnostic_pin())
+        return 0
+    return 2
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import { DrawingClearConfirmation } from "../chart/DrawingClearConfirmation";
 import {
   DrawingHistory,
   clearDrawingHistory,
+  originalEditableDrawings,
   type DrawingObject,
   type DrawingTool,
   deserializeDrawings,
@@ -39,22 +40,24 @@ import {
   replaceSeriesDataPreservingViewport,
 } from "../chart/followLatest";
 import {
-  calculateDirectionalPinch,
+  beginDirectionalPinch,
+  advanceDirectionalPinch,
+  type DirectionalPinchState,
   scaleRangeAroundAnchor,
   translateLogicalRangeByPixels,
   translatePriceRangeByPixels,
 } from "../chart/gestureMath";
 import { chartPriceFormat } from "../chart/priceFormat";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
+import { candleCloseStatus } from "../chart/candleCloseStatus";
 import { createFrameBatcher } from "../chart/frameBatcher";
 import type { Candle } from "../contracts/marketData";
 import {
-  TELEGRAM_BUY_COLOR, TELEGRAM_SELL_COLOR,
-  visibleRobotTradeMarkers, type RobotTradeMarker,
+  visibleRobotTradeMarkers, tradeTrianglePoints, tradeMarkerPaint, type RobotTradeMarker,
 } from "../chart/robotTradeMarkers";
-import { buildEditorGeometryReview, compareEditorRayChanges, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
+import { serializeReviewDrawings, EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
 import { initialSourceGeometryRange } from "../geometryFeedback/signalChartBridge";
-import { buildOwnerSignalDraft, type OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
+import { OWNER_CHART_PATTERNS_V3, buildOwnerChartDraftV3, buildOwnerSignalDraft, type OwnerChartDraftV3, type OwnerChartPatternV3, type OwnerChartMovement, type OwnerWedgeSubtype, type OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import type { MarketSide, PaperLimitOrder } from "../contracts/trading";
 import type { LimitDraft } from "../orders/limitDraft";
 import { normalizedLimitDraftPrice } from "../orders/limitDraft";
@@ -69,6 +72,9 @@ import {
 import { TradingControlButton } from "../interactions/useTradingControlActivation";
 import { normalizeLimitDraftPrice } from "../orders/limitDraft";
 
+// Stable empty input: the viewport effect depends on referenceDrawings and
+// updates renderTick. A fresh default array on every render would loop.
+const EMPTY_REFERENCE_DRAWINGS: readonly DrawingObject[] = [];
 const PRICE_SCALE_WIDTH_FALLBACK = 64,
   TIME_SCALE_HEIGHT = 30,
   BASE_TIME = 1_700_000_000;
@@ -83,8 +89,7 @@ type Gesture =
   | {
       type: "pinch";
       ids: [number, number];
-      dx: number;
-      dy: number;
+      pinch: DirectionalPinchState;
       logical: number;
       price: number;
       xRange: LogicalRange;
@@ -109,7 +114,7 @@ type Gesture =
   | null;
 
 export function ChartPanel({
-  candles,
+  candles: baseCandles,
   tickSize,
   symbol = "BTCUSDT",
   timeframe = "5m",
@@ -146,21 +151,31 @@ export function ChartPanel({
   positionFooter,
   readOnly = false,
   robotTradeMarkers = [],
+  mainTradeMarkers = [],
+  editorTradeMarkers = [],
+  mainHistoryStatus,
   editorMode = false,
-  referenceDrawings = [],
+  referenceDrawings = EMPTY_REFERENCE_DRAWINGS,
   editableSeedDrawings = [],
   signalIdentity = null,
   originalPattern = null,
+  originalMirrorOriginLabel = null,
+  originalMirrorRoleLabel = null,
   snapshotRevision = null,
   barsSha256 = null,
   savedReviewId = null,
   savedReviewLabel = null,
+  savedCorrectedPattern = null,
   savedReviewNote = null,
   onSaveGeometryReview,
   onSubmitOwnerSignal,
   retrospectiveContext = null,
   onExtendEditorHistory,
+  onLoadPrecedingHistory,
   onEditorNavigate,
+  onShowCurrentEditorChart,
+  ownerChartMode = false,
+  onSubmitOwnerChart,
 }: {
   candles: readonly Candle[];
   tickSize: number | null;
@@ -201,24 +216,41 @@ export function ChartPanel({
   readOnly?: boolean;
   /** Confirmed Telegram card TradeMarkers. Never projected for manual/Editor. */
   robotTradeMarkers?: readonly RobotTradeMarker[];
+  /** Account-scoped MAIN factual executions; display does not grant trading rights. */
+  mainTradeMarkers?: readonly RobotTradeMarker[];
+  /** Exact historical PAPER executions, supplied only for the loaded Editor signal. */
+  editorTradeMarkers?: readonly RobotTradeMarker[];
+  mainHistoryStatus?: "loading" | "ready" | "stale" | "unavailable";
   editorMode?: boolean;
   /** Read-only source geometry; only supplied from a verified signal snapshot. */
   referenceDrawings?: readonly DrawingObject[];
   editableSeedDrawings?: readonly DrawingObject[];
   signalIdentity?: string | null;
   originalPattern?: string | null;
+  originalMirrorOriginLabel?: string | null;
+  originalMirrorRoleLabel?: string | null;
   snapshotRevision?: string | null;
   barsSha256?: string | null;
   savedReviewId?: string | null;
   savedReviewLabel?: GeometryReviewDraft["label"] | null;
+  savedCorrectedPattern?: GeometryReviewDraft["corrected_pattern"] | "Double Top/Bottom" | null;
   savedReviewNote?: string | null;
   onSaveGeometryReview?: (review: GeometryReviewDraft & { note: string; idempotency_key: string }) =>
     Promise<{ reviewId: string; label: GeometryReviewDraft["label"] }>;
   onSubmitOwnerSignal?: (proposal: OwnerSignalDraft) => Promise<{ proposalId: string; decision: string; reason: string }>;
   retrospectiveContext?: { asOfMs: number; barsSha256: string } | null;
-  onExtendEditorHistory?: () => Promise<void>;
+  onExtendEditorHistory?: (precedingCount?: number) => Promise<void>;
+  onLoadPrecedingHistory?: (beforeMs?: number, fromMs?: number) => Promise<{ fromMs: number; barsSha256: string; candles: Candle[] }>;
   onEditorNavigate?: (mode: "TERMINAL" | "AUTOPILOT") => void;
+  onShowCurrentEditorChart?: () => void;
+  ownerChartMode?: boolean;
+  onSubmitOwnerChart?: (proposal: OwnerChartDraftV3) => Promise<{ proposalId: string; decision: string; reason: string }>;
 }) {
+  const [candleClockMs, setCandleClockMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setCandleClockMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
   const hostRef = useRef<HTMLDivElement>(null),
     chartRef = useRef<IChartApi | null>(null),
     seriesRef = useRef<Series | null>(null);
@@ -235,16 +267,30 @@ export function ChartPanel({
   const followLatestRef = useRef(true);
   const initialSourceFrameApplied = useRef(false);
   const previousEditorBars = useRef<number | null>(null);
+  const previousPrecedingCount = useRef(0);
   const panBatcherRef = useRef<ReturnType<typeof createFrameBatcher> | null>(null);
   const [renderTick, setRenderTick] = useState(0),
-    [tool, setTool] = useState<DrawingTool>("select"),
+    [tool, setTool] = useState<DrawingTool>(ownerChartMode ? "crosshair" : "select"),
     [magnet, setMagnet] = useState(editorMode),
     [selectedId, setSelectedId] = useState<string | null>(null),
     [clearConfirmationOpen, setClearConfirmationOpen] = useState(false),
     [confirmAllPendingOpen, setConfirmAllPendingOpen] = useState(false),
     [dismissAllPendingOpen, setDismissAllPendingOpen] = useState(false);
-  const [newSignalMode, setNewSignalMode] = useState(false);
-  const storageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}`;
+  const [newSignalMode, setNewSignalMode] = useState(ownerChartMode);
+  // A separate expanded view for owner proposals, not a rewrite of the
+  // original review's candle indices, persisted evidence or drawing history.
+  const [preceding, setPreceding] = useState<{ fromMs: number; barsSha256: string; candles: Candle[] } | null>(null);
+  const precedingCount = newSignalMode ? preceding?.candles.length ?? 0 : 0;
+  const candles = useMemo(() => newSignalMode && preceding
+    ? [...preceding.candles, ...baseCandles] : baseCandles,
+    [newSignalMode, preceding, baseCandles]);
+  const [precedingStatus, setPrecedingStatus] = useState("");
+  const expandedDraftKey = editorMode && signalIdentity && snapshotRevision && barsSha256
+    ? JSON.stringify(["bybitscanner:expanded-owner-draft:v1", symbol, timeframe, signalIdentity,
+        snapshotRevision, barsSha256, retrospectiveContext?.asOfMs ?? null,
+        retrospectiveContext?.barsSha256 ?? null])
+    : null;
+  const storageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}${newSignalMode && preceding ? `:preceding-${preceding.fromMs}-${preceding.barsSha256}` : ""}`;
   const historyRef = useRef(
     new DrawingHistory(
       (() => {
@@ -282,35 +328,25 @@ export function ChartPanel({
   const correctionHistoryRef = useRef(historyRef.current);
   const proposalHistoryRef = useRef(new DrawingHistory([]));
   const [drawings, setDrawings] = useState<DrawingObject[]>(historyRef.current.current);
-  const [proposalPattern, setProposalPattern] = useState<OwnerSignalDraft["pattern"]>("Falling Wedge");
+  const [proposalPattern, setProposalPattern] = useState<OwnerChartPatternV3 | "">(ownerChartMode ? "" : "Wedge");
+  const [proposalDirection, setProposalDirection] = useState<OwnerChartMovement | "">("");
+  const [proposalWedgeSubtype, setProposalWedgeSubtype] = useState<OwnerWedgeSubtype | "">("");
   const [proposalNote, setProposalNote] = useState("");
   const [proposalPending, setProposalPending] = useState(false);
   const [proposalStatus, setProposalStatus] = useState("");
   const [extensionPending, setExtensionPending] = useState(false);
-  const [extensionStatus, setExtensionStatus] = useState("");
+  const [, setExtensionStatus] = useState("");
   const proposalToken = useRef<{ content: string; key: string } | null>(null);
-  const rayComparison = useMemo(() => {
-    if (!editorMode || !signalIdentity || !referenceDrawings.length) return null;
-    try {
-      return compareEditorRayChanges({
-        referenceDrawings, editableDrawings: drawings, frozenCandles: candles,
-      });
-    } catch {
-      // Incomplete/stale coordinates must never produce misleading deltas.
-      return null;
-    }
-  }, [editorMode, signalIdentity, referenceDrawings, drawings, candles]);
-  const [reviewLabel, setReviewLabel] = useState<GeometryReviewDraft["label"]>(
-    savedReviewLabel ?? "GEOMETRY_CORRECTED",
+  const [correctPattern, setCorrectPattern] = useState<string>(
+    savedCorrectedPattern && isEditorReviewPattern(savedCorrectedPattern)
+      ? savedCorrectedPattern : originalPattern ?? "",
   );
   // Persisted review text belongs to the same immutable review ID as the
   // restored editable rays. A fresh editor must not silently erase the note.
   const [reviewNote, setReviewNote] = useState(savedReviewNote ?? "");
   const [reviewPending, setReviewPending] = useState(false);
   const [reviewStatus, setReviewStatus] = useState("");
-  const [savedReceipt, setSavedReceipt] = useState<{
-    reviewId: string; label: GeometryReviewDraft["label"];
-  } | null>(null);
+  const [lastSavedReviewLabel, setLastSavedReviewLabel] = useState(savedReviewLabel);
   const reviewEditSequence = useRef(0);
   const [reviewDirty, setReviewDirty] = useState(() =>
     Boolean(editorMode && signalIdentity && (
@@ -334,26 +370,42 @@ export function ChartPanel({
     previousReviewAsOf.current = current;
     if (previous !== current && current !== null && !newSignalMode) markReviewEdited();
   }, [retrospectiveContext?.asOfMs, newSignalMode, markReviewEdited]);
-  const latestReceipt = savedReceipt ?? (savedReviewId && savedReviewLabel
-    ? { reviewId: savedReviewId, label: savedReviewLabel } : null);
-  const reviewVerdicts: Record<GeometryReviewDraft["label"], string> = {
-    CONFIRMED: "Верный сигнал",
-    GEOMETRY_CORRECTED: "Исправлена геометрия",
-    FALSE_POSITIVE: "Ложный сигнал",
-    UNCERTAIN: "Неоднозначно",
-  };
   const submitToken = useRef<{ content: string; key: string } | null>(null);
-  const saveCorrection = async () => {
+  const saveCorrection = async (reject = false) => {
     if (newSignalMode) return;
-    if (!editorMode || !signalIdentity || !snapshotRevision || !barsSha256 || !onSaveGeometryReview || reviewPending) return;
+    if (!editorMode || !signalIdentity || !snapshotRevision || !barsSha256 || !onSaveGeometryReview || reviewPending || extensionPending) return;
     try {
-      const draft = buildEditorGeometryReview({
+      const identity = {
         signalId: signalIdentity, snapshotRevision, barsSha256,
-        label: reviewLabel, frozenCandles: candles,
-        referenceDrawings, editableDrawings: drawings,
+        frozenCandles: candles,
         contextAsOfMs: retrospectiveContext?.asOfMs,
         contextBarsSha256: retrospectiveContext?.barsSha256,
-      });
+      };
+      let draft: GeometryReviewDraft;
+      if (reject) {
+        if (!referenceDrawings.length) throw new Error("Исходная геометрия недоступна");
+        // Rejection labels the immutable Scanner signal, not the local drawing
+        // draft. Neither an alternative pattern nor repaired lines are needed.
+        draft = buildGeometryReviewDraft({ ...identity, label: "FALSE_POSITIVE", drawings: [] });
+      } else {
+        if (!correctPattern.trim()) throw new Error("Выберите правильный паттерн");
+        const patternChanged = correctPattern !== (originalPattern ?? "");
+        if (patternChanged && !isEditorReviewPattern(correctPattern))
+          throw new Error("Неподдерживаемый правильный паттерн");
+        const geometryChanged = referenceDrawings.some((reference) => {
+          const editable = drawings.find((line) => line.id === `editable:${reference.id}`);
+          return !editable || JSON.stringify(reference.anchors) !== JSON.stringify(editable.anchors);
+        });
+        const label: GeometryReviewDraft["label"] = geometryChanged ? "GEOMETRY_CORRECTED"
+          : patternChanged ? "PATTERN_CORRECTED"
+            : lastSavedReviewLabel === "FALSE_POSITIVE" || lastSavedReviewLabel === "UNCERTAIN"
+              ? lastSavedReviewLabel : "CONFIRMED";
+        draft = buildEditorGeometryReview({
+          ...identity, label, correctedPattern: patternChanged
+            ? correctPattern as GeometryReviewDraft["corrected_pattern"] : undefined,
+          referenceDrawings, editableDrawings: drawings,
+        });
+      }
       const note = reviewNote.trim();
       const content = JSON.stringify({ ...draft, note });
       if (submitToken.current?.content !== content) {
@@ -362,17 +414,17 @@ export function ChartPanel({
       }
       const submittedSequence = reviewEditSequence.current;
       setReviewPending(true);
-      setReviewStatus("Сохранение исправления…");
-      const receipt = await onSaveGeometryReview({
+      setReviewStatus(reject ? "Сохранение браковки…" : "Сохранение исправления…");
+      await onSaveGeometryReview({
         ...draft, note, idempotency_key: submitToken.current.key,
       });
-      setSavedReceipt(receipt);
+      setLastSavedReviewLabel(draft.label);
       if (submittedSequence === reviewEditSequence.current) {
         setReviewDirty(false);
-        setReviewStatus("Исправление сохранено в дневнике обратной связи. Scanner автоматически не менялся.");
+        setReviewStatus(draft.label === "CONFIRMED" || draft.label === "FALSE_POSITIVE" ? "" : "Исправление сохранено");
       } else {
         setReviewDirty(true);
-        setReviewStatus("Отзыв сохранён, но изменения после отправки ещё не сохранены.");
+        setReviewStatus("");
       }
     } catch (error) {
       setReviewStatus(`Не удалось сохранить: ${error instanceof Error ? error.message : "неизвестная ошибка"}`);
@@ -381,14 +433,63 @@ export function ChartPanel({
     }
   };
   const commit = useCallback((next: DrawingObject[]) => {
-    historyRef.current.commit(next);
-    setDrawings(next);
+    const previous = historyRef.current.current;
+    const updated = historyRef.current.commit(next);
+    if (updated === previous) return;
+    setDrawings(updated);
     if (!newSignalMode) markReviewEdited();
     else setProposalStatus("");
   }, [newSignalMode, markReviewEdited]);
 
-  const switchSignalDrawingMode = () => {
-    if (reviewPending || proposalPending) return;
+  const restoreOriginalGeometry = () => {
+    if (!editorMode || !signalIdentity || newSignalMode || !referenceDrawings.length ||
+        reviewPending || proposalPending) return;
+    // Changes only this local drawing history. Saving requires a separate,
+    // explicit owner action via "Передать исправление".
+    commit(originalEditableDrawings(referenceDrawings));
+    setSelectedId(null);
+  };
+
+  const showFrozenHistory = () => {
+    const chart = chartRef.current;
+    const range = initialSourceGeometryRange(referenceDrawings, candles.length);
+    if (!chart || !range) return;
+    followLatestRef.current = false;
+    chart.timeScale().setVisibleLogicalRange(range);
+    chart.priceScale("right").setAutoScale(true);
+  };
+
+  const loadPrecedingHistory = async () => {
+    if (!newSignalMode || !onLoadPrecedingHistory || extensionPending || reviewPending || proposalPending) return;
+    if (selectedId && !drawings.some((drawing) => drawing.id === selectedId)) {
+      setPrecedingStatus("Завершите текущую разметку перед загрузкой свечей");
+      return;
+    }
+    setExtensionPending(true);
+    setPrecedingStatus("Загружаются предшествующие свечи…");
+    try {
+      const next = await onLoadPrecedingHistory(preceding?.fromMs);
+      const old = preceding?.candles ?? [];
+      const added = next.candles.length - old.length;
+      if (added <= 0 || next.candles.length + baseCandles.length > 2000 ||
+          old.some((bar, i) => JSON.stringify(bar) !== JSON.stringify(next.candles[added + i])))
+        throw new Error("Предшествующая история изменилась; разметка сохранена");
+      setDrawings(proposalHistoryRef.current.prependCandles(added));
+      setSelectedId(null);
+      gesture.current = null;
+      panBatcherRef.current?.cancel();
+      setPreceding(next);
+      setPrecedingStatus("Предшествующие свечи добавлены: " + added);
+      setProposalStatus("");
+    } catch (error) {
+      setPrecedingStatus("Не удалось загрузить свечи: " + (error instanceof Error ? error.message : "ошибка"));
+    } finally {
+      setExtensionPending(false);
+    }
+  };
+
+  const switchSignalDrawingMode = async () => {
+    if (reviewPending || proposalPending || extensionPending) return;
     if (newSignalMode) {
       proposalHistoryRef.current = historyRef.current;
       historyRef.current = correctionHistoryRef.current;
@@ -397,9 +498,59 @@ export function ChartPanel({
       setTool("select");
     } else {
       correctionHistoryRef.current = historyRef.current;
+      if (!preceding && expandedDraftKey && onLoadPrecedingHistory) {
+        let saved: string | null = null;
+        try { saved = globalThis.localStorage?.getItem(expandedDraftKey) ?? null; } catch { /* optional cache */ }
+        if (saved !== null) {
+          setExtensionPending(true);
+          setPrecedingStatus("Восстанавливается расширенный черновик…");
+          try {
+            const cached = JSON.parse(saved);
+            if (!cached || !Number.isSafeInteger(cached.fromMs) || cached.fromMs < 0 ||
+                typeof cached.barsSha256 !== "string" || !/^[0-9a-f]{64}$/.test(cached.barsSha256) ||
+                !Array.isArray(cached.drawings) || cached.drawings.length > 8 ||
+                !OWNER_CHART_PATTERNS_V3.includes(cached.pattern) ||
+                !["", "UP", "DOWN"].includes(cached.direction) ||
+                !["", "SLOWDOWN", "CORRECTION"].includes(cached.wedgeSubtype) ||
+                typeof cached.note !== "string" || cached.note.length > 1024)
+              throw new Error("Некорректный сохранённый черновик");
+            const verified = await onLoadPrecedingHistory(undefined, cached.fromMs);
+            const expanded = [...verified.candles, ...baseCandles];
+            if (verified.fromMs !== cached.fromMs || verified.barsSha256 !== cached.barsSha256 ||
+                expanded.length > 2000 ||
+                cached.drawings.some((line: DrawingObject) =>
+                  !["ray", "trend", "horizontal", "horizontal-ray", "vertical", "fibonacci", "ruler", "rectangle"].includes(line.type) ||
+                  line.locked !== false || line.hidden !== false ||
+                  typeof line.style?.color !== "string" || !Number.isFinite(line.style?.lineWidth) ||
+                  line.style.lineWidth <= 0))
+              throw new Error("История черновика не подтверждена");
+            serializeReviewDrawings(cached.drawings, expanded);
+            proposalHistoryRef.current = new DrawingHistory(cached.drawings);
+            setProposalPattern(cached.pattern);
+            setProposalDirection(cached.direction);
+            setProposalWedgeSubtype(cached.wedgeSubtype);
+            setProposalNote(cached.note);
+            setPreceding(verified);
+            setPrecedingStatus("Расширенный черновик восстановлен");
+          } catch (error) {
+            setPrecedingStatus("Не удалось восстановить черновик: " + (error instanceof Error ? error.message : "ошибка"));
+            return; // Keep cached work intact; no fallback to different candle indices.
+          } finally {
+            setExtensionPending(false);
+          }
+          // Do not load legacy base-window drawings after exact-window recovery.
+          historyRef.current = proposalHistoryRef.current;
+          setDrawings(historyRef.current.current);
+          setNewSignalMode(true);
+          setTool("crosshair");
+          setSelectedId(null);
+          setClearConfirmationOpen(false);
+          return;
+        }
+      }
       // Restore the owner's separate new-signal draft only from this exact
       // source signal, never from the original Scanner correction cache.
-      if (proposalHistoryRef.current.current.length === 0) {
+      if (proposalHistoryRef.current.current.length === 0 && !preceding) {
         try {
           const key = `bybitscanner:new-signal-drawings:v1:${symbol}:${timeframe}:${signalIdentity}`;
           const cached = deserializeDrawings(globalThis.localStorage?.getItem(key) ?? null);
@@ -419,16 +570,19 @@ export function ChartPanel({
       historyRef.current = proposalHistoryRef.current;
       setDrawings(historyRef.current.current);
       setNewSignalMode(true);
-      setTool("ray");
+      setTool("crosshair");
+      showFrozenHistory();
     }
     setSelectedId(null);
     setClearConfirmationOpen(false);
   };
   const submitOwnerProposal = async () => {
-    if (!newSignalMode || !onSubmitOwnerSignal || !signalIdentity || !snapshotRevision ||
-        !barsSha256 || proposalPending || reviewPending) return;
+    if (!newSignalMode || proposalPending || reviewPending || extensionPending ||
+        (onSubmitOwnerChart ? !proposalPattern || !proposalDirection || (proposalPattern === "Wedge" && !proposalWedgeSubtype)
+          : !onSubmitOwnerSignal || !signalIdentity || !snapshotRevision || !barsSha256 || !proposalDirection || proposalPattern !== "Wedge"))
+      return;
     try {
-      const content = JSON.stringify({ drawings, proposalPattern, proposalNote, retrospectiveContext });
+      const content = JSON.stringify({ drawings, proposalPattern, proposalDirection, proposalWedgeSubtype, proposalNote, retrospectiveContext, preceding: preceding ? { fromMs: preceding.fromMs, barsSha256: preceding.barsSha256 } : null });
       if (proposalToken.current?.content !== content) {
         proposalToken.current = {
           content,
@@ -436,16 +590,33 @@ export function ChartPanel({
             `owner-proposal-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         };
       }
-      const draft = buildOwnerSignalDraft({
-        signalId: signalIdentity, snapshotRevision, barsSha256,
-        pattern: proposalPattern, drawings, frozenCandles: candles,
-        note: proposalNote.trim(), idempotencyKey: proposalToken.current.key,
-        contextAsOfMs: retrospectiveContext?.asOfMs,
-        contextBarsSha256: retrospectiveContext?.barsSha256,
-      });
       setProposalPending(true);
-      setProposalStatus("Проверка нового сигнала…");
-      const receipt = await onSubmitOwnerSignal(draft);
+      setProposalStatus("Сохранение сигнала…");
+      const receipt = onSubmitOwnerChart
+        ? await onSubmitOwnerChart!(buildOwnerChartDraftV3({
+            symbol, timeframe, pattern: proposalPattern as OwnerChartPatternV3,
+            formationMovement: proposalDirection as OwnerChartMovement,
+            ...(proposalPattern === "Wedge" ? { wedgeSubtype: proposalWedgeSubtype as OwnerWedgeSubtype } : {}),
+            drawings, frozenCandles: candles,
+            note: proposalNote.trim(), idempotencyKey: proposalToken.current.key,
+          }))
+        : await onSubmitOwnerSignal!(buildOwnerSignalDraft({
+            signalId: signalIdentity!, snapshotRevision: snapshotRevision!,
+            barsSha256: barsSha256!, pattern: (proposalDirection === "UP" ? "Rising Wedge" : "Falling Wedge") as OwnerSignalDraft["pattern"],
+            drawings, frozenCandles: candles,
+            note: proposalNote.trim(), idempotencyKey: proposalToken.current.key,
+            contextAsOfMs: retrospectiveContext?.asOfMs,
+            contextBarsSha256: retrospectiveContext?.barsSha256,
+            precedingContext: preceding,
+          }));
+      if (onSubmitOwnerChart) {
+        setProposalStatus(
+          `Пример ${receipt.proposalId.slice(0, 12)} сохранён в «Мои сигналы». ` +
+          "Ручная геометрия требует проверки на истории. " +
+          "Scanner не обучался автоматически; торговый кандидат не создан.",
+        );
+        return;
+      }
       const reasons: Record<string, string> = {
         ray_anchor_not_confirmed_pivot: "опорная точка не подтверждена Scanner",
         ray_pair_not_generated: "пара точек не формирует допустимую линию",
@@ -462,7 +633,7 @@ export function ChartPanel({
         "Торговый кандидат не создан.",
       );
     } catch (error) {
-      setProposalStatus(`Не удалось передать: ${error instanceof Error ? error.message : "неизвестная ошибка"}`);
+      setProposalStatus(`Не удалось сохранить: ${error instanceof Error ? error.message : "неизвестная ошибка"}`);
     } finally {
       setProposalPending(false);
     }
@@ -479,6 +650,17 @@ export function ChartPanel({
     }
   }, [drawings, storageKey]);
   useEffect(() => {
+    if (!newSignalMode || !preceding || !expandedDraftKey) return;
+    try {
+      globalThis.localStorage?.setItem(expandedDraftKey, JSON.stringify({
+        fromMs: preceding.fromMs, barsSha256: preceding.barsSha256, drawings,
+        pattern: proposalPattern, direction: proposalDirection, wedgeSubtype: proposalWedgeSubtype,
+        note: proposalNote,
+      }));
+    } catch { /* optional cache; server archive is independent */ }
+  }, [newSignalMode, preceding, expandedDraftKey, drawings, proposalPattern, proposalDirection,
+      proposalWedgeSubtype, proposalNote]);
+  useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const css = getComputedStyle(document.documentElement),
@@ -486,7 +668,7 @@ export function ChartPanel({
         css.getPropertyValue(name).trim() || fallback;
     const chart = createChart(host, {
       autoSize: true,
-      ...(editorMode ? { localization: { locale: "ru-RU", timeFormatter: editorMoscowCrosshairTime } } : {}),
+      localization: { locale: "ru-RU", timeFormatter: editorMoscowCrosshairTime },
       layout: {
         background: {
           type: ColorType.Solid,
@@ -520,7 +702,7 @@ export function ChartPanel({
         minimumWidth: 0,
       },
       timeScale: {
-        ...(editorMode ? { tickMarkFormatter: editorMoscowTickMark } : {}),
+        tickMarkFormatter: editorMoscowTickMark,
         visible: true,
         borderColor: "#303b47",
         timeVisible: true,
@@ -586,8 +768,10 @@ export function ChartPanel({
     );
     const previousCount = previousEditorBars.current;
     previousEditorBars.current = candles.length;
-    if (editorMode && signalIdentity && !initialSourceFrameApplied.current) {
-      const sourceRange = initialSourceGeometryRange(referenceDrawings);
+    const prefixChanged = previousPrecedingCount.current !== precedingCount;
+    previousPrecedingCount.current = precedingCount;
+    if (editorMode && signalIdentity && (!initialSourceFrameApplied.current || prefixChanged)) {
+      const sourceRange = initialSourceGeometryRange(referenceDrawings, candles.length);
       if (sourceRange) {
         timeScale.setVisibleLogicalRange(sourceRange);
         followLatestRef.current = false;
@@ -596,7 +780,7 @@ export function ChartPanel({
     }
     // An explicit "Add later candles" action should reveal the newly closed
     // market context instead of silently leaving it far right off-screen.
-    if (editorMode && previousCount !== null && candles.length > previousCount &&
+    if (editorMode && !prefixChanged && previousCount !== null && candles.length > previousCount &&
         initialSourceFrameApplied.current) {
       const range = timeScale.getVisibleLogicalRange();
       const span = range ? Math.max(25, range.to - range.from) : 70;
@@ -604,7 +788,7 @@ export function ChartPanel({
       timeScale.setVisibleLogicalRange({ from: to - span, to });
     }
     setRenderTick((v) => v + 1);
-  }, [candles, editorMode, signalIdentity, referenceDrawings]);
+  }, [candles, editorMode, signalIdentity, referenceDrawings, precedingCount]);
   useEffect(() => {
     const priceFormat = tickSize === null ? null : chartPriceFormat(tickSize);
     if (priceFormat) seriesRef.current?.applyOptions({ priceFormat });
@@ -656,25 +840,19 @@ export function ChartPanel({
     };
   }, [renderTick]);
   const visibleRobotMarkers = useMemo(
-    () => readOnly
-      ? visibleRobotTradeMarkers(robotTradeMarkers, candles, timeframe)
-      : [],
-    [readOnly, robotTradeMarkers, candles, timeframe],
+    () => visibleRobotTradeMarkers(
+      editorMode ? editorTradeMarkers : readOnly ? robotTradeMarkers : mainTradeMarkers, candles, timeframe),
+    [editorMode, readOnly, editorTradeMarkers, robotTradeMarkers, mainTradeMarkers, candles, timeframe],
   );
   const robotMarkerShapes = visibleRobotMarkers.flatMap((marker, index) => {
     const x = coordinates.logicalToX(marker.logical);
     const y = coordinates.priceToY(marker.price);
     if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y))
       return [];
-    const color = marker.side === "Buy" ? TELEGRAM_BUY_COLOR : TELEGRAM_SELL_COLOR;
-    const points = marker.side === "Buy"
-      ? `${x},${y - 8} ${x - 7},${y + 6} ${x + 7},${y + 6}`
-      : `${x},${y + 8} ${x - 7},${y - 6} ${x + 7},${y - 6}`;
+    const points = tradeTrianglePoints(x, y, marker.side);
     return [<polygon
       key={`${marker.logical}:${marker.price}:${marker.side}:${index}`}
-      points={points} fill={marker.filled ? color : "none"}
-      stroke={marker.filled ? "#000000" : color}
-      strokeWidth={marker.filled ? 0.8 : 1.8}
+      points={points} {...tradeMarkerPaint(marker.side, marker.filled)}
     />];
   });
   const relative = (event: { clientX: number; clientY: number }) => {
@@ -722,8 +900,7 @@ export function ChartPanel({
       gesture.current = {
         type: "pinch",
         ids: [id1, id2],
-        dx: Math.abs(b.x - a.x),
-        dy: Math.abs(b.y - a.y),
+        pinch: beginDirectionalPinch(b.x - a.x, b.y - a.y),
         logical,
         price,
         xRange,
@@ -775,7 +952,12 @@ export function ChartPanel({
     event.currentTarget.setPointerCapture(event.pointerId);
     if (pointers.current.size === 2) {
       clearCrosshairTimer();
+      // A queued single-finger pan must not overwrite the new pinch viewport.
+      panBatcherRef.current?.cancel();
       touchCrosshair.current.state = { mode: "IDLE" };
+      touchCrosshair.current.pointerId = null;
+      touchCrosshair.current.last = null;
+      gesture.current = null;
       beginPinch();
       return;
     }
@@ -807,7 +989,7 @@ export function ChartPanel({
         xRange: xr,
         priceRange: pr,
       };
-    else if (tool === "select") {
+    else if (tool === "select" || (editorMode && tool === "crosshair")) {
       if (chart.timeScale().coordinateToLogical(p.x) !== null) {
         gesture.current = {
           type: "plot-pan",
@@ -870,12 +1052,8 @@ export function ChartPanel({
       const a = pointers.current.get(g.ids[0]),
         b = pointers.current.get(g.ids[1]);
       if (!a || !b) return;
-      const d = calculateDirectionalPinch(
-        g.dx,
-        g.dy,
-        Math.abs(b.x - a.x),
-        Math.abs(b.y - a.y),
-      );
+      const d = advanceDirectionalPinch(g.pinch, b.x - a.x, b.y - a.y);
+      g.pinch = d.state;
       if (d.axes === "X" || d.axes === "XY") {
         chart
           .timeScale()
@@ -975,10 +1153,28 @@ export function ChartPanel({
       series = seriesRef.current,
       p = relative(event);
     if (!chart || !series || !p) return;
+    const factor = Math.exp(-event.deltaY * 0.0015);
+    const host = hostRef.current;
+    const priceAxis = editorMode && host && chartAxisTarget(
+      p, host.clientWidth, host.clientHeight,
+      chart.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK,
+      TIME_SCALE_HEIGHT,
+    ) === "PRICE";
+    if (priceAxis) {
+      const pr = chart.priceScale("right").getVisibleRange();
+      const price = series.coordinateToPrice(p.y);
+      if (pr && price !== null) {
+        chart.priceScale("right").setAutoScale(false);
+        chart.priceScale("right").setVisibleRange(
+          scaleRangeAroundAnchor(pr.from, pr.to, price, factor),
+        );
+        event.preventDefault();
+      }
+      return;
+    }
     const xr = chart.timeScale().getVisibleLogicalRange(),
       logical = chart.timeScale().coordinateToLogical(p.x);
     if (!xr || logical === null) return;
-    const factor = Math.exp(-event.deltaY * 0.0015);
     chart
       .timeScale()
       .setVisibleLogicalRange(
@@ -1044,8 +1240,8 @@ export function ChartPanel({
       aria-label="Candlestick chart"
     >
       <div className="chart-content-row">
-        {editorMode && signalIdentity && (
-          <div className="editor-correction-export">
+        {editorMode && (signalIdentity || ownerChartMode) && (
+          <div className={`editor-correction-export${!ownerChartMode ? " editor-review-layout" : ""}`}>
             <div className="editor-review-topline">
               <nav className="editor-workspace-shortcuts" aria-label="Переход между вкладками">
                 <button type="button" aria-label="Терминал" title="Терминал"
@@ -1055,69 +1251,99 @@ export function ChartPanel({
                     <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" />
                   </svg>
                 </button>
-                <button type="button" aria-label="Автопилот" title="Автопилот"
+                <button type="button" aria-label="Робот" title="Робот"
                   onClick={() => onEditorNavigate?.("AUTOPILOT")}>
                   <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9" />
-                    <circle cx="12" cy="12" r="2.2" />
-                    <line x1="4.5" y1="9.5" x2="10.2" y2="11.3" />
-                    <line x1="19.5" y1="9.5" x2="13.8" y2="11.3" />
-                    <line x1="12" y1="14.2" x2="12" y2="20.5" />
-                    <path d="M4.8 9.8 Q12 6.5 19.2 9.8" />
+                    <rect x="4" y="7" width="16" height="13" rx="3" />
+                    <path d="M12 7V3M9.5 3h5M4 12H2M20 12h2" />
+                    <circle cx="9" cy="13" r="1" />
+                    <circle cx="15" cy="13" r="1" />
+                    <path d="M9 17h6" />
                   </svg>
                 </button>
               </nav>
             </div>
-            <small aria-label="Название исходного сигнала">Исходный сигнал: {originalPattern ?? "тип неизвестен"}</small>
-            <button type="button" disabled={extensionPending || reviewPending || proposalPending}
-              onClick={() => {
-                if (!onExtendEditorHistory) return;
-                setExtensionPending(true);
-                setExtensionStatus("Загружаются следующие закрытые свечи…");
-                void onExtendEditorHistory()
-                  .then(() => setExtensionStatus("Поздние свечи добавлены для ретроспективной разметки."))
-                  .catch((error) => setExtensionStatus(
-                    `Не удалось получить поздние свечи: ${error instanceof Error ? error.message : "ошибка"}`,
-                  ))
-                  .finally(() => setExtensionPending(false));
-              }}>
-              {extensionPending ? "Загрузка…" : "Добавить поздние свечи"}
-            </button>
-            {retrospectiveContext && <small>Ретроспективный обзор: до {new Date(retrospectiveContext.asOfMs).toLocaleString("ru-RU")}. Будущие свечи не считаются известными исходному Scanner.</small>}
-            {extensionStatus && <output role="status" aria-live="polite">{extensionStatus}</output>}
-            <button type="button" disabled={extensionPending || reviewPending || proposalPending}
-              aria-pressed={newSignalMode} onClick={switchSignalDrawingMode}>
-              {newSignalMode ? "Вернуться к исправлению" : "Создать новый сигнал"}
-            </button>
+            <div className="editor-review-fields">
+            {newSignalMode && <strong className="editor-new-signal-title">Создать новый сигнал</strong>}
             {newSignalMode ? (
               <>
                 <select aria-label="Тип нового сигнала" value={proposalPattern}
-                  onChange={(event) => { setProposalPattern(event.target.value as OwnerSignalDraft["pattern"]); setProposalStatus(""); }}>
-                  <option value="Falling Wedge">Нисходящий клин</option>
-                  <option value="Rising Wedge">Восходящий клин</option>
+                  onChange={(event) => {
+                    const pattern = event.target.value as OwnerChartPatternV3;
+                    setProposalPattern(pattern);
+                    setProposalWedgeSubtype("");
+                    setProposalStatus("");
+                    proposalHistoryRef.current = new DrawingHistory([]);
+                    historyRef.current = proposalHistoryRef.current;
+                    setDrawings([]);
+                    setTool("crosshair");
+                  }}>
+                  <option value="" disabled>Выберите паттерн</option>
+                  <option value="Wedge">Клин</option>
+                  <option value="Ikigai Box">Коробка</option>
+                  <option value="Triangle">Треугольник</option>
+                  <option value="Broadening">Рупор</option>
+                  <option value="Head and Shoulders">Голова и плечи</option>
+                  <option value="G-Shaped">Г-образный паттерн</option>
                 </select>
+                <select aria-label="Направление движения графика" value={proposalDirection}
+                  onChange={(event) => { setProposalDirection(event.target.value as OwnerChartMovement); setProposalStatus(""); }}>
+                  <option value="" disabled>Направление движения</option>
+                  <option value="UP">↑ Вверх</option>
+                  <option value="DOWN">↓ Вниз</option>
+                </select>
+                {proposalPattern === "Wedge" && (
+                  <select aria-label="Подтип клина" value={proposalWedgeSubtype}
+                    onChange={(event) => { setProposalWedgeSubtype(event.target.value as OwnerWedgeSubtype); setProposalStatus(""); }}>
+                    <option value="" disabled>Подтип клина</option>
+                    <option value="SLOWDOWN">Замедление</option>
+                    <option value="CORRECTION">Коррекционный</option>
+                  </select>
+                )}
                 <input aria-label="Комментарий к новому сигналу"
                   placeholder="Комментарий (необязательно)" maxLength={1024}
                   value={proposalNote} onChange={(event) => { setProposalNote(event.target.value); setProposalStatus(""); }} />
-                <button type="button" disabled={proposalPending || !onSubmitOwnerSignal}
+                <button type="button"
+                  className={proposalStatus.startsWith("Не удалось сохранить:") ? "editor-owner-signal-save-error" :
+                    proposalStatus.startsWith("Пример ") ? "editor-owner-signal-save-success" : undefined}
+                  disabled={proposalPending || extensionPending || (onSubmitOwnerChart
+                    ? !proposalPattern || !proposalDirection || (proposalPattern === "Wedge" && !proposalWedgeSubtype)
+                    : !onSubmitOwnerSignal || !proposalDirection || proposalPattern !== "Wedge")}
+                  title={proposalStatus || undefined}
                   onClick={() => void submitOwnerProposal()}>
-                  {proposalPending ? "Проверка…" : "Передать на оценку Robot"}
+                  {proposalPending ? "Сохранение…" :
+                    proposalStatus.startsWith("Не удалось сохранить:") ? "Ошибка сохранения — повторить" :
+                    proposalStatus.startsWith("Пример ") ? "Пример сохранён в «Мои сигналы»" :
+                    "Сохранить сигнал"}
                 </button>
-                <small>Исходные линии — пунктир. Нарисуй два новых луча; оценка не разрешает торговлю.</small>
-                {proposalStatus && <output role="status" aria-live="polite">{proposalStatus}</output>}
+                {proposalStatus.startsWith("Не удалось сохранить:") && (
+                  <output role="alert" aria-live="assertive" className="editor-owner-signal-error-detail">
+                    {proposalStatus}
+                  </output>
+                )}
+                {!ownerChartMode && <button type="button" className="editor-return-to-correction"
+                  disabled={proposalPending || reviewPending || extensionPending} onClick={switchSignalDrawingMode}>
+                  <span aria-hidden="true">←</span> Вернуться к исправлению
+                </button>}
               </>
             ) : (
               <>
-            <select
-              aria-label="Оценка сигнала"
-              value={reviewLabel}
-              onChange={(event) => { setReviewLabel(event.target.value as GeometryReviewDraft["label"]); markReviewEdited(); }}
-            >
-              <option value="GEOMETRY_CORRECTED">Исправлена геометрия</option>
-              <option value="CONFIRMED">Верный сигнал</option>
-              <option value="FALSE_POSITIVE">Ложный сигнал</option>
-              <option value="UNCERTAIN">Неоднозначно</option>
+            <select id="editor-correct-pattern" aria-label="Правильный паттерн"
+              value={correctPattern}
+              onChange={(event) => { setCorrectPattern(event.target.value); markReviewEdited(); }}>
+              {!originalPattern && <option value="" disabled>Выберите паттерн</option>}
+              {originalPattern && !isEditorReviewPattern(originalPattern) && (
+                <option value={originalPattern}>{originalMirrorOriginLabel ?? originalPattern} · исходный</option>
+              )}
+              {EDITOR_REVIEW_PATTERNS.map(({ value, label }) =>
+                <option key={value} value={value}>{label}</option>
+              )}
             </select>
+            {savedCorrectedPattern && !isEditorReviewPattern(savedCorrectedPattern) && (
+              <small aria-label="Ранее сохранённое исправление">
+                Ранее сохранённый тип: {savedCorrectedPattern}
+              </small>
+            )}
             <input
               aria-label="Комментарий к исправлению"
               placeholder="Комментарий (необязательно)"
@@ -1125,32 +1351,74 @@ export function ChartPanel({
               value={reviewNote}
               onChange={(event) => { setReviewNote(event.target.value); markReviewEdited(); }}
             />
-            <button type="button" disabled={reviewPending || !snapshotRevision || !barsSha256 || !onSaveGeometryReview}
+            <button type="button" disabled={extensionPending || reviewPending || !snapshotRevision || !barsSha256 || !onSaveGeometryReview}
+              title={reviewStatus.startsWith("Не удалось сохранить:") ? reviewStatus : undefined}
               onClick={() => void saveCorrection()}>
-              {reviewPending ? "Сохранение…" : "Передать исправление"}
+              {reviewPending ? "Сохранение…" : reviewStatus.startsWith("Не удалось сохранить:") ? "Не удалось сохранить" : "Передать исправление"}
             </button>
-            {latestReceipt && (
-              <span>
-                Сохранённый отзыв: {latestReceipt.reviewId.slice(0, 12)}
-                {" · "}{reviewVerdicts[latestReceipt.label]}
-                {reviewDirty ? " (предыдущая версия)" : ""}
-              </span>
-            )}
-            {reviewDirty && <output aria-label="Несохранённый отзыв">Новые изменения не сохранены</output>}
-            {reviewLabel === "GEOMETRY_CORRECTED" && rayComparison && (
-              <output aria-label="Сравнение линий Scanner и исправления">
-                {rayComparison.map((ray) => (
-                  <span key={ray.boundaryId}>
-                    {ray.boundaryId}: Δ точка 1 {ray.anchorChanges[0].priceShiftPercent.toFixed(2)}%
-                    {ray.anchorChanges.length === 2 && (
-                      <>; Δ точка 2 {ray.anchorChanges[1].priceShiftPercent.toFixed(2)}%; Δ наклон {ray.slopeDeltaPerHour.toPrecision(3)}/ч</>
-                    )}{" "}
-                  </span>
-                ))}
+            {lastSavedReviewLabel === "FALSE_POSITIVE" && (
+              <output className="editor-review-success" role="status" aria-live="polite">
+                Сигнал забракован
               </output>
             )}
-            {reviewStatus && <output role="status" aria-live="polite">{reviewStatus}</output>}
+            {reviewStatus.startsWith("Не удалось сохранить:") && (
+              <output className="editor-owner-signal-error-detail" role="alert">{reviewStatus}</output>
+            )}
+            {reviewStatus === "Исправление сохранено" && !reviewDirty && (
+              <output className="editor-review-success" role="status" aria-live="polite">
+                Исправление сохранено
+              </output>
+            )}
               </>
+            )}
+            <small aria-label="Название исходного сигнала">{ownerChartMode ? "Мой сигнал · закрытые свечи, источник не проверен" : `Исходный сигнал: ${originalMirrorOriginLabel ?? originalPattern ?? "тип неизвестен"}${originalMirrorOriginLabel && originalMirrorRoleLabel ? " · " + originalMirrorRoleLabel : ""}`}</small>
+            </div>
+            {!ownerChartMode && (
+              <div className="editor-bottom-actions">
+                <button type="button" disabled={candles.length < 2}
+                  onClick={showFrozenHistory}>Вся сохранённая история</button>
+                {newSignalMode && onLoadPrecedingHistory && <button type="button"
+                  disabled={extensionPending || proposalPending || reviewPending}
+                  onClick={() => void loadPrecedingHistory()}>Показать предыдущие свечи</button>}
+                <button type="button" disabled={extensionPending || reviewPending || proposalPending || !onExtendEditorHistory}
+                  onClick={() => {
+                    if (!onExtendEditorHistory || extensionPending || reviewPending || proposalPending) return;
+                    setExtensionPending(true);
+                    setExtensionStatus("Загружаются следующие закрытые свечи…");
+                    void onExtendEditorHistory(preceding?.candles.length ?? 0)
+                      .then(() => setExtensionStatus("Поздние свечи добавлены"))
+                      .catch((error) => setExtensionStatus(
+                        `Не удалось получить поздние свечи: ${error instanceof Error ? error.message : "ошибка"}`,
+                      ))
+                      .finally(() => setExtensionPending(false));
+                  }}>
+                  {extensionPending ? "Загрузка…" : "Показать следующие свечи"}
+                </button>
+                <button type="button" disabled={extensionPending || reviewPending || proposalPending
+                    || !onShowCurrentEditorChart}
+                  onClick={() => onShowCurrentEditorChart?.()}>
+                  Актуальный график
+                </button>
+                {precedingStatus && <output role="status" aria-live="polite">{precedingStatus}</output>}
+                {!newSignalMode && <button type="button" disabled={extensionPending || reviewPending || proposalPending}
+                  aria-pressed={false} onClick={switchSignalDrawingMode}>
+                  Создать новый сигнал
+                </button>}
+              </div>
+            )}
+            {!ownerChartMode && !newSignalMode && referenceDrawings.length > 0 && (
+              <button type="button" className="editor-restore-original"
+                disabled={reviewPending || proposalPending}
+                onClick={restoreOriginalGeometry}>
+                Вернуть исходную геометрию
+              </button>
+            )}
+            {!ownerChartMode && !newSignalMode && signalIdentity && (
+              <button type="button" className="editor-reject-signal"
+                disabled={extensionPending || reviewPending || !snapshotRevision || !barsSha256 || !onSaveGeometryReview || !referenceDrawings.length}
+                onClick={() => void saveCorrection(true)}>
+                ❌ Ошибочный сигнал
+              </button>
             )}
           </div>
         )}
@@ -1160,6 +1428,7 @@ export function ChartPanel({
           selected={selectedId !== null}
           onTool={setTool}
           onMagnet={() => setMagnet((v) => !v)}
+          canUndo={historyRef.current.canUndo()}
           onUndo={() => {
             const previous = drawings;
             const undone = historyRef.current.undo();
@@ -1207,21 +1476,56 @@ export function ChartPanel({
       >
         {workspaceControls}
         <div ref={hostRef} className="chart-engine" />
+        {!editorMode && (() => {
+          const last = candles[candles.length - 1];
+          const status = candleCloseStatus(last?.time, timeframe, candleClockMs);
+          if (status.status === "UNAVAILABLE") return null;
+          const priceY = last ? coordinates.priceToY(last.close) : null;
+          if (priceY === null || !Number.isFinite(priceY)) return null;
+          const height = hostRef.current?.clientHeight ?? 0;
+          if (priceY < 0 || priceY > height - TIME_SCALE_HEIGHT - 19) return null;
+          return (
+            <span className={"chart-candle-close" + (status.status === "STALE" ? " stale" : "")}
+              aria-label={status.status === "STALE" ? "Свечи устарели" : "До закрытия свечи: " + status.label}
+              style={{ top: priceY + 14, width: chartRef.current?.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK }}
+              title={status.status === "STALE" ? "Актуальность потока свечей не подтверждена" : "Осталось до закрытия текущей свечи"}>
+              {status.label}
+            </span>
+          );
+        })()}
+        {!editorMode && !readOnly && mainHistoryStatus && (
+          <output aria-live="polite" style={{ position: "absolute", left: 4, bottom: 32,
+            zIndex: 5, fontSize: 10, color: mainHistoryStatus === "unavailable" || mainHistoryStatus === "stale" ? "#ffdcaa" : "#8996a3",
+            background: "var(--chart-bg)", pointerEvents: "none" }}>
+            {mainHistoryStatus === "ready" ? "MAIN: исполнения за 7 суток"
+              : mainHistoryStatus === "loading" ? "MAIN: загрузка исполнений…"
+              : mainHistoryStatus === "stale" ? "MAIN: сохранённые исполнения, обновление недоступно" : "MAIN: исполнения недоступны"}
+          </output>
+        )}
+        {editorMode && editorTradeMarkers.length > 0 && (
+          <output aria-live="polite" style={{ position: "absolute", left: 4, bottom: 32,
+            zIndex: 5, fontSize: 10, color: "#8996a3", background: "var(--chart-bg)", pointerEvents: "none" }}>
+            Исполнения PAPER на загруженных свечах: {visibleRobotMarkers.length}/{editorTradeMarkers.length}.
+            {visibleRobotMarkers.length < editorTradeMarkers.length ? " Добавьте следующие свечи." : ""}
+          </output>
+        )}
         {robotMarkerShapes.length > 0 ? (
-          <svg className="robot-execution-marker-layer" aria-label="Маркеры исполнений робота"
+          <svg className="robot-execution-marker-layer" aria-label={editorMode ? "Исторические исполнения PAPER" : readOnly ? "Маркеры исполнений робота" : "Маркеры исполнений MAIN"}
             aria-hidden="true" viewBox={`0 0 ${hostRef.current?.clientWidth ?? 1} ${hostRef.current?.clientHeight ?? 1}`}
             preserveAspectRatio="none">
             {robotMarkerShapes}
           </svg>
         ) : null}
         <DrawingOverlay
+          key={precedingCount}
           drawings={drawings}
-          referenceDrawings={referenceDrawings}
+          referenceDrawings={editorMode && newSignalMode ? [] : referenceDrawings}
           selectedId={selectedId}
           tool={tool}
           magnet={magnet}
           candles={candles}
           candleAligned={editorMode && signalIdentity !== null}
+          priceScaleWidth={chartRef.current?.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK}
           coordinates={coordinates}
           priceFormatter={drawingPriceFormatter}
           onCommit={commit}

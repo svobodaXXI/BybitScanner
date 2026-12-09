@@ -1,49 +1,190 @@
-# Windows PC → BybitScanner VPS: confirmed recovery and local tool setup (2026-11-08)
+# BybitScanner — ЕДИНЫЙ РЕЕСТР ПОДКЛЮЧЕНИЙ К VPS
 
-Status: **observed operator evidence**, not a runtime/trading readiness receipt. Scope: the **desktop PC** Windows user `svobo`, not the laptop. The owner uses **Codex Desktop GUI already installed/open**, not a CLI-first workflow. Do **not** instruct the owner to launch Codex by typing `codex` in PowerShell. Command-line PowerShell is for bounded SSH access/testing when truly needed; use the already-open Desktop app for Codex tasks. Codex Desktop's direct SSH access is **NOT YET VERIFIED** (see latest failure).
+**Актуализация владельца: 24.11.2026. ЕДИНСТВЕННАЯ операционная точка истины о маршрутах SSH и состоянии подключения.** Быстрый вход: [AGENTS.md](../AGENTS.md) → этот реестр ↔ [руководство VPS Manager](../tools/WINDOWS_VPS_MANAGER.md). Ссылки из AGENTS.md, VPS Manager и иных runbook ведут сюда. Маршруты ниже приведены в порядке приоритета **по последней фактической приёмке**, а не по дате создания IP или прежнему названию alias.
 
-## What changed, and what did not
 
-This is an **additional public IPv4 address, not an API endpoint or API key**:
-- VPS: VDSina Ubuntu 24.04, hostname observed via SSH `v3286418.hosted-by-vdsina.ru`.
-- Old primary IPv4: `83.217.213.181/24`, primary gateway remains `83.217.213.1`.
-- Additional IPv4: `212.193.14.116/24`, VDSina allocation, 6.30 RUB/day, cancellable in provider panel. VDSina panel listed additional subnet gateway `212.193.14.1`, but the **actual default route remains the old gateway**. Never add a second default route as a guess.
-- Existing interface: `ens3`. Actual `ip -4 -br addr` after `ip addr add 212.193.14.116/24 dev ens3` showed **both addresses**.
-- Primary Netplan: `/etc/netplan/01-netcfg.yaml`, `renderer: networkd`, one `ens3.addresses` list; modified from `[ "83.217.213.181/24" ]` to `[ "83.217.213.181/24", "212.193.14.116/24" ]`. Existing DNS and default route preserved.
-- Netplan backup: `/etc/netplan/01-netcfg.yaml.backup-20261108-193614`. `netplan generate` succeeded; **no `netplan apply`, network restart, or VPS reboot performed**. Persistence is configured, **not yet proven by reboot**. Do not reboot just to prove it.
-- No PAPER DB / trading service / LIVE / STOP/TAKE / credentials mutation was authorized as part of access recovery.
+## 25.11.2026 — АКТУАЛЬНО: владелец на ПК; SSH нестабилен
 
-## Windows PC, confirmed evidence
+Приоритет над историческими маршрутами ниже. Владелец подтвердил переход на основной ПК (`C:\Users\svobo`), Happ в режиме «Прокси». Штатный alias `bybitscanner-vps` выполнил полный read-only `vps_owner_control status --verify-start` с `INSTALLED_SHA=b55b8ca6bfd9936d16778c372ca394462fa6b6f1`, `POSTCHECK=VERIFIED_PAPER_READY` ([квитанция #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7156734124)). Затем зафиксирован новый banner-exchange timeout/255 до запуска удалённого Python через тот же alias ([#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7157060635)). Поэтому маршрут — последний подтверждённый для ПК, но не постоянно доступный; точная первопричина не установлена. Не использовать ноутбучный ключ, не вводить пароль при ошибке identity, не перебирать IP/узлы/ключи. После отказа не повторять submit: проверять исходный UUID только штатным read-only status, при недоступности оставить UNPROVEN. Для безопасного наблюдения использовать существующий #1212 в пределах опубликованных полей. Не менять Happ, SSH config, host keys, VPS или торговые настройки по этому наблюдению.
 
-- Windows profile: `C:\Users\svobo`; desktop path supplied by Windows: `C:\Users\svobo\OneDrive\Рабочий стол`.
-- Local `ssh`, `git`, `gh`, `codex`, `py`, `python` were found. `gh auth status` and `codex login status` both succeeded.
-- **Codex Desktop** is installed, open, and has the `BybitScanner` project selected in `Этот компьютер` mode. Existing app, not something to reinstall/relaunch from PowerShell; the app and CLI may have different execution environments.
-- Working historical private SSH identity (file path only, **do not read, print, commit, or copy its contents**): `C:\Users\svobo\.ssh\bybitscanner_vdsina_gateway_20261030`. The older `bybitscanner_vdsina_2026` key also exists; no new key needed for the successful connection.
-- Windows OpenSSH config `C:\Users\svobo\.ssh\config` was **created/appended** with `Host bybitscanner-vps`, `HostName 212.193.14.116`, `User root`, the existing key as `IdentityFile`, `IdentitiesOnly yes`, `BatchMode yes`, `StrictHostKeyChecking yes`, `ConnectTimeout 10`. Do not replace existing config or duplicate aliases without reading it.
-- **PowerShell acceptance observed**: `ssh bybitscanner-vps 'whoami; hostname; echo SSH_OK'` returned `root`, `v3286418.hosted-by-vdsina.ru`, `SSH_OK`, exit 0. Host key for additional IP had first been accepted into `known_hosts`. Maintain host-key checks; never use `StrictHostKeyChecking=no`.
-- **Codex Desktop acceptance NOT observed**: the initial Desktop agent attempt `ssh bybitscanner-vps ...` returned `ssh: Could not resolve hostname bybitscanner-vps: Этот хост неизвестен.`, exit 1. It did not modify anything. This is consistent with its SSH execution environment **not reading the Windows SSH alias** or using a different SSH binary/config; do not assume it is a broken key or server. Next bounded non-mutating diagnosis: inside Codex Desktop use the explicit Windows OpenSSH executable/config (`C:\Windows\System32\OpenSSH\ssh.exe -F C:\Users\svobo\.ssh\config bybitscanner-vps`) **only if its execution environment can access those Windows paths**, and otherwise stop/report its OS and actual SSH path. Do not change protected environment, keys, or server just to make a test pass.
-- **VPS Manager** installed from GitHub Actions run `42374701807`, artifact `BybitScanner-VPS-Manager-Windows`, expected source SHA `844ffc74635c663a9633d1a3b55acd3b8fa7199b`, EXE `C:\Users\svobo\AppData\Local\BybitScanner\VPSManager\release-42374701807\BybitScanner-VPS-Manager.exe`. Shortcut `C:\Users\svobo\OneDrive\Рабочий стол\BybitScanner VPS Manager - новый IP.lnk` supplies `--host 212.193.14.116 --user root --key <existing local key path>`. Owner screenshot confirmed **Состояние → Успешно, Exit code 0** and a read-only service output. This is **not evidence of a safe trading state**.
-- VPS Manager screenshot `Состояние` showed three `ActiveState=inactive / SubState=dead` groups; implementation context identifies those status probes as PAPER backend, Telegram, paper-start. Treat this as **status at that observation time**, not global current runtime truth; there was no verification of Scanner/Robot/protection/positions. Do not start/restart anything as a consequence.
-- **Машина времени** Windows research-only local simulator installed: `C:\Users\svobo\AppData\Local\BybitScanner\MachineTime\release-42430357426` from GitHub run `42430357426` (artifact `machine-time-windows-h017-real-history`, source SHA `173333546613b6ea0c55eaf1b7529c28c83523b9`). `LOCAL_REPLAY_PACKAGE_OK` and `WINDOWS_LOCAL_REPLAY_SMOKE_OK` observed (loopback, HTML, JS, forbidden routes), Windows shortcut created; launcher request issued. This is local SIMULATION, not PAPER or LIVE.
-- Happ 4.5.4 (625) on PC: switching to **TUN** enabled alternate routed access (public egress observed `185.183.32.126` vs direct `88.135.125.163`). Proxy/mixed routes and TLS fragment experiments alone did not resolve the earlier banner timeout. The new IP **after it was assigned to ens3** was proven by SSH exit 0. Happ profile/routing may change: diagnose actual egress and SSH handshake once, rather than asserting VPN is always necessary.
+---
 
-## What happened / lessons
+## 24.11.2026 — АКТУАЛЬНЫЙ ВХОД: сначала определить устройство и режим Happ
 
-1. Direct home-route IP `88.135.125.163` could trace to the VPS but ports 22/443 were unreachable; VDSina panel displayed `Your IP address is blacklisted!`. Support speculated network restrictions (ТСПУ), **not a verified firewall root cause**.
-2. Happ TUN made TCP 22/443 reachable but SSH failed `Connection timed out during banner exchange`. **TCP connect is not SSH authentication.** Existing keys were not at fault, as shown by later successful SSH.
-3. VDSina allocated additional public IPv4 `212.193.14.116` for a fee, preserving old IP. Before Ubuntu interface assignment, its TCP ports appeared reachable but SSH banner still timed out; do not interpret that as proof the newly allocated IP is bad.
-4. VDSina no longer performs OS-side IP configuration for customers; generic help article contains older CentOS/Ubuntu examples and **networking restart** instructions inappropriate for blindly applying to Ubuntu 24.04. Phone VNC and pasted shell blocks garbled commands; last-resort VNC on PC with one short command at a time gave trustworthy evidence.
-5. Via VNC: `systemctl is-active ssh` → `active`; `ss -lntp | grep ':22 '` → `sshd` listening on `0.0.0.0:22` and `[::]:22`; `ssh-keyscan -T 3 127.0.0.1` → SSH banner/host public keys. `ip -4 -br addr` initially showed only `83.217.213.181/24` on `ens3`; default `83.217.213.1`.
-6. One live, non-restarting interface address addition `ip addr add 212.193.14.116/24 dev ens3` succeeded. PowerShell SSH using the existing PC key to `root@212.193.14.116` returned exit 0, before Netplan persistence.
-7. Netplan file was backed up; one addresses-list addition; `netplan generate` passed. No network restart; follow-up PowerShell via SSH alias returned exit 0. VPS Manager read-only action returned exit 0. Codex Desktop alias lookup remains the only outstanding local tool/access proof.
+**Этот раздел имеет приоритет над историческими маршрутами ниже.** Не переносить конфигурацию одного устройства на другое. При смене рабочего места читать этот раздел до первой SSH-команды.
 
-## Routing and safety rules for future chats
+| Устройство | Happ | SSH | Последний факт |
+|---|---|---|---|
+| Ноутбук | Включён, 4.5.4 (625), «Основной 1», режим «Прокси» (сообщение владельца) | 83.217.213.181, отдельный ноутбучный ключ, штатная конфигурация | 24.11, SSH_OK, ожидаемый hostname, exit 0 с первой попытки |
+| Основной ПК | Happ включён; исторически TUN; точный режим и версия при последнем отказе отдельно не установлены | Маршруты A и B ниже, отдельный ключ ПК | 24.11, оба IP и обе проверенные комбинации узлов дали banner timeout/255 |
 
-- **Default PC workflow:** Codex Desktop already open, BybitScanner project selected. Do **not** tell the owner to run `codex` in PowerShell or reinstall Codex. For GitHub tasks use the GitHub connector/PR workflow; for authorized VPS work use verified Codex bridge if proven, or existing PowerShell SSH alias on PC as fallback. No arbitrary VNC/manual juggling unless a specific SSH failure makes it necessary.
-- **Preferred VPS address on this PC:** `212.193.14.116`; old `83.217.213.181` is retained for continuity, not erased or assumed universally reachable. SSH configuration path and private-key path are machine-specific, do not confuse with laptop (`bybitscanner_laptop` on `SVOBODA21`).
-- Codex Desktop may not inherit host Windows SSH settings. Always verify its execution context and a real SSH exit 0 before claiming Desktop-to-VPS readiness.
-- Do not expose private keys, passwords, host credentials, repo tokens. Do not modify `authorized_keys` unnecessarily; do not disable host-key verification.
-- No network restart, service changes, `netplan apply`, VPS reboot, PAPER DB access/migration, live trading changes, STOP/TAKE bypass, or deployment under a mere connectivity/documentation task.
-- Expensive extra IPv4 continues billing at 6.30 RUB/day until cancelled; deleting it before routing and dependent services are migrated may remove working access. Owner approval required for any cancellation/change.
+**Ноутбук — рабочий маршрут, использовать без изменений:**
 
-This record documents observed access recovery. It does not supersede `AGENTS.md`, owning safety specifications, or future actual host evidence.
+```powershell
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -i "$env:USERPROFILE\.ssh\bybitscanner_laptop" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@83.217.213.181 'echo SSH_OK; hostname'
+"SSH_EXIT_CODE=$LASTEXITCODE"
+```
+
+Фактическая квитанция: SSH_OK / v3286418.hosted-by-vdsina.ru / SSH_EXIT_CODE=0. См. [планёрку #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7142986588); сведения о Happ владелец уточнил после этой записи.
+
+**ПК — следующий эксперимент при возврате, НЕ подтверждённое исправление:** сначала сверить версию Happ, текущий режим и узел. С согласия владельца воспроизвести рабочий режим «Прокси» / «Основной 1», не выключая Happ; версию 4.5.4 (625) использовать как ориентир сравнения, не переустанавливать клиент автоматически. Затем одна проверка маршрута A с ключом ПК и обычной SSH-конфигурацией (команда ниже). Не переносить ноутбучный ключ. При отказе остановить повторы и сравнить эффективную SSH-конфигурацию и фактическую сетевую маршрутизацию устройств. Не менять host keys, sshd, Netplan, ACL или торговый runtime.
+
+**Причина — гипотеза, не диагноз:** TUN может перехватывать TCP/22, тогда как обычный OpenSSH при системном прокси без отдельного SSH-проксирования обычно подключается напрямую. Реальный маршрут ноутбука ещё не измерен; точный режим ПК при инциденте не доказан. На ПК TCP устанавливался, но SSH-баннер не приходил до аутентификации; смена ключей не устраняет такой отказ. Termius и ноутбук подтвердили доступность VPS в соответствующие моменты. Не объявлять ПК исправленным до SSH_OK/ожидаемого hostname/exit 0 непосредственно на ПК.
+
+**VPS Manager:** текущий код выбирает PC_HAPP_ROUTE по наличию активного happ-default-tun и не доказывает конкретный узел Happ или режим прокси. Не считать этот автоподбор эквивалентным ручной проверке; изменение кода только после приёмки ПК. Все направления используют этот единый реестр, а не копии команд из старых чатов. При новом подтверждённом результате обновить верхний раздел и передать ссылку в #1077. SSH_OK не даёт новых полномочий на релиз, STOP/START, PAPER или LIVE.
+
+---
+
+## 18.11.2026 — ПОДТВЕРЖДЁННЫЕ POWERSHELL SSH-МАРШРУТЫ ДЛЯ READ-ONLY СТАТИСТИКИ (основной ПК)
+
+**Назначение:** повторно использовать уже проверенный Windows PowerShell → SSH → установленный Python на VPS для *разового owner-only read-only* отчёта. Это записи о достигнутом результате, а не обещание стабильного канала или разрешение на новые VPS/торговые операции. Устройство: основной ПК `C:\Users\svobo`; существующий ключ `$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030`; Happ/TUN включён. Ноутбучный ключ не подменять.
+
+**Маршрут A — `83.217.213.181`, обычная SSH-конфигурация Windows (БЕЗ `-F none`).** На нём успешно выполнился read-only Python-reader PAPER: `RELEASE_OK=c1f40e5993e40bd0ce04f65c4e9313a654e40674`, `DB_EXISTS=True`, `TRADES_LOADED=237`, `DIAGNOSTIC_OK`, `SSH_EXIT_CODE=0`. Позднее на том же адресе при Happ «Основной 1» дважды наблюдались `Connection timed out during banner exchange` и `STATS_EXIT_CODE=255` **до исполнения Python**. Это временный транспортный отказ, не ошибка SQLite/reader.
+
+```powershell
+$script | ssh -T -i "$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@83.217.213.181 'cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -'
+"STATS_EXIT_CODE=$LASTEXITCODE"
+```
+
+**Маршрут B — `212.193.14.116`, явно `-F none`.** После ручного переключения Happ на **«Основной 2»** через этот маршрут **успешно** исполнены (1) агрегированный read-only рейтинг и (2) сверка Trading Diary: `INSTALLED_SHA=c1f40e5993e40bd0ce04f65c4e9313a654e40674`, `COMPLETED_TRADES=240`, `DIARY_SOURCE_REVISION=701`, `DIARY_ROBOT_EPISODES=227`, `RANKING_READ_ONLY_FINISHED` / `READ_ONLY_FINISHED`, `STATS_EXIT_CODE=0`. Это более позднее подтверждение полноценной передачи многострочного Python через stdin, а не только `SSH_OK`.
+
+```powershell
+$script | ssh -T -F none -i "$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@212.193.14.116 'cd /opt/BybitScanner && /opt/BybitScanner/venv/bin/python -'
+"STATS_EXIT_CODE=$LASTEXITCODE"
+```
+
+Здесь `$script` — **заранее сформированный и проверенный read-only Python-текст в текущем PowerShell**; пример фиксирует транспорт, а не является самостоятельной командой статистики. Успех `STATS_EXIT_CODE=0` оценивать только вместе с ожидаемым маркером отчёта и его данными. Использовать встроенный reader `terminal.statistics.reader.RobotStatisticsReader` (`mode=ro`), `PnlBasis.KNOWN_COST_ADJUSTED` и при необходимости localhost API `/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=ALL` для независимой проверки; не выполнять ручной SQL и не копировать на GitHub сырые финансовые записи, пути секретов или IDs сделок. Числа 237 → 240 относятся к разным моментам наблюдения работающего PAPER, а не к смене SSH-схемы.
+
+**Практическое наблюдение о Happ:** владелец сообщил, что после переключения между «Основной 1» и «Основной 2» доступ иногда восстанавливается на одном или другом узле. Причина смены доступности **не доказана**; это не фиксированное соответствие «VPN-профиль → SSH-IP» и не повод автоматически менять VPN, DNS, адреса, ключи, SSH config или выполнять серию повторов. Сохранять последний доказанный маршрут и ограничивать попытки.
+
+**Граница переиспользования для вкладок «Дневник / Статистика» в терминале:** эти команды — канал *ручной owner-only диагностики с ПК*, **не** production-транспорт для браузера, телефона, Backend или автопилота. В терминале переиспользовать *логику доказанного read-only чтения* и существующий backend/Diary API внутри VPS; не помещать SSH/ключ/root-доступ в фронтенд, не строить второй обходной путь к PAPER DB и не превращать переключение Happ в автоматический механизм статистики. Финансовая классификация разных источников требует exact-ID provenance; успешное чтение ledger не доказывает совпадение с автономными Diary-эпизодами.
+
+---
+## 18.11.2026 — РАНЕЕ ВОССТАНОВЛЕННЫЙ SSH С ОСНОВНОГО ПК ПРИ ВКЛЮЧЁННОМ VPN (маршрут A)
+
+**Подтверждён владельцем после серии неуспешных подключений.** На основном ПК `C:\Users\svobo`, в обычном PowerShell, **при включённом Happ/VPN** успешно сработал адрес `root@83.217.213.181` с существующим ключом ПК `bybitscanner_vdsina_gateway_20261030` и **без `-F none`** (стандартная SSH-конфигурация пользователя). Владелец уточнил факт включённого VPN после успеха; точный активный VPN-узел на момент этого успеха отдельно не подтверждён.
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@83.217.213.181 'echo SSH_OK; hostname'
+"SSH_EXIT_CODE=$LASTEXITCODE"
+```
+
+**Фактический результат 18.11:** `SSH_OK`, `v3286418.hosted-by-vdsina.ru`, `SSH_EXIT_CODE=0`. После этого тот же маршрут успешно выполнил read-only запрос `/api/robot/state` на VPS, вернув `ROBOT_STOPPED/ROBOT_STOPPED`, а затем read-only проверки Autopilot/Scanner/protection. Это доказывает не только открытие SSH, но и передачу удалённых команд в данной сессии.
+
+**Особенно важна последовательность:** ранее 18.11 `212.193.14.116` с `-F none` при включённом VPN и `83.217.213.181` с `-F none` при выключенном VPN давали `Connection timed out during banner exchange`, `SSH_EXIT_CODE=255`; автопроверка VPS Manager также сообщала `PREFLIGHT_FAILURE_CLASS=SSH_CONNECT_TIMEOUT`. После этих отказов владелец явно попросил ещё раз проверить документированный способ для основного ПК. Успех получен командой §1 **без `-F none`**, причём владелец впоследствии подтвердил, что VPN фактически был **включён**. Нельзя объявлять весь маршрут недоступным из-за предыдущих отказов или утверждать, что для этого адреса обязательно выключать VPN.
+
+**Для этого маршрута:** использовать именно документированные параметры, не повторять прежний поиск адресов, не менять VPN/ssh-config/ключи/host keys и не запускать автоматические SSH retry-циклы. Различие между успехом без `-F none` и тайм-аутами с `-F none` наблюдалось, но его техническая первопричина **не доказана**; это не основание автоматически править SSH config. Проверка транспорта не является разрешением на VPS mutation, PAPER, LIVE, Robot/Scanner start или Admission.
+
+**Внимание к VPS Manager:** автоматический выбор маршрута в установленном приложении может отличаться от этого последнего подтверждённого PowerShell-способа. Пока не доказана эквивалентность, не выдавать GUI preflight за проверку того же SSH пути. Ниже приведены исторические приёмки 17.11.
+
+---
+
+## 0. ИСТОРИЧЕСКАЯ ПРИЁМКА 17.11 С HAPP/VPN ВКЛЮЧЁН (уступает проверке 18.11 выше)
+
+**Подтверждённый успешный сценарий на основном ПК:** Happ → сервер **«Основной 1»** (Нидерланды, **VLESS / TCP / REALITY / JSON**), режим TUN включён; обычный Windows PowerShell пользователя `C:\Users\svobo`; существующий ключ **ПК** `bybitscanner_vdsina_gateway_20261030` (не ноутбучный); SSH напрямую на `root@212.193.14.116`, обходя старую конфигурацию alias с помощью `-F none`.
+
+```powershell
+ssh -F none -i "$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@212.193.14.116 'echo SSH_OK; hostname'; "SSH_EXIT_CODE=$LASTEXITCODE"
+```
+
+**Историческая приёмка владельца от 17.11 с Happ включённым (не последний приоритет):** `SSH_OK`, `v3286418.hosted-by-vdsina.ru`, `SSH_EXIT_CODE=0`. Это доказательство одного успешного SSH-сеанса, **не** доказательство постоянной стабильности или работы VPS Manager с его текущим автоматически выбранным адресом. При сохранении того же активного VPN-профиля это **первый документированный маршрут для основного ПК с включённым Happ**. Не подменять его прежним PC alias, другим профилем Happ, ноутбучным ключом или автоматически выбранным адресом `83.217.213.181`.
+
+**Наблюдения, объясняющие смену маршрута:** до переключения VPN-узла оба IP шли через `happ-default-tun`, но SSH banner не доходил; на «Основной 2» (VLESS / WS / TLS) для `212.193.14.116` отдельный TCP-пробник однажды получил `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.18`, а полноценный SSH затем дал timeout/255. После переключения на **«Основной 1»** полноценный SSH на `212.193.14.116` прошёл с кодом 0. Приветствие на `83.217.213.181` через предыдущий VPN-узел не пришло. **Корневая причина нестабильного SSH на других VPN-узлах не доказана**. Не повторять всю сеть диагностических тестов ради этого маршрута.
+
+**Реализация в PR #1129 (ещё не установленный VPS Manager):** при подтверждённом Windows-профиле основного ПК программа проверяет **только наличие активного** адаптера `happ-default-tun` и выбирает этот закреплённый маршрут; при неактивном адаптере сохраняется маршрут §1. Это не определяет точное имя сервера Happ и не гарантирует стабильности всех узлов. Для ожидания исхода монолитной операции разрешены только ограниченные повторные **read-only** SSH-запросы `status` с тем же UUID и тем же выбранным маршрутом, без повторного `submit`; после исчерпания лимита результат остаётся `UNPROVEN` и UUID сохранён. До установки новой версии программное переключение/переподключение отсутствует. Не изменять вручную ssh-config ради этого сценария.
+
+**Границы:** не менять Happ/маршрутизацию/SSH config/host keys/ключи/sshd автоматически; секреты не публиковать. Рабочий SSH не разрешает VPS update, STOP/START, PAPER, Robot/Scanner, admission или LIVE. Сопряжение `owner-pc` остаётся `UNPROVEN`; одноразовый `provision-owner-pc` не повторять без отдельного доказанного protected preflight. При отключённом Happ использовать отдельно подтверждённый маршрут §1, без смешения условий приёмки.
+
+## 1. ИСТОРИЧЕСКАЯ ПРИЁМКА 17.11 — основной ПК Windows (команда повторно сработала 18.11 с VPN ON)
+
+**Состояние на 17.11: VERIFIED SSH_OK при Happ/VPN OFF; 18.11 этот же способ подтвердился также при Happ/VPN ON — см. верхний раздел.** Устройство: основной ПК, пользователь Windows \`C:\Users\svobo\`, обычный PowerShell. **Happ/VPN выключен для этой подтверждённой сессии** (условие подтверждённой приёмки, не утверждение о невозможности других режимов). Цель: \`root@83.217.213.181\`. Существующий ключ **именно основного ПК**, а не ноутбука: \`$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030\`.
+
+\`\`\`powershell
+ssh -i "$env:USERPROFILE\.ssh\bybitscanner_vdsina_gateway_20261030" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@83.217.213.181 'echo SSH_OK; hostname'
+"SSH_EXIT_CODE=$LASTEXITCODE"
+\`\`\`
+
+**Полученный владельцем вывод 17.11.2026:**
+
+\`\`\`text
+SSH_OK
+v3286418.hosted-by-vdsina.ru
+SSH_EXIT_CODE=0
+\`\`\`
+
+**Правило исполнителю (историческая запись 17.11; заменена приоритетом верхнего раздела 18.11):** при **Happ/VPN OFF** для подключения с основного ПК начать отсюда; при **Happ/VPN ON** использовать проверенную комбинацию из §0. Не предлагать сначала \`bybitscanner-vps\`, \`212.193.14.116\`, прямой ключ Codex Desktop на этот адрес, новые IP, агент, ключи, VNC или обходы. Не переключать Happ автоматически, не править маршрутизацию/ACL/sshd. Если рабочая сессия уже есть, использовать её для одной ограниченной авторизованной задачи, без повторных SSH-проб. При включённом Happ есть отдельно подтверждённый SSH-маршрут §0 — не требовать выключить VPN по умолчанию. Успех SSH — **только доступ**, не разрешение на STOP/START/обновление/торговлю.
+
+**Текущее ограничение:** успешна ровно одна подтверждённая сессия 17.11; долговременная стабильность не доказана. Последующее сопряжение \`owner-pc\` и relay Backend **не проверены** одним лишь SSH_OK. Проверять bridge read-only, не повторять неоднозначный \`provision-owner-pc\` без protected preflight.
+
+## 2. ИСТОРИЧЕСКИЕ АЛЬТЕРНАТИВЫ И НЕУДАЧНЫЕ ПРОБЫ — основной ПК (до приёмки §0)
+
+### 2.1. НЕ ИСПОЛЬЗОВАТЬ КАК ОСНОВНОЙ: alias \`bybitscanner-vps\`
+
+Ранее был проверен 14.11.2026 на ПК с Happ/VPN ON: \`SSH_OK\`, правильный hostname, код \`0\`. Направляет на \`212.193.14.116\` с ключом \`bybitscanner_vdsina_gateway_20261030\`.
+
+**Результат ранних проверок 17.11 (до нового успешного VPN-профиля §0): TIMEOUT** — \`Connection timed out during banner exchange\`, \`SSH_EXIT_CODE=255\`. Это исторически успешный, но **сейчас второстепенный/заблокированный** маршрут. Не выдавать как «главный» на основании старого доказательства.
+
+Историческая команда (для идентификации, **не выполнять первой**):
+
+\`\`\`powershell
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 bybitscanner-vps 'echo SSH_OK; hostname'
+"SSH_EXIT_CODE=$LASTEXITCODE"
+\`\`\`
+
+### 2.2. НЕ ИСПОЛЬЗОВАТЬ КАК ОСНОВНОЙ: явный \`212.193.14.116\` из Codex Desktop
+
+Ранее успешно проверен 15.11.2026 в **Codex Desktop** на основном ПК с Windows OpenSSH \`C:\Windows\System32\OpenSSH\ssh.exe\`, \`-F none\`, ключом \`C:\Users\svobo\.ssh\bybitscanner_vdsina_gateway_20261030\` и адресом \`root@212.193.14.116\`: \`SSH_OK\`, код \`0\`. Это был отдельный execution context, не native PowerShell alias.
+
+**Повторная проверка 17.11 с тем же адресом и ключом: НЕ РАБОТАЕТ** — \`banner exchange timeout\`, \`255\`. Перепроверять ключи и alias вместо выбора маршрута §1 запрещено. Для Codex Desktop **не считать** успешный native-PowerShell доступ автоматическим доказательством доступа из его sandbox: использовать утверждённый маршрут §1 в доступной Windows host execution boundary и отдельно подтвердить успешное выполнение, без перемены host key policy.
+
+Архивная команда для сопоставления прежнего поведения (не первый выбор):
+
+\`\`\`powershell
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -F none -i 'C:\Users\svobo\.ssh\bybitscanner_vdsina_gateway_20261030' -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@212.193.14.116 'echo SSH_OK; whoami; hostname'
+"SSH_EXIT_CODE=$LASTEXITCODE"
+\`\`\`
+
+### 2.3. Диагностика 17.11, не повторять как новый поиск
+
+- \`Test-NetConnection 212.193.14.116 -Port 22\`: \`TcpTestSucceeded=True\`, \`InterfaceAlias=happ-default-tun\`, \`SourceAddress=10.6.7.1\`.
+- Отдельный \`TcpClient\` read получил \`SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.18\`. Это **не** успешный SSH login.
+- \`ssh -vv\` на \`212.193.14.116\`: \`Connection established\`; отправлено \`Local version string SSH-2.0-OpenSSH_for_Windows_9.5\`; удалённое SSH-приветствие в той сессии не получено до timeout.
+- Дополнительный HTTPS probe другого исполнителя закончился TLS handshake timeout, без HTTP-ответа. **Первопричина этих отдельных сбоев не доказана** (нельзя называть VPS сломанным или VPN первопричиной).
+- \`provision-owner-pc\` UUID \`481e7aa30fcb4be0aa5554d2da0003e3\`: \`STATUS_UNPROVEN\`. Отсутствие UUID в текущем списке transient systemd units не доказывает, что операция не запускалась. Повторное provision вслепую запрещено.
+- **STOP RULE:** уже выполненные проверки TCP, banner, \`-vv\`, alias, прямого адреса и ключа **не повторять**. Зафиксировать последнее реальное свидетельство, работать через §1. Без новых доказательств не переходить к VNC и не менять sshd/Netplan/VPN/ключи.
+
+## 3. ДРУГОЕ УСТРОЙСТВО: ноутбук Windows (\`C:\Users\SVOBODA21\`)
+
+**Не путать с основным ПК.** Исторически и независимо 15–16.11.2026 подтверждался \`root@83.217.213.181\` с ключом ноутбука \`C:\Users\SVOBODA21\.ssh\bybitscanner_laptop\`. Это маршрут **для ноутбука**, а не основание подставить ноутбучный ключ на ПК.
+
+\`\`\`powershell
+& 'C:\Windows\System32\OpenSSH\ssh.exe' -i 'C:\Users\SVOBODA21\.ssh\bybitscanner_laptop' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 root@83.217.213.181 'echo SSH_OK; hostname'
+"SSH_EXIT_CODE=$LASTEXITCODE"
+\`\`\`
+
+Наблюдался \`Permission denied (publickey,password)\` при остановленном \`ssh-agent\` (\`Stopped/Manual\`); после однократного разрешённого \`Start-Service ssh-agent\` уже загруженная identity стала доступна, а SSH вернул \`SSH_OK\`, код 0. Это относится **только к ноутбуку**. Не менять StartType, ACL, не сохранять passphrase. Если ноутбучный agent отсутствует/ключ не загружен, остановиться без перебора ключей.
+
+### Исторический ноутбучный Telegram reverse tunnel (27.10; не управление ПК)
+
+Для старой схемы Xray SOCKS5 на ноутбуке \`127.0.0.1:10808\` → VPS \`127.0.0.1:10809\` применялся отдельный долгоживущий канал:
+
+\`\`\`powershell
+ssh -i "$env:USERPROFILE\.ssh\bybitscanner_laptop" -o IdentitiesOnly=yes -o PasswordAuthentication=no -o ExitOnForwardFailure=yes -N -R 127.0.0.1:10809:127.0.0.1:10808 root@83.217.213.181
+\`\`\`
+
+Он **не заменяет** обычный SSH и не является действующим обязательным способом доставки Telegram. Исторические факты приёмки хранятся в соответствующем Telegram runbook.
+
+## 4. Android / Termius / VDSina
+
+Termius на телефоне использовался владельцем для просмотра VPS; это **не** проверенный сегодня способ с основного ПК и не лицензия на изменение runtime. Ключи/публичные fingerprints из иных заметок не подменяют SSH identity основного ПК. Провайдерская VDSina console/VNC — только с отдельным решением владельца при настоящем блокере всех доступных подтверждённых путей, а не типовой шаг при timeout на §2.
+
+## 5. История сетевого инцидента и технические детали (для сохранения контекста, НЕ инструкции на сегодня)
+
+- VPS VDSina Ubuntu 24.04; hostname \`v3286418.hosted-by-vdsina.ru\`; исторический адрес \`83.217.213.181\`, позднее дополнительно выделен IPv4 \`212.193.14.116\`. Добавочный адрес платный и **не является необходимым** для подтверждённого подключения 17.11.
+- 08–11.11: в сети с Happ/TUN прямой TCP к новому адресу мог быть доступен, но SSH banner задерживался. VDSina показывал \`Your IP address is blacklisted!\` при другом выходном IP; причина сетевых ограничений осталась гипотезой.
+- Дополнительный IPv4 был добавлен к \`ens3\` без restart, затем закреплён в Netplan с сохранением исходного default gateway. Этим объяснялся старый успех подключения, **не** сегодняшняя приоритетность адреса.
+- 11.11 основной ПК, **VPN OFF**, старый адрес \`83.217.213.181\` и ключ \`bybitscanner_vdsina_gateway_20261030\` уже давали \`SSH_OK\`, код 0. После включения VPN следующая read-only команда снова дала banner timeout. 17.11 подтверждён **тот же рабочий маршрут**.
+- Если позднее при SSH выполнении удалённой команды появится \`PAPER_unit_not_stopped\`, необходима отдельная защищённая проверка четырёх units, release identity и receipts; это другая проблема, которую нельзя исправлять переключением SSH/IP или повтором STOP. Ранее наблюдавшиеся \`STOP\` receipts и SHA в старых инцидентах не являются текущей приёмкой.
+- Корректный код возврата SSH должен быть \`0\` и ожидаемый \`SSH_OK\`. Нет прав на PAPER/DB/LIVE от одного успешного соединения. Запрещены SQL, обход Admission/STOP/TAKE, правки env вручную, слепой \`provision-owner-pc\`, изменение SSH fingerprints и публикация private key.
+
+**При любых противоречиях с другими документами об SSH:** текущая команда/статус **§1** имеют приоритет. Исторические разделы в иных файлах — архив причин/ошибок, **не альтернативные способы входа**.

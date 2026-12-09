@@ -13,6 +13,7 @@ import {
   positionPnlPercent,
 } from "../marketData/positionPnl";
 import { PaperFullCloseSubmissionController } from "../orders/paperFullCloseSubmission";
+import { readWorkingVolume, totalWorkingVolumes, formatWorkingVolume, workingVolumeTotalClass } from "../marketData/positionWorkingVolume";
 
 type MutationRunner = <T>(key: string, operation: () => Promise<T>) => Promise<T>;
 
@@ -24,6 +25,7 @@ export function OpenPositionsOverlay({
   applyPaperState,
   robotOnly = false,
   onInventoryLoaded,
+  liveRobotPositions,
 }: {
   activeSymbol: string;
   onClose: () => void;
@@ -33,6 +35,8 @@ export function OpenPositionsOverlay({
   /** Autopilot reuses this inventory for Robot-linked positions, view-only. */
   robotOnly?: boolean;
   onInventoryLoaded?: (positions: PaperOpenPosition[]) => void;
+  /** Current inventory shared by Autopilot observation; null means unverified. */
+  liveRobotPositions?: PaperOpenPosition[] | null;
 }) {
   const [positions, setPositions] = useState<PaperOpenPosition[]>([]);
   const [loading, setLoading] = useState(true);
@@ -48,10 +52,17 @@ export function OpenPositionsOverlay({
   const bulkActionId = useRef<string | null>(null);
   const bulkTargetSymbols = useRef(new Set<string>());
   const fullCloseSubmission = useRef(new PaperFullCloseSubmissionController());
-  const attributionAvailable = positions.every((position) => position.robot_trade_id !== undefined);
+  // The read-only Autopilot observation owns the refresh timer. Reuse its
+  // inventory instead of creating another poller inside Terminal's overlay.
+  const liveInventoryUnavailable = robotOnly && liveRobotPositions === null;
+  const observedPositions = robotOnly && liveRobotPositions !== undefined
+    ? liveRobotPositions ?? [] : positions;
+  const attributionAvailable = !liveInventoryUnavailable &&
+    observedPositions.every((position) => position.robot_trade_id !== undefined);
   const visiblePositions = robotOnly
-    ? positions.filter((position) => Boolean(position.robot_trade_id))
-    : positions;
+    ? observedPositions.filter((position) => Boolean(position.robot_trade_id))
+    : observedPositions;
+  const totalEngagedWv = loading || loadError ? null : totalWorkingVolumes(visiblePositions.map(position => readWorkingVolume(position.engaged_wv)));
   const activePositionIndex = visiblePositions.findIndex(
     (position) => position.symbol === activeSymbol,
   );
@@ -309,6 +320,7 @@ export function OpenPositionsOverlay({
           </div>
         </header>
 
+        {!robotOnly ? <p className={workingVolumeTotalClass(totalEngagedWv)} aria-label="Всего рабочих объёмов">⚔ {formatWorkingVolume(totalEngagedWv)}</p> : null}
         {loading ? <p className="paper-open-positions-state">Загрузка...</p> : null}
         {!loading && loadError && positions.length === 0 ? (
           <div className="paper-open-positions-state">
@@ -363,7 +375,7 @@ export function OpenPositionsOverlay({
                   >×</button> : null}
                   <div className="paper-open-position-metrics">
                     <span>Объем: {Number(position.engaged_notional_usdt).toFixed(2)} USDT</span>
-                    <span>⚔ {Number(position.engaged_wv).toFixed(1)}</span>
+                    <span>⚔ {formatWorkingVolume(readWorkingVolume(position.engaged_wv))}</span>
                     <span className={Number(position.unrealized_pnl) > 0 ? "profit" : Number(position.unrealized_pnl) < 0 ? "loss" : ""}>
                       {formatPnl(position)}
                     </span>

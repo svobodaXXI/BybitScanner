@@ -32,6 +32,7 @@ from .candidate import (
     build_candidate_lines
 )
 from .trendline import calculate_price
+from .pair_metrics import first_wave_extension_valid
 
 
 # Same pivot definition and noise filter the Scanner passes to Geometry
@@ -50,8 +51,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
     before the expensive pair evaluation.
 
     Same rule as pair_metrics.calculate_pair_metrics: the later anchor must
-    be the first confirmed opposite-side pivot after the earlier anchor;
-    equal anchor indices never form a valid sequence. A pair failing it can
+    be the first confirmed opposite-side pivot after the earlier anchor, or a
+    confirmed first-wave extension. Equal anchor indices never form a valid sequence. A pair failing it can
     never be admitted, so skipping it changes no result.
     """
 
@@ -76,7 +77,8 @@ def anchor_order_possible(upper_line, lower_line, highs, lows):
         )
     ]
 
-    return bool(following) and min(following) == secondary
+    return (bool(following) and min(following) == secondary
+            or first_wave_extension_valid(upper_line, lower_line, highs, lows))
 
 
 def _line_key(candidate):
@@ -125,6 +127,35 @@ def _two_point_lines(points, side, current_index):
     ]
 
 
+def build_short_extension_lines(points, side, current_index, candles):
+    """Confirmed outer contacts excluded solely by the normal line-span gate.
+
+    Only used for a proven first-wave extension, with an ordinary opposite
+    boundary spanning the existing minimum. This is not a new global
+    minimum line span or a relaxation of the complete pair's validation.
+    """
+    if candles is None or current_index is None or side not in ("high", "low"):
+        return []
+    # Extra recovery is source-dependent: only confirmed contacts whose
+    # actual closed candle prices agree with the supplied pivot evidence.
+    if current_index >= len(candles) or side not in candles.columns:
+        return []
+    points = [p for p in points or [] if isinstance(p, dict)
+              and type(p.get("index")) is int
+              and 0 <= p["index"] <= current_index - PIVOT_RIGHT
+              and p.get("price") is not None
+              and float(p["price"]) == float(candles.iloc[p["index"]][side])]
+    result = []
+    for candidate in build_candidate_lines(points, min_confirmations=1, min_line_span=1):
+        if candidate["second_index"] - candidate["anchor_index"] >= DEFAULT_MIN_LINE_SPAN:
+            continue
+        if not _is_hull_edge(candidate, points, side, current_index):
+            continue
+        candidate["short_extension_contact"] = True
+        result.append(candidate)
+    return result
+
+
 def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     if not points:
         return []
@@ -150,11 +181,11 @@ def _alternation_filter(points, opposite_raw, min_change=PIVOT_MIN_CHANGE):
     return kept
 
 
-def local_alternation_pivots(candles, current_index):
-    """Q pivot lists from candles up to current_index (never beyond it)."""
+def local_alternation_pivots(candles, current_index, include_equal=False, return_raw=False):
+    """Q pivot lists; optionally expose the same already-computed raw context."""
 
     if candles is None or current_index is None:
-        return [], []
+        return ([], [], ([], [])) if return_raw else ([], [])
 
     frame = candles.iloc[: current_index + 1].reset_index(drop=True).copy()
     # min_change=0 keeps every raw 3/3 pivot (same detector as the Scanner).
@@ -162,13 +193,14 @@ def local_alternation_pivots(candles, current_index):
         frame,
         left=PIVOT_LEFT,
         right=PIVOT_RIGHT,
-        min_change=0
+        min_change=0, include_equal=include_equal
     )
 
-    return (
+    local = (
         _alternation_filter(raw_highs, raw_lows),
         _alternation_filter(raw_lows, raw_highs)
     )
+    return (*local, (raw_highs, raw_lows)) if return_raw else local
 
 
 def build_triangle_only_lines(
@@ -192,12 +224,13 @@ def build_triangle_only_lines(
         return [], []
 
     local_highs, local_lows = local_alternation_pivots(candles, current_index)
+    equal_highs, equal_lows = local_alternation_pivots(candles, current_index, include_equal=True)
 
     result = []
 
-    for side, points, local_points, existing in (
-        ("high", highs, local_highs, existing_upper),
-        ("low", lows, local_lows, existing_lower),
+    for side, points, local_points, equal_points, existing in (
+        ("high", highs, local_highs, equal_highs, existing_upper),
+        ("low", lows, local_lows, equal_lows, existing_lower),
     ):
         seen = {
             _line_key(candidate)
@@ -210,6 +243,20 @@ def build_triangle_only_lines(
             + build_candidate_lines(local_points)
             + _two_point_lines(local_points, side, current_index)
         )
+        # A newly confirmed equal-price pivot may provide the missing
+        # actual second contact, not merely extra confirmation of a
+        # different ray. Preserve the legacy candidate and swing context.
+        from pivots import confirmed_equal_extrema
+        equal_indices = {p["index"] for p in confirmed_equal_extrema(
+            candles[side].iloc[:current_index+1].to_numpy(dtype=float), side,
+            PIVOT_LEFT, PIVOT_RIGHT)}
+        for point in equal_points:
+            if point["index"] not in equal_indices:
+                continue
+            augmented = sorted([*local_points, point], key=lambda p:p["index"])
+            generated += [c for c in build_candidate_lines(augmented)
+                          + _two_point_lines(augmented, side, current_index)
+                          if c["second_index"] == point["index"]]
         for candidate in generated:
             key = _line_key(candidate)
             if key in seen or not _triangle_side_slope(candidate, side):
@@ -222,3 +269,92 @@ def build_triangle_only_lines(
         result.append(extra)
 
     return result[0], result[1]
+
+
+def build_closed_wick_triangle_pairs(highs, lows, candles, current_index, max_span=None):
+    """Recover paired outer contacts without promoting candle wicks to pivots.
+
+    A/B/C remain confirmed by the native pair evaluator. Each side requires
+    independent confirmed forward support and a later actual enclosing wick.
+    Only one exact outer ray per first anchor; no fit tolerance or new span.
+    The two rays are paired only within their original adjacent A/B episode.
+    """
+    import math
+    if (candles is None or current_index is None or current_index < 0
+            or current_index >= len(candles) or not {"high", "low"}.issubset(candles.columns)):
+        return []
+    from .candidate import DEFAULT_TOLERANCE_PERCENT, _error_percent, _calculate_absolute_errors
+    from .trendline import fit_anchor_trendline
+    from .envelope_metrics import evaluate_strict_wedge_wicks
+
+    prefix = candles.iloc[:current_index+1]
+    def confirmed(points, side):
+        return sorted((p for p in points or [] if
+            type(p.get("index")) is int and 0 <= p["index"] <= current_index-PIVOT_RIGHT
+            and math.isfinite(float(p["price"])) and float(p["price"]) > 0
+            and float(prefix.iloc[p["index"]][side]) == float(p["price"])),
+            key=lambda p:p["index"])
+    hs, ls = confirmed(highs, "high"), confirmed(lows, "low")
+    def ray(anchor, points, side, sign):
+        a, price = anchor["index"], float(anchor["price"])
+        if current_index-a < DEFAULT_MIN_LINE_SPAN:
+            return None
+        values = prefix[side].iloc[a+1:].to_numpy(dtype=float)
+        if not all(math.isfinite(x) and x > 0 for x in values):
+            return None
+        # Tightest enclosing slope through the immutable first contact.
+        # Tie: earliest real contact; never extend END merely to refresh age.
+        offset = max(range(1,len(values)+1),
+                     key=lambda k: sign*(values[k-1]-price)/k)
+        contact_index = a+offset
+        slope = (values[offset-1]-price)/offset
+        if (sign*slope >= 0 or offset < DEFAULT_MIN_LINE_SPAN
+                or (max_span is not None and offset > max_span)):
+            return None
+        prior = [p for p in points if a < p["index"] < contact_index]
+        if not prior or any(p["index"] >= contact_index for p in points):
+            return None
+        contact = {"index":contact_index, "price":float(values[offset-1]),
+                   "type":side, "contact_kind":"CLOSED_WICK_NOT_CONFIRMED_PIVOT"}
+        line = fit_anchor_trendline([anchor,contact])
+        if line is None:
+            return None
+        errors = [(p, _error_percent(float(p["price"]), calculate_price(line,p["index"])))
+                  for p in prior]
+        if any(error is None for _,error in errors):
+            return None
+        support = [p for p,error in errors if error <= DEFAULT_TOLERANCE_PERCENT]
+        if not support:
+            return None
+        candidate_points = [anchor,*support,contact]
+        confirmations = len(support)  # do not count the wick as a confirmed pivot
+        absolute_errors = _calculate_absolute_errors(line,candidate_points)
+        line.update(points=len(candidate_points), confirmations=confirmations,
+                    error_mean=sum(absolute_errors)/len(absolute_errors),
+                    error_max=max(absolute_errors),
+                    structure_span=offset, support_ratio=confirmations/len(prior),
+                    confirmation_error_percent=sum(error for _,error in errors)/len(errors),
+                    contact_kind=contact["contact_kind"])
+        if evaluate_strict_wedge_wicks(line,prefix,
+                "upper" if side=="high" else "lower",current_index,current_index) != []:
+            return None
+        return {"points":candidate_points,"line":line,"anchor_index":a,
+                "second_index":contact_index,"confirmations":confirmations,
+                "structure_span":offset,"support_ratio":confirmations/len(prior),
+                "triangle_only":True,"triangle_closed_wick":True}
+    pairs = []
+    for high in hs:
+        for low in ls:
+            a,b = high["index"],low["index"]
+            if not anchor_order_possible({"anchor_index":a},{"anchor_index":b},hs,ls):
+                continue
+            if max_span is not None and current_index-min(a,b)>max_span:
+                continue
+            upper,lower = ray(high,hs,"high",1),ray(low,ls,"low",-1)
+            if upper is None or lower is None:
+                continue
+            if max_span is not None and max(upper["second_index"],lower["second_index"])-min(a,b)>max_span:
+                continue
+            upper["triangle_wick_episode"] = lower["triangle_wick_episode"] = (a,b)
+            pairs.append((upper,lower))
+    return pairs

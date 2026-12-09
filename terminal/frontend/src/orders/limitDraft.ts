@@ -16,6 +16,8 @@ export type LimitDraftStatus =
 
 export type LimitDraft = {
   draftId: string;
+  /** App-owned account/session/symbol authority; not sent to exchange. */
+  authorityKey?: string;
   symbol: string;
   side: MarketSide;
   origin: LimitDraftOrigin;

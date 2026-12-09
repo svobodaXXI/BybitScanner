@@ -32,6 +32,10 @@ def _intent_result(intent, outcome, blocked_by=(), final=None):
 class TelegramMonitoringTests(unittest.TestCase):
     def setUp(self):
         monitoring._published_commands = None
+        monitoring._menu_commands_retry_after = 0.0
+        monitoring._menu_button_check_after = 0.0
+        monitoring._TELEGRAM_METHOD_ERROR_COUNTS.clear()
+        monitoring._TELEGRAM_METHOD_NEXT_REPORT = 0.0
         for key, value in (("TELEGRAM_CHAT_ID", "123"), ("TELEGRAM_TOKEN", "test")):
             fixture = patch.object(monitoring.config, key, value, create=True)
             fixture.start()
@@ -351,7 +355,7 @@ class TelegramMonitoringTests(unittest.TestCase):
             self.assertEqual(
                 [item["command"] for item in commands],
                 ["positions", "monitoring", "robot", "robot_start", "all",
-                 "scanner", "scanner_stop", "terminal"],
+                 "scanner", "scanner_stop", "terminal", "market"],
             )
             self.assertEqual(commands[0]["description"], "Все открытые позиции")
             self.assertEqual(commands[1]["description"], "Мониторинг кандидатов")
@@ -361,6 +365,7 @@ class TelegramMonitoringTests(unittest.TestCase):
             self.assertEqual(commands[5]["description"], label)
             self.assertEqual(commands[6]["description"], "⏹ Остановить сканер")
             self.assertEqual(commands[7]["description"], "Терминал")
+            self.assertEqual(commands[8]["description"], "Рынок")
         self.assertEqual(telegram.call_count, 2)
 
     @patch("telegram_monitoring._telegram_request", return_value={"ok": True})
@@ -374,6 +379,79 @@ class TelegramMonitoringTests(unittest.TestCase):
             json.loads(telegram.call_args.kwargs["menu_button"]),
             {"type": "commands"},
         )
+
+    @patch("telegram_monitoring._telegram_request")
+    def test_menu_polling_is_throttled_after_429(self, telegram):
+        telegram.return_value = {
+            "ok": False, "error_code": 429,
+            "parameters": {"retry_after": 120},
+            "description": "never-log-this-private-response",
+        }
+        with patch("telegram_monitoring.time.monotonic", side_effect=[10, 10, 311]):
+            monitoring._ensure_commands_menu_button()
+            monitoring._ensure_commands_menu_button()
+            monitoring._ensure_commands_menu_button()
+        self.assertEqual([c.args[0] for c in telegram.call_args_list],
+                         ["getChatMenuButton", "getChatMenuButton"])
+
+    @patch("telegram_monitoring._telegram_request")
+    def test_owner_menu_after_success_is_checked_at_most_once_per_cadence(self, telegram):
+        telegram.return_value = {"ok": True, "result": {"type": "commands"}}
+        with patch("telegram_monitoring.time.monotonic", side_effect=[10, 11, 309, 310]):
+            for _ in range(4):
+                monitoring._ensure_commands_menu_button()
+        self.assertEqual([c.args[0] for c in telegram.call_args_list],
+                         ["getChatMenuButton", "getChatMenuButton"])
+
+    @patch("telegram_monitoring._telegram_request")
+    def test_poll_429_respects_retry_after_and_never_logs_payload(self, telegram):
+        telegram.return_value = {
+            "ok": False, "error_code": 429,
+            "parameters": {"retry_after": 47},
+            "description": "secret-never-in-logs",
+        }
+        with patch("telegram_monitoring.time.sleep") as sleep, \
+                patch("builtins.print") as output:
+            self.assertIsNone(monitoring.poll_updates_once(None))
+        sleep.assert_called_once_with(47)
+        logged = " ".join(str(v) for c in output.call_args_list for v in c.args)
+        self.assertNotIn("secret-never-in-logs", logged)
+
+    @patch("telegram_monitoring._telegram_request")
+    def test_poll_429_invalid_retry_after_has_bounded_default(self, telegram):
+        telegram.return_value = {
+            "ok": False, "error_code": 429,
+            "parameters": {"retry_after": "private-bad-value"},
+        }
+        with patch("telegram_monitoring.time.sleep") as sleep:
+            monitoring.poll_updates_once(123)
+        sleep.assert_called_once_with(3)
+
+    @patch("telegram_monitoring._telegram_request")
+    def test_failed_command_publication_is_cooled_down(self, telegram):
+        telegram.return_value = {
+            "ok": False, "error_code": 429,
+            "parameters": {"retry_after": 65},
+        }
+        with patch("telegram_monitoring._scanner_request", return_value={"mode": "SCANNER_RUNNING"}), \
+                patch("telegram_monitoring.time.monotonic", return_value=50):
+            monitoring.refresh_command_menu()
+            monitoring.refresh_command_menu()
+        self.assertEqual(telegram.call_count, 1)
+        self.assertEqual(monitoring._menu_commands_retry_after, 115)
+        self.assertIsNone(monitoring._published_commands)
+
+    @patch("telegram_monitoring._record_telegram_method_error")
+    @patch("telegram_monitoring.telegram_gateway_client", create=True)
+    def test_method_status_counter_wont_log_response_payload(self, gw, record):
+        # _telegram_request dynamically imports the configured Gateway module.
+        import telegram_gateway_client
+        with patch.object(telegram_gateway_client, "configured", return_value=True), \
+                patch.object(telegram_gateway_client, "bot_method",
+                             return_value={"ok": False, "error_code": 429,
+                                           "description": "token-is-private"}):
+            monitoring._telegram_request("getChatMenuButton", chat_id="123")
+        record.assert_called_once_with("getChatMenuButton", 429)
 
     @patch("telegram_monitoring._refresh_owner_menu_surface")
     @patch("telegram_monitoring._process_message")
@@ -529,6 +607,37 @@ class TelegramMonitoringTests(unittest.TestCase):
             self.assertEqual(monitoring.run(), 0)
         polled.assert_called_once()
         release.assert_called_once_with(server)
+
+    def test_owned_poll_loop_keeps_dynamic_commands_but_no_menu_request_storm(self):
+        monitoring._SHUTDOWN_REQUESTED.clear()
+        self.addCleanup(monitoring._SHUTDOWN_REQUESTED.clear)
+        monitoring._POLLING_READY.clear()
+        self.addCleanup(monitoring._POLLING_READY.clear)
+        server = SimpleNamespace(server_address=("127.0.0.1", 8766))
+        polls = []
+
+        def poll(offset):
+            polls.append(offset)
+            monitoring._POLLING_READY.set()
+            if len(polls) == 3:
+                monitoring._SHUTDOWN_REQUESTED.set()
+            return offset
+
+        with patch.object(monitoring, "database_identity", return_value="a" * 64), \
+                patch.object(monitoring, "acquire_worker_singleton", return_value=server), \
+                patch.object(monitoring, "_load_offset", return_value=None), \
+                patch.object(monitoring, "poll_updates_once", side_effect=poll), \
+                patch.object(monitoring, "start_lifecycle_thread"), \
+                patch.object(monitoring, "start_market_thread"), \
+                patch.object(monitoring, "configure_monitoring_menu") as startup, \
+                patch.object(monitoring, "refresh_command_menu") as refresh, \
+                patch.object(monitoring, "_ensure_commands_menu_button") as ensure, \
+                patch.object(monitoring, "_release_worker_singleton"):
+            self.assertEqual(monitoring.run(), 0)
+        startup.assert_called_once()
+        self.assertEqual(refresh.call_count, 2)
+        self.assertEqual(ensure.call_count, 2)
+        self.assertEqual(len(polls), 3)
 
     @patch("telegram_monitoring._send_text")
     def test_positions_preserves_workspace_context(self, send):
@@ -732,7 +841,8 @@ class TelegramMonitoringTests(unittest.TestCase):
         fake_api = ModuleType("bybit_api")
         self.candle_requests = []
         fake_api.get_candles = (
-            lambda symbol, interval, limit: self.candle_requests.append((symbol, interval, limit))
+            lambda symbol, interval, limit, **kwargs:
+            self.candle_requests.append((symbol, interval, limit, kwargs))
             or candles
         )
         for fixture in (
@@ -816,10 +926,35 @@ class TelegramMonitoringTests(unittest.TestCase):
                 )
                 self._card_patches(view, candles=candles)
                 view, _ = monitoring._with_candles(view, now_ms=now_ms)
-                self.assertEqual(self.candle_requests, [("SAGAUSDT", str(timeframe), limit)])
+                self.assertEqual(self.candle_requests, [("SAGAUSDT", str(timeframe), limit, {})])
                 self.assertEqual(
                     "Вход раньше окна графика" in monitoring.format_position_card(view), note,
                 )
+
+    def test_closed_trade_uses_historical_exit_candles_only(self):
+        import pandas as pd
+        from dataclasses import replace
+        from decimal import Decimal
+
+        exit_ms = 1_789_760_700_000
+        now_ms = exit_ms + 60 * 60_000
+        candles = pd.DataFrame({
+            "time": [exit_ms - 5 * 60_000, exit_ms, exit_ms + 5 * 60_000],
+            "close": [0.0827, 0.0829, 0.0795],
+        })
+        view = replace(
+            self._robot_view(), is_open=False,
+            trade=SimpleNamespace(
+                entry_time_ms=exit_ms - 5 * 60_000, exit_time_ms=exit_ms,
+            ),
+        )
+        self._card_patches(view, candles=candles)
+        historical, actual = monitoring._with_candles(view, now_ms=now_ms)
+        self.assertEqual(self.candle_requests, [
+            ("SAGAUSDT", "5", 120, {"end_ms": exit_ms}),
+        ])
+        self.assertEqual(actual["time"].tolist(), [exit_ms - 5 * 60_000, exit_ms])
+        self.assertEqual(historical.last_price, Decimal("0.0829"))
 
     @patch("telegram_monitoring.render_position_chart", side_effect=RuntimeError("no candles"))
     @patch("telegram_monitoring.telegram_bot.send_photo")
@@ -951,7 +1086,13 @@ class RobotLifecyclePollTests(unittest.TestCase):
         for fixture in (
             patch.object(monitoring, "LIFECYCLE_STATE_FILE", self.state_file),
             patch("telegram_monitoring.load_position_view",
-                  side_effect=lambda store, symbol, trade_id: SimpleNamespace(trade_id=trade_id)),
+                  side_effect=lambda store, symbol, trade_id: SimpleNamespace(
+                      trade_id=trade_id,
+                      is_open=next(
+                          (trade.exit_time_ms is None for trade in self.trades
+                           if trade.trade_id == trade_id), False,
+                      ),
+                  )),
         ):
             fixture.start()
             self.addCleanup(fixture.stop)
@@ -979,33 +1120,92 @@ class RobotLifecyclePollTests(unittest.TestCase):
     def test_first_run_does_not_backfill_history(self):
         self.trades = [self._trade("old", self.INIT_MS - 100, self.INIT_MS - 10)]
         self.assertEqual(self._poll(now_ms=self.INIT_MS), [])
-        self.assertEqual(self._state(), {"initialized_at_ms": self.INIT_MS, "opened": [], "closed": []})
+        self.assertEqual(self._state(), {"initialized_at_ms": self.INIT_MS, "opened": [], "closed": [], "retry_after_ms": 0,
+                                         "opened_floor": None, "closed_floor": None})
 
     def test_open_then_close_are_sent_once_across_restart(self):
         self._poll()  # initializes the dedup file
-        self.trades = [self._trade("t1", self.INIT_MS + 1, self.INIT_MS + 2)]
-
-        self.assertEqual(self._poll(), [("OPENED", "t1"), ("CLOSED", "t1")])
+        trade = self._trade("t1", self.INIT_MS + 1)
+        self.trades = [trade]
+        self.assertEqual(self._poll(), [("OPENED", "t1")])
+        trade.exit_time_ms = self.INIT_MS + 2
+        trade.exit_reason = "STOP"
+        self.assertEqual(self._poll(), [("CLOSED", "t1")])
         self.assertEqual(self._state()["opened"], ["t1"])
         self.assertEqual(self._state()["closed"], ["t1"])
         # Restart: state is re-read from the file on every poll; nothing is re-sent.
         self.assertEqual(self._poll(now_ms=self.INIT_MS + 10**9), [])
 
-    def test_failed_open_is_retried_and_close_waits_for_it(self):
+    def test_failed_open_followed_by_close_sends_only_close(self):
         self._poll()
-        self.trades = [self._trade("t1", self.INIT_MS + 1, self.INIT_MS + 2)]
-
+        trade = self._trade("t1", self.INIT_MS + 1)
+        self.trades = [trade]
         self.assertEqual(self._poll(results=[False]), [("OPENED", "t1")])
         self.assertEqual((self._state()["opened"], self._state()["closed"]), ([], []))
-        self.assertEqual(self._poll(results=[True, True]), [("OPENED", "t1"), ("CLOSED", "t1")])
+        trade.exit_time_ms = self.INIT_MS + 2
+        trade.exit_reason = "STOP"
+        self.assertEqual(self._poll(results=[True], now_ms=self.INIT_MS + 300_001), [("CLOSED", "t1")])
+        self.assertEqual((self._state()["opened"], self._state()["closed"]), ([], ["t1"]))
 
     def test_failed_close_is_retried_without_resending_open(self):
         self._poll()
-        self.trades = [self._trade("t1", self.INIT_MS + 1, self.INIT_MS + 2)]
-
-        self._poll(results=[True, False])
+        trade = self._trade("t1", self.INIT_MS + 1)
+        self.trades = [trade]
+        self.assertEqual(self._poll(), [("OPENED", "t1")])
+        trade.exit_time_ms = self.INIT_MS + 2
+        trade.exit_reason = "STOP"
+        self.assertEqual(self._poll(results=[False]), [("CLOSED", "t1")])
         self.assertEqual((self._state()["opened"], self._state()["closed"]), (["t1"], []))
-        self.assertEqual(self._poll(), [("CLOSED", "t1")])
+        self.assertEqual(self._poll(now_ms=self.INIT_MS + 300_001), [("CLOSED", "t1")])
+
+    def test_failure_stops_batch_and_persists_cooldown(self):
+        self._poll()
+        self.trades = [
+            self._trade("a", self.INIT_MS + 1, self.INIT_MS + 2),
+            self._trade("b", self.INIT_MS + 3, self.INIT_MS + 4),
+        ]
+        self.assertEqual(self._poll(results=[False]), [("CLOSED", "a")])
+        persisted = self._state()
+        self.assertEqual(persisted["retry_after_ms"],
+                         self.INIT_MS + monitoring.LIFECYCLE_RETRY_COOLDOWN_MS)
+        self.assertEqual(persisted["closed"], [])
+        self.assertEqual(self._poll(now_ms=self.INIT_MS + 299_999), [])
+        self.assertEqual(self._poll(now_ms=self.INIT_MS + 300_001),
+                         [("CLOSED", "a"), ("CLOSED", "b")])
+        self.assertEqual(self._state()["closed"], ["a", "b"])
+        self.assertEqual(self._state()["retry_after_ms"], 0)
+
+    def test_bounded_closed_history_does_not_repeat_and_preserves_unsent(self):
+        from robot_lifecycle_posts import REMEMBERED_TRADE_IDS
+        self._poll()  # initialization
+        amount = REMEMBERED_TRADE_IDS + 10
+        self.trades = [self._trade(f"t{i:04d}", self.INIT_MS + i + 1,
+                                  self.INIT_MS + i + 2) for i in range(amount)]
+        with patch("builtins.print"):
+            initial = self._poll(results=[True] * (REMEMBERED_TRADE_IDS + 5) + [False])
+            self.assertEqual(len(initial), REMEMBERED_TRADE_IDS + 6)
+            self.assertEqual(initial[-1], ("CLOSED", "t0205"))
+            self.assertEqual(self._state()["closed"][-1], "t0204")
+            self.assertEqual(self._poll(now_ms=self.INIT_MS + 299_999), [])
+            pending = self._poll(now_ms=self.INIT_MS + 300_001)
+            self.assertEqual(pending, [
+                ("CLOSED", f"t{i:04d}") for i in range(205, amount)
+            ])
+            self.assertEqual(self._poll(now_ms=self.INIT_MS + 600_000), [])
+        self.assertEqual(len(self._state()["closed"]), REMEMBERED_TRADE_IDS)
+        self.assertIsNotNone(self._state()["closed_floor"])
+
+    @patch("telegram_monitoring.render_position_chart", return_value="chart.png")
+    @patch("telegram_monitoring.telegram_bot.send_photo",
+           side_effect=monitoring.TelegramGatewayError(
+               "Gateway delivery not confirmed: class=RATE_LIMIT, status=429"))
+    @patch("telegram_monitoring._send_text")
+    def test_gateway_photo_rejection_does_not_fallback_to_text(self, text, photo, render):
+        view = SimpleNamespace(symbol="TESTUSDT", mirror_campaign=False)
+        self.assertFalse(monitoring._send_chart_card(123, view, None,
+                         "caption", None, require_chart=False))
+        photo.assert_called_once()
+        text.assert_not_called()
 
     def test_send_exception_is_logged_not_raised(self):
         self._poll()
@@ -1033,7 +1233,7 @@ class RobotLifecyclePostDeliveryTests(unittest.TestCase):
             fixture.start()
             self.addCleanup(fixture.stop)
         fake_api = ModuleType("bybit_api")
-        fake_api.get_candles = lambda symbol, interval, limit: None
+        fake_api.get_candles = lambda symbol, interval, limit, **kwargs: None
         fixture = patch.dict(sys.modules, {"bybit_api": fake_api})
         fixture.start()
         self.addCleanup(fixture.stop)
@@ -1176,7 +1376,7 @@ class TelegramWorkerSingletonReadinessTests(unittest.TestCase):
                 raise response
             return response
 
-        with patch("telegram_monitoring.acquire_worker_singleton", return_value=self.server),                 patch("telegram_monitoring._load_offset", return_value=None),                 patch("telegram_monitoring._telegram_request", side_effect=request),                 patch("telegram_monitoring._process_message", side_effect=record("message")),                 patch("telegram_monitoring.start_lifecycle_thread", side_effect=record("lifecycle")),                 patch("telegram_monitoring.configure_monitoring_menu", side_effect=record("menu")),                 patch("telegram_monitoring.refresh_command_menu", side_effect=record("refresh")),                 patch("telegram_monitoring._ensure_commands_menu_button",
+        with patch("telegram_monitoring.acquire_worker_singleton", return_value=self.server),                 patch("telegram_monitoring._load_offset", return_value=None),                 patch("telegram_monitoring._telegram_request", side_effect=request),                 patch("telegram_monitoring._process_message", side_effect=record("message")),                 patch("telegram_monitoring.start_lifecycle_thread", side_effect=record("lifecycle")),                 patch("telegram_monitoring.start_market_thread"),                 patch("telegram_monitoring.configure_monitoring_menu", side_effect=record("menu")),                 patch("telegram_monitoring.refresh_command_menu", side_effect=record("refresh")),                 patch("telegram_monitoring._ensure_commands_menu_button",
                       side_effect=record("button")):
             return monitoring.run(), events
 
@@ -1249,6 +1449,338 @@ class TelegramWorkerSingletonReadinessTests(unittest.TestCase):
                                                 "status": "ready",
                                                 "database_identity": self.identity}))
         self.assertNotIn("test", json.dumps(body))
+
+
+class TelegramMarketTests(unittest.TestCase):
+    def test_owner_only_market_command(self):
+        with patch.object(monitoring.config, "TELEGRAM_CHAT_ID", "123", create=True), \
+                patch.object(monitoring, "_send_market") as send:
+            for user, chat in ((456, 123), (123, -100), (123, 123)):
+                monitoring._process_message({"from": {"id": user}, "chat": {"id": chat},
+                                             "text": "/market"})
+            send.assert_called_once_with(123)
+
+    def test_single_flight_does_not_block_poller_or_spawn_duplicate(self):
+        with patch.object(monitoring.threading, "Thread") as thread:
+            monitoring._send_market(123)
+            try:
+                monitoring._send_market(123)
+                thread.assert_called_once_with(target=monitoring._market_worker, args=(123,),
+                                               name="telegram-market-request", daemon=True)
+                thread.return_value.start.assert_called_once_with()
+            finally:
+                monitoring._MARKET_REQUEST_LOCK.release()
+
+    def test_market_ranking_exact_windows_activity_coverage_and_staleness(self):
+        from telegram_market import (PERIOD_MS, HISTORY_BARS, MAX_AGE_MS,
+                                     MarketSnapshot, rank_candles, format_market)
+        cutoff = 2_000 * PERIOD_MS
+
+        class Frame:
+            def __init__(self, direction):
+                self.rows = [
+                    {"time": cutoff - (HISTORY_BARS - i) * PERIOD_MS,
+                     "open": 100, "high": 101, "low": 99, "close": 100,
+                     "turnover": "100"} for i in range(HISTORY_BARS)
+                ]
+                self.rows[-1].update(high=105, low=95, close=100 + direction * 4,
+                                     turnover="300")
+
+            def to_dict(self, orient):
+                assert orient == "records"
+                return self.rows
+
+        up = rank_candles("AAAUSDT", Frame(1), cutoff)
+        down = rank_candles("BBBUSDT", Frame(-1), cutoff)
+        self.assertIsNotNone(up)
+        self.assertIsNotNone(down)
+        self.assertEqual(up.turnover_ratio, 3)
+        self.assertEqual(down.range_ratio, 5)
+        for pct in up.changes:
+            self.assertAlmostEqual(pct, 4)
+        for pct in down.changes:
+            self.assertAlmostEqual(pct, -4)
+        gap = Frame(1)
+        gap.rows[4]["time"] += PERIOD_MS
+        self.assertIsNone(rank_candles("GAPUSDT", gap, cutoff))
+        future = Frame(1)
+        future.rows[-1]["time"] = cutoff
+        self.assertIsNone(rank_candles("FUTUREUSDT", future, cutoff))
+        invalid = Frame(1)
+        invalid.rows[-1]["turnover"] = "nan"
+        self.assertIsNone(rank_candles("BADUSDT", invalid, cutoff))
+        snapshot = MarketSnapshot(cutoff, 3, (down, up))
+        card = format_market(snapshot, now_ms=cutoff + 1000)
+        self.assertIn("Покрытие: 2/3", card)
+        self.assertIn("Неполный охват", card)
+        active, rest = card.split("🟢 Лидеры роста")
+        growth, decline = rest.split("🔴 Лидеры падения")
+        self.assertNotIn("AAAUSDT", active)
+        self.assertNotIn("BBBUSDT", active)
+        self.assertIn("Первый срез ещё не готов", active)
+        self.assertIn("AAAUSDT +4.00%", growth)
+        self.assertNotIn("BBBUSDT", growth)
+        self.assertIn("BBBUSDT -4.00%", decline)
+        self.assertNotIn("AAAUSDT", decline)
+        self.assertNotIn("AAAUSDT", format_market(snapshot, now_ms=cutoff + MAX_AGE_MS + 1))
+
+    def test_market_leaders_are_vertical_ranked_lists(self):
+        from telegram_market import PERIOD_MS, MarketRow, MarketSnapshot, format_market
+
+        cutoff = 2000 * PERIOD_MS
+        rows = (
+            MarketRow("BBBUSDT", (1, -2, 0, 1), None, None),
+            MarketRow("AAAUSDT", (3, -4, 0, 2), None, None),
+        )
+        card = format_market(MarketSnapshot(cutoff, 2, rows), now_ms=cutoff)
+        growth, decline = card.split("🟢 Лидеры роста")[1].split("🔴 Лидеры падения")
+        self.assertIn("15м:\nAAAUSDT +3.00%\nBBBUSDT +1.00%\n", growth)
+        self.assertIn("1ч:\nAAAUSDT -4.00%\nBBBUSDT -2.00%\n", decline)
+        self.assertIn("4ч:\n—", growth)
+        self.assertIn("4ч:\n—", decline)
+        self.assertIn("24ч:\nAAAUSDT +2.00%\nBBBUSDT +1.00%", growth)
+        self.assertIn("ΔOI и ликвидации: н/д.", decline)
+
+    def test_market_collection_reuses_canonical_source_and_fixed_cutoff(self):
+        from telegram_market import PERIOD_MS, HISTORY_BARS, collect_market
+        cutoff = 2000 * PERIOD_MS
+        get_symbols = lambda: ["AAAUSDT", "BBBUSDT"]
+        from unittest.mock import Mock
+        candles = Mock(return_value=None)
+        event = Mock()
+        event.is_set.return_value = False
+        event.wait.return_value = False
+        result = collect_market(get_symbols, candles, event,
+                                clock=lambda: (cutoff + 1234) / 1000,
+                                monotonic=lambda: 0)
+        self.assertEqual(result.as_of_ms, cutoff)
+        self.assertEqual(result.expected, 2)
+        self.assertEqual(result.rows, ())
+        self.assertEqual(candles.call_count, 2)
+        candles.assert_any_call("AAAUSDT", "15", HISTORY_BARS, end_ms=cutoff - 1)
+        candles.assert_any_call("BBBUSDT", "15", HISTORY_BARS, end_ms=cutoff - 1)
+
+
+class MarketTapeTests(unittest.TestCase):
+    NOW = 1_800_000_000_000
+    SYMBOL = "TESTUSDT"
+
+    def response(self, ages, *, price="100", size="2"):
+        return {
+            "retCode": 0, "time": self.NOW,
+            "result": {"category": "linear", "list": [
+                {"symbol": self.SYMBOL, "execId": str(i),
+                 "time": str(self.NOW - age), "price": price,
+                 "size": size, "side": "Buy"}
+                for i, age in enumerate(ages)
+            ]},
+        }
+
+    def observe(self, response):
+        from telegram_market import observe_recent_trades
+        return observe_recent_trades(self.SYMBOL, response)
+
+    def test_observed_sustained_activity_and_expiry(self):
+        ages = [1000 + i * 1500 for i in range(36)]
+        result = self.observe(self.response(ages + [61_000, 300_000]))
+        self.assertEqual(result.prints_1m, 36)
+        self.assertEqual(result.prints_5m, 37)
+        self.assertEqual(result.turnover_1m, 7200)
+        self.assertEqual(result.active_10s_buckets, 6)
+        self.assertEqual(result.activity_state(self.NOW), "ACTIVE_SUSTAINED_OBSERVED")
+        self.assertEqual(result.activity_state(self.NOW + 5000), "QUIET")
+        self.assertEqual(result.activity_state(self.NOW + 10001), "UNKNOWN")
+        self.assertEqual(result.activity_state(self.NOW - 1), "UNKNOWN")
+
+    def test_thin_and_old_tape_do_not_qualify(self):
+        for ages, price, size in [
+            ([200, 500, 1000, 24000], "100", "0.1"),
+            ([1000 + i * 1500 for i in range(36)], "1", "1"),
+            ([24000 + i * 500 for i in range(40)], "100", "2"),
+            ([860100, 900000], "100", "2"),
+            ([1000] * 40, "100", "2"),
+        ]:
+            with self.subTest(ages=ages[:4], price=price, size=size):
+                result = self.observe(self.response(ages, price=price, size=size))
+                self.assertEqual(result.activity_state(self.NOW), "QUIET")
+
+    def test_capped_busy_tape_does_not_invent_continuity(self):
+        result = self.observe(self.response([100 + i for i in range(1000)]))
+        self.assertTrue(result.truncated_1m)
+        self.assertTrue(result.truncated_5m)
+        self.assertEqual(result.prints_1m, 1000)
+        self.assertEqual(result.active_10s_buckets, 1)
+        self.assertEqual(result.activity_state(self.NOW), "ACTIVE_BURST_OBSERVED")
+
+    def test_duplicates_and_invalid_responses(self):
+        response = self.response([100, 1000])
+        rows = response["result"]["list"]
+        rows.append(dict(rows[0]))
+        self.assertEqual(self.observe(response).prints_1m, 2)
+        rows[-1]["size"] = "999"
+        self.assertIsNone(self.observe(response))
+        for field, value in [("symbol", "OTHERUSDT"), ("price", "nan"),
+                             ("size", "0"), ("time", str(self.NOW + 1)),
+                             ("execId", ""), ("side", "invalid")]:
+            response = self.response([100])
+            response["result"]["list"][0][field] = value
+            self.assertIsNone(self.observe(response))
+        self.assertIsNone(self.observe(self.response([])))
+        self.assertIsNone(self.observe({"retCode": 10006}))
+
+
+
+    def test_cached_card_never_requests_exchange(self):
+        from telegram_market import MarketRadar
+        radar = MarketRadar()
+        with patch.object(monitoring, "_MARKET_RADAR", radar), \
+                patch.object(monitoring, "_send_text") as send, \
+                patch.object(monitoring, "_scanner_request") as status:
+            monitoring._MARKET_REQUEST_LOCK.acquire()
+            monitoring._market_worker(123)
+            self.assertIn("ещё не готов", send.call_args.args[1])
+            status.assert_not_called()
+            self.assertFalse(monitoring._MARKET_REQUEST_LOCK.locked())
+
+    def test_radar_periodic_snapshot_candles_expiry_and_failure(self):
+        from telegram_market import MarketRadar, MarketRow, PERIOD_MS
+        from telegram_market_burst import BurstReceipt, BurstRow
+        from unittest.mock import Mock
+        radar = MarketRadar()
+        now = self.NOW // PERIOD_MS * PERIOD_MS
+        symbols = Mock(return_value=[self.SYMBOL, "QUIETUSDT"])
+        candles = Mock(return_value=object())
+        running = Mock(return_value=True)
+        burst = BurstReceipt("OBSERVED", 2, 2, now-15000, now,
+                             (BurstRow(self.SYMBOL, 36, 7200, now-1),), 100, 1)
+        failure = BurstReceipt("RESOURCE_LIMIT", 2, 2, now+300000,
+                               None, (), 100, 12)
+        sampler = Mock(side_effect=[burst, failure, burst])
+        def step(i):
+            radar.step(symbols, candles, sampler, now_ms=now+i*1000,
+                       monotonic_now=i, should_continue=running)
+        with patch("telegram_market.rank_candles",
+                   side_effect=lambda symbol, frame, cutoff: MarketRow(
+                       symbol, (1, 2, 3, 4), 3, 2, 100000)):
+            step(0)
+            self.assertIn("ещё не готов", radar.card(now))
+            step(1)
+            sampler.assert_called_once_with(
+                ("QUIETUSDT", self.SYMBOL), should_continue=running)
+            active = radar.card(now+1000)
+            self.assertIn(self.SYMBOL, active)
+            self.assertNotIn("QUIETUSDT", active)
+            self.assertIn("сделки получены: 1/2", active)
+            self.assertIn("15 с", active)
+            self.assertIn("не текущая лента", active)
+            step(2)
+            step(3)
+            self.assertEqual(candles.call_count, 2)
+            step(300)
+            self.assertEqual(sampler.call_count, 1)
+            active = radar.card(now+331000).split("🟢 Лидеры роста")[0]
+            self.assertNotIn(self.SYMBOL, active)
+            self.assertIn("устарел", active)
+            step(301)
+            self.assertEqual(sampler.call_count, 2)
+            active = radar.card(now+301000).split("🟢 Лидеры роста")[0]
+            self.assertNotIn(self.SYMBOL, active)
+            self.assertIn("RESOURCE_LIMIT", active)
+            before = (symbols.call_count, candles.call_count, sampler.call_count)
+            radar.card(now+302000)
+            self.assertEqual(before, (symbols.call_count, candles.call_count, sampler.call_count))
+            radar.clear()
+            self.assertIn("ещё не готов", radar.card(now+302000))
+            step(302)
+            step(303)
+            self.assertEqual(sampler.call_count, 2)
+            running.return_value = False
+            step(601)
+            self.assertEqual(sampler.call_count, 3)
+            self.assertNotIn(self.SYMBOL, radar.card(now+601000))
+
+
+    def test_cadence_does_not_retry_inside_five_minutes(self):
+        from telegram_market_burst import BurstCadence
+        cadence = BurstCadence()
+        self.assertTrue(cadence.claim(0))
+        self.assertFalse(cadence.claim(299.999))
+        self.assertTrue(cadence.claim(300))
+        self.assertFalse(cadence.claim(301))
+
+    def test_common_window_dedup_and_no_inferred_zero(self):
+        from telegram_market_burst import TradeWindow
+        window = TradeWindow(("AAAUSDT", "BBBUSDT"), 100000)
+        trade = {"s": "AAAUSDT", "T": 100001, "i": "id",
+                 "S": "Buy", "p": "100", "v": "2"}
+        message = {"topic": "publicTrade.AAAUSDT", "data": [
+            dict(trade, T=99999), trade, trade.copy(),
+            dict(trade, T=115000, i="later")]}
+        window.ingest(message)
+        row, = window.rows()
+        self.assertEqual((row.symbol, row.prints, row.turnover),
+                         ("AAAUSDT", 1, 200))
+        with self.assertRaises(ValueError):
+            window.ingest({"topic": message["topic"],
+                           "data": [dict(trade, v="3")]})
+
+    def test_burst_ack_window_and_disconnect(self):
+        import json
+        from unittest.mock import Mock
+        from telegram_market_burst import sample_public_burst
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                now = [0.0]
+                ws = Mock()
+                messages = [
+                    {"op": "subscribe", "req_id": "0", "success": True},
+                    {"topic": "publicTrade.AAAUSDT", "data": [
+                        {"s": "AAAUSDT", "T": 101500, "i": "id",
+                         "S": "Buy", "p": "100", "v": "2"}]},
+                ]
+                def recv():
+                    now[0] += 1
+                    if messages:
+                        return json.dumps(messages.pop(0))
+                    if disconnect:
+                        return ""
+                    return json.dumps({"op": "pong"})
+                ws.recv.side_effect = recv
+                result = sample_public_burst(
+                    ["AAAUSDT"], connect=lambda *a, **kw: ws,
+                    monotonic=lambda: now[0],
+                    clock=lambda: 100 + now[0], cpu_clock=lambda: 0)
+                self.assertEqual(result.acked, 1)
+                self.assertEqual(result.status,
+                                 "DISCONNECTED" if disconnect else "OBSERVED")
+                if disconnect:
+                    self.assertEqual(result.rows, ())
+                    self.assertIsNone(result.end_ms)
+                else:
+                    self.assertEqual(result.end_ms-result.start_ms, 15000)
+                    self.assertEqual(result.rows[0].prints, 1)
+                ws.close.assert_called_once()
+
+    def test_rejected_ack_and_cpu_guard_never_publish(self):
+        import json
+        from unittest.mock import Mock
+        from telegram_market_burst import sample_public_burst
+        ws = Mock()
+        ws.recv.return_value = json.dumps(
+            {"op": "subscribe", "req_id": "0", "success": False})
+        result = sample_public_burst(
+            ["AAAUSDT"], connect=lambda *a, **kw: ws,
+            monotonic=lambda: 0, cpu_clock=lambda: 0)
+        self.assertEqual(result.status, "ACK_REJECTED")
+        self.assertEqual(result.rows, ())
+        ws.close.assert_called_once()
+        cpu = iter([0, 13, 13, 13])
+        connect = Mock()
+        result = sample_public_burst(["AAAUSDT"], connect=connect,
+                                     cpu_clock=lambda: next(cpu))
+        self.assertEqual(result.status, "RESOURCE_LIMIT")
+        self.assertEqual(result.rows, ())
+        connect.assert_not_called()
 
 
 if __name__ == "__main__":

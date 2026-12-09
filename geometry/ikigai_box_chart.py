@@ -4,6 +4,7 @@ This is the image renderer intended for Scanner/Telegram integration. It does
 not detect a new setup, place orders, or infer an unapproved four-LIMIT grid.
 """
 
+import json
 from pathlib import Path
 from math import isfinite
 
@@ -33,33 +34,31 @@ def fibonacci_chart_levels(formation):
     )
 
 
-# Mirror of the terminal Fibonacci drawing tool (the source of truth):
-#   terminal/frontend/src/chart/drawingModel.ts  -> FIBONACCI_LEVELS,
-#       fibonacciPrices (first + (second - first) * level), fibonacciBands
-#       (one band between every ADJACENT pair of levels, in level order);
-#   terminal/frontend/src/chart/DrawingOverlay.tsx -> band palette (cycled by
-#       band index), line colour and the "level  price" label form.
-# Here first = A (F0) and second = B (F1), so prices equal the frozen
-# ``formation.fibonacci_price(level)``; nothing is recalculated.
-TERMINAL_FIBONACCI_LEVELS = (
-    0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236,
+# One tracked visual definition consumed by browser DrawingOverlay and PNG.
+# Opacity differs deliberately for light/dark backgrounds; the level order,
+# band palette, and line style are identical. Formation anchors remain the
+# already validated source; no trading coefficients are changed.
+_FIBONACCI_STYLE = json.loads(
+    (Path(__file__).resolve().parents[1] / "terminal/frontend/src/chart/fibonacciStyle.json")
+    .read_text(encoding="utf-8")
 )
-TERMINAL_BAND_RGB = (
-    (59, 198, 57), (92, 156, 196), (224, 180, 91), (150, 112, 196),
-    (205, 77, 90),
-)
-# The terminal fills at 8% on a dark canvas; lifted for a white PNG.
-TERMINAL_BAND_ALPHA = 0.18
-TERMINAL_LINE_COLOR = "#e0b45b"
-TERMINAL_LINE_WIDTH = 1.5
+TERMINAL_FIBONACCI_LEVELS = tuple(_FIBONACCI_STYLE["levels"])
+TERMINAL_BAND_RGB = tuple(tuple(rgb) for rgb in _FIBONACCI_STYLE["bandRgb"])
+TERMINAL_BAND_ALPHA = _FIBONACCI_STYLE["bandOpacity"]["lightPng"]
+TERMINAL_LINE_COLOR = _FIBONACCI_STYLE["lineColor"]
+TERMINAL_LINE_WIDTH = _FIBONACCI_STYLE["lineWidth"]
+
+def fibonacci_visual_levels(first, second):
+    """Display-only levels from the exact frozen A/B prices."""
+    return tuple(
+        (level, first + (second - first) * level)
+        for level in TERMINAL_FIBONACCI_LEVELS
+    )
 
 
 def terminal_fibonacci_levels(formation):
     """All terminal levels as (level, price) from the frozen first impulse."""
-    return tuple(
-        (level, formation.fibonacci_price(level))
-        for level in TERMINAL_FIBONACCI_LEVELS
-    )
+    return fibonacci_visual_levels(formation.anchor_start_price, formation.anchor_end_price)
 
 
 def fibonacci_band_ranges(levels):
@@ -91,6 +90,16 @@ def _draw_terminal_levels(ax, levels, key_levels, x_left, x_right):
             continue
         ax.hlines(price, x_left, x_right, colors=TERMINAL_LINE_COLOR,
                   linewidth=TERMINAL_LINE_WIDTH, alpha=0.9)
+
+
+def draw_fibonacci_grid(ax, levels, x_left, x_right, *, key_levels=()):
+    """Shared PNG painter. The caller owns viewport and source/plan identity."""
+    _draw_fibonacci_bands(ax, levels, x_left - 0.5, x_right + 0.5)
+    for level, price in key_levels:
+        ax.hlines(price, x_left, x_right, colors=TERMINAL_LINE_COLOR,
+                  linewidth=TERMINAL_LINE_WIDTH, alpha=0.95)
+    _draw_terminal_levels(ax, levels, {level for level, _ in key_levels},
+                          x_left, x_right)
 
 
 def _ikigai_box_pattern(formation):
@@ -231,10 +240,6 @@ def render_ikigai_box_chart(
         ax.axvspan(box_first - 0.5, box_last + 0.5, alpha=0.12,
                    color="slateblue", label="Проторговка")
         terminal_levels = terminal_fibonacci_levels(formation)
-        _draw_fibonacci_bands(ax, terminal_levels, start - 0.5, last + 0.5)
-        for level, price in levels:
-            ax.hlines(price, start, last, colors=TERMINAL_LINE_COLOR,
-                      linewidth=TERMINAL_LINE_WIDTH, alpha=0.95)
         # Include both target and secondary zone even if not reached yet.
         visible = [float(window["low"].min()), float(window["high"].max())]
         visible += [price for _, price in levels]
@@ -242,9 +247,7 @@ def render_ikigai_box_chart(
         pad = max(spread * 0.055, formation.anchor_start_price * 0.0001)
         ax.set_ylim(min(visible) - pad, max(visible) + pad)
         ax.set_xlim(-1, len(window) + 0.5)
-        _draw_terminal_levels(
-            ax, terminal_levels, {level for level, _ in levels}, start, last
-        )
+        draw_fibonacci_grid(ax, terminal_levels, start, last, key_levels=levels)
         # Owner format 2026-09-23: axis-label text removed; tick values and
         # the time/price scales are unaffected.
         ax.set_xlabel("")

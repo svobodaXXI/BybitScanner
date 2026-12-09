@@ -193,16 +193,16 @@ def _parse_workspace_callback(data):
     """Only a verified owner callback may request local UI opening."""
     import re
     parts = str(data).split(":")
-    if len(parts) == 4 and parts[0] == "workspace" and parts[1] in ("EDITOR", "TERMINAL") and parts[2] in ("S", "M"):
+    if len(parts) == 4 and parts[0] == "workspace" and parts[1] in ("EDITOR", "TERMINAL", "AUTOPILOT") and parts[2] in ("S", "M"):
         return ({"kind": "workspace", "mode": parts[1], "source_token": parts[3],
                  "source_kind": parts[2]}
                 if re.fullmatch(r"[0-9a-f]{24}", parts[3]) else None)
     if len(parts) != 4 or parts[0] != "workspace":
         return None
     _, mode, symbol, timeframe = parts
-    if mode not in ("EDITOR", "TERMINAL"):
+    if mode not in ("EDITOR", "TERMINAL", "AUTOPILOT"):
         return None
-    if not re.fullmatch(r"[A-Z0-9]{2,32}USDT", symbol):
+    if not re.fullmatch(r"[A-Z0-9]{1,32}USDT", symbol):
         return None
     if timeframe not in ("15s", "1m", "5m", "15m", "1h", "1d"):
         return None
@@ -226,7 +226,7 @@ def _run_workspace_callback(callback_query, parsed):
         }.get(str((source or {}).get("timeframe")))
         symbol = (source or {}).get("symbol")
         if (not isinstance(symbol, str)
-                or not re.fullmatch(r"[A-Z0-9]{2,32}USDT", symbol)
+                or not re.fullmatch(r"[A-Z0-9]{1,32}USDT", symbol)
                 or timeframe is None
                 or (source or {}).get("signal_id") != source_id):
             _answer_callback(callback_id, "Исходная геометрия сигнала недоступна")
@@ -249,7 +249,9 @@ def _run_workspace_callback(callback_query, parsed):
             print("[WORKSPACE HANDOFF BLOCKED]", type(exc).__name__)
             _answer_callback(callback_id, "Редактор: защищённое HTTPS-соединение недоступно")
             return
-        _answer_callback(callback_id, "Ссылка на редактор/терминал отправлена в чат")
+        _answer_callback(callback_id, "Ссылка на Автопилот отправлена в чат"
+                         if parsed["mode"] == "AUTOPILOT"
+                         else "Ссылка на редактор/терминал отправлена в чат")
         return
     from workspace_owner_launcher import request_owner_workspace_open
     try:
@@ -899,61 +901,11 @@ def _process_callback(
         return
 
     if parsed["kind"] == "robot":
-        try:
-            record, changed = _approve_robot_candidate(
-                callback_query,
-                parsed,
-            )
-
-            prefix = (
-                f"🤖 Сигнал принят: {record.symbol.value} ✅"
-                if changed
-                else f"🤖 Этот сигнал уже был принят ранее: {record.symbol.value} ❗"
-            )
-            _answer_callback(
-                callback_query.get("id"),
-                prefix,
-            )
-
-            print(
-                "[ROBOT CANDIDATE APPROVED]",
-                record.candidate_id,
-                record.symbol.value,
-            )
-        except RobotAdmissionRejected as exc:
-            prefix = f"{ROBOT_EMOJI} Робот: отклонено — {_robot_admission_reason_text(exc)}"
-            print(
-                "[ROBOT CANDIDATE REJECTED]",
-                exc,
-            )
-            _answer_callback(
-                callback_query.get("id"),
-                prefix,
-            )
-        except RobotCandidateNotFound as exc:
-            prefix = f"{ROBOT_EMOJI} Робот: сигнал устарел или больше не найден"
-            print(
-                "[ROBOT CANDIDATE NOT FOUND]",
-                exc,
-            )
-            _answer_callback(
-                callback_query.get("id"),
-                prefix,
-            )
-        except Exception as exc:
-            prefix = f"{ROBOT_EMOJI} Робот: ошибка сохранения"
-            print(
-                "[ROBOT CANDIDATE ERROR]",
-                exc
-            )
-            _answer_callback(
-                callback_query.get("id"),
-                prefix,
-            )
-
-        _send_robot_status_panel(
-            callback_query,
-            prefix,
+        # Old Telegram messages retain their callback payload after a release.
+        # Never admit a candidate from them: the Robot owns admission itself.
+        _answer_callback(
+            callback_query.get("id"),
+            "Эта кнопка устарела. Откройте новый сигнал → 🤖 Робот",
         )
         return
 

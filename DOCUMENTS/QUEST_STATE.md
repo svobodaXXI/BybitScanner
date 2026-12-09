@@ -1,3 +1,133 @@
+## 🏰 Планёрка — 28.11.2026: «Расчистка арсенала»
+
+COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7237199737) опубликовано поручение владельца довести полезные исторические наработки в существующих направлениях. Публикация не доказывает получение/выполнение каждым треком. #1400 merged в main (маршрутизация к stable); #1403 merged в stable (протокол 4.59, явное разрешение через новое сообщение). Продолжать проверку оставшихся исторических PR по доказанным результатам направлений; не закрывать и не удалять ветки автоматически. Основные ветки, runtime и торговые полномочия не менять.
+
+**Указатели восстановления — 01.12.2026:** [решение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304849307) — IMPULSE_RESEARCH единолично ведёт рейд «Охота за импульсом» #1386, [#1253](https://github.com/svobodaXXI/BybitScanner/issues/1253), [#1254](https://github.com/svobodaXXI/BybitScanner/issues/1254), [миграцию входов всех паттернов](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305462814), включая интеграцию и PAPER-приёмку. SCANNER_ROBOT — общие контракты, бюджет кампании и X2 клина (#1509); Triangle G4 полностью передан IMPULSE_RESEARCH ([решение](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7319976166), [подтверждение](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7320432433)): единственный рабочий PR #1539, #1499 — донор, без параллельной разработки; ROBOT_EXIT — выходы/защита.  Актуальные условия и блокеры — owning records и #1077; не возобновлять исторические задачи. MONOLITH — согласованные пакетные релизы; PAPER only, LIVE запрещён.
+
+**Счёт:** 360 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-EDITOR-CLEAN-CANVAS-20261130 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 335 XP.
+
+---
+
+## 🎯 Активный квест ANALYSIS — 30.11.2026: «Разбор ошибок Робота»
+
+Приоритет владельца [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7284349278), [#796](https://github.com/svobodaXXI/BybitScanner/issues/796) / #592: одна фактическая убыточная PAPER-кампания в существующем Симуляторе, exact сигнал → вход → STOP/сопровождение → связанные попытки и причины решений либо явно UNKNOWN. Owner read-only snapshot 2305: 0/30 полных кампаний; snapshot 2306: exact signal и attempt 30/30 (Box 19, MIRROR 9, L-shape 2), реальные STOP-кейсы есть, полная цепочка после STOP пока не доказана. #1485 merged 318712f0 — повторное использование доказанного Box plan→Robot handoff, не установлен по последней квитанции #1212; следующая узкая работа — использовать существующую exact Diary entry proof для MIRROR/L-shape, затем доказать реальную кампанию/границу неизвестности и causal replay. Без нового ledger, подмены D2 полным Robot log, выдуманных решений, изменения торговли или LIVE.
+
+«Единая геометрия» — обязательные зависимости #1439/#1446/#1448/#1449/#1450/#1453/#1458/#1460/#1463/#1469/#1471/#1474/#1475/#1477/#1478 merged. [Desktop release 37f6a7a](https://github.com/svobodaXXI/BybitScanner/releases/tag/desktop-37f6a7a60807410262ecd7561ef9f9ea98dd0a44) опубликован, владелец сообщил об обновлении; точный установленный SHA и общая визуальная приёмка отдельно. Реальный оригинал LRCUSDT и остаток [карты #766](https://github.com/svobodaXXI/BybitScanner/issues/766#issuecomment-7242716801) остаются в очереди; не начинать косметическую работу без влияния на текущий приоритет. [Архитектурный контракт](ARCHITECTURE.md#canonical_geometry_reuse) сохраняется. XP не начислены.
+
+---
+
+## 🎯 Активный квест TELEGRAM_UI — 30.11.2026: «Мобильный трейдер»
+
+Прямое распоряжение владельца: сначала полноценная ручная торговля с телефона в существующем Терминале — BUY/SELL Market, LIMIT create/amend/cancel, меню всех открытых позиций и переходы, закрытие/STOP/TAKE и корректный выбранный счёт. [#930](https://github.com/svobodaXXI/BybitScanner/issues/930#issuecomment-7287940122), [планёрка #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7287940911). #965 merged — защищённый независимый MAIN adapter; #1413 merged — диагностическое сообщение BUY/SELL, не исправление исполнения. Следующий шаг: read-only фактические health/selected account/capabilities/inventory существующего MAIN gateway, затем минимальный доказанный UI/transport delta. Runtime receipt ещё не получена. PAPER Robot и остальные направления сохраняют ownership; ручное MAIN включение и первый реальный ордер требуют отдельной явной authority и защищённой приёмки. Не снимать LIVE guards. XP без доказанного результата нет.
+
+**Отложены:** #1465 — совместное хранение нового PNG технически доказано [MUBARAKUSDT](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7287452371); #1488 — точный MIRROR original lookup, [WUSDT root evidence](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7287859266), выпуск/приёмка отдельно; #1441 — единый источник MIRROR и порядок заголовка [уточнение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1441#issuecomment-7287827103). Не возобновлять раньше ручного Терминала без команды владельца.
+
+---
+
+## ⏸ Отложенный квест TELEGRAM_UI — 30.11.2026: «Защита от перенасыщения»
+
+[#1465](https://github.com/svobodaXXI/BybitScanner/issues/1465) — read-only baseline; [доказанный контур архива](https://github.com/svobodaXXI/BybitScanner/issues/1465#issuecomment-7279094361), [запрос MONOLITH/SCANNER_ROBOT](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7279095111). PNG source-original/origin/candidate могут содержать одинаковые байты; existing exact-ID/image SHA gate нужен Telegram «К сигналу», MIRROR parent/first-card и frozen geometry API. #796 (последнее решение владельца) запрещает постоянные PNG сделок/отбракованных кандидатов, допускает временный ограниченный кэш; это не разрешение удалять архивы оригинальных сигналов. Сначала фактические объёмы/рост и доказательство идентичности, затем минимальный proposal; без отключения публикации через send_signal (внутри Robot handoff), изменения admission, удаления, SQL или VPS mutations. #1464 M5-only discovery merged, runtime не предполагается. XP без приёмки нет.
+
+**Ожидают подтверждения выпуска и owner UI acceptance:** #1456 «Перепутанные порталы» и #1454 «Имя первоисточника» merged, release handoffs [#1456](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7272635061), [#1454](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7275439392); #1441 «Говорящий график» / #1470 merged, [release handoff](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7278745778). GLMUSDT missing level/fills — ANALYSIS [точный кейс](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7275718865); не создавать второй renderer. Проверять свежие квитанции, не считать выпуск или приёмку доказанными этим checkpoint.
+
+---
+
+## ✅ Принятый этап Редактора — 30.11.2026: «Чистый холст»
+
+[Приёмка владельца #1455](https://github.com/svobodaXXI/BybitScanner/issues/1455#issuecomment-7279874465): «Да, всё работает» после проверки нового сигнала без старой геометрии, перемещения и масштабирования графика. #1462 merged, включён в наблюдаемый Backend SHA 8a103140ddb4f8fcde66d32b92321efca1b81a2d ([#1212](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7279267231)); отдельная frontend receipt не подтверждена. +25 XP за принятый этап. Повторный захват будущего якоря BMTUSDT и восстановление предыдущего черновика — отдельно не проверены; #1455 не закрывать целиком. Архивный квест #1465 отложен по новой команде владельца; активный #930.
+
+---
+
+## ✅ Принятый этап интерфейса Telegram — 29.11.2026: «Верный портал»
+
+Владелец [подтвердил](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254767108), что «Робот» под сигналом теперь открывает Автопилот. Доказанная причина #1311: устаревшая запущенная страница auth-sidecar исключала AUTOPILOT и редиректила на bare /, несмотря на актуальный файл. Изолированный разрешённый restart, PID changed, exact live/source match, anonymous 401, AUTH_POSTCHECK_OK, SSH 0 ([квитанция](https://github.com/svobodaXXI/BybitScanner/issues/1311#issuecomment-7254644614)). Награда +25 XP за принятый ограниченный этап, не за PR/CI. [Fast path](RUNTIME_KNOWN_FAILURE_FAST_PATH.md#telegram-ui--robot-opens-manual-terminal-2026-11-29). Следующее: закрепить read-only postcondition эффективной страницы авторизации в существующем релизном пути; автоматический restart и его полномочия отдельно. #1433 черновики PAUSED; геометрия, скорость и прочие ветки приёмки не закрыты этой квитанцией.
+
+---
+
+## ✅ Завершённый квест интерфейса Telegram — 26.11.2026: «Быстрая статистика»
+
+Владелец подтвердил загрузку «Робот → Статистика → За всё время → Сделки» примерно за 1–2 секунды в Telegram ([приёмка #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7200551057)). PR #1373 установлен в `64a30dea74212a8cc768c723575c0c9f94d1514d`; [PAPER postcheck](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7200123812) VERIFIED_PAPER_READY. Исходный отдельный HTTP-замер 6.928 s, 333 сделки; WEDGE 3.165 s. Однократный индекс кандидатов вместо повторного разбора JSON, exact-ID proof и ambiguity rejection сохранены. После релиза инструментальный HTTP-замер не проводился; сравнимый коэффициент ускорения не заявляется. Новая оптимизация не требуется. Награда: +25 XP (ledger REWARD-FAST-STATISTICS-20261126). Отдельный квест «Молниеносный терминал» #930 остаётся в ожидании диагностики при естественном повторе редкой задержки переключения тикера. Приоритеты остальных направлений не меняются.
+
+---
+
+## 🎯 Активный квест интерфейса Telegram — 22.11.2026: «Монеты в игре»
+
+Решение владельца: после исправления сохранения Редактора [#1256](https://github.com/svobodaXXI/BybitScanner/pull/1256) (код merged `f717b7c90075`, релиз/приёмка отдельно) — информационная кнопка «Рынок» и одна карточка Bybit USDT perpetual. [Задача #1255](https://github.com/svobodaXXI/BybitScanner/issues/1255), [PR #1260](https://github.com/svobodaXXI/BybitScanner/pull/1260) — текущая разработка, без доказанной приёмки. Следующий квест по прямой команде владельца: «Возвращение MIRROR в Редактор», [наблюдение #606](https://github.com/svobodaXXI/BybitScanner/issues/606#issuecomment-7076435360), точная причина неизвестна, исследовать цепочку идентичности/архива; связанный #1157 только при подтверждении репоста. Не менять торговлю, runtime, VPS; merge/release отдельно. XP не начислен. Остальные направления и их приоритеты не изменены.
+
+---
+
+## 🎯 Активный квест MONOLITH — 29.11.2026: «Шоу должно продолжаться»
+
+**Задача:** [#1291](https://github.com/svobodaXXI/BybitScanner/issues/1291). MONOLITH владеет релизом, VPS Manager и защищённым lifecycle/recovery; торговая логика и Admission — SCANNER_ROBOT, геометрия — GEOMETRY, интерфейс — TELEGRAM_UI, анализ — ANALYSIS. Чужие задачи не перехватывать.
+
+**Активный аварийный рейд 08.12 — «Возвращение к жизни».** [Приказ владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7498540618), [критерий окончания](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7498596777): первые фактические автономные защищённые PAPER-входы. [Текущий блокер](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7499306034): 46 APPROVED, 0 входов и 0 entry LIMIT за полный час после установки #1655. [Граница](https://github.com/svobodaXXI/BybitScanner/pull/1638#issuecomment-7499191639): #1638/#1645 требуют производственной интеграции у владельцев входного контура; MONOLITH — точный релиз и postcheck. Не повторять STOP/START или срезы без новой необходимости. #1656 merged, ожидает необходимого пакетного релиза. XP нет.
+
+**Предыдущий подквест 06.12 — «Самостоятельные паттерны».** [Решение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7456521659): полностью выключить обнаружение MIRROR Сканером и новые сделки MIRROR, MIRROR_RETEST, связанные Wedge–Box комплексы; сохранить код, историю, все самостоятельные импульсные стратегии, STOP/TAKE и защиту имеющихся позиций. [Точка возобновления MIRROR](https://github.com/svobodaXXI/BybitScanner/issues/1291#issuecomment-7456330494). MONOLITH ведёт согласованный OFF rollout, [узкая граница](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7456579509); независимые входы остаются у SCANNER_ROBOT/IMPULSE_RESEARCH. Следующий результат: проверенный полный OFF в фактическом PAPER процессе после защищённого релиза, затем восстановление активности самостоятельных паттернов. Не считать шаблон env или CI доказательством VPS OFF. XP нет.
+
+**Предыдущий подквест 04.12 — «Бесперебойная торговля».** [Решение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7407343674). #1606/#1608 merged, установлены в `f02a5ebce575500b90fad91c9d8eed318a18cf44`; исходный update-and-start FAILED после установки на Editor_Robot_reconcile_preflight_unproven (PAPER START not attempted). [Граница](https://github.com/svobodaXXI/BybitScanner/issues/1291#issuecomment-7413481974); [квитанция восстановления](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7414553021): отдельный разрешённый START UUID `15096a9a746a4586979d17f09823292f` FINISHED_OK/VERIFIED_PAPER_READY, PIN MATCHED. Исторический точный блокирующий предикат неизвестен; штатный STOPPED route и incident reconcile ошибочно смешивались. [Владелец разрешил адресную правку и перешёл на ноутбук](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7417084692). STOPPED → ограниченное read-only ожидание чистого состояния → существующий защищённый START, без повторного POST, STOP или reconcile; неизвестное/нечистое состояние блокирует. CI, отдельный merge/release и реальный postcheck ещё требуются. Следующий подквест «Повышение торговой активности»: SCANNER_ROBOT/IMPULSE_RESEARCH владеют Admission и входами, MONOLITH только lifecycle и host evidence. XP без доказанного результата не начислять.
+
+**Технический результат «Призрак закрытой сделки»:** #1435 merged; штатный пакет #1435 + #1434 установлен с UUID `8a0951ef91ba438d82af0c54390b4145`, SHA `6099cd03f7acde086c19a01e8891977bbf6d4818`, FINISHED_OK / VERIFIED_PAPER_READY, pin MATCHED. Карантин доказанно закрытой аварийной сделки исчез без ручного SQL. [Квитанция #1291](https://github.com/svobodaXXI/BybitScanner/issues/1291#issuecomment-7254535924); [операционная проверка #1291](https://github.com/svobodaXXI/BybitScanner/issues/1291#issuecomment-7254884562): ROBOT_OPEN=5, QUARANTINE={}, пять MIRROR LONG с confirmed_active STOP/TAKE и без pending protection command. [Независимый #1212](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7254727933). Это технически доказанное восстановление торговли; формальная приёмка владельца и награда отдельно. Не повторять START/Close All.
+
+**Правило работы:** #1393 merged `7688fc3ee81b49cd3bb05457e88e611f5fbda858` — прямая команда прежде делегирования (AGENTS → ASSISTANT_PROTOCOL §7.0), правило сохраняется в установленном контуре. При необходимости релиза — отдельно разрешённое защищённое ручное закрытие, не ожидание естественного STOP/TAKE. Рабочий PowerShell SSH с ПК подтверждён в этом инциденте; реестр подключения сохраняет authority.
+
+**Следующий зависимый результат — «Упреждение неизвестных блокеров»:** [очередь владельца #1291](https://github.com/svobodaXXI/BybitScanner/issues/1291#issuecomment-7245434202). Первый наблюдаемый пробел: >30k решений Admission мешали ограниченной диагностике причин отсутствия сделок. Добавить account/time-indexed read-only summary с лимитом, временным интервалом, свежестью и явным признаком усечения, без полного facts_json, без использования выборки в Admission и без публикации финансовых деталей. Следующий шаг после CI/отдельно разрешённого пакета — проверить на реальном журнале и различать отсутствие свежих решений, нормальные WAIT/REJECT и технический блокер. #1424/#1427/#1431 уже в установленном пакете; повторно не реализовывать. Независимость A/B при UNKNOWN/non-FLAT остаётся недоказанной. PAPER only; LIVE запрещён. Никаких runtime mutations и новых XP до соответствующего результата/приёмки.
+
+---
+
+## ⏸️ Предыдущий квест MONOLITH — 22.11.2026: «Единый запуск PAPER»
+
+**Приоритет владельца:** рабочая PAPER-торговля выше разработки автоматизации. Не останавливать торговлю ради разработки. Штатный START должен поднимать все компоненты и сохранять явно разрешённые параметры импульса совместно, без отдельной постоянной процедуры. LIVE запрещён.
+
+**Доказанный результат:** точный релиз `4234423a602d32e8f6a5f2e2df05ec31926124d3` установлен, UPDATE UUID `75a0ea3530d641af9af63700462e0f2c` завершён FINISHED_OK / VERIFIED_EDITOR_ONLY ([receipt](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7074902093)). Разовый owner STOP `a50a3f883c87448d902de4621f473734` FINISHED_OK; два PAPER impulse opt-in присвоены 1. Первый START `c5a09b839eaa41c8b83f78d6ed5a4ba6` завершился с Unreachable до запуска служб. После штатного EDITOR_ONLY resume, START `78db58967efe40219795d935f67fb044` FINISHED_OK; [наблюдение VPS](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7075053503) 05:58:28 UTC подтверждает ROBOT_RUNNING/READY, SCANNER_RUNNING, PAPER_AUTO, Telegram READY. Фактические новые импульсные сделки ещё не доказаны; независимая owner acceptance сохраняется.
+
+**Следующий результат:** [#1247](https://github.com/svobodaXXI/BybitScanner/pull/1247) — устранение исключения START на остановленном Backend с использованием существующих строгих resume gates; CI, отдельное разрешение merge, установка только в следующем согласованном релизе. Уже включённые параметры не сбрасывать. Не повторять STOP из-за недоступности HTTP. Автоматизация owner UPDATE отложена; незавершённая разработка сохранена в ветке `monolith/owner-update-grant`, вне stable. Подписанный диагностический мост остаётся OBSERVATION_ONLY, RISK-MONOLITH-01 открыт. XP и новая торговая приёмка не заявлены.
+
+---
+
+## ⏸️ Предыдущий квест MONOLITH — 22.11.2026: «Релиз одним разрешением»
+
+**Доказанный этап «Двусторонний мост»:** действующий подписанный read-only roundtrip GitHub → VPS → GitHub с исходными независимыми Ed25519 ключами, сохранённый при штатном UPDATE #1236. [Первый ответ](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7072864926), [ответ после обновления](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7073392582): exact SHA `820d5a2dd5538aac680af13fe75afadb812024ce`, 28 секунд, подписи, digest/ID/audience/TTL проверены. Владелец передал только команду UPDATE с UUID `c0da73a246bb4ae8a88e9dfc84f13a29`; ручной repin не потребовался. [Checkpoint #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7073397471). Отчёт не заменяет доказательство FINISHED_OK и полный canonical postcheck конкретной операции.
+
+**Технически доказанный этап 01.12.2026 — подписанный исход owner-операции:** #1237/#1250 уже работают. Для установленного SHA `b069c3303c662d04bdb19878161fb84816c2b596` самостоятельно через существующий issuer получен [запрос](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7305657231) → [ответ](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7305660198) за 41 секунду, UUID `7e41b0c932fd48a1b624af098e537d21`, `update-and-start`, FINISHED_OK/success/0/VERIFIED_PAPER_READY, authority OBSERVATION_ONLY. Обе Ed25519 подписи и SHA-256 запроса независимо проверены; [checkpoint #1291](https://github.com/svobodaXXI/BybitScanner/issues/1291#issuecomment-7305685404). Ручная передача статуса для этой операции не понадобилась. Не повторять разработку owner_status, не переносить все stable commits в доверенный issuer; текущий формат запросов совместим. Наблюдение не даёт полномочий на запуск релиза. Следующий шаг при очередном отдельно разрешённом пакетном UPDATE — использовать существующий signed postcheck для точного UUID, не требовать промежуточную ручную проверку без реального блокера. RISK-MONOLITH-01 остаётся OPEN, формальная приёмка и XP отдельно; PAPER only. Контракт: [CR-MONOLITH-GITHUB-DIAGNOSTIC-001](CHANGE_REQUESTS/CR-MONOLITH-GITHUB-DIAGNOSTIC-001.md).
+
+---
+
+## ⏸️ Предыдущий квест MONOLITH — 22.11.2026: «Релиз одним разрешением»
+
+**Приоритет владельца:** экономия времени через сквозную автоматизацию и отказоустойчивость, без ручной передачи промежуточных VPS диагностик. MONOLITH вновь координирует единые пакетные релизы; торговая логика остаётся у SCANNER_ROBOT, анализ и Симулятор — у ANALYSIS.
+
+**Доказанный результат / достижение «Прямой канал»:** установлен exact stable `341152bdc585e1bce198b17fd8e2c417002035f4`, UPDATE FINISHED_OK, POSTCHECK=VERIFIED_EDITOR_ONLY. Реальная автоматическая публикация в [#1212](https://github.com/svobodaXXI/BybitScanner/issues/1212#issuecomment-7071490473) подтверждена 22.11.2026 00:21:06 UTC; только наблюдение, не торговая authority. Пакетный релиз технически подтверждён, автономный цикл ещё не принят. XP за код/CI не начислять.
+
+**Следующий узкий шаг:** исправить доказанный класс отказа, при котором начальная read-only проверка идентичности Backend не проходит, но прежний STOP intent уже блокирует все последующие релизы. Перенести sealing к первой мутации внутри существующего канонического STOP; ограниченная read-only re-probe до intent, неизвестный исход после sealing никогда не повторять. Сохранить старые protected receipts и recovery gates. Далее — внутренняя фазовая recovery и автоматический отчёт о результате операции; никаких новых trade writers или выполнения команд через публичный GitHub. Реальные merge/deploy/start — только по отдельным полномочиям; LIVE запрещён.
+
+---
+
+## 🎯 Активный квест Scanner/Robot — 18.11.2026: «Робот без ручной передачи и честный итог»
+
+**Новое распоряжение владельца:** перед следующим релизом кнопка «🤖 Робот» под **любой владельческой Telegram-карточкой сигнала** должна открывать вкладку «Автопилот» в защищённом Терминале вместо ручной передачи/одобрения кандидата. Автоматический Scanner→Robot pipeline сохраняется и не меняется. В карточках закрытых сделок — только **Итог: net USDT (net%) (комиссия: полная сумма USDT)**, без отдельной строки «Выход» и подписей gross/«до комиссий»/«после комиссий». При отсутствии подтверждённой комиссии не выдавать gross за net.
+
+**Текущая реализация:** [Draft PR #1158](https://github.com/svobodaXXI/BybitScanner/pull/1158), отдельная ветка; требует CI, review и последующего отдельного разрешения на merge; VPS/PAPER/торговые разрешения не менять. Предыдущий [#1154](https://github.com/svobodaXXI/BybitScanner/pull/1154) о хранении исходных сигналов уже merged в stable SHA `303f24f9be8fe15f438734312e409bb09a15baba`, но ещё не доказан установленным на VPS.
+
+**Следующая очередь:** [#1157](https://github.com/svobodaXXI/BybitScanner/issues/1157) — дублированная карточка должна наследовать оригинальные кнопки и неизменяемую исходную геометрию, открываемую и редактируемую в Редакторе. Задача зарегистрирована, **не начата**; никакой подмены текущими свечами. После устранения Telegram-проблем возобновить «Охоту за импульсом» по существующей очереди. XP за PR/CI/merge не начислять.
+
+---
+
+## 🎯 Активный квест Scanner/Robot — 18.11.2026: «Возвращение потерянных сигналов»
+
+**Приоритет владельца:** сначала устранить ошибку Telegram «↩️ К сигналу» по реальным кандидатам (пример: KLACUSDT), и лишь после этого вернуться к «Охоте за импульсом». В `telegram_monitoring.py` callback разрешает точный candidate ID, но при отсутствии `signal_archive` исходная карточка не может быть повторно отправлена; живые свечи/чужой сигнал не подставлять.
+
+**Текущий этап:** [Draft PR #1154](https://github.com/svobodaXXI/BybitScanner/pull/1154) устраняет выявленный в коде риск: архив по умолчанию направляется из каталога релиза в общий writable systemd `STATE_DIRECTORY/signal_archive` с exact-ID/SHA-256 проверкой и чтением старого каталога. Историческая причина KLACUSDT на VPS пока не доказана; физически отсутствующий оригинал не восстанавливается. Требуются адресная CI-проверка и отдельные разрешения владельца на merge / MONOLITH release / реальную Telegram-приёмку. Сервисов, PAPER DB, Robot, Scanner, торговли и LIVE не меняли. XP и достижения не начислять.
+
+---
+
+## ⏸️ Предыдущий квест Scanner/Robot — 17.11.2026: «Охота за импульсом» (пауза по команде владельца)
+
+**Приоритет владельца:** интегрировать доказанные причинные компоненты стратегии из исследовательского Draft [#1025](https://github.com/svobodaXXI/BybitScanner/pull/1025) в существующий Scanner → durable candidate → canonical Admission/risk → Robot LIMIT → STOP/TAKE → Diary, не переносить весь Симулятор и не создавать второй торговый движок. Первый узкий GitHub Draft [#1103](https://github.com/svobodaXXI/BybitScanner/pull/1103): общее pure-Python ядро такер-потока/сигнала/защищённого входа и адресные тесты; без подключения реального Scanner-producer и без полномочий на торговлю. Следующие необходимые границы: source-complete publicTrade ingress с causal/reconnect proof → неисполняющее наблюдение Scanner → отдельно проверяемый защищённый Robot owner путь. Отрицательная независимая проверка Impulse #1025 (11/12 убыточных окон) не позволяет утверждать прибыльность или включать PAPER_AUTO. Merge/deploy/start только с отдельными разрешениями владельца; LIVE запрещён.
+
+**Подквест «Честный безубыток» — исследовательский A/B на паузе по команде владельца.** Исполнительная Wedge 25% при +2R → fee-aware tighten-only STOP с восстановлением после restart объединена в stable (#1093, #1095), **DEFAULT_OFF**, PAPER-приёмка и реальная эффективность не подтверждены. Через ноутбук получены точные episode-facts/Wedge-lineage HTTP 200 по пяти исходным Wedge STOP эпизодам при PAPER source_revision 559; baseline net −7,092827526 USDT. Владелец сохранил локально `%LOCALAPPDATA%\BybitScanner\Evidence\wedge-five-20261117-002920.json`, сообщил SHA-256 `6A556CA402C1290AE953E3EA742C3BA7167B566177FE093739630A44C5F981DF`. Исторические M1, +2R и контрфактические комиссии/исполнения ещё не сопоставлены; PR #1048 DATA_INSUFFICIENT, A/B в очереди. Подробный checkpoint: [планёрка #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-6930324891). XP/достижений за код, CI или историческую выборку нет.
+
+---
+
 ## 🏆 Победа «Восстановление PAPER» — 2026-11-01 (по отчёту Codex)
 
 Итог: **RECOVERED**. Stable/installed SHA `86fda079cebb1139c2dd3b1e48990d5c8212f79a`; неизменная PAPER DB identity `e0cbafb1…ff0ad`, integrity OK; BUSDT STOP obligation **RESOLVED**, 6 executions и fingerprint неизменны; 0 незавершённых obligations, LIMIT, Market. Backend/Telegram active и ready; Robot `ROBOT_RUNNING / READY`; Scanner RUNNING; Autopilot PAPER_AUTO; Admission READY; protection HEALTHY. Появилась **новая** PAPER LONG AIOUSDT qty 8100 с coverage EXPOSURE — НЕ FLAT, НЕ завершённый цикл и не доказанный net PnL. LIVE не затронут. Не останавливать работающий PAPER runtime ради документации. Фактическая история ошибок, recovery runbook и остаточные defect-задачи: [PAPER_VPS_RECOVERY_POSTMORTEM_20261101.md](PAPER_VPS_RECOVERY_POSTMORTEM_20261101.md). Этот раздел имеет приоритет над устаревшими BLOCKED-снимками ниже.
@@ -56,7 +186,7 @@ In GitHub, PR #736 develops a strict READ-ONLY FLAT/BUSDT evidence gate plus a s
 
 ## Проверенное достижение сети — 2026-10-30 — Telegram Gateway
 
-PAPER VPS на `d1329214`: БД integrity OK, все позиции FLAT/synced, pending/obligations 0, торговые сервисы остановлены. Вручную установлен Cloudflare Worker `bybitscanner-gateway` → существующий Vercel Gateway; на VPS `paper.env` переведён на `https://bybitscanner-gateway.svoboda21vekaru.workers.dev`. VPS GET `/health` через Cloudflare успешен; владелец реально получил текст «Gateway test» и PNG «Gateway PNG test». **Сетевой путь текста и PNG доказан**, inline-кнопки/callback и полный Scanner/PAPER E2E пока нет. Пароль/секрет Gateway попал на скриншот и не был ротирован по решению владельца: риск открыт. Каноническая документация: `DOCUMENTS/TELEGRAM_CLOUDFLARE_VPS_PROVEN_ROUTE_20261030.md`. XP не начислять за сеть/документы.
+Историческое доказательство 30.10.2026: PAPER VPS на `d1329214`, БД integrity OK, позиции FLAT/synced, pending/obligations 0, торговые сервисы остановлены; подтверждены GET `/health`, получение текста и PNG. Inline/callback и полный Scanner/PAPER E2E этим не доказаны. Тогдашний отказ от ротации попавшего на скриншот секрета остаётся историческим открытым риском до отдельного подтверждения. **Старый маршрут через Vercel отменён PR #964 от 09.11.2026; владелец подтвердил NO VERCEL 19.11.2026.** Действующий маршрут и восстановление: [Cloudflare direct Gateway](../deploy/telegram_gateway/README.md). [Отчёт 30.10](TELEGRAM_CLOUDFLARE_VPS_PROVEN_ROUTE_20261030.md) — только архив, не инструкция. Текущая доступность и доставка требуют отдельной проверки. XP не начислять за сеть/документы.
 
 ---
 
@@ -739,7 +869,7 @@ duplicate fill, real overflow). Runtime не обновлялся; PR/merge не
 
 ## Текущий уровень
 
-- XP: **285**
+- XP: **310**
 - Уровень: **3 — Следопыт клиньев**
 - Серия: **Комбо переиспользования ×1**
 
@@ -747,7 +877,7 @@ duplicate fill, real overflow). Runtime не обновлялся; PR/merge не
 `DOCUMENTS/QUEST_REWARD_LEDGER.md`; этот файл — только текущая проекция.
 Baseline ledger был зафиксирован на **140 XP**; затем reward reconciliation
 2026-09-27 добавил только доказанные post-baseline outcomes. Текущий
-канонический итог: **285 XP**. Планирование, документация, количество коммитов
+канонический итог: **310 XP** (включая +25 за «Быстрая статистика», 26.11.2026). Планирование, документация, количество коммитов
 и тестов сами по себе XP не добавляют.
 
 ## 🏆 Reward reconciliation — 2026-09-27

@@ -12,7 +12,7 @@ import math
 MAX_BARS = 2000
 MAX_BOUNDARIES = 16
 MAX_BYTES = 1_000_000
-ALLOWED_KINDS = {"ray": 2, "segment": 2, "horizontal": 1, "horizontal-ray": 1}
+ALLOWED_KINDS = {"ray": 2, "segment": 2, "horizontal": 1, "horizontal-ray": 1, "fibonacci": 2}
 
 
 def canonical_bytes(payload):
@@ -74,7 +74,62 @@ def validate_snapshot(payload, *, candidate_id, symbol, timeframe):
             previous_anchor = at
             if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
                 raise ValueError("Invalid detector anchor price")
+    if "mirror_origin" in payload:
+        origin = payload["mirror_origin"]
+        if (not isinstance(origin, dict)
+                or set(origin) != {"level_id", "source", "pattern", "retest_confirmed"}
+                or not isinstance(origin["level_id"], str)
+                or origin["level_id"] not in names
+                or any(value is not None and (
+                    not isinstance(value, str) or not 1 <= len(value) <= 128
+                ) for value in (origin["source"], origin["pattern"]))
+                or type(origin["retest_confirmed"]) is not bool):
+            raise ValueError("Invalid frozen MIRROR origin")
     encoded = canonical_bytes(payload)
     if len(encoded) > MAX_BYTES:
         raise ValueError("Oversized snapshot")
     return encoded, hashlib.sha256(encoded).hexdigest()
+
+def validate_box_plan_original(plan, original, *, opened_at_ms):
+    """Validate an original archive against a separately proven immutable Box plan.
+
+    Does not establish the archive-to-plan identity on its own; callers must
+    already have that evidence. Never synthesizes or relabels the source ID.
+    """
+    import re
+    from decimal import Decimal, InvalidOperation
+
+    try:
+        source_id = original["signal_id"]
+        sent = original["sent_at_ms"]
+        decision = plan["decision_time_ms"]
+        if (not isinstance(source_id, str)
+                or not re.fullmatch(r"source-original:[a-f0-9]{24}", source_id)
+                or original["schema"] != "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1"
+                or original["source"] != "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE"
+                or original["linkage_basis"] != "EXACT_BOX_PLAN_HANDLE_ORIGINAL_ARCHIVE"
+                or original["integrity"] != "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF"
+                or any(type(v) is not int for v in (decision, sent, opened_at_ms))
+                or not 0 <= decision <= sent <= opened_at_ms):
+            return False
+        snapshot = original["snapshot"]
+        _, digest = validate_snapshot(
+            snapshot, candidate_id=source_id, symbol=plan["symbol"],
+            timeframe=plan["timeframe"],
+        )
+        if (digest != original["sha256"]
+                or snapshot["bars"][-1]["open_time_ms"] != decision
+                or len(snapshot["boundaries"]) != 1):
+            return False
+        boundary = snapshot["boundaries"][0]
+        if boundary["boundary_id"] != "box_fibonacci" or boundary["kind"] != "fibonacci":
+            return False
+        return all(
+            anchor["bar_open_time_ms"] == plan[time_key]
+            and Decimal(str(anchor["price"])) == Decimal(plan["anchors"][price_key])
+            for anchor, time_key, price_key in zip(
+                boundary["anchors"], ("a_time_ms", "b_time_ms"), ("a_price", "b_price")
+            )
+        )
+    except (KeyError, TypeError, ValueError, IndexError, InvalidOperation, AttributeError, OverflowError):
+        return False

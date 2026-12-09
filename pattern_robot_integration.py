@@ -84,11 +84,10 @@ def is_robot_executable_signal(
     normalized_timeframe = str(timeframe).strip()
     pattern = str(signal_snapshot.get("pattern", "")).strip()
 
+    # Double extrema are auxiliary reversal evidence for a host setup, never
+    # independent entry candidates, even when a legacy snapshot says ready.
     if pattern in {"Double Top", "Double Bottom"}:
-        return (
-            normalized_timeframe in L_SHAPE_SOURCE_TIMEFRAMES
-            and signal_snapshot.get("robot_handoff_ready") is True
-        )
+        return False
 
     if pattern == L_SHAPE_PATTERN:
         return (
@@ -106,6 +105,20 @@ def is_robot_executable_signal(
             and signal_snapshot.get("robot_handoff_ready") is True
         )
 
+    if pattern == "Triangle Compression":
+        # M5 Scanner provenance is targeting only; the PAPER owner later
+        # binds direction/risk to an independent fresh intrabar impulse.
+        from robot_state_machine import initialize_triangle_from_m5, RobotStateMachineError, PHASE_WAITING_BREAKOUT
+        if normalized_timeframe != "5":
+            return False
+        try:
+            state, _ = initialize_triangle_from_m5({
+                "status": "APPROVED", "signal_snapshot": signal_snapshot,
+            })
+            return state["phase"] == PHASE_WAITING_BREAKOUT
+        except (RobotStateMachineError, TypeError, KeyError, ValueError, ArithmeticError):
+            return False
+
     if not is_supported_pattern(pattern):
         return False
 
@@ -120,6 +133,7 @@ def prepare_robot_handoff(
     *,
     timeframe: str,
     enabled: bool,
+    candidate_id: str | None = None,
 ) -> RobotHandoffResult:
     """Persist one executable signal snapshot for later common admission.
 
@@ -139,6 +153,7 @@ def prepare_robot_handoff(
         candidate = create_signal_snapshot(
             signal_snapshot,
             timeframe=str(timeframe).strip(),
+            **({"candidate_id": candidate_id} if candidate_id is not None else {}),
         )
     except Exception as error:
         symbol = (
