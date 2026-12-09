@@ -2832,8 +2832,14 @@ class PatternFlowObserver:
         # cancellation/fill/STOP/TAKE independently.
         with self._lock:
             pin = self._boundary_entry_pin
+            box_pin = self._box_entry_pin
         if pin is not None and now > pin[1][0][0].end_ms + RECENT_BOX_MAX_AGE_MS:
             self._release_boundary_entry_pin()
+        # A committed or uncertain BOX handoff also retains its original
+        # pin. Leaving the expired object in memory blocks every subsequent
+        # boundary pin even after the hub has expired the passive lease.
+        if box_pin is not None and now > box_pin[0].end_ms + RECENT_BOX_MAX_AGE_MS:
+            self.release_box_entry_pin()
         if self._capture_only:
             # Diagnostic topic/files only: no REST reads, certification,
             # cached entry evidence or Robot binding.

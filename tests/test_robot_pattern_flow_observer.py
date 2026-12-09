@@ -136,6 +136,55 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
 
+    def test_expired_box_pin_no_longer_blocks_boundary_handoff(self):
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+
+        clock = [240_000]
+        old_context, new_context = object(), object()
+        released, retained = [], []
+        hub = SimpleNamespace(
+            release_box_flow_handoff=released.append,
+            retain_box_flow_for_promotion=lambda ctx, expires_at_ms:
+                retained.append((ctx, expires_at_ms)) or True,
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused",
+            clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        old = SimpleNamespace(end_ms=clock[0] - RECENT_BOX_MAX_AGE_MS)
+        pin = (old, old_context)
+        record = _candidate(phase="WAITING_BREAKOUT")
+        try:
+            # Successful or uncertain BOX dispatch retains the original
+            # passive pin. At its exact deadline it must still be retained.
+            observer._box_entry_pin = pin
+            observer.once()
+            self.assertIs(observer._box_entry_pin, pin)
+            self.assertEqual(released, [])
+            self.assertFalse(observer.pin_wedge_recent_for_entry(record))
+            clock[0] += 1
+            observer.once()
+            self.assertIsNone(observer._box_entry_pin)
+            self.assertEqual(released, [old_context])
+            observer.once()
+            self.assertEqual(released, [old_context])
+
+            # A different host can now pin its own valid wave. No old
+            # certificate is renewed and no protected order is touched.
+            fresh = SimpleNamespace(
+                pattern="Falling Wedge", end_ms=clock[0],
+                boundary_crossing=SimpleNamespace(wave_accelerating=True),
+            )
+            observer._boundary_recent = ((fresh,), new_context)
+            with patch.object(observer, "_boundary_receipts_current", return_value=(fresh,)):
+                self.assertTrue(observer.pin_wedge_recent_for_entry(record))
+            self.assertEqual(retained, [(new_context, clock[0] + RECENT_BOX_MAX_AGE_MS)])
+            self.assertEqual(released, [old_context])
+            observer.release_wedge_entry_pin()
+            self.assertEqual(released, [old_context, new_context])
+        finally:
+            observer.close()
+
     def test_native_stage_summary_is_bounded_and_reports_cursor_rejection(self):
         clock = [240_000]
         observer = PatternFlowObserver(
