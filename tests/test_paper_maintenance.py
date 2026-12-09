@@ -5216,8 +5216,13 @@ def test_legacy_unsealed_paused_successor_only_retires_prior_after_editor_ready(
 
 
 @pytest.mark.parametrize("transport", ("ready", "degraded", "unsealed"))
+@pytest.mark.parametrize("robot_reply", (
+    "ok", "lost_committed", "lost_stopped", "lost_protection",
+    "lost_identity", "lost_version", "lost_admission", "refused_committed",
+    "malformed_committed",
+))
 def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
-    monkeypatch, tmp_path, transport,
+    monkeypatch, tmp_path, transport, robot_reply,
 ):
     """Live Backend + clean STOPPED Robot is resumed without systemctl/STOP."""
     import os
@@ -5253,10 +5258,12 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
     }
     monkeypatch.setattr(maintenance, "_environment", lambda *_: env)
     monkeypatch.setattr(maintenance, "_paper_start_quiescent", lambda *_: True)
-    monkeypatch.setattr(
-        maintenance, "_active_required_flat_proof",
-        lambda *_: ("ROBOT_STOPPED", "ROBOT_STOPPED", None),
-    )
+    def flat_state(*_):
+        with sqlite3.connect(db) as conn:
+            return conn.execute(
+                "SELECT mode, recovery_status, reason FROM robot_runtime_state"
+            ).fetchone()
+    monkeypatch.setattr(maintenance, "_active_required_flat_proof", flat_state)
     monkeypatch.setattr(maintenance, "_editor_telegram_ready",
                         lambda *_: transport == "ready")
     monkeypatch.setattr(maintenance, "_telegram_degraded_owner", lambda *_: True)
@@ -5277,7 +5284,11 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
             value = {
                 "ok": True, "component": "paper_backend", "mode": "paper",
                 "build_sha": target, "database_identity": identity,
-                "paper_live_safe": True, "process_instance_id": "same-process",
+                "paper_live_safe": True,
+                "process_instance_id": ("changed" if steps and robot_reply == "lost_identity"
+                                        else "same-process"),
+                "robot_admission_ready": not (steps and robot_reply == "lost_admission"),
+                "scanner_acceptance_ready": True,
             }
         elif url.endswith("/api/scanner/status"):
             value = {"ok": True, "mode": scanner[0]}
@@ -5285,7 +5296,8 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
             value = {"ok": True, "mode": auto[0]}
         elif url.endswith("/api/robot/protection-health"):
             value = {
-                "ok": True, "healthy": True, "unhealthy_symbols": {},
+                "ok": True, "healthy": not (steps and robot_reply == "lost_protection"),
+                "unhealthy_symbols": {},
                 "covered_symbols": [], "armed_symbols": [], "coverage_roles": {},
                 "ingress": {"current_pending": 0},
                 "ingress_recent": {"current_pending": 0},
@@ -5302,6 +5314,21 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
             result = {"scanner": "RUNNING"}
         else:
             assert name == "ROBOT"
+            if robot_reply != "ok":
+                if robot_reply != "lost_stopped":
+                    with sqlite3.connect(db) as conn:
+                        conn.execute(
+                            "UPDATE robot_runtime_state SET mode='ROBOT_RUNNING', "
+                            "recovery_status='READY', version=?, updated_at_ms=1795006259772",
+                            (142 if robot_reply == "lost_version" else 144,),
+                        )
+                if robot_reply.startswith("lost_"):
+                    raise TimeoutError("response lost after dispatch")
+                if robot_reply == "refused_committed":
+                    return SimpleNamespace(status=409, json=lambda: {"ok": False})
+                if robot_reply == "malformed_committed":
+                    return SimpleNamespace(status=200, json=lambda: {"ok": True, "intent": "ROBOT", "final": None})
+                pytest.fail("unknown fixture")
             result = {"robot": "READY", "protection": "HEALTHY"}
         return SimpleNamespace(
             status=200, json=lambda: {
@@ -5323,6 +5350,13 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
         assert result.startswith("BLOCKED:")
         assert steps == []
         assert not list(journal.glob(".robot-stopped-start-*"))
+        return
+    if robot_reply not in ("ok", "lost_committed"):
+        assert result.startswith("BLOCKED: active_stopped_PAPER_Robot_READY_unproven")
+        assert steps == ["ROBOT"]
+        assert scanner == ["SCANNER_STOPPED"]
+        assert auto == ["OFF"]
+        assert len(list(journal.glob(".robot-stopped-start-*"))) == 1
         return
     assert result == (maintenance._CORE_RUNNING if transport == "degraded"
                       else "READY: full PAPER verified")
