@@ -161,6 +161,46 @@ present, but task-to-task transitions were driven by the latest incidental
 test, harness, PR, documentation or diagnostic finding. A locally correct
 series of steps did not reach the owner's product outcome.
 
+**«Кузница прибыли» — integrated management policy (owner decision, 2026-12-09).**
+The strategic mission is a high-throughput, uninterrupted, continuously improving
+trading pipeline with sustainable positive net PnL per unit time at comparable
+capital, after all costs and within authorized risk. Saving owner time remains
+the fixed highest management priority under `00-core.md`; result before
+infrastructure, effectiveness before activity, one goal per assignment and
+evidence before assumption govern every decision. No method overrides safety,
+ownership, explicit owner decisions or acceptance.
+
+Use one cycle within the existing Result-First gate, not a separate process:
+
+- **TOC:** identify the main evidenced constraint on the owner outcome; first
+  exploit existing capacity and align dependent work, then remove its cause if
+  still necessary. Coordinate independent work and dependencies through #1077
+  under WORKSTREAM_COORDINATION; do not take over another workstream implicitly.
+- **GTD + Lean:** turn the constraint into a measurable quest; pull the shortest
+  complete safe path, reuse existing mechanisms and proof, avoid duplicate
+  work and owner handoffs. Use AGENTS.md as the librarian and `60-context.md`
+  for task/risk-scoped sections, changed facts only, short agent briefs and
+  evidence reuse; Project Instructions route rather than duplicate contracts.
+- **PDCA:** establish a comparable baseline, make the smallest justified
+  change, check actual effects and regressions, retain proven improvements
+  at their owning boundary, and reassess the next constraint. Use existing
+  Trading Diary, Simulator and Bybit archives for causal evidence and independent
+  validation; no forced trades or weakened criteria to improve counts.
+- **Game layer:** use the existing Russian GTD quests, bosses and raids;
+  award XP only under GTD_QUEST_SYSTEM and QUEST_REWARD_LEDGER for verified
+  outcomes, never for activity.
+
+Optimize both pipelines: trading (after-cost net PnL, expectancy, capital
+efficiency, drawdown, protected execution, throughput and latency, including
+seconds-scale processing when justified opportunities exist) and development
+(verified outcomes per elapsed time, owner interventions, tokens, agent limits
+and repeated work). Measure on comparable evidence, using #766 and the existing
+context-budget tool only when relevant; do not add dashboards, gates or routine
+measurement work. The current BACKLOG owns active priorities and strategy
+enablements; do not interrupt an emergency recovery to reorganize governance.
+All PAPER-only, LIVE prohibition, Admission, STOP/TAKE, fail-closed, merge,
+release and owner-only acceptance contracts remain binding.
+
 **Trigger:** BEFORE every assistant/agent choice of a new work item, tool
 request, Codex/Claude prompt, follow-up on «э», post-PR/CI recommendation,
 handoff or proposed acceptance action. Apply the following decision **inside
