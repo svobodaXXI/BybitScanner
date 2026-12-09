@@ -51,6 +51,48 @@ VPS endpoint: `https://bybitscanner-gateway.svoboda21vekaru.workers.dev`. A time
   resource limits; real polling and photo delivery remain runtime acceptance
   gates.
 
+## Autonomous VPS-local VPN option (owner-approved scope, acceptance pending)
+
+The 09.12.2026 isolated VPS test proved the existing Worker /health through a
+temporary Xray 26.11.9 VLESS/REALITY SOCKS route (3/3 HTTP 200). This is not
+proof of actual bot delivery or of permanent service operation. See
+[#1077 receipt](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7566399874).
+
+- Keep the same HTTPS Worker URL, TLS verification, authorization, delivery
+  semantics and single getUpdates consumer. The optional
+  `BYBITSCANNER_TELEGRAM_GATEWAY_PROXY_URL` configures only Gateway sessions.
+  It accepts an authenticated `socks5h://USER:PASSWORD@127.0.0.1:PORT` URL
+  with simple URL-safe credentials; unset means the original direct Worker
+  route. Invalid/unavailable configured proxy fails closed; no direct fallback,
+  no ambient HTTP(S)_PROXY, no new route for Bybit or SSH.
+- The independent, explicitly provisioned
+  `deploy/telegram_gateway/bybitscanner-telegram-vpn.service` is not a
+  trading-runtime unit. Install its exact reviewed bytes only with owner
+  authority. Use a digest-verified official Xray binary at
+  `/opt/bybitscanner-telegram-vpn/xray`, root-owned and not writable by
+  the service. Provision `/etc/bybitscanner/telegram-vpn/xray.json` in a
+  root-only directory, mode 0600, with the owner's authorized VLESS profile,
+  password-authenticated SOCKS bound only to 127.0.0.1:18769, no UDP,
+  exact Worker hostname routed through VLESS and default blackhole.
+  DynamicUser and LoadCredential isolate the profile from other processes.
+  Never commit, echo or journal credentials. No TUN, default route, firewall,
+  DNS, SSH, Worker deployment or trading configuration change.
+- Verify unit configuration, listener, public health via the explicit SOCKS
+  route and the installed application's PySocks dependency before cutover.
+  Keep the local proxy URL in protected machine-local configuration. Activate
+  the new client and its explicit proxy URL through the existing separately
+  authorized protected release/configuration procedure; do not hot-edit
+  installed source, restart trading to test connectivity or change global proxy
+  variables. Both Backend/Scanner and Telegram monitoring need the same
+  effective value. Do not copy a secret-bearing file to the repo.
+- Verify local Telegram readiness plus actual owner command reply, ordinary
+  signal photo/buttons, and unchanged PAPER/MIRROR OFF/LIVE/risk/protection
+  invariants. HTTP 200 from Worker alone is insufficient. If provisioning fails,
+  stop only the newly provisioned VPN unit; do not switch client configuration.
+  After cutover, rollback of the explicit proxy setting must use the existing
+  authorized release/config procedure, not an automatic direct fallback.
+  Preserve the previous Worker URL and existing service state.
+
 ## Recovery invariants (unchanged)
 
 - VPS machine-local `/etc/bybitscanner/paper.env` retains `BYBITSCANNER_TELEGRAM_GATEWAY_URL` and private `BYBITSCANNER_TELEGRAM_GATEWAY_SECRET`; never print or screenshot secret values. For direct route diagnosis use `curl --noproxy '*'`; do not revive the old Windows SOCKS route.

@@ -14,6 +14,7 @@ class TelegramGatewayTests(unittest.TestCase):
             "BYBITSCANNER_TELEGRAM_GATEWAY_SECRET": "x" * 48,
             "TELEGRAM_CHAT_ID": "12345",
             "HTTPS_PROXY": "socks5h://127.0.0.1:10809",
+            "BYBITSCANNER_TELEGRAM_GATEWAY_PROXY_URL": "",
         })
         self.env.start()
 
@@ -35,6 +36,71 @@ class TelegramGatewayTests(unittest.TestCase):
         self.assertEqual(result["result"]["message_id"], 99)
         self.assertIs(session_cls.return_value.trust_env, False)
         self.assertTrue(session_cls.return_value.post.call_args.args[0].endswith("/v1/send"))
+
+    @patch("telegram_gateway_client.requests.Session")
+    def test_explicit_local_proxy_covers_all_gateway_requests(self, session_cls):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        proxy = "socks5h://gateway:" + "a" * 32 + "@127.0.0.1:18769"
+        post = session_cls.return_value.post
+        response = MagicMock(status_code=200, headers={})
+
+        def result():
+            payload = post.call_args.kwargs.get("json", {})
+            return {"ok": True, "event_id": payload.get("event_id"),
+                    "stage": "accepted_by_telegram_api",
+                    "telegram_message_id": 99, "result": []}
+
+        response.json.side_effect = result
+        post.return_value = response
+        with patch.dict(os.environ, {"BYBITSCANNER_TELEGRAM_GATEWAY_PROXY_URL": proxy}):
+            with TemporaryDirectory() as root:
+                photo = Path(root) / "signal.png"
+                photo.write_bytes(b"png")
+                operations = (
+                    lambda: gateway.send_text("12345", "hello"),
+                    lambda: gateway.get_updates(timeout=30),
+                    lambda: gateway.bot_method("getChatMenuButton"),
+                    lambda: gateway.send_photo_file_id("12345", "existing-file-id"),
+                    lambda: gateway.send_photo_upload("12345", photo),
+                )
+                for operation in operations:
+                    session_cls.return_value.proxies = {}
+                    operation()
+                    self.assertEqual(session_cls.return_value.proxies, {"https": proxy})
+                    self.assertIs(session_cls.return_value.trust_env, False)
+                    self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+        self.assertEqual(post.call_count, 5)
+
+    @patch("telegram_gateway_client.requests.Session")
+    def test_invalid_local_proxy_fails_before_network(self, session_cls):
+        invalid = (
+            "https://external.example.org:443",
+            "socks5://gateway:" + "a" * 32 + "@127.0.0.1:18769",
+            "socks5h://gateway:" + "a" * 32 + "@external.example.org:18769",
+            "socks5h://gateway:" + "a" * 32 + "@127.0.0.1:65536",
+            "socks5h://127.0.0.1:18769",
+        )
+        for proxy in invalid:
+            with self.subTest(proxy=proxy):
+                with patch.dict(os.environ, {"BYBITSCANNER_TELEGRAM_GATEWAY_PROXY_URL": proxy}):
+                    with self.assertRaisesRegex(gateway.TelegramGatewayError, "invalid Gateway local proxy"):
+                        gateway.send_text("12345", "hello")
+        session_cls.assert_not_called()
+
+    @patch("telegram_gateway_client.requests.Session")
+    def test_configured_local_proxy_failure_never_falls_back(self, session_cls):
+        proxy = "socks5h://gateway:" + "a" * 32 + "@127.0.0.1:18769"
+        post = session_cls.return_value.post
+        post.side_effect = gateway.requests.ConnectionError()
+        with patch.dict(os.environ, {"BYBITSCANNER_TELEGRAM_GATEWAY_PROXY_URL": proxy}):
+            with patch("time.sleep"):
+                with self.assertRaises(gateway.TelegramGatewayError):
+                    gateway.send_text("12345", "hello")
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(session_cls.return_value.proxies, {"https": proxy})
+        self.assertIs(session_cls.return_value.trust_env, False)
 
     @patch("telegram_gateway_client.requests.Session")
     def test_forbid_unapproved_recipient_and_invalid_keyboard(self, session_cls):
