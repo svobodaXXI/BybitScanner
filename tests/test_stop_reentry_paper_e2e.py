@@ -985,6 +985,17 @@ class FreshPrimaryAdmissionE2E(MirrorStandaloneHarness):
     ("box", "BOX_ENTRY_READY", "ROBOT_STOPPED before Box impulse entry", "intent"),
     ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "valid"),
     ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "foreign_source"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_valid"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_bad_clock"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_wrong_error"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_bad_count"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_attached"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_intent"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_foreign_source"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_active_limit"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_cancelled_limit"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_revision"),
+    ("box", "BOX_ENTRY_READY", "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT", "diagnostic_stale_confirmation"),
     ("mirror", "RETEST_DETECTED", "MIRROR_FIRST_RETEST_BEFORE_FILL", "valid"),
     ("mirror", "RETEST_DETECTED", "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY", "valid"),
     ("mirror", "RETEST_DETECTED", "L_SHAPE_STOP_REACHED_BEFORE_ENTRY", "valid"),
@@ -1108,8 +1119,27 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
                 execution["entry_rr_filter"]["order_id"] = "unknown"
         if reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT":
             del execution["stopped_without_entry_at_ms"]
+        if case.startswith("diagnostic_"):
+            error = "Box ownership requires reconciled FLAT position and journal"
+            execution.update({
+                "attempt_count": 413,
+                "last_attempt_at_ms": retired_ms + 1 if case == "diagnostic_bad_clock" else retired_ms - 1,
+                "last_execution_error": "unknown" if case == "diagnostic_wrong_error" else error,
+                "paper_candidate_error": {
+                    "consecutive": 414 if case == "diagnostic_bad_count" else 413,
+                    "fingerprint": "PersistenceError:" + error,
+                },
+                "mirror": {
+                    "strategy_id": "MIRROR_RETEST",
+                    "decision": "ATTACHED" if case == "diagnostic_attached" else "NOT_ATTACHED",
+                    "reason": "no_active_campaign",
+                    "decided_at_ms": reserved_ms + 1,
+                },
+            })
+            if case == "diagnostic_intent":
+                execution["limit_order_id"] = "unresolved-intent"
         state = {**(first.robot_state or {}), "phase": phase, "execution": execution}
-        if case == "foreign_source":
+        if case in ("foreign_source", "diagnostic_foreign_source"):
             state["source_box_candidate_id"] = "foreign"
         if reason == "MIRROR_FIRST_RETEST_BEFORE_FILL" and case != "missing_retest":
             state["mirror_first_retest_event_ms"] = (
@@ -1123,25 +1153,28 @@ def test_native_pre_entry_receipt_preserves_pristine_proof(tmp_path, family, pha
             first.candidate_id, status="EXPIRED" if case == "expired_status" else "INVALIDATED",
             robot_state=state, expected_revision=first.state_revision, updated_at_ms=retired_ms,
         )
-        if case == "late_revision":
+        if case in ("late_revision", "diagnostic_revision"):
             with store.robot_admission_transaction():
                 store._advance_paper_state_revision(account, symbol)
-        if case in ("cancelled_limit", "active_limit", "late_cancelled_limit", "late_active_limit"):
+        if case in ("cancelled_limit", "active_limit", "late_cancelled_limit", "late_active_limit",
+                    "diagnostic_active_limit", "diagnostic_cancelled_limit"):
             store.create_paper_limit(
                 client_action_id="old-create", request_fingerprint="create",
                 order_id=OrderId("old-limit"), order_link_id="old-link",
                 trading_account_id=account, symbol=symbol, side=OrderSide.BUY,
                 price=Decimal("100"), quantity=Decimal("1"), created_at_ms=reserved_ms + 1,
             )
-            if case in ("cancelled_limit", "late_cancelled_limit"):
+            if case in ("cancelled_limit", "late_cancelled_limit", "diagnostic_cancelled_limit"):
                 store.cancel_paper_limit(
                     client_action_id="old-cancel", request_fingerprint="cancel",
                     order_id=OrderId("old-limit"), trading_account_id=account,
                     updated_at_ms=retired_ms - 1,
                 )
-        snapshot = lshape(breakout_ms=1_140_000 if case in ("stale_confirmation", "late_stale_confirmation") else 1_260_000)
+        snapshot = lshape(breakout_ms=1_140_000 if case in (
+            "stale_confirmation", "late_stale_confirmation", "diagnostic_stale_confirmation"
+        ) else 1_260_000)
         with store.robot_admission_transaction():
-            if case not in ("valid", "late_valid"):
+            if case not in ("valid", "late_valid", "diagnostic_valid"):
                 with pytest.raises(ReentryProposalRejected) as error:
                     automatic_reentry_proposal(
                         store, account, candidate_id="second", symbol=symbol,
