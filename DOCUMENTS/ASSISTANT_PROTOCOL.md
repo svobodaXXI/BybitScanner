@@ -551,8 +551,10 @@ Payload intended for copying, pasting, sending, or execution must appear alone i
 Immediately before an external-tool payload, state what to copy, where to paste it, whether to run/send it, and
 whether the result must be returned. Explanations remain outside the block.
 
-If an exact user reply is required—even `да`, `A`, `готово`, or `разрешаю`—use `Сейчас сделай:` followed by a
-copy-ready block.
+If an exact user reply is required, apply `50-communication.md` §2.2.5 first. For mandatory approvals,
+use functional affirmative and decline reply buttons when available, not a copy-ready reply block.
+Use `Сейчас сделай:` with an exact copy-ready reply only when functional reply buttons are unavailable
+or the required reply is not a suitable short choice. Commands and external-tool payloads remain copy-ready.
 
 For dependent commands:
 
@@ -576,8 +578,8 @@ Immediately before sending any response that requires user action, verify that:
 3. it is the next dependent step, not a premature later step;
 4. required terminal, process, directory, and runtime state is known;
 5. every command, text, or payload intended for copying is alone in a dedicated code block;
-6. any exact requested user reply—including `готово`, `да`, `PASS`, `A`, `э`, or another literal confirmation—is
-   itself in a copy-ready block introduced by `Сейчас сделай:`;
+6. any exact requested user reply follows §2.2.5: mandatory approval is a functional bounded affirmative/decline
+   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`;
 7. current communication authority has been loaded and, if this protocol changed during the session, its changed
    communication/workflow sections have been reloaded;
 8. when the action operates on a project component, its real entrypoint, dependency chain and side effects have
