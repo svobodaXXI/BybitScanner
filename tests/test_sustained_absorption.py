@@ -1399,8 +1399,8 @@ class L200WindowTests(unittest.TestCase):
             _shadow_protection_health=lambda: True, _instrument_provider=lambda _: instrument,
             _streamed_book=lambda _: book,
         )
-        owner._robot_commit_box_impulse_entry = lambda *a: (
-            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a))
+        owner._robot_commit_box_impulse_entry = lambda *a, **kw: (
+            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a, **kw))
         off_owner = SimpleNamespace(
             store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
             _box_impulse_paper_enabled=True, _robot_command_dispatcher=lambda _: None,
@@ -1411,6 +1411,8 @@ class L200WindowTests(unittest.TestCase):
             _streamed_book=lambda _: book,
             _dispatch_robot_command=lambda call: call(owner),
         )
+        off_owner._dispatch_box_impulse_entry_once = lambda *a: (
+            PaperRuntime._dispatch_box_impulse_entry_once(off_owner, *a))
         step = lambda candidate, epoch: PaperRuntime._dispatch_box_impulse_entry(
             off_owner, candidate, epoch)
         monitor = SimpleNamespace(
@@ -1428,7 +1430,11 @@ class L200WindowTests(unittest.TestCase):
                 self.assertFalse(notify())
             self.assertEqual(effects, [])
             owner._box_impulse_paper_enabled = False
-            self.assertFalse(notify())
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertFalse(notify())
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=OWNER_GATE_OR_PROTECTION",
+            ])
             self.assertEqual(effects, ["arm", "owner", "release"])
             self.assertFalse(pin[0])
             self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())
