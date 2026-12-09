@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { marketApiRoutes } from "../marketData/apiRoutes";
 import { AccountMenu } from "./AccountMenu";
-import { OriginalEpisodeSignalChart } from "./OriginalEpisodeSignalChart";
+import { OriginalEpisodeSignalChart, type TradeExecutionPoint } from "./OriginalEpisodeSignalChart";
 import "./DiaryOverlay.css";
 
 export type DiarySection = "FINREZ" | "PATTERNS" | "DEALS" | "TRADES" | "SETUPS" | "STATISTICS" | "MIRROR";
 export type DiaryAccountMenuProps = Pick<ComponentProps<typeof AccountMenu>,
-  "workspaceProjection" | "mode" | "selectedAccountId" | "onSelectAccount" | "modeAccountError">;
-type FinrezPeriod = "DAY" | "WEEK" | "MONTH" | "YEAR" | "ALL";
+  "workspaceProjection" | "mode" | "selectedAccountId" | "otherWorkspaceAccountId" | "onSelectAccount" | "modeAccountError">;
+type FinrezPeriod = "DAY" | "WEEK" | "MONTH" | "YEAR" | "ALL" | "CUSTOM";
+type FinrezDateRange = { from: string; to: string };
+
+function moscowToday(): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const part = (type: string) => parts.find(value => value.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
 type FinrezPnlFilter = "ALL" | "PROFIT" | "LOSS";
 type FinrezSideFilter = "ALL" | "LONG" | "SHORT";
 const NO_VERIFIED_PATTERN_FILTER = "__NO_VERIFIED_PATTERN__";
@@ -111,6 +120,8 @@ type MirrorLevelRow = {
   breakout: { direction: string; campaign_direction: string; open_time_ms: number; open: number; close: number } | null;
   breakout_evidence: { kind: string; body_atr: number | null } | null;
   level_label: string;
+  mirror_origin_label?: string | null;
+  mirror_role_label?: string | null;
   level_geometry_text: string;
   first_retest_text: string;
   imbalance_text: string;
@@ -180,9 +191,11 @@ type ClosedEpisodeLocator = {
   verified_signal?: unknown;
 };
 
-type VerifiedEpisodePattern =
+type VerifiedEpisodePattern = (
   | (VerifiedEpisodeSetup & { source: "D2" })
-  | { source: "WEDGE"; pattern: string; timeframe: string; candidateId: string };
+  | { source: "WEDGE"; pattern: string; timeframe: string; candidateId: string }
+  | { source: "ROBOT_ENTRY"; pattern: string; timeframe: string; candidateId: string }
+) & { mirrorOriginLabel?: string; mirrorRoleLabel?: string; mirrorBoundaryTypeLabel?: string };
 
 type FinrezTicker = { symbol: string; pnl_usdt: string; trade_count: number };
 type FinrezResponse = {
@@ -191,6 +204,9 @@ type FinrezResponse = {
   owner: "MANUAL" | "ROBOT";
   period: FinrezPeriod;
   period_start_ms: number;
+  period_end_ms?: number;
+  date_from?: string;
+  date_to?: string;
   as_of_ms: number;
   source_revision: number;
   source: "PAPER_EXECUTIONS_ATTRIBUTED";
@@ -343,6 +359,7 @@ async function queueScopedEpisodeFacts(episodeId: string, owner: "ROBOT" | "MANU
       episode_id: episodeId, owner, source_revision: revision,
     }),
   });
+  if (response.status === 409) throw new Error("Статистика изменилась. Обновите список сделок и повторите открытие.");
   if (!response.ok) throw new Error("Нет сопряжённого Симулятора для передачи JSON");
   const raw: unknown = await response.json();
   if (!raw || typeof raw !== "object") throw new Error("Нет подтверждения запроса");
@@ -488,29 +505,62 @@ function exactD2Setup(facts: Record<string, unknown>, deal: ClosedEpisodeLocator
   };
 }
 
-/** Only the backend's exact-ID Robot Wedge proof may supply this label.
- * Candidate metadata is not original geometry or a D2 setup/decision.
+/** Accept only separately attested exact-ID Robot candidate-to-entry proof.
+ * Neither a ticker/time match nor source metadata alone proves this label.
  */
-function verifiedWedgeSignal(deal: ClosedEpisodeLocator, report: FinrezResponse): Extract<VerifiedEpisodePattern, { source: "WEDGE" }> | null {
+function verifiedRobotSignal(
+  deal: ClosedEpisodeLocator, report: FinrezResponse,
+): Extract<VerifiedEpisodePattern, { source: "WEDGE" | "ROBOT_ENTRY" }> | null {
   if (report.account_id !== "paper" || report.owner !== "ROBOT" || deal.cohort !== "ROBOT"
     || !/^te_[0-9a-f]{24}$/.test(deal.trade_episode_id)) return null;
   const value = deal.verified_signal;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const signal = value as Record<string, unknown>;
-  if (signal.status !== "PROVEN"
-    || signal.evidence_scope !== "EXACT_WEDGE_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE"
+  const wedge = signal.evidence_scope === "EXACT_WEDGE_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE"
+    && ["Falling Wedge", "Rising Wedge"].includes(String(signal.pattern));
+  const other = signal.evidence_scope === "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE"
+    && typeof signal.pattern === "string" && !!signal.pattern.trim()
+    && signal.pattern.length <= 128
+    && !["Falling Wedge", "Rising Wedge"].includes(signal.pattern);
+  if (signal.status !== "PROVEN" || (!wedge && !other)
     || signal.provenance !== "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY"
     || signal.trade_episode_id !== deal.trade_episode_id
     || signal.source_revision !== report.source_revision
-    || !["Falling Wedge", "Rising Wedge"].includes(String(signal.pattern))
     || typeof signal.candidate_id !== "string"
     || !signal.candidate_id.trim() || signal.candidate_id.length > 256
     || typeof signal.source_timeframe !== "string"
     || !signal.source_timeframe.trim() || signal.source_timeframe.length > 40) return null;
   return {
-    source: "WEDGE", pattern: signal.pattern as string,
+    source: wedge ? "WEDGE" : "ROBOT_ENTRY",
+    pattern: signal.pattern as string,
     timeframe: signal.source_timeframe, candidateId: signal.candidate_id,
+    ...(!wedge && typeof signal.mirror_origin_label === "string"
+      && signal.mirror_origin_label.trim() && signal.mirror_origin_label.length <= 256
+      ? { mirrorOriginLabel: signal.mirror_origin_label,
+          ...(typeof signal.mirror_role_label === "string" && signal.mirror_role_label.length <= 256
+            ? { mirrorRoleLabel: signal.mirror_role_label } : {}),
+          ...((signal.mirror_boundary_type_label === "Горизонтальная граница" || signal.mirror_boundary_type_label === "Наклонная граница")
+            ? { mirrorBoundaryTypeLabel: signal.mirror_boundary_type_label as string } : {}) }
+      : {}),
   };
+}
+
+function withD2Pattern(setup: VerifiedEpisodeSetup, deal: ClosedEpisodeLocator, report: FinrezResponse): VerifiedEpisodePattern {
+  const robot = verifiedRobotSignal(deal, report);
+  return { ...setup, source: "D2",
+    ...(robot?.pattern === setup.pattern && robot.mirrorOriginLabel
+      ? { mirrorOriginLabel: robot.mirrorOriginLabel, mirrorRoleLabel: robot.mirrorRoleLabel,
+          mirrorBoundaryTypeLabel: robot.mirrorBoundaryTypeLabel } : {}) };
+}
+
+/** Split only MIRROR host strategy; preserve other host strategy groups and exact PnL. */
+function episodePatternLabel(pattern: VerifiedEpisodePattern): string {
+  return pattern.pattern === "MIRROR"
+    ? pattern.mirrorOriginLabel || "Источник не подтверждён" : pattern.pattern;
+}
+function episodePatternKey(pattern: VerifiedEpisodePattern): string {
+  return pattern.pattern === "MIRROR"
+    ? "MIRROR:" + episodePatternLabel(pattern) : pattern.pattern;
 }
 
 function verifiedIndexedPattern(deal: ClosedEpisodeLocator, report: FinrezResponse): VerifiedEpisodePattern | null {
@@ -519,42 +569,36 @@ function verifiedIndexedPattern(deal: ClosedEpisodeLocator, report: FinrezRespon
       setup_context: deal.setup_context,
       execution_allocations: [{ controller: deal.opening_controller }],
     }, deal);
-    if (setup) return { ...setup, source: "D2" };
+    if (setup) return withD2Pattern(setup, deal, report);
   }
-  return verifiedWedgeSignal(deal, report);
+  return verifiedRobotSignal(deal, report);
 }
 
-type TradeExecutionPoint = { at: number; price: number };
 
-function TradeExecutionPriceChart({ points }: { points: readonly TradeExecutionPoint[] }) {
-  if (points.length < 1) return (
-    <p className="diary-finrez-basis">Свечной график пока недоступен: нужен проверенный архив исторических свечей.</p>
-  );
-  const ordered = [...points].sort((a, b) => a.at - b.at);
-  const first = ordered[0].at, last = ordered[ordered.length - 1].at;
-  const prices = ordered.map((point) => point.price);
-  const min = Math.min(...prices), max = Math.max(...prices);
-  const x = (at: number) => 18 + (at - first) / Math.max(1, last - first) * 284;
-  const y = (price: number) => 105 - (price - min) / Math.max(0.00000001, max - min) * 88;
-  return (
-    <section className="diary-detail-section">
-      <h3>График цен исполнений · не свечной график</h3>
-      <svg className="diary-execution-price-chart" viewBox="0 0 320 122" role="img"
-        aria-label="Фактические цены исполнений сделки по времени">
-        <path d={ordered.map((point, i) => `${i ? "L" : "M"} ${x(point.at)} ${y(point.price)}`).join(" ")}
-          fill="none" stroke="currentColor" strokeWidth="1.6" />
-        {ordered.map((point, i) => <circle key={i} cx={x(point.at)} cy={y(point.price)} r="3.3"
-          fill="currentColor">
-          <title>{point.price} · {formatDate(point.at)}</title>
-        </circle>)}
-      </svg>
-      <small>Показаны только подтверждённые исполнения, без подстановки рыночных свечей.</small>
-    </section>
-  );
-}
 
 function Value({ value }: { value: string | null | undefined }) {
   return <span>{value ?? "—"}</span>;
+}
+
+/** Present only reviewed pairing failures; raw replies may contain device secrets. */
+async function pairingFailureReason(response: Response): Promise<string> {
+  let code: unknown = null;
+  try {
+    const payload: unknown = await response.json();
+    if (payload && typeof payload === "object" && "error" in payload)
+      code = (payload as { error: unknown }).error;
+  } catch {
+    // Gateway HTML or malformed JSON: retain HTTP status, never echo body.
+  }
+  if (response.status === 503 && code === "simulator_bridge_disabled")
+    return "Мост сопряжения отключён на сервере (HTTP 503)";
+  if (response.status === 503 && code === "simulator_pairing_device_not_configured")
+    return "Это устройство не настроено на сервере (HTTP 503)";
+  if (response.status === 403 && code === "simulator_bridge_unauthorized")
+    return "Сервер отклонил авторизацию или источник Telegram Mini App (HTTP 403)";
+  if (response.status === 400 && code === "invalid_simulator_bridge_request")
+    return "Сервер отклонил формат запроса (HTTP 400)";
+  return "Сервер отклонил сопряжение (HTTP " + response.status + ")";
 }
 
 /** Owner click routes only a typed ID: local Windows link or paired VPS relay.
@@ -567,7 +611,7 @@ function SimulatorLaunchAction({ episodeId, allowLocalLaunch, owner = null, sour
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
-  const [pairingUrl, setPairingUrl] = useState<string | null>(null);
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [pairingNotice, setPairingNotice] = useState("");
 
   function copyEpisodeId() {
@@ -588,48 +632,38 @@ function SimulatorLaunchAction({ episodeId, allowLocalLaunch, owner = null, sour
 
   async function preparePairing(deviceId: "owner-pc" | "owner-laptop") {
     if (pairingBusy || !allowLocalLaunch) return;
-    setPairingBusy(true); setPairingUrl(null); setPairingNotice("");
+    setPairingBusy(true); setPairingCode(null); setPairingNotice("");
+    let failure = "Нет ответа сервера (сеть или шлюз)";
     try {
       // Owner-authenticated HTTPS request, never an unauthenticated device
       // endpoint. Existing provisioned device slot; no new enrollment state.
-      const response = await fetch("/api/diary/simulator-bridge/pair", {
+      const response = await fetch("/api/diary/simulator-bridge/pair-code", {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ device_id: deviceId }),
       });
-      if (!response.ok) throw new Error("pairing_unavailable");
+      if (!response.ok) {
+        failure = await pairingFailureReason(response);
+        throw new Error("pairing_rejected");
+      }
+      failure = "Ответ сервера не удалось прочитать (HTTP 200)";
       const raw: unknown = await response.json();
       const pair = raw as Record<string, unknown>;
       if (!raw || typeof raw !== "object" || pair.ok !== true
-          || pair.device_id !== deviceId || typeof pair.token !== "string"
-          || !/^[A-Za-z0-9_-]{48,256}$/.test(pair.token))
+          || pair.device_id !== deviceId || typeof pair.code !== "string"
+          || !/^[A-Z2-7]{24}$/.test(pair.code)
+          || pair.expires_in_seconds !== 90) {
+        failure = "Ответ сервера не прошёл проверку (HTTP 200)";
         throw new Error("pairing_invalid_response");
-      setPairingUrl("bybitscanner-simulator://pair?device_id="
-        + encodeURIComponent(deviceId) + "&token=" + encodeURIComponent(pair.token));
-      setPairingNotice("Ключ подготовлен. Нажмите «Подтвердить подключение» на этом компьютере.");
+      }
+      setPairingCode(pair.code);
+      setPairingNotice("Введите одноразовый код в открытой «Машине времени» на этом ПК. Действует 90 секунд.");
+      window.setTimeout(() => setPairingCode(current => current === pair.code ? null : current), 90_000);
     } catch {
-      setPairingNotice("Подключение пока недоступно. Обычный запуск Симулятора и копирование ID работают.");
+      setPairingNotice("Подключение пока недоступно: " + failure
+        + ". Запуск Симулятора и копирование ID остаются доступны.");
     } finally {
       setPairingBusy(false);
-    }
-  }
-
-  function openPairingLink() {
-    if (!pairingUrl) return;
-    // Native protocol must open synchronously after this owner click. The
-    // local app verifies the device key against its pre-pinned HTTPS origin.
-    try {
-      const link = document.createElement("a");
-      link.href = pairingUrl;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      document.body.appendChild(link);
-      try { link.click(); } finally { link.remove(); }
-      setPairingNotice("Запрос сопряжения передан Windows. Успешное подключение пока не подтверждено.");
-    } catch {
-      setPairingNotice("Не удалось открыть локальный адаптер. Копирование ID остаётся доступным.");
-    } finally {
-      setPairingUrl(null);
     }
   }
 
@@ -763,8 +797,7 @@ function SimulatorLaunchAction({ episodeId, allowLocalLaunch, owner = null, sour
             onClick={() => void preparePairing("owner-pc")}>Связать ПК</button>
           <button type="button" className="diary-detail-back" disabled={pairingBusy}
             onClick={() => void preparePairing("owner-laptop")}>Связать ноутбук</button>
-          {pairingUrl ? <button type="button" className="diary-detail-back"
-            onClick={openPairingLink}>Подтвердить подключение</button> : null}
+          {pairingCode ? <code role="status" aria-label="Одноразовый код сопряжения">{pairingCode}</code> : null}
           {pairingNotice ? <p className="diary-finrez-coverage" role="status">{pairingNotice}</p> : null}
         </div>
       ) : null}
@@ -913,7 +946,9 @@ function MirrorList({ levels }: { levels: MirrorLevelRow[] }) {
             <span className={row.candidate ? "attention" : ""}>{row.candidate ? "КАНДИДАТ" : row.status}</span>
           </div>
           <div className="diary-setup-metrics">
+            <strong>{row.mirror_origin_label || "Источник не подтверждён"}</strong>
             <span>Уровень {row.level_label}: {row.level_geometry_text}</span>
+            {row.mirror_role_label ? <span>{row.mirror_role_label}</span> : null}
           </div>
           <div className="diary-setup-metrics">
             <span>Свеча пробоя {row.breakout ? `${formatDate(row.breakout.open_time_ms)} O ${row.breakout.open} C ${row.breakout.close}` : "—"}</span>
@@ -928,8 +963,8 @@ function MirrorList({ levels }: { levels: MirrorLevelRow[] }) {
             <span>FVG: {row.imbalance_text}</span>
           </div>
           <div className="diary-setup-metrics">
-            <span>Источники {row.sources_text}</span>
-            <span>Паттерн {row.parent_patterns.length ? row.parent_patterns.map((parent) => parent.pattern).join(", ") : "нет (swing)"}</span>
+            <span>Связанные источники: {row.sources_text || "—"}</span>
+            {row.parent_patterns.length ? <span>Связанные паттерны: {row.parent_patterns.map((parent) => parent.pattern).join(", ")}</span> : null}
           </div>
           {row.robot ? <small className="diary-attention-detail">Робот: {row.robot.mode}, PAPER {row.robot.paper_admission} ({row.robot.paper_blockers.join(", ")})</small> : null}
         </article>
@@ -1003,7 +1038,8 @@ function validClosedEpisodes(report: FinrezResponse): boolean {
       || deal.replay_evidence !== "EPISODE_INDEX_ONLY"
       || !Number.isSafeInteger(deal.opened_at_ms) || deal.opened_at_ms < 0
       || !Number.isSafeInteger(deal.closed_at_ms) || deal.closed_at_ms < deal.opened_at_ms
-      || deal.closed_at_ms < report.period_start_ms || deal.closed_at_ms > report.as_of_ms
+      || deal.closed_at_ms < report.period_start_ms
+      || deal.closed_at_ms > (report.period_end_ms ?? report.as_of_ms)
       || !Number.isSafeInteger(deal.execution_count) || deal.execution_count < 1
       || typeof deal.pnl_usdt !== "string" || !deal.pnl_usdt.trim()
       || !Number.isFinite(Number(deal.pnl_usdt))) return false;
@@ -1020,15 +1056,104 @@ const dealLabels: Record<ClosedEpisodeLocator["cohort"], string> = {
 };
 
 /** Compact label only; original verified pattern remains available in detail/title. */
+function detailPatternLabel(pattern: string): string {
+  if (pattern === "Rising Wedge") return "Восходящий клин";
+  if (pattern === "Falling Wedge") return "Нисходящий клин";
+  return pattern;
+}
+
+export function detailTimeframeLabel(timeframe: string): string {
+  return ({ "1": "1M", M1: "1M", "1M": "1M", "5": "5M", M5: "5M", "5M": "5M",
+    "15": "15M", M15: "15M", "15M": "15M",
+    "60": "1H", H1: "1H", "1H": "1H",
+    "240": "4H", H4: "4H", "4H": "4H",
+    D: "1D", D1: "1D", "1D": "1D" } as Record<string, string>)[timeframe.toUpperCase()] ?? timeframe;
+}
+
 function compactDealPattern(pattern: string | null): string {
   if (pattern === "Falling Wedge") return "Клин ↘";
   if (pattern === "Rising Wedge") return "Клин ↗";
   return pattern ?? "не установлен";
 }
 
-function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideFilter, onClearSymbolFilter }: {
+
+/** Essential coverage stays visible; explanations expand only on demand. */
+function CompactCoverage({ label, children }: { label: string; children: ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="diary-finrez-coverage diary-compact-coverage">
+      <button type="button" className="diary-coverage-toggle" aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>
+        <span>{label}</span>
+        <svg viewBox="0 0 16 16" aria-hidden="true" className={expanded ? "expanded" : ""}>
+          <path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </button>
+      {expanded && <div className="diary-coverage-details">{children}</div>}
+    </div>
+  );
+}
+
+/** One accessible, proportional control for either pattern cards or closed deals. */
+function OutcomeSplitBar({ kind, wins, losses, breakeven, filter, onFilter }: {
+  kind: "deals" | "patterns"; wins: number; losses: number; breakeven: number;
+  filter: FinrezPnlFilter; onFilter: (filter: FinrezPnlFilter) => void;
+}) {
+  const total = wins + losses + breakeven;
+  const noun = kind === "deals" ? "сделок" : "паттернов";
+  const plural = kind === "deals" ? "сделки" : "паттерны";
+  const toggle = (next: FinrezPnlFilter) => onFilter(filter === next ? "ALL" : next);
+  const pct = (count: number) => total > 0 ? count / total * 100 : 0;
+  return (
+    <div className="diary-outcome-distribution" role="group"
+      aria-label={`Распределение результатов ${noun}`}>
+      <div className="diary-outcome-track">
+        <button type="button" className="diary-outcome-segment profit"
+          aria-label={kind === "deals" ? "Прибыльные" : "Прибыльные паттерны"}
+          title={`Прибыльных: ${wins}, ${pct(wins).toFixed(1)}%`}
+          aria-pressed={filter === "PROFIT"} onClick={() => toggle("PROFIT")}
+          disabled={wins === 0 && filter !== "PROFIT"}
+          style={{ width: `${pct(wins)}%` }} />
+        {breakeven > 0 ? <span className="diary-outcome-segment neutral"
+          title={`В ноль: ${breakeven}, ${pct(breakeven).toFixed(1)}%`}
+          style={{ width: `${pct(breakeven)}%` }} /> : null}
+        <button type="button" className="diary-outcome-segment loss"
+          aria-label={kind === "deals" ? "Убыточные" : "Убыточные паттерны"}
+          title={`Убыточных: ${losses}, ${pct(losses).toFixed(1)}%`}
+          aria-pressed={filter === "LOSS"} onClick={() => toggle("LOSS")}
+          disabled={losses === 0 && filter !== "LOSS"}
+          style={{ width: `${pct(losses)}%` }} />
+      </div>
+      <div className="diary-outcome-footer">
+        <button type="button" className="diary-outcome-count profit"
+          aria-label={`Показать прибыльные ${plural}`}
+          aria-pressed={filter === "PROFIT"} disabled={wins === 0 && filter !== "PROFIT"}
+          onClick={() => toggle("PROFIT")}>Прибыльных: {wins}</button>
+        <button type="button" className="diary-outcome-total"
+          aria-label={`Показать все ${plural}`}
+          aria-pressed={filter === "ALL"}
+          onClick={() => onFilter("ALL")}>Всего: {total}{breakeven > 0 ? ` · в ноль: ${breakeven}` : ""}</button>
+        <button type="button" className="diary-outcome-count loss"
+          aria-label={`Показать убыточные ${plural}`}
+          aria-pressed={filter === "LOSS"} disabled={losses === 0 && filter !== "LOSS"}
+          onClick={() => toggle("LOSS")}>Убыточных: {losses}</button>
+      </div>
+    </div>
+  );
+}
+
+/** Exact sign; avoid Number underflow for tiny financial results. */
+function verifiedPnlSign(value: string): -1 | 0 | 1 {
+  const negative = value.trim().startsWith("-");
+  const significantDigits = value.trim().replace(/^[+-]/, "").split(/[eE]/)[0].replace(/[^0-9]/g, "");
+  if (!significantDigits.replace(/0/g, "")) return 0;
+  return negative ? -1 : 1;
+}
+
+function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideFilter, onPnlFilterChange, onClearSymbolFilter }: {
   report: FinrezResponse; symbolFilter: string; patternFilter: string;
-  pnlFilter: FinrezPnlFilter; sideFilter: FinrezSideFilter; onClearSymbolFilter: () => void;
+  pnlFilter: FinrezPnlFilter; sideFilter: FinrezSideFilter;
+  onPnlFilterChange: (filter: FinrezPnlFilter) => void; onClearSymbolFilter: () => void;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const tickerQuery = symbolFilter.trim().toUpperCase();
@@ -1059,28 +1184,33 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
       ? verifiedSetups[episodeId] : indexedVerifiedSetups[episodeId] ?? null;
   const patternFor = (deal: ClosedEpisodeLocator): VerifiedEpisodePattern | null => {
     const d2 = setupFor(deal.trade_episode_id);
-    return d2 ? { ...d2, source: "D2" } : verifiedWedgeSignal(deal, report);
+    return d2 ? withD2Pattern(d2, deal, report) : verifiedRobotSignal(deal, report);
   };
-  const deals = useMemo(() => (report.closed_episodes ?? []).filter((deal) => {
+  const contextDeals = useMemo(() => (report.closed_episodes ?? []).filter((deal) => {
     if (!deal.symbol.includes(tickerQuery)) return false;
-    const pnl = Number(deal.pnl_usdt);
-    if (pnlFilter === "PROFIT" && pnl <= 0) return false;
-    if (pnlFilter === "LOSS" && pnl >= 0) return false;
     if (sideFilter !== "ALL" && deal.side !== sideFilter) return false;
     const setup = Object.prototype.hasOwnProperty.call(verifiedSetups, deal.trade_episode_id)
       ? verifiedSetups[deal.trade_episode_id]
       : indexedVerifiedSetups[deal.trade_episode_id];
-    const pattern = setup?.pattern ?? verifiedWedgeSignal(deal, report)?.pattern ?? null;
+    const verified = setup ? withD2Pattern(setup, deal, report) : verifiedRobotSignal(deal, report);
+    const pattern = verified ? episodePatternKey(verified) : null;
     if (patternFilter === NO_VERIFIED_PATTERN_FILTER) return pattern === null;
     if (patternFilter && pattern !== patternFilter) return false;
     return true;
+  }), [report.closed_episodes, report.source_revision, report.owner, tickerQuery, patternFilter, sideFilter, verifiedSetups, indexedVerifiedSetups]);
+  const wins = contextDeals.filter((deal) => verifiedPnlSign(deal.pnl_usdt) > 0).length;
+  const losses = contextDeals.filter((deal) => verifiedPnlSign(deal.pnl_usdt) < 0).length;
+  const breakeven = contextDeals.length - wins - losses;
+  const deals = useMemo(() => contextDeals.filter((deal) => {
+    const sign = verifiedPnlSign(deal.pnl_usdt);
+    return pnlFilter === "ALL" || (pnlFilter === "PROFIT" ? sign > 0 : sign < 0);
   }).sort((a, b) => {
     if (pnlFilter === "ALL") return 0; // Preserve API ordering when no result filter is active.
     const aPnl = Number(a.pnl_usdt), bPnl = Number(b.pnl_usdt);
     if (aPnl < bPnl) return pnlFilter === "LOSS" ? -1 : 1;
     if (aPnl > bPnl) return pnlFilter === "LOSS" ? 1 : -1;
     return b.closed_at_ms - a.closed_at_ms || a.trade_episode_id.localeCompare(b.trade_episode_id);
-  }), [report.closed_episodes, report.source_revision, report.owner, tickerQuery, patternFilter, pnlFilter, sideFilter, verifiedSetups, indexedVerifiedSetups]);
+  }), [contextDeals, pnlFilter]);
   const selected = deals.find((deal) => deal.trade_episode_id === selectedId);
   const selectedPattern = selected ? patternFor(selected) : null;
   useEffect(() => {
@@ -1122,7 +1252,12 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
               !Number.isFinite(price) || price <= 0 ||
               typeof at !== "number" || !Number.isSafeInteger(at) ||
               at < deal.opened_at_ms || at > deal.closed_at_ms) return null;
-          points.push({ price, at });
+          const orderSide = entry.order_side;
+          // A marker must come from the recorded order side, never its index.
+          // Keep separately verified setup evidence even if markers are unproven.
+          if (orderSide !== "Buy" && orderSide !== "Sell")
+            return { points: [], setup: exactD2Setup(facts, deal) };
+          points.push({ price, at, orderSide });
         }
         return { points, setup: exactD2Setup(facts, deal) };
       })
@@ -1219,12 +1354,22 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
             ) : null}
           </dl>
         </section>
-        <section className="diary-detail-section" aria-label="Связь сделки с паттерном">
+        <section className="diary-detail-section diary-pattern-detail" aria-label="Связь сделки с паттерном">
           <h3>Сетап и паттерн</h3>
           {selectedPattern ? (
             <dl>
-              <div><dt>Паттерн</dt><dd>{selectedPattern.pattern}</dd></div>
-              <div><dt>Таймфрейм</dt><dd>{selectedPattern.timeframe}</dd></div>
+              <div><dt>Паттерн</dt><dd>{selectedPattern.pattern === "MIRROR"
+                ? "Зеркальный уровень" : detailPatternLabel(episodePatternLabel(selectedPattern))}</dd></div>
+              {selectedPattern.pattern === "MIRROR" ? (
+                <div><dt>Тип паттерна</dt><dd>{selectedPattern.mirrorBoundaryTypeLabel || "Тип не подтверждён"}</dd></div>
+              ) : null}
+              {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorOriginLabel ? (
+                <div><dt>Источник MIRROR</dt><dd>{selectedPattern.mirrorOriginLabel}</dd></div>
+              ) : null}
+              {selectedPattern.pattern !== "MIRROR" && selectedPattern.mirrorRoleLabel ? (
+                <div><dt>Роль уровня</dt><dd>{selectedPattern.mirrorRoleLabel}</dd></div>
+              ) : null}
+              <div><dt>Таймфрейм</dt><dd>{detailTimeframeLabel(selectedPattern.timeframe)}</dd></div>
               {selectedPattern.source === "D2" ? (
                 <>
                   <div><dt>ID сетапа</dt><dd>{selectedPattern.setupId}</dd></div>
@@ -1235,18 +1380,19 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
               )}
             </dl>
           ) : <p className="diary-finrez-basis">Связь с паттерном по точному ID не подтверждена.</p>}
-          <small>{selectedPattern?.source === "WEDGE"
-            ? "Источник: точная цепочка Robot candidate → order → execution → episode. Не D2, без исходной геометрии и журнала решений."
+          <small>{selectedPattern?.source === "WEDGE" || selectedPattern?.source === "ROBOT_ENTRY"
+            ? "Источник: точная цепочка Robot candidate → entry order → execution → episode. Не D2, без исходной геометрии и журнала решений."
             : "Источник при наличии D2-связи: отдельные наблюдения Trading Diary D2, не полный журнал решений Робота."}</small>
         </section>
-        <OriginalEpisodeSignalChart
-          candidateId={verifiedWedgeSignal(selected, report)?.candidateId ?? null}
+        <OriginalEpisodeSignalChart key={selected.trade_episode_id + ':' + report.source_revision}
+          marketScope={{ episodeId: selected.trade_episode_id, accountId: report.account_id,
+            owner: report.owner, revision: report.source_revision }}
+          candidateId={verifiedRobotSignal(selected, report)?.candidateId ?? null}
           symbol={selected.symbol}
-          timeframe={verifiedWedgeSignal(selected, report)?.timeframe ?? null}
-          pattern={verifiedWedgeSignal(selected, report)?.pattern ?? null}
+          timeframe={verifiedRobotSignal(selected, report)?.timeframe ?? null}
+          pattern={verifiedRobotSignal(selected, report)?.pattern ?? null}
           side={selected.side} openedAtMs={selected.opened_at_ms}
           closedAtMs={selected.closed_at_ms} executions={executionPoints} />
-        <TradeExecutionPriceChart points={executionPoints} />
         <SimulatorLaunchAction episodeId={selected.trade_episode_id}
           allowLocalLaunch={report.account_id === "paper"}
           owner={report.owner} sourceRevision={report.source_revision} />
@@ -1294,11 +1440,13 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
         </div>
       ) : null}
       {report.attribution_coverage.status === "PARTIAL" ? (
-        <p className="diary-finrez-coverage" role="status">
-          История неполная: исключено {report.attribution_coverage.excluded_unattributed_episode_count} эпизодов
-          с неизвестным источником исполнений.
-        </p>
+        <CompactCoverage label="Не все сделки учтены">
+          Исключено сделок: {report.attribution_coverage.excluded_unattributed_episode_count}.
+          {" "}Не подтверждено, кто ими управлял.
+        </CompactCoverage>
       ) : null}
+      <OutcomeSplitBar kind="deals" wins={wins} losses={losses} breakeven={breakeven}
+        filter={pnlFilter} onFilter={onPnlFilterChange} />
       {deals.length === 0 ? <p className="diary-state">
         {pnlFilter === "LOSS" ? "Нет убыточных сделок по выбранным фильтрам"
           : pnlFilter === "PROFIT" ? "Нет прибыльных сделок по выбранным фильтрам"
@@ -1315,10 +1463,10 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
                   <span className="diary-deal-pattern"
                     title={patternFor(deal)?.source === "D2"
                       ? "Точная связь эпизода с наблюдательным сетапом Diary D2"
-                      : patternFor(deal)?.source === "WEDGE"
-                        ? "Доказанное происхождение Wedge по точным идентификаторам Robot, не D2"
+                      : patternFor(deal)?.source === "WEDGE" || patternFor(deal)?.source === "ROBOT_ENTRY"
+                        ? "Подтверждённый паттерн по точным идентификаторам входа Robot, не D2"
                         : "Связь сделки с паттерном пока не подтверждена"}>
-                    {compactDealPattern(patternFor(deal)?.pattern ?? null)}
+                    {compactDealPattern(patternFor(deal) ? episodePatternLabel(patternFor(deal)!) : null)}
                   </span>
                   <span className={`diary-trade-side ${deal.side.toLowerCase()}`}>{deal.side}</span>
                 </div>
@@ -1349,9 +1497,6 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
       )}
       {filmNotice ? <p className="diary-finrez-coverage" role="status">{filmNotice}</p> : null}
       {downloadError ? <p className="diary-finrez-coverage" role="alert">{downloadError}</p> : null}
-      <p className="diary-finrez-basis">
-        Киноплёнка передаёт подтверждённый JSON исполнений по ID при наличии сопряжённого Симулятора. Свечи подгружаются локально с Bybit; полный журнал решений Робота может отсутствовать.
-      </p>
     </div>
   );
 }
@@ -1363,12 +1508,10 @@ function formatFinrezPnl(value: string): string {
   if (amount === 0) return "0 USDT";
   const sign = amount > 0 ? "+" : "-";
   const magnitude = Math.abs(amount);
-  const digits = magnitude < 0.01 ? 6 : 4;
-  if (magnitude < 10 ** -digits) {
-    return `${sign}<${new Intl.NumberFormat("ru-RU", { minimumFractionDigits: digits }).format(10 ** -digits)} USDT`;
-  }
+  // Never display a tiny nonzero loss/profit as zero after cent rounding.
+  if (magnitude < 0.005) return `${sign}<0,01 USDT`;
   return `${sign}${new Intl.NumberFormat("ru-RU", {
-    minimumFractionDigits: 2, maximumFractionDigits: digits,
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
   }).format(magnitude)} USDT`;
 }
 
@@ -1424,78 +1567,103 @@ function sumVerifiedPnl(values: string[]): string | null {
   return (total < 0n ? "-" : "") + integer + (fraction ? "." + fraction : "");
 }
 
+
+/** Sort financial totals without floating-point rounding or locale heuristics. */
+function compareExactPnlDescending(left: string | null, right: string | null): number {
+  if (left === null || right === null) return left === right ? 0 : left === null ? 1 : -1;
+  const parse = (value: string) => {
+    const [whole, fraction = ""] = value.split(".");
+    return { units: BigInt(whole + fraction), scale: fraction.length };
+  };
+  const a = parse(left), b = parse(right);
+  const scale = Math.max(a.scale, b.scale);
+  const x = a.units * (10n ** BigInt(scale - a.scale));
+  const y = b.units * (10n ** BigInt(scale - b.scale));
+  return x === y ? 0 : x > y ? -1 : 1;
+}
+
 function PatternsView({ report, symbolFilter, onSelectPattern }: {
-  report: FinrezResponse; symbolFilter: string; onSelectPattern: (pattern: string) => void;
+  report: FinrezResponse; symbolFilter: string;
+  onSelectPattern: (pattern: string, result: FinrezPnlFilter) => void;
 }) {
   const tickerQuery = symbolFilter.trim().toUpperCase();
+  const [resultFilter, setResultFilter] = useState<FinrezPnlFilter>("ALL");
   const episodes = (report.closed_episodes ?? []).filter((deal) => deal.symbol.includes(tickerQuery));
   const groups = new Map<string, {
-    pattern: string; cohort: ClosedEpisodeLocator["cohort"]; deals: ClosedEpisodeLocator[];
-    d2Count: number; wedgeCount: number;
+    pattern: string; filterKey: string; cohort: ClosedEpisodeLocator["cohort"]; deals: ClosedEpisodeLocator[];
+    d2Count: number; wedgeCount: number; robotEntryCount: number;
   }>();
   let provenCount = 0;
   for (const deal of episodes) {
     const pattern = verifiedIndexedPattern(deal, report);
     if (!pattern) continue;
     provenCount += 1;
-    const key = JSON.stringify([pattern.pattern, deal.cohort]);
+    const filterKey = episodePatternKey(pattern);
+    const key = JSON.stringify([filterKey, deal.cohort]);
     const group = groups.get(key);
     if (group) {
       group.deals.push(deal);
       if (pattern.source === "D2") group.d2Count += 1;
-      else group.wedgeCount += 1;
+      else if (pattern.source === "WEDGE") group.wedgeCount += 1;
+      else group.robotEntryCount += 1;
     } else groups.set(key, {
-      pattern: pattern.pattern, cohort: deal.cohort, deals: [deal],
+      pattern: episodePatternLabel(pattern), filterKey, cohort: deal.cohort, deals: [deal],
       d2Count: pattern.source === "D2" ? 1 : 0,
       wedgeCount: pattern.source === "WEDGE" ? 1 : 0,
+      robotEntryCount: pattern.source === "ROBOT_ENTRY" ? 1 : 0,
     });
   }
-  const rows = [...groups.values()].sort((a, b) =>
-    a.pattern.localeCompare(b.pattern, "ru") || a.cohort.localeCompare(b.cohort));
+  const ranked = [...groups.values()].map((group) => ({
+    ...group,
+    pnl: sumVerifiedPnl(group.deals.map((deal) => deal.pnl_usdt)),
+  })).sort((a, b) => compareExactPnlDescending(a.pnl, b.pnl)
+    || a.pattern.localeCompare(b.pattern, "ru") || a.cohort.localeCompare(b.cohort));
+  const wins = ranked.filter((row) => row.pnl !== null && verifiedPnlSign(row.pnl) > 0).length;
+  const losses = ranked.filter((row) => row.pnl !== null && verifiedPnlSign(row.pnl) < 0).length;
+  const breakeven = ranked.filter((row) => row.pnl !== null && verifiedPnlSign(row.pnl) === 0).length;
+  const rows = ranked.filter((row) => row.pnl !== null && (
+    resultFilter === "ALL" || (resultFilter === "PROFIT"
+      ? verifiedPnlSign(row.pnl) > 0 : verifiedPnlSign(row.pnl) < 0)
+  )).sort((a, b) => resultFilter === "LOSS"
+    ? compareExactPnlDescending(b.pnl, a.pnl) : 0);
+  // All: most profitable first. Red: worst proven net PnL first.
   return (
     <section className="diary-finrez" aria-label="Паттерны по подтверждённым сделкам">
-      <p className="diary-finrez-basis">
-        Только точные D2-связи и доказанные Wedge-сигналы Robot. Wedge-lineage не заменяет D2 и не подтверждает журнал решений или исходную геометрию.
-        Категории управления не объединяются; суммы ниже — только по подтверждённым эпизодам.
-      </p>
-      <p className="diary-finrez-coverage" role="status">
-        Паттерн подтверждён для {provenCount} из {episodes.length} закрытых сделок по выбранному тикеру и периоду.
-        Остальные сделки не считаются нулевыми или убыточными.
+      <OutcomeSplitBar kind="patterns" wins={wins} losses={losses} breakeven={breakeven}
+        filter={resultFilter} onFilter={setResultFilter} />
+      <CompactCoverage label={`Подтверждено: ${provenCount} из ${episodes.length} сделок`}>
+        Здесь показаны только сделки с достоверно подтверждённым паттерном.
+        Остальные сделки не считаются убыточными или нулевыми.
         {report.attribution_coverage.status === "PARTIAL"
-          ? " Сам финансовый отчёт также имеет неполное покрытие атрибуции."
+          ? " Не все сделки включены в финансовый отчёт: происхождение части исполнений не подтверждено."
           : ""}
-      </p>
+      </CompactCoverage>
       {rows.length === 0 ? <p className="diary-state">
-        Нет сделок с подтверждённым паттерном за выбранный период
+        {ranked.length === 0 ? "Нет сделок с подтверждённым паттерном за выбранный период"
+          : "Нет паттернов с выбранным финансовым результатом"}
       </p> : (
         <>
-          <p className="diary-finrez-basis">
-            Кнопка списка открывает все подтверждённые сделки с паттерном, включая другие категории управления.
-          </p>
           <div className="diary-finrez-list">
             {rows.map((row) => {
-              const pnl = sumVerifiedPnl(row.deals.map((deal) => deal.pnl_usdt));
-              const numeric = pnl === null ? NaN : Number(pnl);
-              const wins = row.deals.filter((deal) => Number(deal.pnl_usdt) > 0).length;
-              const losses = row.deals.filter((deal) => Number(deal.pnl_usdt) < 0).length;
-              return <div className="diary-finrez-row" key={JSON.stringify([row.pattern, row.cohort])}>
-                <div className="diary-pattern-label">
+              const wins = row.deals.filter((deal) => verifiedPnlSign(deal.pnl_usdt) > 0).length;
+              const losses = row.deals.filter((deal) => verifiedPnlSign(deal.pnl_usdt) < 0).length;
+              const sign = row.pnl === null ? 0 : verifiedPnlSign(row.pnl);
+              return <button type="button"
+                className="diary-finrez-row diary-finrez-row-action diary-pattern-card"
+                key={JSON.stringify([row.filterKey, row.cohort])}
+                aria-label={`Показать все сделки по паттерну ${row.pattern}`}
+                title="Перейти к сделкам с подтверждённым паттерном"
+                onClick={() => onSelectPattern(row.filterKey, resultFilter)}>
+                <span className="diary-pattern-label">
                   <strong title={row.pattern}>{row.pattern}</strong>
-                  <small>{dealLabels[row.cohort]} · сделок: {row.deals.length} · прибыльных: {wins} · убыточных: {losses} · D2: {row.d2Count} · Wedge: {row.wedgeCount}</small>
-                </div>
-                <span title={pnl === null ? "Точная сумма недоступна" : pnl + " USDT"}
-                  className={numeric > 0 ? "profit" : numeric < 0 ? "loss" : ""}>
-                  {pnl === null ? "—" : formatFinrezPnl(pnl)}
+                  <small>{dealLabels[row.cohort]} · сделок: {row.deals.length} · прибыльных: {wins} · убыточных: {losses} · D2: {row.d2Count} · Wedge: {row.wedgeCount} · Robot ID: {row.robotEntryCount}</small>
                 </span>
-                <button type="button" className="diary-finrez-list-button"
-                  aria-label={`Показать все сделки по паттерну ${row.pattern}`}
-                  title="Перейти к сделкам с подтверждённым паттерном"
-                  onClick={() => onSelectPattern(row.pattern)}>
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" />
-                  </svg>
-                </button>
-              </div>;
+                <span title={row.pnl === null ? "Точная сумма недоступна" : row.pnl + " USDT"}
+                  className={sign > 0 ? "profit" : sign < 0 ? "loss" : ""}>
+                  {row.pnl === null ? "—" : formatFinrezPnl(row.pnl)}
+                </span>
+                <span className="diary-pattern-drilldown" aria-hidden="true">›</span>
+              </button>;
             })}
           </div>
         </>
@@ -1504,36 +1672,137 @@ function PatternsView({ report, symbolFilter, onSelectPattern }: {
   );
 }
 
+
+type FinrezMoneyTotals = { profit: string; loss: string; net: string };
+
+/** Split individual closed episode net PnL, never the netted ticker ranks.
+ * Exact Robot/Manual cohort sums must reconcile with the existing ticker API.
+ * Assisted and joint episodes are excluded, not counted in either scope.
+ */
+function verifiedFinrezMoneyTotals(report: FinrezResponse): FinrezMoneyTotals | null {
+  if (!validClosedEpisodes(report)) return null;
+  const episodes = (report.closed_episodes ?? []).filter((deal) => deal.cohort === report.owner);
+  if (report.attribution_coverage.status === "PARTIAL" && episodes.length === 0) return null;
+  const net = sumVerifiedPnl(episodes.map((deal) => deal.pnl_usdt));
+  const tickerNet = sumVerifiedPnl(report.tickers.map((ticker) => ticker.pnl_usdt));
+  if (net === null || tickerNet === null || net !== tickerNet) return null;
+  // A matching grand total alone can conceal swapped or offsetting ticker PnL.
+  // Reconcile each proved episode group to its own immutable API ticker row.
+  const pnlBySymbol = new Map<string, string[]>();
+  for (const deal of episodes) {
+    const values = pnlBySymbol.get(deal.symbol) ?? [];
+    values.push(deal.pnl_usdt);
+    pnlBySymbol.set(deal.symbol, values);
+  }
+  if (pnlBySymbol.size !== report.tickers.length
+    || report.tickers.some((ticker) => {
+      const values = pnlBySymbol.get(ticker.symbol);
+      return values === undefined || sumVerifiedPnl(values) !== sumVerifiedPnl([ticker.pnl_usdt]);
+    })) return null;
+  const profit = sumVerifiedPnl(episodes.filter((deal) => verifiedPnlSign(deal.pnl_usdt) > 0)
+    .map((deal) => deal.pnl_usdt));
+  const loss = sumVerifiedPnl(episodes.filter((deal) => verifiedPnlSign(deal.pnl_usdt) < 0)
+    .map((deal) => deal.pnl_usdt.slice(1)));
+  return profit === null || loss === null ? null : { profit, loss, net };
+}
+
+function FinrezMoneyBar({ report, filter, onFilter }: {
+  report: FinrezResponse; filter: FinrezPnlFilter;
+  onFilter: (next: FinrezPnlFilter) => void;
+}) {
+  const totals = verifiedFinrezMoneyTotals(report);
+  if (totals === null) return <CompactCoverage label="Финансовая полоса недоступна">
+    {report.tickers.length === 0
+      ? "Нет подтверждённого результата за этот период."
+      : "Суммы сделок и тикеров не удалось сверить."}
+    {" "}Это не нулевой результат.
+  </CompactCoverage>;
+  const gross = Number(totals.profit) + Number(totals.loss);
+  const profitPct = gross > 0 ? Number(totals.profit) / gross * 100 : 0;
+  const lossPct = gross > 0 ? 100 - profitPct : 0;
+  const toggle = (next: FinrezPnlFilter) => onFilter(filter === next ? "ALL" : next);
+  const lossSigned = totals.loss === "0" ? "0" : "-" + totals.loss;
+  return (
+    <div className="diary-outcome-distribution diary-finrez-money" role="group"
+      aria-label="Финрез: прибыль и убыток в USDT">
+      <div className="diary-outcome-track">
+        <button type="button" className="diary-outcome-segment profit"
+          aria-label="Прибыль за период" aria-pressed={filter === "PROFIT"}
+          disabled={totals.profit === "0" && filter !== "PROFIT"}
+          title={`Прибыль за период: ${totals.profit} USDT · ${profitPct.toFixed(1)}%`}
+          onClick={() => toggle("PROFIT")} style={{ width: `${profitPct}%` }} />
+        <button type="button" className="diary-outcome-segment loss"
+          aria-label="Убыток за период" aria-pressed={filter === "LOSS"}
+          disabled={totals.loss === "0" && filter !== "LOSS"}
+          title={`Убыток за период: ${lossSigned} USDT · ${lossPct.toFixed(1)}%`}
+          onClick={() => toggle("LOSS")} style={{ width: `${lossPct}%` }} />
+      </div>
+      <div className="diary-outcome-footer">
+        <button type="button" className="diary-outcome-count profit"
+          aria-label="Показать прибыльные тикеры" aria-pressed={filter === "PROFIT"}
+          disabled={totals.profit === "0" && filter !== "PROFIT"}
+          onClick={() => toggle("PROFIT")}>
+          Прибыль: {formatFinrezPnl(totals.profit)}
+        </button>
+        <button type="button" className="diary-outcome-total"
+          aria-label="Показать все тикеры" aria-pressed={filter === "ALL"}
+          onClick={() => onFilter("ALL")}>
+          {report.attribution_coverage.status === "PARTIAL" ? "Частичный итог" : "Итог"}
+          <strong className={verifiedPnlSign(totals.net) > 0 ? "profit"
+            : verifiedPnlSign(totals.net) < 0 ? "loss" : ""}>
+            {formatFinrezPnl(totals.net)}
+          </strong>
+        </button>
+        <button type="button" className="diary-outcome-count loss"
+          aria-label="Показать убыточные тикеры" aria-pressed={filter === "LOSS"}
+          disabled={totals.loss === "0" && filter !== "LOSS"}
+          onClick={() => toggle("LOSS")}>
+          Убыток: {formatFinrezPnl(lossSigned)}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function FinrezView({ report, symbolFilter, onSelectTicker }: {
   report: FinrezResponse; symbolFilter: string; onSelectTicker: (symbol: string) => void;
 }) {
   const tickerQuery = symbolFilter.trim().toUpperCase();
+  const [resultFilter, setResultFilter] = useState<FinrezPnlFilter>("ALL");
   const matchesTicker = (ticker: FinrezTicker) => ticker.symbol.includes(tickerQuery);
+  const visibleTickers = report.tickers.filter((ticker) => matchesTicker(ticker)
+    && (resultFilter === "ALL" || (resultFilter === "PROFIT"
+      ? verifiedPnlSign(ticker.pnl_usdt) > 0 : verifiedPnlSign(ticker.pnl_usdt) < 0)));
   return (
     <div className="diary-finrez" aria-label="Финансовый результат по тикерам">
+      <FinrezMoneyBar report={report} filter={resultFilter} onFilter={setResultFilter} />
       <p className="diary-finrez-basis">
-        {report.owner === "ROBOT" ? "Только полностью роботизированные сделки" : "Только ручные сделки"}
-        {" · "}Реализованный PnL (цена − комиссии исполнений) · USDT
+        {report.owner === "ROBOT" ? "Сделки робота" : "Ручные сделки"}
       </p>
       {report.attribution_coverage.status === "PARTIAL" ? (
-        <p className="diary-finrez-coverage" role="status">
-          История неполная: исключено {report.attribution_coverage.excluded_unattributed_episode_count} закрытых
-          { " " }эпизодов ({report.attribution_coverage.excluded_unattributed_execution_count} исполнений
-          { " " }без подтверждённого происхождения). Показанный PnL — только по достоверно
-          атрибутированным сделкам, не полный результат за период.
-        </p>
+        <CompactCoverage label="Не все сделки учтены">
+          Исключено сделок: {report.attribution_coverage.excluded_unattributed_episode_count}
+          {" "}({report.attribution_coverage.excluded_unattributed_execution_count} исполнений).
+          {" "}Не подтверждено, кто ими управлял. Показанный PnL — только по проверенным сделкам.
+        </CompactCoverage>
       ) : null}
-      {report.tickers.filter(matchesTicker).length === 0 ? (
+      {visibleTickers.length === 0 ? (
         <p className="diary-state">
           {report.tickers.length > 0
-            ? "По заданному тикеру результатов нет"
+            ? resultFilter !== "ALL"
+              ? "Нет тикеров с выбранным результатом"
+              : "По заданному тикеру результатов нет"
             : report.attribution_coverage.status === "PARTIAL"
               ? "Нет достоверно атрибутированных закрытых сделок этого типа за выбранный период"
-              : "Нет закрытых сделок этого типа за выбранный период"}
+              : report.period === "DAY"
+                ? report.owner === "ROBOT"
+                  ? "Сегодня с 00:00 МСК нет подтверждённых закрытых сделок Робота"
+                  : "Сегодня с 00:00 МСК нет подтверждённых закрытых ручных сделок"
+                : "Нет закрытых сделок этого типа за выбранный период"}
         </p>
       ) : (
         <div className="diary-finrez-list">
-          {report.tickers.filter(matchesTicker).map((ticker) => (
+          {visibleTickers.map((ticker) => (
             <FinrezTickerRow key={ticker.symbol} ticker={ticker} onSelectTicker={onSelectTicker} />
           ))}
         </div>
@@ -1593,6 +1862,13 @@ export function DiaryOverlay({
   const [statistics, setStatistics] = useState<DiaryStatistics | null>(null);
   const [finrez, setFinrez] = useState<FinrezResponse | null>(null);
   const [finrezPeriod, setFinrezPeriod] = useState<FinrezPeriod>("DAY");
+  const [finrezRange, setFinrezRange] = useState<FinrezDateRange | null>(null);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [dateDraft, setDateDraft] = useState<FinrezDateRange>({ from: "", to: "" });
+  const today = moscowToday();
+  const validDateDraft = /^\d{4}-\d{2}-\d{2}$/.test(dateDraft.from)
+    && /^\d{4}-\d{2}-\d{2}$/.test(dateDraft.to)
+    && dateDraft.from >= "1970-01-02" && dateDraft.to >= dateDraft.from && dateDraft.to <= today;
   const [finrezSymbolFilter, setFinrezSymbolFilter] = useState("");
   const [finrezPatternFilter, setFinrezPatternFilter] = useState("");
   const [finrezPnlFilter, setFinrezPnlFilter] = useState<FinrezPnlFilter>("ALL");
@@ -1622,6 +1898,7 @@ export function DiaryOverlay({
         if (!statisticsScope) throw new Error("finrez scope required");
         const response = await fetch(marketApiRoutes.diaryTickerFinrez(
           statisticsScope.accountId, statisticsScope.owner, finrezPeriod,
+          finrezPeriod === "CUSTOM" ? finrezRange ?? undefined : undefined,
         ));
         if (!response.ok) throw new Error("finrez report unavailable");
         const result = (await response.json()) as FinrezResponse;
@@ -1634,6 +1911,12 @@ export function DiaryOverlay({
           || !Number.isSafeInteger(result.source_revision) || result.source_revision < 1
           || !Number.isSafeInteger(result.period_start_ms) || result.period_start_ms < 0
           || !Number.isSafeInteger(result.as_of_ms) || result.as_of_ms < result.period_start_ms
+          || (finrezPeriod === "CUSTOM" && (!finrezRange
+            || result.date_from !== finrezRange.from || result.date_to !== finrezRange.to
+            || !Number.isSafeInteger(result.period_end_ms)
+            || result.period_end_ms! < result.period_start_ms
+            || result.period_end_ms! > result.as_of_ms || !validClosedEpisodes(result)))
+          || (finrezPeriod !== "CUSTOM" && result.period_end_ms !== undefined)
           || !result.attribution_coverage
           || !["COMPLETE", "PARTIAL"].includes(result.attribution_coverage.status)
           || !Number.isSafeInteger(result.attribution_coverage.excluded_unattributed_episode_count)
@@ -1738,7 +2021,7 @@ export function DiaryOverlay({
     } finally {
       if (current()) setLoading(false);
     }
-  }, [section, statisticsScope?.accountId, statisticsScope?.owner, finrezPeriod]);
+  }, [section, statisticsScope?.accountId, statisticsScope?.owner, finrezPeriod, finrezRange]);
 
   useEffect(() => {
     setStatistics(null);
@@ -1766,12 +2049,12 @@ export function DiaryOverlay({
   const visibleSetups = useMemo(() => setups.filter((setup) => setupFilter === "ALL" || setup.needs_attention), [setupFilter, setups]);
   const selectedTrade = useMemo(() => trades.find((trade) => trade.trade_episode_id === selectedTradeId) ?? null, [selectedTradeId, trades]);
   const finrezPatternOptions = useMemo(() => {
-    const patterns = new Set<string>();
+    const patterns = new Map<string, string>();
     for (const deal of finrez?.closed_episodes ?? []) {
-      const pattern = finrez ? verifiedIndexedPattern(deal, finrez)?.pattern : undefined;
-      if (pattern) patterns.add(pattern);
+      const pattern = finrez ? verifiedIndexedPattern(deal, finrez) : null;
+      if (pattern) patterns.set(episodePatternKey(pattern), episodePatternLabel(pattern));
     }
-    return [...patterns].sort((left, right) => left.localeCompare(right, "ru-RU"));
+    return [...patterns].sort((left, right) => left[1].localeCompare(right[1], "ru-RU"));
   }, [finrez]);
 
   return (
@@ -1803,10 +2086,39 @@ export function DiaryOverlay({
                 ["MONTH", "Месяц"], ["YEAR", "Год"], ["ALL", "Всё время"],
               ] as const).map(([period, label]) => (
                 <button key={period} aria-pressed={finrezPeriod === period} type="button"
-                  onClick={() => setFinrezPeriod(period)}>{label}</button>
+                  onClick={() => { setCalendarOpen(false); setFinrezPeriod(period); }}>{label}</button>
               ))}
+              <button type="button" className="diary-calendar-button" aria-label="Выбрать период"
+                title={finrezPeriod === "CUSTOM" && finrezRange
+                  ? `${finrezRange.from} — ${finrezRange.to} (МСК)` : "Выбрать даты"}
+                aria-pressed={finrezPeriod === "CUSTOM"} aria-expanded={calendarOpen}
+                onClick={() => {
+                  if (!calendarOpen) setDateDraft(finrezRange ?? { from: today, to: today });
+                  setCalendarOpen(value => !value);
+                }}>
+                <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7">
+                  <rect x="3" y="5" width="18" height="16" rx="2"/>
+                  <path d="M7 3v4m10-4v4M3 10h18m-13 4h2m4 0h2m-8 3h2"/>
+                </svg>
+              </button>
             </nav>
           ) : null}
+          {calendarOpen && (section === "FINREZ" || section === "PATTERNS" || section === "DEALS") && (
+            <div className="diary-calendar-range" role="group" aria-label="Диапазон дат (МСК)">
+              <label>От<input type="date" aria-label="Дата от" value={dateDraft.from}
+                min="1970-01-02" max={dateDraft.to || today}
+                onChange={event => setDateDraft(prior => ({ ...prior, from: event.target.value }))}/></label>
+              <label>До<input type="date" aria-label="Дата до" value={dateDraft.to}
+                min={dateDraft.from || "1970-01-02"} max={today}
+                onChange={event => setDateDraft(prior => ({ ...prior, to: event.target.value }))}/></label>
+              <button type="button" disabled={!validDateDraft} onClick={() => {
+                if (!validDateDraft) return;
+                setFinrezRange({ ...dateDraft });
+                setFinrezPeriod("CUSTOM");
+                setCalendarOpen(false);
+              }}>Применить</button>
+            </div>
+          )}
           <nav className="diary-primary-nav" aria-label="Разделы статистики">
             <button aria-current={section === "FINREZ" || section === "STATISTICS" ? "page" : undefined} onClick={() => { setSelectedTradeId(null); setSection("FINREZ"); }} type="button">Финрез</button>
             <button aria-current={section === "PATTERNS" || section === "SETUPS" ? "page" : undefined} onClick={() => { setSelectedTradeId(null); setSection("PATTERNS"); }} type="button">Паттерны</button>
@@ -1822,24 +2134,12 @@ export function DiaryOverlay({
                   <select aria-label="Выбор паттерна" value={finrezPatternFilter}
                     onChange={(event) => setFinrezPatternFilter(event.target.value)}>
                     <option value="">Все паттерны</option>
-                    {finrezPatternOptions.map((pattern) => (
-                      <option key={pattern} value={pattern}>{pattern}</option>
+                    {finrezPatternOptions.map(([key, label]) => (
+                      <option key={key} value={key}>{label}</option>
                     ))}
                     <option value={NO_VERIFIED_PATTERN_FILTER}>Без подтверждённого паттерна</option>
                   </select>
-                  <div className="diary-deal-filter-group" role="group" aria-label="Фильтр результата">
-                    <button className="diary-deal-filter-button profit" aria-pressed={finrezPnlFilter === "PROFIT"}
-                      title="Только сделки с положительным реализованным PnL"
-                      type="button" onClick={() => setFinrezPnlFilter((prior) => prior === "PROFIT" ? "ALL" : "PROFIT")}>
-                      Прибыльные
-                    </button>
-                    <button className="diary-deal-filter-button loss" aria-pressed={finrezPnlFilter === "LOSS"}
-                      title="Только сделки с отрицательным реализованным PnL, начиная с наибольшего убытка"
-                      type="button" onClick={() => setFinrezPnlFilter((prior) => prior === "LOSS" ? "ALL" : "LOSS")}>
-                      Убыточные
-                    </button>
-                  </div>
-                  <div className="diary-deal-filter-group" role="group" aria-label="Фильтр направления">
+                  <div className="diary-deal-filter-group diary-deal-side-filters" role="group" aria-label="Фильтр направления">
                     <button className="diary-deal-filter-button long" aria-pressed={finrezSideFilter === "LONG"}
                       type="button" onClick={() => setFinrezSideFilter((prior) => prior === "LONG" ? "ALL" : "LONG")}>
                       LONG
@@ -1886,9 +2186,9 @@ export function DiaryOverlay({
             }} /> : null}
           {!loading && !loadError && !selectedTrade && section === "PATTERNS" && finrez ? (
             <PatternsView report={finrez} symbolFilter={finrezSymbolFilter}
-              onSelectPattern={(pattern) => {
+              onSelectPattern={(pattern, result) => {
                 setFinrezPatternFilter(pattern);
-                setFinrezPnlFilter("ALL");
+                setFinrezPnlFilter(result);
                 setFinrezSideFilter("ALL");
                 setSection("DEALS");
               }} />
@@ -1897,6 +2197,7 @@ export function DiaryOverlay({
             <ClosedDealsView key={`${finrez.account_id}:${finrez.owner}:${finrez.period}:${finrez.source_revision}:${finrezSymbolFilter}:${finrezPatternFilter}`}
               report={finrez} symbolFilter={finrezSymbolFilter} patternFilter={finrezPatternFilter}
               pnlFilter={finrezPnlFilter} sideFilter={finrezSideFilter}
+              onPnlFilterChange={setFinrezPnlFilter}
               onClearSymbolFilter={() => setFinrezSymbolFilter("")} />
           ) : null}
           {!loading && !loadError && selectedTrade ? <TradeDetailsView trade={selectedTrade} onBack={() => { setRequestedTradeMissing(false); setSelectedTradeId(null); }} /> : null}

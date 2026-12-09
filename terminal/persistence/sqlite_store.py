@@ -61,6 +61,7 @@ from .schema import (
     SCHEMA_V24_MIGRATION_STATEMENTS,
     SCHEMA_V25_MIGRATION_STATEMENTS,
     SCHEMA_V26_MIGRATION_STATEMENTS,
+    SCHEMA_V27_MIGRATION_STATEMENTS,
     SCHEMA_VERSION,
 )
 
@@ -167,6 +168,8 @@ class ImmutableExecutionConflict(PersistenceError):
 class ExecutionApplyResult(str, Enum):
     APPLIED = "applied"
     DUPLICATE = "duplicate"
+    PAPER_EXPOSURE_CAP = "paper_exposure_cap"
+    PAPER_EXPOSURE_UNAVAILABLE = "paper_exposure_unavailable"
 
 
 ROBOT_MODES = {"ROBOT_STOPPED", "ROBOT_RUNNING"}
@@ -197,7 +200,7 @@ ROBOT_CANDIDATE_TRANSITIONS = {
 }
 ROBOT_EXIT_REASONS = {
     "STOP", "TAKE", "MANUAL", "TAKEOVER",
-    "EMERGENCY_CLOSE", "EMERGENCY_PROTECTION_FAILURE",
+    "EMERGENCY_CLOSE", "EMERGENCY_PROTECTION_FAILURE", "CATAPULT_FULL",
 }
 PAPER_PROTECTION_WINNING_LEGS = {"STOP", "TAKE", "EMERGENCY_CLOSE"}
 PAPER_PROTECTION_OBLIGATION_TRANSITIONS = {
@@ -1189,6 +1192,7 @@ class SQLiteStore:
             cls._initialize_or_validate_schema(connection)
             cls._ensure_robot_candidate_read_indexes(connection)
             cls._ensure_auto_decision_read_indexes(connection)
+            cls._ensure_paper_ledger_read_indexes(connection)
             cls._ensure_robot_entry_orders(connection)
             return cls(
                 connection, database_path, busy_timeout_ms,
@@ -1213,6 +1217,23 @@ class SQLiteStore:
     _ROBOT_CANDIDATE_READ_INDEXES = (
         ("robot_candidates_account_symbol", "robot_candidates(trading_account_id, symbol)"),
         ("robot_candidates_account_status", "robot_candidates(trading_account_id, status)"),
+        # Hot protection path: skip terminal signal history and an ORDER BY sort.
+        ("robot_candidates_active_symbol",
+         "robot_candidates(trading_account_id, symbol, approved_at_ms, candidate_id) "
+         "WHERE status IN ('APPROVED', 'OPEN')"),
+        # Partial index prevents each protected-book event from parsing all
+        # historical candidates on a symbol. Only anomalous recovery markers
+        # enter this tiny index; exact candidate evidence stays in the main row.
+        # The current symbol/account fence also includes Box EXIT-0. The
+        # two-marker legacy partial index cannot serve the full OR predicate.
+        # Use a new index name so existing stores receive the exact predicate
+        # on normal open; older indexes are left untouched.
+        ("robot_candidates_emergency_quarantine_v2",
+         "robot_candidates(trading_account_id, symbol) "
+         "WHERE robot_state_json IS NOT NULL AND ("
+         "json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL "
+         "OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL "
+         "OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL)"),
     )
 
     @staticmethod
@@ -1248,6 +1269,18 @@ class SQLiteStore:
         ("robot_auto_decisions_a6_heads",
          "robot_auto_decisions(trading_account_id, candidate_ref, source_identity, mode, "
          "policy_version, evaluated_at_ms, decision_id, outcome)"),
+        # PAPER_AUTO admission must not scan the full immutable audit for these
+        # two subsets. Match the existing predicates exactly, including invalid
+        # non-null latches, so no admission fact or fail-closed behavior changes.
+        ("robot_auto_decisions_shadow_allow",
+         "robot_auto_decisions(trading_account_id, decision_id) "
+         "WHERE mode='SHADOW' AND outcome='ALLOW'"),
+        ("robot_auto_decisions_daily_latch",
+         "robot_auto_decisions(trading_account_id, "
+         "json_extract(facts_json, '$.daily_loss_gate.business_date_msk'), "
+         "evaluated_at_ms, decision_id) WHERE mode='PAPER_AUTO' "
+         "AND json_type(facts_json, '$.daily_loss_gate')='object' "
+         "AND json_type(facts_json, '$.daily_loss_gate.latched') != 'null'"),
     )
 
     @staticmethod
@@ -1265,6 +1298,42 @@ class SQLiteStore:
         ]
         if not missing:
             return  # steady state: no write transaction on open
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for name, target in missing:
+                connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+    # Admission repeatedly proves pristine targeting against the durable ledgers.
+    # Restrict the existing exact reads by account/symbol or order identity; do
+    # not skip terminal rows or change the execution/ownership proof.
+    _PAPER_LEDGER_READ_INDEXES = (
+        ("paper_limit_orders_account_symbol", "paper_limit_orders(trading_account_id, symbol)"),
+        ("trading_commands_account_symbol", "trading_commands(trading_account_id, symbol)"),
+        ("executions_account_symbol_time",
+         "executions(trading_account_id, symbol, exchange_timestamp_ms)"),
+        ("executions_account_order_proof",
+         "executions(trading_account_id, order_id, symbol, quantity, exchange_timestamp_ms)"),
+    )
+
+    @staticmethod
+    def _ensure_paper_ledger_read_indexes(connection: sqlite3.Connection) -> None:
+        present = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name IN ('paper_limit_orders', 'trading_commands', 'executions')"
+            )
+        }
+        missing = [
+            (name, target)
+            for name, target in SQLiteStore._PAPER_LEDGER_READ_INDEXES
+            if name not in present
+        ]
+        if not missing:
+            return
         connection.execute("BEGIN IMMEDIATE")
         try:
             for name, target in missing:
@@ -1335,6 +1404,10 @@ class SQLiteStore:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if version == SCHEMA_VERSION:
             SQLiteStore._validate_required_tables(connection, version=SCHEMA_VERSION)
+            return
+        if version == 26:
+            SQLiteStore._validate_required_tables(connection, version=26)
+            SQLiteStore._migrate_v26_to_v27(connection)
             return
         if version == 25:
             SQLiteStore._validate_required_tables(connection, version=25)
@@ -1822,7 +1895,35 @@ class SQLiteStore:
         except Exception:
             connection.execute("ROLLBACK")
             raise
-        SQLiteStore._validate_required_tables(connection, version=26)
+        SQLiteStore._migrate_v26_to_v27(connection)
+
+    @staticmethod
+    def _migrate_v26_to_v27(connection: sqlite3.Connection) -> None:
+        # Keep child protection obligations bound to the unchanged trade IDs,
+        # as in the v22 parent-table migration. Only the canonical schema
+        # migration may do this; never repair individual historical rows.
+        connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            # Refuse unexpected schema extensions instead of dropping them.
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE tbl_name='robot_trades' "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            ).fetchone() is not None:
+                raise SchemaError("Robot trade migration has unexpected schema objects")
+            for statement in SCHEMA_V27_MIGRATION_STATEMENTS:
+                connection.execute(statement)
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise SchemaError("Robot trade migration found a foreign key violation")
+            connection.execute("PRAGMA user_version = 27")
+            connection.execute("COMMIT")
+        except Exception:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.execute("PRAGMA foreign_keys = ON")
+        SQLiteStore._validate_required_tables(connection, version=27)
 
     @staticmethod
     def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
@@ -3329,9 +3430,16 @@ class SQLiteStore:
         order_id: OrderId, order_link_id: str, trading_account_id: TradingAccountId,
         symbol: Symbol, side: OrderSide, price: Decimal, quantity: Decimal,
         created_at_ms: int, robot_entry: bool = False,
+        admission_transaction: bool = False,
     ) -> tuple[PaperLimitOrderRecord, bool]:
         self._assert_owner()
-        with self._transaction():
+        if admission_transaction and (
+                not robot_entry or trading_account_id.value != "paper"
+                or not self.in_robot_admission_transaction()
+                or not self._connection.in_transaction):
+            raise PersistenceError("Robot PAPER entry requires active Admission transaction")
+        context = nullcontext() if admission_transaction else self._transaction()
+        with context:
             return self._create_paper_limit(
                 robot_entry=robot_entry,
                 client_action_id=client_action_id,
@@ -3361,7 +3469,11 @@ class SQLiteStore:
         self._assert_owner()
         if not self._box_account_allowed(trading_account_id):
             raise ValueError("Box owned limit requires PAPER or isolated SIMULATION account")
-        with self._transaction():
+        # Reuse the canonical Admission writer when the caller must commit
+        # intent, ownership and the actual order as one atomic operation.
+        context = (nullcontext() if self.in_robot_admission_transaction()
+                   else self._transaction())
+        with context:
             self._reserve_box_order_identity(
                 candidate_id, order_id=order_id, role=role, slot=slot,
             )
@@ -3571,6 +3683,31 @@ class SQLiteStore:
             (order_id, trading_account_id.value),
         ).fetchone()
         return _paper_limit_from_row(row) if row is not None else None
+
+    def get_robot_paper_limit_by_create_action(
+        self, trading_account_id: TradingAccountId, symbol: Symbol,
+        client_action_id: str,
+    ) -> PaperLimitOrderRecord | None:
+        """Read-only correlation for an interrupted Robot LIMIT submit.
+
+        Requires both the durable create-action identity and the native
+        robot_entry_orders ownership marker; a normal/manual LIMIT must never
+        be adopted. This method never retries the action or changes PAPER.
+        """
+        self._assert_owner()
+        if not isinstance(client_action_id, str) or not client_action_id:
+            raise ValueError("Robot create action identity is required")
+        rows = self._connection.execute(
+            """SELECT p.* FROM paper_limit_actions AS a
+               JOIN paper_limit_orders AS p ON p.order_id = a.order_id
+               JOIN robot_entry_orders AS e ON e.order_id = p.order_id
+               WHERE a.client_action_id = ? AND a.operation = 'create'
+                 AND p.trading_account_id = ? AND p.symbol = ?""",
+            (client_action_id, trading_account_id.value, symbol.value),
+        ).fetchall()
+        if len(rows) > 1:
+            raise PersistenceError("Robot create-action matches several PAPER orders")
+        return _paper_limit_from_row(rows[0]) if rows else None
 
     def load_active_robot_entry_orders(
         self, trading_account_id: TradingAccountId, symbol: Symbol | None = None,
@@ -3913,6 +4050,25 @@ class SQLiteStore:
         ).fetchone()
         return _command_from_row(row) if row is not None else None
 
+    def load_commands_for_symbol_since(
+        self, account: TradingAccountId, symbol: Symbol, since_ms: int,
+    ) -> tuple[CommandRecord, ...]:
+        """Exact PAPER command history for a frozen entry-ownership proof.
+
+        Historical terminal commands count too: the absence of unfinished
+        commands alone does not prove no close was dispatched.
+        """
+        self._assert_owner()
+        if account.value != "paper" or type(since_ms) is not int or since_ms < 0:
+            raise ValueError("invalid PAPER command history scope")
+        rows = self._connection.execute(
+            """SELECT * FROM trading_commands
+               WHERE trading_account_id=? AND symbol=? AND created_at_ms>=?
+               ORDER BY created_at_ms, command_id""",
+            (account.value, symbol.value, since_ms),
+        ).fetchall()
+        return tuple(_command_from_row(row) for row in rows)
+
     def load_unfinished_commands(self) -> tuple[CommandRecord, ...]:
         self._assert_owner()
         final_states = (
@@ -3967,6 +4123,7 @@ class SQLiteStore:
         projection: PositionProjectionUpdate,
         *,
         command_id: CommandId | None = None,
+        enforce_paper_open_cap: bool = False,
     ) -> ExecutionApplyResult:
         if execution.dedup_key.trading_account_id != projection.position_key.trading_account_id:
             raise ValueError("execution and projection account differ")
@@ -3985,6 +4142,26 @@ class SQLiteStore:
                 if command_id is not None:
                     self._correlate_command_order(command_id, execution.order_id)
                 return ExecutionApplyResult.DUPLICATE
+
+            if enforce_paper_open_cap:
+                blocked = self._paper_open_exposure_block(projection)
+                if blocked is not None:
+                    # No fill, no projection change. A simulator MARKET
+                    # command's definitive rejection shares this transaction.
+                    if command_id is not None:
+                        command = self.get_command(command_id)
+                        if (command is None
+                                or command.trading_account_id != projection.position_key.trading_account_id
+                                or command.symbol != execution.symbol
+                                or command.side != execution.side
+                                or command.current_state is not CommandState.SUBMITTING
+                                or command.exchange_order_id is not None):
+                            raise PersistenceError("PAPER exposure rejection command identity is unproven")
+                        self._transition_command_in_transaction(
+                            command, CommandState.REJECTED, blocked.value,
+                            max(command.updated_at_ms, execution.exchange_timestamp_ms),
+                        )
+                    return blocked
 
             self._insert_execution(execution)
             self._write_projection(projection)
@@ -4051,6 +4228,10 @@ class SQLiteStore:
                 else "partially_filled"
             )
 
+            blocked = self._paper_open_exposure_block(projection)
+            if blocked is not None:
+                return blocked  # resting order and partial-fill remainder unchanged
+
             self._insert_execution(execution)
             self._write_projection(projection)
             self._clear_protection_after_confirmed_flat(projection)
@@ -4078,6 +4259,72 @@ class SQLiteStore:
             )
 
         return ExecutionApplyResult.APPLIED
+
+    def _paper_open_exposure_block(
+        self, projection: PositionProjectionUpdate,
+    ) -> ExecutionApplyResult | None:
+        """PAPER only: exact post-fill entry notional, inside BEGIN IMMEDIATE.
+
+        No pending/idea reservation is exposure. Do not let an unrelated
+        unknown/over-cap position prevent a proven same-side reduction or
+        full close; a reversal is not a reduction. Authoritative exchange
+        facts and isolated simulation accounts do not use this guard.
+        """
+        key = projection.position_key
+        if key.trading_account_id.value != "paper":
+            return None
+        if not self._connection.in_transaction:
+            raise PersistenceError("PAPER exposure check requires writer transaction")
+        if key.category is not Category.LINEAR or key.position_idx != 0:
+            return ExecutionApplyResult.PAPER_EXPOSURE_UNAVAILABLE
+        current = self.get_position_projection(key)
+        if projection.expected_version != (current.version if current else None):
+            raise ConcurrentUpdate("PAPER exposure projection version changed")
+        if (current is not None and current.side in (PositionSide.LONG, PositionSide.SHORT)
+                and current.quantity.value > 0
+                and (projection.side is PositionSide.FLAT
+                     or (projection.side is current.side
+                         and 0 < projection.quantity.value < current.quantity.value))):
+            return None
+
+        from terminal.application.robot_portfolio import CAP_RO, RO_USDT
+        def notional(item):
+            qty = item.quantity.value
+            amount = item.engaged_notional.value
+            if (not qty.is_finite() or not amount.is_finite()
+                    or qty < 0 or amount < 0):
+                raise ValueError("invalid PAPER exposure")
+            if item.side is PositionSide.FLAT:
+                if qty != 0 or amount != 0:
+                    raise ValueError("inconsistent FLAT exposure")
+                return Decimal(0)
+            if (item.side not in (PositionSide.LONG, PositionSide.SHORT)
+                    or qty <= 0 or item.average_entry is None
+                    or item.average_entry.value <= 0
+                    or item.sync_state not in ("synced", "synchronized")
+                    or amount <= 0 or amount != qty * item.average_entry.value):
+                raise ValueError("unproven PAPER exposure")
+            return amount
+
+        try:
+            # Validate the old row too, even though its exposure is replaced.
+            if current is not None:
+                notional(current)
+            total = notional(projection)
+            for row in self._connection.execute(
+                    "SELECT * FROM position_projections WHERE trading_account_id=?",
+                    (key.trading_account_id.value,)):
+                item = _projection_from_row(row)
+                if item.position_key == key:
+                    continue
+                if (item.position_key.category is not Category.LINEAR
+                        or item.position_key.position_idx != 0):
+                    raise ValueError("unsupported PAPER exposure scope")
+                total += notional(item)
+        except (ValueError, TypeError, ArithmeticError, PersistenceError):
+            return ExecutionApplyResult.PAPER_EXPOSURE_UNAVAILABLE
+        return (ExecutionApplyResult.PAPER_EXPOSURE_CAP
+                if total > Decimal(CAP_RO * RO_USDT) else None)
 
     def _clear_protection_after_confirmed_flat(
         self, projection: PositionProjectionUpdate,
@@ -4814,6 +5061,87 @@ class SQLiteStore:
         rows.sort(key=lambda row: (row["evaluated_at_ms"], row["decision_id"]))
         return tuple(_robot_auto_decision_from_row(row) for row in rows)
 
+    def summarize_recent_robot_auto_decisions(
+        self, trading_account_id: TradingAccountId, *, since_ms: int,
+        until_ms: int, limit: int = 1000,
+        include_reentry_breakdown: bool = False,
+    ) -> dict[str, object]:
+        """Bounded observation, never an admission input or a full audit count.
+
+        Default: read only small audit headers. The optional breakdown extracts
+        one allowlisted reason from sampled PAPER_AUTO WAIT rows, never raw
+        facts_json or complete decision records. The half-open interval is
+        [since_ms, until_ms). When truncated, counts describe only the latest
+        sampled rows; callers must not interpret them as interval totals.
+        """
+        self._assert_owner()
+        if (trading_account_id.value != "paper"
+                or type(since_ms) is not int or type(until_ms) is not int
+                or not 0 <= since_ms < until_ms <= 2**63 - 1
+                or until_ms - since_ms > 86_400_000
+                or type(limit) is not int or not 1 <= limit <= 2000
+                or type(include_reentry_breakdown) is not bool):
+            raise ValueError("invalid bounded PAPER admission observation")
+        # Fixed projections only; never interpolate caller-controlled text.
+        columns = "evaluated_at_ms, mode, outcome, reason_code"
+        if include_reentry_breakdown:
+            columns += """, pattern,
+                CASE WHEN mode='PAPER_AUTO' AND outcome='WAIT'
+                    AND reason_code='REENTRY_THESIS_UNPROVEN'
+                    THEN CASE WHEN json_valid(facts_json)
+                        THEN CASE WHEN json_type(facts_json, '$.reentry_blocker')='text'
+                            THEN json_extract(facts_json, '$.reentry_blocker') END
+                    END END AS reentry_blocker"""
+        rows = self._connection.execute(
+            f"""SELECT {columns}
+               FROM robot_auto_decisions
+               WHERE trading_account_id=? AND evaluated_at_ms>=? AND evaluated_at_ms<?
+               ORDER BY evaluated_at_ms DESC, decision_id DESC LIMIT ?""",
+            (trading_account_id.value, since_ms, until_ms, limit + 1),
+        ).fetchall()
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        counts: dict[tuple[str, str, str], int] = {}
+        for row in rows:
+            key = (row["mode"], row["outcome"], row["reason_code"])
+            counts[key] = counts.get(key, 0) + 1
+        summary = {
+            "since_ms": since_ms, "until_ms": until_ms,
+            "sample_count": len(rows), "truncated": truncated,
+            "oldest_sample_ms": rows[-1]["evaluated_at_ms"] if rows else None,
+            "latest_sample_ms": rows[0]["evaluated_at_ms"] if rows else None,
+            "counts": [
+                {"mode": mode, "outcome": outcome, "reason_code": reason, "count": count}
+                for (mode, outcome, reason), count in sorted(counts.items())
+            ],
+        }
+        if include_reentry_breakdown:
+            # Closed output vocabulary: legacy, malformed and unrecognized
+            # detail is UNKNOWN, never an inferred cause or raw error text.
+            known = {
+                "CAMPAIGN_ORIGIN_MISSING", "CONFIRMATION_NOT_POST_CLOSE",
+                "LAST_ATTEMPT_TRADE_UNPROVEN", "LAST_TRADE_UNCLOSED",
+                "STOP_EXECUTION_UNPROVEN", "FROZEN_LINEAGE_UNPROVEN",
+                "CAMPAIGN_ATTEMPTS_EXHAUSTED", "PRIOR_EXIT_NOT_ELIGIBLE",
+                "PRIOR_TRADE_UNRESOLVED", "UNLINKED_TRADE_AFTER_CAMPAIGN",
+                "UNLINKED_PRIOR_TRADE", "SOURCE_UNVERIFIED",
+                "CANDIDATE_PROOF_UNAVAILABLE", "UNCLASSIFIED",
+            }
+            breakdown: dict[tuple[str, str], int] = {}
+            for row in rows:
+                if (row["mode"], row["outcome"], row["reason_code"]) != (
+                    "PAPER_AUTO", "WAIT", "REENTRY_THESIS_UNPROVEN",
+                ):
+                    continue
+                detail = row["reentry_blocker"]
+                key = (row["pattern"], detail if detail in known else "UNKNOWN")
+                breakdown[key] = breakdown.get(key, 0) + 1
+            summary["reentry_breakdown"] = [
+                {"pattern": pattern, "blocker": blocker, "count": count}
+                for (pattern, blocker), count in sorted(breakdown.items())
+            ]
+        return summary
+
     def count_robot_auto_decisions(self, trading_account_id: TradingAccountId) -> int:
         self._assert_owner()
         return int(self._connection.execute(
@@ -4905,7 +5233,11 @@ class SQLiteStore:
             journal_hash, legacy_flat_row_is_provably_clean,
         )
 
-        with self._transaction():
+        # Reuse the canonical Admission writer when the caller must commit
+        # intent, ownership and the actual order as one atomic operation.
+        context = (nullcontext() if self.in_robot_admission_transaction()
+                   else self._transaction())
+        with context:
             candidate = self._box_ownership_candidate(candidate_id)
             if self._connection.execute(
                 "SELECT 1 FROM box_attempt_ownership WHERE candidate_id=?", (candidate_id,),
@@ -5119,7 +5451,12 @@ class SQLiteStore:
 
     def prove_box_owned_position(self, candidate_id: str):
         """Read one consistent journal/ownership/position view; no runtime action."""
-        with self._transaction():
+        self._assert_owner()
+        if self._connection.in_transaction:
+            # Admission already owns its snapshot. A nested BEGIN IMMEDIATE
+            # would fail and poison portfolio attestation for unrelated ideas.
+            return self._prove_box_owned_position(candidate_id)
+        with self.read_snapshot():
             return self._prove_box_owned_position(candidate_id)
 
     def _box_latched_stop_shadow_owner(
@@ -5214,7 +5551,7 @@ class SQLiteStore:
         successor = self._box_latched_stop_shadow_owner(source_candidate_id)
         return bool(successor and successor["order_id"] == order_id.value)
 
-    def _prove_box_owned_position(self, candidate_id: str):
+    def _prove_box_owned_position(self, candidate_id: str, *, terminal_exit_at_ms=None):
         from terminal.paper.box_ownership import BoxOwnershipError, prove_box_exposure
 
         candidate = self._box_ownership_candidate(candidate_id)
@@ -5240,6 +5577,7 @@ class SQLiteStore:
             candidate, baseline, ownership,
             self.load_executions_for_symbol(candidate.trading_account_id, candidate.symbol),
             self.get_position_projection(key),
+            terminal_exit_at_ms=terminal_exit_at_ms,
         )
 
     def save_box_plan_only(
@@ -5418,6 +5756,463 @@ class SQLiteStore:
         if runtime is None or runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY":
             raise PersistenceError("Robot is not READY for a reentry reservation")
 
+    def _prove_cancelled_initial_reservation_orders(
+        self, candidate: RobotCandidateRecord, reserved_at_ms: int,
+    ) -> tuple[set[str], str | None, int] | None:
+        """Prove retired zero-filled Robot LIMIT ownership and cancellation.
+
+        The caller also proves the full symbol inventory, revision accounting
+        and absence of exposure/history inside the same Admission writer.
+        """
+        state = candidate.robot_state
+        if candidate.status != "INVALIDATED" or not isinstance(state, dict):
+            return None
+        execution = state.get("execution")
+        if not isinstance(execution, dict):
+            return None
+        account, symbol = candidate.trading_account_id, candidate.symbol
+        pattern, phase = candidate.signal_snapshot.get("pattern"), state.get("phase")
+        reason = execution.get("stopped_without_entry_reason")
+        source_id = None
+        create_action = None
+        try:
+            if pattern in ("Falling Wedge", "Rising Wedge") and phase == "RETEST_DETECTED":
+                if (set(execution) != {
+                        "entry_admission_version", "last_limit_index", "limit_order_id",
+                        "stopped_without_entry_at_ms", "stopped_without_entry_reason"}
+                        or reason not in (
+                            "ENTRY_LIMIT_INACTIVE_BEFORE_FILL",
+                            "ROBOT_STOPPED with unfilled resting entry LIMIT",
+                            "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                            "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)")):
+                    return None
+                retired_at = execution["stopped_without_entry_at_ms"]
+                retest_index = state.get("retest_index")
+                last_index = execution["last_limit_index"]
+                if (type(retired_at) is not int
+                        or not reserved_at_ms <= retired_at <= candidate.updated_at_ms
+                        or type(retest_index) is not int or type(last_index) is not int
+                        or last_index < retest_index):
+                    return None
+                from robot_entry_limit import _stable_client_action_id
+
+                create_action = _stable_client_action_id(
+                    candidate.candidate_id, retest_index).value
+                order_ids = [execution["limit_order_id"]]
+                direction = state.get("direction")
+            elif pattern == "IKIGAI_BOX" and phase == "BOX_ENTRY_READY":
+                if (set(execution) != {
+                        "box_catchup", "box_ownership_ready", "entry_admission_version",
+                        "entry_mode", "limit_order_ids", "market_order_ids", "mirror",
+                        "source_box_candidate_id", "stopped_without_entry_reason"}
+                        or reason != "ROBOT_STOPPED after Box pending entries were cancelled"
+                        or execution["entry_mode"] != "BOX_CATCHUP"
+                        or execution["box_ownership_ready"] is not True
+                        or execution["market_order_ids"] != []):
+                    return None
+                source_id = execution["source_box_candidate_id"]
+                if (not isinstance(source_id, str)
+                        or source_id != candidate.signal_snapshot.get("source_box_candidate_id")):
+                    return None
+                source = self._box_ownership_candidate(source_id)
+                if (source.trading_account_id != account or source.symbol != symbol
+                        or {**source.signal_snapshot, "source_box_candidate_id": source_id}
+                           != candidate.signal_snapshot):
+                    return None
+                plan = execution["box_catchup"]
+                order_ids = execution["limit_order_ids"]
+                if (not isinstance(plan, dict)
+                        or plan.get("market_slots") != [] or plan.get("market_intents") != []
+                        or plan.get("limit_slots") != [1, 2, 3, 4]
+                        or plan.get("limit_order_ids") != order_ids
+                        or not isinstance(order_ids, list) or len(order_ids) != 4
+                        or not all(isinstance(oid, str) and oid for oid in order_ids)):
+                    return None
+                owners = self.load_box_order_ownership(source_id)
+                if (len(owners) != 4 or
+                        {(o.role, o.slot, o.order_id.value) for o in owners}
+                        != {("ENTRY", i, oid) for i, oid in enumerate(order_ids, 1)}):
+                    return None
+                proof = self.prove_box_owned_position(source_id)
+                if (proof.entry_quantity != 0 or proof.exit_quantity != 0
+                        or proof.remaining_quantity != 0 or proof.execution_ids
+                        or proof.position_version != 0):
+                    return None
+                retired_at = candidate.updated_at_ms
+                direction = source.signal_snapshot["identity"]["direction"]
+            else:
+                return None
+            if (direction not in ("LONG", "SHORT")
+                    or not all(isinstance(oid, str) and oid for oid in order_ids)
+                    or len(set(order_ids)) != len(order_ids)
+                    or type(execution.get("entry_admission_version")) is not int
+                    or execution["entry_admission_version"] <= 0):
+                return None
+            expected_side = OrderSide.BUY if direction == "LONG" else OrderSide.SELL
+            revisions = 0
+            for oid in order_ids:
+                order = self.get_paper_limit(oid, account)
+                if (order is None or order.symbol != symbol
+                        or order.side is not expected_side
+                        or order.status != "cancelled" or order.filled_quantity != 0
+                        or order.quantity <= 0
+                        or not reserved_at_ms <= order.created_at_ms <= order.updated_at_ms
+                           <= retired_at):
+                    return None
+                marker = self._connection.execute(
+                    "SELECT trading_account_id, origin, created_at_ms FROM robot_entry_orders "
+                    "WHERE order_id=?", (oid,),
+                ).fetchone()
+                if (marker is None or marker["trading_account_id"] != account.value
+                        or marker["origin"] not in ("ROBOT", "LEGACY")
+                        or marker["created_at_ms"] != order.created_at_ms):
+                    return None
+                actions = self._connection.execute(
+                    "SELECT client_action_id, operation, created_at_ms FROM paper_limit_actions "
+                    "WHERE order_id=?", (oid,),
+                ).fetchall()
+                creates = [a for a in actions if a["operation"] == "create"]
+                amends = [a for a in actions if a["operation"] == "amend"]
+                if (len(creates) != 1 or len(actions) != 1 + len(amends)
+                        or creates[0]["created_at_ms"] != order.created_at_ms
+                        or (create_action is not None
+                            and creates[0]["client_action_id"] != create_action)
+                        or (source_id is not None and amends)
+                        or any(not order.created_at_ms <= a["created_at_ms"] <= order.updated_at_ms
+                               or not a["client_action_id"].startswith("robot-retest-reprice-")
+                               for a in amends)):
+                    return None
+                # Cancellation stores NULL order_id: correlate the exact
+                # symbol/order fingerprint to the terminal change timestamp.
+                fingerprint = hashlib.sha256(
+                    (symbol.value + "\x1f" + oid).encode("utf-8")).hexdigest()
+                cancels = self._connection.execute(
+                    "SELECT 1 FROM paper_limit_actions WHERE operation='cancel' "
+                    "AND order_id IS NULL AND request_fingerprint=? AND created_at_ms=? LIMIT 2",
+                    (fingerprint, order.updated_at_ms),
+                ).fetchall()
+                if len(cancels) != 1:
+                    return None
+                revisions += 2 + len(amends)
+            return set(order_ids), source_id, revisions
+        except (PersistenceError, KeyError, TypeError, ValueError, ArithmeticError):
+            return None
+
+    def _legacy_unfilled_retirement_receipt(
+        self, candidate: RobotCandidateRecord, reserved_at_ms: int,
+    ) -> bool:
+        """Recognize exact historical pre-entry audit shapes, not order intents.
+
+        Caller owns initial-attempt identity/chronology and the complete
+        symbol inventory under the admission writer. Never use this alone.
+        """
+        state = candidate.robot_state
+        if candidate.status != "INVALIDATED" or not isinstance(state, dict):
+            return False
+        execution = state.get("execution")
+        if not isinstance(execution, dict):
+            return False
+        keys = set(execution)
+        reason = execution.get("stopped_without_entry_reason")
+        pattern, phase = candidate.signal_snapshot.get("pattern"), state.get("phase")
+        stamp = execution.get("stopped_without_entry_at_ms")
+        stamp_ok = (type(stamp) is int and reserved_at_ms <= stamp <= candidate.updated_at_ms)
+        two_fields = {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
+
+        # Admission catch-up marks a replay-discovered retest before any
+        # submission. Frozen recovery preserves that marker when retiring
+        # a proven never-traded Wedge. All symbol-ledger vetoes still apply.
+        if (pattern in ("Falling Wedge", "Rising Wedge")
+                and phase == "RETEST_DETECTED" and stamp_ok
+                and keys == two_fields | {"entry_mode"}
+                and execution["entry_mode"] == "LATE_ADMISSION_MARKET"
+                and reason in (
+                    "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                    "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                )):
+            return True
+
+        # The old L-shape retest monitor also handled standalone MIRROR.
+        # This does not enable that strategy; it only reads terminal history.
+        if (pattern in ("L-shape", "MIRROR") and phase == "RETEST_DETECTED"
+                and keys == two_fields and stamp_ok
+                and reason == "ROBOT_STOPPED before L-shape entry submission"):
+            return True
+
+        # Exact pre-submit RR rejection: the five numeric diagnostics are
+        # not trading intent. Do not accept missing/unknown fields.
+        if (pattern in ("L-shape", "MIRROR", "Double Top", "Double Bottom",
+                        "Falling Wedge", "Rising Wedge")
+                and phase == "RETEST_DETECTED" and stamp_ok
+                and keys == two_fields | {"entry_rr_filter"}
+                and reason == "SKIPPED_POOR_RR"):
+            detail = execution["entry_rr_filter"]
+            if (not isinstance(detail, dict)
+                    or set(detail) != {"entry_price", "stop_price", "take_price", "rr", "min_rr"}
+                    or not all(isinstance(value, str) for value in detail.values())):
+                return False
+            try:
+                values = {key: Decimal(value) for key, value in detail.items()}
+            except (InvalidOperation, ValueError, TypeError):
+                return False
+            return (all(value.is_finite() for value in values.values())
+                    and all(values[key] > 0 for key in ("entry_price", "stop_price", "take_price", "min_rr"))
+                    and values["rr"] < values["min_rr"])
+
+        # Historical MIRROR diagnostics are not an entry authorization.
+        # Only the exact observed pre-submit producer shapes qualify; the
+        # caller still proves the entire symbol journal and ownership.
+        if pattern == "MIRROR":
+            if (phase == "L_SHAPE_INVALIDATED"
+                    and keys == {"mirror_deferred_at_ms", "mirror_deferred_reason"}
+                    and execution["mirror_deferred_reason"] == "mirror_error:CandleSourceUnavailable"):
+                deferred_at = execution["mirror_deferred_at_ms"]
+                return type(deferred_at) is int and reserved_at_ms <= deferred_at <= candidate.updated_at_ms
+
+            if (phase == "RETEST_DETECTED" and keys == two_fields | {"mirror"}
+                    and stamp_ok
+                    and reason == "MIRROR mirror_formation_stop_exceeds_1p5_percent_or_invalid"):
+                decision = execution["mirror"]
+                if (not isinstance(decision, dict)
+                        or set(decision) != {"strategy_id", "decision", "mode", "reason", "decided_at_ms"}
+                        or decision["strategy_id"] != "MIRROR_RETEST"
+                        or decision["decision"] != "BLOCKED"
+                        or decision["mode"] != "STANDALONE"
+                        or decision["reason"] != "mirror_formation_stop_exceeds_1p5_percent_or_invalid"):
+                    return False
+                decided_at = decision["decided_at_ms"]
+                return type(decided_at) is int and reserved_at_ms <= decided_at <= stamp
+
+        if pattern == "IKIGAI_BOX" and phase == "BOX_ENTRY_READY":
+            native_stop = (keys == two_fields and stamp_ok
+                           and reason == "ROBOT_STOPPED before Box impulse entry")
+            # The existing reconciliation producer writes only the reason
+            # and terminal CAS timestamp after proving never-started flat.
+            never_started = (keys == {"stopped_without_entry_reason"}
+                             and reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT")
+            # Historical reconciliation preserved the monitor's diagnostic-only
+            # execution fields when it retired a never-started Box. Recognize
+            # the exact observed failure receipt, not arbitrary intent fields.
+            # The caller still proves the entire symbol journal and ownership.
+            if (reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT"
+                    and keys == {"stopped_without_entry_reason", "mirror",
+                                 "attempt_count", "last_attempt_at_ms",
+                                 "last_execution_error", "paper_candidate_error"}):
+                mirror = execution["mirror"]
+                failure = execution["paper_candidate_error"]
+                last_attempt = execution["last_attempt_at_ms"]
+                attempts = execution["attempt_count"]
+                error = "Box ownership requires reconciled FLAT position and journal"
+                never_started = (
+                    isinstance(mirror, dict)
+                    and set(mirror) == {"strategy_id", "decision", "reason", "decided_at_ms"}
+                    and mirror["strategy_id"] == "MIRROR_RETEST"
+                    and mirror["decision"] == "NOT_ATTACHED"
+                    and mirror["reason"] == "no_active_campaign"
+                    and type(mirror["decided_at_ms"]) is int
+                    and type(last_attempt) is int
+                    and reserved_at_ms <= mirror["decided_at_ms"] <= last_attempt
+                        <= candidate.updated_at_ms
+                    and execution["last_execution_error"] == error
+                    and isinstance(failure, dict)
+                    and set(failure) == {"fingerprint", "consecutive"}
+                    and failure["fingerprint"] == "PersistenceError:" + error
+                    and type(attempts) is int
+                    and type(failure["consecutive"]) is int
+                    and 0 < failure["consecutive"] <= attempts
+                )
+            if native_stop or never_started:
+                source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+                if not isinstance(source_id, str) or state.get("source_box_candidate_id") != source_id:
+                    return False
+                source = self.get_robot_candidate(source_id)
+                return (source is not None and source.status == "BOX_PLAN_ONLY"
+                        and source.trading_account_id == candidate.trading_account_id
+                        and source.symbol == candidate.symbol
+                        and source.updated_at_ms <= candidate.approved_at_ms
+                        and candidate.signal_snapshot == {
+                            **source.signal_snapshot, "source_box_candidate_id": source_id})
+        return False
+
+    def prove_never_submitted_initial_reservations(
+        self, account: TradingAccountId, symbol: Symbol, *,
+        confirmed_at_ms: int, now_ms: int, allow_proven_cancelled: bool = False,
+    ) -> bool:
+        """Initial-only reservation reuse, never a STOP retry or budget reset.
+
+        Default remains strictly never-submitted. Canonical Admission may also
+        request exact cancelled zero-fill LIMIT proof for a symbol without any
+        trading history or unexplained mutation. The existing writer fences proof.
+        """
+        self._require_reentry_admission_writer(account)
+        if (account.value != "paper" or type(confirmed_at_ms) is not int
+                or type(now_ms) is not int or not 0 < confirmed_at_ms <= now_ms
+                or type(allow_proven_cancelled) is not bool):
+            return False
+        params = (account.value, symbol.value)
+        rows = self._connection.execute(
+            """SELECT c.first_candidate_id, c.created_at_ms, a.candidate_id,
+                      a.attempt_index, a.previous_stop_exec_id, a.reserved_at_ms
+               FROM robot_reentry_campaigns c
+               LEFT JOIN robot_reentry_attempts a
+                 ON a.trading_account_id=c.trading_account_id
+                AND a.campaign_id=c.campaign_id
+               WHERE c.trading_account_id=? AND c.symbol=?""", params,
+        ).fetchall()
+        if not rows:
+            return False
+        last_terminal = 0
+        cancelled_ids: set[str] = set()
+        box_sources: set[str] = set()
+        cancelled_revisions = 0
+        for row in rows:
+            if (row["attempt_index"] != 1
+                    or row["candidate_id"] != row["first_candidate_id"]
+                    or row["previous_stop_exec_id"] is not None
+                    or row["reserved_at_ms"] != row["created_at_ms"]):
+                return False
+            candidate = self.get_robot_candidate(row["candidate_id"])
+            if (candidate is None or candidate.trading_account_id != account
+                    or candidate.symbol != symbol
+                    or candidate.status not in {"INVALIDATED", "EXPIRED"}
+                    or candidate.state_revision < 1
+                    or not candidate.approved_at_ms <= row["reserved_at_ms"]
+                       <= candidate.updated_at_ms < confirmed_at_ms
+                    or not isinstance(candidate.robot_state, dict)):
+                return False
+            execution = candidate.robot_state.get("execution", {})
+            if execution != {}:
+                cancelled = (self._prove_cancelled_initial_reservation_orders(
+                    candidate, row["reserved_at_ms"]) if allow_proven_cancelled else None)
+                if cancelled is not None:
+                    ids, source, revisions = cancelled
+                    if cancelled_ids.intersection(ids) or (source is not None and source in box_sources):
+                        return False
+                    cancelled_ids.update(ids)
+                    if source is not None:
+                        box_sources.add(source)
+                    cancelled_revisions += revisions
+                    last_terminal = max(last_terminal, candidate.updated_at_ms)
+                    continue
+                # Legacy retirement producers also wrote diagnostic-only
+                # receipts. These are never evidence of a fill or a fresh
+                # budget by themselves; the full symbol journal below must
+                # still prove that no trading history or ownership exists.
+                if self._legacy_unfilled_retirement_receipt(candidate, row["reserved_at_ms"]):
+                    last_terminal = max(last_terminal, candidate.updated_at_ms)
+                    continue
+                # Only exact audit-only receipts from existing pre-entry
+                # retirement producers are evidence, never arbitrary reasons
+                # or a missing trade row. Keep every historical journal veto.
+                if (not isinstance(execution, dict)
+                        or set(execution) != {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
+                        or type(execution["stopped_without_entry_at_ms"]) is not int
+                        or not row["reserved_at_ms"] <= execution["stopped_without_entry_at_ms"]
+                           <= candidate.updated_at_ms):
+                    return False
+                pattern = candidate.signal_snapshot.get("pattern")
+                phase = candidate.robot_state.get("phase")
+                reason = execution["stopped_without_entry_reason"]
+                wedge = pattern in ("Falling Wedge", "Rising Wedge")
+                candle_retirement = reason in (
+                    "L_SHAPE_TARGET_REACHED_BEFORE_ENTRY",
+                    "L_SHAPE_STOP_REACHED_BEFORE_ENTRY",
+                    "L_SHAPE_STOP_AND_TARGET_REACHED_BEFORE_ENTRY",
+                )
+                if wedge and reason == "WEDGE_IMPULSE_APEX_REACHED":
+                    if (candidate.status, phase) not in (
+                            ("INVALIDATED", "WAITING_BREAKOUT"),
+                            ("EXPIRED", "EXPIRED_AT_APEX")):
+                        return False
+                elif candidate.status != "INVALIDATED":
+                    return False
+                elif wedge and phase in ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED"):
+                    # Legacy frozen reconciliation/STOP retirement uses the
+                    # existing PAPER owner producer. The exact two-field
+                    # receipt is eligible only with ALL pristine journal vetoes.
+                    if reason in (
+                        "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                        "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                    ):
+                        pass
+                    elif not (phase == "WAITING_BREAKOUT"
+                              and reason == "ROBOT_STOPPED before Wedge impulse"):
+                        return False
+                elif pattern == "L-shape" and phase == "L_SHAPE_WAITING_RETEST":
+                    if not candle_retirement and reason != "ROBOT_STOPPED before L-shape impulse":
+                        return False
+                elif pattern == "MIRROR" and phase == "RETEST_DETECTED":
+                    if reason == "MIRROR_FIRST_RETEST_BEFORE_FILL":
+                        retest_ms = candidate.robot_state.get("mirror_first_retest_event_ms")
+                        if (type(retest_ms) is not int
+                                or not row["reserved_at_ms"] <= retest_ms
+                                   <= execution["stopped_without_entry_at_ms"]):
+                            return False
+                    elif not candle_retirement and reason != "ROBOT_STOPPED before MIRROR impulse":
+                        return False
+                else:
+                    return False
+            last_terminal = max(last_terminal, candidate.updated_at_ms)
+
+        positions = self._connection.execute(
+            """SELECT * FROM position_projections
+               WHERE trading_account_id=? AND symbol=?""", params,
+        ).fetchall()
+        if len(positions) > 1 or (cancelled_ids and positions):
+            return False
+        if positions:
+            position = positions[0]
+            if (position["category"] != "linear" or position["position_idx"] != 0
+                    or position["side"] != PositionSide.FLAT.value
+                    or _load_decimal(position["quantity"]) != 0
+                    or str(position["sync_state"]).lower() != "synced"
+                    or not last_terminal <= position["updated_at_ms"] <= now_ms):
+                return False
+        else:
+            # PAPER creates projections lazily on execution/reconciliation.
+            # Missing projection is admissible ONLY for a pristine symbol:
+            # no prior PAPER mutation or reconciliation, plus the full durable
+            # journal and ownership vetoes below. Never synthesize a FLAT row.
+            if self.get_paper_state_revision(account, symbol) != cancelled_revisions:
+                return False
+            if self._connection.execute(
+                """SELECT 1 FROM reconciliation_checkpoints
+                   WHERE trading_account_id=? AND symbol=? LIMIT 1""", params,
+            ).fetchone():
+                return False
+
+        # Do not infer zero-fill from an absent trade row or the active-order
+        # projection. Historical commands/orders and executions also veto.
+        for table in (
+            "robot_trades", "trading_commands", "executions",
+            "protection_projections", "paper_protection_obligations",
+        ):
+            if self._connection.execute(
+                f"SELECT 1 FROM {table} WHERE trading_account_id=? AND symbol=? LIMIT 1",
+                params,
+            ).fetchone():
+                return False
+        # Exact historical inventory; no unrelated orders or Box baselines.
+        for table, field, expected in (
+            ("paper_limit_orders", "order_id", cancelled_ids),
+            ("box_attempt_ownership", "candidate_id", box_sources),
+        ):
+            actual = {row[0] for row in self._connection.execute(
+                f"SELECT {field} FROM {table} WHERE trading_account_id=? AND symbol=?", params)}
+            if actual != expected:
+                return False
+        if cancelled_ids and self._connection.execute(
+            "SELECT 1 FROM paper_protection_actions WHERE trading_account_id=? AND symbol=? LIMIT 1",
+            params,
+        ).fetchone() is not None:
+            return False
+        if self._connection.execute(
+            """SELECT 1 FROM robot_candidates WHERE trading_account_id=? AND symbol=?
+               AND status IN ('APPROVED','OPEN') LIMIT 1""", params,
+        ).fetchone():
+            return False
+        return True
+
     def create_robot_reentry_campaign(
         self, *, account: TradingAccountId, campaign_id: str,
         first_candidate_id: str, frozen_thesis_sha256: str, direction: str,
@@ -5490,6 +6285,72 @@ class SQLiteStore:
             raise PersistenceError("reentry campaign slot or candidate already reserved") from exc
         return True
 
+    def _prove_closed_reentry_campaign_spend(
+        self, account: TradingAccountId, campaign, rows,
+    ) -> tuple[Decimal, int | None, str | None, bool]:
+        """Read settled attempt costs in the existing campaign transaction.
+
+        STOP and CATAPULT_FULL share actual loss-plus-fee accounting. The
+        returned history is neither a reservation nor current FLAT proof.
+        Only the existing STOP reservation path is executable for now.
+        """
+        self._require_reentry_admission_writer(account)
+        direction = campaign["direction"]
+        spent = Decimal("0")
+        previous_exit_ms: int | None = None
+        last_exec_id: str | None = None
+        contains_catapult = False
+        for row in rows:
+            parent = self.get_robot_candidate(row["candidate_id"])
+            trade = self._connection.execute(
+                """SELECT * FROM robot_trades WHERE trading_account_id=? AND candidate_id=?""",
+                (account.value, row["candidate_id"]),
+            ).fetchone()
+            if (parent is None or parent.status != "CLOSED" or trade is None
+                    or trade["exit_reason"] not in ("STOP", "CATAPULT_FULL")
+                    or trade["exit_time_ms"] is None
+                    or trade["realized_pnl_usdt"] is None or trade["fees_costs_usdt"] is None
+                    or trade["symbol"] != campaign["symbol"]
+                    or trade["direction"] != direction):
+                raise PersistenceError("prior attempt has no confirmed closed STOP or CATAPULT_FULL")
+            if trade["exit_reason"] == "CATAPULT_FULL":
+                from terminal.application.robot_manual_close_proof import (
+                    load_historical_robot_catapult_close,
+                )
+
+                proof = load_historical_robot_catapult_close(self, trade["trade_id"])
+                if proof is None:
+                    raise PersistenceError("authoritative CATAPULT_FULL closure missing")
+                # Only a verified historical close may contribute its costs.
+                # This is NOT a STOP execution identity.
+                contains_catapult = True
+                last_exec_id = None
+            else:
+                obligation = self._connection.execute(
+                    """SELECT * FROM paper_protection_obligations
+                       WHERE trading_account_id=? AND trade_id=? AND winning_leg='STOP'
+                         AND status='RESOLVED'""",
+                    (account.value, trade["trade_id"]),
+                ).fetchone()
+                if obligation is None:
+                    raise PersistenceError("authoritative STOP protection resolution missing")
+                execution = self._connection.execute(
+                    """SELECT 1 FROM executions WHERE trading_account_id=?
+                       AND category='linear' AND exec_id=? AND order_id=? AND symbol=?""",
+                    (account.value, obligation["exec_id"], obligation["order_id"],
+                     campaign["symbol"]),
+                ).fetchone()
+                if execution is None:
+                    raise PersistenceError("STOP execution was not durably reconciled")
+                last_exec_id = obligation["exec_id"]
+            realized = _load_decimal(trade["realized_pnl_usdt"])
+            fees = _load_decimal(trade["fees_costs_usdt"])
+            if not realized.is_finite() or not fees.is_finite() or fees < 0:
+                raise PersistenceError("closed attempt financial facts incomplete")
+            spent += max(Decimal("0"), fees - realized)
+            previous_exit_ms = int(trade["exit_time_ms"])
+        return spent, previous_exit_ms, last_exec_id, contains_catapult
+
     def reserve_robot_stop_reentry(
         self, *, account: TradingAccountId, campaign_id: str,
         candidate_id: str, frozen_thesis_sha256: str, direction: str,
@@ -5543,44 +6404,16 @@ class SQLiteStore:
             raise PersistenceError("maximum of two STOP retries reached")
         if not isinstance(previous_stop_exec_id, str) or not previous_stop_exec_id:
             raise PersistenceError("previous STOP execution id missing")
-        spent = Decimal("0")
-        previous_exit_ms: int | None = None
-        for row in rows:
-            parent = self.get_robot_candidate(row["candidate_id"])
-            trade = self._connection.execute(
-                """SELECT * FROM robot_trades WHERE trading_account_id=? AND candidate_id=?""",
-                (account.value, row["candidate_id"]),
-            ).fetchone()
-            if (parent is None or parent.status != "CLOSED" or trade is None
-                    or trade["exit_reason"] != "STOP" or trade["exit_time_ms"] is None
-                    or trade["realized_pnl_usdt"] is None or trade["fees_costs_usdt"] is None
-                    or trade["symbol"] != campaign["symbol"]
-                    or trade["direction"] != direction):
-                raise PersistenceError("prior attempt has no confirmed closed STOP")
-            obligation = self._connection.execute(
-                """SELECT * FROM paper_protection_obligations
-                   WHERE trading_account_id=? AND trade_id=? AND winning_leg='STOP'
-                     AND status='RESOLVED'""",
-                (account.value, trade["trade_id"]),
-            ).fetchone()
-            if obligation is None:
-                raise PersistenceError("authoritative STOP protection resolution missing")
-            execution = self._connection.execute(
-                """SELECT 1 FROM executions WHERE trading_account_id=?
-                   AND category='linear' AND exec_id=? AND order_id=? AND symbol=?""",
-                (account.value, obligation["exec_id"], obligation["order_id"],
-                 campaign["symbol"]),
-            ).fetchone()
-            if execution is None:
-                raise PersistenceError("STOP execution was not durably reconciled")
-            realized = _load_decimal(trade["realized_pnl_usdt"])
-            fees = _load_decimal(trade["fees_costs_usdt"])
-            if not realized.is_finite() or not fees.is_finite() or fees < 0:
-                raise PersistenceError("STOP financial facts incomplete")
-            spent += max(Decimal("0"), fees - realized)
-            previous_exit_ms = int(trade["exit_time_ms"])
-            if row is rows[-1] and obligation["exec_id"] != previous_stop_exec_id:
-                raise PersistenceError("previous STOP execution mismatches last attempt")
+        spent, previous_exit_ms, last_exec_id, contains_catapult = (
+            self._prove_closed_reentry_campaign_spend(account, campaign, rows)
+        )
+        # The legacy reservation schema stores a STOP execution id. Do not
+        # reinterpret that field or authorize CATAPULT_FULL reentry until the
+        # shared post-close impulse/admission contract is available.
+        if contains_catapult:
+            raise PersistenceError("CATAPULT_FULL reentry requires shared impulse admission")
+        if last_exec_id != previous_stop_exec_id:
+            raise PersistenceError("previous STOP execution mismatches last attempt")
         if previous_exit_ms is None or confirmed_at_ms <= previous_exit_ms:
             raise PersistenceError("no newly confirmed closed candle after STOP")
         budget = _load_decimal(campaign["original_risk_budget_usdt"])
@@ -5643,6 +6476,23 @@ class SQLiteStore:
         ).fetchone()
         return int(row["attempt_index"]) if row is not None else None
 
+    def get_robot_reentry_attempt_risk(
+        self, account: TradingAccountId, candidate_id: str,
+    ) -> Decimal | None:
+        """Read the exact existing attempt reservation; never grant a new budget."""
+        self._assert_owner()
+        row = self._connection.execute(
+            "SELECT reserved_risk_usdt FROM robot_reentry_attempts "
+            "WHERE trading_account_id=? AND candidate_id=?",
+            (account.value, candidate_id),
+        ).fetchone()
+        if row is None:
+            return None
+        amount = Decimal(row["reserved_risk_usdt"])
+        if not amount.is_finite() or amount <= 0:
+            raise PersistenceError("invalid existing reentry risk reservation")
+        return amount
+
     def load_robot_reentry_campaign_trades(
         self, account: TradingAccountId, candidate_id: str,
     ) -> tuple[RobotTradeRecord, ...]:
@@ -5688,32 +6538,44 @@ class SQLiteStore:
         """
         self._assert_owner()
         account = trading_account_id.value
+        # Keep the intermediate relations narrow. UNION ALL of explicit
+        # status ranges lets the account/status index skip frozen plans;
+        # never materialize SELECT * (large immutable snapshot blobs).
+        # Each non-plan lineage is extracted once. The final primary-key
+        # lookup preserves the exact original reachable rows and snapshots.
+        materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
         text = self._connection.execute(
-            """WITH named_sources(candidate_id) AS (
-                   SELECT json_extract(signal_snapshot_json, '$.source_box_candidate_id')
-                   FROM robot_candidates
-                   WHERE trading_account_id=? AND (status < ? OR status > ?)),
-               reachable AS (
-                   SELECT * FROM robot_candidates
-                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+            f"""WITH nonplan(candidate_id, source_id) AS {materialized}(
+                   SELECT candidate_id, json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
                    UNION ALL
-                   SELECT * FROM robot_candidates
+                   SELECT candidate_id, json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+                   FROM robot_candidates WHERE trading_account_id=? AND status > ?),
+               named_sources(candidate_id) AS {materialized}(
+                   SELECT DISTINCT source_id FROM nonplan WHERE source_id IS NOT NULL),
+               reachable(candidate_id) AS (
+                   SELECT candidate_id FROM nonplan
+                   UNION ALL
+                   SELECT candidate_id FROM robot_candidates
                    WHERE trading_account_id=? AND status=? AND candidate_id IN (
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
                SELECT json_group_array(json_object(
-                   'candidate_id', candidate_id, 'trading_account_id', trading_account_id,
-                   'symbol', symbol, 'status', status, 'snapshot_sha256', snapshot_sha256,
-                   'robot_state_json', robot_state_json, 'state_revision', state_revision,
-                   'approved_at_ms', approved_at_ms, 'updated_at_ms', updated_at_ms,
+                   'candidate_id', c.candidate_id, 'trading_account_id', c.trading_account_id,
+                   'symbol', c.symbol, 'status', c.status, 'snapshot_sha256', c.snapshot_sha256,
+                   'robot_state_json', c.robot_state_json, 'state_revision', c.state_revision,
+                   'approved_at_ms', c.approved_at_ms, 'updated_at_ms', c.updated_at_ms,
                    'snapshot', CASE
-                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
-                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
-                       THEN signal_snapshot_json END))
-               FROM reachable""",
-            (account, plan_only_status, plan_only_status,
-             account, plan_only_status, plan_only_status,
+                       WHEN (CASE WHEN n.candidate_id IS NOT NULL THEN n.source_id
+                                  ELSE json_extract(c.signal_snapshot_json, '$.source_box_candidate_id')
+                             END) IS NOT NULL
+                         OR c.candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN c.signal_snapshot_json END))
+               FROM reachable r
+               JOIN robot_candidates c ON c.candidate_id=r.candidate_id
+               LEFT JOIN nonplan n ON n.candidate_id=c.candidate_id""",
+            (account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
         ).fetchone()[0]
         rows = json.loads(text)
@@ -5813,6 +6675,391 @@ class SQLiteStore:
         )
         return tuple(_robot_candidate_state_from_row(row) for row in rows)
 
+    def robot_symbol_quarantine_candidate_ids(
+        self, trading_account_id: TradingAccountId, symbol: Symbol,
+    ) -> tuple[str, ...]:
+        """Prove the durable scope of an unresolved post-fill emergency close.
+
+        A legacy pending marker, an emergency dispatch intent (including Box
+        EXIT-0), or an unresolved canonical STOP/TAKE protection obligation
+        fences the symbol.
+        Terminal history is included: changing candidate status alone cannot
+        erase an ambiguous close. A successful persisted close or an obligation
+        reaching RESOLVED releases its own derived marker. Missing or foreign
+        trade ownership fails closed. This is an entry fence, NEVER evidence
+        permitting account-wide admission or relaxing portfolio-risk bounds.
+        """
+        self._assert_owner()
+        rows = self._connection.execute(
+            """SELECT candidate_id, status, robot_state_json FROM robot_candidates
+               WHERE trading_account_id=? AND symbol=? AND robot_state_json IS NOT NULL
+                 AND (
+                    json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL
+                 )
+               ORDER BY candidate_id""",
+            (trading_account_id.value, symbol.value),
+        )
+        blocked = []
+        for row in rows:
+            state = json.loads(row["robot_state_json"])
+            execution = state.get("execution") if isinstance(state, dict) else None
+            if not isinstance(execution, dict):
+                raise PersistenceError("Robot emergency close evidence is malformed")
+            pending = execution.get("emergency_close_pending")
+            if pending is not None and type(pending) is not bool:
+                raise PersistenceError("Robot emergency close pending marker is malformed")
+            intent = execution.get("emergency_close_intent")
+            if intent is not None and not isinstance(intent, dict):
+                raise PersistenceError("Robot emergency close intent is malformed")
+            confirmed_closed = (
+                row["status"] == "INVALIDATED"
+                and pending is not True
+                and execution.get("emergency_close_outcome")
+                    == "CLOSED_EMERGENCY_PROTECTION_FAILURE"
+            )
+            if (pending is True or intent is not None) and not confirmed_closed:
+                if not (
+                    row["status"] == "CLOSED" and isinstance(intent, dict)
+                    and self._closed_emergency_intent_terminal_proven(
+                        trading_account_id, symbol, str(row["candidate_id"]), intent,
+                    )
+                ):
+                    blocked.append(str(row["candidate_id"]))
+            box_intent = execution.get("box_emergency_close_intent")
+            if "box_emergency_close_intent" in execution:
+                if (
+                    type(box_intent) is not dict
+                    or type(box_intent.get("slot")) is not int
+                    or box_intent["slot"] != 0
+                    or box_intent.get("symbol") != symbol.value
+                    or not isinstance(box_intent.get("order_id"), str)
+                    or not box_intent["order_id"]
+                ):
+                    raise PersistenceError("Robot Box emergency close intent is malformed")
+                if not self._box_emergency_intent_terminal_proven(
+                    trading_account_id, symbol, str(row["candidate_id"]), box_intent,
+                ):
+                    blocked.append(str(row["candidate_id"]))
+        # An authoritative STOP/TAKE close has its own persisted obligation.
+        # Until RESOLVED it must also fence this exact symbol, including when
+        # the Robot candidate status was already changed by another callback.
+        # Never infer an absent obligation from a missing/foreign trade row.
+        obligations = self._connection.execute(
+            """SELECT o.obligation_id, t.candidate_id,
+                      t.trading_account_id AS trade_account_id,
+                      t.symbol AS trade_symbol
+               FROM paper_protection_obligations AS o
+               LEFT JOIN robot_trades AS t ON t.trade_id=o.trade_id
+               WHERE o.trading_account_id=? AND o.symbol=? AND o.status!='RESOLVED'
+               ORDER BY o.obligation_id""",
+            (trading_account_id.value, symbol.value),
+        )
+        for row in obligations:
+            if (
+                row["candidate_id"] is None
+                or row["trade_account_id"] != trading_account_id.value
+                or row["trade_symbol"] != symbol.value
+            ):
+                raise PersistenceError(
+                    "Robot protection obligation has ambiguous trade ownership"
+                )
+            blocked.append(str(row["candidate_id"]))
+        return tuple(sorted(set(blocked)))
+
+    def _closed_emergency_intent_terminal_proven(
+        self, account: TradingAccountId, symbol: Symbol,
+        candidate_id: str, intent: dict[str, object],
+    ) -> bool:
+        """Retire a derived fence, never the UNKNOWN intent or trade history.
+
+        Narrow PAPER case: one attested entry fill and the exact full-close
+        command's one opposite fill, already recorded as a CLOSED trade.
+        Later unrelated lifecycles must reconcile to the position watermark.
+        No dispatch, repair, admission transition or economic reattribution.
+        """
+        from terminal.application.command_identity import robot_emergency_close_identity
+        from robot_protection import emergency_close_request
+
+        if not self._connection.in_transaction:
+            with self.read_snapshot():
+                return self._closed_emergency_intent_terminal_proven(
+                    account, symbol, candidate_id, intent)
+        candidate = self.get_robot_candidate(candidate_id)
+        if (account.value != "paper" or candidate is None
+                or candidate.trading_account_id != account or candidate.symbol != symbol
+                or candidate.status != "CLOSED"
+                or candidate.signal_snapshot.get("pattern") not in {
+                    "Rising Wedge", "Falling Wedge", "L-shape", "MIRROR"}
+                or candidate.robot_state is None):
+            return False
+        execution = candidate.robot_state.get("execution")
+        if (not isinstance(execution, dict)
+                or execution.get("emergency_close_intent") != intent
+                or execution.get("emergency_close_pending") is not True
+                or intent.get("dispatch_outcome") != "UNKNOWN"
+                or intent.get("account_id") != account.value
+                or intent.get("candidate_id") != candidate_id
+                or intent.get("symbol") != symbol.value):
+            return False
+        attempted = execution.get("emergency_close_attempted_at_ms")
+        direction = intent.get("direction")
+        entry_path = intent.get("entry_path")
+        version = intent.get("entry_position_version")
+        orders = intent.get("entry_order_ids")
+        execs = intent.get("entry_execution_ids")
+        if (direction not in {"LONG", "SHORT"} or entry_path not in {"LIMIT", "MARKET"}
+                or type(attempted) is not int or type(version) is not int or version < 1
+                or not isinstance(orders, list) or len(orders) != 1
+                or not isinstance(execs, list) or len(execs) != 1
+                or any(type(x) is not str or not x for x in orders + execs)):
+            return False
+        try:
+            quantity = Decimal(str(intent["entry_quantity"]))
+            average = Decimal(str(intent["average_entry"]))
+        except (KeyError, ValueError, InvalidOperation, TypeError):
+            return False
+        if not (quantity.is_finite() and average.is_finite() and quantity > 0 and average > 0):
+            return False
+        action = emergency_close_request(candidate_id, symbol.value).client_action_id.value
+        identity = robot_emergency_close_identity(action, symbol.value)
+        if (intent.get("client_action_id") != action
+                or intent.get("command_id") != identity.command_id.value
+                or intent.get("order_link_id") != identity.order_link_id):
+            return False
+        command = self.get_command(identity.command_id)
+        entry_side = OrderSide.BUY if direction == "LONG" else OrderSide.SELL
+        exit_side = OrderSide.SELL if direction == "LONG" else OrderSide.BUY
+        if (command is None or command.trading_account_id != account
+                or command.symbol != symbol or command.category is not Category.LINEAR
+                or command.position_idx != 0 or command.command_kind != "create_market"
+                or command.order_link_id != identity.order_link_id
+                or command.current_state is not CommandState.FILLED
+                or command.side is not exit_side or command.exchange_order_id is None
+                or command.normalized_quantity is None
+                or command.normalized_quantity.value != quantity
+                or command.created_at_ms < attempted
+                or command.exchange_order_id.value in orders):
+            return False
+        entry = self.load_executions_for_order(account, OrderId(orders[0]))
+        closing = self.load_executions_for_order(account, command.exchange_order_id)
+        if len(entry) != 1 or len(closing) != 1:
+            return False
+        first, last = entry[0], closing[0]
+        if (first.dedup_key.exec_id.value != execs[0]
+                or first.side is not entry_side or last.side is not exit_side
+                or first.quantity.value != quantity or last.quantity.value != quantity
+                or first.price.value != average
+                or not first.exchange_timestamp_ms <= attempted <= command.created_at_ms
+                        <= last.exchange_timestamp_ms <= command.updated_at_ms
+                or first.exchange_timestamp_ms >= last.exchange_timestamp_ms):
+            return False
+        trade = self.get_robot_trade("robot-trade-" + candidate_id)
+        if (trade is None or trade.candidate_id != candidate_id
+                or trade.trading_account_id != account or trade.symbol != symbol
+                or trade.direction != direction or trade.entry_path != entry_path
+                or trade.pattern != candidate.signal_snapshot.get("pattern")
+                or trade.entry_position_version != version or trade.entry_quantity != quantity
+                or trade.average_entry != average or trade.entry_time_ms != first.exchange_timestamp_ms
+                or trade.exit_time_ms != last.exchange_timestamp_ms
+                or trade.exit_price != last.price.value
+                or trade.exit_reason not in {"MANUAL", "EMERGENCY_CLOSE", "EMERGENCY_PROTECTION_FAILURE"}
+                or trade.fees_costs_usdt != first.fee + last.fee
+                or trade.realized_pnl_usdt != quantity * (
+                    last.price.value - average if direction == "LONG" else average - last.price.value)):
+            return False
+        fills = self.load_executions_for_symbol(account, symbol)
+        if any(f.dedup_key.category is not Category.LINEAR
+               or f.dedup_key.trading_account_id != account or f.symbol != symbol
+               for f in fills):
+            return False
+        if any(a.exchange_timestamp_ms >= b.exchange_timestamp_ms
+               for a, b in zip(fills, fills[1:])):
+            return False
+        def net(items):
+            return sum((f.quantity.value if f.side is OrderSide.BUY else -f.quantity.value
+                        for f in items), Decimal(0))
+        prior = [f for f in fills if f.exchange_timestamp_ms < first.exchange_timestamp_ms]
+        window = [f for f in fills if first.exchange_timestamp_ms <= f.exchange_timestamp_ms
+                  <= last.exchange_timestamp_ms]
+        suffix = [f for f in fills if f.exchange_timestamp_ms > last.exchange_timestamp_ms]
+        if (net(prior) != 0 or window != [first, last]
+                or any(f.order_id.value in orders + [command.exchange_order_id.value] for f in suffix)):
+            return False
+        position = self.get_position_projection(PositionKey(account, Category.LINEAR, symbol, 0))
+        remaining = net(suffix)
+        side = PositionSide.LONG if remaining > 0 else PositionSide.SHORT if remaining < 0 else PositionSide.FLAT
+        if (position is None or position.sync_state != "synced"
+                or position.version != version + 1 + len(suffix)
+                or position.updated_at_ms < (suffix[-1] if suffix else last).exchange_timestamp_ms
+                or position.side is not side or position.quantity.value != abs(remaining)
+                or (remaining == 0 and (position.average_entry is not None
+                                        or position.engaged_notional.value != 0))):
+            return False
+        settled_at = last.exchange_timestamp_ms
+        later_limits = {o.order_id.value for o in self.load_active_paper_limits(account, symbol)
+                        if o.created_at_ms > settled_at and o.order_id.value not in orders}
+        return not (
+            any(c.approved_at_ms is None or c.approved_at_ms <= settled_at
+                for c in self.load_active_robot_candidates_for_symbol(account, symbol))
+            or any(o.order_id.value not in later_limits
+                   for o in self.load_active_paper_limits(account, symbol))
+            or any(oid not in later_limits for oid in self.load_active_robot_entry_orders(account, symbol))
+            or any(c.trading_account_id == account and c.symbol == symbol
+                   and (c.created_at_ms <= settled_at or c.command_id == identity.command_id
+                        or c.order_link_id == identity.order_link_id)
+                   for c in self.load_unfinished_commands())
+            or any(o.symbol == symbol for o in self.load_unresolved_paper_protection_obligations(account))
+            or any(t.symbol == symbol and (t.candidate_id == candidate_id or t.entry_time_ms <= settled_at)
+                   for t in self.load_open_robot_trades(account))
+        )
+
+    def _box_emergency_intent_terminal_proven(
+        self, account: TradingAccountId, symbol: Symbol,
+        candidate_id: str, intent: dict[str, object],
+    ) -> bool:
+        """Release only the exact Box EXIT-0 after its own settled FLAT proof.
+
+        This derives a symbol marker from existing immutable ownership; it
+        never dispatches or repairs an order, nor opens account admission.
+        Terminal candidate status alone is insufficient to erase UNKNOWN.
+        """
+        if not self._connection.in_transaction:
+            with self.read_snapshot():
+                return self._box_emergency_intent_terminal_proven(account, symbol, candidate_id, intent)
+        candidate = self.get_robot_candidate(candidate_id)
+        if (
+            candidate is None or candidate.trading_account_id != account
+            or candidate.symbol != symbol
+            or candidate.status not in {"CLOSED", "INVALIDATED"}
+            or candidate.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+        ):
+            return False
+        source_id = candidate.signal_snapshot.get("source_box_candidate_id")
+        if not isinstance(source_id, str) or not source_id:
+            return False
+        source = self.get_robot_candidate(source_id)
+        if (
+            source is None or source.trading_account_id != account
+            or source.symbol != symbol or source.status != "BOX_PLAN_ONLY"
+            or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+        ):
+            return False
+        order_id = str(intent["order_id"])
+        ownership = self.load_box_order_ownership(source_id)
+        owned_ids = {item.order_id.value for item in ownership}
+        owned_exit = [
+            item for item in ownership
+            if item.role == "EXIT" and item.slot == 0 and item.order_id.value == order_id
+        ]
+        if len(owned_exit) != 1:
+            return False
+        fills = self.load_executions_for_order(account, OrderId(order_id))
+        try:
+            quantity = Decimal(str(intent["quantity"]))
+        except (KeyError, ValueError, InvalidOperation, TypeError):
+            return False
+        if not (
+            quantity.is_finite() and quantity > 0
+            and len(fills) == 1 and fills[0].symbol == symbol
+            and fills[0].dedup_key.trading_account_id == account
+            and fills[0].quantity.value == quantity
+            and fills[0].dedup_key.category is Category.LINEAR
+            and fills[0].side.value == intent.get("side")
+        ):
+            return False
+        exit_at = fills[0].exchange_timestamp_ms
+        proof = self._prove_box_owned_position(source_id, terminal_exit_at_ms=exit_at)
+        if not (
+            proof.entry_quantity > 0 and proof.exit_quantity == proof.entry_quantity
+            and proof.remaining_quantity == 0 and proof.last_execution_at_ms == exit_at
+        ):
+            return False
+        position = self.get_position_projection(PositionKey(
+            account, Category.LINEAR, symbol, 0,
+        ))
+        if not (
+            position is not None and position.sync_state == "synced"
+            and position.version == proof.position_version
+            and position.updated_at_ms >= exit_at
+        ):
+            return False
+        trade = self.get_robot_trade("robot-trade-" + candidate_id)
+        if candidate.status == "CLOSED":
+            if not (
+                trade is not None and trade.candidate_id == candidate_id
+                and trade.trading_account_id == account and trade.symbol == symbol
+                and trade.exit_reason == "EMERGENCY_PROTECTION_FAILURE"
+                and trade.exit_time_ms == fills[0].exchange_timestamp_ms
+            ):
+                return False
+        elif trade is not None:
+            # APPROVED->INVALIDATED follows a proven FLAT with no OPEN trade.
+            return False
+        # Current unrelated lifecycles must not resurrect a settled marker.
+        # Old, owned or chronologically ambiguous working evidence still fences.
+        settled_at = max(exit_at, candidate.updated_at_ms)
+        active_limits = self.load_active_paper_limits(account, symbol)
+        later_limit_ids = {
+            item.order_id.value for item in active_limits
+            if item.created_at_ms > settled_at and item.order_id.value not in owned_ids
+        }
+        return not (
+            any(item.candidate_id == candidate_id
+                or item.signal_snapshot.get("source_box_candidate_id") == source_id
+                or item.approved_at_ms is None or item.approved_at_ms <= settled_at
+                for item in self.load_active_robot_candidates_for_symbol(account, symbol))
+            or any(item.order_id.value not in later_limit_ids for item in active_limits)
+            or any(oid not in later_limit_ids
+                   for oid in self.load_active_robot_entry_orders(account, symbol))
+            or any(item.trading_account_id == account and item.symbol == symbol
+                   and (item.created_at_ms <= settled_at
+                        or item.command_id.value == intent.get("command_id")
+                        or item.order_link_id == intent.get("order_link_id")
+                        or (item.exchange_order_id is not None
+                            and item.exchange_order_id.value in owned_ids))
+                   for item in self.load_unfinished_commands())
+            or any(item.symbol == symbol for item in
+                   self.load_unresolved_paper_protection_obligations(account))
+            or any(item.symbol == symbol and (
+                       item.candidate_id == candidate_id or item.entry_time_ms <= settled_at
+                   ) for item in self.load_open_robot_trades(account))
+        )
+
+    def robot_account_quarantines(
+        self, trading_account_id: TradingAccountId,
+    ) -> dict[str, tuple[str, ...]]:
+        """Report durable emergency and unresolved protection symbol fences.
+
+        Keep the listing aligned with the exact admission/fill predicate.
+        This reports local scope, not a certificate of independent account risk.
+        """
+        self._assert_owner()
+        rows = self._connection.execute(
+            """SELECT symbol FROM robot_candidates
+               WHERE trading_account_id=? AND robot_state_json IS NOT NULL
+                 AND (
+                    json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL
+                 )
+               UNION
+               SELECT symbol FROM paper_protection_obligations
+               WHERE trading_account_id=? AND status!='RESOLVED'
+               ORDER BY symbol""",
+            (trading_account_id.value, trading_account_id.value),
+        )
+        result: dict[str, tuple[str, ...]] = {}
+        for row in rows:
+            symbol = Symbol(str(row["symbol"]))
+            pending = self.robot_symbol_quarantine_candidate_ids(
+                trading_account_id, symbol,
+            )
+            if pending:
+                result[symbol.value] = pending
+        return result
+
     def load_robot_candidates_for_symbol(
         self, trading_account_id: TradingAccountId, symbol: Symbol,
     ) -> tuple[RobotCandidateRecord, ...]:
@@ -5820,6 +7067,25 @@ class SQLiteStore:
         rows = self._connection.execute(
             """SELECT * FROM robot_candidates
                WHERE trading_account_id=? AND symbol=?
+               ORDER BY approved_at_ms, candidate_id""",
+            (trading_account_id.value, symbol.value),
+        )
+        return tuple(_robot_candidate_from_row(row) for row in rows)
+
+    def load_active_robot_candidates_for_symbol(
+        self, trading_account_id: TradingAccountId, symbol: Symbol,
+    ) -> tuple[RobotCandidateRecord, ...]:
+        """Hot protection ingress: only candidates with executable lifecycle.
+
+        Terminal history remains available through load_robot_candidates_for_symbol;
+        closed/invalidated/expired snapshots must not be parsed on every quote.
+        Same order and strict snapshot integrity validation for active rows.
+        """
+        self._assert_owner()
+        rows = self._connection.execute(
+            """SELECT * FROM robot_candidates
+               WHERE trading_account_id=? AND symbol=?
+                 AND status IN ('APPROVED', 'OPEN')
                ORDER BY approved_at_ms, candidate_id""",
             (trading_account_id.value, symbol.value),
         )
@@ -5963,6 +7229,9 @@ class SQLiteStore:
         average_entry: Decimal, stop_price: Decimal, take_price: Decimal,
         entry_quantity: Decimal, entry_position_version: int,
         created_at_ms: int,
+        recovery_state: dict[str, object] | None = None,
+        recovery_expected_revision: int | None = None,
+        recovery_closed_take: tuple[int, Decimal, Decimal, Decimal, Decimal] | None = None,
     ) -> tuple[RobotTradeRecord, bool]:
         """entry_quantity/entry_position_version are the owner-frozen D2.3
         ownership attestation (CR-PAPER-PROTECTION-LIFECYCLE-001): the
@@ -5972,6 +7241,37 @@ class SQLiteStore:
         attestation existed may lack them, and D2.3 dispatch fails closed on
         that absence rather than guessing."""
         self._assert_owner()
+        # Legacy protected post-fill recovery is atomic: do not leave an OPEN
+        # trade with a still-pending emergency marker, or vice versa, on crash.
+        recovery = recovery_state is not None or recovery_expected_revision is not None
+        if recovery:
+            if (not isinstance(recovery_state, dict)
+                    or type(recovery_expected_revision) is not int
+                    or recovery_expected_revision < 0):
+                raise ValueError("protected post-fill recovery needs state and CAS revision")
+            execution = recovery_state.get("execution")
+            if (not isinstance(execution, dict)
+                    or "emergency_close_pending" in execution
+                    or "emergency_close_intent" in execution
+                    or not isinstance(execution.get("protected_postfill_recovery"), dict)):
+                raise ValueError("protected post-fill recovery state is not terminalized")
+            recovery_json = _canonical_json(recovery_state)
+        else:
+            recovery_json = None
+        # Exact already-TAKE-closed legacy recovery: trade, final economics
+        # and candidate CLOSED state must commit in the SAME CAS transaction.
+        closed_values = (None, None, None, None, None, None)
+        if recovery_closed_take is not None:
+            if not recovery or len(recovery_closed_take) != 5:
+                raise ValueError("closed TAKE recovery requires atomic CAS state")
+            exit_at, exit_price, gross, net_pct, fees = recovery_closed_take
+            if (type(exit_at) is not int or exit_at < entry_time_ms
+                    or exit_at > created_at_ms or exit_price <= 0 or fees < 0):
+                raise ValueError("invalid recovered TAKE economics")
+            closed_values = (
+                exit_at, _decimal_text(exit_price), "TAKE",
+                _decimal_text(gross), _decimal_text(net_pct), _decimal_text(fees),
+            )
         if not trade_id.strip() or direction not in ROBOT_DIRECTIONS or entry_path not in ROBOT_ENTRY_PATHS:
             raise ValueError("invalid Robot trade identity, direction or entry path")
         if (
@@ -5993,7 +7293,7 @@ class SQLiteStore:
             trade_id, trading_account_id.value, candidate_id, symbol.value, direction, pattern,
             source_timeframe, signal_time_ms, entry_time_ms, entry_path,
             *(_decimal_text(value) for value in decimals),
-            None, None, None, None, None, None, 1, created_at_ms, created_at_ms,
+            *closed_values, 1, created_at_ms, created_at_ms,
             _decimal_text(entry_quantity), entry_position_version,
         )
         with self._transaction():
@@ -6013,6 +7313,14 @@ class SQLiteStore:
                     and record.take_price == take_price
                     and record.entry_quantity == entry_quantity
                     and record.entry_position_version == entry_position_version
+                    and (recovery_closed_take is None or (
+                        record.exit_time_ms, record.exit_price, record.exit_reason,
+                        record.realized_pnl_usdt, record.realized_pnl_pct,
+                        record.fees_costs_usdt,
+                    ) == (
+                        recovery_closed_take[0], recovery_closed_take[1], "TAKE",
+                        *recovery_closed_take[2:],
+                    ))
                 )
                 if not same:
                     raise DuplicateIdentity("Robot trade identity conflicts with durable trade")
@@ -6033,11 +7341,23 @@ class SQLiteStore:
                 self._connection.execute(
                     "INSERT INTO robot_trades VALUES (" + ",".join("?" for _ in values) + ")", values,
                 )
-                cursor = self._connection.execute(
-                    """UPDATE robot_candidates SET status='OPEN', updated_at_ms=?
-                       WHERE candidate_id=? AND status='APPROVED' AND updated_at_ms<=?""",
-                    (created_at_ms, candidate_id, created_at_ms),
-                )
+                if recovery:
+                    status = "CLOSED" if recovery_closed_take is not None else "OPEN"
+                    cursor = self._connection.execute(
+                        """UPDATE robot_candidates
+                           SET status=?, robot_state_json=?,
+                               state_revision=state_revision+1, updated_at_ms=?
+                           WHERE candidate_id=? AND status='APPROVED'
+                             AND state_revision=? AND updated_at_ms<=?""",
+                        (status, recovery_json, created_at_ms, candidate_id,
+                         recovery_expected_revision, created_at_ms),
+                    )
+                else:
+                    cursor = self._connection.execute(
+                        """UPDATE robot_candidates SET status='OPEN', updated_at_ms=?
+                           WHERE candidate_id=? AND status='APPROVED' AND updated_at_ms<=?""",
+                        (created_at_ms, candidate_id, created_at_ms),
+                    )
                 if cursor.rowcount != 1:
                     raise ConcurrentUpdate("Robot candidate changed before trade creation")
             except sqlite3.IntegrityError as exc:

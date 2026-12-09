@@ -1,12 +1,29 @@
 import { test, expect } from "@playwright/test";
 
-for (const [mode, symbol, timeframe] of [
+for (const [mode, symbol, timeframe, warm = false] of [
   ["EDITOR", "BTCUSDT", "15m"],
   ["TERMINAL", "ETHUSDT", "5m"],
+  ["AUTOPILOT", "COTIUSDT", "5m"],
+  ["AUTOPILOT", "PIEVERSEUSDT", "5m", true],
 ] as const) {
-  test(`deep-link ${mode}/${symbol} requires mock activation ACK`, async ({ page }) => {
+  test(`deep-link ${mode}/${symbol}${warm ? " via Telegram activated" : ""} requires mock activation ACK`, async ({ page }) => {
     const posts: string[] = [];
+    const orderPosts: string[] = [];
     const streamRequests: string[] = [];
+    if (warm) {
+      await page.route("https://telegram.org/js/telegram-web-app.js*", route => route.fulfill({
+        contentType: "application/javascript",
+        body: `(() => {
+          const listeners = new Map();
+          window.Telegram = { WebApp: {
+            expand() {}, ready() {},
+            onEvent(event, listener) { listeners.set(event, listener); },
+            offEvent(event, listener) { if (listeners.get(event) === listener) listeners.delete(event); }
+          }};
+          window.__emitActivated = () => listeners.get("activated")?.();
+        })();`,
+      }));
+    }
     await page.routeWebSocket("**/api/workspace/stream?*", (ws) => {
       const url = new URL(ws.url());
       const streamSymbol = url.searchParams.get("symbol");
@@ -34,6 +51,7 @@ for (const [mode, symbol, timeframe] of [
     await page.route("**/api/**", async (route) => {
       const request = route.request();
       const pathname = new URL(request.url()).pathname;
+      if (request.method() === "POST" && (pathname === "/api/market" || pathname === "/api/close-all" || pathname.startsWith("/api/manual-main/trade/"))) orderPosts.push(pathname);
       if (pathname === "/api/workspace/symbol" && request.method() === "POST") {
         const body = request.postDataJSON() as { symbol: string };
         posts.push(body.symbol);
@@ -48,16 +66,34 @@ for (const [mode, symbol, timeframe] of [
       }
       await route.fulfill({ status: 503, contentType: "application/json", body: '{"ok":false}' });
     });
-    await page.goto(`/?mode=${mode}&symbol=${symbol}&timeframe=${timeframe}`);
-    await expect(page.getByText("Active mode", { exact: false })).toBeVisible();
-    await expect(page.getByRole("heading", { name: mode })).toBeVisible();
+    const target = `/?mode=${mode}&symbol=${symbol}&timeframe=${timeframe}`;
+    if (warm) {
+      await page.goto("/?mode=TERMINAL&symbol=ONGUSDT&timeframe=1m");
+      await expect(page.getByRole("heading", { name: "TERMINAL" })).toBeVisible();
+      await page.evaluate((url) => {
+        history.replaceState({}, "", url);
+        (window as unknown as { __emitActivated: () => void }).__emitActivated();
+      }, target);
+    } else {
+      await page.goto(target);
+    }
+    if (mode === "AUTOPILOT") {
+      // The current Robot screen intentionally hides the legacy "Active mode" header.
+      await expect(page.getByLabel("Робот: первый экран")).toBeVisible();
+    } else {
+      await expect(page.getByText("Active mode", { exact: false })).toBeVisible();
+      await expect(page.getByRole("heading", { name: mode })).toBeVisible();
+    }
     await expect.poll(() => posts).toContain(symbol);
     await expect.poll(() => streamRequests).toContain(symbol);
     await expect(page.getByRole("button", { name: `Select symbol ${symbol}` })).toBeVisible();
-    await expect(page.getByRole("button", { name: "BUY", exact: true })).toBeDisabled().catch(() => {
-      // In EDITOR the trading controls are intentionally absent.
-      if (mode !== "EDITOR") throw new Error("BUY unexpectedly enabled");
-    });
+    if (mode === "TERMINAL") {
+      await expect(page.getByRole("button", { name: "BUY", exact: true })).toBeDisabled();
+    } else {
+      // Robot view is observation-only; a Telegram deep link grants no manual order buttons.
+      await expect(page.getByRole("button", { name: "BUY", exact: true })).toHaveCount(0);
+    }
+    if (warm) expect(orderPosts).toEqual([]);
   });
 }
 
@@ -162,9 +198,8 @@ test("frozen Editor geometry reviews source even when browser draft storage is b
     const strokes = (window as unknown as { __editorRayStrokes: { reference: number; editable: number } }).__editorRayStrokes;
     return strokes.reference > 0 && strokes.editable > 0;
   })).toBe(true);
-  // The toolbar is initially empty of undo history; clicking Undo must
-  // not claim that the unchanged Scanner geometry is an unsaved review.
-  await page.getByRole("button", { name: "Undo drawing" }).click();
+  // An empty undo history is disabled; do not attempt to click a disabled control.
+  await expect(page.getByRole("button", { name: "Undo drawing" })).toBeDisabled();
   await expect(page.locator(".editor-review-success")).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "Правильный паттерн" })).toHaveValue("Rising Wedge");
   await save.click();
@@ -182,6 +217,136 @@ test("frozen Editor geometry reviews source even when browser draft storage is b
     snapshot_revision: "a".repeat(64), bars_sha256: "b".repeat(64),
     corrected_boundaries: [],
   });
+});
+
+
+
+test("reused Editor isolates source geometry and restores unsaved drawing after returning", async ({ page }) => {
+  const a = "source:BTCUSDT:5:editor-a";
+  const b = "source:BTCUSDT:5:editor-b";
+  const missing = "source:BTCUSDT:5:editor-missing";
+  let releaseB!: () => void;
+  const pendingB = new Promise<void>(resolve => { releaseB = resolve; });
+  const requested: string[] = [];
+  const writes: string[] = [];
+  await page.addInitScript(() => {
+    const clear = CanvasRenderingContext2D.prototype.clearRect;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.classList.contains("drawing-overlay")) {
+        (window as typeof window & { __editableRay?: { x: number; y: number } }).__editableRay = undefined;
+      }
+      return clear.apply(this, args);
+    };
+    const original = CanvasRenderingContext2D.prototype.moveTo;
+    CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+      if (this.canvas.classList.contains("drawing-overlay") && this.strokeStyle === "#e0b45b") {
+        const marker = window as typeof window & { __editableRay?: { x: number; y: number } };
+        // The upper Scanner boundary is rendered before the lower boundary.
+        if (marker.__editableRay === undefined) marker.__editableRay = { x, y };
+      }
+      return original.call(this, x, y);
+    };
+  });
+  await page.route("**/api/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() === "POST" && url.pathname !== "/api/workspace/symbol") writes.push(url.pathname);
+    if (url.pathname === "/api/workspace/signal-geometry") {
+      const id = url.searchParams.get("signal_id") ?? "";
+      requested.push(id);
+      if (id === b) await pendingB;
+      if (id !== a && id !== b) {
+        await route.fulfill({ status: 404, contentType: "application/json", body: '{"ok":false}' });
+        return;
+      }
+      await route.fulfill({ json: {
+        ok: true, snapshot_revision: (id === a ? "a" : "c").repeat(64),
+        bars_sha256: "b".repeat(64), latest_review: null,
+        original_pattern: id === a ? "Rising Wedge" : "Falling Wedge",
+        snapshot: {
+          schema_version: 1, signal_id: id, symbol: "BTCUSDT", timeframe: "5",
+          bars: [
+            { open_time_ms: 1800000000000, open: 100, high: 115, low: 95, close: 110 },
+            { open_time_ms: 1800000300000, open: 110, high: 116, low: 96, close: 102 },
+            { open_time_ms: 1800000600000, open: 102, high: 117, low: 97, close: 111 },
+          ],
+          boundaries: [
+            { boundary_id: "upper", kind: "ray", anchors: [
+              { bar_open_time_ms: 1800000000000, price: 115 },
+              { bar_open_time_ms: 1800000600000, price: id === a ? 117 : 113 },
+            ] },
+            { boundary_id: "lower", kind: "ray", anchors: [
+              { bar_open_time_ms: 1800000000000, price: 95 },
+              { bar_open_time_ms: 1800000600000, price: id === a ? 97 : 92 },
+            ] },
+          ],
+        },
+      }});
+      return;
+    }
+    if (url.pathname === "/api/workspace/symbol" && request.method() === "POST") {
+      await route.fulfill({ json: { ok: true, symbol: "BTCUSDT", generation: 101 } });
+      return;
+    }
+    await route.fulfill({ status: 503, contentType: "application/json", body: '{"ok":false}' });
+  });
+  const target = (id: string) => "/?mode=EDITOR&symbol=BTCUSDT&timeframe=5m&signal_id=" + encodeURIComponent(id);
+  const navigate = async (id: string) => page.evaluate(url => {
+    history.replaceState({}, "", url);
+    window.dispatchEvent(new Event("pageshow"));
+  }, target(id));
+  const pattern = page.getByRole("combobox", { name: "Правильный паттерн" });
+  const save = page.getByRole("button", { name: "Передать исправление" });
+  await page.goto(target(a));
+  await expect(pattern).toHaveValue("Rising Wedge");
+  const cache = (id: string) => page.evaluate((sourceId) => {
+    const key = "bybitscanner:editor-drawings:v1:BTCUSDT:5m:" + sourceId;
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw).drawings : null;
+  }, id);
+  await expect.poll(() => cache(a)).not.toBeNull();
+  const originalA = await cache(a);
+  await expect.poll(() => page.evaluate(() => (
+    (window as typeof window & { __editableRay?: { x: number; y: number } }).__editableRay ?? null
+  ))).not.toBeNull();
+  const rayStart = await page.evaluate(() => (
+    (window as typeof window & { __editableRay: { x: number; y: number } }).__editableRay
+  ));
+  const canvas = page.getByRole("application", { name: "Interactive market chart" }).locator("canvas.drawing-overlay");
+  const rect = await canvas.boundingBox();
+  expect(rect).not.toBeNull();
+  const x = rect!.x + rayStart.x;
+  const y = rect!.y + rayStart.y;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 2, y + 50, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(() => cache(a)).not.toEqual(originalA);
+  const draftA = await cache(a);
+  expect(draftA).toHaveLength(2);
+  try {
+    await navigate(b);
+    await expect.poll(() => requested).toContain(b);
+    await expect(page.getByText("Загрузка сохранённых линий исходного сигнала…")).toBeVisible();
+    await expect(pattern).toHaveCount(0);
+    await expect(save).toHaveCount(0);
+  } finally {
+    releaseB();
+  }
+  await expect(pattern).toHaveValue("Falling Wedge");
+  await expect.poll(async () => (await cache(b))?.[0]?.anchors?.[0]?.price).toBe(115);
+  expect(await cache(a)).toEqual(draftA);
+  await navigate(missing);
+  await expect(page.getByText("Исходная геометрия недоступна. Текущие свечи не заменяют исходный сигнал.")).toBeVisible();
+  await expect(pattern).toHaveCount(0);
+  await expect(save).toHaveCount(0);
+  // A fresh mount of A must recover the edited anchors, not B or its own seed.
+  await navigate(a);
+  await expect(pattern).toHaveValue("Rising Wedge");
+  await expect(save).toBeEnabled();
+  await expect.poll(() => cache(a)).toEqual(draftA);
+  expect(await cache(a)).not.toEqual(originalA);
+  expect(writes).toEqual([]);
 });
 
 

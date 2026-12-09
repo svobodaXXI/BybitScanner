@@ -53,7 +53,7 @@ function validCatalog(value: unknown): value is AccountCatalog {
 
 export function AccountMenu({
   open, onToggle, workspaceProjection = null, onActiveAccountChange,
-  mode, selectedAccountId, onSelectAccount, modeAccountError,
+  mode, selectedAccountId, otherWorkspaceAccountId, onSelectAccount, modeAccountError,
 }: {
   open: boolean;
   onToggle: () => void;
@@ -61,6 +61,7 @@ export function AccountMenu({
   onActiveAccountChange?: (account: { id: string; name: string } | null) => void;
   mode?: AccountMode;
   selectedAccountId?: string | null;
+  otherWorkspaceAccountId?: string | null;
   onSelectAccount?: (mode: AccountMode, account: ModeAccountDescriptor) => Promise<void>;
   modeAccountError?: string | null;
 }) {
@@ -73,6 +74,7 @@ export function AccountMenu({
   const [mainInventoryLoading, setMainInventoryLoading] = useState<string | null>(null);
   const mainInventoryRequest = useRef(0);
   const [addOpen, setAddOpen] = useState(false);
+  const [addKind, setAddKind] = useState<"BYBIT_MAIN" | null>(null);
   const [name, setName] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
@@ -159,7 +161,7 @@ export function AccountMenu({
   }, []);
 
   useEffect(() => {
-    if ((open && mode !== "AUTOPILOT") || (mode === "TERMINAL" && selectedAccountId?.startsWith("bybit-")))
+    if (open || (mode === "TERMINAL" && selectedAccountId?.startsWith("bybit-")))
       void refreshManualMain();
   }, [open, mode, selectedAccountId]);
 
@@ -186,15 +188,60 @@ export function AccountMenu({
     : active;
   const selectedVerified = !mode || Boolean(workspaceProjection &&
     workspaceProjection.account_id === selectedAccountId);
+  const currentAccountId = mode ? selectedAccountId : catalog?.active_account_id;
+  const currentClass = (id: string) => id === currentAccountId
+    ? ` is-current${selectedVerified ? " is-verified-current" : ""}` : "";
+  const currentLabel = mode ? "Текущий" : "Current";
+  const workspaceRole = (account: AccountDescriptor) => {
+    if (!mode) return null;
+    const current = account.id === currentAccountId;
+    const other = account.id === otherWorkspaceAccountId;
+    if (!current && !other) return <span className="account-robot-role">Не подключён</span>;
+    const robot = current ? mode === "AUTOPILOT" : mode === "TERMINAL";
+    const ready = ["READY", "READ_ONLY"].includes(account.status) && (!current || selectedVerified);
+    return <span className={`account-robot-role${ready ? " account-role-connected" : ""}`}>
+      {robot
+        ? ready ? "Подключён к Роботу" : "Счёт Робота"
+        : ready ? "Подключён к Терминалу" : "Счёт Терминала"}
+    </span>;
+  };
+  const selectionRank = (id: string) => id === currentAccountId ? 0 : id === otherWorkspaceAccountId ? 1 : 2;
   useEffect(() => {
     onActiveAccountChange?.(selected ? { id: selected.id, name: selected.display_name } : null);
   }, [selected?.display_name, selected?.id, onActiveAccountChange]);
   const closeAdd = () => {
     setAddOpen(false);
+    setAddKind(null);
     setName("");
     setApiKey("");
     setApiSecret("");
     setSubmitError("");
+  };
+
+  const checkMainConnection = async () => {
+    if (submitInFlight.current) return;
+    submitInFlight.current = true;
+    setSubmitting(true);
+    setSubmitError("");
+    try {
+      // Intentionally invalid schema: MAIN rejects {} before provision or Bybit access.
+      // Do not read the form, send credentials, retry automatically, or change routes.
+      const response = await fetch(marketApiRoutes.manualMainAccounts, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        redirect: "error",
+      });
+      const payload = await response.json().catch(() => null) as { ok?: boolean; error?: string } | null;
+      setSubmitError(response.status === 400 && payload?.ok === false && payload.error === "invalid_account_payload"
+        ? "MAIN transport verified (HTTP 400). No account was submitted."
+        : `MAIN transport probe: HTTP ${response.status}. Account registration not verified.`);
+    } catch {
+      setSubmitError("MAIN transport probe: no readable HTTP response. No credentials sent.");
+    } finally {
+      submitInFlight.current = false;
+      setSubmitting(false);
+    }
   };
 
   const submitAccount = async () => {
@@ -202,30 +249,55 @@ export function AccountMenu({
     submitInFlight.current = true;
     setSubmitting(true);
     setSubmitError("");
+    let stage: "PREPARE" | "FETCH" | "RESPONSE" = "PREPARE";
     try {
+      const body = JSON.stringify({ display_name: name.trim(), api_key: apiKey.trim(), api_secret: apiSecret });
+      stage = "FETCH";
       const response = await fetch(marketApiRoutes.manualMainAccounts, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ display_name: name.trim(), api_key: apiKey.trim(), api_secret: apiSecret }),
+        body,
       });
-      const payload = await response.json() as {
+      stage = "RESPONSE";
+      // Non-JSON replies (e.g. Nginx/owner-auth 401/413/502) must not hide
+      // the failing boundary. Never reflect request contents or raw response text.
+      const payload = await response.json().catch(() => null) as {
         ok?: boolean; error?: string; account_id?: string;
-      };
-      if (!response.ok || payload.ok !== true || !payload.account_id) {
+      } | null;
+      if (!response.ok || payload?.ok !== true || !payload?.account_id) {
         const messages: Record<string, string> = {
-          bybit_validation_failed: "Bybit rejected these credentials.",
-          credential_storage_failed: "Secure credential storage is unavailable.",
+          bybit_validation_failed: "Bybit rejected the account credentials or API permissions.",
+          credential_storage_failed: "Secure MAIN credential storage is unavailable.",
           invalid_account_payload: "Complete all account fields.",
           main_account_ineligible: "Only eligible Bybit MAINNET accounts can be connected.",
-          origin_required: "Open the authenticated HTTPS terminal before adding an account.",
+          origin_required: "MAIN requires an authenticated HTTPS session. Reopen the Terminal.",
+          account_provisioning_unavailable: "The MAIN service could not register the account.",
+          invalid_payload: "The MAIN service rejected the account request format.",
+          json_required: "The MAIN service requires a JSON request.",
         };
-        setSubmitError(messages[payload.error ?? ""] ?? "Account could not be added.");
+        const statusMessages: Record<number, string> = {
+          401: "Terminal session expired. Reopen the Terminal through Telegram.",
+          403: "MAIN account access was denied by the authenticated gateway.",
+          404: "MAIN account endpoint is not available on this server.",
+          413: "The MAIN gateway rejected the request size.",
+          415: "The MAIN gateway rejected the request content type.",
+          502: "The MAIN gateway cannot reach the MAIN service (HTTP 502).",
+          503: "The MAIN service is unavailable (HTTP 503).",
+          504: "The MAIN gateway timed out (HTTP 504).",
+        };
+        setSubmitError(
+          messages[payload?.error ?? ""]
+          ?? statusMessages[response.status]
+          ?? (response.ok
+            ? "Unexpected MAIN response. Check Accounts before retrying."
+            : "MAIN account request failed. Check Accounts before retrying."),
+        );
         return;
       }
       closeAdd();
       await refreshManualMain();
     } catch {
-      setSubmitError("Account could not be added.");
+      setSubmitError(`MAIN connection failed (${stage}). Check Accounts before retrying.`);
     } finally {
       submitInFlight.current = false;
       setSubmitting(false);
@@ -293,6 +365,78 @@ export function AccountMenu({
     }
   };
 
+  const catalogCards = catalogError || !catalog || !active ? [<p key="catalog-unavailable" role="alert">Account catalog unavailable</p>] : catalog.accounts
+              .filter((account) => !mode || account.provider === "PAPER")
+              .sort((a, b) => selectionRank(a.id) - selectionRank(b.id))
+              .map((account) => (
+              <article
+                className={`account-card ${account.environment.toLowerCase()} status-${account.status.toLowerCase()}${currentClass(account.id)}`}
+                aria-current={account.id === currentAccountId ? "true" : undefined}
+                key={account.id}
+                onClick={() => account.id !== (mode ? selectedAccountId : catalog.active_account_id)
+                  && !switching && setConfirmAccount(account)}
+              >
+                <div className="account-card-title">
+                  <strong>{account.display_name}</strong>
+                  {account.id === (mode ? selectedAccountId : catalog.active_account_id) ? <span
+                    aria-label="Current account golden key"
+                    className="account-switch-key account-current-key"
+                    role="img"
+                  ><span className="account-key-head" /><span className="account-key-shaft" /></span> : null}
+                </div>
+                <small>{account.provider === account.environment ? account.provider : `${account.provider} · ${account.environment}`} · {account.status === "READY" ? <span className="account-ready-status">READY</span> : account.status}</small>
+                {account.id === currentAccountId ? <span>{currentLabel}</span> : null}
+                {workspaceRole(account)}
+                {refreshError[account.id] ? <small className="account-refresh-error" role="alert">{refreshError[account.id]}</small> : null}
+                {account.provider === "BYBIT" ? <button
+                  className="account-refresh-button"
+                  disabled={refreshingAccount === account.id}
+                  onClick={(event) => { event.stopPropagation(); void refreshLiveAccount(account.id); }}
+                  type="button"
+                >{refreshingAccount === account.id ? "Refreshing…" : account.status === "DISCONNECTED" || account.status === "ERROR" ? "Reconnect" : "Refresh"}</button> : null}
+              </article>
+            ));
+  const mainCards = [...manualMain].sort((a, b) => selectionRank(a.id) - selectionRank(b.id)).map((account) => (
+              <article className={`account-card mainnet manual-main-account status-${account.status.toLowerCase()}${mode === "TERMINAL" ? currentClass(account.id) : ""}`} key={account.id} aria-label="Manual MAIN account"
+                aria-current={mode === "TERMINAL" && account.id === currentAccountId ? "true" : undefined}>
+                <div className="account-card-title">
+                  <strong>{account.display_name}</strong>
+                  {mode === "TERMINAL" && account.id === currentAccountId ? <span
+                    aria-label="Current account golden key" className="account-switch-key account-current-key" role="img"
+                  ><span className="account-key-head" /><span className="account-key-shaft" /></span> : null}
+                </div>
+                <small>BYBIT · MAINNET · {account.status === "READY" ? <span className="account-ready-status">READY</span> : account.status}</small>
+                {mode === "TERMINAL" && account.id === currentAccountId ? <span>{currentLabel}</span> : null}
+                {workspaceRole(account)}
+                {mode !== "AUTOPILOT" ? <>
+                <small>{workspaceProjection?.account_id === account.id && workspaceProjection.read_only === false
+                  ? "Manual MAIN trading verified for this session."
+                  : "Trading requires independent MAIN authorization; read-only until verified."}</small>
+                {mode === "TERMINAL" && account.id !== selectedAccountId ? (
+                  <button type="button" disabled={switching}
+                    onClick={() => setConfirmAccount(account)}>Select MAIN</button>
+                ) : null}
+                <button type="button" disabled={mainInventoryLoading === account.id}
+                  onClick={() => void openMainInventory(account)}>
+                  {mainInventoryLoading === account.id ? "Loading positions…" : "All MAIN positions"}
+                </button>
+                {refreshError[account.id] ? <small role="alert">{refreshError[account.id]}</small> : null}
+                <button type="button" disabled={refreshingAccount === account.id}
+                  onClick={() => void (async () => {
+                    setRefreshingAccount(account.id);
+                    try {
+                      const response = await fetch(marketApiRoutes.manualMainRefresh(account.id), { method: "POST" });
+                      if (!response.ok) throw new Error("main_refresh_failed");
+                      await refreshManualMain();
+                      setRefreshError((current) => ({ ...current, [account.id]: "" }));
+                    } catch {
+                      setRefreshError((current) => ({ ...current, [account.id]: "MAIN refresh failed." }));
+                    } finally { setRefreshingAccount(null); }
+                  })()}>{refreshingAccount === account.id ? "Refreshing MAIN…" : "Refresh MAIN"}</button>
+                </> : null}
+              </article>
+            ));
+
   return (
     <div className="paper-account-control">
       <TradingControlButton
@@ -312,7 +456,7 @@ export function AccountMenu({
             ? selected.provider === "PAPER" ? "PAPER" : selected.display_name
             : mode ? "UNAVAILABLE" : catalogError ? "UNAVAILABLE" : "LOADING"}</strong>
           <small>{selected && selectedVerified
-            ? `${selected.provider} · ${selected.status}`
+            ? selected.provider === "PAPER" ? selected.status : `${selected.provider} · ${selected.status}`
             : mode ? "SELECTED ACCOUNT UNAVAILABLE" : "ACCOUNT STATUS"}</small>
         </span>
       </TradingControlButton>
@@ -348,68 +492,12 @@ export function AccountMenu({
               <strong>Accounts</strong>
               <button aria-label="Close Accounts" className="account-menu-close" onClick={onToggle} type="button">×</button>
             </header>
-            {catalogError || !catalog || !active ? <p role="alert">Account catalog unavailable</p> : catalog.accounts
-              .filter((account) => !mode || account.provider === "PAPER")
-              .map((account) => (
-              <article
-                className={`account-card ${account.environment.toLowerCase()} status-${account.status.toLowerCase()}`}
-                key={account.id}
-                onClick={() => account.id !== (mode ? selectedAccountId : catalog.active_account_id)
-                  && !switching && setConfirmAccount(account)}
-              >
-                <div className="account-card-title">
-                  <strong>{account.display_name}</strong>
-                  {account.id === (mode ? selectedAccountId : catalog.active_account_id) ? <span
-                    aria-label="Current account golden key"
-                    className="account-switch-key account-current-key"
-                    role="img"
-                  ><span className="account-key-head" /><span className="account-key-shaft" /></span> : null}
-                </div>
-                <small>{account.provider} · {account.environment} · {account.status}</small>
-                {account.id === (mode ? selectedAccountId : catalog.active_account_id) ? <span>Current</span> : null}
-                {refreshError[account.id] ? <small className="account-refresh-error" role="alert">{refreshError[account.id]}</small> : null}
-                {account.provider === "BYBIT" ? <button
-                  className="account-refresh-button"
-                  disabled={refreshingAccount === account.id}
-                  onClick={(event) => { event.stopPropagation(); void refreshLiveAccount(account.id); }}
-                  type="button"
-                >{refreshingAccount === account.id ? "Refreshing…" : account.status === "DISCONNECTED" || account.status === "ERROR" ? "Reconnect" : "Refresh"}</button> : null}
-              </article>
-            ))}
-            {mode !== "AUTOPILOT" && manualMain.map((account) => (
-              <article className="account-card mainnet" key={account.id} aria-label="Manual MAIN account">
-                <strong>{account.display_name}</strong>
-                <small>BYBIT · MAINNET · {account.status} · Separate MAIN service</small>
-                <small>{workspaceProjection?.account_id === account.id && workspaceProjection.read_only === false
-                  ? "Manual MAIN trading verified for this session."
-                  : "Trading requires independent MAIN authorization; read-only until verified."}</small>
-                {mode === "TERMINAL" && account.id !== selectedAccountId ? (
-                  <button type="button" disabled={switching}
-                    onClick={() => setConfirmAccount(account)}>Select MAIN</button>
-                ) : null}
-                <button type="button" disabled={mainInventoryLoading === account.id}
-                  onClick={() => void openMainInventory(account)}>
-                  {mainInventoryLoading === account.id ? "Loading positions…" : "All MAIN positions"}
-                </button>
-                {refreshError[account.id] ? <small role="alert">{refreshError[account.id]}</small> : null}
-                <button type="button" disabled={refreshingAccount === account.id}
-                  onClick={() => void (async () => {
-                    setRefreshingAccount(account.id);
-                    try {
-                      const response = await fetch(marketApiRoutes.manualMainRefresh(account.id), { method: "POST" });
-                      if (!response.ok) throw new Error("main_refresh_failed");
-                      await refreshManualMain();
-                      setRefreshError((current) => ({ ...current, [account.id]: "" }));
-                    } catch {
-                      setRefreshError((current) => ({ ...current, [account.id]: "MAIN refresh failed." }));
-                    } finally { setRefreshingAccount(null); }
-                  })()}>Refresh MAIN</button>
-              </article>
-            ))}
+            {mode === "TERMINAL" && manualMain.some(account => account.id === currentAccountId)
+              ? [...mainCards.slice(0, 1), ...catalogCards, ...mainCards.slice(1)] : [...catalogCards, ...mainCards]}
             {mainInventoryError ? <small role="alert">{mainInventoryError}</small> : null}
             {modeAccountError ? <small role="alert">{modeAccountError}</small> : null}
-            {mode !== "AUTOPILOT" && manualMainUnavailable ? <small role="status">Separate MAIN service unavailable; PAPER unchanged.</small> : null}
-            {mode !== "AUTOPILOT" ? <button className="account-add-button" onClick={() => setAddOpen(true)} type="button">+ Add MAIN account</button> : null}
+            {manualMainUnavailable ? <small role="status">Separate MAIN service unavailable; PAPER unchanged.</small> : null}
+            {mode !== "AUTOPILOT" ? <button className="account-add-button" onClick={() => setAddOpen(true)} type="button">+ Add New Account</button> : null}
           </section>
         </div>
       ) : null}
@@ -425,7 +513,7 @@ export function AccountMenu({
           <section aria-label="Confirm account switch" aria-modal="true" className="account-dialog" role="dialog">
             <header><strong>Switch workspace account?</strong></header>
             <p>{confirmAccount.display_name}</p>
-            <small>{confirmAccount.provider} · {confirmAccount.environment} · {confirmAccount.status}</small>
+            <small>{confirmAccount.provider === confirmAccount.environment ? confirmAccount.provider : `${confirmAccount.provider} · ${confirmAccount.environment}`} · {confirmAccount.status}</small>
             <p>{mode
               ? "Only this mode's account preference changes. Manual MAIN trading requires separate verified authority."
               : "The entire account-scoped workspace will switch. LIVE trading remains disabled."}</p>
@@ -445,15 +533,31 @@ export function AccountMenu({
           if (event.target === event.currentTarget) closeAdd();
         }}>
           <section aria-label="Add account" aria-modal="true" className="account-dialog" role="dialog">
-            <header><strong>Add Bybit MAIN account</strong><button aria-label="Close add account" onClick={closeAdd} type="button">×</button></header>
-            <small>Keys are sent only to the separate MAIN service. No real orders can be placed yet.</small>
-            <label>Account name<input value={name} onChange={(event) => setName(event.target.value)} /></label>
-            <label>API Key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} /></label>
-            <label>API Secret<input autoComplete="new-password" type="password" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} /></label>
-            {submitError ? <p role="alert">{submitError}</p> : null}
-            <button disabled={submitting || !name.trim() || !apiKey.trim() || !apiSecret.trim()} onClick={submitAccount} type="button">
-              {submitting ? "Validating…" : "Add account"}
-            </button>
+            <header><strong>{addKind === null ? "Add new account" : "Add Bybit MAIN account"}</strong><button aria-label="Close add account" onClick={closeAdd} type="button">×</button></header>
+            {addKind === null ? (
+              <>
+                <p>Choose the account type to connect.</p>
+                <button className="account-add-button" type="button" onClick={() => setAddKind("BYBIT_MAIN")}>Bybit MAIN · Real account</button>
+                <small>Other account types are not supported yet. PAPER is managed separately.</small>
+              </>
+            ) : (
+              <>
+                <small>Keys are sent only to the separate MAIN service. Live trading requires independent authorization.</small>
+                <label>Account name<input value={name} onChange={(event) => setName(event.target.value)} /></label>
+                <label>API Key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} /></label>
+                <label>API Secret<input autoComplete="new-password" type="password" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} /></label>
+                {submitError ? <p role="alert">{submitError}</p> : null}
+                <button className="account-add-submit-button" disabled={submitting || !name.trim() || !apiKey.trim() || !apiSecret.trim()} onClick={submitAccount} type="button">
+                  {submitting ? "Validating…" : "Add Account"}
+                </button>
+                <button type="button" disabled={submitting} onClick={() => void checkMainConnection()}>
+                  Check MAIN connection (no keys)
+                </button>
+                <button type="button" disabled={submitting} onClick={() => {
+                  setName(""); setApiKey(""); setApiSecret(""); setSubmitError(""); setAddKind(null);
+                }}>Account types</button>
+              </>
+            )}
           </section>
         </div>
       ) : null}

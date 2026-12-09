@@ -127,15 +127,51 @@ class FormatPositionCardTests(unittest.TestCase):
             realized_pnl_pct=Decimal("-2.02"), fees_costs_usdt=Decimal("0.0013"),
         )
         card = format_position_card(_view(is_open=False, trade=trade, fees_usdt=Decimal("0.0026")))
-        self.assertIn("Статус: закрыта", card)
-        self.assertIn("Выход: 0.0249 (по стопу)", card)
-        # Before fees, then entry + exit fees and (-0.05 - 0.0026) / (100 * 0.0254) * 100.
-        self.assertIn(
-            "Итог: -0.05 USDT (до комиссий), комиссии 0.0026 USDT (вход + выход), "
-            "-2.07% (после комиссий)",
-            card,
-        )
+        self.assertEqual(card.splitlines()[:3], [
+            "SAGAUSDT · LONG",
+            "Нисходящий клин",
+            "Итог: -0.0526 USDT (-2.07%) (комиссия: 0.0026 USDT)",
+        ])
+        self.assertNotIn("Статус: закрыта", card)
+        self.assertNotIn("Паттерн:", card)
+        self.assertNotIn("Выход:", card)
+        # (-0.05 - 0.0026) / (100 * 0.0254) * 100 = -2.07%.
+        self.assertIn("Итог: -0.0526 USDT (-2.07%) (комиссия: 0.0026 USDT)", card)
+        self.assertNotIn("до комиссий", card)
+        self.assertNotIn("после комиссий", card)
         self.assertNotIn("PnL:", card)
+
+    def test_closed_pattern_names_are_russian_for_every_traded_family(self):
+        translations = {
+            "Falling Wedge": "Нисходящий клин",
+            "Rising Wedge": "Восходящий клин",
+            "Triangle Compression": "Треугольник",
+            "IKIGAI_BOX": "Коробка Икигаи",
+            "L-shape": "Г-образная",
+            "Double Top": "Двойная вершина",
+            "Double Bottom": "Двойное дно",
+            "MIRROR": "Источник не подтверждён",
+        }
+        for source, label in translations.items():
+            with self.subTest(source=source):
+                view = _view(is_open=False, pattern=source,
+                             fees_usdt=Decimal("0.0026"),
+                             trade=_trade(realized_pnl_usdt=Decimal("-0.05")))
+                card = format_position_card(view).splitlines()
+                self.assertEqual(card[0], "SAGAUSDT · LONG")
+                self.assertEqual(card[1], label)
+                self.assertTrue(card[2].startswith("Итог: -0.0526 USDT"))
+                self.assertNotIn("Статус: закрыта", "\n".join(card))
+                self.assertNotIn("Паттерн:", "\n".join(card))
+
+    def test_closed_missing_fees_are_not_presented_as_net(self):
+        view = _view(is_open=False, fees_usdt=None,
+                     trade=_trade(realized_pnl_usdt=Decimal("1.25")))
+        lines = format_position_card(view).splitlines()
+        self.assertEqual(lines[:3], [
+            "SAGAUSDT · LONG", "Нисходящий клин", "Итог: — (комиссия: —)",
+        ])
+        self.assertNotIn("+1.25 USDT", "\n".join(lines))
 
     def test_caption_fits_telegram_limit(self):
         card = format_position_card(_view(pattern="X" * 2000))
@@ -305,7 +341,7 @@ class LoadPositionViewTests(unittest.TestCase):
                 self.assertEqual([(m.side, m.filled) for m in view.markers],
                                  [("Buy", True), ("Buy", True), ("Sell", True)])
                 self.assertIn(
-                    "комиссии 0.0026 USDT (вход + выход), -2.07% (после комиссий)",
+                    "Итог: -0.0526 USDT (-2.07%) (комиссия: 0.0026 USDT)",
                     format_position_card(view),
                 )
 
@@ -410,6 +446,118 @@ class RenderPositionChartTests(unittest.TestCase):
             render_position_chart(_view(markers=markers), _candles(), Path(directory) / "x.png")
         self.assertEqual([c.args[1] for c in draw.call_args_list], [40, 40, 40, 41])
         self.assertTrue(plot.call_args.kwargs["title"].endswith("| LONG | 5m"))
+
+    def test_shared_marker_path_and_style_at_both_png_dpis(self):
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import to_rgba
+        import numpy as np
+
+        for dpi in (100, 120):
+            fig, ax = plt.subplots(dpi=dpi)
+            try:
+                for side, sign, color in (("Buy", 1, "#00a152"), ("Sell", -1, "#d50000")):
+                    for filled in (True, False):
+                        chart._draw_marker(ax, 2, 1.2345, side, filled=filled)
+                        mark = ax.collections[-1]
+                        scale = np.sqrt(mark.get_sizes()[0]) * dpi / 72
+                        pixels = mark.get_paths()[0].vertices[:3] * scale
+                        np.testing.assert_allclose(pixels, [
+                            [0, 8 * sign], [-7, -6 * sign], [7, -6 * sign],
+                        ])
+                        np.testing.assert_allclose(mark.get_offsets(), [[2, 1.2345]])
+                        np.testing.assert_allclose(mark.get_edgecolor()[0],
+                                                   to_rgba("#000000" if filled else color))
+                        self.assertAlmostEqual(mark.get_linewidths()[0] * dpi / 72,
+                                               0.8 if filled else 1.8)
+                        if filled:
+                            np.testing.assert_allclose(mark.get_facecolor()[0], to_rgba(color))
+                        else:
+                            self.assertEqual(len(mark.get_facecolor()), 0)
+            finally:
+                plt.close(fig)
+
+    def test_shared_index_boundaries_match_signal_and_robot_coordinate_spaces(self):
+        import chart_clean
+        from scanner_geometry_cursor import (
+            build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+        )
+
+        for minutes in (1, 5):
+            for pattern, slopes in (("Falling Wedge", (-0.00001, -0.000002)),
+                                    ("Rising Wedge", (0.00001, 0.00002)),
+                                    ("Triangle Compression", (-0.00001, 0.00001))):
+                with self.subTest(minutes=minutes, pattern=pattern):
+                    candles = _candles(300)
+                    candles["time"] = CANDLES_START_MS + np.arange(300) * minutes * 60_000
+                    geometry = {
+                        "current_index": 239, "apex": {"index": 250},
+                        "upper_line": {"slope": slopes[0], "intercept": 0.030,
+                                       "anchor_index": 180},
+                        "lower_line": {"slope": slopes[1], "intercept": 0.024,
+                                       "anchor_index": 200},
+                    }
+                    result = {"timeframe": str(minutes), "scanner_source_timeframe": str(minutes),
+                              "pattern": pattern, "geometry": geometry}
+                    offset, _ = chart_clean._chart_window(candles, result)
+                    snapshot = {
+                        "robot_geometry": project_frozen_geometry_to_robot_1m(
+                            geometry, source_timeframe=str(minutes)),
+                        "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                            geometry_index=239,
+                            source_candle_time_ms=int(candles.iloc[239]["time"]),
+                            timeframe="1"),
+                    }
+                    actual = chart._pattern_lines(_view(signal_snapshot=snapshot),
+                                                  candles["time"].to_numpy())
+                    with tempfile.TemporaryDirectory() as directory:
+                        with (
+                            patch.object(chart_clean, "CHARTS_DIR", directory),
+                            patch.object(chart_clean.mpf, "plot", wraps=chart_clean.mpf.plot) as plot,
+                        ):
+                            chart_clean.draw_chart(candles, [], [], "SAGAUSDT", result)
+                        self.assertEqual(len(list(Path(directory).glob("*.png"))), 1)
+                        signal = plot.call_args.kwargs["addplot"]
+                    self.assertEqual(len(actual), 2)
+                    source_indices = np.arange(offset, 300)
+                    for key, line, robot in zip(("upper_line", "lower_line"), signal, actual):
+                        frozen = geometry[key]
+                        prices = frozen["slope"] * source_indices + frozen["intercept"]
+                        expected = np.where(source_indices >= frozen["anchor_index"], prices, np.nan)
+                        np.testing.assert_allclose(line["data"], expected, equal_nan=True)
+                        # Signal keeps its original post-apex continuation;
+                        # Robot keeps its original apex cutoff.
+                        np.testing.assert_allclose(robot[offset:],
+                            np.where(source_indices <= 250, expected, np.nan), equal_nan=True)
+                        self.assertTrue(np.isnan(robot[251:]).all())
+
+    def test_shared_mirror_projection_preserves_source_and_confirmation_cutoffs(self):
+        from mirror_event_chart import project_frozen_boundary_points
+
+        times = np.array([0, 300_000, 600_000, 900_000, 1_200_000])
+        for slope, expected in ((1e-6, [10, 10.3, 10.6, 10.9]),
+                                (-1e-6, [10, 9.7, 9.4, 9.1]),
+                                (0, [10, 10, 10, 10])):
+            with self.subTest(slope=slope):
+                boundary = {"anchor_time_ms": 300_000, "anchor_price": 10,
+                            "slope_per_ms": slope, "as_of_time_ms": 900_000}
+                source = project_frozen_boundary_points(boundary, times)
+                self.assertEqual([i for i, _ in source], [1, 2, 3, 4])
+                np.testing.assert_allclose([p for _, p in source], expected)
+                for closed in (False, True):
+                    view = _view(mirror_boundary=boundary, pattern="MIRROR",
+                                 is_open=not closed,
+                                 trade=_trade(exit_time_ms=1_200_000 if closed else None))
+                    np.testing.assert_allclose(chart._mirror_boundary_line(view, times),
+                        [np.nan, np.nan, np.nan, *expected[2:]], equal_nan=True)
+                # An origin outside the candle window is not relocated.
+                self.assertEqual(project_frozen_boundary_points(boundary, times[3:]),
+                                 [(i, p) for i, (_, p) in enumerate(source[2:])])
+                missing = {k: v for k, v in boundary.items() if k != "as_of_time_ms"}
+                self.assertIsNone(chart._mirror_boundary_line(
+                    _view(mirror_boundary=missing), times))
+                self.assertEqual(project_frozen_boundary_points(missing, times), source)
+        with self.assertRaises(ValueError):
+            project_frozen_boundary_points({**boundary, "slope_per_ms": float("nan")}, times)
 
     def test_hollow_marker_has_outline_only(self):
         import matplotlib.pyplot as plt

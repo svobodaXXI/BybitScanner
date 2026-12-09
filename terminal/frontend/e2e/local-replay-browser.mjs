@@ -14,6 +14,28 @@ let browser;
 let stderr = "";
 server.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
 
+// Inspect the actual shared DrawingOverlay pixels, not only its input count.
+// A purple source line is distinct from the gold Fibonacci/manual strokes.
+// Allow antialiasing at the 1.25px reference width.
+function archiveLinePaintMatches(expectedCount) {
+  const projected = document.querySelector(".replay-execution-overlay")
+    ?.getAttribute("data-projected-original-geometry");
+  if (projected !== String(expectedCount)) return false;
+  const canvas = document.querySelector(".replay-drawing-layer canvas");
+  const ctx = canvas?.getContext("2d");
+  if (!ctx || !canvas.width || !canvas.height) return expectedCount === 0;
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  let hasPurple = false;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] > 48 && Math.abs(data[i] - 208) <= 8 &&
+        Math.abs(data[i + 1] - 140) <= 8 && Math.abs(data[i + 2] - 240) <= 8) {
+      hasPurple = true;
+      break;
+    }
+  }
+  return hasPurple === (expectedCount > 0);
+}
+
 async function waitForLocalUrl() {
   let stdout = "";
   return await new Promise((resolve, reject) => {
@@ -74,8 +96,16 @@ try {
   await page.route("**/local-replay/history-stream?*", async route => {
     await route.fulfill({ status: 502, contentType: "text/plain", body: "Mock Scanner unavailable" });
   });
+  // A browser window always identifies the actual loopback server release.
+  const installedSha = "7dab02c7348c11da74407a8800d6dd9770e56937";
+  await page.route("**/local-replay/desktop-version", async route => {
+    await route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify({ sha: installedSha }) });
+  });
   await page.goto(localUrl, { waitUntil: "networkidle" });
   await page.getByRole("heading", { name: "Машина времени" }).waitFor();
+  await page.getByText("v7dab02c7", { exact: true }).waitFor();
+  assert.equal(await page.title(), "Машина времени · v7dab02c7");
   assert.equal(await page.locator(".replay-badge").count(), 0,
     "no SIMULATION ONLY header badge");
   assert.equal(await page.locator(".replay-run-heading span").count(), 0,
@@ -92,19 +122,27 @@ try {
   assert.equal(await page.getByRole("button", { name: "Пуск" }).isDisabled(), true,
     "▶ becomes available after Apply");
 
-  // Universal setup config changes only local React state, never live/PAPER IO.
+  // One uniform Russian list; composite Mirror must affect actual selected IDs.
   const setup = page.getByRole("region", { name: "Настройка стратегий и периода" });
+  assert.equal(await setup.getByRole("button", { name: "Только клинья" }).count(), 0);
+  assert.equal(await setup.getByText("Универсальный симулятор", { exact: false }).count(), 0);
+  assert.equal(await setup.getByText("Независимые стратегии", { exact: true }).count(), 0);
+  const names = await setup.locator(".replay-run-strategy-list .replay-run-check").allInnerTexts();
+  assert.deepEqual(names, [
+    "Все стратегии", "Миррор-комплекс", "Зеркальные уровни",
+    "Граница паттерна", "Клинья", "Коробка Икигай", "Г-образная",
+    "Треугольник", "Трендовые H1/M5",
+  ]);
   const all = setup.getByRole("checkbox", { name: "Все стратегии" });
   await all.check();
-  assert.equal(await setup.getByRole("checkbox", { name: "Mirror — комплекс" }).isChecked(), true);
-  assert.equal(await setup.getByRole("checkbox", { name: "Восходящий клин" }).isChecked(), true);
-  assert.equal(await setup.getByRole("checkbox", { name: "Ikigai Box" }).isChecked(), true);
-  await setup.getByRole("checkbox", { name: "Ikigai Box" }).uncheck();
-  assert.equal(await setup.getByRole("checkbox", { name: "Mirror — комплекс" }).isChecked(), true);
-  await setup.getByRole("button", { name: "Только клинья" }).click();
-  assert.equal(await setup.getByRole("checkbox", { name: "Mirror — комплекс" }).isChecked(), false);
-  assert.equal(await setup.getByRole("checkbox", { name: "Восходящий клин" }).isChecked(), true);
-  assert.equal(await setup.getByRole("checkbox", { name: "Нисходящий клин" }).isChecked(), true);
+  assert.equal(await setup.getByRole("checkbox", { name: "Миррор-комплекс" }).isChecked(), true);
+  assert.equal(await setup.getByRole("checkbox", { name: "Клинья" }).isChecked(), true);
+  assert.equal(await setup.getByRole("checkbox", { name: "Коробка Икигай" }).isChecked(), true);
+  await setup.getByRole("checkbox", { name: "Коробка Икигай" }).uncheck();
+  assert.equal(await setup.getByRole("checkbox", { name: "Миррор-комплекс" }).isChecked(), false);
+  await setup.getByRole("button", { name: "Снять все" }).click();
+  await setup.getByRole("checkbox", { name: "Клинья" }).check();
+  assert.equal(await setup.getByRole("checkbox", { name: "Миррор-комплекс" }).isChecked(), false);
   assert.equal(await setup.getByRole("checkbox", { name: "Зеркальные уровни" }).isChecked(), false);
   const startUtc = setup.getByLabel("Начало прогона UTC");
   const endUtc = setup.getByLabel("Конец прогона UTC");
@@ -240,7 +278,8 @@ try {
   });
   await page.reload({ waitUntil: "networkidle" });
   const readySetup = page.getByRole("region", { name: "Настройка стратегий и периода" });
-  await readySetup.getByRole("button", { name: "Только клинья" }).click();
+  await readySetup.getByRole("button", { name: "Снять все" }).click();
+  await readySetup.getByRole("checkbox", { name: "Клинья" }).check();
   await readySetup.getByLabel("Начало прогона UTC").fill("2026-10-01T12:34");
   await readySetup.getByLabel("Конец прогона UTC").fill("2026-10-02T12:33");
   await readySetup.getByLabel("Виртуальный депозит").fill("1000");
@@ -295,7 +334,8 @@ try {
   assert.equal(requests.filter(url => url.includes("/api/") || url.includes("/v5/")).length, 0);
   // Unsupported virtual strategy Apply correctly clears previous replay.
   // Restore the explicit synthetic fixture for the independent player tests.
-  await readySetup.getByRole("button", { name: "Только клинья" }).click();
+  await readySetup.getByRole("button", { name: "Снять все" }).click();
+  await readySetup.getByRole("checkbox", { name: "Клинья" }).check();
   await page.getByRole("button", { name: "Пример", exact: true }).click();
 
   // The entire replay control surface belongs beside the M5/H1 switch,
@@ -528,7 +568,8 @@ try {
   const bounds = page.getByRole("region", { name: "Настройка стратегий и периода" });
   // Prior rejection test selected all unsupported strategies: restore a runnable
   // selection before applying a new market-only public-history interval.
-  await bounds.getByRole("button", { name: "Только клинья" }).click();
+  await bounds.getByRole("button", { name: "Снять все" }).click();
+  await bounds.getByRole("checkbox", { name: "Клинья" }).check();
   await bounds.getByRole("textbox", { name: "Координаты прогона" })
     .fill("BTCUSDT | 2026-10-01T00:00 | 2026-10-01T23:59");
   await bounds.getByRole("button", { name: "Применить" }).click();
@@ -539,7 +580,7 @@ try {
   await marketError.waitFor();
   assert.equal(await page.locator(".replay-chart-shell").count(), 0,
     "failed public market download cannot resurrect old market candles");
-  await bounds.getByRole("checkbox", { name: "Ikigai Box" }).check();
+  await bounds.getByRole("checkbox", { name: "Коробка Икигай" }).check();
   await bounds.getByRole("button", { name: "Применить" }).click();
   await page.getByText("РЕАЛЬНЫЕ СВЕЧИ BYBIT", { exact: false }).waitFor();
   assert.equal(publicMarketAttempts, 2);
@@ -674,8 +715,7 @@ try {
   assert.equal(await overlay.getAttribute("data-painted-priors"), "0");
   assert.equal(await overlay.getAttribute("data-visible-early-geometry"), "0");
   assert.equal(await overlay.getAttribute("data-visible-fills"), "0");
-  assert.equal(await bounds.getByRole("checkbox", { name: "Восходящий клин" }).isChecked(), true);
-  assert.equal(await bounds.getByRole("checkbox", { name: "Нисходящий клин" }).isChecked(), true);
+  assert.equal(await bounds.getByRole("checkbox", { name: "Клинья" }).isChecked(), true);
 
   // Exported PAPER facts are marked as HOLLOW rings at their original prices,
   // separate from virtual triangles. No extra /api or private exchange call.
@@ -711,7 +751,7 @@ try {
       ],
     },
     execution_allocations: [
-      { execution_id: "exec-1", order_id: "order-1", order_side: "Buy",
+      { execution_id: "exec-" + "b".repeat(120), order_id: "order-" + "a".repeat(120), order_side: "Buy",
         execution_price: "100.12345678", allocated_quantity: "2", allocated_fee: "0.05",
         occurred_at_ms: t + 2 * 300000 + 2123, allocation_role: "OPEN", controller: "ROBOT" },
       { execution_id: "exec-2", order_id: "order-2", order_side: "Sell",
@@ -735,6 +775,9 @@ try {
       boundaries: [{ boundary_id: "lower", kind: "segment", anchors: [
         { bar_open_time_ms: t, price: 99 },
         { bar_open_time_ms: t + 300000, price: 100 },
+      ] }, { boundary_id: "box_fibonacci", kind: "fibonacci", anchors: [
+        { bar_open_time_ms: t, price: 99 },
+        { bar_open_time_ms: t + 300000, price: 100 },
       ] }],
     },
   };
@@ -744,6 +787,28 @@ try {
   });
   const factNote = page.getByRole("status", { name: "PAPER факты сделки" });
   await factNote.waitFor();
+  // Imported exact D2 Falling Wedge narrows selection to one direction,
+  // while every visible Historical Period coordinate inherits the episode.
+  await page.waitForFunction(() =>
+    document.querySelector("[data-selected-strategies]")?.getAttribute("data-selected-strategies") === "WEDGE_FALLING");
+  assert.equal(await bounds.locator("[data-selected-strategies]").getAttribute("data-selected-strategies"), "WEDGE_FALLING");
+  assert.equal(await bounds.getByRole("checkbox", { name: "Клинья" }).isChecked(), true);
+  assert.equal(await bounds.getByRole("checkbox", { name: "Миррор-комплекс" }).isChecked(), false);
+  assert.match(await bounds.locator(".replay-run-source-pattern").innerText(), /Нисходящий клин/);
+  const expectedStart = Math.max(300000, Math.floor((episodeFacts.opened_at_ms - 3600000) / 300000) * 300000);
+  const expectedEnd = Math.ceil((episodeFacts.closed_at_ms + 3600000) / 300000) * 300000 - 60000;
+  const fromValue = new Date(expectedStart).toISOString().slice(0, 16);
+  const toValue = new Date(expectedEnd).toISOString().slice(0, 16);
+  assert.equal(await bounds.getByLabel("Начало прогона UTC").inputValue(), fromValue);
+  assert.equal(await bounds.getByLabel("Конец прогона UTC").inputValue(), toValue);
+  assert.equal(await bounds.getByLabel("Координаты прогона").inputValue(),
+    `BTCUSDT | ${fromValue} | ${toValue} UTC`);
+  assert.match(await factNote.innerText(), /BTCUSDT · LONG · 2 исполнения · PnL: -1,00 USDT/);
+  assert.match(await factNote.innerText(), /Свечи M5 сопоставлены/);
+  assert.match(await page.locator('[aria-label="Фактические исполнения PAPER"]').innerText(), /1 \/ 1/);
+  assert.match(await page.locator(".replay-meta").innerText(), /Свечи \/ виртуальные входы \/ выходы/);
+  assert.doesNotMatch(await factNote.innerText(), /Gross PnL/);
+  await factNote.locator("summary").click();
   assert.match(await factNote.innerText(), /Треугольники на закрытых свечах/);
   assert.match(await factNote.innerText(), /JSON без криптографической подписи/);
   assert.match(await factNote.innerText(), /Falling Wedge · 5m · версия v1/);
@@ -767,7 +832,16 @@ try {
   assert.match(await rows.nth(2).innerText(), /Открытие позиции · Buy/);
   assert.match(await rows.nth(2).innerText(), /100\.12345678/);
   assert.match(await rows.nth(2).innerText(), /количество 2 · комиссия 0\.05 USDT/);
-  assert.match(await rows.nth(2).innerText(), /order_id order-1 · execution_id exec-1/);
+  assert.match(await rows.nth(2).innerText(), /order_id order-a{120} · execution_id exec-b{120}/);
+  // The owner's fixed-width journal must wrap arbitrarily long original IDs,
+  // retain all characters and never require horizontal scrolling.
+  const journalFits = await page.locator(".replay-events-list").evaluate((list) => {
+    const width = list.clientWidth;
+    const items = Array.from(list.querySelectorAll(".replay-evidence-event > span"));
+    return width > 0 && list.scrollWidth <= width + 1 &&
+      items.every((span) => span.clientWidth > 0 && span.scrollWidth <= span.clientWidth + 1);
+  });
+  assert.equal(journalFits, true, "exact PAPER IDs must wrap inside the journal without horizontal overflow");
   assert.match(await rows.nth(3).innerText(), /Закрытие позиции · Sell · причина STOP\/TAKE не подтверждена/);
   assert.match(await rows.nth(3).innerText(), /99\.5/);
   assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-fills"), "0",
@@ -775,22 +849,23 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "2");
   assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-scanner-observations"), "0");
-  await page.waitForFunction(() =>
-    document.querySelector(".replay-execution-overlay")?.dataset.visibleOriginalGeometry === "1");
+  await page.waitForFunction(archiveLinePaintMatches, 1);
   assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-fills"), "0",
     "a PAPER imported observation never becomes a SIMULATION fill");
   await page.getByRole("button", { name: "В начало" }).click();
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "0");
-  assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-original-geometry"), "0");
+  await page.waitForFunction(archiveLinePaintMatches, 0);
+  assert.equal(await page.locator('[data-paper-fibonacci-count="1"]').count(), 0);
   await page.waitForFunction(() => !document.querySelector('[aria-label="Хронология PAPER и D2"]'));
   assert.equal(await factualJournal.count(), 0, "no future PAPER fill or D2 observation leaks on rewind");
   assert.doesNotMatch(await factNote.innerText(), /Falling Wedge/);
   await page.getByRole("button", { name: "Пуск", exact: true }).click();
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "2");
+  await page.waitForFunction(archiveLinePaintMatches, 1);
   await page.waitForFunction(() =>
-    document.querySelector(".replay-execution-overlay")?.dataset.visibleOriginalGeometry === "1");
+    document.querySelector(".replay-drawing-layer")?.dataset.paperFibonacciCount === "1");
   assert.match(await factualJournal.innerText(), /RISK_OK/);
   assert.equal(await rows.count(), 4, "factual events reappear only after the original candle closes");
   await page.getByRole("button", { name: "Пауза", exact: true }).click();
@@ -798,12 +873,13 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".replay-execution-overlay")?.dataset.visiblePaperFills === "0");
   assert.equal(await factualJournal.count(), 0, "unloading PAPER must clear original events");
-  assert.equal(await page.locator(".replay-execution-overlay").getAttribute("data-visible-original-geometry"), "0");
+  await page.waitForFunction(archiveLinePaintMatches, 0);
 
   // Threshold colors are driven by completed M5 / the owner's exact UTC
   // period, independently of how many candles the player has displayed.
   // These read-only mocked responses intentionally contain only 40 bars.
-  await bounds.getByRole("button", { name: "Только клинья" }).click();
+  await bounds.getByRole("button", { name: "Снять все" }).click();
+  await bounds.getByRole("checkbox", { name: "Клинья" }).check();
   for (const [end, percentage, count, tone] of [
     ["04:59", 66, 60, "orange"],
     ["04:09", 80, 50, "yellow"],
@@ -838,6 +914,53 @@ try {
 
   await page.mouse.move(620, 660); // Crosshair must not create DMI dots.
   await page.screenshot({ path: join(screenshotDir, "machine-time-browser.png"), fullPage: true });
+
+  // Reuse the *actual loopback JSON archive* saved by the owner import above.
+  // A Windows protocol launch may reuse the same browser tab and change only
+  // #locator. The second losing episode must replace the first without reload.
+  const secondEpisodeId = "te_" + "b".repeat(24);
+  const localOrigin = new URL(localUrl).origin;
+  const storedSecond = await page.request.post(
+    localOrigin + "/local-replay/paper-episode/import", {
+      headers: {
+        "Origin": localOrigin, "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json", "X-Local-Paper-Import": "explicit-file",
+      },
+      data: JSON.stringify({
+        ...episodeFacts,
+        trade_episode_id: secondEpisodeId,
+        realized_price_pnl_usdt: "-1.9",
+        pnl_usdt: "-2.0",
+        execution_allocations: episodeFacts.execution_allocations.map((item, index) => ({
+          ...item, execution_id: "second-" + index, order_id: "second-order-" + index,
+        })),
+      }),
+    },
+  );
+  assert.equal(storedSecond.status(), 200, "second exact PAPER episode persists locally");
+  assert.equal((await storedSecond.json()).trade_episode_id, secondEpisodeId);
+
+  // Original M5 fixture is a separately marked public MARKET_ONLY source.
+  // Reopening local facts must never invent PAPER candles or Robot decisions.
+  await page.route("**/local-replay/history?*", async route => {
+    await route.fulfill({ status: 200, contentType: "application/json",
+      body: JSON.stringify(history) });
+  });
+  await page.goto(localUrl + "#locator=" + episodeFacts.trade_episode_id,
+    { waitUntil: "networkidle" });
+  const reopened = page.getByRole("status", { name: "PAPER факты сделки" });
+  await reopened.waitFor();
+  assert.match(await reopened.innerText(), /PnL: -1,00 USDT/);
+  await page.waitForFunction(() =>
+    document.querySelector('[aria-label="PAPER факты сделки"]')?.textContent?.includes("Свечи M5 сопоставлены"));
+  await page.evaluate(id => { window.location.hash = "#locator=" + id; }, secondEpisodeId);
+  await page.waitForFunction(() =>
+    document.querySelector('[aria-label="PAPER факты сделки"]')?.textContent?.includes("PnL: -2,00 USDT"));
+  assert.doesNotMatch(await reopened.innerText(), /PnL: -1,00 USDT/,
+    "a second losing episode must not retain the first episode's PnL");
+  await page.waitForFunction(() =>
+    document.querySelector('[aria-label="PAPER факты сделки"]')?.textContent?.includes("Свечи M5 сопоставлены"));
+  assert.equal(await page.getByRole("status", { name: "PAPER факты сделки" }).count(), 1);
 
   // Each Apply can request public history. Only the deliberately mocked
   // HTTP 502 errors are allowed; unrelated runtime failures are forbidden.

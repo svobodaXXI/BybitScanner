@@ -22,6 +22,8 @@ on:
       - "pattern_robot_integration.py"
       - "robot_l_shape.py"
       - "l_shape_scanner.py"
+      - "geometry/double_extremum.py"
+      - "tests/test_double_extremum.py"
       - "robot_state_machine.py"
       - "robot_entry_limit.py"
       - "robot_partial_fill.py"
@@ -29,7 +31,23 @@ on:
       - "robot_protection.py"
       - "robot_entry_flow_evidence.py"
       - "tests/test_robot_entry_flow_evidence.py"
+      - "tests/test_robot_pattern_flow_source.py"
       - "terminal/market_data/impulse_observation.py"
+      - "terminal/market_data/impulse_producer.py"
+      - "tests/test_robot_pattern_flow_overlay.py"
+      - "terminal/market_data/wedge_candle_exhaustion_research.py"
+      - "tests/test_wedge_candle_exhaustion_research.py"
+      - "terminal/market_data/wedge_arc_candle_research.py"
+      - "tests/test_wedge_arc_candle_research.py"
+      - "tools/inspect_bybit_historical_pair.py"
+      - "tests/test_bybit_historical_archive_pair.py"
+      - "terminal/market_data/pattern_flow_observer.py"
+      - "terminal/market_data/passive_box_replay.py"
+      - "terminal/market_data/sustained_absorption.py"
+      - "tests/test_sustained_absorption.py"
+      - "terminal/market_data/pattern_flow_shadow_evidence.py"
+      - "tests/test_robot_pattern_flow_shadow_evidence.py"
+      - "tests/test_robot_pattern_flow_observer.py"
       - "tests/test_public_trade_impulse_observation.py"
       - "robot_flat_closure.py"
       - "tests/test_robot_flat_closure.py"
@@ -41,6 +59,9 @@ on:
       - "terminal/runtime/incident_telemetry.py"
       - "terminal/market_data/hub.py"
       - "tests/test_terminal_market_data_hub.py"
+      - "terminal/market_data/private_box_host_evidence.py"
+      - "tests/test_private_box_host_evidence.py"
+      - "tests/test_wedge_passive_book_capture_promotion.py"
       - "tests/test_incident_telemetry.py"
       - "terminal/persistence/**"
       - "terminal/api/**"
@@ -49,6 +70,7 @@ on:
       - "tests/test_autopilot_telegram_markers.py"
       - "tests/test_robot_paper_acceptance.py"
       - "tests/test_robot_protection_overflow_recovery.py"
+      - "tests/test_robot_protection_close_no_rest.py"
       - "tests/test_robot_sync_pending_wedge_stop.py"
       - "tests/test_paper_flat_robot_execution_fence.py"
       - "tests/test_robot_nonrobot_close_proof.py"
@@ -68,7 +90,10 @@ on:
       - "tests/test_terminal_paper_runtime.py"
       - "tests/test_robot_be_partial_owner_paper.py"
       - "tests/test_robot_breakout_monitor.py"
+      - "tests/test_robot_protected_postfill_recovery.py"
       - "tests/test_robot_recovery_coordinator.py"
+      - "robot_restart_recovery.py"
+      - "tests/test_robot_restart_recovery.py"
       - "tests/test_terminal_paper_http.py"
       - "tests/test_terminal_persistence.py"
       - "tests/test_robot_approved_historical_limit_proof.py"
@@ -89,6 +114,8 @@ on:
       - "geometry_feedback_store.py"
       - "tests/test_geometry_feedback_store.py"
       - "tests/test_scanner_control_runtime.py"
+      - "terminal/runtime/scanner_process.py"
+      - "tests/test_scanner_process_isolation.py"
       - "tests/test_dual_timeframe_scanner.py"
       - "stop_robot_runtime.bat"
       - "tools/stop_robot_runtime.py"
@@ -143,12 +170,22 @@ jobs:
           matplotlib==3.11.1
           mplfinance==0.12.10b0
           six==1.17.0
+      - name: Verify real PAPER emergency command identity and idempotent replay
+        run: >-
+          python -m pytest -q tests/test_terminal_paper_runtime.py
+          -k "robot_emergency_close_identity_reaches_both_owner_adapters or robot_emergency_close_persists_exact_market_command_and_replay_is_noop or full_close_of_short_with_repeating_average_entry_and_whole_qty_step"
+      - name: Verify legacy protected post-fill reconciliation (no Market replay)
+        run: python -m pytest -q tests/test_robot_protected_postfill_recovery.py
       - name: Verify shared causal Impulse Flow rules without order runtime
-        run: python -m unittest tests.test_robot_entry_flow_evidence -v
+        run: python -m unittest tests.test_robot_entry_flow_evidence tests.test_robot_pattern_flow_overlay tests.test_wedge_candle_exhaustion_research tests.test_wedge_arc_candle_research tests.test_bybit_historical_archive_pair -v
+      - name: Verify no autonomous Impulse candidate and verified read-only flow source
+        run: python -m unittest tests.test_robot_pattern_flow_source tests.test_robot_pattern_flow_observer tests.test_robot_pattern_flow_shadow_evidence tests.test_sustained_absorption -v
       - name: Verify publicTrade observation without order runtime
         run: python -m unittest tests.test_public_trade_impulse_observation -v
       - name: Verify subscribed-only Scanner source diagnostics
-        run: python -m unittest tests.test_terminal_market_data_hub -v
+        run: python -m unittest tests.test_terminal_market_data_hub tests.test_wedge_passive_book_capture_promotion tests.test_private_box_host_evidence -v
+      - name: Profile synthetic extra source cost without live subscriptions
+        run: python -m tools.profile_pattern_flow_source_load
       - name: Compile acceptance surface
         run: >-
           python -m py_compile
@@ -193,6 +230,14 @@ jobs:
           analyzer/core.py
           notification.py
           pattern_robot_integration.py
+          terminal/market_data/impulse_producer.py
+          robot_entry_flow_evidence.py
+          tests/test_robot_pattern_flow_source.py
+          tests/test_robot_pattern_flow_overlay.py
+          terminal/market_data/pattern_flow_observer.py
+          terminal/market_data/pattern_flow_shadow_evidence.py
+          tests/test_robot_pattern_flow_shadow_evidence.py
+          tests/test_robot_pattern_flow_observer.py
           robot_l_shape.py
           l_shape_scanner.py
           tools/stop_robot_runtime.py
@@ -283,6 +328,7 @@ jobs:
           tests.test_robot_entry_limit
           tests.test_robot_breakout_monitor
           tests.test_robot_recovery_coordinator
+          tests.test_robot_restart_recovery.RobotRestartRecoveryTests.test_mirror_pending_entry_restart_preserves_exact_order_and_epoch
           tests.test_robot_breakout_monitor_admission_catchup
           tests.test_robot_breakout_monitor_late_admission
           tests.test_robot_late_admission
@@ -292,6 +338,8 @@ jobs:
           tests.test_robot_legacy_protection_reconciliation
           tests.test_terminal_paper_trading_application
           tests.test_robot_l_shape
+      - name: Verify Box ownership and quarantine transaction boundary
+        run: python -m unittest -v tests.test_box_order_ownership
       - name: Run Scanner to Robot handoff acceptance
         run: >-
           python -m unittest -v
@@ -308,11 +356,15 @@ jobs:
           tests.test_robot_autopilot
           tests.test_robot_autopilot_shadow
           tests.test_robot_autopilot_a6_deferred_commit.HandoverOwnerTests
+          tests.test_robot_autopilot_bounded_admission
           tests.test_robot_portfolio
       - name: Run Scanner control and Telegram menu acceptance
         run: >-
           python -m unittest -v
           tests.test_scanner_control_runtime
+          tests.test_scanner_process_isolation.ChildProcessBoundaryTests
+          tests.test_scanner_process_isolation.CoordinatorIntegrationTests.test_transient_timeout_recovers_with_one_fresh_child
+          tests.test_scanner_process_isolation.CoordinatorIntegrationTests.test_child_crash_returns_the_scanner_to_stopped_without_raising
           tests.test_dual_timeframe_scanner
           tests.test_stop_robot_runtime
           tests.test_runtime_launcher
@@ -329,7 +381,7 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_terminal_paper_runtime.py
-          -k robot_paper_execution_is_independent_of_ui_selected_account
+          -k "robot_paper_execution_is_independent_of_ui_selected_account or entry_limit_admission_ignores_terminal_history_without_weakening_fence"
       - name: Run Robot protection schema migration acceptance
         run: >-
           python -m unittest -v

@@ -22,6 +22,7 @@ from typing import Callable
 
 from tools.SwordCounter.bybit_positions import fetch_account_balances, fetch_open_positions
 from tools.SwordCounter.connection import ConnectionController
+from tools.SwordCounter.deadlands_warning import DeadlandsWarning
 from tools.SwordCounter.credential_store import CredentialStore, WindowsCredentialStore, resolve_credentials
 from tools.SwordCounter.settings_store import (
     AppSettings, default_settings_path, load_settings, parse_total_swords, save_settings,
@@ -32,7 +33,7 @@ from tools.SwordCounter.view_model import GREEN, RED, GREY, WORKER_FAILED, build
 REFRESH_INTERVAL_S = 10
 POLL_MS = 500
 SWORDS_ICON = "⚔"   # crossed swords
-WINDOW_TITLE = "SwordCounter"   # the crossed-swords icon sits left of it (swords.ico)
+WINDOW_TITLE = "Treasury Guardian"   # the crossed-swords icon sits left of it (swords.ico)
 GEAR_ICON = "⚙"
 FONT = "Segoe UI"
 COUNT_FONT_PT = 23   # reduced from 26; also reduces vertical gap between sword rows
@@ -150,6 +151,7 @@ class SwordCounterApp:
         self._last_at: float | None = None
         self._result_epoch = 0
         self._closed = False
+        self._warning = DeadlandsWarning(root)
         self._build()
         counter = counter_factory(lambda: self.settings)
 
@@ -217,6 +219,9 @@ class SwordCounterApp:
     def apply_result(self, outcome, at: float | None = None) -> None:
         self._last = outcome
         self._last_at = time.monotonic() if at is None else at
+        display = build_display(self.settings, outcome, time.monotonic() - self._last_at)
+        # Only fresh, current-epoch numeric observations may change the warning latch.
+        self._warning.observe(outcome.used_swords if display.numbers_shown else None)
 
     def render(self) -> None:
         age = None if self._last_at is None else time.monotonic() - self._last_at

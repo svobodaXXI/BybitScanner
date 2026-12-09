@@ -11,6 +11,10 @@ import unittest
 
 from terminal.diary.reentry import ReentryDiaryReader
 from terminal.persistence.sqlite_store import SQLiteStore
+from terminal.persistence.schema import (
+    SCHEMA_STATEMENTS, SCHEMA_VERSION, SCHEMA_V26_MIGRATION_STATEMENTS,
+    SCHEMA_V27_MIGRATION_STATEMENTS,
+)
 
 
 class ReentryDiaryTests(unittest.TestCase):
@@ -19,7 +23,7 @@ class ReentryDiaryTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "paper.sqlite3"
         with SQLiteStore.open(self.path) as store:
-            self.assertEqual(store.settings().schema_version, 26)
+            self.assertEqual(store.settings().schema_version, SCHEMA_VERSION)
 
     def _connect(self):
         con = sqlite3.connect(self.path)
@@ -71,16 +75,19 @@ class ReentryDiaryTests(unittest.TestCase):
         )
 
     def test_migration_of_existing_v25_preserves_data_and_adds_diary_links(self):
-        con = self._connect()
+        legacy_path = Path(self.tmp.name) / "legacy-v25.sqlite3"
+        con = sqlite3.connect(legacy_path)
+        con.execute("PRAGMA foreign_keys=ON")
+        for statement in SCHEMA_STATEMENTS[:-(len(SCHEMA_V26_MIGRATION_STATEMENTS)
+                                              + len(SCHEMA_V27_MIGRATION_STATEMENTS))]:
+            con.execute(statement)
         self._candidate(con, "preexisting", "b")
-        con.execute("DROP TABLE robot_reentry_attempts")
-        con.execute("DROP TABLE robot_reentry_campaigns")
         con.execute("PRAGMA user_version=25")
         con.commit()
         con.close()
-        with SQLiteStore.open(self.path) as store:
-            self.assertEqual(store.settings().schema_version, 26)
-        con = self._connect()
+        with SQLiteStore.open(legacy_path) as store:
+            self.assertEqual(store.settings().schema_version, SCHEMA_VERSION)
+        con = sqlite3.connect(legacy_path)
         count = con.execute("SELECT count(*) FROM robot_candidates").fetchone()[0]
         self.assertEqual(count, 1)
         con.close()

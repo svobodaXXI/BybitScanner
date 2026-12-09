@@ -1,4 +1,5 @@
 import type { TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
+import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
 import type { RobotPositionOrigin } from "./robotPositionOrigin";
 
 type ExpectedRobotSignal = {
@@ -38,18 +39,16 @@ export function parseProvenRobotSignalGeometry(
     times.add(t);
     lastTime = t;
   }
-  const count: Record<string, number> = {
-    ray: 2, segment: 2, horizontal: 1, "horizontal-ray": 1,
-  };
   const ids = new Set<string>();
   const output: TimestampDrawing[] = [];
   for (const item of boundaries) {
     if (!item || typeof item !== "object") return null;
     const boundary = item as Record<string, unknown>;
     const id = boundary.boundary_id, kind = boundary.kind, anchors = boundary.anchors;
+    const count = nativeBoundaryAnchorCount(kind);
     if (typeof id !== "string" || !id || ids.has(id) ||
-        typeof kind !== "string" || !Object.hasOwn(count, kind) ||
-        !Array.isArray(anchors) || anchors.length !== count[kind])
+        count === undefined ||
+        !Array.isArray(anchors) || anchors.length !== count)
       return null;
     ids.add(id);
     const parsed: TimestampDrawing["anchors"] = [];

@@ -166,6 +166,10 @@ def frozen_terms(snapshot: Mapping[str, Any]) -> FrozenLShapeTerms:
     terms = snapshot.get(TERMS_KEYS[pattern])
     if not isinstance(terms, Mapping):
         raise RobotLShapeError("L-shape frozen terms are missing")
+    if pattern == MIRROR_PATTERN:
+        from mirror_levels.levels import mirror_frozen_entry_allowed
+        if not mirror_frozen_entry_allowed(terms):
+            raise RobotLShapeError("MIRROR frozen source revoked or unproven")
 
     direction = str(terms.get("direction", "")).strip().upper()
     if direction not in {DIRECTION_LONG, DIRECTION_SHORT}:
@@ -446,6 +450,10 @@ def build_initial_retest_limit(
     snapshot = candidate.get("signal_snapshot")
     if not isinstance(snapshot, Mapping):
         raise RobotLShapeError("signal snapshot is missing")
+    # Retain snapshot/state parsing for reconciliation of historic trades,
+    # but hard-stop creation of any NEW Double Top/Bottom LIMIT order.
+    if snapshot_pattern(snapshot) in DOUBLE_PATTERNS:
+        raise RobotLShapeError("Double Top/Bottom cannot submit standalone entry")
     terms = _validate_state(snapshot, state)
     if state.get("phase") != PHASE_RETEST_DETECTED:
         raise RobotLShapeError("L-shape entry requires RETEST_DETECTED")

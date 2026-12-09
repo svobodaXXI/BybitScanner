@@ -4,14 +4,16 @@ Market fills use the following M1 OPEN after submission. Limit orders remain
 pending until the next closed M1 proves *strict trade-through* (or the next
 OPEN is already marketable). A trade-through is an explicit deterministic
 OHLC fill assumption, NOT proof of venue queue priority or real execution.
-LIMIT fills occur at their stated limit price, never a fictitious improvement.
-A marketable opening uses taker fees; intrabar limit fill uses maker fees.
+An already-marketable next-M1 OPEN fills at that observed OPEN; a strict
+intrabar trade-through fills at LIMIT. This is an OHLC assumption, not venue
+queue evidence. Marketable OPEN uses taker fees; intrabar LIMIT uses maker fees.
 
 The legacy single-order seam remains for Wedge.  The native Robot seam may
 hold several already-owned GTC LIMITs for one symbol (Box P1..P4 and their
 paired exits); it still makes no strategy, sizing or protection decision.
-Full fills, one-way position, no leverage, depth, partial fills or real
-trading endpoints.
+Full fills, one-way position, no leverage, partial fills or real trading
+endpoints. Optional HISTORICAL_L2 mode reuses original archived books/trades
+for conditional single-bracket matching; no live queue or fill proof.
 Protected STOP/TAKE execute pessimistically on ambiguous closed M1 candles:
 STOP takes precedence over TAKE and gap STOP executes at OPEN. When entry and
 STOP hit in one bar, both receipts commit atomically. Intrabar TAKE on an
@@ -24,6 +26,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from research.historical_market_replay import Candle
+from robot_entry_flow_evidence import TakerPrint
+from research.simulator_v2.historical_orderbook import BookState
 from research.simulator_v2.timeline import MINUTE_MS
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill, IDENTITY
 
@@ -150,7 +154,10 @@ class VirtualExchange:
         self, *, account: VirtualAccount,
         taker_fee_rate: Decimal = Decimal("0.0006"),
         maker_fee_rate: Decimal = Decimal("0.0002"),
+        execution_mode: str = "OHLC_M1",
     ) -> None:
+        if execution_mode not in ("OHLC_M1", "HISTORICAL_L2"):
+            raise ValueError("explicit OHLC_M1 or HISTORICAL_L2 required")
         if not isinstance(account, VirtualAccount):
             raise TypeError("a dedicated SIMULATION VirtualAccount is required")
         if (
@@ -173,6 +180,13 @@ class VirtualExchange:
         self._events: list[OrderEvent] = []
         self._pending_protection: ProtectedLimitRequest | None = None
         self._active_protection: ProtectedLimitRequest | None = None
+        self.execution_mode = execution_mode
+        self._l2_book: BookState | None = None
+        self._l2_event_at_ms: int | None = None
+        self._l2_event_kind: str | None = None
+        self._l2_underdepth_order_ids: set[str] = set()
+        self._l2_pending_stop: tuple[int, Decimal] | None = None
+        self._l2_deferred_stop_count = 0
         self._last_minute_fills: tuple[VirtualFill, ...] = ()
         self._last_minute_order_events: tuple[OrderEvent, ...] = ()
         self._robot_limits: dict[str, tuple[RobotLimitRequest, int]] = {}
@@ -202,6 +216,14 @@ class VirtualExchange:
         return self._active_protection
 
     @property
+    def l2_stop_pending(self) -> bool:
+        return self._l2_pending_stop is not None
+
+    @property
+    def l2_unproven_entry_depth_count(self) -> int:
+        return len(self._l2_underdepth_order_ids)
+
+    @property
     def last_minute_fills(self) -> tuple[VirtualFill, ...]:
         return self._last_minute_fills
 
@@ -225,6 +247,8 @@ class VirtualExchange:
         self, request: MarketRequest, *, submitted_at_ms: int,
     ) -> None:
         """Queue a native Robot MARKET for the next historical M1 OPEN."""
+        if self.execution_mode != "OHLC_M1":
+            raise ValueError("native Robot MARKET requires OHLC_M1")
         if not isinstance(request, MarketRequest):
             raise TypeError("MarketRequest required")
         if (self._last_close_ms is None or submitted_at_ms != self._last_close_ms
@@ -249,6 +273,8 @@ class VirtualExchange:
         retain their original submission minute and therefore cannot be made
         artificially younger or older by repeated Robot reconciliation.
         """
+        if self.execution_mode != "OHLC_M1":
+            raise ValueError("native Robot LIMIT sync requires OHLC_M1")
         if self._pending is not None or self._active_protection is not None:
             raise ValueError("legacy and native Robot exchange modes cannot mix")
         if (self._last_close_ms is None or synchronized_at_ms != self._last_close_ms
@@ -286,6 +312,8 @@ class VirtualExchange:
     def synchronize_robot_stop(
         self, request: RobotStopRequest | None, *, synchronized_at_ms: int,
     ) -> None:
+        if self.execution_mode != "OHLC_M1":
+            raise ValueError("native Robot STOP sync requires OHLC_M1")
         if self._pending is not None or self._active_protection is not None:
             raise ValueError("legacy and native Robot exchange modes cannot mix")
         if self._last_close_ms is None or synchronized_at_ms != self._last_close_ms:
@@ -299,7 +327,7 @@ class VirtualExchange:
         through = minute.low < request.limit_price if buy else minute.high > request.limit_price
         if not (marketable or through):
             return None
-        return request.limit_price, Decimal(1 if marketable else 0)
+        return minute.open if marketable else request.limit_price, Decimal(1 if marketable else 0)
 
     def _match_native_robot(
         self, minute: Candle,
@@ -406,11 +434,15 @@ class VirtualExchange:
         return receipts, events
 
     def submit(self, request: MarketRequest, *, submitted_at_ms: int) -> None:
+        if self.execution_mode != "OHLC_M1":
+            raise ValueError("unprotected historical entry forbidden")
         if not isinstance(request, MarketRequest):
             raise TypeError("MarketRequest required")
         self._submit(request, submitted_at_ms=submitted_at_ms)
 
     def submit_limit(self, request: LimitRequest, *, submitted_at_ms: int) -> None:
+        if self.execution_mode != "OHLC_M1":
+            raise ValueError("unprotected historical entry forbidden")
         if not isinstance(request, LimitRequest):
             raise TypeError("LimitRequest required")
         self._submit(request, submitted_at_ms=submitted_at_ms)
@@ -421,6 +453,9 @@ class VirtualExchange:
         """Bind STOP+TAKE to the GTC entry before the first possible fill."""
         if not isinstance(request, ProtectedLimitRequest):
             raise TypeError("ProtectedLimitRequest required")
+        if self.execution_mode == "HISTORICAL_L2":
+            self._submit_historical_protected_limit(request, submitted_at_ms=submitted_at_ms)
+            return
         if self._last_close_ms is None:
             raise ValueError("a closed virtual M1 is required before protected entry")
         position = self.account.snapshot(
@@ -448,6 +483,30 @@ class VirtualExchange:
             request.order_id, "SUBMITTED", submitted_at_ms, order_type=kind,
         ))
 
+    def _submit_historical_protected_limit(
+        self, request: ProtectedLimitRequest, *, submitted_at_ms: int,
+    ) -> None:
+        """Submit at a causal archive cut, never retroactively at M1 close."""
+        if (type(submitted_at_ms) is not int or self._l2_event_at_ms is None
+                or submitted_at_ms <= self._l2_event_at_ms
+                or (self._last_close_ms is not None and submitted_at_ms < self._last_close_ms)
+                or self._l2_book is None
+                or not 0 < submitted_at_ms - self._l2_book.available_at_ms <= 2000
+                or self.pending is not None or self._active_protection is not None
+                or self._l2_pending_stop is not None
+                or request.entry.order_id in self._seen_order_ids):
+            raise ValueError("fresh, flat historical archive cut required")
+        if self.account.snapshot(as_of_ms=submitted_at_ms,
+                                 mark_price=request.entry.limit_price).position_quantity != 0:
+            raise ValueError("historical protected entry requires flat account")
+        self._pending = (request.entry, submitted_at_ms)
+        self._pending_protection = request
+        self._seen_order_ids.add(request.entry.order_id)
+        self._events.append(OrderEvent(request.entry.order_id, "SUBMITTED",
+                                       submitted_at_ms, order_type="LIMIT"))
+        self._l2_event_at_ms = submitted_at_ms
+        self._l2_event_kind = "SUBMIT"
+
     def amend_limit(
         self, request: LimitRequest, *, amended_at_ms: int,
     ) -> None:
@@ -472,6 +531,8 @@ class VirtualExchange:
         ))
 
     def cancel_pending(self, order_id: str, *, cancelled_at_ms: int) -> None:
+        if self.execution_mode == "HISTORICAL_L2":
+            raise ValueError("historical cancellation requires a causal event-time contract")
         if (
             self._pending is None or self._pending[0].order_id != order_id
             or self._last_close_ms is None or cancelled_at_ms != self._last_close_ms
@@ -530,6 +591,469 @@ class VirtualExchange:
             fee=price * request.entry.quantity * self.taker_fee_rate,
         )
 
+    def _require_l2_event(self, at_ms: int, *, kind: str) -> None:
+        if self.execution_mode != "HISTORICAL_L2":
+            raise ValueError("historical L2 events require explicit HISTORICAL_L2 mode")
+        if type(at_ms) is not int or at_ms < 0:
+            raise ValueError("invalid historical event time")
+        if self._last_close_ms is not None and at_ms < self._last_close_ms:
+            raise ValueError("historical event precedes committed virtual M1")
+        if self._l2_event_at_ms is not None and at_ms < self._l2_event_at_ms:
+            raise ValueError("historical market event time reversed")
+        if self._l2_event_at_ms == at_ms and self._l2_event_kind == "SUBMIT":
+            raise ValueError("market event at submission millisecond is unproven")
+        if (self._l2_event_at_ms == at_ms and self._l2_event_kind != kind):
+            raise ValueError("cross-channel trade/book order ambiguous at same millisecond")
+        if (kind == "TRADE" and self._l2_event_at_ms == at_ms):
+            raise ValueError("same-millisecond taker print order is unproven")
+
+    def on_historical_same_ms_inert_bucket(
+        self, *, books: tuple[BookState, ...], trades: tuple[TakerPrint, ...],
+    ) -> None:
+        """Commit a mixed-timestamp bucket ONLY if neither ordering can fill.
+
+        Trade and book archives do not establish an exchange-level order for
+        equal millisecond timestamps. A non-triggering trade needs no virtual
+        execution action; it still reaches the Scanner through the original
+        pinned taker tape at the M1 close. Never skip a potential fill.
+        """
+        if (not isinstance(books, tuple) or not isinstance(trades, tuple)
+                or not books or not trades or len(books) > 2000
+                or len(trades) > 2000):
+            raise ValueError("bounded mixed L2/taker group required")
+        stamp = books[0].available_at_ms
+        if (any(not isinstance(book, BookState)
+                or book.available_at_ms != stamp or book.symbol != self.account.symbol
+                for book in books)
+                or any(not isinstance(trade, TakerPrint)
+                       or trade.event_ms != stamp or trade.symbol != self.account.symbol
+                       for trade in trades)
+                or len({trade.trade_id for trade in trades}) != len(trades)):
+            raise ValueError("invalid original mixed-millisecond L2/taker events")
+        self._require_l2_event(stamp, kind="BOOK")
+        if self._l2_pending_stop is not None:
+            raise ValueError(f"same-ms L2/taker deferred STOP chronology unproven at {stamp}")
+        if self._robot_limits or self._robot_markets or self._robot_stop is not None:
+            raise ValueError(f"same-ms L2/taker native Robot chronology unproven at {stamp}")
+        exposure = self.account.snapshot(
+            as_of_ms=stamp, mark_price=trades[0].price,
+        ).position_quantity
+        if exposure and self._active_protection is None:
+            raise ValueError(f"same-ms L2/taker unprotected exposure at {stamp}")
+        if self._active_protection is not None:
+            plan = self._active_protection
+            long = plan.entry.side == "BUY"
+            stop_price = plan.stop_price
+            if any(
+                (t.price <= stop_price if long else t.price >= stop_price)
+                or ((t.side == "Buy" and t.price > plan.take_price) if long
+                    else (t.side == "Sell" and t.price < plan.take_price))
+                for t in trades
+            ):
+                raise ValueError(f"same-ms L2/taker protected exit chronology unproven at {stamp}")
+        if self._pending is not None:
+            request, submitted = self._pending
+            if not isinstance(request, LimitRequest):
+                raise ValueError("historical L2 requires protected LIMIT")
+            if stamp > submitted:
+                if any(
+                    (book.best_ask[0] <= request.limit_price if request.side == "BUY"
+                     else book.best_bid[0] >= request.limit_price)
+                    for book in books
+                ):
+                    raise ValueError(f"same-ms L2/taker marketable entry chronology unproven at {stamp}")
+                if any(
+                    ((t.side == "Sell" and t.price < request.limit_price)
+                     if request.side == "BUY"
+                     else (t.side == "Buy" and t.price > request.limit_price))
+                    for t in trades
+                ):
+                    raise ValueError(f"same-ms L2/taker passive entry chronology unproven at {stamp}")
+        # Both possible channel orders leave the virtual account unchanged.
+        # Apply only original book deltas; the same trades are independently
+        # observed by the Scanner at the committed M1 close, not discarded.
+        for book in books:
+            if self.on_historical_book(book) is not None:
+                raise ValueError("inert mixed-millisecond preflight invariant broken")
+
+    def _l2_hold_triggered_stop(self, trade: TakerPrint) -> None:
+        """Preserve the original first trigger and worst subsequent print."""
+        if self._l2_pending_stop is None or self._active_protection is None:
+            raise ValueError("no triggered historical STOP to hold")
+        start, worst = self._l2_pending_stop
+        is_long = self._active_protection.entry.side == "BUY"
+        self._l2_pending_stop = (
+            start, min(worst, trade.price) if is_long else max(worst, trade.price),
+        )
+        self._l2_event_at_ms = trade.event_ms
+        self._l2_event_kind = "TRADE"
+
+    def _l2_settle_triggered_stop(self, book: BookState) -> VirtualFill | None:
+        """One post-trigger book may settle STOP, never using a future candle.
+
+        Only a quote no later than 250ms after the original trigger and no
+        better than its worst recorded trade can settle. Otherwise keep
+        waiting or fail closed. Settlement is conditional simulated execution.
+        """
+        if self._l2_pending_stop is None or self._active_protection is None:
+            raise ValueError("no historical STOP settlement pending")
+        trigger_ms, worst_print = self._l2_pending_stop
+        elapsed = book.available_at_ms - trigger_ms
+        if elapsed <= 0 or elapsed > 250:
+            raise ValueError("deferred L2 STOP has no fresh post-trigger book within 250ms")
+        plan = self._active_protection
+        is_long = plan.entry.side == "BUY"
+        if ((is_long and book.best_bid[0] > worst_print)
+                or (not is_long and book.best_ask[0] < worst_print)):
+            return None
+        prior = self._l2_book
+        self._l2_book = book
+        try:
+            price = self._l2_sweep(
+                side="SELL" if is_long else "BUY",
+                quantity=plan.entry.quantity, limit_price=None,
+            )
+        finally:
+            self._l2_book = prior
+        receipt = self._l2_receipt(
+            plan.entry.order_id, event_at_ms=book.available_at_ms,
+            side="SELL" if is_long else "BUY",
+            quantity=plan.entry.quantity,
+            price=price, fee_rate=self.taker_fee_rate,
+            suffix="_stop_fill",
+        )
+        self.account.append(receipt)
+        self._active_protection = None
+        self._l2_pending_stop = None
+        self._events.append(OrderEvent(
+            plan.entry.order_id, "STOP_FILLED",
+            book.available_at_ms, order_type="STOP",
+        ))
+        return receipt
+
+    def _l2_sweep(
+        self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
+        allow_unfilled_limit: bool = False,
+    ) -> Decimal | None:
+        """Full-size-only research model; market STOP remains strictly fail-closed.
+
+        A GTC LIMIT may partially fill in reality. If available depth within
+        its price cannot prove a *full* fill, this virtual model leaves it
+        pending and records uncertainty; it must never invent a partial fill.
+        """
+        book = self._l2_book
+        if book is None:
+            raise ValueError("no historical L2 snapshot for virtual execution")
+        levels = book.asks if side == "BUY" else book.bids
+        remaining = quantity
+        cost = Decimal(0)
+        for price, available in levels:
+            if (limit_price is not None and
+                    ((side == "BUY" and price > limit_price)
+                     or (side == "SELL" and price < limit_price))):
+                break
+            used = min(remaining, available)
+            cost += used * price
+            remaining -= used
+            if remaining == 0:
+                return cost / quantity
+        if limit_price is not None and (
+            (side == "BUY" and book.best_ask[0] > limit_price)
+            or (side == "SELL" and book.best_bid[0] < limit_price)
+        ):
+            return None
+        if allow_unfilled_limit and limit_price is not None:
+            return None
+        raise ValueError("historical L2 does not prove sufficient executable depth")
+
+    def _l2_receipt(
+        self, order_id: str, *, event_at_ms: int, side: str,
+        quantity: Decimal, price: Decimal, fee_rate: Decimal, suffix: str,
+    ) -> VirtualFill:
+        return VirtualFill(
+            self.account.simulation_run_id, self.account.symbol,
+            order_id + suffix, event_at_ms, side, quantity, price,
+            price * quantity * fee_rate,
+        )
+
+    def on_historical_book(self, book: BookState) -> VirtualFill | None:
+        """Marketable protected LIMIT on caller-validated time-ordered L2.
+
+        This does not claim resting queue priority. Book events never fill a
+        passive LIMIT merely because the best bid/ask touches its price.
+        """
+        if not isinstance(book, BookState) or book.symbol != self.account.symbol:
+            raise ValueError("original same-symbol L2 book state required")
+        self._require_l2_event(book.available_at_ms, kind="BOOK")
+        if self._robot_limits or self._robot_markets or self._robot_stop is not None:
+            raise ValueError("native multi-order matching not implemented for L2")
+        if self._pending is not None and not isinstance(self._pending[0], LimitRequest):
+            raise ValueError("historical L2 does not support OHLC MARKET fill")
+        if self._l2_pending_stop is not None:
+            receipt = self._l2_settle_triggered_stop(book)
+            self._l2_book = book
+            self._l2_event_at_ms = book.available_at_ms
+            self._l2_event_kind = "BOOK"
+            return receipt
+        receipt = None
+        next_pending = self._pending
+        next_pending_protection = self._pending_protection
+        next_protection = self._active_protection
+        if next_pending is not None:
+            request, submitted_at_ms = next_pending
+            if book.available_at_ms > submitted_at_ms:
+                previous = self._l2_book
+                self._l2_book = book
+                try:
+                    price = self._l2_sweep(
+                        side=request.side, quantity=request.quantity,
+                        limit_price=request.limit_price,
+                        allow_unfilled_limit=True,
+                    )
+                    if price is None and (
+                        (request.side == "BUY"
+                         and book.best_ask[0] <= request.limit_price)
+                        or (request.side == "SELL"
+                            and book.best_bid[0] >= request.limit_price)
+                    ):
+                        if request.order_id not in self._l2_underdepth_order_ids:
+                            self._l2_underdepth_order_ids.add(request.order_id)
+                            self._events.append(OrderEvent(
+                                request.order_id, "DEPTH_UNPROVEN",
+                                book.available_at_ms, order_type="LIMIT",
+                            ))
+                finally:
+                    self._l2_book = previous
+                if price is not None:
+                    if next_pending_protection is None:
+                        raise ValueError("unprotected L2 LIMIT entry is forbidden")
+                    stop = next_pending_protection.stop_price
+                    if (book.best_bid[0] <= stop if request.side == "BUY"
+                            else book.best_ask[0] >= stop):
+                        raise ValueError("historical entry at or beyond STOP is unproven")
+                    receipt = self._l2_receipt(
+                        request.order_id, event_at_ms=book.available_at_ms,
+                        side=request.side, quantity=request.quantity,
+                        price=price, fee_rate=self.taker_fee_rate, suffix="_fill",
+                    )
+                    self.account.append(receipt)
+                    next_protection = next_pending_protection
+                    next_pending = None
+                    next_pending_protection = None
+        self._l2_book = book
+        self._l2_event_at_ms = book.available_at_ms
+        self._l2_event_kind = "BOOK"
+        self._pending = next_pending
+        self._pending_protection = next_pending_protection
+        self._active_protection = next_protection
+        if receipt is not None:
+            self._events.append(OrderEvent(
+                receipt.fill_id.removesuffix("_fill"), "FILLED",
+                book.available_at_ms, order_type="LIMIT",
+            ))
+        return receipt
+
+    def on_historical_trade_batch(
+        self, trades: tuple[TakerPrint, ...],
+    ) -> VirtualFill | None:
+        """Treat same-millisecond public executions as an unordered group.
+
+        Bybit archive rows can share exact exchange timestamps. Trade IDs and
+        CSV row order do NOT establish the sequence of those fills. Commit
+        only an outcome which is independent of the group's internal order;
+        otherwise fail closed without mutating the account.
+        """
+        if (not isinstance(trades, tuple) or not 0 < len(trades) <= 2000
+                or any(not isinstance(t, TakerPrint) for t in trades)):
+            raise ValueError("bounded original taker-print batch required")
+        stamp = trades[0].event_ms
+        if (any(t.event_ms != stamp or t.symbol != self.account.symbol
+                for t in trades)
+                or len({t.trade_id for t in trades}) != len(trades)):
+            raise ValueError("mixed or duplicate same-millisecond taker prints")
+        if len(trades) == 1:
+            return self.on_historical_trade(trades[0])
+        self._require_l2_event(stamp, kind="TRADE")
+        if self._l2_book is None or stamp < self._l2_book.available_at_ms:
+            raise ValueError("book state unavailable at historical trade time")
+        if self._robot_limits or self._robot_markets or self._robot_stop is not None:
+            raise ValueError("native multi-order matching not implemented for L2")
+        if self._l2_pending_stop is not None:
+            is_long = self._active_protection.entry.side == "BUY"
+            worst = (
+                min(trades, key=lambda t: t.price) if is_long
+                else max(trades, key=lambda t: t.price)
+            )
+            self._l2_hold_triggered_stop(worst)
+            return None
+        qualifying: list[TakerPrint] = []
+        if self._active_protection is not None:
+            plan = self._active_protection
+            is_long = plan.entry.side == "BUY"
+            stop_price = plan.stop_price
+            stops = [
+                t for t in trades if
+                (t.price <= stop_price if is_long else t.price >= stop_price)
+            ]
+            takes = [
+                t for t in trades if (
+                    (t.side == "Buy" and t.price > plan.take_price) if is_long else
+                    (t.side == "Sell" and t.price < plan.take_price)
+                )
+            ]
+            if stops and takes:
+                raise ValueError("same-millisecond STOP/TAKE order is unproven")
+            qualifying = stops or takes
+            # For a STOP, select the most adverse observed trade. The virtual
+            # book still determines executable price (or blocks stale depth).
+            if stops:
+                qualifying = [
+                    min(stops, key=lambda t: t.price) if is_long
+                    else max(stops, key=lambda t: t.price)
+                ]
+        elif self._pending is not None:
+            request, submitted_at = self._pending
+            if not isinstance(request, LimitRequest):
+                raise ValueError("historical L2 requires protected LIMIT")
+            if stamp > submitted_at:
+                qualifying = [
+                    t for t in trades
+                    if ((request.side == "BUY" and t.side == "Sell"
+                         and t.price < request.limit_price)
+                        or (request.side == "SELL" and t.side == "Buy"
+                            and t.price > request.limit_price))
+                ]
+            if qualifying:
+                if self._pending_protection is None:
+                    raise ValueError("unprotected L2 LIMIT entry is forbidden")
+                plan = self._pending_protection
+                is_long = request.side == "BUY"
+                if any(
+                    ((t.price <= plan.stop_price or t.price >= plan.take_price)
+                     if is_long else
+                     (t.price >= plan.stop_price or t.price <= plan.take_price))
+                    for t in trades
+                ):
+                    raise ValueError("same-millisecond entry/exit order is unproven")
+        if qualifying:
+            return self.on_historical_trade(qualifying[0])
+        # No price in this unordered batch can change the virtual account.
+        # The batch is nevertheless consumed as one timestamped event.
+        self._l2_event_at_ms = stamp
+        self._l2_event_kind = "TRADE"
+        return None
+
+    def on_historical_trade(self, trade: TakerPrint) -> VirtualFill | None:
+        """Trade-through of resting LIMIT, or trade-triggered protected exit.
+
+        No trade/bar HIGH/LOW touch can fill a resting LIMIT; price must be
+        strictly through, on the actual aggressive side, after submission.
+        STOP is a trade-price trigger and fills by fresh opposite book depth.
+        TAKE is a full-size maker trade-through assumption; neither resting
+        entry nor TAKE establishes real queue priority or available fill size.
+        No OHLC STOP-first shortcut.
+        """
+        if not isinstance(trade, TakerPrint) or trade.symbol != self.account.symbol:
+            raise ValueError("original same-symbol taker execution required")
+        self._require_l2_event(trade.event_ms, kind="TRADE")
+        if self._l2_book is None or trade.event_ms < self._l2_book.available_at_ms:
+            raise ValueError("book state unavailable at historical trade time")
+        if self._robot_limits or self._robot_markets or self._robot_stop is not None:
+            raise ValueError("native multi-order matching not implemented for L2")
+        if self._l2_pending_stop is not None:
+            self._l2_hold_triggered_stop(trade)
+            return None
+        receipt = None
+        event = None
+        next_pending = self._pending
+        next_pending_protection = self._pending_protection
+        next_protection = self._active_protection
+        if next_protection is not None:
+            plan = next_protection
+            is_long = plan.entry.side == "BUY"
+            stop_price = plan.stop_price
+            stop_hit = trade.price <= stop_price if is_long else trade.price >= stop_price
+            take_through = (
+                (trade.side == "Buy" and trade.price > plan.take_price) if is_long
+                else (trade.side == "Sell" and trade.price < plan.take_price)
+            )
+            if stop_hit:
+                # A last trade can precede dissemination of the corresponding
+                # book delta. Never fill from a contradictory/stale PRE-trade
+                # book; wait for a fresh POST-trigger book with proven depth.
+                if (trade.event_ms - self._l2_book.available_at_ms > 250
+                        or (is_long and self._l2_book.best_bid[0] > trade.price)
+                        or (not is_long and self._l2_book.best_ask[0] < trade.price)):
+                    self._l2_pending_stop = (trade.event_ms, trade.price)
+                    self._l2_deferred_stop_count += 1
+                    self._events.append(OrderEvent(
+                        plan.entry.order_id, "STOP_TRIGGER_DEFERRED",
+                        trade.event_ms, order_type="STOP",
+                    ))
+                    self._l2_event_at_ms = trade.event_ms
+                    self._l2_event_kind = "TRADE"
+                    return None
+                side = "SELL" if is_long else "BUY"
+                price = self._l2_sweep(
+                    side=side, quantity=plan.entry.quantity, limit_price=None,
+                )
+                fee_rate = self.taker_fee_rate
+                reason = "STOP"
+            elif take_through:
+                side = "SELL" if is_long else "BUY"
+                price = plan.take_price
+                fee_rate = self.maker_fee_rate
+                reason = "TAKE"
+            else:
+                price = None
+            if price is not None:
+                receipt = self._l2_receipt(
+                    plan.entry.order_id, event_at_ms=trade.event_ms,
+                    side=side, quantity=plan.entry.quantity, price=price,
+                    fee_rate=fee_rate, suffix="_" + reason.lower() + "_fill",
+                )
+                event = OrderEvent(
+                    plan.entry.order_id, reason + "_FILLED", trade.event_ms,
+                    order_type=reason,
+                )
+                self.account.append(receipt)
+                next_protection = None
+        elif next_pending is not None:
+            request, submitted_at_ms = next_pending
+            if not isinstance(request, LimitRequest):
+                raise ValueError("historical L2 requires protected LIMIT")
+            if (trade.event_ms > submitted_at_ms and
+                    ((request.side == "BUY" and trade.side == "Sell"
+                      and trade.price < request.limit_price)
+                     or (request.side == "SELL" and trade.side == "Buy"
+                         and trade.price > request.limit_price))):
+                if next_pending_protection is None:
+                    raise ValueError("unprotected L2 LIMIT entry is forbidden")
+                stop = next_pending_protection.stop_price
+                if (trade.price <= stop if request.side == "BUY" else trade.price >= stop):
+                    raise ValueError("historical entry/STOP chronology unproven")
+                receipt = self._l2_receipt(
+                    request.order_id, event_at_ms=trade.event_ms,
+                    side=request.side, quantity=request.quantity,
+                    price=request.limit_price, fee_rate=self.maker_fee_rate,
+                    suffix="_fill",
+                )
+                event = OrderEvent(
+                    request.order_id, "FILLED", trade.event_ms, order_type="LIMIT",
+                )
+                self.account.append(receipt)
+                next_protection = next_pending_protection
+                next_pending_protection = None
+                next_pending = None
+        self._l2_event_at_ms = trade.event_ms
+        self._l2_event_kind = "TRADE"
+        self._pending = next_pending
+        self._pending_protection = next_pending_protection
+        self._active_protection = next_protection
+        if event is not None:
+            self._events.append(event)
+        return receipt
+
     def on_closed_minute(self, minute: Candle) -> VirtualFill | None:
         """Atomically match a closed M1 without reading future minutes.
 
@@ -542,6 +1066,20 @@ class VirtualExchange:
             raise ValueError("M1 candle must use UTC minute boundaries")
         if self._last_close_ms is not None and minute.start_ms != self._last_close_ms:
             raise ValueError("M1 gap, overlap or duplicate at virtual exchange")
+
+        if self.execution_mode == "HISTORICAL_L2":
+            if (self._l2_pending_stop is not None
+                    and minute.end_ms - self._l2_pending_stop[0] > 250):
+                raise ValueError("deferred historical STOP remained unfilled past 250ms")
+            # M1 drives only chart/Scanner time; fills already happened at
+            # original trade/book event timestamps. Never call OHLC matching.
+            if (self._l2_event_at_ms is not None
+                    and self._l2_event_at_ms >= minute.end_ms):
+                raise ValueError("historical L2 event exceeds current M1 close")
+            self._last_close_ms = minute.end_ms
+            self._last_minute_fills = ()
+            self._last_minute_order_events = ()
+            return None
 
         receipts: list[VirtualFill] = []
         new_events: list[OrderEvent] = []
@@ -591,7 +1129,7 @@ class VirtualExchange:
                     else minute.high > request.limit_price
                 )
                 if marketable_open or trade_through:
-                    price, kind = request.limit_price, "LIMIT"
+                    price, kind = (minute.open if marketable_open else request.limit_price), "LIMIT"
                     fee_rate = (
                         self.taker_fee_rate if marketable_open
                         else self.maker_fee_rate

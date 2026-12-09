@@ -5,11 +5,12 @@ pattern-specific entry-ready/risk mapping.
 """
 from dataclasses import replace
 from decimal import Decimal
+import json
 
 import pytest
 
 from terminal.application.robot_reentry_adapter import (
-    proven_pattern_entry, automatic_reentry_proposal,
+    proven_pattern_entry, automatic_reentry_proposal, ReentryProposalRejected,
 )
 from terminal.domain.models import TradingAccountId, Symbol
 from terminal.persistence.sqlite_store import PersistenceError
@@ -34,6 +35,10 @@ def mirror(*, confirmation_close=1_060_000, symbol="LABUSDT"):
     snap = lshape(breakout_ms=confirmation_close - 60_000, symbol=symbol)
     snap["pattern"] = "MIRROR"
     snap["mirror_entry"] = snap.pop("l_shape") | {
+        "level_id": "lvl-0123456789abcdef01234567",
+        "level_timeframe": "1", "level_source": "swing_zone",
+        "level_pattern": None, "level_side": "lower",
+        "level_breakout_direction": "DOWN", "level_breakout_close_ms": 940_000,
         "confirmation": {
             "close_time_ms": confirmation_close,
             "timeframe": "1",
@@ -119,24 +124,27 @@ def test_proven_stop_then_fresh_wedge_reserves_second_canonical_attempt(
     # STOP-to-TAKE corridor [99, 110]; matching direction alone is insufficient.
     snapshot["geometry"]["upper_line"]["intercept"] = 110
     snapshot["geometry"]["lower_line"]["intercept"] = 100
+    confirmation_ms = 1_080_000
     if source_timeframe == "5":
         snapshot["scanner_source_timeframe"] = "5"
         snapshot["robot_handoff_ready"] = True
+        snapshot["scanner_geometry_cursor"]["source_candle_time_ms"] = 900_000
         snapshot["robot_geometry"] = project_frozen_geometry_to_robot_1m(
             snapshot["geometry"], source_timeframe="5",
         )
-    assert proven_pattern_entry(snapshot, now_ms=1_079_999) is None
-    confirmed = proven_pattern_entry(snapshot, now_ms=1_080_000)
+        confirmation_ms = 1_200_000
+    assert proven_pattern_entry(snapshot, now_ms=confirmation_ms - 1) is None
+    confirmed = proven_pattern_entry(snapshot, now_ms=confirmation_ms)
     assert confirmed is not None
-    assert confirmed.confirmed_at_ms == 1_080_000
+    assert confirmed.confirmed_at_ms == confirmation_ms
 
     # Replace only the unfilled placeholder in this isolated fixture.
     store._connection.execute("DELETE FROM robot_candidates WHERE candidate_id='second'")
     store.create_robot_candidate(
         candidate_id="second", trading_account_id=TradingAccountId("paper"),
         symbol=Symbol("LABUSDT"), status="APPROVED",
-        signal_snapshot=snapshot, approved_at_ms=1_100_000,
-        updated_at_ms=1_100_000,
+        signal_snapshot=snapshot, approved_at_ms=max(1_100_000, confirmation_ms),
+        updated_at_ms=max(1_100_000, confirmation_ms),
     )
     with store.robot_admission_transaction():
         proposal = automatic_reentry_proposal(
@@ -195,6 +203,71 @@ def test_ordinary_wedge_and_box_do_not_forge_stop_or_confirmation_proof():
         snap = lshape()
         snap["pattern"] = name
         assert proven_pattern_entry(snap, now_ms=2_000_000) is None
+
+
+@pytest.mark.parametrize("prior, blocker", [
+    ("reserved", "LAST_ATTEMPT_TRADE_UNPROVEN"),
+    ("terminal_unfilled_unproven", "LAST_ATTEMPT_TRADE_UNPROVEN"),
+    ("open", "LAST_TRADE_UNCLOSED"),
+    ("closed", "CONFIRMATION_NOT_POST_CLOSE"),
+])
+def test_last_attempt_refusal_classifies_without_granting_new_budget(tmp_path, prior, blocker):
+    account = TradingAccountId("paper")
+    symbol = Symbol("LABUSDT")
+    with SQLiteStore.open(tmp_path / "attempt.sqlite3") as store:
+        state = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+        store.update_robot_runtime_state(
+            account, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=state.version, updated_at_ms=2,
+        )
+        store.create_robot_candidate(
+            candidate_id="first", trading_account_id=account,
+            symbol=symbol, status="APPROVED",
+            signal_snapshot=lshape(breakout_ms=100_000),
+            approved_at_ms=200_000, updated_at_ms=200_000,
+        )
+        with store.robot_admission_transaction():
+            assert store.create_robot_reentry_campaign(
+                account=account, campaign_id="first-campaign",
+                first_candidate_id="first", frozen_thesis_sha256="f" * 64,
+                direction="LONG", original_risk_budget_usdt=Decimal("15"),
+                reserved_risk_usdt=Decimal("5"), reserved_at_ms=210_000,
+            )
+        if prior == "terminal_unfilled_unproven":
+            store.save_robot_candidate_state(
+                "first", status="INVALIDATED", robot_state={
+                    "execution": {"limit_order_id": "unproven-order"},
+                }, expected_revision=0, updated_at_ms=300_000,
+            )
+        if prior in ("open", "closed"):
+            store.create_robot_trade(
+                trade_id="first-trade", trading_account_id=account,
+                candidate_id="first", symbol=symbol, direction="LONG",
+                pattern="L-shape", source_timeframe="1", signal_time_ms=160_000,
+                entry_time_ms=220_000, entry_path="LIMIT", actual_wv=Decimal("1"),
+                average_entry=Decimal("100"), stop_price=Decimal("99"),
+                take_price=Decimal("110"), entry_quantity=Decimal("1"),
+                entry_position_version=1, created_at_ms=220_000,
+            )
+            if prior == "closed":
+                store.close_robot_trade(
+                    "first-trade", exit_time_ms=1_060_000, exit_price=Decimal("110"),
+                    exit_reason="TAKE", realized_pnl_usdt=Decimal("10"),
+                    realized_pnl_pct=Decimal("10"), fees_costs_usdt=Decimal("0.1"),
+                    updated_at_ms=1_060_000,
+                )
+        before = store.get_robot_candidate("first")
+        with pytest.raises(ReentryProposalRejected) as error, store.robot_admission_transaction():
+            automatic_reentry_proposal(
+                store, account, candidate_id="second", symbol=symbol,
+                snapshot=lshape(), now_ms=1_200_000,
+            )
+        assert error.value.reason_code == blocker
+        assert store.get_robot_candidate("first") == before
+        assert store.get_robot_candidate("second") is None
+        assert store._connection.execute(
+            "SELECT COUNT(*) FROM robot_reentry_attempts"
+        ).fetchone()[0] == 1
 
 
 def test_original_mirror_registers_new_campaign_without_any_risk_reset(prepared):
@@ -408,6 +481,17 @@ def test_actual_paper_auto_stop_then_fresh_lshape_reserves_second_attempt(
     if not structure_compatible:
         assert admission.result.outcome == "WAIT", admission.result
         assert admission.result.reason_code == "REENTRY_THESIS_UNPROVEN"
+        assert json.loads(admission.decision.facts_json)["reentry_blocker"] == "FROZEN_LINEAGE_UNPROVEN"
+        assert admission.facts.reentry_blocker == "FROZEN_LINEAGE_UNPROVEN"
+        repeated = admit_arrived_auto_candidate(
+            store, account, source=SOURCE_SCANNER, candidate_ref="second",
+            protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+            candidate_store_dir=directory, clock_ms=lambda: 480_000,
+            daily_loss_gate_enabled=False,
+        )
+        assert repeated.decision == admission.decision
+        assert repeated.facts.reentry_blocker == "FROZEN_LINEAGE_UNPROVEN"
+        assert repeated.candidate is None
         assert admission.candidate is None
         assert not admission.candidate_created
         assert store.get_robot_candidate("second") is None
@@ -468,28 +552,35 @@ def test_box_uses_frozen_grid_worst_loss_not_small_nonbox_budget():
     assert proven_pattern_entry(corrupt, now_ms=600_000) is None
 
 
-def test_5m_wedge_reuses_proven_affine_1m_handoff_geometry():
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+def test_5m_wedge_reuses_proven_affine_1m_handoff_geometry(direction):
     from scanner_geometry_cursor import project_frozen_geometry_to_robot_1m
 
-    snap = wedge()
+    snap = wedge(close_open_ms=900_000, direction=direction)
     source_geometry = snap["geometry"]
     snap["scanner_source_timeframe"] = "5"
     snap["robot_handoff_ready"] = True
     snap["robot_geometry"] = project_frozen_geometry_to_robot_1m(
         source_geometry, source_timeframe="5",
     )
-    assert proven_pattern_entry(snap, now_ms=1_079_999) is None
-    qualified = proven_pattern_entry(snap, now_ms=1_080_000)
+    # The first M1 constituent has closed, but the native M5 has not.
+    assert proven_pattern_entry(snap, now_ms=960_000) is None
+    assert proven_pattern_entry(snap, now_ms=1_199_999) is None
+    qualified = proven_pattern_entry(snap, now_ms=1_200_000)
     assert qualified is not None
-    assert qualified.direction == "LONG"
-    assert qualified.confirmed_at_ms == 1_080_000
+    assert qualified.direction == direction
+    assert qualified.confirmed_at_ms == 1_200_000
     broken = dict(snap)
     broken["robot_geometry"] = dict(snap["robot_geometry"])
     broken["robot_geometry"]["scanner_source_timeframe"] = "1"
-    assert proven_pattern_entry(broken, now_ms=1_080_000) is None
+    assert proven_pattern_entry(broken, now_ms=1_200_000) is None
     broken = dict(snap)
     broken.pop("robot_geometry")
-    assert proven_pattern_entry(broken, now_ms=1_080_000) is None
+    assert proven_pattern_entry(broken, now_ms=1_200_000) is None
+    broken = dict(snap)
+    broken["scanner_geometry_cursor"] = dict(snap["scanner_geometry_cursor"])
+    broken["scanner_geometry_cursor"]["source_candle_time_ms"] = 960_000
+    assert proven_pattern_entry(broken, now_ms=1_500_000) is None
 
 
 def test_optin_dispatch_never_silently_falls_back_to_old_untracked_admission(

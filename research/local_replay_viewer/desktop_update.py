@@ -8,6 +8,7 @@ No arbitrary URL, branch archive, Git command, token or unverified overwrite.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +24,11 @@ ASSETS = {
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"sha256:([0-9a-f]{64})\Z")
 MAX_DOWNLOAD = 180_000_000
+# GitHub Compare includes the full files/patches array on page 1, which can
+# exceed the bounded 256 KB metadata reader for older installed releases.
+# Page 2 with one commit/page still returns status/ahead_by/behind_by, even
+# when the comparison has zero or one commit, without the files array.
+COMPARE_SUMMARY_PAGE = "?per_page=1&page=2"
 
 
 class UpdateBlocked(ValueError):
@@ -70,15 +76,49 @@ def find_asset(kind: str, *, opener=urlopen) -> ReleaseAsset:
         raise UpdateBlocked("stable_head_unproven")
     # Robot/docs merges move stable frequently. The latest *desktop* release
     # remains eligible if its exact commit is still an ancestor of stable.
-    published = _json(API + "/releases?per_page=30", opener=opener)
-    if not isinstance(published, list) or len(published) > 30:
-        raise UpdateBlocked("desktop_release_list_untrusted")
+    # The aggregate releases response grows beyond the 256 KB metadata cap.
+    # Read bounded pages instead; do not silently select an older release if
+    # pagination cannot be completed. Each page retains the per-response cap.
+    published = []
+    page_size = 5
+    max_pages = 30
+    for page in range(1, max_pages + 1):
+        batch = _json(API + f"/releases?per_page={page_size}&page={page}", opener=opener)
+        if not isinstance(batch, list) or len(batch) > page_size:
+            raise UpdateBlocked("desktop_release_list_untrusted")
+        published.extend(batch)
+        if len(batch) < page_size:
+            break
+    else:
+        raise UpdateBlocked("desktop_release_list_unbounded")
     candidates = [r for r in published if isinstance(r, dict) and
                   isinstance(r.get("tag_name"), str) and
                   re.fullmatch(r"desktop-[0-9a-f]{40}", r["tag_name"])]
     if not candidates:
         raise UpdateBlocked("desktop_release_not_published")
-    release = candidates[0]
+    # The API list is not guaranteed to be in publication order. A release
+    # for a newer commit may be published after an older entry in the list.
+    # Never silently fall back on missing or ambiguous publication evidence.
+    approved = [r for r in candidates if r.get("draft") is False
+                and r.get("prerelease") is False]
+    if not approved:
+        raise UpdateBlocked("release_tag_untrusted")
+    dated = []
+    for candidate in approved:
+        value = candidate.get("published_at")
+        if not isinstance(value, str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+            raise UpdateBlocked("desktop_release_publication_unproven")
+        try:
+            stamp = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError as exc:
+            raise UpdateBlocked("desktop_release_publication_unproven") from exc
+        dated.append((stamp, candidate))
+    newest = max(stamp for stamp, _ in dated)
+    latest = [candidate for stamp, candidate in dated if stamp == newest]
+    if len(latest) != 1:
+        raise UpdateBlocked("desktop_release_publication_ambiguous")
+    release = latest[0]
     tag = release["tag_name"]
     sha = tag.removeprefix("desktop-")
     if release.get("draft") is not False or release.get("prerelease") is not False:
@@ -90,11 +130,16 @@ def find_asset(kind: str, *, opener=urlopen) -> ReleaseAsset:
     if (not isinstance(ref_object, dict) or ref_object.get("type") != "commit"
             or ref_object.get("sha") != sha):
         raise UpdateBlocked("release_tag_commit_mismatch")
-    comparison = _json(API + "/compare/" + sha + "..." + head, opener=opener)
-    if (not isinstance(comparison, dict)
-            or comparison.get("status") not in ("ahead", "identical")
-            or comparison.get("behind_by") != 0):
-        raise UpdateBlocked("desktop_release_not_ancestor_of_stable")
+    # Equality of the verified tag commit and stable head already proves
+    # ancestry. Avoid an unnecessary Compare response (which can time out
+    # during body reads even after HTTP 200).
+    if sha != head:
+        comparison = _json(API + "/compare/" + sha + "..." + head
+                           + COMPARE_SUMMARY_PAGE, opener=opener)
+        if (not isinstance(comparison, dict)
+                or comparison.get("status") != "ahead"
+                or comparison.get("behind_by") != 0):
+            raise UpdateBlocked("desktop_release_not_ancestor_of_stable")
     assets = release.get("assets")
     if not isinstance(assets, list) or len(assets) > 30:
         raise UpdateBlocked("release_assets_invalid")
@@ -155,8 +200,8 @@ def require_forward_update(installed_sha: str, release_sha: str, *, opener=urlop
         raise UpdateBlocked("installed_desktop_version_untrusted")
     if installed_sha == release_sha:
         raise UpdateBlocked("desktop_already_current")
-    comparison = _json(API + "/compare/" + installed_sha + "..." + release_sha,
-                       opener=opener)
+    comparison = _json(API + "/compare/" + installed_sha + "..." + release_sha
+                       + COMPARE_SUMMARY_PAGE, opener=opener)
     if (not isinstance(comparison, dict)
             or comparison.get("status") != "ahead"
             or comparison.get("behind_by") != 0):

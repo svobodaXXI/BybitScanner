@@ -65,10 +65,10 @@ export function projectSignalGeometry(
  * Carry original Scanner rays and the owner's verified correction onto a chart
  * of the SAME signal/ticker even after the source pivots age out of its bars.
  * Reference geometry still comes exclusively from frozen UTC evidence.
- * For rays only, derive two *display-only* points at actual chart candle times
- * from the exact price/time line equation. Do NOT snap old pivots to new bars,
- * move stored anchors, change trading signals, or feed the derived points back
- * into the geometry-feedback store.
+ * For rays, derive two display-only points from the exact UTC price/time equation.
+ * For Fibonacci, horizontal levels depend only on the two frozen prices; the
+ * visible x-span is display-only, never a replacement for the original UTC pivots.
+ * Do NOT move stored anchors, change trading signals, or persist projected points.
  *
  * The caller validates signal identity, symbol and account scope.
  */
@@ -98,6 +98,20 @@ export function projectVerifiedSignalOverlay(
     return exact.map((drawing, index) => {
       const original = boundaries[index];
       const indices = original.anchors.map((anchor) => indexOfTime.get(anchor.bar_open_time_ms));
+      if (drawing.type === "fibonacci") {
+        const [a, b] = original.anchors;
+        if (currentTimes[currentTimes.length - 1] < b.bar_open_time_ms)
+          throw new Error("Source Fibonacci is not complete at the current chart time");
+        // These are display coordinates only. The prices are always the exact
+        // immutable source (or verified correction) prices, including descending grids.
+        const first = indices[0] ?? currentTimes.findIndex((time) => time >= a.bar_open_time_ms);
+        const last = indices[1] ?? currentTimes.length - 1;
+        if (first < 0 || last < first)
+          throw new Error("Source Fibonacci has no visible time span");
+        return { ...drawing, referenceExtendRight: true, anchors: [
+          { logical: first, price: a.price }, { logical: last, price: b.price },
+        ] };
+      }
       if (indices.every((at) => at !== undefined)) {
         return { ...drawing, anchors: drawing.anchors.map((anchor, i) => ({
           ...anchor, logical: indices[i]!,
@@ -146,11 +160,12 @@ export function projectVerifiedSignalOverlay(
 }
 
 
-/** Frame the original detector anchors when opening a historical Editor snapshot.
+/** Frame the whole retained frozen candle window as well as detector anchors.
  * The ordinary trading chart continues following the latest candle.
  */
 export function initialSourceGeometryRange(
   referenceDrawings: readonly DrawingObject[],
+  candleCount?: number,
 ): { from: number; to: number } | null {
   const logicals = referenceDrawings.flatMap((drawing) =>
     drawing.anchors.map((anchor) => anchor.logical));
@@ -159,7 +174,12 @@ export function initialSourceGeometryRange(
   const earliest = Math.min(...logicals);
   const latest = Math.max(...logicals);
   const margin = Math.max(12, Math.ceil((latest - earliest) * 0.2));
-  return { from: earliest - margin, to: latest + margin };
+  const sourceRange = { from: earliest - margin, to: latest + margin };
+  if (candleCount === undefined) return sourceRange;
+  if (!Number.isSafeInteger(candleCount) || candleCount < 2 || latest >= candleCount)
+    return null;
+  return { from: Math.min(-1, sourceRange.from),
+    to: Math.max(candleCount - 1 + 6, sourceRange.to) };
 }
 
 
@@ -168,6 +188,30 @@ export function initialSourceGeometryRange(
  * rejects good reviews. Projection still fails closed on invalid UTC anchors,
  * duplicate IDs, malformed prices, or geometry not present in frozen candles.
  */
+/** Explicit Robot source links reuse the same read-only projection. */
+export function linkedSignalOverlayEligible(
+  launchMode: "EDITOR" | "TERMINAL" | "AUTOPILOT" | undefined,
+  mode: "EDITOR" | "TERMINAL" | "AUTOPILOT",
+): boolean {
+  return launchMode === "TERMINAL" ? mode === "TERMINAL" || mode === "AUTOPILOT"
+    : launchMode === "EDITOR" ? mode === "TERMINAL"
+    : launchMode === "AUTOPILOT" && mode === "AUTOPILOT";
+}
+
+/** Account-specific overlays stay scoped; only the verified immutable public Box
+ * grid can be shown in the linked Terminal with another selected account. */
+export function selectSignalOverlayForAccount(
+  overlay: DrawingObject[],
+  sameAccount: boolean,
+  allowPublicBox: boolean,
+): DrawingObject[] | null {
+  if (sameAccount) return overlay;
+  if (!allowPublicBox) return null;
+  const source = overlay.filter((line) => line.id === "box_fibonacci" &&
+    line.type === "fibonacci" && line.locked && line.referenceExtendRight === true && !line.hidden);
+  return source.length === 1 ? source : null;
+}
+
 export function restoreSavedSignalCorrection(
   sourceReferences: readonly DrawingObject[],
   correctedBoundaries: readonly TimestampDrawing[],
@@ -190,6 +234,42 @@ export type RetrospectiveOhlc = {
   open_time_ms: number; open: number; high: number; low: number; close: number;
 };
 
+const retrospectiveIntervals: Record<string, number> = {
+  "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "1d": 86_400_000,
+  "1": 60_000, "5": 300_000, "15": 900_000, "60": 3_600_000, "D": 86_400_000,
+};
+
+function parseRetrospectiveWindow(bars: readonly RetrospectiveOhlc[], start: number, step: number): Candle[] {
+  return bars.map((bar, index) => {
+    if (!Number.isSafeInteger(bar.open_time_ms) || bar.open_time_ms < 0 ||
+        bar.open_time_ms !== start + index * step) throw new Error("Пропуск свечи в истории");
+    const values = [bar.open, bar.high, bar.low, bar.close];
+    if (values.some((value) => typeof value !== "number" ||
+        !Number.isFinite(value) || value <= 0) ||
+        bar.high < Math.max(bar.open, bar.close) ||
+        bar.low > Math.min(bar.open, bar.close))
+      throw new Error("Некорректная историческая свеча");
+    return { time: new Date(bar.open_time_ms).toISOString(),
+      open: bar.open, high: bar.high, low: bar.low, close: bar.close };
+  });
+}
+
+/** Return only the contiguous earlier candles; the source remains unchanged. */
+export function verifiedPrecedingCandles(
+  source: readonly Candle[], prefix: readonly RetrospectiveOhlc[],
+  timeframe: string, fromMs: number,
+): Candle[] {
+  const step = retrospectiveIntervals[timeframe];
+  const first = Date.parse(source[0]?.time ?? "");
+  if (!source.length || !step || !Number.isSafeInteger(first) ||
+      !Number.isSafeInteger(fromMs) || fromMs < 0 ||
+      prefix.length < 1 || prefix.length > 1000 ||
+      source.length + prefix.length > 2000 ||
+      fromMs + prefix.length * step !== first)
+    throw new Error("Некорректный диапазон предшествующих свечей");
+  return parseRetrospectiveWindow(prefix, fromMs, step);
+}
+
 /** Add server-verified later closed candles without changing Scanner source.
  * This is a review-time view, NEVER a source-time replacement for a signal.
  */
@@ -199,32 +279,13 @@ export function appendRetrospectiveCandles(
   timeframe: string,
   asOfMs: number,
 ): Candle[] {
-  const intervals: Record<string, number> = {
-    "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "1d": 86_400_000,
-    "1": 60_000, "5": 300_000, "15": 900_000, "60": 3_600_000, "D": 86_400_000,
-  };
-  const step = intervals[timeframe];
+  const step = retrospectiveIntervals[timeframe];
   const originalEnd = Date.parse(source.at(-1)?.time ?? "");
   if (!source.length || !step || !Number.isSafeInteger(originalEnd) ||
       !Number.isSafeInteger(asOfMs) || continuation.length < 1 ||
       continuation.length > 1000 || source.length + continuation.length > 2000 ||
       asOfMs !== originalEnd + continuation.length * step)
     throw new Error("Некорректное продолжение исторических свечей");
-  let previous = originalEnd;
-  const added = continuation.map((bar) => {
-    if (!Number.isSafeInteger(bar.open_time_ms) ||
-        bar.open_time_ms !== previous + step) throw new Error("Пропуск свечи в истории");
-    const values = [bar.open, bar.high, bar.low, bar.close];
-    if (values.some((value) => typeof value !== "number" ||
-        !Number.isFinite(value) || value <= 0) ||
-        bar.high < Math.max(bar.open, bar.close) ||
-        bar.low > Math.min(bar.open, bar.close))
-      throw new Error("Некорректная историческая свеча");
-    previous = bar.open_time_ms;
-    return {
-      time: new Date(bar.open_time_ms).toISOString(),
-      open: bar.open, high: bar.high, low: bar.low, close: bar.close,
-    };
-  });
+  const added = parseRetrospectiveWindow(continuation, originalEnd + step, step);
   return [...source, ...added];
 }

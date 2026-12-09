@@ -46,6 +46,58 @@ SIDE_UPPER = "upper"
 SIDE_LOWER = "lower"
 SIDES = frozenset({SIDE_UPPER, SIDE_LOWER})
 
+# Owner-approved MIRROR origin policy; reuse at every Scanner/Robot boundary.
+# Box is only a context/confirmation of an existing campaign, never an origin.
+MIRROR_PATTERN_SIDES = {
+    "Rising Wedge": frozenset({SIDE_LOWER}),
+    "Falling Wedge": frozenset({SIDE_UPPER}),
+    "Triangle Compression": SIDES,
+    "L-shape": SIDES,
+}
+
+
+def mirror_level_allowed(level: "MirrorLevel") -> bool:
+    """Reject forbidden or ambiguous boundaries, including persisted legacy levels."""
+    if not isinstance(level, MirrorLevel):
+        return False
+    if level.source == SOURCE_SWING_ZONE:
+        return level.pattern is None and level.is_horizontal
+    if level.source != SOURCE_PATTERN_BOUNDARY:
+        return False
+    if level.side not in MIRROR_PATTERN_SIDES.get(level.pattern, ()):
+        return False
+    if level.pattern == "L-shape":
+        return level.is_horizontal
+    if level.pattern == "Triangle Compression":
+        return True
+    return not level.is_horizontal
+
+
+def mirror_breakout_allowed(level: "MirrorLevel", breakout: Mapping[str, Any] | None) -> bool:
+    """A source is executable only on its owner-approved outward breakout side."""
+    return (mirror_level_allowed(level)
+            and isinstance(breakout, Mapping)
+            and breakout.get("direction") == ("UP" if level.side == SIDE_UPPER else "DOWN")
+            and breakout.get("campaign_direction") == ("SHORT" if level.side == SIDE_UPPER else "LONG"))
+
+
+def mirror_frozen_entry_allowed(terms: Mapping[str, Any] | None) -> bool:
+    """Final fail-closed gate for stored standalone MIRROR Robot snapshots."""
+    if not isinstance(terms, Mapping):
+        return False
+    level_id = terms.get("level_id")
+    source, pattern = terms.get("level_source"), terms.get("level_pattern")
+    side, direction = terms.get("level_side"), terms.get("level_breakout_direction")
+    if not isinstance(level_id, str) or not level_id.startswith("lvl-") or side not in SIDES:
+        return False
+    if direction != ("UP" if side == SIDE_UPPER else "DOWN"):
+        return False
+    if terms.get("direction") != ("SHORT" if side == SIDE_UPPER else "LONG"):
+        return False
+    if source == SOURCE_SWING_ZONE:
+        return pattern is None
+    return source == SOURCE_PATTERN_BOUNDARY and side in MIRROR_PATTERN_SIDES.get(pattern, ())
+
 TIMEFRAME_MS = {"1": 60_000, "5": 300_000, "15": 900_000, "60": 3_600_000, "240": 14_400_000}
 
 PRICE_DIGITS = 12
@@ -214,6 +266,8 @@ def levels_from_geometry(*, symbol: str, timeframe: str, pattern: str,
     if not 0 <= decision_index < len(candle_times_ms):
         return ()
     confirmed = int(candle_times_ms[decision_index]) + step
+    compression = pattern in ("Rising Wedge", "Falling Wedge", "Triangle Compression")
+    end_index = geometry.get("end_index") if isinstance(geometry, Mapping) else None
     out = []
     for side in (SIDE_UPPER, SIDE_LOWER):
         line = geometry.get(f"{side}_line") if isinstance(geometry, Mapping) else None
@@ -226,13 +280,25 @@ def levels_from_geometry(*, symbol: str, timeframe: str, pattern: str,
             return ()
         if not (0 <= i1 < i2 <= decision_index):
             return ()
+        # Index-based engine geometry has an equivalent affine time ray
+        # only on a continuous candle grid from its anchor through decision.
+        # Never stretch or compress the frozen line around missing candles.
+        # Reject the entire pair, not just the affected boundary.
+        if any(
+            int(candle_times_ms[i + 1]) - int(candle_times_ms[i]) != step
+            for i in range(i1, decision_index)
+        ):
+            return ()
+        provenance = {"anchor_index": i1, "second_index": i2, "decision_index": decision_index}
+        if compression and type(end_index) is int and i2 <= end_index <= decision_index:
+            provenance["formation_end_open_ms"] = int(candle_times_ms[end_index])
         try:
             out.append(line_level(
                 symbol=symbol, timeframe=timeframe, pattern=pattern, side=side,
                 first=(int(candle_times_ms[i1]), slope * i1 + intercept),
                 second=(int(candle_times_ms[i2]), slope * i2 + intercept),
                 confirmed_at_ms=confirmed,
-                provenance={"anchor_index": i1, "second_index": i2, "decision_index": decision_index},
+                provenance=provenance,
             ))
         except MirrorLevelError:
             return ()
@@ -387,6 +453,14 @@ class LevelRegistry:
             return known
         if merge_tolerance > 0:
             for existing in sorted(self.levels.values(), key=lambda x: (x.confirmed_at_ms, x.level_id)):
+                # ATR proximity is not level identity. Distinct confirmed
+                # swing extrema on separate candles are separate owner-
+                # observable horizontal targets, even within 0.25 ATR.
+                # Only a source alias of the SAME dated extremum may merge.
+                if (existing.source == SOURCE_SWING_ZONE
+                        and level.source == SOURCE_SWING_ZONE
+                        and existing.anchors != level.anchors):
+                    continue
                 if same_level(existing, level, merge_tolerance):
                     primary, other = ((existing, level)
                                       if prefer_existing or (existing.confirmed_at_ms, existing.level_id)

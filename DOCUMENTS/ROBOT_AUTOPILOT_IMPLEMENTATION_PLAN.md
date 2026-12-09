@@ -495,6 +495,23 @@ rounded up by 250 USDT notional; mixed/ambiguous positions or partial reductions
 across multiple ideas fail closed with PORTFOLIO_DATA_UNAVAILABLE.
 The collector does not create manual idea identity or mutate trading objects.
 
+### PAPER open exposure owner override — 2026-12-04 / #1385
+
+[Owner authorization](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7411417083):
+the 19 RO (4750 USDT) ceiling applies to actual open position entry
+notional in PAPER, not unexecuted ideas or resting LIMIT quantities. The
+existing reservation/identity and worst-case-loss commitments remain
+separate; SHADOW virtual selection rules above are unchanged. Report
+actual open exposure and remaining LIMIT notional independently; the
+latter is NOT evidence of margin or leverage. Existing risk, freshness,
+ownership, STOP/TAKE and reconciliation guards stay intact. No leverage
+setting or LIVE authority changes. In the existing atomic PAPER execution
+transaction, an exposure-increasing fill is refused if its projected total
+would exceed 4750 USDT or cannot be proven. A same-direction reduction or
+full close is not blocked by the aggregate cap; a reversal must pass the
+new exposure check. A blocked LIMIT leaves its remainder unchanged;
+a blocked MARKET is a definitive durable no-fill rejection. No new ledger.
+
 The existing append-only audit gains facts_json through additive schema v25;
 legacy rows retain {}. Deferred per-asset 2 RO, correlation, cluster, direction
 and daily-loss controls are NOT_EVALUATED. They are never reported as passed.

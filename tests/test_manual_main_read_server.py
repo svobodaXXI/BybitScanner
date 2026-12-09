@@ -8,18 +8,28 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from terminal.runtime.manual_main_read_server import (
-    HOST, MainReadHandler, checked_main_state_dir,
+    HOST, MainReadHandler, checked_main_state_dir, serve,
 )
 
 
 class FakeMainAccounts:
     def __init__(self):
         self.refreshed = []
+        self.selected = None
+
+    def terminal_preference(self):
+        return self.selected
+
+    def save_terminal_preference(self, account_id):
+        if account_id not in ("paper", "bybit-abc"):
+            raise LookupError()
+        self.selected = account_id
+        return account_id
 
     def catalog(self):
         return {"accounts": [{"id": "bybit-abc", "display_name": "MAIN",
@@ -30,6 +40,14 @@ class FakeMainAccounts:
         if account_id != "bybit-abc":
             raise LookupError()
         return {"account_id": account_id, "positions": [{"symbol": "BTCUSDT"}], "orders": []}
+
+    def execution_history(self, account_id, symbol):
+        if account_id != "bybit-abc":
+            raise LookupError()
+        if symbol != "BTCUSDT":
+            raise ValueError("invalid")
+        return {"account_id": account_id, "symbol": symbol, "start_ms": 1,
+                "end_ms": 604800001, "executions": []}
 
     def provision(self, display_name, api_key, api_secret):
         if not display_name or not api_key or not api_secret:
@@ -42,6 +60,51 @@ class FakeMainAccounts:
             raise LookupError()
         self.refreshed.append(account_id)
         return self.summary(account_id)
+
+
+class MainStartupRefreshTests(unittest.TestCase):
+    def test_serve_starts_read_refresh_without_waiting_for_exchange(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        app = Mock()
+        server = Mock()
+
+        def refresh():
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("startup refresh unexpectedly blocked serving")
+            finished.set()
+
+        def serving():
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertFalse(finished.is_set())
+            finally:
+                release.set()
+
+        app.refresh_selected_on_startup.side_effect = refresh
+        server.serve_forever.side_effect = serving
+        with patch("terminal.runtime.manual_main_read_server.ThreadingHTTPServer",
+                   return_value=server):
+            serve(app, port=0)
+        app.refresh_selected_on_startup.assert_called_once_with()
+        server.serve_forever.assert_called_once_with()
+        server.server_close.assert_called_once_with()
+        self.assertTrue(finished.is_set())
+
+    def test_refresh_failure_does_not_stop_gateway_or_log_private_data(self):
+        app = Mock()
+        app.refresh_selected_on_startup.side_effect = RuntimeError("private-data")
+        server = Mock()
+        with patch("terminal.runtime.manual_main_read_server.ThreadingHTTPServer",
+                   return_value=server):
+            with self.assertLogs("terminal.runtime.manual_main_read_server", level="WARNING") as logs:
+                serve(app, port=0)
+        app.refresh_selected_on_startup.assert_called_once_with()
+        server.serve_forever.assert_called_once_with()
+        self.assertIn("MAIN_STARTUP_REFRESH_FAILED", "\n".join(logs.output))
+        self.assertNotIn("private-data", "\n".join(logs.output))
 
 
 class MainReadGatewayTests(unittest.TestCase):
@@ -79,6 +142,37 @@ class MainReadGatewayTests(unittest.TestCase):
         status, health, _ = self.request("/api/manual-main/health")
         self.assertEqual((status, health["trading_enabled"]), (200, False))
 
+    def test_terminal_preference_is_owner_origin_scoped_and_does_not_refresh(self):
+        route = "/api/manual-main/terminal-preference"
+        self.assertIsNone(self.request(route)[1]["account_id"])
+        body = b'{"account_id":"bybit-abc"}'
+        self.assertEqual(self.request(route, method="POST", body=body)[0], 403)
+        def save(payload):
+            return self.request_with_origin(payload, route=route)
+        self.assertEqual(save(body)[0], 200)
+        self.assertEqual(self.request(route)[1]["account_id"], "bybit-abc")
+        self.assertEqual(save(b'{"account_id":"bybit-missing"}')[0], 404)
+        self.assertEqual(save(b'{"account_id":"paper","mode":"AUTOPILOT"}')[0], 400)
+        self.assertEqual(self.request(route)[1]["account_id"], "bybit-abc")
+        self.assertEqual(save(b'{"account_id":"paper"}')[0], 200)
+        self.assertEqual(self.request(route)[1]["account_id"], "paper")
+        self.assertEqual(self.app.refreshed, [])
+
+    def test_execution_history_get_only_and_validated_scope(self):
+        route = "/api/manual-main/accounts/bybit-abc/executions"
+        status, payload, headers = self.request(route + "?symbol=BTCUSDT")
+        self.assertEqual((status, payload["account_id"], payload["executions"]),
+                         (200, "bybit-abc", []))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        for suffix in ("", "?symbol=BTCUSDT&symbol=ETHUSDT", "?symbol=ETHUSDT"):
+            self.assertEqual(self.request(route + suffix)[0], 400)
+        self.assertEqual(self.request(route.replace("bybit-abc", "bybit-unknown") + "?symbol=BTCUSDT")[0], 404)
+        self.assertEqual(self.request(route + "?symbol=BTCUSDT", method="POST", body=b"")[0], 405)
+        with patch.object(self.app, "execution_history", side_effect=RuntimeError("private-data")):
+            status, payload, _ = self.request(route + "?symbol=BTCUSDT")
+            self.assertEqual((status, payload["error"]), (503, "main_execution_history_unavailable"))
+            self.assertNotIn("private-data", repr(payload))
+
     def test_no_trading_or_credential_post_and_no_paper_routes(self):
         for path in ("/api/manual-main/order",
                      "/api/live/market", "/api/market", "/api/manual-main/close-all"):
@@ -100,7 +194,13 @@ class MainReadGatewayTests(unittest.TestCase):
         status, result, _ = self.request("/api/manual-main/accounts", method="POST", body=payload)
         self.assertEqual((status, result["error"]), (403, "origin_required"))
         self.assertFalse(hasattr(self.app, "provisioned"))
-        status, result, _ = self.request_with_origin(payload)
+        with self.assertLogs("terminal.runtime.manual_main_read_server", level="WARNING") as captured:
+            status, result, _ = self.request_with_origin(payload)
+        self.assertEqual(len(captured.output), 1)
+        self.assertIn("stage=HTTP_RECEIVED", captured.output[0])
+        self.assertNotIn("private-key", captured.output[0])
+        self.assertNotIn("private-secret", captured.output[0])
+        self.assertNotIn("bybit-abc", captured.output[0])
         self.assertEqual((status, result["account_id"]), (201, "bybit-abc"))
         self.assertNotIn("private-key", str(result))
         self.assertNotIn("private-secret", str(result))
@@ -110,8 +210,8 @@ class MainReadGatewayTests(unittest.TestCase):
             self.assertNotEqual(status, 201)
             self.assertNotIn("private-secret", str(result))
 
-    def request_with_origin(self, body):
-        req = Request(self.url + "/api/manual-main/accounts", data=body, method="POST",
+    def request_with_origin(self, body, *, route="/api/manual-main/accounts"):
+        req = Request(self.url + route, data=body, method="POST",
                       headers={"Content-Type": "application/json",
                                "Origin": "https://127.0.0.1:" + str(self.server.server_address[1])})
         try:
@@ -139,13 +239,19 @@ class MainReadGatewayTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 checked_main_state_dir("relative-directory")
 
-    def test_manual_main_systemd_unit_is_separate_and_not_autostarted(self):
+    def test_manual_main_systemd_unit_has_independent_opt_in_boot_target(self):
         unit = Path("deploy/systemd/bybitscanner-manual-main-read.service").read_text()
         self.assertIn("StateDirectory=bybitscanner-manual-main", unit)
         self.assertIn("StateDirectoryMode=0700", unit)
         self.assertIn("ProtectSystem=strict", unit)
-        self.assertIn("Restart=no", unit)
-        self.assertNotIn("[Install]", unit)
+        self.assertIn("Restart=on-failure", unit.splitlines())
+        self.assertIn("RestartSec=5s", unit.splitlines())
+        self.assertIn("StartLimitIntervalSec=60", unit.splitlines())
+        self.assertIn("StartLimitBurst=5", unit.splitlines())
+        self.assertIn("ExecStartPre=/opt/BybitScanner/venv/bin/python -m tools.vps_release_identity verify", unit.splitlines())
+        self.assertNotIn("BYBITSCANNER_MANUAL_MAIN_TRADING_ENABLED=1", unit)
+        self.assertNotIn("BYBITSCANNER_MANUAL_MAIN_MAX_ORDER_USDT", unit)
+        self.assertEqual(unit.split("[Install]\n", 1)[1].strip(), "WantedBy=multi-user.target")
         self.assertNotIn("BYBITSCANNER_PAPER_DB", unit)
         self.assertNotIn("stop_robot_runtime", unit)
         self.assertNotIn("bybitscanner-paper-backend.service", unit)

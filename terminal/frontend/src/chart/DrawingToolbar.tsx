@@ -1,15 +1,7 @@
 import type { DrawingTool } from "./drawingModel";
 import { useState } from "react";
 
-const tools: Array<[DrawingTool, string, string]> = [
-  ["select", "\u2316", "Crosshair / chart interaction"],
-  ["trend", "\u2571", "Straight line"],
-  ["horizontal", "\u2014", "Horizontal line"],
-  ["ray", "\u2197", "Ray"],
-  ["horizontal-ray", "\u2192", "Horizontal ray"],
-  ["ruler", "\u0394", "Ruler"],
-  ["fibonacci", "Fib", "Fibonacci grid"],
-];
+import { drawingTools, DrawingToolIcon } from "./drawingToolCatalog";
 
 export function DrawingToolbar({
   activeTool,
@@ -18,6 +10,7 @@ export function DrawingToolbar({
   onTool,
   onMagnet,
   onUndo,
+  canUndo,
   onDelete,
   onClear,
 }: {
@@ -27,6 +20,7 @@ export function DrawingToolbar({
   onTool: (tool: DrawingTool) => void;
   onMagnet: () => void;
   onUndo: () => void;
+  canUndo: boolean;
   onDelete: () => void;
   onClear: () => void;
 }) {
@@ -45,7 +39,7 @@ export function DrawingToolbar({
         {open ? "\u02C4" : "\u02C5"}
       </button>
       {open ? <nav className="drawing-toolbar" aria-label="Drawing tools">
-      {tools.map(([tool, icon, label]) => (
+      {drawingTools("terminal").map(({ tool, icon, label }) => (
         <button
           key={tool}
           type="button"
@@ -55,7 +49,7 @@ export function DrawingToolbar({
           className={activeTool === tool ? "active" : ""}
           onClick={() => onTool(tool)}
         >
-          {icon}
+          <DrawingToolIcon tool={icon} />
         </button>
       ))}
       <span className="drawing-toolbar-divider" />
@@ -73,9 +67,10 @@ export function DrawingToolbar({
         type="button"
         title="Undo"
         aria-label="Undo drawing"
+        disabled={!canUndo}
         onClick={onUndo}
       >
-        {"\u21B6"}
+        <DrawingToolIcon tool="undo" />
       </button>
       {selected ? (
         <button
@@ -84,7 +79,7 @@ export function DrawingToolbar({
           aria-label="Delete selected drawing"
           onClick={onDelete}
         >
-          {"\u232B"}
+          <DrawingToolIcon tool="delete" />
         </button>
       ) : null}
       <button

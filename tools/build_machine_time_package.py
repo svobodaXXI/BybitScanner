@@ -17,7 +17,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 VIEWER = ROOT / "research/local_replay_viewer"
-ROOT_DIRS = ("research", "geometry", "wedge", "signals", "mirror_levels", "terminal")
+ROOT_DIRS = ("research", "geometry", "wedge", "signals", "mirror_levels", "terminal", "analyzer")
 ROOT_FILES = ("robot_protection.py", "mirror_scanner.py", "mirror_retest_robot.py")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -70,9 +70,21 @@ def package(output: Path, sha: str) -> int:
         for name in missing:
             rel = root_modules[name]
             entries[rel.as_posix()] = (ROOT / rel).read_bytes()
+    # Scanner's original quality/filter rules are loaded by absolute source path
+    # (not by import: project 'signal' shadows Python's stdlib signal).
+    # Bundle only these two pure files, never signal/__init__.py.
+    required_scanner_rules = ("signal/quality.py", "signal/filter.py")
+    tracked_names = {rel.as_posix() for rel in tracked}
+    for rule_path in required_scanner_rules:
+        if rule_path not in tracked_names:
+            raise ValueError("missing_tracked_scanner_signal_rule_" + rule_path)
+        rule = ROOT / rule_path
+        if not rule.is_file() or rule.is_symlink():
+            raise ValueError("unsafe_scanner_signal_rule_" + rule_path)
+        entries[rule_path] = rule.read_bytes()
     for rel in tracked:
         if rel.parts[:2] == ("research", "local_replay_viewer") and rel.name in (
-            "START_LOCAL.cmd", "README.txt",
+            "START_LOCAL.cmd", "README.txt", "trusted-statistics-origin.txt",
         ):
             entries[rel.name] = (ROOT / rel).read_bytes()
     for name in ("server.py", "public_m5_cache.py", "protocol_launcher.py",
@@ -91,6 +103,12 @@ def package(output: Path, sha: str) -> int:
         if file.is_file():
             rel = file.relative_to(VIEWER).as_posix()
             entries[rel] = file.read_bytes()
+    # Non-secret trusted endpoint is shipped from this exact reviewed source,
+    # never inferred from an incoming protocol URI or copied from a web page.
+    # The distinct owner-device tokens are NOT bundled.
+    pinned = entries.get("trusted-statistics-origin.txt")
+    if pinned is None or len(pinned) > 128 or not pinned.startswith(b"https://"):
+        raise ValueError("reviewed_statistics_origin_not_bundled")
     entries["desktop-build-sha.txt"] = (sha + "\n").encode("ascii")
     if any(p.startswith(("simulator-v2-data/", "paper-episode-facts/",
                          "public-m5-cache/", ".wedge-python/"))

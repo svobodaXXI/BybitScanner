@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nearestOhlcAnchor, rayEndPoint } from "./drawingGeometry";
+import { appendBoundaryPath, frozenLinePriceAt, nearestOhlcAnchor, rayEndPoint } from "./drawingGeometry";
 
 describe("OHLC magnet for Editor anchors", () => {
   const candles = [
@@ -36,5 +36,29 @@ describe("ray geometry", () => {
     expect(
       rayEndPoint({ x: 80, y: 60 }, { x: 60, y: 50 }, { width: 100, height: 100 }),
     ).toEqual({ x: 0, y: 20 });
+  });
+});
+
+describe("shared frozen chart boundary primitive", () => {
+  it("uses the frozen UTC anchors for interpolation and extrapolation at M5 and H1 times", () => {
+    const start = 1_790_000_000_000;
+    const hour = 3_600_000;
+    expect(frozenLinePriceAt(start, 120, start + hour, 96, start + 300_000)).toBe(118);
+    expect(frozenLinePriceAt(start, 120, start + hour, 96, start + 2 * hour)).toBe(72);
+    expect(frozenLinePriceAt(start, 96, start + hour, 120, start - 300_000)).toBe(94);
+  });
+
+  it("appends the same segment or forward ray without changing the caller's path/style", () => {
+    const calls: number[][] = [];
+    const context = {
+      moveTo: (x: number, y: number) => { calls.push([x, y]); },
+      lineTo: (x: number, y: number) => { calls.push([x, y]); },
+    };
+    const a = { x: 20, y: 30 }, b = { x: 40, y: 40 };
+    appendBoundaryPath(context, a, b);
+    appendBoundaryPath(context, a, b, { width: 100, height: 100 });
+    // The caller supplies the clipped retired endpoint; it must not become a ray.
+    appendBoundaryPath(context, a, { x: 48, y: 44 });
+    expect(calls).toEqual([[20, 30], [40, 40], [20, 30], [100, 70], [20, 30], [48, 44]]);
   });
 });

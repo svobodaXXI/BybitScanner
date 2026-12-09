@@ -243,6 +243,100 @@ class RefresherTests(unittest.TestCase):
                     self.assertNotIn(forbidden, source)
 
 
+class DeadlandsWarningTests(unittest.TestCase):
+    def test_only_fresh_observed_excursions_trigger_the_warning(self):
+        from tools.SwordCounter.deadlands_warning import DeadlandsWarning
+
+        # Exercise the actual apply_result wiring, without Tk or the network.
+        gui = app_module.SwordCounterApp.__new__(app_module.SwordCounterApp)
+        gui.settings = AppSettings()
+        gui._warning = DeadlandsWarning(mock.Mock())
+        with mock.patch.object(gui._warning, "show") as show:
+            gui.apply_result(result(used=20, free=0))
+            gui.apply_result(result(used=21, free=0, over=True),
+                             time.monotonic() - vm.STALE_AFTER_S - 1)
+            gui.apply_result(result(total=12, used=22, free=0, over=True))
+            self.assertEqual(show.call_count, 0)
+            gui.apply_result(result(used=21, free=0, over=True))
+            gui.apply_result(result(used=30, free=0, over=True))
+            gui.apply_result(result(status=STATUS_NO_CONNECTION))
+            gui.apply_result(result(used=25, free=0, over=True))
+            self.assertEqual(show.call_count, 1)
+            gui.apply_result(result(used=20, free=0))
+            gui.apply_result(result(used=21, free=0, over=True))
+            self.assertEqual(show.call_count, 2)
+
+    def test_startup_over_limit_and_fixed_twenty_rule(self):
+        from tools.SwordCounter.deadlands_warning import ThresholdLatch
+        latch = ThresholdLatch()
+        self.assertTrue(latch.observe(21))
+        self.assertFalse(latch.observe(None))
+        self.assertFalse(latch.observe(22))
+        self.assertFalse(latch.observe(20))
+        self.assertTrue(latch.observe(21))
+
+    def test_warning_bundle_contains_valid_artwork_and_audio(self):
+        import io
+        import wave
+        import zipfile
+        from PIL import Image
+        from tools.SwordCounter.deadlands_warning import ASSETS, GREED_ARTWORK
+        with Image.open(GREED_ARTWORK) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(image.size, (1672, 941))
+            image.verify()
+        with zipfile.ZipFile(ASSETS) as archive:
+            self.assertIsNone(archive.testzip())
+            with Image.open(io.BytesIO(archive.read("deadlands_warning.jpg"))) as image:
+                self.assertEqual(image.format, "JPEG")
+                self.assertEqual(image.size, (1448, 1086))
+                image.verify()
+            with wave.open(io.BytesIO(archive.read("deadlands_bell_raven.wav"))) as sound:
+                self.assertAlmostEqual(sound.getnframes() / sound.getframerate(), 7.5, places=2)
+
+    def test_primary_close_opens_secondary_once(self):
+        import tkinter
+        from tools.SwordCounter.deadlands_warning import DeadlandsWarning
+        try:
+            root = tkinter.Tk()
+        except tkinter.TclError:
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        warning = DeadlandsWarning(root)
+        with mock.patch("tools.SwordCounter.deadlands_warning.threading.Thread") as sound_thread:
+            warning.observe(21)
+            self.assertEqual(sound_thread.call_count, 1)
+            primary = warning.window
+            self.assertIsNotNone(primary)
+            self.assertTrue(bool(primary.attributes("-topmost")))
+            warning.observe(22)
+            self.assertIs(warning.window, primary)
+            warning._dismiss_primary(primary)
+            secondary = warning.window
+            self.assertIsNot(secondary, primary)
+            self.assertFalse(primary.winfo_exists())
+            self.assertEqual(secondary.title(), "Жадность порождает бедность")
+            self.assertTrue(bool(secondary.attributes("-topmost")))
+            self.assertEqual(sound_thread.call_count, 1)
+            secondary.update_idletasks()
+            self.assertEqual(secondary.winfo_width(), int(root.winfo_screenwidth() * 0.9))
+            self.assertEqual(secondary.winfo_height(), int(root.winfo_screenheight() * 0.9))
+            frame = secondary.winfo_children()[0]
+            self.assertTrue(any(isinstance(child, tkinter.Label) and child.cget("image")
+                                for child in frame.winfo_children()))
+            self.assertTrue(any(isinstance(child, tkinter.Button) and child.cget("text") == "×"
+                                for child in frame.winfo_children()))
+            warning._dismiss_primary(primary)
+            self.assertIs(warning.window, secondary)
+            warning._remove_window()
+            warning.observe(24)
+            self.assertIsNone(warning.window)
+            warning.observe(20)
+            warning.observe(21)
+            self.assertIsNotNone(warning.window)
+
+
 class GuiSmokeTests(unittest.TestCase):
     def test_window_builds_shows_values_and_is_always_on_top(self):
         try:
@@ -257,7 +351,7 @@ class GuiSmokeTests(unittest.TestCase):
                                              counter_factory=lambda get: (lambda: result(used=4, free=16)),
                                              interval_s=60, start_worker=False)
             try:
-                self.assertEqual(root.title(), "SwordCounter")
+                self.assertEqual(root.title(), "Treasury Guardian")
                 self.assertTrue(bool(root.attributes("-topmost")))
                 self.assertTrue(app_module.ICON_PATH.is_file())
                 self.assertEqual(app_module.ICON_PATH.read_bytes()[:4], bytes((0, 0, 1, 0)))   # a real .ico

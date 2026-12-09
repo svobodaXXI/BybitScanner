@@ -66,6 +66,10 @@ class SafeStopError(RuntimeError):
     """A shutdown precondition could not be proven; nothing further is changed."""
 
 
+class InitialOwnerHealthUnavailable(SafeStopError):
+    """A live listener has no proven health/ownership; read-only re-probe is possible."""
+
+
 class ReconcileDurablyUnresolved(SafeStopError):
     """Exact 409/REQUIRED rejection, not a timeout or uncertain mutation."""
 
@@ -393,6 +397,7 @@ class RuntimeShutdown:
         progress: Callable[[str], None] | None = None,
         dual_orphan_handoff: Callable[[], str] | None = None,
         proven_one_flat_orphan_handoff: Callable[[], str] | None = None,
+        take_closed_approved_handoff: Callable[[], str] | None = None,
         legacy_supported: bool | None = None,
     ) -> None:
         env = dict(os.environ if env is None else env)
@@ -433,11 +438,17 @@ class RuntimeShutdown:
         self._progress = progress or (lambda _message: None)
         # Preserve the existing one-shot exceptional callback slot. Normal
         # STOP never gets one, and two competing handoffs cannot be selected.
-        if dual_orphan_handoff is not None and proven_one_flat_orphan_handoff is not None:
+        if sum(
+            candidate is not None for candidate in (
+                dual_orphan_handoff, proven_one_flat_orphan_handoff,
+                take_closed_approved_handoff,
+            )
+        ) > 1:
             raise SafeStopError("ambiguous_protected_flat_handoff")
+        self._take_closed_approved_handoff = take_closed_approved_handoff
         self._dual_orphan_handoff = (
-            dual_orphan_handoff if dual_orphan_handoff is not None
-            else proven_one_flat_orphan_handoff
+            dual_orphan_handoff or proven_one_flat_orphan_handoff
+            or take_closed_approved_handoff
         )
 
     def _mark(self, message: str) -> None:
@@ -447,23 +458,20 @@ class RuntimeShutdown:
             # Diagnostics must never make safe shutdown less safe.
             pass
 
-    def run(self, scope: str) -> ShutdownResult:
+    def run(
+        self, scope: str, *, before_mutation: Callable[[], bool] | None = None,
+    ) -> ShutdownResult:
+        """Optional release fence: seal intent only after read-only identity probes."""
         if scope not in SCOPES:
             return ShutdownResult(scope, False, f"unknown shutdown scope {scope!r}")
         steps: list[str] = []
         try:
-            return self._run(scope, steps)
+            return self._run(scope, steps, before_mutation=before_mutation)
         except (SafeStopError, RobotControlRejected) as exc:
             return ShutdownResult(scope, False, f"STOP BLOCKED: {exc}", tuple(steps))
 
-    def require_known_natural_drain_ready(self, expected_build_sha: str) -> None:
-        """Read-only gate for a *durably proved* previous PAUSED drain refusal.
-
-        This is NOT a new shutdown intent. Before any further Robot mutation,
-        require the original Backend/Telegram identity, frozen admissions,
-        zero OPEN Robot ownership and fully quiescent STOP/TAKE coverage.
-        Historical Flat/OPEN or manual exposure must never be waved through.
-        """
+    def _require_known_drain_owner_identity(self, expected_build_sha: str) -> None:
+        """Read-only exact PAPER owner identity shared by continuation phases."""
         if self._probe_backend() != PRESENT:
             raise SafeStopError("known drain: original PAPER Backend is absent")
         try:
@@ -485,6 +493,10 @@ class RuntimeShutdown:
                 or len(expected_build_sha) != 40):
             raise SafeStopError("known drain: running SHA differs from pinned installed build")
         self._probe_telegram()  # When present, must match the same PAPER DB.
+
+    def require_known_natural_drain_ready(self, expected_build_sha: str) -> None:
+        """Read-only gate for a durably proved previous PAUSED drain refusal."""
+        self._require_known_drain_owner_identity(expected_build_sha)
         self._require_scanner_stopped()
         self._require_autopilot_off()
         if self._robot_state() != ("ROBOT_RUNNING", "PAUSED"):
@@ -493,6 +505,24 @@ class RuntimeShutdown:
             raise SafeStopError("known drain: OPEN Robot ownership remains")
         if not self._protection_quiescent():
             raise SafeStopError("known drain: protection/exposure still active or unproven")
+
+    def pause_frozen_ready_for_drain(self, expected_build_sha: str) -> None:
+        """Canonical PAUSE of the exact READY owner after admission freeze.
+
+        The release coordinator must already hold its lifecycle lock, seal the
+        one-shot continuation and prove durable FLAT ownership. No STOP, trade
+        close or reconciliation is authorized here. An uncertain PAUSE is
+        never replayed; the caller must retain the invocation fence.
+        """
+        self._require_known_drain_owner_identity(expected_build_sha)
+        self._require_scanner_stopped()
+        self._require_autopilot_off()
+        if self._robot_state() != ("ROBOT_RUNNING", "READY"):
+            raise SafeStopError("known drain: frozen Robot no longer READY")
+        if self._open_robot_ownership():
+            raise SafeStopError("known drain: OPEN Robot ownership remains")
+        self._pause_robot()
+        self.require_known_natural_drain_ready(expected_build_sha)
 
     def continue_known_natural_drain(self, expected_build_sha: str) -> ShutdownResult:
         """Complete only the remaining, guarded phases; no freeze/PAUSE replay.
@@ -529,13 +559,31 @@ class RuntimeShutdown:
         return tuple(steps)
 
     def _run(self, scope: str, steps: list[str], *,
-             known_drain_continuation: str | None = None) -> ShutdownResult:
+             known_drain_continuation: str | None = None,
+             before_mutation: Callable[[], bool] | None = None) -> ShutdownResult:
+        # Only the initial read-only identity phase may be retried. A temporarily
+        # unreachable live listener is never interpreted as an absent owner.
+        # Ordinary STOP surfaces and previously sealed continuations retain
+        # their existing behavior; a release may re-probe this boundary once.
+        def initial_probe(probe: Callable[[], str], label: str) -> str:
+            try:
+                return probe()
+            except InitialOwnerHealthUnavailable:
+                if before_mutation is None:
+                    raise
+                self._mark(f"{label}: one read-only identity re-probe before STOP intent")
+                self._sleep(POLL_INTERVAL_S)
+                observed = probe()
+                if observed != PRESENT:
+                    raise SafeStopError(f"{label}: live owner disappeared during identity re-probe")
+                return observed
+
         # Both identities are proven before the first mutation of anything.
         self._mark("probing PAPER backend identity")
-        backend = self._probe_backend()
+        backend = initial_probe(self._probe_backend, "PAPER backend")
         self._mark(f"PAPER backend: {backend}")
         self._mark("probing Telegram monitoring identity")
-        telegram = self._probe_telegram()
+        telegram = initial_probe(self._probe_telegram, "Telegram monitoring")
         self._mark(f"Telegram monitoring: {telegram}")
 
         if known_drain_continuation is not None:
@@ -544,20 +592,43 @@ class RuntimeShutdown:
             # issued if the host no longer has the proven paused ownership.
             self.require_known_natural_drain_ready(known_drain_continuation)
 
-        if (
+        legacy_starved = (
             self._legacy_supported
             and backend == PRESENT
             and scope == SCOPE_ALL
             and self._robot_state() == ROBOT_STOPPED_PAIR
             and self._legacy_owner_queue_starved()
-        ):
+        )
+        # The initial Autopilot GET is observation, not a STOP mutation.
+        # Do not poison a release's one-shot fence on a failed read.
+        initial_mode = None
+        if (before_mutation is not None and backend == PRESENT
+                and scope == SCOPE_ALL and not legacy_starved):
+            initial_mode = self._read_autopilot_mode()
+        # A missing Backend cannot reconcile or stop a running Robot. This
+        # is a read-only refusal, not an irreversible STOP attempt. Preserve
+        # the later state recheck for races and all existing shutdown gates.
+        if before_mutation is not None and backend == ABSENT and scope == SCOPE_ALL:
+            state = self._robot_state()
+            if state not in (ROBOT_STOPPED_PAIR, None):
+                raise SafeStopError(
+                    f"Robot is {state} but the PAPER backend is unavailable to stop it"
+                )
+
+        # Seal before the first possible mutation, including legacy shutdown.
+        if before_mutation is not None and before_mutation() is not True:
+            raise SafeStopError("release STOP intent unproven; no runtime mutation")
+
+        if legacy_starved:
             self._mark("using proven legacy starvation shutdown path")
             return self._shutdown_starved_legacy_runtime(telegram, steps)
 
         if backend == PRESENT:
             if scope == SCOPE_ALL:
                 self._mark("freezing Autopilot before Scanner/Robot shutdown")
-                if self._freeze_autopilot():
+                frozen = (self._freeze_autopilot() if initial_mode is None
+                          else self._freeze_autopilot(initial_mode=initial_mode))
+                if frozen:
                     steps.append("autopilot:off")
             self._mark("requesting Scanner STOPPED")
             if self._stop_scanner():
@@ -572,6 +643,14 @@ class RuntimeShutdown:
                 # not only at the final Backend shutdown preflight.
                 self._require_scanner_stopped()
                 state = self._robot_state()
+                if (state == ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED")
+                        and self._take_closed_approved_handoff is not None):
+                    # The old Backend cannot account an already TAKE-closed
+                    # legacy APPROVED owner. An explicit owner-approved
+                    # immutable FLAT proof is required before bypassing the
+                    # old reconcile that is known to fail this exact shape.
+                    # The callback re-proves under SQLite writer reservation.
+                    return self._finish_dual_orphan_handoff(telegram, steps)
                 if state == ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED"):
                     self._mark("requesting Robot reconciliation")
                     try:
@@ -776,7 +855,7 @@ class RuntimeShutdown:
                     BACKEND, location.hostname or "", location.port or 0, self._root,
                 ))
             except LegacyOwnerUnproven as exc:
-                raise SafeStopError(
+                raise InitialOwnerHealthUnavailable(
                     "PAPER backend listener is alive but exact ownership cannot be proven; "
                     "runtime kept alive"
                 ) from exc
@@ -819,10 +898,10 @@ class RuntimeShutdown:
                     TELEGRAM, location.hostname or "", location.port or 0, self._root,
                 ))
             except LegacyOwnerUnproven as exc:
-                raise SafeStopError(
+                raise InitialOwnerHealthUnavailable(
                     "Telegram listener is alive but exact ownership cannot be proven; runtime kept alive"
                 ) from exc
-            raise SafeStopError(
+            raise InitialOwnerHealthUnavailable(
                 f"Telegram listener is alive at proven chain {chain} but health is unavailable; "
                 "runtime kept alive"
             )
@@ -833,34 +912,29 @@ class RuntimeShutdown:
             return PRESENT
         raise SafeStopError("Telegram monitoring identity does not match the configured PAPER DB")
 
-    def _freeze_autopilot(self) -> bool:
-        """Inside the existing ALL stop, close PAPER_AUTO entry decisions first.
+    def _read_autopilot_mode(self) -> str:
+        try:
+            status, body = self._get(self._backend + "/api/robot/autopilot", PROBE_TIMEOUT_S)
+        except Exception as exc:
+            raise SafeStopError(
+                "Autopilot state unavailable; runtime kept alive"
+            ) from exc
+        if (
+            status != 200 or not isinstance(body, dict)
+            or body.get("ok") is not True
+            or body.get("trading_account_id") != {"value": "paper"}
+            or body.get("mode") not in ("OFF", "SHADOW", "PAPER_AUTO")
+        ):
+            raise SafeStopError("Autopilot state unproven; runtime kept alive")
+        return body["mode"]
 
-        Keep Scanner/Robot and their protection untouched on any unknown or
-        rejected transition. An already OFF Autopilot needs no write. A changed
-        postcondition blocks the shutdown; never retry an ambiguous mutation.
-        """
+    def _freeze_autopilot(self, *, initial_mode: str | None = None) -> bool:
+        """Close PAPER_AUTO entry decisions first; never retry an unknown POST."""
         url = self._backend + "/api/robot/autopilot"
-
-        def read_mode() -> str:
-            try:
-                status, body = self._get(url, PROBE_TIMEOUT_S)
-            except Exception as exc:
-                raise SafeStopError(
-                    "Autopilot state unavailable; runtime kept alive"
-                ) from exc
-            if (
-                status != 200 or not isinstance(body, dict)
-                or body.get("ok") is not True
-                or body.get("trading_account_id") != {"value": "paper"}
-                or body.get("mode") not in ("OFF", "SHADOW", "PAPER_AUTO")
-            ):
-                raise SafeStopError(
-                    "Autopilot state unproven; runtime kept alive"
-                )
-            return body["mode"]
-
-        mode = read_mode()
+        # A previously OFF observation may have drifted while sealing the
+        # release intent. Preserve the original fresh OFF check before Scanner.
+        mode = (self._read_autopilot_mode()
+                if initial_mode in (None, "OFF") else initial_mode)
         if mode == "OFF":
             return False
         try:
@@ -876,7 +950,13 @@ class RuntimeShutdown:
             raise SafeStopError(
                 "Autopilot OFF rejected or unconfirmed; runtime kept alive"
             )
-        if read_mode() != "OFF":
+        try:
+            observed = self._read_autopilot_mode()
+        except SafeStopError as exc:
+            raise SafeStopError(
+                "Autopilot OFF postcondition unavailable; runtime kept alive"
+            ) from exc
+        if observed != "OFF":
             raise SafeStopError(
                 "Autopilot OFF postcondition unproven; runtime kept alive"
             )
@@ -989,14 +1069,18 @@ class RuntimeShutdown:
             raise SafeStopError(
                 "dual orphan handoff backend exit unproven; not retried; no deploy"
             )
-        steps.append("backend:dual-orphan-handoff")
+        steps.append(
+            "backend:take-closed-approved-handoff"
+            if self._take_closed_approved_handoff is not None
+            else "backend:dual-orphan-handoff"
+        )
         if telegram == PRESENT:
             steps.append(self._shutdown(
                 self._telegram + "/shutdown", self._telegram + "/health",
                 "Telegram monitoring", TELEGRAM, "telegram",
             ))
         return ShutdownResult(
-            SCOPE_ALL, True, "Runtime STOPPED after protected dual orphan handoff.",
+            SCOPE_ALL, True, "Runtime STOPPED after protected exceptional FLAT handoff.",
             tuple(steps), runtime_stopped=True,
         )
 
@@ -1595,6 +1679,32 @@ def build_proven_one_flat_orphan_handoff(
             expected_build_sha=expected_old_sha,
             execute=True,
             proven_one_flat_orphan=True,
+        )
+
+    return handoff
+
+
+def build_take_closed_approved_handoff(
+    env: Mapping[str, str], expected_old_sha: str, *, execute: bool = True,
+) -> Callable[[], str]:
+    """Use the existing protected exit owner; no additional controller.
+
+    execute=False is a read-only preflight before the STOP one-shot fence.
+    execute=True re-proves under BEGIN IMMEDIATE and signals only the exact
+    attested PID/listener; an ambiguous outcome is never retried.
+    """
+    from tools.flat_paper_recovery_transition import (
+        ROOT as VPS_ROOT, _service_pid, execute_flat_handoff,
+    )
+
+    def handoff() -> str:
+        return execute_flat_handoff(
+            db_path=_database_path(VPS_ROOT, env),
+            expected_identity=expected_database_identity(VPS_ROOT, env),
+            expected_pid=_service_pid(),
+            expected_build_sha=expected_old_sha,
+            execute=execute,
+            take_closed_approved=True,
         )
 
     return handoff

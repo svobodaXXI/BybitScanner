@@ -35,6 +35,12 @@ Type=simple
 User=bybitscanner
 Group=bybitscanner
 WorkingDirectory=/opt/BybitScanner
+# Approved operational PAPER mechanisms (#1526, #1534, #1519/#1542).
+# EnvironmentFile overrides these defaults, preserving explicit owner OFF.
+# The canonical release preflight validates the existing source prerequisites.
+Environment=BYBITSCANNER_BOX_IMPULSE_LIMIT_PAPER=1
+Environment=BYBITSCANNER_ROBOT_WEDGE_REMAINDER_CATAPULT_PAPER_AUTO=1
+Environment=BYBITSCANNER_BOX_LIQUIDATION_CAPTURE_PAPER=1
 EnvironmentFile=/etc/bybitscanner/paper.env
 # Optional, root-only (600): the Autopilot owner token for PAPER_AUTO (owner.env.example).
 EnvironmentFile=-/etc/bybitscanner/owner.env

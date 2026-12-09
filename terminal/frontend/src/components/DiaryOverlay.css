@@ -343,6 +343,16 @@
   color: #c3cdd6;
 }
 
+/* In setup details the field label, not its value, carries emphasis. */
+.diary-detail-section.diary-pattern-detail dt {
+  font-weight: 700;
+  color: #c3cdd6;
+}
+
+.diary-detail-section.diary-pattern-detail dd {
+  font-weight: 400;
+}
+
 .diary-executions {
   display: grid;
   gap: 0.35rem;
@@ -599,6 +609,124 @@
 .diary-trade-entry > .diary-trade-row {
   min-width: 0;
 }
+
+/* Pattern/deal results: one proportional, independently controlled bar per tab. */
+.diary-outcome-distribution {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+  padding: 0.3rem 0 0.35rem;
+  font-variant-numeric: tabular-nums;
+}
+.diary-outcome-track {
+  display: flex;
+  width: 100%;
+  height: 2.65rem;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 0.42rem;
+  border: 1px solid #47515c;
+  background: #39434c;
+  box-sizing: border-box;
+}
+.diary-outcome-segment {
+  box-sizing: border-box;
+  display: block;
+  flex: 0 0 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  padding: 0;
+}
+button.diary-outcome-segment {
+  cursor: pointer;
+}
+.diary-outcome-segment.profit { background: #279d70; }
+.diary-outcome-segment.loss { background: #ca525c; }
+.diary-outcome-segment.neutral { background: #87909b; }
+.diary-outcome-segment[aria-pressed="true"],
+.diary-outcome-segment:focus-visible {
+  box-shadow: inset 0 0 0 3px #e6edf4;
+  filter: brightness(1.17);
+  outline: 0;
+}
+.diary-outcome-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.15rem;
+}
+.diary-outcome-footer button {
+  min-width: 0;
+  padding: 0.28rem 0;
+  border: none;
+  border-radius: 0.2rem;
+  background: transparent;
+  font: inherit;
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.diary-outcome-count.profit { color: #57d7a3; text-align: left; }
+.diary-outcome-count.loss { color: #ff858a; text-align: right; }
+.diary-outcome-total { color: #d6dfe7; text-align: center; white-space: nowrap; }
+.diary-outcome-footer button[aria-pressed="true"] {
+  text-decoration: underline;
+  text-underline-offset: 0.22rem;
+  font-weight: 700;
+}
+.diary-outcome-footer button:focus-visible {
+  outline: 2px solid #aebbc7;
+  outline-offset: 1px;
+}
+.diary-outcome-footer button:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+/* Finrez uses money-weighted segments; other two tabs remain count-weighted. */
+.diary-finrez-money .diary-outcome-track {
+  height: 2.8rem;
+}
+.diary-finrez-money .diary-outcome-footer {
+  grid-template-columns: minmax(0, 1fr) minmax(6.8rem, 1.2fr) minmax(0, 1fr);
+  gap: 0.2rem;
+}
+.diary-finrez-money .diary-outcome-count {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  font-weight: 600;
+}
+.diary-finrez-money .diary-outcome-total {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.15rem;
+  white-space: normal;
+  line-height: 1.35;
+}
+.diary-finrez-money .diary-outcome-total strong {
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+}
+.diary-finrez-money .diary-outcome-total strong.profit { color: #57d7a3; }
+.diary-finrez-money .diary-outcome-total strong.loss { color: #ff858a; }
+
+.diary-pattern-card {
+  grid-template-columns: minmax(0, 1fr) auto 0.8rem;
+}
+.diary-finrez-row .diary-pattern-label {
+  text-align: left;
+}
+.diary-pattern-drilldown {
+  color: #aab9c7;
+  text-align: right;
+  font-size: 1.2rem;
+}
+.diary-deal-side-filters {
+  grid-column: 1 / -1;
+}
+
 /* Closed episodes: three compact lines; outcome color is independent of LONG/SHORT. */
 .diary-closed-deal-row {
   gap: 0.25rem;
@@ -676,18 +804,6 @@
   border-color: #859bb1;
 }
 
-.diary-execution-price-chart {
-  display: block;
-  width: 100%;
-  max-width: 34rem;
-  height: auto;
-  margin: 0.35rem 0;
-  color: #e0b45b;
-  background: #10151b;
-  border: 1px solid #27313b;
-  border-radius: 0.3rem;
-}
-
 
 /* Original immutable Robot source, separate from Editor review/feedback drawings. */
 .diary-original-signal-plot {
@@ -718,6 +834,84 @@
   border-radius: 0.3rem;
   touch-action: none;
 }
+
+.diary-trade-chart-host {
+  position: relative;
+  min-width: 0;
+}
+
+.diary-archive-drawing-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.diary-archive-drawing-layer .drawing-overlay {
+  pointer-events: none;
+}
+
+.diary-original-signal-plot svg.diary-chart-triangle-overlay {
+  z-index: 3;
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  background: transparent;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.diary-chart-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: max(0.6rem, env(safe-area-inset-top)) 0.6rem
+    max(0.6rem, env(safe-area-inset-bottom));
+  background: #10151b;
+  color: #e2eaf0;
+}
+
+.diary-chart-fullscreen > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.diary-chart-fullscreen > header > button {
+  min-width: 2.7rem;
+  min-height: 2.7rem;
+  border: 1px solid #394653;
+  border-radius: 0.35rem;
+  background: #19222c;
+  color: #e2eaf0;
+  font-size: 1.6rem;
+  cursor: pointer;
+}
+
+.diary-chart-fullscreen .diary-original-signal-plot {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.diary-chart-fullscreen .diary-trade-chart-host {
+  flex: 1;
+  min-height: 0;
+}
+
+.diary-chart-fullscreen .diary-interactive-trade-chart {
+  height: 100%;
+}
 .diary-trade-timeframes {
   display: flex;
   flex-wrap: nowrap;
@@ -727,7 +921,8 @@
   -webkit-overflow-scrolling: touch;
 }
 .diary-trade-timeframes button,
-.diary-trade-chart-controls button {
+.diary-trade-chart-controls button,
+.diary-trade-chart-controls a {
   min-height: 2.6rem;
   border-radius: 0.35rem;
   border: 1px solid #394653;
@@ -753,6 +948,18 @@
   font-size: 0.8rem;
   color: #aab9c7;
 }
+.diary-trade-chart-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.diary-trade-chart-actions a {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
 
 /* Preserve the native source pattern beside alternate-timeframe market context. */
 .diary-trade-panel {
@@ -767,3 +974,83 @@
   font-size: 0.73rem;
   font-weight: 600;
 }
+
+/* Statistics: compact, one-line disclosure with the existing warning palette. */
+.diary-compact-coverage {
+  min-width: 0;
+  padding: 0;
+}
+.diary-coverage-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  width: 100%;
+  border: 0;
+  border-radius: inherit;
+  padding: 0.32rem 0.55rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.diary-coverage-toggle span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.diary-coverage-toggle svg {
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 1rem;
+}
+.diary-coverage-toggle svg.expanded { transform: rotate(180deg); }
+.diary-coverage-details {
+  padding: 0 0.55rem 0.4rem;
+  overflow-wrap: anywhere;
+}
+.diary-period-nav {
+  gap: 0.25rem;
+}
+.diary-period-nav button {
+  padding-inline: 0.4rem;
+  white-space: nowrap;
+}
+.diary-period-nav .diary-calendar-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+}
+.diary-calendar-button svg { width: 1rem; height: 1rem; }
+.diary-calendar-range {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.35rem;
+  padding: 0.35rem 0.55rem;
+  border-bottom: 1px solid #27313b;
+}
+.diary-calendar-range label {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  color: #95a3b0;
+  font-size: 0.72rem;
+}
+.diary-calendar-range input,
+.diary-calendar-range button {
+  min-width: 0;
+  box-sizing: border-box;
+  width: 100%;
+  color: #e4eaf0;
+  background: #171d24;
+  border: 1px solid #303b47;
+  border-radius: 0.3rem;
+  padding: 0.4rem;
+  font-size: 0.75rem;
+  color-scheme: dark;
+}
+.diary-calendar-range button { grid-column: 1 / -1; cursor: pointer; }
+.diary-calendar-range button:disabled { opacity: 0.4; cursor: default; }

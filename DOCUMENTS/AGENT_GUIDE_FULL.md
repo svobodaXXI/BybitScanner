@@ -111,7 +111,7 @@ For tasks whose outcome is code or a PR, select an execution environment with
 write access to the intended repository and a supported task harness **before**
 delegation. The assigned agent owns the complete chain: scoped edit, targeted
 verification, harness finish, commit, push and opening its own PR. ChatGPT owns
-PR review, CI/safety-gate verification and an owner-authorized merge.
+PR review, CI/safety-gate verification and merge under the canonical publication rule.
 
 Do not ask the owner to copy patches, paste code between agents, upload working
 tree diffs, perform routine git push or run GitHub UI merge merely because an
@@ -127,24 +127,11 @@ action rather than repeated manual patch forwarding. Never claim that a
 read-only sandbox's task finish passed if it failed.
 
 All existing scope, owner authorization, CI/harness, PAPER/LIVE, safety,
-runtime-start and no-auto-merge boundaries still apply.
+runtime-start and no-blanket-auto-merge boundaries still apply.
 
-### GitHub PR merge via ChatGPT — OWNER RULE 2026-10-10
+### GitHub PR merge via ChatGPT — owner rule 2026-10-10, amended 2026-11-27
 
-The owner should not need to click "Squash and merge" on GitHub when the
-connected integration can do it. Explicit permission to merge named PR(s), or
-a standalone «э» in direct response to the assistant's immediately preceding
-explicit proposal to merge those named PR(s), authorizes **only those PRs**.
-No blanket auto-merge or inference from CI success alone.
-
-Before merge, verify each PR's target base, current head SHA, mergeability,
-required CI/reviews and known safety blockers. Use squash merge with the
-expected head SHA and confirm the resulting GitHub merge commit. On conflict,
-changed head or unsatisfied gate, stop without merge. A new «э» after a blocker
-authorizes only the clearly proposed next remedy, not bypassing a gate.
-
-Owner-only runtime starts, PAPER/LIVE constraints, and mandatory safety gates
-remain unchanged. Never merge other PRs implicitly.
+`DOCUMENTS/GITHUB_FIRST_WORKFLOW.md` → Bounded routine squash merge owns the exact standing permission, exclusions and evidence gates. ChatGPT performs eligible routine merges without a redundant owner turn; all other merges require named-PR approval. No blanket auto-merge. Verify exact head/base, scope, required checks/reviews, mergeability and resulting squash commit; stop on an unresolved gate. No release, runtime, trading or acceptance authority follows from merge.
 
 ## Mandatory task execution gate — OWNER RULE 2026-10-10
 
@@ -262,13 +249,16 @@ inspection does not require synchronization by itself.
 ## Delegated prompt budget — NO REDUNDANT TEST/ITERATION LOOPS (OWNER RULE 2026-09-23)
 
 For EVERY subsequent Codex/Claude Code prompt, apply
-`DOCUMENTS/ASSISTANT_PROTOCOL.md` §3.2.1a: one short bounded task, reuse
-existing evidence, run only the minimum necessary focused check once for the
-changed behavior, then STOP and report. Do not request repeated tests,
-automatic test/fix loops, broad exploratory rechecks, full campaigns or
-polling/waiting to burn agent quotas. Retry a failed check only after a
-specific fix; retain genuinely mandatory safety/contract/final gates without
-adding duplicate verification. Never delegate a real Scanner pass to an agent.
+`DOCUMENTS/ASSISTANT_RULES/60-context.md` §§3.2.1–3.2.1a and
+`11-result-first.md` step 5: one complete authorized outcome, concise prompt,
+reuse existing evidence and run the minimum necessary checks for each changed
+behavior. Continue through dependent implementation, verification and authorized
+delivery without asking for another owner turn at internal milestones. Stop at
+the achieved outcome or a real blocking dependency/mandatory owner gate, not
+an arbitrary time or slice limit. Avoid redundant tests, unproductive fix loops,
+broad exploratory rechecks and polling/waiting to burn agent quotas. Retry a
+failed check only after a specific fix; retain genuinely mandatory safety,
+contract and final gates. Never delegate a real Scanner pass to an agent.
 
 ## Owner desktop launch surface — PERMANENT UX CONTRACT (OWNER RULE 2026-09-27)
 
@@ -395,31 +385,29 @@ is separately queued and not yet implemented.
 
 ## Permanent Scanner 5m → 1m per-symbol workflow — OWNER RULE (2026-09-23)
 
-For **each eligible symbol**, the Scanner must process its **5-minute candles
-first, then immediately its 1-minute candles**, before moving to the next
-symbol. Run **every integrated Scanner pattern** on both intervals and deliver
-each genuinely constructed formation in the ordinary Telegram signal feed
-with its actual chart, clearly labeled `5м` or `1м`. A pattern must not be
-silently excluded on 1m because its old path assumed 5m. Keep each
-(symbol, timeframe, pattern, formation identity) independent in candidate
-selection, closed-candle source-time anchors, signal memory, deduplication,
-notifications and charts: a 1m result must not overwrite/suppress a 5m
-result or vice versa. If one interval fails, record it and continue to the
-other and the next symbol without fabricating a signal.
+**Owner update 2026-11-30 — M5 primary discovery only.** The historical
+heading is retained for existing links. The earlier instruction to discover
+and publish new formations on both M5 and M1 is superseded.
 
-This is a **permanent desired Scanner behavior**, not a claim that the
-current runtime already does it. Its implementation belongs **after the
-ongoing Ikigai Box card simplification (including approximately 40% narrower
-candlesticks) and before the queued geometry repairs**. Do not interrupt
-that card task or start the full Scanner pass merely to document the rule.
-After implementation, owner acceptance requires one full real eligible-symbol
-Scanner pass showing the ordered 5m→1m coverage and Telegram charts for all
-integrated patterns. Keep existing Robot/PAPER/LIVE risk and protective state unchanged. Owner update
-2026-09-26: supported executable Wedge signals on both 1m and 5m must retain
-the owner Robot action; explicit 1m Scanner analysis is no longer
-observational-only merely because its timeframe was passed explicitly.
-Admission remains fail-closed at the normal Robot boundary, and this does not
-authorize unsupported patterns or LIVE trading.
+For each eligible symbol, the normal Scanner searches every enabled integrated
+pattern on M5 only. Do not run an independent M1 pattern-discovery pass,
+publish new M1 Scanner signals or produce new M1 Scanner candidates. Keep
+minute candles available for auxiliary analysis (including M5 MIRROR retest
+disambiguation), Robot position management, protection, historical replay,
+manual inspection and existing candidate/history identities. Do not delete,
+rewrite or reclassify historical M1 records or change execution, risk,
+admission, STOP/TAKE or PAPER/LIVE authority.
+
+A symbol is complete only after its M5 discovery and applicable MIRROR
+processing finish. Progress counts one primary timeframe per symbol;
+historical dual-timeframe snapshots remain readable as historical evidence.
+Missing auxiliary candles must never fabricate a retest or block unrelated
+M5 discovery. Continue to the next symbol after a recoverable error.
+
+Owner acceptance requires a real Scanner pass with M5-only new signal
+discovery, correct progress and preserved auxiliary/Robot behavior. CI does
+not substitute for owner acceptance. Merge and protected runtime release
+remain separate under the existing authority gates.
 
 ## Current mandatory task sequence — OWNER UPDATE (2026-09-23)
 

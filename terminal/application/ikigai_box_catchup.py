@@ -124,7 +124,7 @@ class BoxCatchupMarketPlan:
 
 def _market_digest(candidate_id: str, slot: int) -> str:
     return hashlib.sha256(
-        f"box-catchup-market\\0{candidate_id}\\0{slot}".encode("utf-8")
+        f"box-catchup-market\0{candidate_id}\0{slot}".encode("utf-8")
     ).hexdigest()[:32]
 
 
@@ -412,3 +412,61 @@ def build_box_exit_specs(
             created_at_ms=created_at_ms,
         ))
     return tuple(specs)
+
+
+def build_box_impulse_exit_spec(
+    candidate: RobotCandidateRecord, proof, entry_order, *, created_at_ms: int,
+) -> BoxOwnedPaperLimitSpec | None:
+    """One existing Box TAKE identity for the actual terminal single ENTRY.
+
+    The caller proves exact ownership and current position from the immutable
+    journal, and ensures STOP coverage before invoking this adapter. A live
+    remainder must be cancelled by the existing owner first. No grid-sized
+    TAKE is invented for a partial fill; no fresh EXIT after a partial exit.
+    """
+    direction, _prices, quantities, take = _frozen_terms(candidate)
+    if type(created_at_ms) is not int or created_at_ms < 0:
+        raise ValueError("invalid Box impulse EXIT clock")
+    if (candidate.trading_account_id.value != "paper"
+            or entry_order.trading_account_id != candidate.trading_account_id
+            or entry_order.symbol != candidate.symbol
+            or entry_order.side is not (OrderSide.BUY if direction == "LONG" else OrderSide.SELL)):
+        raise ValueError("Box impulse ENTRY scope conflicts")
+    # Identity is stable across polls and different from legacy grid ENTRY.
+    from terminal.application.ikigai_box_first_grid import BOX_IMPULSE_LIMIT_MODE
+    robot_id = "box-robot-" + candidate.candidate_id.removeprefix("box-plan-")
+    digest = hashlib.sha256(
+        f"{BOX_IMPULSE_LIMIT_MODE}\0{candidate.candidate_id}\0{robot_id}".encode()
+    ).hexdigest()
+    if entry_order.order_id.value != f"paper-box-impulse-entry-{digest}":
+        raise ValueError("Box impulse ENTRY identity conflicts")
+    if entry_order.status not in {"filled", "cancelled"}:
+        return None
+    if (proof.candidate_id != candidate.candidate_id
+            or not isinstance(proof.entry_by_slot, tuple) or len(proof.entry_by_slot) != 4
+            or not isinstance(proof.exit_by_slot, tuple) or len(proof.exit_by_slot) != 4):
+        raise ValueError("Box impulse exposure proof conflicts")
+    entered, exited = proof.entry_by_slot[0], proof.exit_by_slot[0]
+    values = (entered, exited, entry_order.quantity, entry_order.filled_quantity,
+              proof.entry_quantity, proof.remaining_quantity, proof.exit_quantity,
+              *proof.entry_by_slot[1:], *proof.exit_by_slot[1:])
+    if any(not isinstance(q, Decimal) or not q.is_finite() or q < 0 for q in values):
+        raise ValueError("Box impulse quantities are invalid")
+    if (entry_order.quantity <= 0 or entry_order.quantity > quantities[0]
+            or entered != entry_order.filled_quantity or entered > entry_order.quantity
+            or (entry_order.status == "filled" and entered != entry_order.quantity)
+            or any(proof.entry_by_slot[1:]) or any(proof.exit_by_slot[1:])
+            or proof.entry_quantity != entered or exited > entered
+            or proof.remaining_quantity != entered - proof.exit_quantity
+            or exited > proof.exit_quantity):
+        raise ValueError("Box impulse ENTRY and actual journal disagree")
+    if entered == 0 or proof.exit_quantity != 0:
+        return None
+    # Reuse the canonical paired EXIT-1 identity. The quantity is the actual
+    # terminal fill, frozen by that entry's terminal state, not the old slice.
+    spec, = build_box_exit_specs(candidate, slots=(1,), created_at_ms=created_at_ms)
+    from dataclasses import replace
+    fingerprint = hashlib.sha256(
+        f"{candidate.snapshot_sha256}\0EXIT\0{1}\0{spec.side.value}\0{take}\0{entered}".encode()
+    ).hexdigest()
+    return replace(spec, quantity=entered, request_fingerprint=fingerprint)

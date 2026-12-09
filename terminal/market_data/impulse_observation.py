@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from threading import Lock
+from queue import Queue, Full
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,24 +34,110 @@ class PublicTradeObservation:
     """Bounded, generation-fenced, atomic per-frame read-only observation."""
 
     LIMIT = 512
+    # Bybit recent-trade offers at most 1000 exact IDs in a single response.
+    # This capacity is only available after explicit PAPER flow opt-in.
+    # REST still has to bracket BOTH closed minutes; capacity alone cannot
+    # prove completeness or increase the amount REST can attest.
+    CERTIFICATION_LIMIT = 1000
     FRAME_LIMIT = 1024
 
     def __init__(self, symbol: str) -> None:
         self.symbol = symbol
         self._lock = Lock()
         self._generation = 0
-        self._prints: deque[ObservedPrint] = deque(maxlen=self.LIMIT)
+        self._capacity = self.LIMIT
+        self._prints: deque[ObservedPrint] = deque(maxlen=self._capacity)
         self._ids: dict[str, ObservedPrint] = {}
         self._last_ms: int | None = None
         self._last_sequence: int | None = None
         self._frames = 0
         self._invalid_frames = 0
         self._gap = True  # startup/subscription history is unproven
+        self._print_inbox: Queue | None = None
+
+    def attach_print_inbox(self, inbox: Queue) -> tuple[int, int]:
+        """Optional non-executing consumer of fresh accepted ingress batches.
+
+        The caller owns a bounded, initially empty queue and establishes its
+        own source-time seed. Attaching is not evidence of source completeness.
+        One inbox per observation; no callbacks, IO or capacity waits on the socket.
+        """
+        if type(inbox) is not Queue or inbox.maxsize <= 0 or not inbox.empty():
+            raise ValueError("expected an empty bounded Queue")
+        with self._lock:
+            if self._print_inbox is not None:
+                raise RuntimeError("print inbox already attached")
+            self._print_inbox = inbox
+            return self._generation, self._invalid_frames
+
+    def attach_print_inbox_from(self, inbox: Queue, cutoff_ms: int) -> tuple[int, int] | None:
+        """Atomically bridge a retained local prefix into fresh ingress.
+
+        Requires a retained print strictly BEFORE the frozen closed-bar
+        cutoff and one at/after it, on the same uncorrupted generation.
+        The retained suffix and later batches are transferred under one
+        lock, eliminating the snapshot-to-attachment race. This certifies
+        only continuity of locally observed prints, never full exchange
+        coverage: cross-sequences are not gap-free exchange counters.
+        A late subscription, evicted prefix or known bad frame is unavailable.
+        """
+        if (type(inbox) is not Queue or inbox.maxsize <= 0 or not inbox.empty()
+                or type(cutoff_ms) is not int or cutoff_ms <= 0):
+            raise ValueError("invalid prefix inbox or cutoff")
+        with self._lock:
+            if self._print_inbox is not None:
+                return None
+            if (self._invalid_frames or not self._prints
+                    or self._prints[0].timestamp_ms >= cutoff_ms
+                    or self._prints[-1].timestamp_ms < cutoff_ms):
+                return None
+            suffix = tuple(p for p in self._prints if p.timestamp_ms >= cutoff_ms)
+            if any(type(p.received_at_ms) is not int or p.received_at_ms <= 0
+                   for p in suffix):
+                return None
+            inbox.put_nowait((self._generation, self._invalid_frames, suffix))
+            self._print_inbox = inbox
+            return self._generation, self._invalid_frames
+
+    def detach_print_inbox(self, inbox: Queue) -> None:
+        with self._lock:
+            if self._print_inbox is inbox:
+                self._print_inbox = None
+
+    def print_inbox_current(self, inbox: Queue, generation: int, invalid_frames: int) -> bool:
+        """Fence proposals on the same attachment and source epoch.
+
+        False after disconnect, malformed ingress, overflow or replacement.
+        Never changes the existing flow-certification state.
+        """
+        with self._lock:
+            return (self._print_inbox is inbox
+                    and self._generation == generation
+                    and self._invalid_frames == invalid_frames)
+
+    def enable_certification_buffer(self) -> bool:
+        """Opt-in only: one bounded two-closed-minute exact-print window.
+
+        No new subscription or queue, and zero extra per-print hashing.
+        Resetting source state cannot retroactively certify prints observed
+        before the opt-in. A fresh two-minute window must arrive naturally.
+        """
+        with self._lock:
+            if self._capacity == self.CERTIFICATION_LIMIT:
+                return False
+            self._capacity = self.CERTIFICATION_LIMIT
+            self._prints = deque(maxlen=self._capacity)
+            self._ids.clear()
+            self._generation += 1  # fence any earlier source proof
+            self._invalid_frames = 0  # per-generation evidence only
+            self._gap = True
+            return True
 
     def mark_gap(self) -> None:
         """A disconnect/reconnect invalidates continuity and per-generation IDs."""
         with self._lock:
             self._generation += 1
+            self._invalid_frames = 0  # old corrupt frames cannot poison a fresh epoch
             self._gap = True
             self._prints.clear()
             self._ids.clear()
@@ -127,8 +214,18 @@ class PublicTradeObservation:
                 pending[item.trade_id] = replace(item, received_at_ms=received_at_ms)
                 timestamp = item.timestamp_ms
                 sequence = item.sequence
+            if pending and self._capacity == self.CERTIFICATION_LIMIT:
+                # Retain at most the current M1 plus the previous two
+                # completed minutes, never an unbounded historical tape.
+                # One added print after the M1 boundary must not discard
+                # the two completed minutes required for certification.
+                latest = next(reversed(pending.values())).timestamp_ms
+                cutoff = latest // 60_000 * 60_000 - 120_000
+                while self._prints and self._prints[0].timestamp_ms < cutoff:
+                    retired = self._prints.popleft()
+                    self._ids.pop(retired.trade_id, None)
             for item in pending.values():
-                if len(self._prints) == self.LIMIT:
+                if len(self._prints) == self._capacity:
                     evicted = self._prints.popleft()
                     self._ids.pop(evicted.trade_id, None)
                     self._gap = True  # evicted evidence cannot support full-history claims
@@ -137,6 +234,15 @@ class PublicTradeObservation:
             self._last_ms = timestamp
             self._last_sequence = sequence
             self._frames += 1
+            if pending and self._print_inbox is not None:
+                try:
+                    self._print_inbox.put_nowait(
+                        (self._generation, self._invalid_frames, tuple(pending.values()))
+                    )
+                except Full:
+                    # Never block protection/market ingress or silently skip
+                    # a geometry batch. Reattachment requires explicit reseed.
+                    self._print_inbox = None
             return True
 
     def snapshot(self) -> dict:
@@ -146,6 +252,7 @@ class PublicTradeObservation:
                 "symbol": self.symbol,
                 "generation": self._generation,
                 "observed_prints": len(self._prints),
+                "buffer_capacity": self._capacity,
                 "observed_frames": self._frames,
                 "invalid_frames": self._invalid_frames,
                 "last_trade_ms": self._last_ms,
@@ -188,10 +295,14 @@ def audit_recent_trade_overlap(
         return unknown
     symbol = snapshot.get("symbol")
     observed = snapshot.get("prints")
+    capacity = snapshot.get("buffer_capacity", PublicTradeObservation.LIMIT)
     result = rest_response.get("result")
     if (not isinstance(symbol, str) or not symbol.endswith("USDT")
             or not isinstance(observed, tuple)
-            or len(observed) > PublicTradeObservation.LIMIT
+            or type(capacity) is not int
+            or capacity not in (PublicTradeObservation.LIMIT,
+                                PublicTradeObservation.CERTIFICATION_LIMIT)
+            or len(observed) > capacity
             or type(snapshot.get("generation")) is not int
             or snapshot["generation"] < 0
             or rest_response.get("retCode") != 0
@@ -292,10 +403,14 @@ def audit_closed_m1_trade_parity(
         return unknown
     symbol = snapshot.get("symbol")
     prints = snapshot.get("prints")
+    capacity = snapshot.get("buffer_capacity", PublicTradeObservation.LIMIT)
     if (not isinstance(symbol, str) or not symbol.isalnum()
             or not symbol.endswith("USDT")
             or not isinstance(prints, tuple)
-            or not 0 < len(prints) <= PublicTradeObservation.LIMIT
+            or type(capacity) is not int
+            or capacity not in (PublicTradeObservation.LIMIT,
+                                PublicTradeObservation.CERTIFICATION_LIMIT)
+            or not 0 < len(prints) <= capacity
             or type(snapshot.get("generation")) is not int
             or snapshot["generation"] < 0
             or type(snapshot.get("observed_frames")) is not int
@@ -459,8 +574,11 @@ def audit_closed_m1_receipt_cutoff(
         if not isinstance(item, ObservedPrint):
             return result
         if start_ms <= item.timestamp_ms < end_ms:
+            # An impossible receive-before-exchange timestamp means clock
+            # provenance is unproven, even when REST and candle facts match.
             if (item.trade_id in seen or not isinstance(item.received_at_ms, int)
-                    or type(item.received_at_ms) is not int or item.received_at_ms < 0):
+                    or type(item.received_at_ms) is not int
+                    or item.received_at_ms < item.timestamp_ms):
                 return result
             seen.add(item.trade_id)
             selected.append(item)
