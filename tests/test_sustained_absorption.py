@@ -1162,6 +1162,16 @@ class L200WindowTests(unittest.TestCase):
         self.assertIsNone(plan(candidate=replace(record, robot_state={
             **record.robot_state, "execution": {"entry_mode": "BOX_CATCHUP"},
         })))
+        rejection = []
+        self.assertIsNone(plan(quote=replace(book, health=BookHealth.STALE), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_BOOK_UNREADY"])
+        rejection.clear()
+        self.assertIsNone(plan(quote=replace(book, asks=(
+            replace(book.asks[0], price=Price(D("94.01"))),)), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_PRICE_OUTSIDE_GRID"])
+        rejection.clear()
+        self.assertIsNotNone(plan(rejection=rejection))
+        self.assertEqual(rejection, [])
         self.assertIsNone(plan(evidence=replace(receipt, print_transition=replace(
             receipt.print_transition, buy_wave_accelerating=False))))
         self.assertIsNone(plan(evidence=replace(receipt, absorption=replace(
@@ -1295,15 +1305,19 @@ class L200WindowTests(unittest.TestCase):
         from terminal.persistence.sqlite_store import PersistenceError
         store, record, source, facts, args = self.atomic_impulse_fixture()
         with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            rejection = []
             self.assertIsNone(commit_box_impulse_entry(
-                store, **(args | {"coverage_ready": lambda _: False})))
+                store, **(args | {"coverage_ready": lambda _: False}), rejection=rejection))
+            self.assertEqual(rejection, ["COMMIT_COVERAGE_UNREADY"])
+            rejection.clear()
             self.assertIsNone(commit_box_impulse_entry(
                 store, **(args | {"expected_ready_version": args["expected_ready_version"] + 1})))
             facts.committed_worst_case_usdt = (D("49"),)
             self.assertIsNone(commit_box_impulse_entry(store, **args))
             facts.committed_worst_case_usdt = ()
             self.assertIsNone(commit_box_impulse_entry(
-                store, **(args | {"get_receipt": lambda _: None})))
+                store, **(args | {"get_receipt": lambda _: None}), rejection=rejection))
+            self.assertEqual(rejection, ["INTENT_RECEIPT_MISSING"])
             with patch.object(store, "save_robot_candidate_state",
                               side_effect=PersistenceError("injected final state failure")):
                 with self.assertRaises(PersistenceError):
@@ -1385,8 +1399,8 @@ class L200WindowTests(unittest.TestCase):
             _shadow_protection_health=lambda: True, _instrument_provider=lambda _: instrument,
             _streamed_book=lambda _: book,
         )
-        owner._robot_commit_box_impulse_entry = lambda *a: (
-            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a))
+        owner._robot_commit_box_impulse_entry = lambda *a, **kw: (
+            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a, **kw))
         off_owner = SimpleNamespace(
             store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
             _box_impulse_paper_enabled=True, _robot_command_dispatcher=lambda _: None,
@@ -1397,6 +1411,8 @@ class L200WindowTests(unittest.TestCase):
             _streamed_book=lambda _: book,
             _dispatch_robot_command=lambda call: call(owner),
         )
+        off_owner._dispatch_box_impulse_entry_once = lambda *a: (
+            PaperRuntime._dispatch_box_impulse_entry_once(off_owner, *a))
         step = lambda candidate, epoch: PaperRuntime._dispatch_box_impulse_entry(
             off_owner, candidate, epoch)
         monitor = SimpleNamespace(
@@ -1414,7 +1430,11 @@ class L200WindowTests(unittest.TestCase):
                 self.assertFalse(notify())
             self.assertEqual(effects, [])
             owner._box_impulse_paper_enabled = False
-            self.assertFalse(notify())
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertFalse(notify())
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=OWNER_GATE_OR_PROTECTION",
+            ])
             self.assertEqual(effects, ["arm", "owner", "release"])
             self.assertFalse(pin[0])
             self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())
