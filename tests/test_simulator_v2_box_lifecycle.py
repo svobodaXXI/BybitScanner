@@ -96,6 +96,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             session, tick_size=D("0.01"), terms=terms(),
         ) as robot:
             preview = robot.admit(observation)
+            visual.record_admitted_box(robot, observation)
             visual.record(session, robot, session.last_committed_minute)
             self.assertEqual(preview.plan.limit_prices,
                              tuple(map(D, ("94", "93.2", "92.4", "91.6"))))
@@ -167,7 +168,9 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
                        return_value=next_formation):
                 session.step(candle(40))
-            robot.admit(session.ikigai_scanner.observations[-1])
+            next_observation = session.ikigai_scanner.observations[-1]
+            robot.admit(next_observation)
+            visual.record_admitted_box(robot, next_observation)
             self.assertEqual(len(session.exchange.robot_limits), 4)
             self.assertEqual(len(robot._source_candidate_ids), 2)
             visual.record(session, robot, session.last_committed_minute)
@@ -192,6 +195,13 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual({item["trade_id"] for item in actions}, {first, second})
             for trade_id, entries, exits, reason in ((first, 4, 4, "TAKE"), (second, 1, 1, "STOP")):
                 campaign = [item for item in actions if item["trade_id"] == trade_id]
+                accepted, = [item for item in campaign if item["kind"] == "BOX_ACCEPTED"]
+                source = observation if trade_id == first else next_observation
+                self.assertEqual(campaign[0], accepted)
+                self.assertEqual(accepted["time_ms"], source.available_at_ms)
+                self.assertEqual(accepted["box_geometry"]["formation_id"], source.formation_id)
+                self.assertEqual(accepted["box_geometry"]["a_time_ms"], source.source_a_ms)
+                self.assertEqual(accepted["box_geometry"]["b_time_ms"], source.source_b_ms)
                 self.assertEqual(sum(item["kind"] == "ENTRY_SIGNAL" for item in campaign), 4)
                 self.assertEqual(sum(item["kind"] == "ENTRY_FILLED" for item in campaign), entries)
                 self.assertEqual([item["reason"] for item in campaign if item["kind"] == "EXIT_FILLED"],
