@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import time
 from contextlib import contextmanager
@@ -17,6 +18,27 @@ class TelegramGatewayError(RuntimeError):
 
 def configured() -> bool:
     return bool(os.getenv("BYBITSCANNER_TELEGRAM_GATEWAY_URL", "").strip())
+
+
+def _gateway_session():
+    """Explicit, authenticated local SOCKS for Gateway traffic only.
+
+    Empty configuration preserves the direct route. A configured but invalid
+    or unreachable proxy is not permission to fall back to direct transport.
+    """
+    proxy = os.getenv("BYBITSCANNER_TELEGRAM_GATEWAY_PROXY_URL", "")
+    if proxy:
+        match = re.fullmatch(
+            r"socks5h://[A-Za-z0-9_-]{1,32}:[A-Za-z0-9_-]{16,128}@127\.0\.0\.1:([1-9][0-9]{0,4})",
+            proxy,
+        )
+        if match is None or int(match.group(1)) > 65535:
+            raise TelegramGatewayError("invalid Gateway local proxy configuration")
+    session = requests.Session()
+    session.trust_env = False
+    if proxy:
+        session.proxies = {"https": proxy}
+    return session
 
 
 _SCANNER_RETRY_DELAY_S = 60.0
@@ -120,8 +142,7 @@ def send_text(chat_id, text, *, reply_markup=None, retry=True):
     endpoint = url.rstrip("/") if parsed.path.rstrip("/") == "/v1/send" else url.rstrip("/") + "/v1/send"
 
     def post():
-        session = requests.Session()
-        session.trust_env = False
+        session = _gateway_session()
         return session.post(
             endpoint,
             json={"event_id": event_id, "text": text,
@@ -163,8 +184,7 @@ def get_updates(**params):
     if endpoint.endswith("/v1/send"):
         endpoint = endpoint[:-len("/v1/send")]
     try:
-        session = requests.Session()
-        session.trust_env = False
+        session = _gateway_session()
         response = session.post(endpoint + "/v1/get-updates", json=params,
                                 headers={"Authorization": "Bearer " + key},
                                 timeout=42, allow_redirects=False)
@@ -211,8 +231,7 @@ def bot_method(method, **params):
     if endpoint.endswith("/v1/send"):
         endpoint = endpoint[:-len("/v1/send")]
     try:
-        session = requests.Session()
-        session.trust_env = False
+        session = _gateway_session()
         response = session.post(endpoint + "/v1/bot-method",
                                 json={"method": method, "params": params},
                                 headers={"Authorization": "Bearer " + key},
@@ -245,8 +264,7 @@ def send_photo_file_id(chat_id, file_id, caption="", reply_markup=None):
     if endpoint.endswith("/v1/send"):
         endpoint = endpoint[:-len("/v1/send")]
     def post():
-        session = requests.Session()
-        session.trust_env = False
+        session = _gateway_session()
         return session.post(
             endpoint + "/v1/photo-card",
             json={"file_id": file_id, "caption": caption,
@@ -306,8 +324,7 @@ def send_photo_upload(chat_id, photo_path, caption="", reply_markup=None):
                if reply_markup is not None else {})}
 
     def post():
-        session = requests.Session()
-        session.trust_env = False
+        session = _gateway_session()
         return session.post(
             endpoint + "/v1/photo-card",
             files={"photo": ("chart.png", photo, media_type)},
