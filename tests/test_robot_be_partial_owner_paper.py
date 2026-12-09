@@ -981,6 +981,25 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
         self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
 
+        # Diagnostic-only proposed local-fence invariant: keep the current
+        # global REQUIRED gate and all restart/no-redispatch assertions above.
+        # This actual persisted UNKNOWN close must also fence its exact symbol
+        # before any future change to account-wide recovery is considered.
+        with self.subTest("exact symbol quarantine after restart"):
+            self.assertIn(
+                self.candidate_id,
+                reopened.store.robot_symbol_quarantine_candidate_ids(
+                    self.account, self.symbol,
+                ),
+            )
+        with self.subTest("account listing agrees with local quarantine"):
+            self.assertIn(
+                self.candidate_id,
+                reopened.store.robot_account_quarantines(self.account).get(
+                    self.symbol.value, (),
+                ),
+            )
+
     def test_dynamic_fade_uses_same_reduce_only_owner_and_tightens_stop_after_fill(self):
         from unittest.mock import patch
 
