@@ -400,6 +400,8 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
         case.assertEqual(result.status, CommandResultStatus.UNKNOWN)
         case.assertEqual(runtime.store.get_protection_projection(case.key), protection)
         case.assertEqual(runtime.store.get_position_projection(case.key), position)
+        case.assertEqual(runtime.store.robot_symbol_quarantine_candidate_ids(
+            case.account, case.symbol), (case.candidate_id,))
         with patch.object(runtime._robot_api, "full_close", side_effect=AssertionError("no repeat")) as send:
             replay = runtime._robot_catapult_recovery_without_book(case.candidate_id, case.symbol.value)
             case.assertEqual(replay.status, CommandResultStatus.UNKNOWN)
@@ -418,6 +420,9 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
         case.assertEqual(result.status, CommandResultStatus.COMPLETED)
     trade = runtime.store.get_robot_trade(case.trade_id)
     case.assertEqual(trade.exit_reason, "STOP" if unknown else "CATAPULT_FULL")
+    case.assertEqual(runtime.store.robot_symbol_quarantine_candidate_ids(
+        case.account, case.symbol), ())
+    case.assertNotIn(case.symbol.value, runtime.store.robot_account_quarantines(case.account))
     case.assertEqual(runtime.store.get_position_projection(case.key).quantity.value, 0)
     fills = runtime.store.load_executions_for_symbol(case.account, case.symbol)
     case.assertEqual(len(fills), 3)
@@ -884,6 +889,13 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(proof.fees_costs_usdt, trade.fees_costs_usdt)
         self.assertEqual(robot_owned_entry_fees(store, trade), entry.fee)
         self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
+        self.assertEqual(store.robot_symbol_quarantine_candidate_ids(self.account, self.symbol), ())
+        self.assertNotIn(self.symbol.value, store.robot_account_quarantines(self.account))
+        # A conflicting terminal receipt must not release the stored fence.
+        with patch.object(store, "get_robot_trade", return_value=replace(
+                trade, fees_costs_usdt=trade.fees_costs_usdt + 1)):
+            self.assertEqual(store.robot_symbol_quarantine_candidate_ids(
+                self.account, self.symbol), (self.candidate_id,))
         self.assertIsNone(load_historical_robot_catapult_close(store, "missing-trade"))
         _assert_historical_autonomous_exit_keys(self, (exit_fill.dedup_key,))
         from terminal.application.robot_manual_close_proof import load_historical_robot_wedge_exit_execution_keys
@@ -893,6 +905,8 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             "historical closure cannot depend on the current position",
         )):
             self.assertEqual(load_historical_robot_catapult_close(store, trade.trade_id), proof)
+            self.assertEqual(store.robot_symbol_quarantine_candidate_ids(
+                self.account, self.symbol), ())
             # Exercise the actual campaign cost reader against the same
             # committed trade and owned executions, with fixture membership
             # only. No mocked close proof or financial facts, no reservation.
@@ -980,6 +994,26 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(response.results[0].reason_code, "robot_close_work_inflight")
         self.assertEqual(reopened.store.get_protection_projection(self.key).stop_loss, self.fixture_stop)
         self.assertEqual(len(reopened.store.load_executions_for_symbol(self.account, self.symbol)), 1)
+
+        # The persisted UNKNOWN close also fences its exact symbol;
+        # the existing global REQUIRED gate remains in force.
+        with self.subTest("exact symbol quarantine after restart"):
+            self.assertIn(
+                self.candidate_id,
+                reopened.store.robot_symbol_quarantine_candidate_ids(
+                    self.account, self.symbol,
+                ),
+            )
+        with self.subTest("account listing agrees with local quarantine"):
+            self.assertIn(
+                self.candidate_id,
+                reopened.store.robot_account_quarantines(self.account).get(
+                    self.symbol.value, (),
+                ),
+            )
+        peer = Symbol("ETHUSDT" if self.symbol.value != "ETHUSDT" else "BTCUSDT")
+        self.assertEqual(reopened.store.robot_symbol_quarantine_candidate_ids(
+            self.account, peer), ())
 
     def test_dynamic_fade_uses_same_reduce_only_owner_and_tightens_stop_after_fill(self):
         from unittest.mock import patch

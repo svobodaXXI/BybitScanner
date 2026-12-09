@@ -778,8 +778,8 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(facts["occupied_ro"], 0)
         self.assertEqual(self.store.robot_account_quarantines(ACCOUNT), {})
 
-    def test_quarantine_read_index_includes_box_exit_and_preserves_history_fences(self):
-        index = "robot_candidates_emergency_quarantine_v2"
+    def test_quarantine_read_index_includes_catapult_and_preserves_history_fences(self):
+        index = "robot_candidates_emergency_quarantine_v3"
         self._seed_unproven_emergency(marker="pending")
         old, _ = self.store.create_robot_candidate(
             candidate_id="old-box-exit", trading_account_id=ACCOUNT,
@@ -790,7 +790,17 @@ class PortfolioTests(unittest.TestCase):
             old.candidate_id, status="INVALIDATED", expected_revision=old.state_revision,
             updated_at_ms=2, robot_state={"execution": {"box_emergency_close_intent": {
                 "slot": 0, "symbol": "BOXUSDT", "order_id": "unproven-exit"}}})
-        expected = {"BOXUSDT": ("old-box-exit",), "SOONUSDT": ("old-soon",)}
+        malformed, _ = self.store.create_robot_candidate(
+            candidate_id="old-catapult", trading_account_id=ACCOUNT,
+            symbol=Symbol("CATAPULTUSDT"), status="APPROVED",
+            signal_snapshot={"pattern": "Falling Wedge", "symbol": "CATAPULTUSDT"},
+            approved_at_ms=1, updated_at_ms=1)
+        self.store.save_robot_candidate_state(
+            malformed.candidate_id, status="INVALIDATED",
+            expected_revision=malformed.state_revision, updated_at_ms=2,
+            robot_state={"execution": {"wedge_catapult_intent": None}})
+        expected = {"BOXUSDT": ("old-box-exit",), "SOONUSDT": ("old-soon",),
+                    "CATAPULTUSDT": ("old-catapult",)}
         for i in range(600):
             row, _ = self.store.create_robot_candidate(
                 candidate_id=f"history-{i}", trading_account_id=ACCOUNT,
