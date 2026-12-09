@@ -1224,16 +1224,15 @@ class SQLiteStore:
         # Partial index prevents each protected-book event from parsing all
         # historical candidates on a symbol. Only anomalous recovery markers
         # enter this tiny index; exact candidate evidence stays in the main row.
-        # The current symbol/account fence also includes Box EXIT-0. The
-        # two-marker legacy partial index cannot serve the full OR predicate.
-        # Use a new index name so existing stores receive the exact predicate
-        # on normal open; older indexes are left untouched.
-        ("robot_candidates_emergency_quarantine_v2",
+        # Extend the exact predicate without dropping existing indexes.
+        # Existing stores acquire the new index on their normal open.
+        ("robot_candidates_emergency_quarantine_v3",
          "robot_candidates(trading_account_id, symbol) "
          "WHERE robot_state_json IS NOT NULL AND ("
          "json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL "
          "OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL "
-         "OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL)"),
+         "OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL "
+         "OR json_type(robot_state_json, '$.execution.wedge_catapult_intent') IS NOT NULL)"),
     )
 
     @staticmethod
@@ -6681,8 +6680,8 @@ class SQLiteStore:
         """Prove the durable scope of an unresolved post-fill emergency close.
 
         A legacy pending marker, an emergency dispatch intent (including Box
-        EXIT-0), or an unresolved canonical STOP/TAKE protection obligation
-        fences the symbol.
+        EXIT-0), an unresolved Wedge catapult, or a canonical unresolved
+        STOP/TAKE protection obligation fences the symbol.
         Terminal history is included: changing candidate status alone cannot
         erase an ambiguous close. A successful persisted close or an obligation
         reaching RESOLVED releases its own derived marker. Missing or foreign
@@ -6697,6 +6696,7 @@ class SQLiteStore:
                     json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.wedge_catapult_intent') IS NOT NULL
                  )
                ORDER BY candidate_id""",
             (trading_account_id.value, symbol.value),
@@ -6742,6 +6742,14 @@ class SQLiteStore:
                     trading_account_id, symbol, str(row["candidate_id"]), box_intent,
                 ):
                     blocked.append(str(row["candidate_id"]))
+            if "wedge_catapult_intent" in execution and not (
+                row["status"] == "CLOSED"
+                and self._closed_catapult_intent_terminal_proven(
+                    trading_account_id, symbol, str(row["candidate_id"]),
+                    execution["wedge_catapult_intent"],
+                )
+            ):
+                blocked.append(str(row["candidate_id"]))
         # An authoritative STOP/TAKE close has its own persisted obligation.
         # Until RESOLVED it must also fence this exact symbol, including when
         # the Robot candidate status was already changed by another callback.
@@ -6767,6 +6775,23 @@ class SQLiteStore:
                 )
             blocked.append(str(row["candidate_id"]))
         return tuple(sorted(set(blocked)))
+
+    def _closed_catapult_intent_terminal_proven(
+        self, account: TradingAccountId, symbol: Symbol,
+        candidate_id: str, intent: object,
+    ) -> bool:
+        from terminal.application.robot_manual_close_proof import (
+            historical_catapult_fence_released,
+        )
+
+        if not self._connection.in_transaction:
+            with self.read_snapshot():
+                return self._closed_catapult_intent_terminal_proven(
+                    account, symbol, candidate_id, intent)
+        candidate = self.get_robot_candidate(candidate_id)
+        return (candidate is not None and candidate.trading_account_id == account
+                and candidate.symbol == symbol
+                and historical_catapult_fence_released(self, candidate, intent))
 
     def _closed_emergency_intent_terminal_proven(
         self, account: TradingAccountId, symbol: Symbol,
@@ -7030,7 +7055,7 @@ class SQLiteStore:
     def robot_account_quarantines(
         self, trading_account_id: TradingAccountId,
     ) -> dict[str, tuple[str, ...]]:
-        """Report durable emergency and unresolved protection symbol fences.
+        """Report durable emergency, catapult and unresolved protection symbol fences.
 
         Keep the listing aligned with the exact admission/fill predicate.
         This reports local scope, not a certificate of independent account risk.
@@ -7043,6 +7068,7 @@ class SQLiteStore:
                     json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.wedge_catapult_intent') IS NOT NULL
                  )
                UNION
                SELECT symbol FROM paper_protection_obligations
