@@ -21,6 +21,7 @@ import time
 from robot_candidate_store import approve_candidate, load_candidate
 import robot_l_shape
 from robot_state_machine import is_supported_pattern
+from terminal.application.ikigai_box_first_grid import _box_reject
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
 from terminal.persistence.source_terminal_events import (
     SourceTerminalEventError, load_terminal_identities, source_terminal_events_path,
@@ -130,7 +131,7 @@ def _reserve_reentry_with_canonical_candidate(
 def reserve_triangle_first_impulse(
     store: SQLiteStore, *, candidate_id: str, expected_revision: int,
     expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
-    tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000,
+    tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000, rejection=None,
 ):
     """Reserve direction and freeze protected quote in the owner transaction.
 
@@ -147,33 +148,39 @@ def reserve_triangle_first_impulse(
     runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
     record = store.get_robot_candidate(candidate_id)
     if (runtime is None or runtime.mode != "ROBOT_RUNNING"
-            or runtime.recovery_status != "READY"
-            or type(expected_ready_version) is not int
-            or runtime.version != expected_ready_version
-            or record is None or record.trading_account_id != PAPER_ACCOUNT_ID
+            or runtime.recovery_status != "READY"):
+        return _box_reject(rejection, "COMMIT_RESERVATION_RUNTIME_NOT_READY")
+    if type(expected_ready_version) is not int or runtime.version != expected_ready_version:
+        return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
+    if (record is None or record.trading_account_id != PAPER_ACCOUNT_ID
             or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") != "Triangle Compression"
-            or not isinstance(record.robot_state, Mapping)
-            or record.robot_state.get("execution") not in (None, {})
-            or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
-            or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id) is not None):
-        return None
+            or record.signal_snapshot.get("pattern") != "Triangle Compression"):
+        return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
+    if (not isinstance(record.robot_state, Mapping)
+            or record.robot_state.get("execution") not in (None, {})):
+        return _box_reject(rejection, "COMMIT_RESERVATION_STATE")
+    if store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol):
+        return _box_reject(rejection, "COMMIT_RESERVATION_QUARANTINE")
+    if store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id) is not None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_ATTEMPT_EXISTS")
     if any(other.candidate_id != candidate_id for other in
            store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
-        return None
+        return _box_reject(rejection, "COMMIT_RESERVATION_SYMBOL_OWNED")
     key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
     position = store.get_position_projection(key)
     if (position is not None and (position.side is not PositionSide.FLAT
                                  or position.quantity.value != 0)):
-        return None
-    if (store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol)
-            or store.get_protection_projection(key) is not None
-            or any(item.symbol == record.symbol for item in
-                   store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID))):
-        return None
+        return _box_reject(rejection, "COMMIT_RESERVATION_POSITION_NOT_FLAT")
+    if store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol):
+        return _box_reject(rejection, "COMMIT_RESERVATION_ACTIVE_LIMIT")
+    if store.get_protection_projection(key) is not None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_PRESENT")
+    if any(item.symbol == record.symbol for item in
+           store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID)):
+        return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_OBLIGATION")
     try:
         if coverage_ready(record.symbol.value) is not True:
-            return None
+            return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE")
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
         quote, intent = freeze_triangle_impulse_intent(
             record, receipt, book, ready_version=runtime.version,
@@ -181,24 +188,29 @@ def reserve_triangle_first_impulse(
         proposal = triangle_first_impulse_campaign_proposal(
             store, PAPER_ACCOUNT_ID, record=record, receipt=receipt, intent=intent,
             ready_version=runtime.version, now_ms=clock_ms())
-        if (proposal is None or get_pinned_receipt(record) != receipt
-                or get_book(record.symbol.value) != book
-                or coverage_ready(record.symbol.value) is not True
-                or clock_ms() > intent["expires_at_ms"]):
-            return None
-    except (RobotEntryLimitError, PersistenceError):
-        return None
+        if proposal is None:
+            return _box_reject(rejection, "COMMIT_RESERVATION_CAMPAIGN_UNPROVEN")
+        if get_pinned_receipt(record) != receipt or get_book(record.symbol.value) != book:
+            return _box_reject(rejection, "COMMIT_RESERVATION_SOURCE_CHANGED")
+        if coverage_ready(record.symbol.value) is not True:
+            return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE_CHANGED")
+        if clock_ms() > intent["expires_at_ms"]:
+            return _box_reject(rejection, "COMMIT_RESERVATION_EXPIRED")
+    except RobotEntryLimitError:
+        return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
+    except PersistenceError:
+        return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
     if proposal.previous_stop_exec_id is not None and (
             position is None or position.sync_state != "synced"
             or not store.prove_approved_candidate_never_traded(record)):
-        return None
+        return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_UNPROVEN")
     # Explicitly deferred Triangle capital is checked in this same owner
     # transaction, after fresh source proof and before the campaign write.
     if "entry_capital_stage" in record.robot_state:
         from terminal.application.robot_portfolio import entry_capital_available
         if not entry_capital_available(store, PAPER_ACCOUNT_ID,
                 candidate_id=record.candidate_id, expected_revision=record.state_revision):
-            return None
+            return _box_reject(rejection, "COMMIT_RESERVATION_ENTRY_CAPITAL")
     # Mutations begin only here. Errors MUST propagate to the caller's
     # transaction so the reservation and order intent cannot diverge.
     _reserve_reentry_with_canonical_candidate(
@@ -209,46 +221,46 @@ def reserve_triangle_first_impulse(
 def read_wedge_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000,
+    max_book_age_ms=1000, rejection=None,
 ):
     """Use the exact existing Wedge reservation, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
-        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=False)
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False)
 
 
 def read_l_shape_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000,
+    max_book_age_ms=1000, rejection=None,
 ):
     """Reuse the exact admitted L-shape attempt, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
-        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=True)
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=True)
 
 
 def read_mirror_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000,
+    max_book_age_ms=1000, rejection=None,
 ):
     """Reuse the already admitted first attempt; MIRROR campaign gate is separate."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
-        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, l_shape=False, mirror=True)
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False, mirror=True)
 
 
 def _read_fixed_direction_impulse_reservation(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms, l_shape, mirror=False,
+    max_book_age_ms, l_shape, mirror=False, rejection=None,
 ):
     from robot_entry_limit import (
         freeze_wedge_impulse_intent, freeze_l_shape_impulse_intent, RobotEntryLimitError,
@@ -260,74 +272,85 @@ def _read_fixed_direction_impulse_reservation(
     freeze = (freeze_mirror_impulse_intent if mirror else
               freeze_l_shape_impulse_intent if l_shape else freeze_wedge_impulse_intent)
     if mirror and not robot_l_shape.mirror_standalone_enabled():
-        return None
+        return _box_reject(rejection, "COMMIT_RESERVATION_MIRROR_DISABLED")
 
     if not store.in_robot_admission_transaction():
         raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
     runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
     record = store.get_robot_candidate(candidate_id)
     if (runtime is None or runtime.mode != "ROBOT_RUNNING"
-            or runtime.recovery_status != "READY"
-            or type(expected_ready_version) is not int
-            or runtime.version != expected_ready_version
-            or record is None or record.trading_account_id != PAPER_ACCOUNT_ID
+            or runtime.recovery_status != "READY"):
+        return _box_reject(rejection, "COMMIT_RESERVATION_RUNTIME_NOT_READY")
+    if type(expected_ready_version) is not int or runtime.version != expected_ready_version:
+        return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
+    if (record is None or record.trading_account_id != PAPER_ACCOUNT_ID
             or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") not in patterns
-            or not isinstance(record.robot_state, Mapping)
+            or record.signal_snapshot.get("pattern") not in patterns):
+        return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
+    if (not isinstance(record.robot_state, Mapping)
             or record.robot_state.get("phase") != phase
-            or record.robot_state.get("execution") not in (None, {})
-            or store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol)
-            or not store.prove_approved_candidate_never_traded(record)):
-        return None
+            or record.robot_state.get("execution") not in (None, {})):
+        return _box_reject(rejection, "COMMIT_RESERVATION_STATE")
+    if store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol):
+        return _box_reject(rejection, "COMMIT_RESERVATION_QUARANTINE")
+    if not store.prove_approved_candidate_never_traded(record):
+        return _box_reject(rejection, "COMMIT_RESERVATION_LINEAGE_UNPROVEN")
     attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
     retry = attempt in (2, 3)
     if attempt != 1 and not retry:
-        return None
+        return _box_reject(rejection, "COMMIT_RESERVATION_ATTEMPT_UNPROVEN")
     key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
-    if (store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol)
-            or store.get_protection_projection(key) is not None
-            or (not retry and store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id))):
-        return None
+    if store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol):
+        return _box_reject(rejection, "COMMIT_RESERVATION_ACTIVE_LIMIT")
+    if store.get_protection_projection(key) is not None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_PRESENT")
+    if not retry and store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id):
+        return _box_reject(rejection, "COMMIT_RESERVATION_CAMPAIGN_ALREADY_TRADED")
     if l_shape or mirror or retry:
         if any(other.candidate_id != candidate_id for other in
                store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
-            return None
+            return _box_reject(rejection, "COMMIT_RESERVATION_SYMBOL_OWNED")
         position = store.get_position_projection(key)
         if (position is not None and (position.side is not PositionSide.FLAT
                                      or position.quantity.value != 0)):
-            return None
+            return _box_reject(rejection, "COMMIT_RESERVATION_POSITION_NOT_FLAT")
         if retry and (position is None or position.sync_state != "synced"):
-            return None
+            return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_POSITION_UNPROVEN")
         if any(item.symbol == record.symbol for item in
                store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID)):
-            return None
+            return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_OBLIGATION")
     try:
         risk = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, candidate_id)
-        if risk is None or coverage_ready(record.symbol.value) is not True:
-            return None
+        if risk is None:
+            return _box_reject(rejection, "COMMIT_RESERVATION_RISK_UNPROVEN")
+        if coverage_ready(record.symbol.value) is not True:
+            return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE")
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
         quote, intent = freeze(
             record, receipt, book, ready_version=runtime.version,
             tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
-        if (get_pinned_receipt(record) != receipt
-                or get_book(record.symbol.value) != book
-                or coverage_ready(record.symbol.value) is not True
-                or clock_ms() > intent["expires_at_ms"]):
-            return None
+        if get_pinned_receipt(record) != receipt or get_book(record.symbol.value) != book:
+            return _box_reject(rejection, "COMMIT_RESERVATION_SOURCE_CHANGED")
+        if coverage_ready(record.symbol.value) is not True:
+            return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE_CHANGED")
+        if clock_ms() > intent["expires_at_ms"]:
+            return _box_reject(rejection, "COMMIT_RESERVATION_EXPIRED")
         if retry:
             from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
             if read_reserved_native_stop_retry(
                     store, PAPER_ACCOUNT_ID, record=record, flow_start_ms=intent["flow_start_ms"],
                     flow_end_ms=intent["flow_end_ms"], now_ms=clock_ms()) != risk:
-                return None
+                return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_UNPROVEN")
         if "entry_capital_stage" in record.robot_state:
             from terminal.application.robot_portfolio import entry_capital_available
             if not entry_capital_available(store, PAPER_ACCOUNT_ID,
                     candidate_id=record.candidate_id, expected_revision=record.state_revision):
-                return None
+                return _box_reject(rejection, "COMMIT_RESERVATION_ENTRY_CAPITAL")
         return quote, intent, risk
-    except (RobotEntryLimitError, PersistenceError):
-        return None
+    except RobotEntryLimitError:
+        return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
+    except PersistenceError:
+        return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
 
 
 def _admit_box_plan_candidate(

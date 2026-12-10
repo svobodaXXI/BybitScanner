@@ -58,6 +58,79 @@ class RobotAdmissionGateTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_boundary_commit_reports_first_reservation_refusal_without_writes(self):
+        from unittest.mock import patch
+        from terminal.application.triangle_impulse_entry import (
+            commit_triangle_impulse_entry, commit_wedge_impulse_entry,
+        )
+
+        for pattern, commit in (
+            ("Triangle Compression", commit_triangle_impulse_entry),
+            ("Falling Wedge", commit_wedge_impulse_entry),
+        ):
+            with self.subTest(pattern=pattern), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "paper.sqlite3"
+                self._ready_database(path)
+                store = SQLiteStore.open(path)
+                try:
+                    account = TradingAccountId("paper")
+                    candidate, _ = store.create_robot_candidate(
+                        candidate_id="boundary", trading_account_id=account,
+                        symbol=Symbol("ONGUSDT"), status="APPROVED",
+                        signal_snapshot={"symbol": "ONGUSDT", "pattern": pattern},
+                        approved_at_ms=1000, updated_at_ms=1000,
+                    )
+                    store.save_robot_candidate_state(
+                        candidate.candidate_id, status="APPROVED",
+                        robot_state={"phase": "WAITING_BREAKOUT"},
+                        expected_revision=candidate.state_revision, updated_at_ms=1002,
+                    )
+                    before = store.get_robot_candidate(candidate.candidate_id)
+                    runtime = store.get_robot_runtime_state(account)
+
+                    def unexpected(*args):
+                        self.fail("later source or order callback must not run")
+
+                    with patch(
+                        "terminal.application.triangle_impulse_entry._box_impulse_account_limit",
+                        return_value=Decimal("10"),
+                    ):
+                        for initial, expected in (
+                            ([], ["COMMIT_RESERVATION_READY_VERSION"]),
+                            (["EARLIER"], ["EARLIER"]),
+                        ):
+                            with self.subTest(initial=initial):
+                                result = commit(
+                                    store, candidate_id=before.candidate_id,
+                                    expected_revision=before.state_revision,
+                                    expected_ready_version=runtime.version + 1,
+                                    get_pinned_receipt=unexpected, get_book=lambda _: None,
+                                    coverage_ready=unexpected, tick_size=Decimal("0.01"),
+                                    daily_marks=None, clock_ms=lambda: 2000,
+                                    create_entry=unexpected, rejection=initial,
+                                )
+                                self.assertIsNone(result)
+                                self.assertEqual(initial, expected)
+                        if pattern == "Triangle Compression":
+                            reasons = []
+                            result = commit(
+                                store, candidate_id=before.candidate_id,
+                                expected_revision=before.state_revision,
+                                expected_ready_version=runtime.version,
+                                get_pinned_receipt=unexpected, get_book=lambda _: None,
+                                coverage_ready=lambda _: False, tick_size=Decimal("0.01"),
+                                daily_marks=None, clock_ms=lambda: 2000,
+                                create_entry=unexpected, rejection=reasons,
+                            )
+                            self.assertIsNone(result)
+                            self.assertEqual(reasons, ["COMMIT_RESERVATION_COVERAGE"])
+                    self.assertEqual(store.get_robot_candidate(before.candidate_id), before)
+                    self.assertIsNone(store.get_robot_reentry_attempt_index(account, before.candidate_id))
+                    self.assertFalse(store.load_active_paper_limits(account, before.symbol))
+                    self.assertFalse(store.in_robot_admission_transaction())
+                finally:
+                    store.close()
+
     def test_terminal_emergency_quarantine_is_durable_and_symbol_scoped(self):
         """An INVALIDATED label alone cannot erase a still-unknown close."""
         with tempfile.TemporaryDirectory() as tmp:
