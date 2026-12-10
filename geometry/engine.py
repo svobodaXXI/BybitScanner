@@ -1133,3 +1133,39 @@ def analyze_geometry(
         )
 
     return best_geometry
+
+
+def analyze_ascending_triangle(candles, current_index, freshness_predicate, *, direction="LONG"):
+    """Opt-in geometry family for #1627, using the existing evaluation gates.
+
+    Not connected to Scanner/Robot until the new family has a complete
+    pattern and snapshot consumer contract. A caller must supply the normal
+    Pattern-layer freshness predicate; no stale fallback for this family.
+    """
+    from .ascending_triangle import build_ascending_triangle_pairs
+
+    if (candles is None or current_index is None
+            or not 0 <= current_index < len(candles)
+            or not callable(freshness_predicate)):
+        return None
+    prefix = candles.iloc[:current_index+1]
+    atr = _atr_series(prefix)
+    touch_cache = {}
+    max_span = round((current_index+1)*GEOMETRY_MAX_STRUCTURE_SPAN_RATIO)
+    candidates = []
+    for upper, lower, highs, lows, sequence in build_ascending_triangle_pairs(
+            prefix, current_index, max_span, direction=direction):
+        geometry = evaluate_candidate_pair(
+            upper, lower, highs=highs, lows=lows, current_index=current_index,
+            candles=prefix, atr_series=atr, touch_cache=touch_cache,
+            ascending_sequence=sequence,
+        )
+        if (geometry is None or not geometry.validation.get("valid", False)
+                or not geometry.pair_metrics.get("true_converging", False)
+                or not _is_candidate_local(geometry, current_index)
+                or not _is_boundary_structurally_valid(geometry)
+                or not _is_candidate_fresh(geometry, freshness_predicate)):
+            continue
+        geometry.geometry_family = sequence["family"]
+        candidates.append(geometry)
+    return max(candidates, key=rank_geometry, default=None)

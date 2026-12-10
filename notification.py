@@ -54,6 +54,8 @@ PATTERN_LABELS_RU = {
     "Falling Wedge": "Клин",
     "Rising Wedge": "Клин",
     "Triangle Compression": "Треугольник",
+    "Ascending Triangle": "Поджатие",
+    "Descending Triangle": "Поджатие",
     "No wedge": "Клин не найден",
     "Unknown": "Неизвестная структура",
 }
@@ -371,6 +373,9 @@ def format_signal(
         # A wedge's own slope, not the (possibly not-yet-happened) breakout
         # direction: fixed for the pattern and never changes after breakout.
         arrow = WEDGE_GEOMETRY_ARROWS[pattern]
+    elif pattern in ("Ascending Triangle", "Descending Triangle"):
+        # The pattern has one permitted targeting side, not a confirmed entry.
+        arrow = "↑" if pattern == "Ascending Triangle" else "↓"
     else:
         confirmation = result.get("confirmation") or {}
         arrow = DIRECTION_ARROWS.get(confirmation.get("direction"), "")
@@ -572,9 +577,9 @@ def send_signal(
 
     # Do not emit an orphan text-only Scanner card when its image was
     # missing at send time. The caller can retain/retry the same signal.
-    all_delivered = send_message_to_recipients(
-        message
-    )
+    ascending = result.get("pattern") in ("Ascending Triangle", "Descending Triangle")
+    if not ascending:
+        all_delivered = send_message_to_recipients(message)
 
     owner_chat_id = get_telegram_owner_chat_id()
     # A transient pandas DataFrame is used only by immutable presentation
@@ -588,6 +593,14 @@ def send_signal(
     )
     robot_candidate_id = handoff.candidate_id
     robot_candidate_failed = handoff.persistence_failed
+
+    if ascending:
+        # This family is trading-only. A missing durable candidate is a
+        # failed signal delivery, not a Telegram observation card.
+        if not test_mode and not robot_candidate_id:
+            print(f"[COMPRESSION HANDOFF FAILED] {symbol} {timeframe}m")
+            return False
+        all_delivered = send_message_to_recipients(message)
 
     source_token, archived_image = archive_source_chart(
         symbol=symbol, timeframe=timeframe, pattern=result.get("pattern", ""),
