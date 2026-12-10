@@ -6532,52 +6532,56 @@ class SQLiteStore:
 
         P0 RUN #3: the collector reads identity, status, Robot state and lineage, and
         compares full snapshots only across a handoff. So only handoff participants
-        carry (and hash-verify) their snapshot; all rows arrive as one aggregated row.
+        carry (and hash-verify) their snapshot; rows arrive as direct projections.
         Status ranges keep the reads on the (account, status) index.
         """
         self._assert_owner()
         account = trading_account_id.value
-        # Keep the intermediate relations narrow. UNION ALL of explicit
-        # status ranges lets the account/status index skip frozen plans;
-        # never materialize SELECT * (large immutable snapshot blobs).
-        # Each non-plan lineage is extracted once. The final primary-key
-        # lookup preserves the exact original reachable rows and snapshots.
+        # Project the non-plan metadata and lineage together instead of
+        # reading each large candidate row again through a primary-key join.
+        # Only a linked child carries its snapshot in the intermediate relation.
+        # A non-plan named as a source (even a malformed lineage) still gets its
+        # original snapshot through the exact primary-key lookup below.
         materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
-        text = self._connection.execute(
-            f"""WITH nonplan(candidate_id, source_id) AS {materialized}(
-                   SELECT candidate_id, json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+        columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "robot_state_json, state_revision, approved_at_ms, updated_at_ms"
+        )
+        projection = (
+            columns + ", json_extract(signal_snapshot_json, '$.source_box_candidate_id') AS source_id, "
+            "CASE WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL "
+            "THEN signal_snapshot_json END AS snapshot"
+        )
+        rows = self._connection.execute(
+            f"""WITH nonplan AS {materialized}(
+                   SELECT {projection}
                    FROM robot_candidates WHERE trading_account_id=? AND status < ?
                    UNION ALL
-                   SELECT candidate_id, json_extract(signal_snapshot_json, '$.source_box_candidate_id')
+                   SELECT {projection}
                    FROM robot_candidates WHERE trading_account_id=? AND status > ?),
                named_sources(candidate_id) AS {materialized}(
                    SELECT DISTINCT source_id FROM nonplan WHERE source_id IS NOT NULL),
-               reachable(candidate_id) AS (
-                   SELECT candidate_id FROM nonplan
+               reachable AS (
+                   SELECT {columns}, CASE
+                       WHEN source_id IS NOT NULL THEN snapshot
+                       WHEN candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN (SELECT signal_snapshot_json FROM robot_candidates r
+                             WHERE r.candidate_id=nonplan.candidate_id)
+                   END AS snapshot FROM nonplan
                    UNION ALL
-                   SELECT candidate_id FROM robot_candidates
+                   SELECT {columns}, CASE
+                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates
                    WHERE trading_account_id=? AND status=? AND candidate_id IN (
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
-               SELECT json_group_array(json_object(
-                   'candidate_id', c.candidate_id, 'trading_account_id', c.trading_account_id,
-                   'symbol', c.symbol, 'status', c.status, 'snapshot_sha256', c.snapshot_sha256,
-                   'robot_state_json', c.robot_state_json, 'state_revision', c.state_revision,
-                   'approved_at_ms', c.approved_at_ms, 'updated_at_ms', c.updated_at_ms,
-                   'snapshot', CASE
-                       WHEN (CASE WHEN n.candidate_id IS NOT NULL THEN n.source_id
-                                  ELSE json_extract(c.signal_snapshot_json, '$.source_box_candidate_id')
-                             END) IS NOT NULL
-                         OR c.candidate_id IN (SELECT candidate_id FROM named_sources)
-                       THEN c.signal_snapshot_json END))
-               FROM reachable r
-               JOIN robot_candidates c ON c.candidate_id=r.candidate_id
-               LEFT JOIN nonplan n ON n.candidate_id=c.candidate_id""",
+               SELECT {columns}, snapshot FROM reachable""",
             (account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
-        ).fetchone()[0]
-        rows = json.loads(text)
+        ).fetchall()
         # Same order as ORDER BY approved_at_ms, candidate_id (NULLs first, BINARY ids).
         rows.sort(key=lambda row: (row["approved_at_ms"] is not None, row["approved_at_ms"] or 0,
                                    row["candidate_id"]))
