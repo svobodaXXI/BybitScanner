@@ -198,13 +198,61 @@ describe("multiplexed Workspace market-data store", () => {
     vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS * 2);
     expect(sockets).toHaveLength(2);
     store.setSymbol("ETHUSDT", 9);
+    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS / 2);
     store.setTimeframe("1m");
-    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS * 2);
+    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS / 2);
     expect(sockets).toHaveLength(4);
+    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS / 2);
+    expect(sockets).toHaveLength(5);
+    expect(sockets[4].url).toContain("symbol=ETHUSDT&interval=1");
     store.setSymbol("APRUSDT", 10);
     store.dispose();
-    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS * 2);
-    expect(sockets).toHaveLength(5);
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS * 2);
+    expect(sockets).toHaveLength(6);
+  });
+
+  it("recovers silent timeframe sockets and stops retrying after the matching snapshot", () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const store = new BackendWorkspaceMarketDataStore((url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    });
+    store.setSymbol("ONGUSDT", 4);
+    store.start();
+    sockets[0].message(snapshotEvent());
+    store.setTimeframe("1m");
+    sockets[1].onopen?.();
+    vi.advanceTimersByTime(FIRST_SNAPSHOT_DEADLINE_MS - 1);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(3);
+    expect(sockets[1].closed).toBe(true);
+    expect(store.getSnapshot().workspace?.interval).toBe("5");
+    expect(store.getSnapshot().book.health).toBe("STALE");
+    const candidate = {
+      ...snapshotEvent(), stream_id: "new-interval",
+      candles: { ...snapshotEvent().candles, interval: "1" },
+    };
+    sockets[1].message(candidate);
+    expect(store.getSnapshot().workspace?.interval).toBe("5");
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS - 1);
+    expect(sockets).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(4);
+    expect(sockets[2].closed).toBe(true);
+    expect(sockets[3].url).toContain("interval=1");
+    expect(sockets[3].url).not.toContain("stream_id=");
+    sockets[3].message({ ...candidate, workspace_generation: 3 });
+    expect(store.getSnapshot().workspace?.interval).toBe("5");
+    sockets[3].message(candidate);
+    expect(store.getSnapshot().workspace?.interval).toBe("1");
+    expect(store.getSnapshot().book.health).toBe("READY");
+    expect(store.getNavigationTransportTiming()).toBeNull();
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS * 2);
+    expect(sockets).toHaveLength(4);
+    store.dispose();
   });
 
   it("cannot promote a candidate snapshot with a generation other than its ACK", () => {
