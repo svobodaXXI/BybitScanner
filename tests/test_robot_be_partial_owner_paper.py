@@ -1356,6 +1356,45 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.account, self.symbol)), 2)
         self._assert_peer_stop_preserved_and_resumes(peer, obligation)
 
+    def test_peer_pending_stop_does_not_block_independent_remainder_proof(self):
+        # Diagnostic: isolate the shared proof used by autonomous remainder
+        # catapult. No account READY, restart, or protection policy changes.
+        from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
+
+        peer, peer_trade = self._open_peer_for_obligation_test()
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id,
+            book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+            worst_case_slippage_ticks=2,
+        ).status, CommandResultStatus.COMPLETED)
+        store = self.runtime.store
+        trade = store.get_robot_trade(self.trade_id)
+        position = store.get_position_projection(self.key)
+        protection = store.get_protection_projection(self.key)
+        tick_size = self.runtime._instrument_provider(self.symbol.value).tick_size
+
+        def prove():
+            return prove_wedge_partial_remainder(
+                store, trade, store.get_position_projection(self.key),
+                store.get_protection_projection(self.key), tick_size=tick_size,
+            )
+
+        expected = prove()
+        obligation = self._latch_peer_stop_without_depth(peer, peer_trade)
+        with self.subTest("peer obligation must not veto exact protected remainder"):
+            try:
+                observed = prove()
+            except RuntimeError as error:
+                self.fail(f"Independent remainder proof blocked by peer STOP: {error}")
+            self.assertEqual(observed, expected)
+        self.assertEqual(store.get_position_projection(self.key), position)
+        self.assertEqual(store.get_protection_projection(self.key), protection)
+        self.assertEqual(len(store.load_executions_for_symbol(
+            self.account, self.symbol)), 2)
+        self._assert_peer_stop_preserved_and_resumes(peer, obligation)
+        self.assertEqual(prove(), expected)
+
     def test_own_pending_stop_still_blocks_partial(self):
         obligation = self._latch_peer_stop_without_depth(self.symbol, self.trade_id)
         position = self.runtime.store.get_position_projection(self.key)
