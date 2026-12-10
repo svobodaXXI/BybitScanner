@@ -69,6 +69,37 @@ do not claim a result, acceptance or authorization beyond the evidence.
 This is a universal communication rule, not an additional workflow stage,
 report, approval gate or change to trading/runtime authority.
 
+**OWNER-READABLE WORK STATUS AND NEXT ACTION — OWNER RULE 2026-12-10.**
+Clarity outranks brevity: the owner must not have to infer whether this chat
+can advance, who owns a dependency, or whether the owner can help. For every
+substantive response, distinguish proven results from what remains and explain
+the practical meaning of technical status codes in plain Russian. In the
+existing bold ИТОГ, explicitly identify the applicable next-action mode:
+
+- **Продолжаем:** name the concrete remaining authorized action this chat can
+  perform; if a new message is needed, say «Напиши „э“ — я …» with that action.
+- **Требуется твоё действие:** name the objectively necessary action now,
+  where/how to perform it and what it will achieve; use the existing
+  copy-ready and approval rules in 30-user-actions.md and 50-communication.md.
+- **Внешняя зависимость:** name the responsible direction, required concrete
+  result or evidence, why it is necessary, and this chat's next action after
+  it arrives; explicitly say whether the owner can help and whether «э»
+  can advance any useful remaining work now.
+- **Тупик / BLOCKED:** state the precise barrier, exhausted available safe
+  routes and what could actually unlock progress; if there is no available
+  path or owner action, say so plainly. Do not equate this with a temporary
+  dependency or merely ending a response.
+- **Завершено:** state the evidenced outcome and any distinct pending
+  acceptance; do not imply acceptance that has not occurred.
+
+Use the applicable mode naturally, not a mandatory five-section template or
+extra report. A normal chat does not continue working after its response
+without a new turn; never imply background work or monitoring unless an
+actual authorized automation exists. Do not solicit «э» merely to repeat an
+unchanged HOLD. The body provides enough explanation for the owner to make
+the next decision; the concise ИТОГ remains the final actionable summary.
+This changes communication only, not ownership, safety or approvals.
+
 Authority and reality are **scope-specific**, not a universal file-read order:
 
 1. the owner's latest explicit task and decisions determine the current goal;
