@@ -2537,6 +2537,17 @@ class RobotProtectionCoverageManager:
             # A later watchdog pass retries without touching the Robot fence.
             return
 
+    def _disconnect_recovery_targets_locked(self) -> set[str]:
+        # A failed pre-dispatch caller can release its arm before OR after the
+        # ordered disconnect barrier executes. The lost feed still needs its
+        # canonical recovery callback; dropping its context/unhealthy record
+        # here would strand the durable fence without a recovery source.
+        # This is subscription retention, not entry or reconciliation authority.
+        return {
+            symbol for symbol, reason in self._unhealthy.items()
+            if symbol in self._covered and reason.startswith("websocket_disconnect:")
+        }
+
     def resync(self, *, shutdown_strict: bool = False) -> None:
         """Reconcile subscriptions with the owner's current coverage targets.
 
@@ -2578,6 +2589,8 @@ class RobotProtectionCoverageManager:
                     self._unhealthy.setdefault(durable_symbol, durable_reason)
         with self._lock:
             wanted = durable | self._armed
+            if not shutdown_strict:
+                wanted |= self._disconnect_recovery_targets_locked()
             self._roles = {
                 symbol: str(
                     roles.get(symbol, "ENTRY_PENDING" if symbol in self._armed else "UNKNOWN")
@@ -2597,6 +2610,8 @@ class RobotProtectionCoverageManager:
                 for symbol in durable:
                     self._armed_since.pop(symbol, None)
                 wanted = durable | self._armed
+                if not shutdown_strict:
+                    wanted |= self._disconnect_recovery_targets_locked()
                 current = set(self._covered)
                 to_add = wanted - current
                 to_drop = current - wanted
@@ -2622,6 +2637,13 @@ class RobotProtectionCoverageManager:
                         self._roles.pop(symbol, None)
                     continue
                 with self._lock:
+                    # A disconnect or a fresh arm can arrive after to_drop
+                    # was computed. Recheck under the same lock as the
+                    # disconnect callback before destroying recovery evidence.
+                    if (symbol in self._armed
+                            or symbol in self._disconnect_recovery_targets_locked()):
+                        self._roles.setdefault(symbol, "UNKNOWN")
+                        continue
                     context = self._covered.pop(symbol, None)
                     self._unhealthy.pop(symbol, None)
                     self._roles.pop(symbol, None)
