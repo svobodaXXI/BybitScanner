@@ -108,12 +108,41 @@ dashboard, new approval gate or recurring meeting.
    fact (if any), and **one** next action. No new per-step document or
    mandatory reporting form.
 
+**Transparent dependency and stopping boundary (owner decision, 2026-12-10).**
+Each workstream owns its assigned outcome through the last authorized step.
+Before reporting HOLD/STOP, exhaust available safe dependent actions and
+distinguish a mandatory dependency from optional batching or convenience.
+Do not block a critical path on another direction's nonessential result.
+Coordinate a real dependency directly in #1077 or the owning record without
+requiring the owner to relay messages; do not assume authority over another
+direction's scope. Report the exact blocking fact, responsible direction or
+executor, concrete required artifact/evidence/decision, why it is necessary,
+what this chat will do after receipt, and whether the owner can act now.
+If safe independent work is available in the existing authorized queue,
+continue it under current BACKLOG priorities; MONOLITH remains focused on
+the emergency P0 when that restriction applies. If no safe route remains,
+explain the actual impasse and the conditions that would change it, rather
+than cycling through unchanged checks or implying ongoing work. Use the
+existing owner-readable status and next-action summary in 00-core.md.
+No new workflow, approval, reporting stage or duplicated diagnostic is
+introduced; all existing safety, scope and release gates remain binding.
+
 **Anti-drift test, performed internally before responding:** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
 step and choose again. If consecutive proposed tasks move no edge, do not
 expand the plan: state the actual obstacle or missing owner decision.
 This guard must not suppress required safety investigation.
+
+**Mandatory policy self-check (owner decision, 2026-12-10):** within the same
+anti-drift test, apply the management cycle above and the applicable routed
+contracts before choosing a material action or reporting its result. If the
+action conflicts with them, correct the choice before proceeding; if authority
+or decisive evidence is missing, use the existing bounded HOLD/STOP route.
+Do not add a per-turn checklist, proof-of-compliance report or approval gate.
+The existing weekly development-metrics audit may sample observable deviations
+from this policy and their consequences using already collected evidence;
+absence of evidence is not proof of compliance. No separate audit or new metrics.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only

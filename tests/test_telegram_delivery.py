@@ -382,6 +382,41 @@ class TelegramSignalDeliveryTests(unittest.TestCase):
             buttons,
         )
 
+    def test_handoff_precedes_failed_text_delivery_and_photo(self):
+        events = []
+        signal = dict(self.signal(), timeframe="1", robot_handoff_ready=True)
+
+        def persist(*args, **kwargs):
+            events.append("handoff")
+            return types.SimpleNamespace(candidate_id="candidate-1", persistence_failed=False)
+
+        def fail_text(*args, **kwargs):
+            events.append("text")
+            raise RuntimeError("telegram down")
+
+        def send_chart(*args, **kwargs):
+            events.append("photo")
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "BTCUSDT_1_analysis.png").write_bytes(b"1m chart")
+            with patch.object(notification.config, "TELEGRAM_ENABLED", True), \
+                    patch.object(notification.config, "TELEGRAM_TOKEN", "test-token"), \
+                    patch.object(notification, "CHARTS_DIR", directory), \
+                    patch.object(notification, "get_telegram_owner_chat_id", return_value="owner"), \
+                    patch.object(notification, "get_telegram_chat_ids", return_value=("owner",)), \
+                    patch.object(notification, "archive_source_chart", return_value=(None, None)), \
+                    patch.object(notification, "prepare_robot_handoff", side_effect=persist) as handoff, \
+                    patch.object(notification, "send_message", side_effect=fail_text), \
+                    patch.object(notification, "send_photo", side_effect=send_chart) as photo:
+                self.assertFalse(notification.send_signal(signal))
+
+        self.assertEqual(events, ["handoff", "text", "photo"])
+        handoff.assert_called_once_with(signal, timeframe="1", enabled=True)
+        photo.assert_called_once()
+        keyboard = photo.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        self.assertIn("🤖 Робот", [button["text"] for row in keyboard for button in row])
+
     def test_5m_robot_button_requires_proven_handoff(self):
         with tempfile.TemporaryDirectory() as directory:
             chart = Path(directory) / "BTCUSDT_analysis.png"

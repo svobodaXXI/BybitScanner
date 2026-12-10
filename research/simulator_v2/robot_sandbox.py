@@ -408,7 +408,7 @@ class ConnectedSimulationRobot:
             )
         quantity = request.volume.amount / request.sizing_reference_price
         self.session.exchange.submit_robot_market(
-            MarketRequest(order_id, request.side.value, quantity),
+            MarketRequest(order_id, request.side.name, quantity),
             submitted_at_ms=self.virtual_clock_ms(),
         )
         return CommandResult(
@@ -552,6 +552,117 @@ class ConnectedSimulationRobot:
                 updated_at_ms=fill.virtual_time_ms,
             )
 
+    def _register_partial_catchup_stop_trade(self, fill, position, protection):
+        """Materialize only proven entry economics when STOP wins before OPEN.
+
+        Native MARKET catch-up is synchronous in the coordinator, but our
+        OHLC exchange commits one queued MARKET per subsequent minute. STOP
+        can therefore preempt an unfinished catch-up. Do not complete pending
+        entries, recalculate STOP or create new TAKE orders to get an OPEN row.
+        """
+        reason = "native Robot partial catch-up STOP ownership unproven"
+        source_id = self._source_candidate_id
+        symbol = Symbol(self.session.account.symbol)
+        if (
+            source_id is None or position is None or protection is None
+            or protection.status != "confirmed_active"
+            or protection.pending_command_id is not None
+            or protection.stop_loss is None
+            or position.side not in (PositionSide.LONG, PositionSide.SHORT)
+            or fill.symbol != symbol.value
+            or fill.simulation_run_id != self.session.account.simulation_run_id
+            or fill.virtual_time_ms != self.virtual_clock_ms()
+            or fill.fill_id != self._virtual_stop_order_id(source_id) + "_fill"
+            or fill.quantity != position.quantity.value
+            or fill.side != ("SELL" if position.side is PositionSide.LONG else "BUY")
+            or (position.side is PositionSide.LONG and fill.price > protection.stop_loss)
+            or (position.side is PositionSide.SHORT and fill.price < protection.stop_loss)
+        ):
+            raise SimulationExecutionNotConnected(reason)
+        candidates = [
+            record for record in self._store.load_robot_candidates_for_symbol(
+                self.account_id, symbol,
+            )
+            if record.status in {"APPROVED", "OPEN"}
+        ]
+        if len(candidates) != 1:
+            raise SimulationExecutionNotConnected(reason)
+        record = candidates[0]
+        state = record.robot_state or {}
+        execution = state.get("execution") or {}
+        catchup = execution.get("box_catchup") or {}
+        market_ids = execution.get("market_order_ids") or []
+        market_slots = catchup.get("market_slots") or []
+        if (
+            record.status != "APPROVED"
+            or record.signal_snapshot.get("pattern") != "IKIGAI_BOX"
+            or record.signal_snapshot.get("source_box_candidate_id") != source_id
+            or state.get("phase") != "BOX_ENTRY_READY"
+            or state.get("direction") != position.side.name
+            or execution.get("entry_mode") != "BOX_CATCHUP"
+            or execution.get("box_ownership_ready") is not True
+            or not execution.get("box_first_fill_protection")
+            or not isinstance(market_ids, list) or not isinstance(market_slots, list)
+            or not 1 < len(market_ids) == len(market_slots) <= 4
+            or len(set(market_ids)) != len(market_ids)
+            or len(set(market_slots)) != len(market_slots)
+            or any(type(slot) is not int or not 1 <= slot <= 4 for slot in market_slots)
+        ):
+            raise SimulationExecutionNotConnected(reason)
+        source = self._monitor._box_source(record, execution)
+        owners = self._store.load_box_order_ownership(source.candidate_id)
+        owned_entries = {(item.slot, item.order_id.value) for item in owners
+                         if item.role == "ENTRY"}
+        if not set(zip(market_slots, market_ids)) <= owned_entries:
+            raise SimulationExecutionNotConnected(reason)
+        proof = self._store.prove_box_owned_position(source.candidate_id)
+        filled_market = set(market_ids) & self._completed_market_ids
+        if (
+            not filled_market or filled_market == set(market_ids)
+            or proof.entry_quantity <= 0 or proof.exit_quantity != 0
+            or proof.remaining_quantity != fill.quantity
+            or proof.position_version != position.version
+            or proof.average_entry is None or position.average_entry is None
+            or proof.average_entry != position.average_entry.value
+            or proof.first_execution_at_ms is None
+            or proof.last_execution_at_ms is None
+            or proof.last_execution_at_ms >= fill.virtual_time_ms
+            or any((proof.entry_by_slot[slot - 1] > 0) != (order_id in filled_market)
+                   for slot, order_id in zip(market_slots, market_ids))
+        ):
+            raise SimulationExecutionNotConnected(reason)
+        plan = source.signal_snapshot["plan"]
+        quantities = plan.get("limit_quantities")
+        if not isinstance(quantities, list) or len(quantities) != 4:
+            raise SimulationExecutionNotConnected(reason)
+        planned = sum((Decimal(str(item)) for item in quantities), Decimal(0))
+        take = Decimal(str(plan["take_price"]))
+        if (
+            not planned.is_finite() or planned <= 0 or proof.entry_quantity > planned
+            or not take.is_finite() or take <= 0
+        ):
+            raise SimulationExecutionNotConnected(reason)
+        # Reuse the native store's candidate -> OPEN transition and exact
+        # entry attestation. Creation time is NOW, entry time is the first
+        # actual historical execution. Existing armed STOP is not altered.
+        trade, _ = self._store.create_robot_trade(
+            trade_id=f"robot-trade-{record.candidate_id}",
+            trading_account_id=self.account_id, candidate_id=record.candidate_id,
+            symbol=symbol, direction=position.side.name, pattern="IKIGAI_BOX",
+            source_timeframe=str(
+                record.signal_snapshot.get("identity", {}).get("timeframe", "5")
+            ).strip() or "5",
+            signal_time_ms=record.approved_at_ms,
+            entry_time_ms=proof.first_execution_at_ms,
+            entry_path="MARKET" if len(market_slots) == 4 else "MIXED",
+            actual_wv=proof.entry_quantity / planned,
+            average_entry=proof.average_entry, stop_price=protection.stop_loss,
+            take_price=take, entry_quantity=proof.entry_quantity,
+            entry_position_version=proof.position_version,
+            created_at_ms=fill.virtual_time_ms,
+        )
+        return trade
+
     def _apply_stop_fill(self, fill: VirtualFill) -> None:
         """Use the shared production Box finalizer on virtual evidence."""
 
@@ -560,6 +671,8 @@ class ConnectedSimulationRobot:
         key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
         protection = self._store.get_protection_projection(key)
         position = self._store.get_position_projection(key)
+        if trade is None:
+            trade = self._register_partial_catchup_stop_trade(fill, position, protection)
         if (trade is None or protection is None or protection.stop_loss is None
                 or position is None or position.side is PositionSide.FLAT
                 or self._source_candidate_id is None):

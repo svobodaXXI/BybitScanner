@@ -5887,6 +5887,7 @@ class PaperRuntime:
         try:
             facts = prove_wedge_partial_remainder(
                 self.store, trade, position, protection, tick_size=instrument.tick_size,
+                autonomous_symbol_scope=True,
             )
             self._market_executor.validate_book(fresh.symbol, book)
             if "wedge_be_stop_intent" not in execution:
@@ -6204,6 +6205,7 @@ class PaperRuntime:
                     instrument = self._instrument_provider(candidate.symbol.value)
                     settled = prove_wedge_partial_remainder(
                         self.store, trade, position, projection, tick_size=instrument.tick_size,
+                        autonomous_symbol_scope=True,
                     )
                     observed_at_ms = int(time.time() * 1000)
                     if (

@@ -273,7 +273,8 @@ def _assert_historical_autonomous_exit_keys(case, expected):
         connection.close()
 
 
-def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=False):
+def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=False,
+                              peer_pending=False):
     """Actual owner partial + STOP + autonomous residual execution.
 
     The fixture has no frozen geometry; inject only the typed observation,
@@ -289,6 +290,9 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
 
     runtime = case.runtime
     is_long = direction == "LONG"
+    if peer_pending:
+        peer, peer_trade = case._open_peer_for_obligation_test()
+        peer_obligation = case._latch_peer_stop_without_depth(peer, peer_trade)
     if is_long:
         if sufficient:
             result = case.run_partial(
@@ -445,6 +449,8 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
     _assert_historical_autonomous_exit_keys(
         case, (previous[1].dedup_key,) if unknown else (previous[1].dedup_key, *new_keys),
     )
+    if peer_pending:
+        case._assert_peer_stop_preserved_and_resumes(peer, peer_obligation)
     if sufficient:
         from terminal.diary.scoped_statistics_reporter import load_paper_source_snapshot
         snapshot = load_paper_source_snapshot(case.db.resolve(), include_wedge_evidence=True)
@@ -1303,7 +1309,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.runtime.store.get_robot_runtime_state(self.account).recovery_status, "READY")
         return result
 
-    def _assert_peer_stop_preserved_and_resumes(self, peer, obligation):
+    def _assert_peer_stop_preserved_and_resumes(self, peer, obligation, *, expected_fills=2):
         self.assertEqual(
             self.runtime.store.get_paper_protection_obligation_for_trade(obligation.trade_id),
             obligation,
@@ -1316,7 +1322,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(result.status, "RESOLVED")
         self.assertEqual(result.obligation_id, obligation.obligation_id)
         self.assertEqual(result.exec_id, obligation.exec_id)
-        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, peer)), 2)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, peer)), expected_fills)
 
     def test_peer_pending_stop_does_not_block_independent_partial(self):
         peer, peer_trade = self._open_peer_for_obligation_test()
@@ -1355,6 +1361,78 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(len(self.runtime.store.load_executions_for_symbol(
             self.account, self.symbol)), 2)
         self._assert_peer_stop_preserved_and_resumes(peer, obligation)
+
+    def test_peer_pending_stop_does_not_block_independent_remainder_proof(self):
+        # Explicit autonomous scope does not relax the default restart proof.
+        from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
+
+        peer, peer_trade = self._open_peer_for_obligation_test()
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id,
+            book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+            worst_case_slippage_ticks=2,
+        ).status, CommandResultStatus.COMPLETED)
+        store = self.runtime.store
+        trade = store.get_robot_trade(self.trade_id)
+        position = store.get_position_projection(self.key)
+        protection = store.get_protection_projection(self.key)
+        tick_size = self.runtime._instrument_provider(self.symbol.value).tick_size
+
+        def prove(*, autonomous=False):
+            return prove_wedge_partial_remainder(
+                store, trade, store.get_position_projection(self.key),
+                store.get_protection_projection(self.key), tick_size=tick_size,
+                autonomous_symbol_scope=autonomous,
+            )
+
+        expected = prove()
+        obligation = self._latch_peer_stop_without_depth(peer, peer_trade)
+        with self.assertRaisesRegex(RuntimeError, "exclusive ownership not proven"):
+            prove()
+        with self.subTest("peer obligation must not veto exact protected remainder"):
+            try:
+                observed = prove(autonomous=True)
+            except RuntimeError as error:
+                self.fail(f"Independent remainder proof blocked by peer STOP: {error}")
+            self.assertEqual(observed, expected)
+        self.assertEqual(store.get_position_projection(self.key), position)
+        self.assertEqual(store.get_protection_projection(self.key), protection)
+        self.assertEqual(len(store.load_executions_for_symbol(
+            self.account, self.symbol)), 2)
+        self._assert_peer_stop_preserved_and_resumes(peer, obligation)
+        self.assertEqual(prove(), expected)
+
+    def test_peer_pending_stop_does_not_block_autonomous_remainder_catapult(self):
+        _assert_remainder_catapult(self, "LONG", peer_pending=True)
+
+    def test_own_pending_stop_still_blocks_autonomous_remainder_proof(self):
+        from terminal.application.robot_trade_ledger import prove_wedge_partial_remainder
+
+        self.assertEqual(self.run_partial().status, CommandResultStatus.COMPLETED)
+        self.assertEqual(self.runtime._robot_wedge_be_reconcile_partial(
+            self.candidate_id,
+            book=_crossing_book(self.symbol.value, bid="64800", ask="64800.5"),
+            worst_case_slippage_ticks=2,
+        ).status, CommandResultStatus.COMPLETED)
+        store = self.runtime.store
+        trade = store.get_robot_trade(self.trade_id)
+        position = store.get_position_projection(self.key)
+        protection = store.get_protection_projection(self.key)
+        kwargs = dict(tick_size=self.runtime._instrument_provider(self.symbol.value).tick_size,
+                      autonomous_symbol_scope=True)
+        prove_wedge_partial_remainder(store, trade, position, protection, **kwargs)
+        _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="RECONCILIATION_REQUIRED")
+        with self.assertRaisesRegex(RuntimeError, "requires READY"):
+            prove_wedge_partial_remainder(store, trade, position, protection, **kwargs)
+        _set_admission(self.runtime, mode="ROBOT_RUNNING", recovery_status="READY")
+        obligation = self._latch_peer_stop_without_depth(self.symbol, self.trade_id)
+        with self.assertRaises(RuntimeError):
+            prove_wedge_partial_remainder(store, trade, position, protection, **kwargs)
+        self.assertEqual(store.get_position_projection(self.key), position)
+        self.assertEqual(store.get_protection_projection(self.key), protection)
+        self.assertEqual(len(store.load_executions_for_symbol(self.account, self.symbol)), 2)
+        self._assert_peer_stop_preserved_and_resumes(self.symbol, obligation, expected_fills=3)
 
     def test_own_pending_stop_still_blocks_partial(self):
         obligation = self._latch_peer_stop_without_depth(self.symbol, self.trade_id)

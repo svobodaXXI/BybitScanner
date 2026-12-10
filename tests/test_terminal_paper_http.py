@@ -2355,6 +2355,61 @@ def test_protection_resync_reaps_only_proven_abandoned_pre_limit_arms():
     manager.close()
 
 
+def test_robot_protection_coverage_manager_retains_released_arm_until_canonical_recovery():
+    """Both release/barrier orders keep the context needed by the original fence."""
+    for release_before_barrier in (False, True):
+        hub = MarketDataHub(
+            _CoverageRegistry(["AAVEUSDT"]), _coverage_context,
+            connection_factory=lambda *args, **kwargs: None,
+        )
+        runtime = _FakeCoverageRuntime()
+        manager = RobotProtectionCoverageManager(hub, runtime, resync_interval_s=60)
+        try:
+            assert manager.arm_entry_coverage("AAVEUSDT")
+            context = hub.get("AAVEUSDT")
+            queued = []
+            original_enqueue = runtime.enqueue
+            runtime.enqueue = lambda operation, **_kw: queued.append(operation)
+            manager._on_disconnect("AAVEUSDT", 1, "WebSocketConnectionClosedException")
+            assert len(queued) == 1
+            if release_before_barrier:
+                manager.release_entry_coverage("AAVEUSDT")
+            queued.pop()(runtime)
+            if not release_before_barrier:
+                manager.release_entry_coverage("AAVEUSDT")
+            runtime.enqueue = original_enqueue
+            assert manager.health()["armed_symbols"] == ()
+
+            # REST is unavailable: the watchdog must neither drop the context
+            # nor claim healthy coverage merely because the arm was released.
+            manager._load_authoritative_recovery_snapshot = lambda *_: None
+            manager.resync()
+            assert hub.has_context("AAVEUSDT")
+            assert manager.health()["unhealthy_symbols"] == {
+                "AAVEUSDT": "websocket_disconnect:WebSocketConnectionClosedException",
+            }
+            assert runtime.recovery_calls == []
+
+            # A fresh authoritative snapshot follows the existing recovery
+            # path. A refused recovery still retains the subscription.
+            runtime.recover_result = False
+            _apply_book_snapshot(context.public_orderbook, bid="100", ask="101", update_id=1)
+            assert len(runtime.recovery_calls) == 1
+            assert not manager.is_healthy()
+            manager.resync()
+            assert hub.has_context("AAVEUSDT")
+
+            runtime.recover_result = True
+            _apply_book_snapshot(context.public_orderbook, bid="100", ask="101", update_id=2)
+            assert len(runtime.recovery_calls) == 2
+            assert manager.is_healthy()
+            manager.resync()
+            assert not hub.has_context("AAVEUSDT")
+            assert manager.health()["covered_symbols"] == ()
+        finally:
+            manager.close()
+
+
 def test_robot_protection_coverage_manager_subscribes_and_forwards_updates():
     hub = MarketDataHub(
         _CoverageRegistry(["BTCUSDT"]), _coverage_context,

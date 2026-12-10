@@ -3,6 +3,7 @@ import unittest
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 from unittest.mock import patch
 
@@ -14,9 +15,11 @@ from research.simulator_v2.box_backtest import run_verified_box_chunks
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
 from research.simulator_v2.history import HistoryChunk
-from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
+from research.simulator_v2.robot_sandbox import (
+    ConnectedSimulationRobot, SimulationExecutionNotConnected,
+)
 from research.simulator_v2.session import VirtualReplaySession
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import OrderSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_box_plan_persistence import snapshot
 
@@ -65,7 +68,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def _detected_session(self, run_id):
+    def _detected_session(self, run_id, *, last_candle=None):
         session = VirtualReplaySession(
             simulation_run_id=run_id, symbol="BTCUSDT",
             initial_balance=D("1000"),
@@ -80,8 +83,35 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                 session.step(candle(index))
         with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
                    return_value=formation()):
-            session.step(candle(31))
+            session.step(last_candle if last_candle is not None else candle(31))
         return session
+
+    def test_native_market_order_side_translates_domain_enum_to_virtual_side(self):
+        for side in (OrderSide.BUY, OrderSide.SELL):
+            with self.subTest(side=side):
+                session = self._detected_session("market_side_" + side.name.lower())
+                with ConnectedSimulationRobot(
+                    session, tick_size=D("0.01"), terms=terms(),
+                ) as robot:
+                    order_id = "market-" + side.name.lower()
+                    request = SimpleNamespace(
+                        side=side,
+                        volume=SimpleNamespace(amount=D("100")),
+                        sizing_reference_price=D("100"),
+                        client_action_id=SimpleNamespace(value="market-test"),
+                    )
+                    identity = SimpleNamespace(
+                        command_id=SimpleNamespace(value="market-command"),
+                    )
+                    # Identity lookup is exercised in the native lifecycle;
+                    # isolate the actual command-to-virtual-exchange boundary.
+                    with patch.object(robot, "_market_order_id", return_value=order_id):
+                        robot.submit_market(request, identity)
+                    pending, = session.exchange.robot_markets
+                    self.assertEqual(pending.order_id, order_id)
+                    self.assertEqual(pending.side, side.name)
+                    self.assertEqual(pending.quantity, D("1"))
+                    self.assertEqual(len(session.account.fills), 0)
 
     def test_p1_p4_take_fees_net_pnl_and_remaining_grid_semantics(self):
         session = self._detected_session("native_box_cycle")
@@ -206,6 +236,63 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                 self.assertEqual(sum(item["kind"] == "ENTRY_FILLED" for item in campaign), entries)
                 self.assertEqual([item["reason"] for item in campaign if item["kind"] == "EXIT_FILLED"],
                                  [reason] * exits)
+
+    def test_stop_preempts_partially_filled_market_catchup_before_open(self):
+        session = self._detected_session(
+            "partial_catchup_stop",
+            last_candle=candle(31, op="100", high="101", low="92", close="92.3"),
+        )
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.admit(observation)
+            for index in (32, 33):
+                with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                           return_value=None):
+                    session.step(candle(index, op="92.3", high="92.5",
+                                        low="92.2", close="92.3"))
+                robot.after_committed_minute()
+
+            self.assertEqual(len(robot._completed_market_ids), 2)
+            self.assertEqual(len(session.exchange.robot_markets), 1)
+            symbol = Symbol("BTCUSDT")
+            self.assertIsNone(robot._store.get_open_robot_trade_for_symbol(
+                robot.account_id, symbol,
+            ))
+            stop = session.exchange.robot_stop.stop_price
+            with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                       return_value=None):
+                session.step(candle(34, op="92.3", high="92.5",
+                                    low=str(stop - D("0.1")), close=str(stop)))
+
+            fill, = session.exchange.last_minute_fills
+            with self.assertRaisesRegex(SimulationExecutionNotConnected,
+                                        "partial catch-up STOP ownership unproven"):
+                robot._apply_stop_fill(replace(fill, quantity=fill.quantity + D("1")))
+            self.assertIsNone(robot._store.get_open_robot_trade_for_symbol(
+                robot.account_id, symbol,
+            ))
+            robot.after_committed_minute()
+            final = session.account.snapshot(as_of_ms=session.virtual_time_ms, mark_price=stop)
+            expected_gross = (stop - D("92.3")) * D("4")
+            expected_fees = (D("92.3") + stop) * D("4") * D("0.0006")
+            self.assertEqual(final.position_quantity, D("0"))
+            self.assertEqual(final.realized_net_pnl, expected_gross - expected_fees)
+            self.assertEqual(len(session.account.fills), 3)
+            self.assertEqual(session.exchange.robot_markets, ())
+            self.assertEqual(session.exchange.robot_limits, ())
+            self.assertIsNone(session.exchange.robot_stop)
+            self.assertTrue(robot.can_admit)
+            trade, = robot._store.load_robot_trades_with_events_since(robot.account_id, 0)
+            self.assertEqual(trade.exit_reason, "STOP")
+            self.assertEqual(trade.entry_quantity, D("4"))
+            self.assertEqual(trade.fees_costs_usdt, expected_fees)
+            self.assertEqual(trade.entry_time_ms, 33 * 60_000)
+            self.assertEqual(trade.exit_time_ms, 35 * 60_000)
+            self.assertEqual(robot._store.get_paper_protection_obligation_for_trade(
+                trade.trade_id,
+            ).status, "RESOLVED")
 
     def test_first_fill_native_stop_fees_and_net_pnl(self):
         session = self._detected_session("native_box_stop")

@@ -3021,7 +3021,7 @@ def _active_required_flat_proof(db: Path) -> tuple[str, str, str | None] | None:
         return None
 
 
-def _recent_ingress_quiet(health: object, overflow_symbol: str) -> bool:
+def _recent_ingress_quiet(health: object, overflow_symbol: str | None) -> bool:
     """Read existing Autopilot 60s load window; ignore lifetime high-watermark."""
     if not isinstance(health, dict):
         return False
@@ -3058,9 +3058,52 @@ def _recent_ingress_quiet(health: object, overflow_symbol: str) -> bool:
     return True
 
 
+def _ready_without_overflow_quiet(health: object) -> bool:
+    """A fresh READY owner has no overflow identity to recover.
+
+    Admit only the explicitly empty, quiet protection context. Unknown or
+    newly appearing overflow identity is not this continuation phase.
+    """
+    if not isinstance(health, dict):
+        return False
+    ingress = health.get("ingress")
+    return (
+        isinstance(ingress, dict)
+        and "last_overflow_symbol" in ingress
+        and ingress["last_overflow_symbol"] is None
+        and "last_overflow_role" in ingress
+        and ingress["last_overflow_role"] is None
+        and health.get("covered_symbols") in ([], ())
+        and health.get("armed_symbols") in ([], ())
+        and health.get("coverage_roles") == {}
+        and _recent_ingress_quiet(health, None)
+    )
+
+
+def _read_required_recovery_epoch(db: Path) -> tuple | None:
+    """Cheap exact incident identity; never a substitute for the full FLAT proof."""
+    if not db.is_file() or db.is_symlink():
+        return None
+    try:
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                "SELECT mode, recovery_status, reason, version, updated_at_ms "
+                "FROM robot_runtime_state WHERE trading_account_id='paper'"
+            ).fetchall()
+        if (len(rows) != 1
+                or type(rows[0][3]) is not int or rows[0][3] < 0
+                or type(rows[0][4]) is not int or rows[0][4] < 0):
+            return None
+        return tuple(rows[0])
+    except (OSError, sqlite3.Error):
+        return None
+
+
 def _record_required_reconcile_once(
     target: str, identity: str, state: tuple[str, str, str | None], *,
     db: Path, journal_root: Path | None = None, trusted_uid: int = 0,
+    expected_epoch: tuple | None = None,
 ) -> bool:
     """Fsync an existing owner-journal intent BEFORE one canonical reconcile.
 
@@ -3078,17 +3121,11 @@ def _record_required_reconcile_once(
     if not db.is_file() or db.is_symlink():
         return False
     try:
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
-            conn.execute("PRAGMA query_only=ON")
-            rows = conn.execute(
-                "SELECT mode, recovery_status, reason, version, updated_at_ms "
-                "FROM robot_runtime_state WHERE trading_account_id='paper'"
-            ).fetchall()
-        if (len(rows) != 1 or tuple(rows[0][:3]) != state
-                or type(rows[0][3]) is not int or rows[0][3] < 0
-                or type(rows[0][4]) is not int or rows[0][4] < 0):
+        epoch = _read_required_recovery_epoch(db)
+        if (epoch is None or epoch[:3] != state
+                or (expected_epoch is not None and epoch != expected_epoch)):
             return False
-        source = (target, identity, str(rows[0][3]), str(rows[0][4]), str(state[2]))
+        source = (target, identity, str(epoch[3]), str(epoch[4]), str(state[2]))
         key = hashlib.sha256("\n".join(source).encode("utf-8")).hexdigest()
         marker = root / (".robot-required-reconcile-" + key)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -3192,8 +3229,10 @@ def _recover_active_ingress_overflow(
         process_instance = health.get("process_instance_id")
         if not isinstance(process_instance, str) or not process_instance.strip():
             return "BLOCKED: active_PAPER_process_identity_unproven; no_mutation"
+        epoch = _read_required_recovery_epoch(db)
         state = _active_required_flat_proof(db)
-        if state is None:
+        if (state is None or epoch is None or epoch[:3] != state
+                or _read_required_recovery_epoch(db) != epoch):
             return "BLOCKED: active_PAPER_flat_ownership_unproven; no_mutation"
         mode, recovery, reason = state
         incident = _INGRESS_OVERFLOW_FENCE.fullmatch(str(reason or ""))
@@ -3211,11 +3250,20 @@ def _recover_active_ingress_overflow(
                     or get("/api/robot/autopilot").get("mode") != "OFF"):
                 return "BLOCKED: active_PAPER_recovery_phase_not_frozen; no_mutation"
 
+        # The 75s budget is for the ingress window, not for scanning the
+        # complete ledger. Full FLAT proofs bracket this observation phase;
+        # the exact durable incident epoch must remain unchanged throughout.
         deadline = clock() + 75.0
         streak = 0
+        ready_without_overflow = False
+
+        def quiet(coverage: dict) -> bool:
+            if ready_without_overflow:
+                return _ready_without_overflow_quiet(coverage)
+            return isinstance(symbol, str) and bool(symbol) and _recent_ingress_quiet(coverage, symbol)
+
         while True:
-            state = _active_required_flat_proof(db)
-            if state is None or state[:2] != (mode, recovery):
+            if _read_required_recovery_epoch(db) != epoch:
                 return "BLOCKED: active_PAPER_durable_state_changed; no_replay"
             if (get("/api/scanner/status").get("mode") != "SCANNER_STOPPED"
                     or get("/api/robot/autopilot").get("mode") != "OFF"):
@@ -3223,26 +3271,42 @@ def _recover_active_ingress_overflow(
             coverage = get("/api/robot/protection-health")
             ingress = coverage.get("ingress")
             last = ingress.get("last_overflow_symbol") if isinstance(ingress, dict) else None
-            if symbol is None:
-                symbol = last
-            if not isinstance(symbol, str) or not symbol:
-                return "BLOCKED: active_PAPER_overflow_identity_unknown; no_replay"
-            if _recent_ingress_quiet(coverage, symbol):
+            if symbol is None and not ready_without_overflow:
+                if (recovery == "READY" and reason is None
+                        and isinstance(ingress, dict)
+                        and "last_overflow_symbol" in ingress and last is None):
+                    ready_without_overflow = True
+                else:
+                    symbol = last
+                    if not isinstance(symbol, str) or not symbol:
+                        return "BLOCKED: active_PAPER_overflow_identity_unknown; no_replay"
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return "BLOCKED: active_PAPER_ingress_not_quiet; protection_preserved"
+            if quiet(coverage):
                 streak += 1
                 if streak >= 2:
                     break
             else:
                 streak = 0
-            remaining = deadline - clock()
-            if remaining <= 0:
-                return "BLOCKED: active_PAPER_ingress_not_quiet; protection_preserved"
             sleep(min(2.0, remaining))
-        if (not backend_same() or _active_required_flat_proof(db) != state):
+
+        # A full ledger proof may outlast the ingress window. Do not rely on
+        # the earlier quiet samples or owner identity after this expensive read.
+        if (_active_required_flat_proof(db) != state or not backend_same()
+                or _read_required_recovery_epoch(db) != epoch):
             return "BLOCKED: active_PAPER_post_freeze_identity_changed; no_replay"
+        if (get("/api/scanner/status").get("mode") != "SCANNER_STOPPED"
+                or get("/api/robot/autopilot").get("mode") != "OFF"):
+            return "BLOCKED: active_PAPER_ingress_reopened; no_replay"
+        if not quiet(get("/api/robot/protection-health")):
+            return "BLOCKED: active_PAPER_ingress_not_quiet; protection_preserved"
+        if _read_required_recovery_epoch(db) != epoch:
+            return "BLOCKED: active_PAPER_durable_state_changed; no_replay"
 
         if recovery == "RECONCILIATION_REQUIRED":
             if not _record_required_reconcile_once(
-                target, expected, state, db=db,
+                target, expected, state, db=db, expected_epoch=epoch,
             ):
                 return "BLOCKED: active_PAPER_prior_reconcile_attempt; no_replay"
             reply = post("/api/robot/reconcile", {})
