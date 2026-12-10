@@ -132,6 +132,42 @@ class RobotCandidateFailureWarningTests(unittest.TestCase):
         self.assertEqual(len(self._warnings(messages)), 1)  # attempted once, no retry
 
 
+    def test_handoff_precedes_failed_text_delivery_and_photo(self):
+        events = []
+        signal = _signal()
+
+        def persist(*args, **kwargs):
+            events.append("handoff")
+            return types.SimpleNamespace(candidate_id="candidate-1", persistence_failed=False)
+
+        def fail_text(*args, **kwargs):
+            events.append("text")
+            raise RuntimeError("telegram down")
+
+        def send_chart(*args, **kwargs):
+            events.append("photo")
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            (Path(directory) / "BTCUSDT_1_analysis.png").write_bytes(b"1m chart")
+            stack.enter_context(patch.object(notification.config, "TELEGRAM_ENABLED", True))
+            stack.enter_context(patch.object(notification.config, "TELEGRAM_TOKEN", "test-token"))
+            stack.enter_context(patch.object(notification, "CHARTS_DIR", directory))
+            stack.enter_context(patch.object(notification, "get_telegram_owner_chat_id", return_value="owner"))
+            stack.enter_context(patch.object(notification, "get_telegram_chat_ids", return_value=("owner",)))
+            stack.enter_context(patch.object(notification, "archive_source_chart", return_value=(None, None)))
+            handoff = stack.enter_context(patch.object(notification, "prepare_robot_handoff", side_effect=persist))
+            stack.enter_context(patch.object(notification, "send_message", side_effect=fail_text))
+            photo = stack.enter_context(patch.object(notification, "send_photo", side_effect=send_chart))
+
+            self.assertFalse(notification.send_signal(signal))
+
+        self.assertEqual(events, ["handoff", "text", "photo"])
+        handoff.assert_called_once_with(signal, timeframe="1", enabled=True)
+        photo.assert_called_once()
+        self.assertIn("🤖 Робот", _buttons(photo.call_args))
+
+
     def test_missing_chart_does_not_send_orphan_text_or_create_robot_handoff(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.enter_context(patch.object(notification.config, "TELEGRAM_ENABLED", True))
