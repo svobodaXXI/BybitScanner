@@ -1862,8 +1862,9 @@ class PaperRuntime:
             rejection=rejection,
         )
         if result is None:
-            LOGGER.info("ROBOT_BOUNDARY_ENTRY_REJECT reason=%s",
-                        rejection[0] if rejection else "OWNER_RESULT_NONE")
+            LOGGER.info("ROBOT_BOUNDARY_ENTRY_REJECT reason=%s%s",
+                        rejection[0] if rejection else "OWNER_RESULT_NONE",
+                        f" coverage_operand={rejection[1]}" if len(rejection) > 1 else "")
         return result
 
     def _dispatch_boundary_impulse_entry_once(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False, rejection):
@@ -1987,15 +1988,29 @@ class PaperRuntime:
         )
         commit = (commit_mirror_impulse_entry if mirror else commit_l_shape_impulse_entry if l_shape else
                   commit_wedge_impulse_entry if wedge else commit_triangle_impulse_entry)
-        return commit(
+        coverage_operand = None
+        capture_detail = rejection is not None and not rejection
+
+        def coverage_ready(symbol):
+            nonlocal coverage_operand
+            # Observe the actual existing short-circuit evaluation. No extra
+            # coverage/health sample, logging, or I/O on the owner thread.
+            if coverage(symbol) is not True:
+                coverage_operand = "SYMBOL_COVERAGE_NOT_TRUE"
+                return False
+            if self._shadow_protection_health() is not True:
+                coverage_operand = "PROTECTION_HEALTH_NOT_TRUE"
+                return False
+            return True
+
+        result = commit(
             self.store, candidate_id=record.candidate_id,
             expected_revision=record.state_revision, expected_ready_version=ready_epoch,
             get_pinned_receipt=(observer.get_pinned_mirror_recent if mirror else observer.get_pinned_l_shape_recent if l_shape else
                                 observer.get_pinned_wedge_recent if wedge
                                 else observer.get_pinned_triangle_recent),
             get_book=lambda symbol: self._streamed_book(Symbol(symbol)),
-            coverage_ready=lambda symbol: (coverage(symbol) is True
-                                           and self._shadow_protection_health() is True),
+            coverage_ready=coverage_ready,
             tick_size=instrument.tick_size, daily_marks=lambda: marks,
             clock_ms=lambda: int(time.time() * 1000),
             create_entry=lambda request: self._create_limit(
@@ -2003,6 +2018,12 @@ class PaperRuntime:
             max_book_age_ms=DEFAULT_LATE_MARKET_MAX_BOOK_AGE_MS, rejection=rejection,
             **({"prepared_campaign": prepared_campaign} if mirror else {}),
         )
+        if (result is None and capture_detail and rejection
+                and rejection[0] in ("COMMIT_RESERVATION_COVERAGE",
+                                     "COMMIT_RESERVATION_COVERAGE_CHANGED")
+                and coverage_operand is not None):
+            rejection.append(coverage_operand)
+        return result
 
     def _dispatch_robot_match_symbol(self, symbol: str) -> int:
         return self._dispatch_robot_command(lambda runtime: runtime.robot_match_symbol(symbol))
