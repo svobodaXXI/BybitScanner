@@ -1309,7 +1309,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             self.runtime.store.get_robot_runtime_state(self.account).recovery_status, "READY")
         return result
 
-    def _assert_peer_stop_preserved_and_resumes(self, peer, obligation):
+    def _assert_peer_stop_preserved_and_resumes(self, peer, obligation, *, expected_fills=2):
         self.assertEqual(
             self.runtime.store.get_paper_protection_obligation_for_trade(obligation.trade_id),
             obligation,
@@ -1322,7 +1322,7 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(result.status, "RESOLVED")
         self.assertEqual(result.obligation_id, obligation.obligation_id)
         self.assertEqual(result.exec_id, obligation.exec_id)
-        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, peer)), 2)
+        self.assertEqual(len(self.runtime.store.load_executions_for_symbol(self.account, peer)), expected_fills)
 
     def test_peer_pending_stop_does_not_block_independent_partial(self):
         peer, peer_trade = self._open_peer_for_obligation_test()
@@ -1431,7 +1431,8 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
             prove_wedge_partial_remainder(store, trade, position, protection, **kwargs)
         self.assertEqual(store.get_position_projection(self.key), position)
         self.assertEqual(store.get_protection_projection(self.key), protection)
-        self._assert_peer_stop_preserved_and_resumes(self.symbol, obligation)
+        self.assertEqual(len(store.load_executions_for_symbol(self.account, self.symbol)), 2)
+        self._assert_peer_stop_preserved_and_resumes(self.symbol, obligation, expected_fills=3)
 
     def test_own_pending_stop_still_blocks_partial(self):
         obligation = self._latch_peer_stop_without_depth(self.symbol, self.trade_id)
