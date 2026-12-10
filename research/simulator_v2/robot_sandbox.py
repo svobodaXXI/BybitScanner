@@ -408,7 +408,7 @@ class ConnectedSimulationRobot:
             )
         quantity = request.volume.amount / request.sizing_reference_price
         self.session.exchange.submit_robot_market(
-            MarketRequest(order_id, request.side.value, quantity),
+            MarketRequest(order_id, request.side.name, quantity),
             submitted_at_ms=self.virtual_clock_ms(),
         )
         return CommandResult(

@@ -3,6 +3,7 @@ import unittest
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from research.simulator_v2.cache import _checksum, _rows
 from research.simulator_v2.history import HistoryChunk
 from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
 from research.simulator_v2.session import VirtualReplaySession
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import OrderSide, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_box_plan_persistence import snapshot
 
@@ -82,6 +83,33 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                    return_value=formation()):
             session.step(candle(31))
         return session
+
+    def test_native_market_order_side_translates_domain_enum_to_virtual_side(self):
+        for side in (OrderSide.BUY, OrderSide.SELL):
+            with self.subTest(side=side):
+                session = self._detected_session("market_side_" + side.name.lower())
+                with ConnectedSimulationRobot(
+                    session, tick_size=D("0.01"), terms=terms(),
+                ) as robot:
+                    order_id = "market-" + side.name.lower()
+                    request = SimpleNamespace(
+                        side=side,
+                        volume=SimpleNamespace(amount=D("100")),
+                        sizing_reference_price=D("100"),
+                        client_action_id=SimpleNamespace(value="market-test"),
+                    )
+                    identity = SimpleNamespace(
+                        command_id=SimpleNamespace(value="market-command"),
+                    )
+                    # Identity lookup is exercised in the native lifecycle;
+                    # isolate the actual command-to-virtual-exchange boundary.
+                    with patch.object(robot, "_market_order_id", return_value=order_id):
+                        robot.submit_market(request, identity)
+                    pending, = session.exchange.robot_markets
+                    self.assertEqual(pending.order_id, order_id)
+                    self.assertEqual(pending.side, side.name)
+                    self.assertEqual(pending.quantity, D("1"))
+                    self.assertEqual(len(session.account.fills), 0)
 
     def test_p1_p4_take_fees_net_pnl_and_remaining_grid_semantics(self):
         session = self._detected_session("native_box_cycle")
