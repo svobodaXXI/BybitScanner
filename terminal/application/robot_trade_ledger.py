@@ -222,8 +222,13 @@ def wedge_expected_protection_prices(trade, *, tick_size: Decimal | None = None)
 
 def prove_wedge_partial_remainder(
     store, trade, position, protection, *, tick_size: Decimal | None = None,
+    autonomous_symbol_scope: bool = False,
 ):
-    """Read-only restart proof: original entry, one filled partial, armed remainder."""
+    """Read-only proof of original entry, one filled partial, armed remainder.
+
+    Default is account-wide for restart, reconciliation and manual close.
+    Only the autonomous READY PAPER owner may request symbol-local obligations.
+    """
     from terminal.application.robot_admission import active_robot_owner_candidate_ids
 
     if position is None or protection is None:
@@ -232,6 +237,14 @@ def prove_wedge_partial_remainder(
         store, trade, remaining_quantity=position.quantity.value, position=position,
     )
     expected_stop, expected_take = wedge_expected_protection_prices(trade, tick_size=tick_size)
+    if autonomous_symbol_scope is True:
+        runtime = store.get_robot_runtime_state(trade.trading_account_id)
+        if (trade.trading_account_id.value != "paper" or runtime is None
+                or runtime.mode != "ROBOT_RUNNING" or runtime.recovery_status != "READY"
+                or store.robot_symbol_quarantine_candidate_ids(
+                    trade.trading_account_id, trade.symbol)):
+            raise RuntimeError("Wedge autonomous remainder requires READY and unfenced symbol")
+    obligations = store.load_unresolved_paper_protection_obligations(trade.trading_account_id)
     if (protection.status != "confirmed_active"
             or protection.pending_command_id is not None
             or protection.stop_loss is None
@@ -239,7 +252,8 @@ def prove_wedge_partial_remainder(
             or protection.stop_loss <= 0
             or protection.take_profit != expected_take
             or store.load_active_paper_limits(trade.trading_account_id, trade.symbol)
-            or store.load_unresolved_paper_protection_obligations(trade.trading_account_id)
+            or any(autonomous_symbol_scope is not True or obligation.symbol == trade.symbol
+                   for obligation in obligations)
             or any(cmd.trading_account_id == trade.trading_account_id
                    and cmd.symbol == trade.symbol for cmd in store.load_unfinished_commands())
             or active_robot_owner_candidate_ids(
