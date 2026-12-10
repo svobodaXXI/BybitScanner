@@ -102,8 +102,10 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
   setTimeframe = (timeframe: ChartTimeframe) => {
     if (timeframe === this.timeframe) return;
     this.timeframe = timeframe;
-    this.awaitingFirstSnapshot = false;
-    this.firstSnapshotRecoveryAvailable = false;
+    // The replacement interval socket can also stay silent indefinitely.
+    // Reuse the bounded first-snapshot watchdog without symbol timing metrics.
+    this.awaitingFirstSnapshot = true;
+    this.firstSnapshotRecoveryAvailable = true;
     this.navigationTransport = null;
     this.fastSwitchRetryAvailable = false;
     this.replaceConnection(false);
