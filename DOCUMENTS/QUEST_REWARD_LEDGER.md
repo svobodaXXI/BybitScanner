@@ -219,3 +219,17 @@ test count and documentation do not earn XP by themselves.
 - Achievement changes: none
 - Loot: independent new-signal geometry view and existing chart pan/price-axis zoom interactions.
 - Note: future ray anchor recapture and returning to previous correction drafts were not independently confirmed by this acceptance; no reward for CI, commits or deployment alone.
+
+### REWARD-MACHINE-TIME-LYTE-20261210
+
+- Date: 2026-12-10
+- Type: quest stage
+- Outcome: «Хроника Робота» — owner accepted штатное обновление «Машины времени», повторный запуск с ярлыка и воспроизведение реальной закрытой LYTEUSDT PAPER-сделки с корректной перемоткой.
+- Evidence: [owner acceptance #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571481719), [visual evidence](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571423480), [rewind](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571457851), [desktop release](https://github.com/svobodaXXI/BybitScanner/releases/tag/desktop-86b785d35ace890fd8ff49d79d28d82709c7ecc0); #1673/#1677.
+- XP before: 360
+- XP delta: +25
+- XP after: 385
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: verified local update/reopen and causal replay of a closed real PAPER episode with frozen plan provenance, exact fills and future-event masking.
+- Note: one bounded accepted stage; original Admission and post-STOP history remain unknown; #1575 sequential virtual Box replay is not accepted. No reward for CI, commits, publication or repeated checks; no VPS or trading change.
