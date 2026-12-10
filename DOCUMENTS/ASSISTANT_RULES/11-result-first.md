@@ -115,6 +115,16 @@ step and choose again. If consecutive proposed tasks move no edge, do not
 expand the plan: state the actual obstacle or missing owner decision.
 This guard must not suppress required safety investigation.
 
+**Mandatory policy self-check (owner decision, 2026-12-10):** within the same
+anti-drift test, apply the management cycle above and the applicable routed
+contracts before choosing a material action or reporting its result. If the
+action conflicts with them, correct the choice before proceeding; if authority
+or decisive evidence is missing, use the existing bounded HOLD/STOP route.
+Do not add a per-turn checklist, proof-of-compliance report or approval gate.
+The existing weekly development-metrics audit may sample observable deviations
+from this policy and their consequences using already collected evidence;
+absence of evidence is not proof of compliance. No separate audit or new metrics.
+
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only
   changes remained: report the FAIL, check whether the receipt is a *required*
