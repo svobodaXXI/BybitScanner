@@ -444,6 +444,23 @@ def _assert_remainder_catapult(case, direction, *, unknown=False, sufficient=Fal
         case.assertIsNotNone(proof)
         case.assertEqual(proof.realized_pnl_usdt, gross)
         case.assertEqual(proof.fees_costs_usdt, trade.fees_costs_usdt)
+        # Reuse the canonical campaign cost reader after the actual partial
+        # and residual fills, with only campaign membership supplied by
+        # this isolated fixture. No new reservation or retry is authorized.
+        with runtime.store.robot_admission_transaction():
+            spent, exit_ms, last_stop_exec_id, contains_catapult = (
+                runtime.store._prove_closed_reentry_campaign_spend(
+                    case.account,
+                    {"symbol": case.symbol.value, "direction": direction},
+                    ({"candidate_id": case.candidate_id},),
+                )
+            )
+        case.assertEqual(spent, max(Decimal("0"), sum(f.fee for f in fills) - gross))
+        case.assertEqual(exit_ms, trade.exit_time_ms)
+        case.assertIsNone(last_stop_exec_id)
+        case.assertTrue(contains_catapult)
+        case.assertEqual(runtime.store.get_robot_trade(case.trade_id), trade)
+        case.assertEqual(runtime.store.load_executions_for_symbol(case.account, case.symbol), fills)
     new_keys = tuple(f.dedup_key for f in fills if f not in previous)
     case.assertEqual(len(new_keys), 1)
     _assert_historical_autonomous_exit_keys(
@@ -861,6 +878,119 @@ class RobotBePartialOwnerPaperTests(unittest.TestCase):
         self.assertEqual(trade.fees_costs_usdt, sum(f.fee for f in fills))
         self.assertEqual(trade.realized_pnl_usdt,
                          (fills[-1].price.value - trade.average_entry) * self.initial)
+
+    def test_x2_observes_actual_settled_paper_catapult(self):
+        self._assert_x2_observes_actual_paper_exit("CATAPULT_FULL")
+
+    def test_x2_observes_actual_settled_paper_stop(self):
+        self._assert_x2_observes_actual_paper_exit("STOP")
+
+    def _assert_x2_observes_actual_paper_exit(self, exit_reason):
+        # Reuse the isolated real owner fixture. Supply the immutable source
+        # at candidate creation; never rewrite a persisted signal or mock
+        # the historical closure proof, command, executions or economics.
+        from unittest.mock import Mock, patch
+        from tests.test_robot_breakout_monitor import _snapshot
+        from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
+        from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from terminal.application.robot_manual_close_proof import (
+            load_historical_robot_catapult_close,
+        )
+
+        case = RobotBePartialOwnerPaperTests(
+            "test_catapult_real_paper_full_close_exact_fees_and_reason",
+        )
+        self.addCleanup(case.doCleanups)
+        create = SQLiteStore.create_robot_candidate
+
+        def create_with_native_source(store, **kwargs):
+            if kwargs["candidate_id"] == case.candidate_id:
+                snapshot = _snapshot(
+                    symbol=case.symbol.value, apex_index=110,
+                    reference_price=64250.5, start_width=1200,
+                )
+                snapshot["scanner_source_timeframe"] = "1"
+                snapshot["geometry"]["start_index"] = 90
+                snapshot["geometry"]["apex"]["price"] = 64000
+                snapshot["geometry"]["upper_line"] = {"slope": -80, "intercept": 72800}
+                snapshot["geometry"]["lower_line"] = {"slope": -20, "intercept": 66200}
+                snapshot["scanner_geometry_cursor"] = build_scanner_geometry_cursor_anchor(
+                    geometry_index=100, source_candle_time_ms=case.minute - 60000,
+                    timeframe="1",
+                )
+                kwargs["signal_snapshot"] = snapshot
+            return create(store, **kwargs)
+
+        with patch.object(SQLiteStore, "create_robot_candidate", new=create_with_native_source):
+            case.setUp()
+        if exit_reason == "CATAPULT_FULL":
+            receipt, clock_ms, candle, decision = case._catapult_case()
+            # Synthetic typed decision; actual owner execution and settlement.
+            with patch("time.time", return_value=clock_ms / 1000), patch(
+                "robot_protection.observe_wedge_catapult", side_effect=decision,
+            ):
+                result = case.runtime._robot_wedge_be_auto_step(
+                    case.candidate_id, symbol=case.symbol.value, candle=candle,
+                    book=_crossing_book(case.symbol.value, bid="64150", ask="64150.5"),
+                    fade_receipt=receipt,
+                )
+            self.assertEqual(result.status, CommandResultStatus.COMPLETED)
+        else:
+            from tests.test_robot_paper_acceptance import _event_book
+
+            clock_ms = case.minute + 185_000
+            with patch("time.time", return_value=clock_ms / 1000):
+                crossing = _event_book(case.symbol.value, bid=Decimal("63999.5"),
+                                       ask=Decimal("64000"))
+                result = case.runtime.evaluate_robot_protection_crossing(
+                    case.symbol.value, crossing, event_id="x2-native-stop",
+                    received_at_ms=crossing.received_at_ms,
+                )
+            self.assertIsNotNone(result)
+            self.assertEqual(result.status, "RESOLVED")
+            self.assertEqual(result.winning_leg, "STOP")
+        store = case.runtime.store
+        trade = store.get_robot_trade(case.trade_id)
+        closed = store.get_robot_candidate(case.candidate_id)
+        self.assertEqual(trade.exit_reason, exit_reason)
+        self.assertEqual(closed.status, "CLOSED")
+        self.assertEqual(closed.robot_state["wedge_monitoring"]["closed_trade_id"], trade.trade_id)
+        self.assertEqual(closed.robot_state["wedge_monitoring"]["closed_exit_reason"], exit_reason)
+        if exit_reason == "CATAPULT_FULL":
+            self.assertIsNotNone(load_historical_robot_catapult_close(store, trade.trade_id))
+        fills = store.load_executions_for_symbol(case.account, case.symbol)
+        self.assertEqual(len(fills), 2)
+        self.assertEqual(store.get_position_projection(case.key).quantity.value, 0)
+        bars = tuple({
+            "geometry_index": index, "closed": True, "timeframe": "1",
+            "time_ms": case.minute - 60000 + (index - 100) * 60000,
+            "high": 65451 if index == 105 else 64500,
+            "low": 64100, "close": 64300,
+        } for index in range(101, 106))
+        self.assertGreater(bars[-1]["time_ms"], trade.exit_time_ms)
+        fetch = Mock(return_value=bars)
+        monitor = RobotBreakoutMonitor(
+            lambda: SQLiteStore.open(case.db), case.account,
+            get_closed_candle=lambda symbol: None,
+            action_executor=Mock(),
+            tick_size_provider=lambda symbol: Decimal("0.5"),
+            clock_ms=lambda: clock_ms + 600000,
+            get_wedge_observation_candles=fetch,
+        )
+        self.addCleanup(monitor.close)
+        self.assertTrue(monitor._observe_one_expired_wedge())
+        final = store.get_robot_candidate(case.candidate_id)
+        self.assertEqual(final.status, "CLOSED")
+        self.assertEqual(final.snapshot_sha256, closed.snapshot_sha256)
+        self.assertEqual(final.robot_state["execution"], closed.robot_state["execution"])
+        self.assertEqual(final.robot_state["wedge_monitoring"]["end_reason"], "WEDGE_POTENTIAL_REACHED")
+        self.assertEqual(final.robot_state["wedge_monitoring"]["last_proven_index"], 105)
+        self.assertEqual(store.get_robot_trade(case.trade_id), trade)
+        self.assertEqual(store.load_executions_for_symbol(case.account, case.symbol), fills)
+        self.assertEqual(store.get_position_projection(case.key).quantity.value, 0)
+        self.assertFalse(monitor._observe_one_expired_wedge())
+        fetch.assert_called_once()
 
     def test_historical_catapult_proof_reuses_exact_settled_economics(self):
         from dataclasses import replace
