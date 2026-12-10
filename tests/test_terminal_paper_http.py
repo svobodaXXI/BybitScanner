@@ -2355,7 +2355,7 @@ def test_protection_resync_reaps_only_proven_abandoned_pre_limit_arms():
     manager.close()
 
 
-def test_disconnect_recovery_retains_released_entry_arm_until_canonical_recovery():
+def test_robot_protection_coverage_manager_retains_released_arm_until_canonical_recovery():
     """Both release/barrier orders keep the context needed by the original fence."""
     for release_before_barrier in (False, True):
         hub = MarketDataHub(
