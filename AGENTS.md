@@ -42,6 +42,10 @@ Maximize saved owner time within safety and authorization boundaries. The fixed
 priority is owned by [core](DOCUMENTS/ASSISTANT_RULES/00-core.md); execution and
 stopping decisions are owned by [Result-first](DOCUMENTS/ASSISTANT_RULES/11-result-first.md).
 
+**Before requesting any owner approval:** load and apply the mandatory
+[user-action preflight](DOCUMENTS/ASSISTANT_RULES/30-user-actions.md#221-user-action-preflight--hard-gate)
+and [clickable reply standard](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12).
+
 ## VPS access priority — single canonical SSH authority
 
 For VPS SSH, VPN, PowerShell, or VPS Manager access, **first use the current
