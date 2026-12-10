@@ -3021,7 +3021,7 @@ def _active_required_flat_proof(db: Path) -> tuple[str, str, str | None] | None:
         return None
 
 
-def _recent_ingress_quiet(health: object, overflow_symbol: str) -> bool:
+def _recent_ingress_quiet(health: object, overflow_symbol: str | None) -> bool:
     """Read existing Autopilot 60s load window; ignore lifetime high-watermark."""
     if not isinstance(health, dict):
         return False
@@ -3056,6 +3056,28 @@ def _recent_ingress_quiet(health: object, overflow_symbol: str) -> bool:
                 not 0 <= value < 2000):
             return False
     return True
+
+
+def _ready_without_overflow_quiet(health: object) -> bool:
+    """A fresh READY owner has no overflow identity to recover.
+
+    Admit only the explicitly empty, quiet protection context. Unknown or
+    newly appearing overflow identity is not this continuation phase.
+    """
+    if not isinstance(health, dict):
+        return False
+    ingress = health.get("ingress")
+    return (
+        isinstance(ingress, dict)
+        and "last_overflow_symbol" in ingress
+        and ingress["last_overflow_symbol"] is None
+        and "last_overflow_role" in ingress
+        and ingress["last_overflow_role"] is None
+        and health.get("covered_symbols") in ([], ())
+        and health.get("armed_symbols") in ([], ())
+        and health.get("coverage_roles") == {}
+        and _recent_ingress_quiet(health, None)
+    )
 
 
 def _read_required_recovery_epoch(db: Path) -> tuple | None:
@@ -3233,6 +3255,13 @@ def _recover_active_ingress_overflow(
         # the exact durable incident epoch must remain unchanged throughout.
         deadline = clock() + 75.0
         streak = 0
+        ready_without_overflow = False
+
+        def quiet(coverage: dict) -> bool:
+            if ready_without_overflow:
+                return _ready_without_overflow_quiet(coverage)
+            return isinstance(symbol, str) and bool(symbol) and _recent_ingress_quiet(coverage, symbol)
+
         while True:
             if _read_required_recovery_epoch(db) != epoch:
                 return "BLOCKED: active_PAPER_durable_state_changed; no_replay"
@@ -3242,14 +3271,19 @@ def _recover_active_ingress_overflow(
             coverage = get("/api/robot/protection-health")
             ingress = coverage.get("ingress")
             last = ingress.get("last_overflow_symbol") if isinstance(ingress, dict) else None
-            if symbol is None:
-                symbol = last
-            if not isinstance(symbol, str) or not symbol:
-                return "BLOCKED: active_PAPER_overflow_identity_unknown; no_replay"
+            if symbol is None and not ready_without_overflow:
+                if (recovery == "READY" and reason is None
+                        and isinstance(ingress, dict)
+                        and "last_overflow_symbol" in ingress and last is None):
+                    ready_without_overflow = True
+                else:
+                    symbol = last
+                    if not isinstance(symbol, str) or not symbol:
+                        return "BLOCKED: active_PAPER_overflow_identity_unknown; no_replay"
             remaining = deadline - clock()
             if remaining <= 0:
                 return "BLOCKED: active_PAPER_ingress_not_quiet; protection_preserved"
-            if _recent_ingress_quiet(coverage, symbol):
+            if quiet(coverage):
                 streak += 1
                 if streak >= 2:
                     break
@@ -3265,7 +3299,7 @@ def _recover_active_ingress_overflow(
         if (get("/api/scanner/status").get("mode") != "SCANNER_STOPPED"
                 or get("/api/robot/autopilot").get("mode") != "OFF"):
             return "BLOCKED: active_PAPER_ingress_reopened; no_replay"
-        if not _recent_ingress_quiet(get("/api/robot/protection-health"), symbol):
+        if not quiet(get("/api/robot/protection-health")):
             return "BLOCKED: active_PAPER_ingress_not_quiet; protection_preserved"
         if _read_required_recovery_epoch(db) != epoch:
             return "BLOCKED: active_PAPER_durable_state_changed; no_replay"
