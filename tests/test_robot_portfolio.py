@@ -409,10 +409,17 @@ class PortfolioTests(unittest.TestCase):
                     expected_snapshot_sha256=saved.snapshot_sha256,
                     approved_at_ms=original.approved_at_ms)
                 def other(i):
+                    snapshot = {"i": i}
+                    # Preserve even invalid non-plan and missing-source links:
+                    # the collector, not the read optimization, rejects lineage.
+                    if i == 1:
+                        snapshot["source_box_candidate_id"] = "other-0"
+                    elif i == 2:
+                        snapshot["source_box_candidate_id"] = "missing-source"
                     return store.create_robot_candidate(
                         candidate_id=f"other-{i}", trading_account_id=ACCOUNT,
                         symbol=Symbol(f"OTHER{i}USDT"), status="APPROVED",
-                        signal_snapshot={"i": i}, approved_at_ms=1, updated_at_ms=1)[0]
+                        signal_snapshot=snapshot, approved_at_ms=1, updated_at_ms=1)[0]
                 for i in range(18):
                     other(i)
                 # Compare against the actual pre-change query, including
@@ -457,6 +464,12 @@ class PortfolioTests(unittest.TestCase):
                 by_id = {view.candidate_id: view for view in views}
                 self.assertEqual(by_id[saved.candidate_id].signal_snapshot, saved.signal_snapshot)
                 self.assertEqual(by_id[record.candidate_id].signal_snapshot, record.signal_snapshot)
+                self.assertEqual(by_id["other-0"].signal_snapshot, {"i": 0})
+                self.assertEqual(by_id["other-1"].signal_snapshot,
+                                 {"i": 1, "source_box_candidate_id": "other-0"})
+                self.assertEqual(by_id["other-2"].signal_snapshot,
+                                 {"i": 2, "source_box_candidate_id": "missing-source"})
+                self.assertEqual(by_id["other-3"].signal_snapshot, {})
                 self.assertEqual(collect_portfolio_facts(store, ACCOUNT, auto_decisions=())["occupied_ro"], 19)
                 monitor = runtime._robot_breakout_monitor
                 self.assertTrue(monitor._advance_box_entry_ready(record))
