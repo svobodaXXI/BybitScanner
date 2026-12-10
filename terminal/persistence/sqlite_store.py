@@ -6532,7 +6532,7 @@ class SQLiteStore:
 
         P0 RUN #3: the collector reads identity, status, Robot state and lineage, and
         compares full snapshots only across a handoff. So only handoff participants
-        carry (and hash-verify) their snapshot; rows arrive as direct projections.
+        carry (and hash-verify) their snapshot; rows arrive as one packed result.
         Status ranges keep the reads on the (account, status) index.
         """
         self._assert_owner()
@@ -6552,7 +6552,12 @@ class SQLiteStore:
             "CASE WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL "
             "THEN signal_snapshot_json END AS snapshot"
         )
-        rows = self._connection.execute(
+        # sqlite3_step releases the GIL for every returned row. Under competing
+        # Scanner/market-data Python threads, thousands of direct cursor rows
+        # can delay the serialized owner far more than SQL execution itself.
+        # Keep the narrow #1699 projection, but cross the Python boundary once.
+        # Positional arrays avoid repeating field names in every JSON object.
+        packed = self._connection.execute(
             f"""WITH nonplan AS {materialized}(
                    SELECT {projection}
                    FROM robot_candidates WHERE trading_account_id=? AND status < ?
@@ -6578,10 +6583,12 @@ class SQLiteStore:
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
-               SELECT {columns}, snapshot FROM reachable""",
+               SELECT json_group_array(json_array({columns}, snapshot)) FROM reachable""",
             (account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
-        ).fetchall()
+        ).fetchone()[0]
+        fields = (*columns.split(", "), "snapshot")
+        rows = [dict(zip(fields, row)) for row in json.loads(packed)]
         # Same order as ORDER BY approved_at_ms, candidate_id (NULLs first, BINARY ids).
         rows.sort(key=lambda row: (row["approved_at_ms"] is not None, row["approved_at_ms"] or 0,
                                    row["candidate_id"]))
