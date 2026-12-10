@@ -1,3 +1,11 @@
+## 🎯 Единое направление MONOLITH — «Монолит и робот», 11.12.2026
+
+[Решение владельца / HANDOFF_ACCEPTED #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7604432243): MONOLITH объединяет прежние направления «Сканер и Робот» и «Монолит и релизы». SCANNER_ROBOT — только исторический alias; все его открытые задачи, PR и очередь сохраняются у MONOLITH без отдельного исполнителя. Остальные направления и технические полномочия неизменны; прежнее разделение этих двух треков ниже — история.
+
+**Активный рейд «Возвращение к жизни» (P0):** установлен `1d6aa50ed88498dafc1c8226910b0231f01a6d17`, штатный postcheck подтверждён [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7603374468); автономный защищённый вход не доказан. [Фактический отказ и задержки](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7604123910), [сужение границы](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7604163345): PROTECTION_HEALTH_NOT_TRUE после ранее пройденной проверки внутри вызова 2642 мс; конкретный внутренний показатель неизвестен. Следующий шаг MONOLITH: эквивалентное ускорение общего portfolio/Admission и атомарного расчёта риска; с ROBOT_EXIT согласовать доказательство точного показателя без второго замера под видом причинного. #1689, #1509 и незавершённые owning records прежнего SCANNER_ROBOT сохраняются; не дублировать диагностику. Критерий рейда прежний; PAPER only, MIRROR OFF, LIVE запрещён, отдельные разрешения merge/deploy/runtime сохраняются. XP неизменны.
+
+---
+
 ## 🏰 Планёрка — 28.11.2026: «Расчистка арсенала»
 
 COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7237199737) опубликовано поручение владельца довести полезные исторические наработки в существующих направлениях. Публикация не доказывает получение/выполнение каждым треком. #1400 merged в main (маршрутизация к stable); #1403 merged в stable (протокол 4.59, явное разрешение через новое сообщение). Продолжать проверку оставшихся исторических PR по доказанным результатам направлений; не закрывать и не удалять ветки автоматически. Основные ветки, runtime и торговые полномочия не менять.
@@ -66,7 +74,7 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 ## 🎯 Активный квест MONOLITH — 29.11.2026: «Шоу должно продолжаться»
 
-**Задача:** [#1291](https://github.com/svobodaXXI/BybitScanner/issues/1291). MONOLITH владеет релизом, VPS Manager и защищённым lifecycle/recovery; торговая логика и Admission — SCANNER_ROBOT, геометрия — GEOMETRY, интерфейс — TELEGRAM_UI, анализ — ANALYSIS. Чужие задачи не перехватывать.
+**Задача:** [#1291](https://github.com/svobodaXXI/BybitScanner/issues/1291). Историческое распределение до 11.12.2026: MONOLITH — релиз, VPS Manager и lifecycle/recovery; SCANNER_ROBOT — торговая логика и Admission. Актуальное распределение — в верхней записи единого направления; GEOMETRY, TELEGRAM_UI, ANALYSIS сохраняют свои области.
 
 **Активный аварийный рейд 08.12 — «Возвращение к жизни».** [Приказ владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7498540618), [критерий окончания](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7498596777): первые фактические автономные защищённые PAPER-входы. [Текущий блокер](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7499306034): 46 APPROVED, 0 входов и 0 entry LIMIT за полный час после установки #1655. [Граница](https://github.com/svobodaXXI/BybitScanner/pull/1638#issuecomment-7499191639): #1638/#1645 требуют производственной интеграции у владельцев входного контура; MONOLITH — точный релиз и postcheck. Не повторять STOP/START или срезы без новой необходимости. #1656 merged, ожидает необходимого пакетного релиза. XP нет.
 
