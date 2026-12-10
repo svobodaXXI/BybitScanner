@@ -95,23 +95,39 @@ class FindMetaScalpTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
+    def test_busy_launcher_mutex_exits_before_probing_or_spawning(self):
+        busy = mock.Mock(**{"acquire.return_value": False})
+        with mock.patch.object(lc, "find_metascalp") as find_metascalp, \
+                mock.patch.object(lc, "live_deps") as live_deps:
+            self.assertEqual(lc.main([], guard=busy), lc.EXIT_OK)
+        find_metascalp.assert_not_called()
+        live_deps.assert_not_called()
+        busy.release.assert_not_called()
+
     def test_unknown_metascalp_location_starts_nothing(self):
         d, popen = deps()
         out = io.StringIO()
+        guard = mock.Mock(**{"acquire.return_value": True})
         with mock.patch.object(lc, "live_deps", return_value=d), \
                 mock.patch.object(lc, "find_metascalp", side_effect=lc.MetaScalpNotFound("unknown")), \
                 mock.patch.object(lc.sys, "stdout", out):
-            self.assertEqual(lc.main([]), lc.EXIT_BLOCKED)
+            self.assertEqual(lc.main([], guard=guard), lc.EXIT_BLOCKED)
         self.assertEqual(popen.calls, [])
         self.assertIn("unknown", out.getvalue())
+        guard.release.assert_called_once()
 
     def test_dry_run_entry_point_starts_nothing(self):
         d, popen = deps()
+        guard = mock.Mock(**{"acquire.return_value": True})
         with mock.patch.object(lc, "live_deps", return_value=d), \
                 mock.patch.object(lc, "find_metascalp", return_value=EXE), \
                 mock.patch.object(lc.sys, "stdout", io.StringIO()):
-            self.assertEqual(lc.main(["--dry-run"]), 0)
+            self.assertEqual(lc.main(["--dry-run"], guard=guard), 0)
         self.assertEqual(popen.calls, [])
+        guard.release.assert_called_once()
+
+    def test_launcher_mutex_is_scoped_to_the_current_user_session(self):
+        self.assertTrue(lc.LAUNCHER_MUTEX_NAME.startswith("Local\\"))
 
 
 class ProcessProbeTests(unittest.TestCase):

@@ -7,6 +7,7 @@
 - SwordCounter is started with the windowless interpreter. If it is already running it is
   left alone.
 - Both are detached and never waited for: closing one does not affect the other.
+- Concurrent launcher invocations are refused by a short-lived per-session named mutex.
 - No administrator rights, no shell, no API keys on any command line. MetaScalp receives a
   scrubbed environment without the SwordCounter key variables; SwordCounter inherits the user
   environment where its keys live.
@@ -32,6 +33,7 @@ SECRET_ENV = ("SWORDCOUNTER_BYBIT_API_KEY", "SWORDCOUNTER_BYBIT_API_SECRET")
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 EXIT_OK, EXIT_PARTIAL, EXIT_BLOCKED = 0, 1, 2
+LAUNCHER_MUTEX_NAME = "Local\\SwordCounter.Launcher"
 
 
 class MetaScalpNotFound(RuntimeError):
@@ -142,27 +144,33 @@ def _report(message: str) -> None:
             pass
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, guard: single_instance.SingleInstance | None = None) -> int:
     parser = argparse.ArgumentParser(prog="SwordCounter launcher")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--metascalp-exe")
     args = parser.parse_args(argv)
-    root = Path(__file__).resolve().parents[2]
-    python = windowless_python(Path(sys.executable))
-    messages: list[str] = []
+    guard = guard or single_instance.SingleInstance(LAUNCHER_MUTEX_NAME)
+    if not guard.acquire():
+        return EXIT_OK
     try:
-        exe = find_metascalp(args.metascalp_exe)
-    except MetaScalpNotFound as error:
-        messages.append(f"БЛОКЕР: {error}\n")
-        exe = None
-    if exe is None:
-        # Unknown MetaScalp location: report the blocker and start nothing.
-        code = EXIT_BLOCKED
-    else:
-        code = launch(root, python, exe, live_deps(), dry_run=args.dry_run, out=messages.append)
-    if code or args.dry_run:
-        _report("".join(messages))
-    return code
+        root = Path(__file__).resolve().parents[2]
+        python = windowless_python(Path(sys.executable))
+        messages: list[str] = []
+        try:
+            exe = find_metascalp(args.metascalp_exe)
+        except MetaScalpNotFound as error:
+            messages.append(f"БЛОКЕР: {error}\n")
+            exe = None
+        if exe is None:
+            # Unknown MetaScalp location: report the blocker and start nothing.
+            code = EXIT_BLOCKED
+        else:
+            code = launch(root, python, exe, live_deps(), dry_run=args.dry_run, out=messages.append)
+        if code or args.dry_run:
+            _report("".join(messages))
+        return code
+    finally:
+        guard.release()
 
 
 if __name__ == "__main__":
