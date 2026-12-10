@@ -130,6 +130,20 @@ class _QueuedRuntime(_Runtime):
         return self.queued.pop(0)(self.owner)
 
 
+class _SplitQueuedRuntime(_Runtime):
+    """Protection recovery may overtake an ordinary watchdog fence."""
+
+    def __init__(self, owner: _Owner) -> None:
+        super().__init__(owner)
+        self.ordinary = []
+
+    def enqueue_continuity_fence(self, operation):
+        self.ordinary.append(operation)
+
+    def run_ordinary(self):
+        return self.ordinary.pop(0)(self.owner)
+
+
 class RobotProtectionOverflowRecoveryTests(unittest.TestCase):
     def test_full_ingress_still_persists_continuity_fence_in_owner_order(self):
         owner = _Owner()
@@ -215,6 +229,29 @@ class RobotProtectionOverflowRecoveryTests(unittest.TestCase):
         self.assertEqual(owner.recoveries[0][4], "ingress_overflow")
         self.assertTrue(manager.is_healthy())
         self.assertEqual(len(session.calls), 1)
+
+    def test_recovered_revision_invalidates_queued_watchdog_fence(self):
+        """A protection recovery can overtake ordinary watchdog work.
+
+        The queued fence belongs to the unhealthy revision captured by
+        resync; after that exact revision recovers, executing the stale owner
+        task must not put durable Admission back into REQUIRED.
+        """
+        owner = _Owner()
+        runtime = _SplitQueuedRuntime(owner)
+        manager = RobotProtectionCoverageManager(
+            object(), runtime, recovery_session=_Session(),
+        )
+        manager._covered[SYMBOL] = _Context()
+        manager._unhealthy[SYMBOL] = "ingress_overflow"
+
+        manager.resync()
+
+        self.assertTrue(manager.is_healthy())
+        self.assertEqual(owner.releases, [(SYMBOL, True)])
+        self.assertEqual(len(runtime.ordinary), 1)
+        runtime.run_ordinary()
+        self.assertEqual(owner.fences, [])
 
     def test_disconnect_barrier_preserves_pre_disconnect_event_fifo_order(self):
         owner = _Owner()

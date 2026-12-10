@@ -2430,6 +2430,11 @@ class RobotProtectionCoverageManager:
         # any other admission failure), and only leaves once admission for
         # that symbol succeeds again. Never cleared by silently continuing.
         self._unhealthy: dict[str, str] = {}
+        # A recovery may not overtake the ordered barrier for the continuity
+        # revision it is meant to reconcile. Revisions also prevent an older
+        # recovery callback from clearing a newer disconnect of the same symbol.
+        self._continuity_revision: dict[str, int] = {}
+        self._disconnect_barrier_pending: dict[str, int] = {}
         self._recovery_inflight: set[str] = set()
         # Proven-recovered fences whose release waits for off-owner candle evidence.
         self._release_retry: set[str] = set()
@@ -2586,7 +2591,16 @@ class RobotProtectionCoverageManager:
             durable_symbol, durable_reason = durable_loss
             if durable_symbol in durable:
                 with self._lock:
-                    self._unhealthy.setdefault(durable_symbol, durable_reason)
+                    if durable_symbol not in self._unhealthy:
+                        self._unhealthy[durable_symbol] = durable_reason
+                        self._continuity_revision[durable_symbol] = (
+                            self._continuity_revision.get(durable_symbol, 0) + 1
+                        )
+                    elif durable_symbol not in self._continuity_revision:
+                        # A restarted manager imports durable loss without an
+                        # in-memory generation. Give that existing fence one
+                        # local revision so canonical recovery can own it.
+                        self._continuity_revision[durable_symbol] = 1
         with self._lock:
             wanted = durable | self._armed
             if not shutdown_strict:
@@ -2598,9 +2612,18 @@ class RobotProtectionCoverageManager:
                 for symbol in wanted
             }
             unhealthy = dict(self._unhealthy)
+            unhealthy_revisions = {
+                symbol: self._continuity_revision.setdefault(symbol, 1)
+                for symbol in unhealthy
+            }
         for symbol, reason in unhealthy.items():
             if symbol in wanted:
-                self._enqueue_runtime_fence(symbol, reason)
+                with self._lock:
+                    if symbol in self._disconnect_barrier_pending:
+                        continue
+                self._enqueue_runtime_fence(
+                    symbol, reason, revision=unhealthy_revisions[symbol],
+                )
                 self._recover_unhealthy_symbol(symbol, reason)
         with self._subscription_lock:
             with self._lock:
@@ -2823,9 +2846,15 @@ class RobotProtectionCoverageManager:
         with self._lock:
             if symbol in self._recovery_inflight:
                 return False
+            if (
+                self._unhealthy.get(symbol) != reason
+                or symbol in self._disconnect_barrier_pending
+            ):
+                return False
             context = self._covered.get(symbol)
             if context is None:
                 return False
+            revision = self._continuity_revision.setdefault(symbol, 1)
             self._recovery_inflight.add(symbol)
         try:
             snapshot = self._load_authoritative_recovery_snapshot(symbol, context)
@@ -2846,8 +2875,8 @@ class RobotProtectionCoverageManager:
                     reason=reason,
                 ))
                 if recovered:
-                    self._mark_healthy(symbol)
-                    self._release_continuity_fence(runtime, symbol)
+                    if self._mark_healthy(symbol, revision):
+                        self._release_continuity_fence(runtime, symbol)
                 return recovered
 
             return bool(self._runtime.call(_recover_on_owner))
@@ -2876,6 +2905,9 @@ class RobotProtectionCoverageManager:
                 return
             coverage_role = self._roles.get(symbol, "UNKNOWN")
             continuity_reason = f"websocket_disconnect:{reason or 'UNKNOWN'}"
+            revision = self._continuity_revision.get(symbol, 0) + 1
+            self._continuity_revision[symbol] = revision
+            self._disconnect_barrier_pending[symbol] = revision
             self._unhealthy[symbol] = continuity_reason
         evidence = self._continuity_evidence(
             symbol, source_generation=generation, coverage_role=coverage_role)
@@ -2889,13 +2921,25 @@ class RobotProtectionCoverageManager:
                 symbol=symbol,
                 coverage_role=coverage_role,
             )
+            # Admission to protection FIFO is the ordering boundary. From now
+            # on its barrier runs before any ordinary watchdog recovery, while
+            # a fresh WS snapshot admitted later remains correctly ordered.
+            with self._lock:
+                if self._disconnect_barrier_pending.get(symbol) == revision:
+                    self._disconnect_barrier_pending.pop(symbol, None)
         except ProtectionIngressOverflow:
+            with self._lock:
+                if self._disconnect_barrier_pending.get(symbol) == revision:
+                    self._disconnect_barrier_pending.pop(symbol, None)
             LOGGER.error(
                 "Robot protection disconnect barrier ingress overflow; "
                 "symbol=%s generation=%s reason=%s",
                 symbol, generation, continuity_reason,
             )
         except Exception:
+            with self._lock:
+                if self._disconnect_barrier_pending.get(symbol) == revision:
+                    self._disconnect_barrier_pending.pop(symbol, None)
             LOGGER.exception(
                 "Robot protection disconnect barrier admission failed; "
                 "symbol=%s generation=%s reason=%s",
@@ -2933,7 +2977,11 @@ class RobotProtectionCoverageManager:
         message_type = payload.get("messageType")
         with self._lock:
             continuity_reason = self._unhealthy.get(symbol)
+            continuity_revision = self._continuity_revision.get(symbol, 0)
+            barrier_pending = symbol in self._disconnect_barrier_pending
         if continuity_reason is not None and message_type != "snapshot":
+            return
+        if continuity_reason is not None and barrier_pending:
             return
         def _evaluate_ordered_event(runtime):
             # The immutable event was admitted before any later disconnect
@@ -2949,8 +2997,8 @@ class RobotProtectionCoverageManager:
                         reason=continuity_reason,
                     )
                     if recovered:
-                        self._mark_healthy(symbol)
-                        self._release_continuity_fence(runtime, symbol)
+                        if self._mark_healthy(symbol, continuity_revision):
+                            self._release_continuity_fence(runtime, symbol)
                     return recovered
             return runtime.process_robot_market_event(
                 symbol, book, event_id=book_update_id, received_at_ms=received_at_ms,
@@ -2989,9 +3037,19 @@ class RobotProtectionCoverageManager:
             return
     def _enqueue_runtime_fence(
         self, symbol: str, reason: str, evidence: Mapping[str, object] | None = None,
+        *, revision: int | None = None,
     ) -> None:
         try:
-            fence = lambda runtime: _fence_with_evidence(runtime, symbol, reason, evidence)
+            def fence(runtime):
+                if revision is not None:
+                    with self._lock:
+                        if (
+                            self._continuity_revision.get(symbol) != revision
+                            or self._unhealthy.get(symbol) != reason
+                        ):
+                            return False
+                return _fence_with_evidence(runtime, symbol, reason, evidence)
+
             submit_fence = getattr(self._runtime, "enqueue_continuity_fence", None)
             if submit_fence is not None:
                 submit_fence(fence)
@@ -3009,8 +3067,12 @@ class RobotProtectionCoverageManager:
         self, symbol: str, reason: str, evidence: Mapping[str, object] | None = None,
     ) -> None:
         with self._lock:
+            revision = (
+                self._continuity_revision.get(symbol, 0) + 1
+            )
+            self._continuity_revision[symbol] = revision
             self._unhealthy[symbol] = reason
-        self._enqueue_runtime_fence(symbol, reason, evidence)
+        self._enqueue_runtime_fence(symbol, reason, evidence, revision=revision)
 
     def _continuity_evidence(self, symbol: str, **known: object) -> dict[str, object]:
         """MDC-DIAG-1: bounded facts for the fence about to be queued; never raises.
@@ -3031,9 +3093,15 @@ class RobotProtectionCoverageManager:
         except Exception:
             return {}  # the fail-closed fence that follows must never depend on this
 
-    def _mark_healthy(self, symbol: str) -> None:
+    def _mark_healthy(self, symbol: str, revision: int) -> bool:
         with self._lock:
+            if (
+                self._continuity_revision.get(symbol) != revision
+                or symbol in self._disconnect_barrier_pending
+            ):
+                return False
             self._unhealthy.pop(symbol, None)
+            return True
 
     def _release_continuity_fence(self, runtime, symbol: str) -> None:
         """Owner thread only, after a proven recovery. The runtime releases only
@@ -3126,6 +3194,7 @@ class RobotProtectionCoverageManager:
             covered = dict(self._covered)
             self._covered.clear()
             self._recovery_inflight.clear()
+            self._disconnect_barrier_pending.clear()
         for symbol, context in covered.items():
             context.remove_update_listener(self._LISTENER)
             context.remove_disconnect_listener(self._LISTENER)
