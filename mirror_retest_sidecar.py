@@ -147,6 +147,7 @@ def read_account_facts(
     reader: SQLiteStore, account: TradingAccountId, *, now_ms: int,
     environ: Mapping[str, str] | None = None,
     daily_marks: Callable[[], tuple[Mapping[str, Any], int]] | None = None,
+    owner_active_limits: tuple | None = None,
 ) -> AccountFacts:
     """Daily-loss gate facts and committed worst-case losses; unknown parts stay None (-> WAIT).
 
@@ -156,6 +157,18 @@ def read_account_facts(
     """
 
     from terminal.application.robot_autopilot_shadow import _daily_loss_gate
+
+    # Only the existing serialized entry transaction may reuse its already
+    # read account-wide active LIMITs. The sidecar keeps its original reader.
+    limits_by_symbol = None
+    if owner_active_limits is not None:
+        if not reader.in_robot_admission_transaction():
+            raise ValueError("active LIMIT reuse requires the owner Admission transaction")
+        limits_by_symbol = {}
+        for order in owner_active_limits:
+            if order.trading_account_id != account or order.status not in ("open", "partially_filled"):
+                raise ValueError("invalid active LIMIT reuse")
+            limits_by_symbol.setdefault(order.symbol.value, []).append(order)
 
     # The audit partition depends only on the explicit clock, not on account equity.
     # The authoritative daily-loss gate below still replays the full journal once.
@@ -180,7 +193,8 @@ def read_account_facts(
             direction=trade.direction, quantity=trade.entry_quantity, entry_price=trade.average_entry,
             stop_price=trade.stop_price, fee_rate=PAPER_FEE_RATE))
     for candidate in reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN")):
-        orders = reader.load_active_paper_limits(account, Symbol(candidate.symbol.value))
+        orders = (reader.load_active_paper_limits(account, Symbol(candidate.symbol.value))
+                  if limits_by_symbol is None else limits_by_symbol.get(candidate.symbol.value, ()))
         if orders:
             # Box retains the existing conservative whole-grid bound.
             # Standalone native entry risk uses the same durable proof as

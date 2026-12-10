@@ -317,7 +317,8 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
             matches = [candidate for candidate in candidates if candidate.symbol == order.symbol]
             if len(matches) != 1 or native_pending_entry_loss(store, matches[0], order) is None:
                 return None
-    facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks)
+    facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks,
+                               owner_active_limits=active)
     risk = account_risk_limit(daily_gate=facts.daily_gate,
                               committed_worst_case_usdt=facts.committed_worst_case_usdt)
     return risk.limit_usdt if risk.decision == DECISION_OK else None

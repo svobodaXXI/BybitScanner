@@ -76,6 +76,27 @@ class PortfolioTests(unittest.TestCase):
         _wedge(self.db.candidates, ref, symbol=symbol)
         return self.db.observe(ref, health=lambda: True)
 
+    def test_owner_risk_reuses_exact_active_limits_without_per_symbol_reads(self):
+        from mirror_retest_sidecar import read_account_facts
+
+        self.candidate("risk-candidate", "MANUSDT")
+        self.candidate("other-risk-candidate", "OTHERUSDT")
+        # A non-native working order must remain an unknown commitment.
+        self.limit("risk-order", symbol="MANUSDT")
+        with self.store.robot_admission_transaction():
+            expected = read_account_facts(self.store, ACCOUNT, now_ms=2000)
+            active = self.store.load_active_paper_limits_for_account(ACCOUNT)
+            self.assertEqual(len(active), 1)
+            with patch.object(self.store, "load_active_paper_limits",
+                              side_effect=AssertionError("duplicate per-symbol LIMIT read")):
+                actual = read_account_facts(
+                    self.store, ACCOUNT, now_ms=2000, owner_active_limits=active)
+            self.assertEqual(actual, expected)
+            self.assertIn(None, actual.committed_worst_case_usdt)
+        with self.assertRaises(ValueError):
+            read_account_facts(self.store, ACCOUNT, now_ms=2000,
+                               owner_active_limits=active)
+
     def test_open_exposure_guard_serializes_limits_and_preserves_closes(self):
         from terminal.application.execution_engine import ExecutionEngine
         from terminal.domain.models import Quantity, Price, ExecutionId
