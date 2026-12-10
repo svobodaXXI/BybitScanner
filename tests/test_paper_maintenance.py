@@ -3093,6 +3093,127 @@ def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path,
         assert proof_calls == ["RECONCILIATION_REQUIRED"] * 2
 
 
+@pytest.mark.parametrize("fault", [
+    None, "missing_identity", "armed", "overflow_appears", "pressure",
+    "epoch", "flat", "scanner", "backend", "paused", "required",
+])
+def test_monolithic_ready_continuation_without_overflow(monkeypatch, tmp_path, fault):
+    import tools.paper_maintenance as maintenance
+    import tools.runtime_intent as runtime_intent
+    import tools.stop_robot_runtime as shutdown
+    import tools.vps_release_identity as release
+    import tools.vps_paper_auto_start as auto_start
+
+    target, identity = "a" * 40, "d" * 64
+    db = tmp_path / "paper.sqlite3"
+    db.touch()
+    env = {"BYBITSCANNER_PAPER_DB": str(db),
+           "BYBITSCANNER_VPS_PAPER_AUTO_ON_START": "1",
+           "BYBITSCANNER_AUTOPILOT_OWNER_TOKEN": "x" * 40}
+    phase = ("PAUSED" if fault == "paused" else
+             "RECONCILIATION_REQUIRED" if fault == "required" else "READY")
+    reason = ("ROBOT_PROTECTION_COVERAGE_LOST symbol=TESTUSDT reason=websocket_disconnect"
+              if fault == "required" else None)
+    state = ("ROBOT_RUNNING", phase, reason)
+    epoch = (*state, 37, 1000)
+    proof_calls = []
+    steps = []
+    now = [0.0]
+    scanner = ["SCANNER_STOPPED"]
+    autopilot = ["OFF"]
+
+    def flat(*_):
+        proof_calls.append(True)
+        now[0] += 107.048
+        return None if len(proof_calls) >= 2 and fault == "flat" else state
+
+    def read_epoch(*_):
+        return (*state, 38, 1001) if len(proof_calls) >= 2 and fault == "epoch" else epoch
+
+    monkeypatch.setattr(maintenance, "_environment", lambda *_: env)
+    monkeypatch.setattr(maintenance, "_active_required_flat_proof", flat)
+    monkeypatch.setattr(maintenance, "_read_required_recovery_epoch", read_epoch)
+    monkeypatch.setattr(maintenance, "_record_required_reconcile_once",
+                        lambda *_a, **_kw: pytest.fail("no reconcile reservation"))
+    monkeypatch.setattr(shutdown, "RuntimeShutdown",
+                        lambda **_kw: pytest.fail("no freeze or STOP"))
+    monkeypatch.setattr(maintenance, "_paper_full_readiness",
+                        lambda **_kw: "READY: full PAPER proven")
+    monkeypatch.setattr(runtime_intent, "expected_database_identity", lambda *_: identity)
+    monkeypatch.setattr(release, "verify_release", lambda *_: target)
+
+    def get(url, _timeout):
+        if url.endswith("/api/health"):
+            data = dict(ok=True, component="paper_backend", mode="paper",
+                        build_sha=target, database_identity=identity, paper_live_safe=True,
+                        process_instance_id=("changed" if len(proof_calls) >= 2
+                                             and fault == "backend" else "backend-1"))
+        elif url.endswith("/api/scanner/status"):
+            data = dict(ok=True, mode=("SCANNER_RUNNING" if len(proof_calls) >= 2
+                                      and fault == "scanner" else scanner[0]))
+        elif url.endswith("/api/robot/autopilot"):
+            data = dict(ok=True, mode=autopilot[0])
+        else:
+            data = dict(ok=True, healthy=True, unhealthy_symbols={},
+                        coverage_roles={}, covered_symbols=[], armed_symbols=[],
+                        ingress=dict(capacity=64, current_pending=0,
+                                     last_overflow_symbol=None, last_overflow_role=None),
+                        ingress_recent=dict(current_pending=0, recent_samples=0,
+                                            recent_max_queue_latency_ms=0,
+                                            recent_max_processing_ms=0))
+            if fault == "missing_identity":
+                del data["ingress"]["last_overflow_symbol"]
+            if fault == "armed":
+                data["armed_symbols"] = ["TESTUSDT"]
+            if len(proof_calls) >= 2 and fault == "overflow_appears":
+                data["ingress"]["last_overflow_symbol"] = "TESTUSDT"
+            if len(proof_calls) >= 2 and fault == "pressure":
+                data["ingress_recent"]["current_pending"] = 1
+        return SimpleNamespace(status=200, json=lambda: data)
+
+    def post(url, payload, _timeout):
+        assert fault is None
+        assert url.endswith("/api/runtime/intent") and payload == {"intent": "SCANNER"}
+        assert len(proof_calls) == 2
+        steps.append("scanner")
+        scanner[0] = "SCANNER_RUNNING"
+        return SimpleNamespace(status=200, json=lambda: dict(
+            ok=True, intent="SCANNER", final={"scanner": "RUNNING"}))
+
+    def enable(_env):
+        assert fault is None and steps == ["scanner"]
+        steps.append("paper_auto")
+        autopilot[0] = "PAPER_AUTO"
+
+    monkeypatch.setattr(runtime_intent, "http_get", get)
+    monkeypatch.setattr(runtime_intent, "http_post_json", post)
+    monkeypatch.setattr(auto_start, "enable_from_authorized_start", enable)
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    result = maintenance._recover_active_ingress_overflow(
+        target, root=tmp_path, env_file=None, clock=lambda: now[0], sleep=sleep)
+    if fault is None:
+        assert result == "READY: full PAPER proven"
+        assert steps == ["scanner", "paper_auto"]
+    else:
+        expected = {
+            "missing_identity": "overflow_identity_unknown",
+            "armed": "ingress_not_quiet",
+            "overflow_appears": "ingress_not_quiet",
+            "pressure": "ingress_not_quiet",
+            "epoch": "post_freeze_identity_changed",
+            "flat": "post_freeze_identity_changed",
+            "scanner": "ingress_reopened",
+            "backend": "post_freeze_identity_changed",
+            "paused": "overflow_identity_unknown",
+            "required": "recovery_not_proven_ingress_overflow",
+        }
+        assert expected[fault] in result
+        assert steps == []
+
+
 def test_monolithic_overflow_quiet_timeout_blocks_reconcile_and_keeps_backend(
     monkeypatch, tmp_path,
 ):
