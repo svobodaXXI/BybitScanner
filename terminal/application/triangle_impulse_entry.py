@@ -222,7 +222,7 @@ def _commit_boundary_impulse_entry(
                     expected_ready_version=expected_ready_version,
                     get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
                     coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
-                    max_book_age_ms=max_book_age_ms,
+                    max_book_age_ms=max_book_age_ms, rejection=rejection,
                 )
             except PersistenceError as error:
                 if wedge or l_shape or mirror:
