@@ -2956,7 +2956,8 @@ def test_required_protection_ingress_load_gate_rejects_old_queue_pressure():
     assert not _recent_ingress_quiet(health, "MSTUUSDT")
 
 
-def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fault", [None, "epoch", "flat", "pressure", "scanner"])
+def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path, fault):
     import tools.paper_maintenance as maintenance
     import tools.runtime_intent as runtime_intent
     import tools.stop_robot_runtime as shutdown
@@ -2978,11 +2979,30 @@ def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path)
     steps = []
 
     monkeypatch.setattr(maintenance, "_environment", lambda *_: env)
-    monkeypatch.setattr(maintenance, "_active_required_flat_proof",
-                        lambda *_: ("ROBOT_RUNNING", phase[0],
-                                    reason if phase[0] == "RECONCILIATION_REQUIRED" else None))
-    monkeypatch.setattr(maintenance, "_record_required_reconcile_once",
-                        lambda *_a, **_kw: steps.append("intent") or True)
+    now = [0.0]
+    proof_calls = []
+    def flat(*_):
+        # The real VPS measured 107.048s for one complete FLAT proof.
+        now[0] += 107.048
+        proof_calls.append(phase[0])
+        if len(proof_calls) == 2 and fault == "flat":
+            return None
+        return ("ROBOT_RUNNING", phase[0],
+                reason if phase[0] == "RECONCILIATION_REQUIRED" else None)
+
+    epoch = ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED", reason, 37, 1000)
+    def read_epoch(*_):
+        if len(proof_calls) >= 2 and fault == "epoch":
+            return (*epoch[:3], 38, 1001)
+        return epoch
+
+    monkeypatch.setattr(maintenance, "_active_required_flat_proof", flat)
+    monkeypatch.setattr(maintenance, "_read_required_recovery_epoch", read_epoch)
+    def seal(*_a, **kw):
+        assert kw["expected_epoch"] == epoch
+        steps.append("intent")
+        return True
+    monkeypatch.setattr(maintenance, "_record_required_reconcile_once", seal)
     monkeypatch.setattr(maintenance, "_paper_full_readiness",
                         lambda **_kw: "READY: full PAPER proven")
     monkeypatch.setattr(runtime_intent, "expected_database_identity",
@@ -3004,7 +3024,8 @@ def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path)
                         build_sha=target, database_identity=identity, paper_live_safe=True,
                         process_instance_id="backend-proven-1")
         elif url.endswith("/api/scanner/status"):
-            data = dict(ok=True, mode=scanner[0])
+            data = dict(ok=True, mode=("SCANNER_RUNNING"
+                        if len(proof_calls) >= 2 and fault == "scanner" else scanner[0]))
         elif url.endswith("/api/robot/autopilot"):
             data = dict(ok=True, trading_account_id={"value": "paper"}, mode=autopilot[0])
         else:
@@ -3017,12 +3038,16 @@ def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path)
                         ingress_recent=dict(current_pending=0, recent_samples=10,
                                             recent_max_queue_latency_ms=130,
                                             recent_max_processing_ms=1436))
+            if len(proof_calls) >= 2 and fault == "pressure":
+                data["ingress_recent"]["current_pending"] = 1
         return SimpleNamespace(status=200, json=lambda: data)
 
     def post(url, payload, _timeout):
         if url.endswith("/api/robot/reconcile"):
+            assert fault is None
             assert payload == {}
             assert steps == ["freeze", "intent"]
+            assert proof_calls == ["RECONCILIATION_REQUIRED"] * 2
             steps.append("reconcile")
             phase[0] = "PAUSED"
             data = dict(ok=True, success=True, recovery_status="PAUSED")
@@ -3046,11 +3071,26 @@ def test_monolithic_reconcile_intent_once_with_no_restart(monkeypatch, tmp_path)
         autopilot[0] = "PAPER_AUTO"
     monkeypatch.setattr(auto_start, "enable_from_authorized_start", enable)
 
+    def sleep(seconds):
+        now[0] += seconds
+
     result = maintenance._recover_active_ingress_overflow(
-        target, root=tmp_path, env_file=None, sleep=lambda _: None,
+        target, root=tmp_path, env_file=None, clock=lambda: now[0], sleep=sleep,
     )
-    assert result == "READY: full PAPER proven"
-    assert steps == ["freeze", "intent", "reconcile", "robot", "scanner", "paper_auto"]
+    if fault is None:
+        assert result == "READY: full PAPER proven"
+        assert steps == ["freeze", "intent", "reconcile", "robot", "scanner", "paper_auto"]
+        assert proof_calls == ["RECONCILIATION_REQUIRED"] * 2 + ["PAUSED"]
+    else:
+        expected = {
+            "epoch": "post_freeze_identity_changed",
+            "flat": "post_freeze_identity_changed",
+            "pressure": "ingress_not_quiet",
+            "scanner": "ingress_reopened",
+        }
+        assert expected[fault] in result
+        assert steps == ["freeze"]
+        assert proof_calls == ["RECONCILIATION_REQUIRED"] * 2
 
 
 def test_monolithic_overflow_quiet_timeout_blocks_reconcile_and_keeps_backend(
@@ -3071,6 +3111,8 @@ def test_monolithic_overflow_quiet_timeout_blocks_reconcile_and_keeps_backend(
     monkeypatch.setattr(maintenance, "_environment", lambda *_: env)
     monkeypatch.setattr(maintenance, "_active_required_flat_proof",
                         lambda *_: ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED", reason))
+    monkeypatch.setattr(maintenance, "_read_required_recovery_epoch",
+                        lambda *_: ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED", reason, 37, 1000))
     monkeypatch.setattr(runtime_intent, "expected_database_identity",
                         lambda *_a: "d" * 64)
     monkeypatch.setattr(release, "verify_release", lambda *_: "a" * 40)
@@ -3142,6 +3184,10 @@ def test_required_reconcile_receipt_blocks_same_event_replay(tmp_path):
     )
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE robot_runtime_state SET version=38, updated_at_ms=190402711885")
+    assert not _record_required_reconcile_once(
+        target, identity, state, db=db, journal_root=tmp_path, trusted_uid=uid,
+        expected_epoch=(*state, 37, 190402711884),
+    )
     assert _record_required_reconcile_once(
         target, identity, state, db=db, journal_root=tmp_path, trusted_uid=uid,
     )
