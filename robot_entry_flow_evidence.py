@@ -357,6 +357,93 @@ def aggregate_taker_prints(
     )
 
 
+
+@dataclass(frozen=True, slots=True)
+class RelativePrintRate:
+    """Observed execution frequency and notional, not unique participants."""
+    prints_per_second: Decimal
+    notional_per_second: Decimal
+    count_ratio: Decimal | None
+    notional_ratio: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecentPrintActivity:
+    """Local same-symbol comparison; never an entry or completeness certificate."""
+    symbol: str
+    start_ms: int
+    end_ms: int
+    known_at_ms: int
+    window_ms: int
+    total: RelativePrintRate
+    buy: RelativePrintRate
+    sell: RelativePrintRate
+    current_delta_fraction: Decimal | None
+    current_price_change_bps: Decimal | None
+
+
+def measure_recent_print_activity(
+    prints: tuple[TakerPrint, ...], *, symbol: str,
+    start_ms: int, end_ms: int, decision_ms: int,
+) -> RecentPrintActivity | None:
+    """Compare the final quarter with the median of the prior three quarters.
+
+    Caller owns same-generation source and availability proof (e.g. existing
+    exact-overlap native receipt). With a 20s receipt this means 3 x 5s
+    reference windows and one current 5s window. The current window never
+    contributes to the reference. Empty subwindows stay UNKNOWN because
+    observed silence does not certify exchange completeness. A zero
+    directional reference gives no ratio, not infinity or a fabricated
+    epsilon. This is a local reference, not a long-term ticker normal.
+    Different prices at either endpoint millisecond leave price response
+    unknown; timestamp ties never establish exchange execution order.
+    No threshold, trading authority, extra subscriptions or state.
+    """
+    if (type(decision_ms) is not int or type(start_ms) is not int
+            or type(end_ms) is not int or not 0 <= start_ms < end_ms <= decision_ms
+            or (end_ms - start_ms) % 4):
+        raise ValueError("invalid causal activity interval")
+    # Reuse canonical identity, ordering, duplicate and range validation.
+    if aggregate_taker_prints(prints, symbol=symbol,
+                              start_ms=start_ms, end_ms=end_ms) is None:
+        return None
+    width = (end_ms - start_ms) // 4
+    groups: list[list[TakerPrint]] = [[], [], [], []]
+    for trade in prints:
+        groups[(trade.event_ms - start_ms) // width].append(trade)
+    if any(not group for group in groups):
+        return None
+    seconds = Decimal(width) / Decimal(1000)
+
+    def rate(side: str | None) -> RelativePrintRate:
+        counts, notionals = [], []
+        for group in groups:
+            selected = [p for p in group if side is None or p.side == side]
+            counts.append(Decimal(len(selected)))
+            notionals.append(sum((p.notional_usdt for p in selected), ZERO))
+        count_ref = sorted(counts[:3])[1]
+        notional_ref = sorted(notionals[:3])[1]
+        return RelativePrintRate(
+            counts[-1] / seconds, notionals[-1] / seconds,
+            counts[-1] / count_ref if count_ref > ZERO else None,
+            notionals[-1] / notional_ref if notional_ref > ZERO else None,
+        )
+
+    current = aggregate_taker_prints(tuple(groups[-1]), symbol=symbol,
+                                     start_ms=end_ms-width, end_ms=end_ms)
+    assert current is not None
+    latest = groups[-1]
+    open_prices = {p.price for p in latest if p.event_ms == latest[0].event_ms}
+    close_prices = {p.price for p in latest if p.event_ms == latest[-1].event_ms}
+    price_change = (current.price_change_bps
+                    if len(open_prices) == len(close_prices) == 1 else None)
+    return RecentPrintActivity(
+        symbol, start_ms, end_ms, decision_ms, width,
+        rate(None), rate("Buy"), rate("Sell"),
+        current.delta_fraction, price_change,
+    )
+
+
 class CompletedFlowObserver:
     """One bounded causal flow cursor used by Robot and historical SIMULATION.
 
