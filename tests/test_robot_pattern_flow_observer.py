@@ -1977,8 +1977,33 @@ class ObserverTests(unittest.TestCase):
                         runtime.call(verify_no_candle_entry)
                         self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                             account, record.candidate_id)))
-                    committed = runtime.call(commit)
-                    self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                    if ascending:
+                        from robot_entry_limit import freeze_triangle_impulse_intent, RobotEntryLimitError
+
+                        freeze_trace = []
+
+                        def trace_freeze(*args, **kwargs):
+                            try:
+                                result = freeze_triangle_impulse_intent(*args, **kwargs)
+                            except RobotEntryLimitError as exc:
+                                cause = exc
+                                while cause is not None:
+                                    freeze_trace.append(f"{type(cause).__name__}: {cause}")
+                                    cause = cause.__cause__
+                                raise
+                            freeze_trace.append("protected quote frozen")
+                            return result
+
+                        # Observe the actual existing owner call, without another
+                        # clock read, quote, reservation or protection decision.
+                        with patch("robot_entry_limit.freeze_triangle_impulse_intent",
+                                   side_effect=trace_freeze):
+                            committed = runtime.call(commit)
+                        self.assertIsNotNone(
+                            committed, f"native Ascending entry refused; freeze trace={freeze_trace!r}")
+                    else:
+                        committed = runtime.call(commit)
+                        self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                     if ascending:
                         self.assertEqual(committed.signal_snapshot, record.signal_snapshot)
                         self.assertEqual(committed.robot_state["pattern"], "Ascending Triangle")
