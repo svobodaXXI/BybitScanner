@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { ChartPanel } from "./ChartPanel";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
 import type { DrawingObject } from "../chart/drawingModel";
+import { buildOwnerChartDraftV3 } from "../geometryFeedback/ownerSignalDraft";
 
 const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn() }));
 vi.mock("../chart/DrawingOverlay", async (importOriginal) => {
@@ -415,9 +416,11 @@ it("isolates original ray and Fibonacci drawings from new-signal mode and restor
   render(<ChartPanel candles={[]} tickSize={null} editorMode signalIdentity="clean-canvas-test"
     originalPattern="Ikigai Box" referenceDrawings={source} editableSeedDrawings={corrected} />);
   const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0];
+  expect(overlay()?.chronologicalOwnerFibonacci).toBe(false);
   expect(overlay()?.referenceDrawings).toEqual(source);
   expect(overlay()?.drawings).toEqual(corrected);
   fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  expect(overlay()?.chronologicalOwnerFibonacci).toBe(true);
   expect(overlay()?.referenceDrawings).toEqual([]);
   expect(overlay()?.drawings).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "Вернуться к исправлению" }));
@@ -483,6 +486,58 @@ it("pans new-signal crosshair mode and routes the mouse wheel to the correct axi
     expect(viewport.setTime).toHaveBeenCalled();
     expect(viewport.setPrice).toHaveBeenCalled();
   });
+});
+
+it.each([false, true])("draws and serializes canonical owner Box Fibonacci regardless of gesture order (%s)", (reverse) => {
+  const candles = Array.from({ length: 30 }, (_, i) => ({
+    time: new Date(1800000000000 + i * 300000).toISOString(),
+    open: 100, high: 110, low: 90, close: 100,
+  }));
+  const context = {
+    setTransform: vi.fn(), clearRect: vi.fn(), beginPath: vi.fn(),
+    moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fill: vi.fn(),
+    fillRect: vi.fn(), fillText: vi.fn(), arc: vi.fn(), save: vi.fn(),
+    restore: vi.fn(), setLineDash: vi.fn(), rect: vi.fn(), clip: vi.fn(),
+  };
+  const ctx = vi.spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const onCommit = vi.fn();
+  const props = {
+    drawings: [] as DrawingObject[], selectedId: null, tool: "fibonacci" as const, magnet: false, candles,
+    candleAligned: true, chronologicalOwnerFibonacci: true,
+    coordinates: { logicalToX: (n: number) => 20 + n * 10, xToLogical: (n: number) => (n - 20) / 10,
+      priceToY: (n: number) => 200 - n, yToPrice: (n: number) => 200 - n },
+    onCommit, onSelect: vi.fn(), onDrawingGesture: vi.fn(), onDrawingComplete: vi.fn(),
+  };
+  const view = render(<DrawingOverlay {...props} />);
+  try {
+    const canvas = screen.getByLabelText("Drawing layer");
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
+    Object.defineProperty(canvas, "setPointerCapture", { value: vi.fn() });
+    const points = reverse ? [[170, 110], [120, 90]] : [[120, 90], [170, 110]];
+    mousePointer(canvas, "pointerdown", points[0][0], points[0][1]);
+    mousePointer(canvas, "pointerup", points[0][0], points[0][1]);
+    expect(onCommit).not.toHaveBeenCalled();
+    mousePointer(canvas, "pointerdown", points[1][0], points[1][1]);
+    expect(context.fillText).toHaveBeenCalledWith("0  110.0000", expect.any(Number), expect.any(Number));
+    expect(context.fillText).toHaveBeenCalledWith("1  90.0000", expect.any(Number), expect.any(Number));
+    mousePointer(canvas, "pointerup", points[1][0], points[1][1]);
+    expect(onCommit).toHaveBeenCalledOnce();
+    const drawings = onCommit.mock.calls[0][0] as DrawingObject[];
+    expect(drawings[0].anchors).toEqual([{ logical: 10, price: 110 }, { logical: 15, price: 90 }]);
+    const archived = buildOwnerChartDraftV3({
+      symbol: "AZTECUSDT", timeframe: "5m", pattern: "Ikigai Box", formationMovement: "DOWN",
+      drawings, frozenCandles: candles, note: "", idempotencyKey: "owner-fib-gesture-test-001",
+    });
+    expect(archived.proposed_boundaries).toEqual([{
+      id: "first_impulse_fibonacci", type: "fibonacci",
+      anchors: [{ bar_open_time_ms: Date.parse(candles[10].time), price: 110 },
+                { bar_open_time_ms: Date.parse(candles[15].time), price: 90 }],
+    }]);
+  } finally {
+    view.unmount();
+    ctx.mockRestore();
+  }
 });
 
 it("recaptures a displaced future ray anchor without allowing new out-of-window anchors", () => {

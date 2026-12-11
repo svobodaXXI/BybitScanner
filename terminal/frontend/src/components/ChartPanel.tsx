@@ -1522,6 +1522,7 @@ export function ChartPanel({
           magnet={magnet}
           candles={candles}
           candleAligned={editorMode && signalIdentity !== null}
+          chronologicalOwnerFibonacci={editorMode && newSignalMode}
           priceScaleWidth={chartRef.current?.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK}
           coordinates={coordinates}
           priceFormatter={drawingPriceFormatter}
