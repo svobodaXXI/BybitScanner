@@ -6672,10 +6672,11 @@ class SQLiteStore:
         read by the caller inside the same ``read_snapshot``. Reuse those rows;
         read only the remaining candidates which can affect portfolio facts when
         ``auto_decisions=()``: OPEN candidates, durable Robot state/ownership,
-        Box lineage, Box order owners and open Robot trades. The lineage CTE still
-        evaluates every non-plan snapshot, preserving corrupt-JSON fail-closed
-        behavior, and every non-null historical state is retained so ambiguous
-        order ownership cannot disappear.
+        Box lineage, Box order owners and open Robot trades. Retain every named
+        source even if its status is invalid for a Box handoff, and keep the
+        original read set for referenced Box plans (including closed trades).
+        The lineage CTE still evaluates non-plan lineage and every non-null
+        historical state is retained so ambiguous ownership cannot disappear.
         """
         self._assert_owner()
         approved = tuple(approved_candidates)
@@ -6735,7 +6736,8 @@ class SQLiteStore:
                    WHERE trading_account_id=? AND (status < ? OR status > ?)
                      AND status!='APPROVED'
                      AND (status='OPEN' OR robot_state_json IS NOT NULL
-                          OR candidate_id IN (SELECT candidate_id FROM roots))
+                          OR candidate_id IN (SELECT candidate_id FROM roots)
+                          OR candidate_id IN (SELECT candidate_id FROM named_sources))
                    UNION ALL
                    SELECT {columns}, CASE
                        WHEN {lineage} IS NOT NULL
@@ -6745,10 +6747,11 @@ class SQLiteStore:
                    WHERE trading_account_id=? AND status=?
                      AND candidate_id IN (
                        SELECT candidate_id FROM named_sources
-                       UNION SELECT candidate_id FROM roots))
+                       UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
+                       UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
                SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
             (account, account, account, account, plan_only_status, plan_only_status,
-             account, plan_only_status),
+             account, plan_only_status, account, account),
         ).fetchone()[0]
         rows = json.loads(packed)
         result: list[RobotCandidateRecord | RobotCandidatePortfolioView] = [

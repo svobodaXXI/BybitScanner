@@ -292,6 +292,21 @@ def read_native_monitor_selection(
                 if not matching:
                     return ()
                 approved = tuple(current.values())
+                # The legacy collector receives a projected snapshot, empty
+                # outside Box lineage. A malformed linked MIRROR child without
+                # source identity must not gain a canonical parent merely
+                # because the compact path has its full APPROVED snapshot.
+                # Preserve the original reader on this exceptional cohort.
+                if any(record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                       and record.signal_snapshot.get("source_box_candidate_id") is None
+                       and (record.robot_state or {}).get("mirror_parent_candidate_id")
+                       for record in approved):
+                    facts = collect_portfolio_facts(
+                        store, account, auto_decisions=(),
+                        robot_candidates=store.load_robot_candidates_for_portfolio(
+                            account, plan_only_status="BOX_PLAN_ONLY"))
+                    return select_native_monitor_candidates(
+                        matching, facts, near_entry=near_entry)
                 facts = collect_portfolio_facts(
                     store, account, auto_decisions=(),
                     robot_candidates=store.load_native_monitor_portfolio_candidates(

@@ -470,6 +470,66 @@ class PortfolioTests(unittest.TestCase):
             expected_version=state.version, updated_at_ms=1002)
         self.assertEqual(read_native_monitor_selection(self.store.path, (first, changed)), ())
 
+    def test_native_monitor_incomplete_mirror_lineage_retains_legacy_projection(self):
+        from terminal.application.robot_portfolio import (
+            read_native_monitor_selection, select_native_monitor_candidates,
+        )
+
+        symbol = Symbol("LABUSDT")
+        parent, _ = self.store.create_robot_candidate(
+            candidate_id="parent", trading_account_id=ACCOUNT, symbol=symbol,
+            status="APPROVED", signal_snapshot={"pattern": "Falling Wedge"},
+            approved_at_ms=10, updated_at_ms=10)
+        parent = self.store.save_robot_candidate_state(
+            "parent", status="APPROVED", expected_revision=parent.state_revision,
+            updated_at_ms=10, robot_state={"direction": "LONG"})
+        child, _ = self.store.create_robot_candidate(
+            candidate_id="child", trading_account_id=ACCOUNT, symbol=symbol,
+            status="APPROVED", signal_snapshot={"pattern": "IKIGAI_BOX"},
+            approved_at_ms=20, updated_at_ms=20)
+        child = self.store.save_robot_candidate_state(
+            "child", status="APPROVED", expected_revision=child.state_revision,
+            updated_at_ms=20, robot_state={
+                "mirror_parent_candidate_id": parent.candidate_id,
+                "mirror_parent_snapshot_sha256": parent.snapshot_sha256,
+                "mirror_parent_direction": "LONG",
+            })
+        records = (parent, child)
+        with self.store.read_snapshot():
+            full = collect_portfolio_facts(
+                self.store, ACCOUNT, auto_decisions=(),
+                robot_candidates=self.store.load_robot_candidates_for_portfolio(
+                    ACCOUNT, plan_only_status="BOX_PLAN_ONLY"))
+        self.assertTrue(full["available"], full.get("data_error"))
+        self.assertEqual(full["occupied_ro"], 2)
+        expected = select_native_monitor_candidates(records, full)
+        self.assertEqual(expected, ("parent", "child"))
+        self.assertEqual(read_native_monitor_selection(self.store.path, records), expected)
+
+    def test_native_monitor_retains_invalid_status_named_source_for_integrity_check(self):
+        self.candidate("named-source", "LABUSDT")
+        source = self.store.get_robot_candidate("named-source")
+        self.store.save_robot_candidate_state(
+            source.candidate_id, status="INVALIDATED", robot_state={},
+            expected_revision=source.state_revision, updated_at_ms=2)
+        child, _ = self.store.create_robot_candidate(
+            candidate_id="child", trading_account_id=ACCOUNT, symbol=Symbol("LABUSDT"),
+            status="APPROVED",
+            signal_snapshot={"source_box_candidate_id": "named-source"},
+            approved_at_ms=3, updated_at_ms=3)
+        # An invalid-status source is still subject to the old reader's hash
+        # validation even if it cannot be a legitimate Box plan.
+        self.store._connection.execute(
+            "UPDATE robot_candidates SET robot_state_json=NULL, state_revision=0, "
+            "snapshot_sha256=? WHERE candidate_id='named-source'", ("f" * 64,))
+        with self.store.read_snapshot():
+            with self.assertRaises(SchemaError):
+                self.store.load_robot_candidates_for_portfolio(
+                    ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+            with self.assertRaises(SchemaError):
+                self.store.load_native_monitor_portfolio_candidates(
+                    ACCOUNT, approved_candidates=(child,), plan_only_status="BOX_PLAN_ONLY")
+
     def test_native_monitor_compact_snapshot_equals_full_history_and_reuses_approved(self):
         def target(ref, symbol, stamp):
             record, _ = self.store.create_robot_candidate(
