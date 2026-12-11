@@ -1,4 +1,5 @@
 """A3 focused acceptance: disposable SQLite databases, no services/orders submitted."""
+import hashlib
 import json
 from dataclasses import replace
 import sqlite3
@@ -469,6 +470,145 @@ class PortfolioTests(unittest.TestCase):
             expected_version=state.version, updated_at_ms=1002)
         self.assertEqual(read_native_monitor_selection(self.store.path, (first, changed)), ())
 
+    def test_native_monitor_incomplete_mirror_lineage_retains_legacy_projection(self):
+        from terminal.application.robot_portfolio import (
+            read_native_monitor_selection, select_native_monitor_candidates,
+        )
+
+        symbol = Symbol("LABUSDT")
+        parent, _ = self.store.create_robot_candidate(
+            candidate_id="parent", trading_account_id=ACCOUNT, symbol=symbol,
+            status="APPROVED", signal_snapshot={"pattern": "Falling Wedge"},
+            approved_at_ms=10, updated_at_ms=10)
+        parent = self.store.save_robot_candidate_state(
+            "parent", status="APPROVED", expected_revision=parent.state_revision,
+            updated_at_ms=10, robot_state={"direction": "LONG"})
+        child, _ = self.store.create_robot_candidate(
+            candidate_id="child", trading_account_id=ACCOUNT, symbol=symbol,
+            status="APPROVED", signal_snapshot={"pattern": "IKIGAI_BOX"},
+            approved_at_ms=20, updated_at_ms=20)
+        child = self.store.save_robot_candidate_state(
+            "child", status="APPROVED", expected_revision=child.state_revision,
+            updated_at_ms=20, robot_state={
+                "mirror_parent_candidate_id": parent.candidate_id,
+                "mirror_parent_snapshot_sha256": parent.snapshot_sha256,
+                "mirror_parent_direction": "LONG",
+            })
+        records = (parent, child)
+        with self.store.read_snapshot():
+            full = collect_portfolio_facts(
+                self.store, ACCOUNT, auto_decisions=(),
+                robot_candidates=self.store.load_robot_candidates_for_portfolio(
+                    ACCOUNT, plan_only_status="BOX_PLAN_ONLY"))
+        self.assertTrue(full["available"], full.get("data_error"))
+        self.assertEqual(full["occupied_ro"], 2)
+        expected = select_native_monitor_candidates(records, full)
+        self.assertEqual(expected, ("parent", "child"))
+        self.assertEqual(read_native_monitor_selection(self.store.path, records), expected)
+
+    def test_native_monitor_retains_invalid_status_named_source_for_integrity_check(self):
+        self.candidate("named-source", "LABUSDT")
+        source = self.store.get_robot_candidate("named-source")
+        self.store.save_robot_candidate_state(
+            source.candidate_id, status="INVALIDATED", robot_state={},
+            expected_revision=source.state_revision, updated_at_ms=2)
+        child, _ = self.store.create_robot_candidate(
+            candidate_id="child", trading_account_id=ACCOUNT, symbol=Symbol("LABUSDT"),
+            status="APPROVED",
+            signal_snapshot={"source_box_candidate_id": "named-source"},
+            approved_at_ms=3, updated_at_ms=3)
+        # An invalid-status source is still subject to the old reader's hash
+        # validation even if it cannot be a legitimate Box plan.
+        self.store._connection.execute(
+            "UPDATE robot_candidates SET robot_state_json=NULL, state_revision=0, "
+            "snapshot_sha256=? WHERE candidate_id='named-source'", ("f" * 64,))
+        with self.store.read_snapshot():
+            with self.assertRaises(SchemaError):
+                self.store.load_robot_candidates_for_portfolio(
+                    ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+            with self.assertRaises(SchemaError):
+                self.store.load_native_monitor_portfolio_candidates(
+                    ACCOUNT, approved_candidates=(child,), plan_only_status="BOX_PLAN_ONLY")
+
+    def test_native_monitor_compact_snapshot_equals_full_history_and_reuses_approved(self):
+        def target(ref, symbol, stamp):
+            record, _ = self.store.create_robot_candidate(
+                candidate_id=ref, trading_account_id=ACCOUNT, symbol=Symbol(symbol),
+                status="APPROVED", signal_snapshot={
+                    "pattern": "Triangle Compression", "symbol": symbol,
+                }, approved_at_ms=stamp, updated_at_ms=stamp)
+            return self.store.save_robot_candidate_state(
+                ref, status="APPROVED", expected_revision=record.state_revision,
+                updated_at_ms=stamp, robot_state={
+                    "pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                    "entry_capital_stage": {
+                        "stage": TARGETING_CAPITAL_STAGE,
+                        "snapshot_sha256": record.snapshot_sha256,
+                    },
+                })
+
+        approved = (target("target-a", "TARGETAUSDT", 10),
+                    target("target-b", "TARGETBUSDT", 20))
+        history = []
+        for index in range(250):
+            snapshot = json.dumps(
+                {"id": f"closed-{index}"}, ensure_ascii=False,
+                sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+            history.append((
+                f"closed-{index}", ACCOUNT.value, f"OLD{index}USDT", "CLOSED",
+                snapshot, hashlib.sha256(snapshot.encode("utf-8")).hexdigest(),
+                (json.dumps({"execution": {"limit_order_id": "historical-order"}})
+                 if index == 0 else None),
+                1 if index == 0 else 0, 1, 1,
+            ))
+        self.store._connection.executemany(
+            "INSERT INTO robot_candidates VALUES (?,?,?,?,?,?,?,?,?,?)", history)
+
+        with self.store.read_snapshot():
+            full_candidates = self.store.load_robot_candidates_for_portfolio(
+                ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+            compact_candidates = self.store.load_native_monitor_portfolio_candidates(
+                ACCOUNT, approved_candidates=approved,
+                plan_only_status="BOX_PLAN_ONLY")
+            full = collect_portfolio_facts(
+                self.store, ACCOUNT, robot_candidates=full_candidates,
+                auto_decisions=())
+            with patch.object(
+                    self.store, "get_robot_candidate",
+                    side_effect=AssertionError("same-snapshot APPROVED row was reread")):
+                compact = collect_portfolio_facts(
+                    self.store, ACCOUNT, robot_candidates=compact_candidates,
+                    auto_decisions=(), _verified_robot_candidates=approved)
+        self.assertEqual(compact, full)
+        self.assertTrue(compact["available"], compact.get("data_error"))
+        self.assertEqual(len(full_candidates), 252)
+        self.assertEqual(
+            {candidate.candidate_id for candidate in compact_candidates},
+            {"closed-0", "target-a", "target-b"},
+        )
+        self.assertIs(
+            next(candidate for candidate in compact_candidates
+                 if candidate.candidate_id == "target-a"),
+            approved[0],
+        )
+
+        stale = replace(approved[0], state_revision=approved[0].state_revision + 1)
+        refused = collect_portfolio_facts(
+            self.store, ACCOUNT, robot_candidates=compact_candidates,
+            auto_decisions=(), _verified_robot_candidates=(stale, approved[1]))
+        self.assertFalse(refused["available"])
+        self.assertEqual(refused["data_error"], "verified candidate snapshot is inconsistent")
+
+        self.store._connection.execute("DROP INDEX robot_candidates_emergency_quarantine_v3")
+        self.store._connection.execute(
+            "UPDATE robot_candidates SET robot_state_json='bad json', state_revision=1 "
+            "WHERE candidate_id='closed-1'")
+        with self.assertRaises(SchemaError):
+            self.store.load_native_monitor_portfolio_candidates(
+                ACCOUNT, approved_candidates=approved,
+                plan_only_status="BOX_PLAN_ONLY")
+
     def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
         from types import SimpleNamespace
         from terminal.application.robot_portfolio import stage_native_box_targeting
@@ -567,6 +707,23 @@ class PortfolioTests(unittest.TestCase):
                 self.assertEqual(by_id["other-2"].signal_snapshot,
                                  {"i": 2, "source_box_candidate_id": "missing-source"})
                 self.assertEqual(by_id["other-3"].signal_snapshot, {})
+                approved_records = store.load_robot_candidates_by_status(
+                    ACCOUNT, ("APPROVED",))
+                native_candidates = store.load_native_monitor_portfolio_candidates(
+                    ACCOUNT, approved_candidates=approved_records,
+                    plan_only_status="BOX_PLAN_ONLY")
+                native_by_id = {candidate.candidate_id: candidate
+                                for candidate in native_candidates}
+                self.assertEqual(native_by_id[saved.candidate_id].signal_snapshot,
+                                 saved.signal_snapshot)
+                self.assertEqual(native_by_id[record.candidate_id], record)
+                self.assertEqual(
+                    collect_portfolio_facts(
+                        store, ACCOUNT, robot_candidates=native_candidates,
+                        auto_decisions=(), _verified_robot_candidates=approved_records),
+                    collect_portfolio_facts(
+                        store, ACCOUNT, robot_candidates=views, auto_decisions=()),
+                )
                 self.assertEqual(collect_portfolio_facts(store, ACCOUNT, auto_decisions=())["occupied_ro"], 19)
                 monitor = runtime._robot_breakout_monitor
                 self.assertTrue(monitor._advance_box_entry_ready(record))

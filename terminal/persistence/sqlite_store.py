@@ -6662,6 +6662,111 @@ class SQLiteStore:
         rows.sort(key=lambda row: (row[7] is not None, row[7] or 0, row[0]))
         return tuple(_robot_candidate_view_from_packed(row, trading_account_id) for row in rows)
 
+    def load_native_monitor_portfolio_candidates(
+        self, trading_account_id: TradingAccountId, *,
+        approved_candidates: Iterable[RobotCandidateRecord], plan_only_status: str,
+    ) -> tuple[RobotCandidateRecord | RobotCandidatePortfolioView, ...]:
+        """Exact candidate closure for the native monitor's empty-audit snapshot.
+
+        ``approved_candidates`` must be the complete full-record APPROVED cohort
+        read by the caller inside the same ``read_snapshot``. Reuse those rows;
+        read only the remaining candidates which can affect portfolio facts when
+        ``auto_decisions=()``: OPEN candidates, durable Robot state/ownership,
+        Box lineage, Box order owners and open Robot trades. Retain every named
+        source even if its status is invalid for a Box handoff, and keep the
+        original read set for referenced Box plans (including closed trades).
+        The lineage CTE still evaluates non-plan lineage and every non-null
+        historical state is retained so ambiguous ownership cannot disappear.
+        """
+        self._assert_owner()
+        approved = tuple(approved_candidates)
+        approved_by_id = {candidate.candidate_id: candidate for candidate in approved}
+        if (len(approved_by_id) != len(approved)
+                or any(candidate.trading_account_id != trading_account_id
+                       or candidate.status != "APPROVED" for candidate in approved)):
+            raise ValueError("invalid same-snapshot APPROVED candidate cohort")
+        if plan_only_status != "BOX_PLAN_ONLY":
+            raise ValueError("native monitor candidate closure requires BOX_PLAN_ONLY")
+
+        account = trading_account_id.value
+        materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
+        columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "robot_state_json, state_revision, approved_at_ms, updated_at_ms"
+        )
+        lineage = self._PORTFOLIO_LINEAGE_EXPRESSION
+        linked_index = "robot_candidates_portfolio_linked"
+        linked_source = "robot_candidates"
+        if self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (linked_index,),
+        ).fetchone() is not None:
+            linked_source += f" INDEXED BY {linked_index}"
+        packed_columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "CASE WHEN robot_state_json IS NULL THEN NULL "
+            "WHEN json_valid(robot_state_json) THEN CASE "
+            "WHEN json_type(robot_state_json)='object' THEN json(robot_state_json) "
+            "ELSE robot_state_json END ELSE robot_state_json END, "
+            "state_revision, approved_at_ms, updated_at_ms, "
+            "CASE WHEN snapshot IS NULL THEN NULL WHEN json_valid(snapshot) "
+            "THEN CASE WHEN json_type(snapshot)='object' THEN json(snapshot) "
+            "ELSE snapshot END ELSE snapshot END"
+        )
+        packed = self._connection.execute(
+            f"""WITH linked AS {materialized}(
+                   SELECT candidate_id, {lineage} AS source_id
+                   FROM {linked_source} WHERE trading_account_id=?
+                     AND {self._PORTFOLIO_LINEAGE_INDEX_PREDICATE}
+                     AND {lineage} IS NOT NULL),
+               named_sources(candidate_id) AS {materialized}(
+                   SELECT DISTINCT source_id FROM linked),
+               roots(candidate_id) AS {materialized}(
+                   SELECT candidate_id FROM linked
+                   UNION SELECT candidate_id FROM box_order_ownership
+                         WHERE trading_account_id=?
+                   UNION SELECT candidate_id FROM robot_trades
+                         WHERE trading_account_id=? AND exit_time_ms IS NULL),
+               reachable AS (
+                   SELECT {columns}, CASE
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END AS snapshot
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+                     AND status!='APPROVED'
+                     AND (status='OPEN' OR robot_state_json IS NOT NULL
+                          OR candidate_id IN (SELECT candidate_id FROM roots)
+                          OR candidate_id IN (SELECT candidate_id FROM named_sources))
+                   UNION ALL
+                   SELECT {columns}, CASE
+                       WHEN {lineage} IS NOT NULL
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND status=?
+                     AND candidate_id IN (
+                       SELECT candidate_id FROM named_sources
+                       UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
+                       UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
+               SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
+            (account, account, account, account, plan_only_status, plan_only_status,
+             account, plan_only_status, account, account),
+        ).fetchone()[0]
+        rows = json.loads(packed)
+        result: list[RobotCandidateRecord | RobotCandidatePortfolioView] = [
+            _robot_candidate_view_from_packed(row, trading_account_id) for row in rows
+        ]
+        if any(candidate.candidate_id in approved_by_id for candidate in result):
+            raise PersistenceError("native monitor candidate closure duplicated APPROVED rows")
+        result.extend(approved)
+        result.sort(key=lambda candidate: (
+            candidate.approved_at_ms is not None,
+            candidate.approved_at_ms or 0,
+            candidate.candidate_id,
+        ))
+        return tuple(result)
+
     def load_robot_candidates(self, trading_account_id: TradingAccountId) -> tuple[RobotCandidateRecord, ...]:
         self._assert_owner()
         rows = self._connection.execute(
