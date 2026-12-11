@@ -76,6 +76,41 @@ class PortfolioTests(unittest.TestCase):
         _wedge(self.db.candidates, ref, symbol=symbol)
         return self.db.observe(ref, health=lambda: True)
 
+    def test_portfolio_link_index_preserves_legacy_reader_and_malformed_boundary(self):
+        self.candidate("plain", "MANUSDT")
+        self.candidate("corrupt", "MANUSDT")
+        conn = self.store._connection
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        # Simulate an existing, unreachable historical Box plan with invalid JSON.
+        # It never belonged to the portfolio read set.
+        conn.execute(
+            """INSERT INTO robot_candidates (
+                candidate_id, trading_account_id, symbol, status,
+                signal_snapshot_json, snapshot_sha256, robot_state_json,
+                state_revision, approved_at_ms, updated_at_ms
+            ) VALUES ('unused-plan', ?, 'MANUSDT', 'BOX_PLAN_ONLY',
+                      'bad json', ?, NULL, 0, NULL, 1)""",
+            (ACCOUNT.value, "f" * 64),
+        )
+        def read():
+            return self.store.load_robot_candidates_for_portfolio(
+                ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+
+        expected = read()  # existing read-only stores need no new index
+        self.assertEqual({view.candidate_id for view in expected}, {"plain", "corrupt"})
+        SQLiteStore._ensure_robot_candidate_read_indexes(conn)
+        self.assertEqual(read(), expected)
+        # Corrupt non-plan data must still fail closed, not disappear from
+        # the indexed lineage lookup or prevent the index from being created.
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        conn.execute("UPDATE robot_candidates SET signal_snapshot_json='bad json' "
+                     "WHERE candidate_id='corrupt'")
+        with self.assertRaises(sqlite3.OperationalError):
+            read()
+        SQLiteStore._ensure_robot_candidate_read_indexes(conn)
+        with self.assertRaises(sqlite3.OperationalError):
+            read()
+
     def test_owner_risk_batches_active_limits_without_per_symbol_reads(self):
         from mirror_retest_sidecar import read_account_facts
 
