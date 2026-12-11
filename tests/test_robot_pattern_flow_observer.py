@@ -1659,15 +1659,16 @@ class ObserverTests(unittest.TestCase):
         if ascending:
             geometry.update(
                 geometry_family="ascending_triangle",
-                upper_line={"slope": 0.0, "intercept": 101.0},
+                upper_line={"slope": 0.0, "intercept": 101.0, "anchor_index": 92},
                 apex={"index": 103, "price": 101.0, "valid_intersection": True},
             )
             geometry["pair_metrics"]["anchor_sequence"] = {
                 "family": "ascending_triangle", "valid": True,
                 "first_wave_single": True, "resistance": 101.0,
                 "first_wave_height": 10.0,
-                "first_wave_anchors": [{"index": 90, "price": 91.0},
-                                       {"index": 92, "price": 101.0}],
+                "primary_anchor": 90, "secondary_anchor": 92,
+                "first_wave_anchors": [{"index": 90, "price": 91.0, "type": "low"},
+                                       {"index": 92, "price": 101.0, "type": "high"}],
             }
         source_ms = offset + 1_500_000
         snapshot = {
@@ -1974,6 +1975,18 @@ class ObserverTests(unittest.TestCase):
                         receipt, = observer.get_triangle_recent(record)
                         self.assertEqual(receipt.pattern, "Ascending Triangle")
                         self.assertEqual(receipt.absorption.direction, "LONG")
+                        from robot_protection import (
+                            RobotProtectionError, triangle_frozen_reference_target,
+                            triangle_latest_opposite_extreme,
+                        )
+                        self.assertEqual(triangle_frozen_reference_target(record.signal_snapshot, "LONG"),
+                                         (Decimal("101"), Decimal("111")))
+                        with self.assertRaises(RobotProtectionError):
+                            triangle_latest_opposite_extreme(record.signal_snapshot, "SHORT")
+                        invalid = deepcopy(record.signal_snapshot)
+                        del invalid["geometry"]["pair_metrics"]["anchor_sequence"]["first_wave_anchors"]
+                        with self.assertRaises(RobotProtectionError):
+                            triangle_frozen_reference_target(invalid, "LONG")
                         runtime.call(verify_no_candle_entry)
                         self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                             account, record.candidate_id)))
@@ -2065,6 +2078,10 @@ class ObserverTests(unittest.TestCase):
                     trade.take_price, instrument.tick_size, OrderSide.SELL))
                 self.assertLess(protection.stop_loss, trade.average_entry)
                 self.assertGreater(protection.take_profit, trade.average_entry)
+                if ascending:
+                    frozen_intent = committed.robot_state["execution"][intent_key]
+                    self.assertEqual(Decimal(frozen_intent["take_price"]), Decimal("110"))
+                    self.assertEqual(trade.take_price, Decimal(frozen_intent["take_price"]))
                 if mirror:
                     self.assertEqual(trade.stop_price, Decimal("100.6") - instrument.tick_size)
                     self.assertEqual(trade.take_price, Decimal(snapshot["mirror_entry"]["target"]))
