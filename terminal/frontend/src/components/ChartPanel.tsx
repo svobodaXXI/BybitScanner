@@ -1273,10 +1273,7 @@ export function ChartPanel({
                     setProposalPattern(pattern);
                     setProposalWedgeSubtype("");
                     setProposalStatus("");
-                    proposalHistoryRef.current = new DrawingHistory([]);
-                    historyRef.current = proposalHistoryRef.current;
-                    setDrawings([]);
-                    setTool("crosshair");
+                    // Classification changes must not destroy the owner’s drawing draft.
                   }}>
                   <option value="" disabled>Выберите паттерн</option>
                   <option value="Wedge">Клин</option>
