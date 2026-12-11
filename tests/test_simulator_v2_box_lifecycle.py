@@ -11,7 +11,8 @@ from geometry.ikigai_box import IkigaiBoxFormation
 from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
-from research.simulator_v2.box_backtest import run_verified_box_chunks
+from research.simulator_v2.box_backtest import _campaign_reports, run_verified_box_chunks
+from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
 from research.simulator_v2.history import HistoryChunk
@@ -55,6 +56,54 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_campaign_accounting_uses_native_account_deltas(self):
+        account = VirtualAccount(
+            simulation_run_id="box_accounting", symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+
+        def mark(t, price):
+            return account.snapshot(as_of_ms=t, mark_price=D(price))
+
+        def fill(t, side, price, fee):
+            account.append(VirtualFill(
+                simulation_run_id="box_accounting", symbol="BTCUSDT",
+                fill_id=f"fill_{t}", virtual_time_ms=t, side=side,
+                quantity=D("1"), price=D(price), fee=D(fee),
+            ))
+
+        first = mark(0, "100")
+        fill(1, "BUY", "100", ".06")
+        fill(2, "SELL", "90", ".054")
+        second = mark(3, "100")
+        fill(4, "SELL", "100", ".06")
+        fill(5, "BUY", "90", ".054")
+        empty = mark(6, "100")
+        last = mark(7, "100")
+        fill(8, "BUY", "100", ".06")
+        final = mark(9, "102")
+        rows = _campaign_reports(
+            [("first", first), ("second", second),
+             ("empty", empty), ("last", last)], final,
+        )
+        self.assertEqual([r["source_candidate_id"] for r in rows],
+                         ["first", "second", "empty", "last"])
+        self.assertEqual([r["position_status"] for r in rows],
+                         ["FLAT", "FLAT", "NO_EXECUTIONS", "OPEN_AT_END"])
+        self.assertEqual([r["virtual_fills"] for r in rows], [2, 2, 0, 1])
+        self.assertEqual([D(r["total_net_pnl"]) for r in rows],
+                         [D("-10.114"), D("9.886"), D("0"), D("1.94")])
+        self.assertEqual(sum(D(r["fees"]) for r in rows), final.fees)
+        self.assertEqual(sum(D(r["realized_net_pnl"]) for r in rows),
+                         final.realized_net_pnl)
+        self.assertEqual(sum(D(r["total_net_pnl"]) for r in rows),
+                         final.total_net_pnl)
+        self.assertEqual(sum(r["virtual_fills"] for r in rows), final.applied_fills)
+        with self.assertRaises(ValueError):
+            _campaign_reports([("bad", second)], final)
+        with self.assertRaises(ValueError):
+            _campaign_reports([], final)
+
     def test_simulation_box_account_requires_explicit_private_store_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteStore.open(Path(directory) / "ordinary.sqlite3")
@@ -378,11 +427,17 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         self.assertEqual(result.stop_exits, 0)
         self.assertEqual(result.report.virtual_fills, 8)
         self.assertEqual(result.report.final_position_quantity, D("0"))
+        campaign, = result.to_payload()["campaign_reports"]
+        self.assertEqual(campaign["virtual_fills"], 8)
+        self.assertEqual(campaign["position_status"], "FLAT")
+        self.assertEqual(D(campaign["total_net_pnl"]), result.report.total_net_pnl)
+        self.assertEqual(D(campaign["fees"]), result.report.total_fees)
         replay = result.replay_document
         self.assertEqual(replay["market_data_source"],
                          "BYBIT_OFFICIAL_PUBLIC_TRADES_DERIVED_5M")
         geometry, = [item for item in replay["events"] if item["kind"] == "BOX_ACCEPTED"]
         self.assertEqual(geometry["time_ms"], 32 * 60_000)
+        self.assertEqual(geometry["trade_id"].split(":")[-1], campaign["source_candidate_id"])
         self.assertEqual(geometry["box_geometry"], {
             "formation_id": "1m:LONG:60000:120000",
             "timeframe": "1m", "a_time_ms": 60000, "b_time_ms": 120000,
