@@ -4,13 +4,19 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 **Указатели восстановления — 01.12.2026:** [решение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304849307) — IMPULSE_RESEARCH единолично ведёт рейд «Охота за импульсом» #1386, [#1253](https://github.com/svobodaXXI/BybitScanner/issues/1253), [#1254](https://github.com/svobodaXXI/BybitScanner/issues/1254), [миграцию входов всех паттернов](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305462814), включая интеграцию и PAPER-приёмку. SCANNER_ROBOT — общие контракты, бюджет кампании и X2 клина (#1509); Triangle G4 полностью передан IMPULSE_RESEARCH ([решение](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7319976166), [подтверждение](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7320432433)): единственный рабочий PR #1539, #1499 — донор, без параллельной разработки; ROBOT_EXIT — выходы/защита.  Актуальные условия и блокеры — owning records и #1077; не возобновлять исторические задачи. MONOLITH — согласованные пакетные релизы; PAPER only, LIVE запрещён.
 
-**Счёт:** 385 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-MACHINE-TIME-LYTE-20261210 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 360 XP.
+**Счёт:** 410 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-BOX-SEPARATE-CAMPAIGNS-20261211 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 385 XP.
 
 ---
 
 ## ✅ Принятый этап ANALYSIS — 10.12.2026: «Хроника Робота»
 
-[Приёмка владельца #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571481719): штатное обновление и повторное открытие с ярлыка v86b785d3, локальная закрытая LYTEUSDT `te_77d5e1e3547113ffaa211333` (3 входа, 1 выход, net −1.3189 USDT), замороженный план в журнале от первого входа и перемотка до 0/0 исполнений с сокрытием будущих событий. #1673/#1677 приняты в данном scope; +25 XP по записи REWARD-MACHINE-TIME-LYTE-20261210. Исходное Admission и полная цепочка после STOP неизвестны. #1575 опубликован, фактическая приёмка последовательных виртуальных кампаний Box остаётся отдельной; не считать весь #796 завершённым. P0 восстановления торговли сохраняет приоритет; без VPS/runtime/LIVE изменений.
+[Приёмка владельца #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571481719): штатное обновление и повторное открытие с ярлыка v86b785d3, локальная закрытая LYTEUSDT `te_77d5e1e3547113ffaa211333` (3 входа, 1 выход, net −1.3189 USDT), замороженный план в журнале от первого входа и перемотка до 0/0 исполнений с сокрытием будущих событий. #1673/#1677 приняты в данном scope; +25 XP по записи REWARD-MACHINE-TIME-LYTE-20261210. Исходное Admission и полная цепочка после STOP неизвестны. #1575 принят отдельным этапом 11.12.2026 (см. ниже); не считать весь #796 завершённым. P0 восстановления торговли сохраняет приоритет; без VPS/runtime/LIVE изменений.
+
+---
+
+## ✅ Принятый этап ANALYSIS — 11.12.2026: «Раздельные кампании BOX»
+
+[Приёмка владельца #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605590751), [прямое воспроизведение](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605552963) и [перемотка](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605579046): v86b785d3, XRPUSDT 11.09.2026 UTC, третья кампания 14:35 (175/10/2, B=1.3707), вторая 13:55 (167/5/1, B=1.3658), будущие исполнения скрыты. #1575 принят, +25 XP. #1698/#1700 merged и [исторический прогон](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7589336913) завершён отдельным процессом (3 кампании, 16 виртуальных исполнений, 0 остаток); следующий зависимый шаг — согласованный с MONOLITH desktop-релиз исправлений после отдельного разрешения, проверка запуска и ярлыка. OHLC SIMULATION, не доказательство PAPER/реальных fills или прибыльности. #796 целиком открыт; без VPS/runtime/LIVE изменений.
 
 ---
 

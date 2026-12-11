@@ -233,3 +233,17 @@ test count and documentation do not earn XP by themselves.
 - Achievement changes: none
 - Loot: verified local update/reopen and causal replay of a closed real PAPER episode with frozen plan provenance, exact fills and future-event masking.
 - Note: one bounded accepted stage; original Admission and post-STOP history remain unknown; #1575 sequential virtual Box replay is not accepted. No reward for CI, commits, publication or repeated checks; no VPS or trading change.
+
+### REWARD-BOX-SEPARATE-CAMPAIGNS-20261211
+
+- Date: 2026-12-11
+- Type: quest stage
+- Outcome: «Раздельные кампании BOX» — owner accepted visual replay of separate virtual Box campaigns and correct restoration of frozen geometry during rewind on Windows v86b785d3.
+- Evidence: [owner acceptance #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605590751), [forward](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605552963), [rewind](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605579046), [historical run](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7589336913); #1575.
+- XP before: 385
+- XP delta: +25
+- XP after: 410
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: verified historical three-campaign replay with independent immutable Fibonacci geometry and causal masking of future executions.
+- Note: accepted visual import/rewind only; #1698/#1700 adapter fixes verified in separate historical process, not yet published in desktop package. Shortcut persistence, real PAPER execution, original Admission/post-STOP history and full #796 remain unproven. No duplicate reward for fixes, tests or release; no VPS or trading changes.
