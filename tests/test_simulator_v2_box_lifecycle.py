@@ -427,6 +427,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         self.assertEqual(result.stop_exits, 0)
         self.assertEqual(result.report.virtual_fills, 8)
         self.assertEqual(result.report.final_position_quantity, D("0"))
+        self.assertEqual(result.to_payload()["requested_minutes"], 40)
         campaign, = result.to_payload()["campaign_reports"]
         self.assertEqual(campaign["virtual_fills"], 8)
         self.assertEqual(campaign["position_status"], "FLAT")

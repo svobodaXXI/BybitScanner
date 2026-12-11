@@ -210,12 +210,15 @@ export function validateInclusiveWindow(start: string, endInclusive: string): {
 }
 
 
-/** Only these two original Wedge Scanner/Robot detectors exist in local mode. */
+/** Existing native families; BOX owns one isolated symbol/account run.
+ * Never silently drop another checked strategy from the owner's selection.
+ */
 export const RUNNABLE_WEDGE_IDS = ["WEDGE_RISING", "WEDGE_FALLING"] as const;
 export function runnableWedgeSelection(selection: RunSelection): boolean {
-  return selection.selected.length > 0 && selection.selected.every(
-    id => RUNNABLE_WEDGE_IDS.some(wedge => wedge === id),
-  );
+  return (selection.selected.length === 1 && selection.selected[0] === "IKIGAI_BOX") ||
+    (selection.selected.length > 0 && selection.selected.every(
+      id => RUNNABLE_WEDGE_IDS.some(wedge => wedge === id),
+    ));
 }
 export function makeWedgeRunRequest(
   selection: RunSelection, symbol: string, start: string,
@@ -225,7 +228,7 @@ export function makeWedgeRunRequest(
   selected_strategies: StrategyId[]; initial_balance: string;
 } {
   if (!runnableWedgeSelection(selection)) {
-    throw new Error("Пока доступны только восходящий и нисходящий клинья");
+    throw new Error("Доступны только клинья или отдельно Коробка Икигай");
   }
   const { minutes } = validateInclusiveWindow(start, endInclusive);
   if (minutes > 90 * 1440) throw new Error("Максимальный прогон — 90 дней");
@@ -248,6 +251,7 @@ export type LocalWedgeStatus = {
   python_dependencies_available: boolean;
   archive_files_present: boolean;
   wedge_risk_profile_present: boolean;
+  supported_strategies?: readonly string[];
   archive_hint?: {
     symbol: string; start_utc: string; end_utc_inclusive: string;
   };
@@ -259,6 +263,10 @@ export function parseWedgeStatus(raw: unknown): LocalWedgeStatus {
       ["can_attempt", "wedge_engine_available", "python_dependencies_available",
        "archive_files_present", "wedge_risk_profile_present"].some(k => typeof x[k] !== "boolean")) {
     throw new Error("Неверный ответ локального SIMULATION");
+  }
+  if (x.supported_strategies !== undefined && (!Array.isArray(x.supported_strategies) ||
+      x.supported_strategies.some(id => typeof id !== "string"))) {
+    throw new Error("Недостоверный список локальных стратегий");
   }
   if (x.archive_hint !== undefined) {
     const hint = x.archive_hint;
@@ -274,33 +282,103 @@ export function parseWedgeStatus(raw: unknown): LocalWedgeStatus {
   return x as LocalWedgeStatus;
 }
 
+export type LocalBoxCampaign = {
+  source_candidate_id: string; admitted_at_ms: number; accounted_through_ms: number;
+  virtual_fills: number; position_status: "NO_EXECUTIONS" | "FLAT" | "OPEN_AT_END";
+  final_position_quantity: string; fees: string; realized_net_pnl: string;
+  unrealized_pnl: string; total_net_pnl: string;
+};
 export type LocalWedgeResult = {
-  namespace: "SIMULATION"; symbol: string; scenario_type: string;
-  requested_minutes: number; scanner_wedge_observations: number;
-  robot_retests_in_period: number; submitted_protected_limits: number;
-  virtual_fills: number; stop_exits: number; take_exits: number;
+  namespace: "SIMULATION"; symbol: string; source_id: string;
+  risk_terms_status: "EXPLICIT_RESEARCH_ASSUMPTIONS_NOT_EXCHANGE_VERIFIED";
+  requested_minutes: number; virtual_fills: number; stop_exits: number; take_exits: number;
   realized_net_pnl: string; unrealized_pnl: string; total_net_pnl: string;
   total_fees: string; return_percent: string; max_drawdown_percent: string;
-  risk_terms_status: string; source_id: string;
-};
+} & ({
+  scenario_type: "ORIGINAL_WEDGE_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION";
+  scanner_wedge_observations: number; robot_retests_in_period: number;
+  submitted_protected_limits: number;
+} | {
+  scenario_type: "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION";
+  scanner_box_observations: number; admitted_box_candidates: number;
+  box_entry_fills: number; requested_start_ms: number; requested_end_inclusive_ms: number;
+  campaign_reports: LocalBoxCampaign[];
+});
+
+function boxCampaignRows(x: Record<string, unknown>): void {
+  if (!Number.isSafeInteger(x.requested_start_ms) ||
+      !Number.isSafeInteger(x.requested_end_inclusive_ms) ||
+      (x.requested_start_ms as number) < 0 ||
+      (x.requested_end_inclusive_ms as number) < (x.requested_start_ms as number) ||
+      (x.requested_end_inclusive_ms as number) - (x.requested_start_ms as number) !==
+        ((x.requested_minutes as number) - 1) * 60_000 ||
+      !Array.isArray(x.campaign_reports) ||
+      x.campaign_reports.length !== x.admitted_box_candidates ||
+      (x.admitted_box_candidates as number) > (x.scanner_box_observations as number) ||
+      (x.box_entry_fills as number) + (x.stop_exits as number) + (x.take_exits as number) !== x.virtual_fills) {
+    throw new Error("Неверные границы или счётчики кампаний Box");
+  }
+  const ids = new Set<string>();
+  let fills = 0;
+  let previousEnd: number | undefined;
+  const rows = x.campaign_reports as unknown[];
+  for (const [index, raw] of rows.entries()) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      throw new Error("Недостоверный отчёт кампании Box");
+    const r = raw as Record<string, unknown>;
+    const id = r.source_candidate_id;
+    const a = r.admitted_at_ms as number, b = r.accounted_through_ms as number;
+    if (typeof id !== "string" || !/^box-plan-[0-9a-f]{64}$/.test(id) || ids.has(id) ||
+        !Number.isSafeInteger(a) || !Number.isSafeInteger(b) ||
+        a < (x.requested_start_ms as number) || b < a ||
+        b > (x.requested_end_inclusive_ms as number) + 60_000 ||
+        (previousEnd !== undefined && a !== previousEnd) ||
+        (index === rows.length - 1 && b !== (x.requested_end_inclusive_ms as number) + 60_000) ||
+        !Number.isSafeInteger(r.virtual_fills) || (r.virtual_fills as number) < 0 ||
+        !["NO_EXECUTIONS", "FLAT", "OPEN_AT_END"].includes(r.position_status as string)) {
+      throw new Error("Недостоверная идентичность или период кампании Box");
+    }
+    for (const key of ["final_position_quantity", "fees", "realized_net_pnl", "unrealized_pnl", "total_net_pnl"]) {
+      const value = r[key];
+      // Python Decimal may use exponent notation. Preserve original strings;
+      // this consumer does not calculate financial results or allocate fees.
+      if (typeof value !== "string" || !/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value) ||
+          !Number.isFinite(Number(value))) throw new Error("Недостоверная экономика кампании Box");
+    }
+    const zeroQuantity = Number(r.final_position_quantity) === 0;
+    if (Number(r.fees) < 0 ||
+        (r.position_status === "NO_EXECUTIONS" && ((r.virtual_fills as number) !== 0 ||
+          ["final_position_quantity", "fees", "realized_net_pnl", "unrealized_pnl", "total_net_pnl"]
+            .some(key => Number(r[key]) !== 0))) ||
+        (r.position_status === "FLAT" && (!r.virtual_fills || !zeroQuantity || Number(r.unrealized_pnl) !== 0)) ||
+        (r.position_status === "OPEN_AT_END" && (!r.virtual_fills || zeroQuantity || index !== rows.length - 1))) {
+      throw new Error("Несогласованное состояние кампании Box");
+    }
+    ids.add(id); previousEnd = b; fills += r.virtual_fills as number;
+  }
+  if (fills !== x.virtual_fills) throw new Error("Исполнения кампаний Box не совпадают с итогом");
+}
+
 export function parseWedgeResult(raw: unknown): LocalWedgeResult {
   if (!raw || typeof raw !== "object") throw new Error("Недостоверный отчёт SIMULATION");
   const x = raw as Record<string, unknown>;
+  const isBox = x.scenario_type === "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION";
   if (x.namespace !== "SIMULATION" ||
-      x.scenario_type !== "ORIGINAL_WEDGE_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION" ||
+      (!isBox && x.scenario_type !== "ORIGINAL_WEDGE_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION") ||
       x.risk_terms_status !== "EXPLICIT_RESEARCH_ASSUMPTIONS_NOT_EXCHANGE_VERIFIED") {
-    throw new Error("Отчёт не соответствует локальному прогону клиньев");
+    throw new Error("Отчёт не соответствует оригинальному локальному Scanner/Robot");
   }
   for (const key of ["symbol", "source_id", "realized_net_pnl", "unrealized_pnl",
     "total_net_pnl", "total_fees", "return_percent", "max_drawdown_percent"]) {
     if (typeof x[key] !== "string") throw new Error("В отчёте отсутствует " + key);
   }
-  for (const key of ["requested_minutes", "scanner_wedge_observations",
-    "robot_retests_in_period", "submitted_protected_limits", "virtual_fills",
-    "stop_exits", "take_exits"]) {
+  for (const key of ["requested_minutes", "virtual_fills", "stop_exits", "take_exits",
+    ...(isBox ? ["scanner_box_observations", "admitted_box_candidates", "box_entry_fills"]
+      : ["scanner_wedge_observations", "robot_retests_in_period", "submitted_protected_limits"])]) {
     if (!Number.isSafeInteger(x[key]) || (x[key] as number) < 0) {
       throw new Error("Неверное количество событий в отчёте");
     }
   }
+  if (isBox) boxCampaignRows(x);
   return x as LocalWedgeResult;
 }
