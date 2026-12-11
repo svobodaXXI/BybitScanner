@@ -2,11 +2,11 @@
 
 Version:
 
-4.60
+4.61
 
 Date:
 
-2026-11-30
+2026-12-11
 
 Document Type:
 
@@ -319,6 +319,26 @@ mandatory blocker will it remove?" If neither has an answer, discard that
 step and choose again. If consecutive proposed tasks move no edge, do not
 expand the plan: state the actual obstacle or missing owner decision.
 This guard must not suppress required safety investigation.
+
+**Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
+Every workstream owns its contribution to the whole pipeline, not the perfection
+of its subsystem. At a material task transition or proposed change of priority,
+use the existing owner-facing result/next-action summary to make the link
+observable: name the current owner outcome, the nearest unproven product edge
+or evidenced mandatory blocker, and how the proposed action advances it. A
+local metric, READY, CI, release or completed repair is intermediate evidence,
+not a substitute for the outcome. If a previous action removed the blocker,
+reassess the product edge before opening another improvement; defer nonblocking
+debt. For MONOLITH under the current emergency P0, a successful restart does
+not justify a preventive release: establish the next missing evidence of a
+natural protected autonomous PAPER entry; repair only an evidenced blocker or
+mandatory safety failure. A legitimate absence of market opportunity is not a
+defect. Respect the owner's explicit goal, separate workstream ownership and
+all approval/safety boundaries. If a material deviation is identified, record
+the concrete choice, evidence and consequence once in the existing #766
+improvement record (or link its owning record); use the existing weekly audit
+for feedback, not a new checklist, recurring report, gate or monitoring service.
+Do not add ceremony to routine dependent steps.
 
 **Mandatory policy self-check (owner decision, 2026-12-10):** within the same
 anti-drift test, apply the management cycle above and the applicable routed
@@ -1712,6 +1732,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.61` makes strategic integrity observable at material Result-First transitions: connect the next action to the owner outcome and evidenced product edge/blocker in the existing summary; use #766 and the existing audit for significant drift. No new gate, safety or trading authority, or routine reporting obligation.
 
 `4.60` resolves the owner-reported short-iteration failure: concise prompts and focused checks are not execution-time limits; remove the ambiguous ten-minute stop wording and the legacy guide's stop-after-one-check wording. Continue to the complete authorized outcome or genuine blocker, preserve anti-loop safeguards, required verification and all merge/runtime/trading/acceptance gates.
 

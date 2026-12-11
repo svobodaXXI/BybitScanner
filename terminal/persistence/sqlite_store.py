@@ -927,6 +927,36 @@ def _robot_candidate_view_from_row(row: dict) -> RobotCandidatePortfolioView:
     )
 
 
+def _robot_candidate_view_from_packed(
+    row: list, account: TradingAccountId,
+) -> RobotCandidatePortfolioView:
+    """Decode the single packed portfolio result without reparsing every JSON cell."""
+    try:
+        state = row[5]
+        snapshot_payload = row[9]
+        # Only objects are embedded by SQL. Other JSON remains text so
+        # JSON null cannot masquerade as an intentionally omitted snapshot.
+        if isinstance(state, str):
+            state = json.loads(state) if state else None
+        snapshot = (json.loads(snapshot_payload) if isinstance(snapshot_payload, str)
+                    else snapshot_payload if snapshot_payload is not None else {})
+    except (IndexError, TypeError, json.JSONDecodeError) as exc:
+        raise SchemaError("persisted Robot candidate projection is corrupt") from exc
+    if not isinstance(snapshot, dict) or (state is not None and not isinstance(state, dict)):
+        raise SchemaError("persisted Robot candidate JSON must contain objects")
+    if snapshot_payload is not None and hashlib.sha256(
+            _canonical_json(snapshot).encode("utf-8")).hexdigest() != row[4]:
+        raise SchemaError("persisted Robot candidate snapshot hash mismatch")
+    return RobotCandidatePortfolioView(
+        candidate_id=row[0], trading_account_id=account,
+        symbol=Symbol(row[2]), status=row[3], signal_snapshot=snapshot,
+        snapshot_sha256=row[4], robot_state=state,
+        state_revision=int(row[6]),
+        approved_at_ms=(int(row[7]) if row[7] is not None else None),
+        updated_at_ms=int(row[8]),
+    )
+
+
 def _robot_candidate_from_row(row: sqlite3.Row) -> RobotCandidateRecord:
     try:
         snapshot = json.loads(row["signal_snapshot_json"])
@@ -1214,7 +1244,19 @@ class SQLiteStore:
     # Stable stays on schema 24: the indexes are created idempotently on open,
     # with no version bump (older builds ignore them), and a main that later
     # migrates to v25 finds them already present.
+    # Include malformed non-plan snapshots in the partial index without
+    # parsing them during index creation or writes. The actual portfolio read
+    # still extracts the lineage and fails on malformed JSON as before.
+    _PORTFOLIO_LINEAGE_EXPRESSION = "json_extract(signal_snapshot_json, '$.source_box_candidate_id')"
+    _PORTFOLIO_LINEAGE_INDEX_PREDICATE = (
+        "status <> 'BOX_PLAN_ONLY' AND CASE WHEN json_valid(signal_snapshot_json) THEN "
+        + _PORTFOLIO_LINEAGE_EXPRESSION + " IS NOT NULL ELSE 1 END"
+    )
+
     _ROBOT_CANDIDATE_READ_INDEXES = (
+        ("robot_candidates_portfolio_linked",
+         "robot_candidates(trading_account_id, candidate_id) WHERE "
+         + _PORTFOLIO_LINEAGE_INDEX_PREDICATE),
         ("robot_candidates_account_symbol", "robot_candidates(trading_account_id, symbol)"),
         ("robot_candidates_account_status", "robot_candidates(trading_account_id, status)"),
         # Hot protection path: skip terminal signal history and an ORDER BY sort.
@@ -6532,45 +6574,78 @@ class SQLiteStore:
 
         P0 RUN #3: the collector reads identity, status, Robot state and lineage, and
         compares full snapshots only across a handoff. So only handoff participants
-        carry (and hash-verify) their snapshot; rows arrive as direct projections.
+        carry (and hash-verify) their snapshot; rows arrive as one packed result.
         Status ranges keep the reads on the (account, status) index.
         """
         self._assert_owner()
         account = trading_account_id.value
-        # Project the non-plan metadata and lineage together instead of
-        # reading each large candidate row again through a primary-key join.
-        # Only a linked child carries its snapshot in the intermediate relation.
-        # A non-plan named as a source (even a malformed lineage) still gets its
-        # original snapshot through the exact primary-key lookup below.
+        # Only linked children (and malformed non-plan snapshots) need JSON
+        # extraction to find lineage. A partial read index identifies those
+        # rows without scanning/parsing every historical non-plan snapshot.
+        # The real JSON value is still read from the same authoritative row.
         materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
         columns = (
             "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
             "robot_state_json, state_revision, approved_at_ms, updated_at_ms"
         )
-        projection = (
-            columns + ", json_extract(signal_snapshot_json, '$.source_box_candidate_id') AS source_id, "
-            "CASE WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL "
-            "THEN signal_snapshot_json END AS snapshot"
+        lineage = self._PORTFOLIO_LINEAGE_EXPRESSION
+        if plan_only_status == "BOX_PLAN_ONLY":
+            linked_where = self._PORTFOLIO_LINEAGE_INDEX_PREDICATE
+            linked_params = (account,)
+        else:
+            linked_where = "(status < ? OR status > ?)"
+            linked_params = (account, plan_only_status, plan_only_status)
+        # Keep the single packed result to avoid per-row GIL handoffs. A current
+        # store has the exact partial lineage index; explicitly select it because
+        # SQLite otherwise prefers the much larger account/status index on real
+        # long-lived stores. A query-only reader of an older store still falls
+        # back to the same scan and result without attempting a schema write.
+        linked_index = "robot_candidates_portfolio_linked"
+        linked_source = "robot_candidates"
+        if plan_only_status == "BOX_PLAN_ONLY" and self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (linked_index,),
+        ).fetchone() is not None:
+            linked_source += f" INDEXED BY {linked_index}"
+        # Embed valid state/snapshot JSON in the one outer array. Python then
+        # parses the normal object projection once. Non-object or invalid
+        # JSON remains text for the legacy decoder/validation semantics;
+        # in particular SQL NULL and persisted JSON null must stay distinct.
+        packed_columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "CASE WHEN robot_state_json IS NULL THEN NULL "
+            "WHEN json_valid(robot_state_json) THEN CASE "
+            "WHEN json_type(robot_state_json)='object' THEN json(robot_state_json) "
+            "ELSE robot_state_json END ELSE robot_state_json END, "
+            "state_revision, approved_at_ms, updated_at_ms, "
+            "CASE WHEN snapshot IS NULL THEN NULL WHEN json_valid(snapshot) "
+            "THEN CASE WHEN json_type(snapshot)='object' THEN json(snapshot) "
+            "ELSE snapshot END ELSE snapshot END"
         )
-        rows = self._connection.execute(
-            f"""WITH nonplan AS {materialized}(
-                   SELECT {projection}
-                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
-                   UNION ALL
-                   SELECT {projection}
-                   FROM robot_candidates WHERE trading_account_id=? AND status > ?),
+        # The raw IS NOT NULL predicate preserves json_extract semantics even
+        # for JSON accepted by json_extract but not by strict json_valid.
+        packed = self._connection.execute(
+            f"""WITH linked AS {materialized}(
+                   SELECT candidate_id, {lineage} AS source_id
+                   FROM {linked_source} WHERE trading_account_id=?
+                     AND {linked_where} AND {lineage} IS NOT NULL),
                named_sources(candidate_id) AS {materialized}(
-                   SELECT DISTINCT source_id FROM nonplan WHERE source_id IS NOT NULL),
+                   SELECT DISTINCT source_id FROM linked),
                reachable AS (
                    SELECT {columns}, CASE
-                       WHEN source_id IS NOT NULL THEN snapshot
-                       WHEN candidate_id IN (SELECT candidate_id FROM named_sources)
-                       THEN (SELECT signal_snapshot_json FROM robot_candidates r
-                             WHERE r.candidate_id=nonplan.candidate_id)
-                   END AS snapshot FROM nonplan
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END AS snapshot
+                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
                    UNION ALL
                    SELECT {columns}, CASE
-                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates WHERE trading_account_id=? AND status > ?
+                   UNION ALL
+                   SELECT {columns}, CASE
+                       WHEN {lineage} IS NOT NULL
                          OR candidate_id IN (SELECT candidate_id FROM named_sources)
                        THEN signal_snapshot_json END
                    FROM robot_candidates
@@ -6578,14 +6653,14 @@ class SQLiteStore:
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
-               SELECT {columns}, snapshot FROM reachable""",
-            (account, plan_only_status, account, plan_only_status,
+               SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
+            (*linked_params, account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
-        ).fetchall()
+        ).fetchone()[0]
+        rows = json.loads(packed)
         # Same order as ORDER BY approved_at_ms, candidate_id (NULLs first, BINARY ids).
-        rows.sort(key=lambda row: (row["approved_at_ms"] is not None, row["approved_at_ms"] or 0,
-                                   row["candidate_id"]))
-        return tuple(_robot_candidate_view_from_row(row) for row in rows)
+        rows.sort(key=lambda row: (row[7] is not None, row[7] or 0, row[0]))
+        return tuple(_robot_candidate_view_from_packed(row, trading_account_id) for row in rows)
 
     def load_robot_candidates(self, trading_account_id: TradingAccountId) -> tuple[RobotCandidateRecord, ...]:
         self._assert_owner()

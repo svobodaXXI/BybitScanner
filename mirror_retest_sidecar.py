@@ -179,8 +179,18 @@ def read_account_facts(
         committed.append(position_worst_case_loss_usdt(
             direction=trade.direction, quantity=trade.entry_quantity, entry_price=trade.average_entry,
             stop_price=trade.stop_price, fee_rate=PAPER_FEE_RATE))
-    for candidate in reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN")):
-        orders = reader.load_active_paper_limits(account, Symbol(candidate.symbol.value))
+    candidates = reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+    # Within the existing owner Admission snapshot, one authoritative
+    # account-wide read replaces N symbol reads. No caller-supplied rows or
+    # cached risk inputs; off-owner observation retains its original path.
+    limits_by_symbol = None
+    if candidates and reader.in_robot_admission_transaction():
+        limits_by_symbol = {}
+        for order in reader.load_active_paper_limits_for_account(account):
+            limits_by_symbol.setdefault(order.symbol.value, []).append(order)
+    for candidate in candidates:
+        orders = (reader.load_active_paper_limits(account, Symbol(candidate.symbol.value))
+                  if limits_by_symbol is None else limits_by_symbol.get(candidate.symbol.value, ()))
         if orders:
             # Box retains the existing conservative whole-grid bound.
             # Standalone native entry risk uses the same durable proof as

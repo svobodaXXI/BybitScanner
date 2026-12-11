@@ -17,6 +17,7 @@ from research.simulator_v2.box_historical_market import (
     HistoricalBoxSources, HistoricalBoxMarketWindow, load_pinned_box_market_window,
 )
 from research.simulator_v2.session import VirtualReplaySession
+from research.simulator_v2.virtual_account import VirtualAccountSnapshot
 from research.simulator_v2.trade_range import (
     TradeDayProof, _ordered_proofs, iter_pinned_trade_chunks,
 )
@@ -37,6 +38,7 @@ class BoxBacktestResult:
     replay_document: dict[str, object] | None = None
     namespace: str = "SIMULATION"
     historical_market: HistoricalBoxMarketWindow | None = None
+    campaign_reports: tuple[dict[str, object], ...] = ()
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -46,6 +48,7 @@ class BoxBacktestResult:
             "scanner_box_observations": self.scanner_box_observations,
             "admitted_box_candidates": self.admitted_box_candidates,
             "box_entry_fills": self.entry_fills,
+            "campaign_reports": list(self.campaign_reports),
             "stop_exits": self.stop_exits,
             "take_exits": self.take_exits,
             "archive_proofs": [
@@ -63,6 +66,64 @@ class BoxBacktestResult:
         }
 
 
+def _campaign_reports(
+    starts: list[tuple[str, VirtualAccountSnapshot]],
+    final: VirtualAccountSnapshot,
+) -> tuple[dict[str, object], ...]:
+    """Project native one-symbol campaign boundaries from the existing account.
+
+    Admissions occur only while flat and before any fill of the next campaign.
+    No allocation of fees by estimated size, no second execution ledger.
+    The final campaign may have residual exposure at the requested end.
+    """
+    if not starts:
+        if final.applied_fills:
+            raise ValueError("unattributed SIMULATION Box fills")
+        return ()
+    first = starts[0][1]
+    if first.applied_fills or first.fees or first.realized_net_pnl:
+        raise ValueError("Box fills precede first campaign admission")
+    seen: set[str] = set()
+    rows: list[dict[str, object]] = []
+    for index, (candidate_id, start) in enumerate(starts):
+        end = starts[index + 1][1] if index + 1 < len(starts) else final
+        if (
+            not candidate_id or candidate_id in seen
+            or start.namespace != "SIMULATION" or end.namespace != "SIMULATION"
+            or start.simulation_run_id != final.simulation_run_id
+            or end.simulation_run_id != final.simulation_run_id
+            or start.symbol != final.symbol or end.symbol != final.symbol
+            or start.position_quantity or start.unrealized_pnl
+            or end.as_of_ms < start.as_of_ms
+            or end.applied_fills < start.applied_fills
+            or end.fees < start.fees
+        ):
+            raise ValueError("invalid SIMULATION Box campaign accounting boundary")
+        seen.add(candidate_id)
+        fills = end.applied_fills - start.applied_fills
+        fees = end.fees - start.fees
+        realized = end.realized_net_pnl - start.realized_net_pnl
+        unrealized = end.unrealized_pnl
+        if not fills and (fees or realized or unrealized or end.position_quantity):
+            raise ValueError("Box campaign economics without executions")
+        rows.append({
+            "source_candidate_id": candidate_id,
+            "admitted_at_ms": start.as_of_ms,
+            "accounted_through_ms": end.as_of_ms,
+            "virtual_fills": fills,
+            "position_status": (
+                "NO_EXECUTIONS" if not fills else
+                "OPEN_AT_END" if end.position_quantity else "FLAT"
+            ),
+            "final_position_quantity": str(end.position_quantity),
+            "fees": str(fees),
+            "realized_net_pnl": str(realized),
+            "unrealized_pnl": str(unrealized),
+            "total_net_pnl": str(realized + unrealized),
+        })
+    return tuple(rows)
+
+
 def run_verified_box_chunks(
     session: VirtualReplaySession, chunks: Iterable[HistoryChunk], *,
     start_ms: int, end_inclusive_ms: int, terms: BoxSimulationRiskTerms,
@@ -74,6 +135,7 @@ def run_verified_box_chunks(
     robot: ConnectedSimulationRobot | None = None
     admitted = 0
     consumed: set[str] = set()
+    campaign_starts: list[tuple[str, VirtualAccountSnapshot]] = []
 
     def on_close(active: VirtualReplaySession, candle) -> None:
         nonlocal robot, admitted
@@ -97,7 +159,16 @@ def run_verified_box_chunks(
                 robot = ConnectedSimulationRobot(
                     active, tick_size=terms.tick_size, terms=terms,
                 )
+            before = active.account.snapshot(
+                as_of_ms=candle.end_ms, mark_price=candle.close,
+            )
+            if before.position_quantity:
+                raise ValueError("Box admission lacks flat accounting boundary")
             robot.admit(observation)
+            candidate_id = robot.current_candidate_id
+            if not candidate_id:
+                raise ValueError("Box admission lacks source identity")
+            campaign_starts.append((candidate_id, before))
             admitted += 1
             if visual_recorder is not None:
                 visual_recorder.record_admitted_box(robot, observation)
@@ -108,6 +179,11 @@ def run_verified_box_chunks(
         report = run_verified_chunks(session, chunks, on_committed_m1=on_close)
         if report.last_closed_ms != end_exclusive:
             raise ValueError("verified market history does not reach chosen inclusive end")
+        final = session.account.snapshot(
+            as_of_ms=report.last_closed_ms,
+            mark_price=session.last_committed_minute.close,
+        )
+        campaign_reports = _campaign_reports(campaign_starts, final)
         events = session.exchange.events
         roles = robot.ownership_roles() if robot is not None else {}
         replay = visual_recorder.document(
@@ -135,6 +211,7 @@ def run_verified_box_chunks(
                 for event in events
             ),
             replay_document=replay,
+            campaign_reports=campaign_reports,
         )
     finally:
         if robot is not None:

@@ -15,7 +15,7 @@ from terminal.application.robot_portfolio import (
     collect_portfolio_facts, entry_capital_available, TARGETING_CAPITAL_STAGE,
 )
 from terminal.domain.models import OrderId, OrderSide, Symbol
-from terminal.persistence.sqlite_store import SQLiteStore
+from terminal.persistence.sqlite_store import SQLiteStore, SchemaError
 from terminal.persistence.schema import (
     SCHEMA_STATEMENTS, SCHEMA_V25_MIGRATION_STATEMENTS,
     SCHEMA_V26_MIGRATION_STATEMENTS, SCHEMA_V27_MIGRATION_STATEMENTS, SCHEMA_VERSION,
@@ -75,6 +75,103 @@ class PortfolioTests(unittest.TestCase):
     def observe(self, ref="next", symbol="NEWUSDT"):
         _wedge(self.db.candidates, ref, symbol=symbol)
         return self.db.observe(ref, health=lambda: True)
+
+    def test_portfolio_link_index_preserves_legacy_reader_and_malformed_boundary(self):
+        self.candidate("plain", "MANUSDT")
+        self.candidate("corrupt", "MANUSDT")
+        conn = self.store._connection
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        # Simulate an existing, unreachable historical Box plan with invalid JSON.
+        # It never belonged to the portfolio read set.
+        conn.execute(
+            """INSERT INTO robot_candidates (
+                candidate_id, trading_account_id, symbol, status,
+                signal_snapshot_json, snapshot_sha256, robot_state_json,
+                state_revision, approved_at_ms, updated_at_ms
+            ) VALUES ('unused-plan', ?, 'MANUSDT', 'BOX_PLAN_ONLY',
+                      'bad json', ?, NULL, 0, NULL, 1)""",
+            (ACCOUNT.value, "f" * 64),
+        )
+        def read():
+            return self.store.load_robot_candidates_for_portfolio(
+                ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+
+        expected = read()  # existing read-only stores need no new index
+        self.assertEqual({view.candidate_id for view in expected}, {"plain", "corrupt"})
+        SQLiteStore._ensure_robot_candidate_read_indexes(conn)
+        traced = []
+        conn.set_trace_callback(traced.append)
+        try:
+            with patch.object(json, "loads", wraps=json.loads) as loads:
+                self.assertEqual(read(), expected)
+        finally:
+            conn.set_trace_callback(None)
+        self.assertEqual(loads.call_count, 1)
+        self.assertTrue(any(
+            "INDEXED BY robot_candidates_portfolio_linked" in statement
+            for statement in traced
+        ))
+        # Corrupt non-plan data must still fail closed, not disappear from
+        # the indexed lineage lookup or prevent the index from being created.
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        conn.execute("UPDATE robot_candidates SET signal_snapshot_json='bad json' "
+                     "WHERE candidate_id='corrupt'")
+        with self.assertRaises(sqlite3.OperationalError):
+            read()
+        SQLiteStore._ensure_robot_candidate_read_indexes(conn)
+        with self.assertRaises(sqlite3.OperationalError):
+            read()
+
+    def test_portfolio_reachable_json_null_is_not_an_omitted_snapshot(self):
+        self.candidate("plain", "MANUSDT")
+        conn = self.store._connection
+        def read():
+            return self.store.load_robot_candidates_for_portfolio(
+                ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+        self.assertEqual(read()[0].signal_snapshot, {})
+        # A corrupt plan is irrelevant until another candidate names it.
+        conn.execute(
+            """INSERT INTO robot_candidates (
+                candidate_id, trading_account_id, symbol, status,
+                signal_snapshot_json, snapshot_sha256, robot_state_json,
+                state_revision, approved_at_ms, updated_at_ms
+            ) VALUES ('null-plan', ?, 'MANUSDT', 'BOX_PLAN_ONLY',
+                      'null', ?, NULL, 0, NULL, 1)""",
+            (ACCOUNT.value, "f" * 64),
+        )
+        self.assertEqual(read()[0].signal_snapshot, {})
+        self.store.create_robot_candidate(
+            candidate_id="child", trading_account_id=ACCOUNT,
+            symbol=Symbol("MANUSDT"), status="APPROVED",
+            signal_snapshot={"source_box_candidate_id": "null-plan"},
+            approved_at_ms=1, updated_at_ms=1)
+        with self.assertRaisesRegex(SchemaError, "must contain objects"):
+            read()
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        with self.assertRaisesRegex(SchemaError, "must contain objects"):
+            read()
+
+    def test_owner_risk_batches_active_limits_without_per_symbol_reads(self):
+        from mirror_retest_sidecar import read_account_facts
+
+        self.candidate("risk-candidate", "MANUSDT")
+        self.candidate("other-risk-candidate", "OTHERUSDT")
+        for has_order in (False, True):
+            with self.subTest(has_order=has_order):
+                if has_order:
+                    # A non-native working order remains an unknown commitment.
+                    self.limit("risk-order", symbol="MANUSDT")
+                with self.store.read_snapshot():
+                    expected = read_account_facts(self.store, ACCOUNT, now_ms=2000)
+                with self.store.robot_admission_transaction():
+                    with patch.object(self.store, "load_active_paper_limits",
+                                      side_effect=AssertionError("per-symbol LIMIT read")), patch.object(
+                            self.store, "load_active_paper_limits_for_account",
+                            wraps=self.store.load_active_paper_limits_for_account) as read:
+                        actual = read_account_facts(self.store, ACCOUNT, now_ms=2000)
+                        read.assert_called_once_with(ACCOUNT)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(actual.committed_worst_case_usdt, [None] if has_order else [])
 
     def test_open_exposure_guard_serializes_limits_and_preserves_closes(self):
         from terminal.application.execution_engine import ExecutionEngine
