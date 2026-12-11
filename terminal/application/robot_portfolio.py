@@ -97,13 +97,18 @@ def _targeting_pristine(store, account, candidate):
                 account, Category.LINEAR, candidate.symbol, 0)) is None)
 
 
-def _unreserved_targeting(store, account, candidate):
+def _unreserved_targeting(store, account, candidate, *, verified_candidate=None):
     """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
     state = candidate.robot_state or {}
     if state.get("entry_capital_stage") != {
             "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": candidate.snapshot_sha256}:
         return False
-    full = store.get_robot_candidate(candidate.candidate_id)
+    # The native monitor has already loaded the complete APPROVED row inside
+    # this exact WAL snapshot. Reuse it instead of reading and decoding the
+    # same multi-KB candidate again. Other callers retain the original
+    # authoritative lookup.
+    full = (verified_candidate if verified_candidate is not None
+            else store.get_robot_candidate(candidate.candidate_id))
     return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
             and full.state_revision == candidate.state_revision
             and full.robot_state == candidate.robot_state
@@ -286,10 +291,13 @@ def read_native_monitor_selection(
                                  if current.get(record.candidate_id) == record)
                 if not matching:
                     return ()
+                approved = tuple(current.values())
                 facts = collect_portfolio_facts(
                     store, account, auto_decisions=(),
-                    robot_candidates=store.load_robot_candidates_for_portfolio(
-                        account, plan_only_status="BOX_PLAN_ONLY"))
+                    robot_candidates=store.load_native_monitor_portfolio_candidates(
+                        account, approved_candidates=approved,
+                        plan_only_status="BOX_PLAN_ONLY"),
+                    _verified_robot_candidates=approved)
                 return select_native_monitor_candidates(
                     matching, facts, near_entry=near_entry)
         finally:
@@ -302,6 +310,7 @@ def collect_portfolio_facts(
     store: SQLiteStore, account: TradingAccountId, *,
     robot_candidates: Iterable[RobotCandidateRecord] | None = None,
     auto_decisions: Iterable[RobotAutoDecisionRecord] | None = None,
+    _verified_robot_candidates: Iterable[RobotCandidateRecord] = (),
 ) -> dict:
     """Caller serializes this read with audit append. No PAPER writes or services.
 
@@ -330,6 +339,12 @@ def collect_portfolio_facts(
         rows = store.load_paper_portfolio_rows(account)
         candidates = {c.candidate_id: c for c in (
             store.load_robot_candidates(account) if robot_candidates is None else robot_candidates)}
+        verified_rows = tuple(_verified_robot_candidates)
+        verified = {c.candidate_id: c for c in verified_rows}
+        if (len(verified) != len(verified_rows)
+                or any(candidates.get(candidate_id) != candidate
+                       for candidate_id, candidate in verified.items())):
+            raise Unavailable("verified candidate snapshot is inconsistent")
         trades = store.load_open_robot_trades(account)
         orders = {o["order_id"]: o for o in rows["paper_limit_orders"]}
         commands = {c["command_id"]: c for c in rows["trading_commands"]}
@@ -473,7 +488,8 @@ def collect_portfolio_facts(
         targeting_ideas = []
         for c in candidates.values():
             if c.status in {"APPROVED", "OPEN"}:
-                if _unreserved_targeting(store, account, c):
+                if _unreserved_targeting(
+                        store, account, c, verified_candidate=verified.get(c.candidate_id)):
                     # Symbol ownership survives; only the monetary RO is deferred.
                     symbols.add(c.symbol.value)
                     targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,
