@@ -4,7 +4,7 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 
 **Указатели восстановления — 01.12.2026:** [решение владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7304849307) — IMPULSE_RESEARCH единолично ведёт рейд «Охота за импульсом» #1386, [#1253](https://github.com/svobodaXXI/BybitScanner/issues/1253), [#1254](https://github.com/svobodaXXI/BybitScanner/issues/1254), [миграцию входов всех паттернов](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7305462814), включая интеграцию и PAPER-приёмку. SCANNER_ROBOT — общие контракты, бюджет кампании и X2 клина (#1509); Triangle G4 полностью передан IMPULSE_RESEARCH ([решение](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7319976166), [подтверждение](https://github.com/svobodaXXI/BybitScanner/issues/1385#issuecomment-7320432433)): единственный рабочий PR #1539, #1499 — донор, без параллельной разработки; ROBOT_EXIT — выходы/защита.  Актуальные условия и блокеры — owning records и #1077; не возобновлять исторические задачи. MONOLITH — согласованные пакетные релизы; PAPER only, LIVE запрещён.
 
-**Счёт:** 410 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-BOX-SEPARATE-CAMPAIGNS-20261211 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 385 XP.
+**Счёт:** 435 XP, уровень 3 «Следопыт клиньев», согласно записи REWARD-BOX-CAMPAIGN-ECONOMICS-20261211 в [реестре наград](QUEST_REWARD_LEDGER.md). Предыдущий канонический итог 410 XP.
 
 ---
 
@@ -17,6 +17,12 @@ COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В
 ## ✅ Принятый этап ANALYSIS — 11.12.2026: «Раздельные кампании BOX»
 
 [Приёмка владельца #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605590751), [прямое воспроизведение](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605552963) и [перемотка](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605579046): v86b785d3, XRPUSDT 11.09.2026 UTC, третья кампания 14:35 (175/10/2, B=1.3707), вторая 13:55 (167/5/1, B=1.3658), будущие исполнения скрыты. #1575 принят, +25 XP. #1698/#1700 merged и [исторический прогон](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7589336913) завершён отдельным процессом (3 кампании, 16 виртуальных исполнений, 0 остаток); следующий зависимый шаг — согласованный с MONOLITH desktop-релиз исправлений после отдельного разрешения, проверка запуска и ярлыка. OHLC SIMULATION, не доказательство PAPER/реальных fills или прибыльности. #796 целиком открыт; без VPS/runtime/LIVE изменений.
+
+---
+
+## ✅ Принятый этап ANALYSIS — 11.12.2026: «Экономика кампаний BOX»
+
+[Приёмка владельца #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7626609184), [историческая финансовая сверка](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7626503315), #1716 merged b78f529d: XRPUSDT 11.09.2026 UTC, три кампании, net −0.184425 / −1.146183 / +3.3246365 USDT; всего +1.9940285 USDT, комиссии 0.35847150, 16 исполнений, 0 остаток, точная сверка, +25 XP. Данные из исходного виртуального счёта, не второй ledger. Отдельный процесс с проверенными blob SHA на v86b785d3; OHLC SIMULATION, не доказательство реальных fills/PAPER или прибыльности. [Ярлык исправлен](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7606107896), повторный запуск после исправления отдельно. MONOLITH — следующий согласованный desktop-релиз с #1698/#1700/#1716 после разрешения, проверка запуска/ярлыка и штатного отчёта. #796 целиком открыт; без VPS/runtime/LIVE изменений.
 
 ---
 

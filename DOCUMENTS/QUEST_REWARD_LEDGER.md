@@ -247,3 +247,17 @@ test count and documentation do not earn XP by themselves.
 - Achievement changes: none
 - Loot: verified historical three-campaign replay with independent immutable Fibonacci geometry and causal masking of future executions.
 - Note: accepted visual import/rewind only; #1698/#1700 adapter fixes verified in separate historical process, not yet published in desktop package. Shortcut persistence, real PAPER execution, original Admission/post-STOP history and full #796 remain unproven. No duplicate reward for fixes, tests or release; no VPS or trading changes.
+
+### REWARD-BOX-CAMPAIGN-ECONOMICS-20261211
+
+- Date: 2026-12-11
+- Type: quest stage
+- Outcome: «Экономика кампаний BOX» — owner accepted separate net PnL and fees per native SIMULATION Box campaign with exact reconciliation to the existing virtual account.
+- Evidence: [owner acceptance #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7626609184), [historical run](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7626503315), [PR #1716](https://github.com/svobodaXXI/BybitScanner/pull/1716), merged b78f529d229e78309e8dd0a729809168c9e93f56.
+- XP before: 410
+- XP delta: +25
+- XP after: 435
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: exact native-account campaign financial projection (including no-execution/open-at-end cases); accepted historical XRPUSDT three-campaign reconciliation, 16 virtual fills, net +1.9940285 USDT, fees 0.35847150 USDT, zero residual.
+- Note: distinct accepted financial-report outcome, not duplicate visual replay reward. Historical OHLC SIMULATION with explicit research risk assumptions; separate process with pinned module blobs, not installed desktop or PAPER acceptance. No claim of strategy profitability or full #796 closure. No reward for CI/merge or further publication; no VPS/runtime/trading changes.
