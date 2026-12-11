@@ -267,7 +267,12 @@ const kinds = new Set<ReplayKind>([
 ]);
 
 /** Reject foreign account/report data or any chronology violation; never rewrite input. */
-export function parseReplayDocument(input: unknown): ReplayDocument {
+export function parseReplayDocument(
+  input: unknown,
+  // Only the streaming transport supplies previously validated admissions.
+  // Standalone imports still start from an empty campaign set.
+  priorBoxCampaigns: ReadonlyMap<string, "LONG" | "SHORT"> = new Map(),
+): ReplayDocument {
   const object = record(input);
   if (object.source !== "SIMULATION") throw new Error("Разрешены только данные SIMULATION");
   const id = object.simulation_run_id;
@@ -303,7 +308,7 @@ export function parseReplayDocument(input: unknown): ReplayDocument {
   }
   let previousTime = -1;
   let previousCandleEnd = -1;
-  const boxCampaigns = new Map<string, "LONG" | "SHORT">();
+  const boxCampaigns = new Map(priorBoxCampaigns);
   const events: ReplayEvent[] = object.events.map((raw, index) => {
     const e = record(raw);
     if (e.source !== "SIMULATION" || e.simulation_run_id !== id) {

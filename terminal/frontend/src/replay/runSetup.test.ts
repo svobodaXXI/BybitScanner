@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { streamWedge } from "./streamWedge";
 import { verifiedEpisodeHistoryWindow, type EpisodeWindowFacts } from "./paperEpisodeWindow";
 import {
   ALL_SELECTABLE, MIRROR_OPTIONS, OTHER_OPTIONS, clearAll, isAllSelected,
@@ -235,5 +236,81 @@ describe("independently verified candidate archive geometry", () => {
     const result = verifiedEpisodeHistoryWindow(candidate(opened - 9 * 86_400_000), now);
     expect(result.startMs).toBe(opened - hour);
     expect(result.originalAnchorsOutsideWindow).toBe(true);
+  });
+});
+
+describe("native BOX-only streamed report", () => {
+  const box = toggleStrategy(clearAll(), "IKIGAI_BOX", true);
+  const request = makeWedgeRunRequest(box, "BTCUSDT", "2026-10-01T12:35", "2026-10-01T12:44", "1000");
+  const t = Date.UTC(2026, 9, 1, 12, 40);
+  const id = "box-plan-" + "a".repeat(64), run = "native_box_stream";
+  const trade = "SIMULATION:" + run + ":IKIGAI_BOX:" + id;
+  const common = { source: "SIMULATION", simulation_run_id: run };
+  const candle = (sequence: number, end: number) => ({
+    ...common, sequence, kind: "CANDLE_CLOSED", time_ms: end,
+    candle: { start_ms: end - 300000, end_ms: end, open: 100, high: 101, low: 90, close: 95, volume: 1 },
+  });
+  const accepted = { ...common, sequence: 2, kind: "BOX_ACCEPTED", time_ms: t, side: "LONG",
+    trade_id: trade, box_geometry: { formation_id: `1m:LONG:${t - 180000}:${t - 120000}`,
+      timeframe: "1m", a_time_ms: t - 180000, b_time_ms: t - 120000,
+      a_price: 110, b_price: 100, f1: 100, f1618: 93.82, f2618: 83.82 } };
+  const entry = { ...common, sequence: 3, kind: "ENTRY_FILLED", time_ms: t + 60000,
+    side: "LONG", trade_id: trade, price: 94 };
+  const exit = { ...common, sequence: 4, kind: "EXIT_FILLED", time_ms: t + 120000,
+    side: "LONG", trade_id: trade, price: 93, reason: "STOP" };
+  const row = { source_candidate_id: id, admitted_at_ms: t, accounted_through_ms: t + 300000,
+    virtual_fills: 2, position_status: "FLAT", final_position_quantity: "0", fees: "0.1",
+    realized_net_pnl: "-1.1", unrealized_pnl: "0E-24", total_net_pnl: "-1.1" };
+  const report = { namespace: "SIMULATION", simulation_run_id: run, symbol: "BTCUSDT",
+    source_id: "BYBIT_PUBLIC_TRADES_RANGE_test", risk_terms_status: "EXPLICIT_RESEARCH_ASSUMPTIONS_NOT_EXCHANGE_VERIFIED",
+    scenario_type: "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION",
+    requested_start_ms: t - 300000, requested_end_inclusive_ms: t + 240000,
+    requested_minutes: 10, scanner_box_observations: 1, admitted_box_candidates: 1, box_entry_fills: 1,
+    virtual_fills: 2, stop_exits: 1, take_exits: 0,
+    realized_net_pnl: "-1.1", unrealized_pnl: "0", total_net_pnl: "-1.1", total_fees: "0.1",
+    return_percent: "-0.11", max_drawdown_percent: "0.11", campaign_reports: [row] };
+  const start = { type: "start", simulation_run_id: run, symbol: request.symbol,
+    start_utc: request.start_utc, end_utc_inclusive: request.end_utc_inclusive };
+  const complete = { type: "complete", report, source_id: report.source_id, event_count: 5 };
+  function response(frames: unknown[]) {
+    return new Response(frames.map(f => JSON.stringify(f)).join("\n") + "\n",
+      { headers: { "Content-Type": "application/x-ndjson" } });
+  }
+  const first = { type: "events", events: [candle(1, t), accepted] };
+  const second = { type: "events", events: [entry, exit, candle(5, t + 300000)] };
+
+  it("allows BOX alone, never mixed with another family, and validates campaign report shape", () => {
+    expect(request.selected_strategies).toEqual(["IKIGAI_BOX"]);
+    expect(runnableWedgeSelection(toggleStrategy(box, "WEDGE_RISING", true))).toBe(false);
+    expect(runnableWedgeSelection(toggleStrategy(box, "L_SHAPE", true))).toBe(false);
+    expect(parseWedgeResult(report)).toEqual(report);
+    expect(() => parseWedgeResult({ ...report, campaign_reports: [{ ...row, fees: "unknown" }] })).toThrow();
+    expect(() => parseWedgeResult({ ...report, campaign_reports: [{ ...row, virtual_fills: 1 }] })).toThrow();
+    expect(() => parseWedgeResult({ ...report, namespace: "PAPER" })).toThrow();
+  });
+  it("retains accepted BOX identity across packets and returns the completed native report only", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(response([start, first, second, complete]));
+    const onFirst = vi.fn(), onAppend = vi.fn();
+    try {
+      expect(await streamWedge(request, new AbortController().signal, onFirst, onAppend)).toEqual(report);
+      expect(onFirst).toHaveBeenCalledTimes(1);
+      expect(onAppend).toHaveBeenCalledTimes(1);
+      expect(onAppend.mock.calls[0][1].map((e: { sequence: number }) => e.sequence)).toEqual([3,4,5]);
+    } finally { fetch.mockRestore(); }
+  });
+  it("rejects foreign sides, repeated admissions, unknown campaigns and report mismatches across packets", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    try {
+      for (const frames of [
+        [start, first, { ...second, events: [{...entry, side: "SHORT"}, exit, candle(5,t+300000)] }, complete],
+        [start, first, { ...second, events: [{...entry, trade_id: trade + "_foreign"}, exit, candle(5,t+300000)] }, complete],
+        [start, first, { type:"events", events:[{...accepted, sequence:3}] }, complete],
+        [start, first, second, { ...complete, report:{...report, campaign_reports:[{...row, source_candidate_id:"box-plan-"+"b".repeat(64)}]} }],
+        [start, first, second, { ...complete, report:{...report, scenario_type:"ORIGINAL_WEDGE_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION", scanner_wedge_observations:1, robot_retests_in_period:1, submitted_protected_limits:1} }],
+      ]) {
+        fetch.mockResolvedValueOnce(response(frames));
+        await expect(streamWedge(request, new AbortController().signal, vi.fn(), vi.fn())).rejects.toThrow();
+      }
+    } finally { fetch.mockRestore(); }
   });
 });
