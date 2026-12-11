@@ -52,11 +52,10 @@ class FakePopen:
         return FakeProcess(self.calls[-1])
 
 
-def deps(*, metascalp=False, sword=False, audio=(True, ""), popen=None, environ=None):
+def deps(*, metascalp=False, sword=False, popen=None, environ=None):
     popen = popen or FakePopen()
     return lc.Deps(
         metascalp_running=lambda: metascalp, swordcounter_running=lambda: sword,
-        waveout_ready=audio if callable(audio) else lambda: audio,
         popen=popen, environ=dict(ENV if environ is None else environ),
     ), popen
 
@@ -156,54 +155,10 @@ class ProcessProbeTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
-    def test_waveout_requires_two_successes_one_second_apart(self):
-        results = iter([(True, ""), (False, "device busy"), (True, ""), (True, "")])
-        now = [0.0]
-        sleeps = []
-
-        def sleep(seconds):
-            sleeps.append(seconds)
-            now[0] += seconds
-
-        self.assertEqual(lc.wait_for_waveout(probe=lambda _remaining: next(results),
-                                             monotonic=lambda: now[0], sleep=sleep), (True, ""))
-        self.assertEqual(sleeps, [1.0, 1.0, 1.0])
-
-    def test_audio_timeout_blocks_only_metascalp_and_reports_reason(self):
-        d, popen = deps(audio=(False, "BadDeviceId calling waveOutOpen"))
-        code, text = run(d)
-        self.assertEqual(code, lc.EXIT_PARTIAL)
-        self.assertEqual([call["args"] for call in popen.calls],
-                         [[str(PYTHONW), "-m", "tools.SwordCounter"]])
-        self.assertIn("BadDeviceId", text)
-        self.assertIn("15", text)
-
-    def test_guardian_starts_before_audio_wait(self):
-        popen = FakePopen()
-
-        def audio():
-            self.assertEqual(popen.calls[0]["args"], [str(PYTHONW), "-m", "tools.SwordCounter"])
-            return False, "not ready"
-
-        d, _ = deps(audio=audio, popen=popen)
-        self.assertEqual(run(d)[0], lc.EXIT_PARTIAL)
-
-    def test_probe_timeout_and_exceptions_are_fail_closed(self):
-        with mock.patch.object(lc.subprocess, "run", side_effect=subprocess.TimeoutExpired("probe", 2)) as probe:
-            ready, reason = lc.probe_waveout(2.0)
-        self.assertFalse(ready)
-        self.assertIn("тайм-аут", reason)
-        self.assertEqual(probe.call_args.kwargs["timeout"], 2.0)
-
-        now = [0.0]
-        def broken(remaining):
-            now[0] += remaining
-            raise RuntimeError("audio subsystem failed")
-        ready, reason = lc.wait_for_waveout(probe=broken, monotonic=lambda: now[0],
-                                             sleep=lambda seconds: None, timeout=15.0)
-        self.assertFalse(ready)
-        self.assertEqual(now[0], 15.0)
-        self.assertIn("RuntimeError", reason)
+    def test_launcher_has_no_audio_dependency(self):
+        source = Path(lc.__file__).read_text(encoding="utf-8").lower()
+        for forbidden in ("waveout", "winmm", "audio_ready", "аудиовыход"):
+            self.assertNotIn(forbidden, source)
 
     def test_neither_running_starts_both_as_independent_detached_processes(self):
         d, popen = deps()
