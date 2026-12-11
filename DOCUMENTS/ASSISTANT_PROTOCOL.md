@@ -2,11 +2,11 @@
 
 Version:
 
-4.61
+4.62
 
 Date:
 
-2026-12-11
+2026-12-12
 
 Document Type:
 
@@ -654,14 +654,15 @@ restart, and expected outcome. Never require the user to infer missing setup.
 Immediately before sending any response that requires user action, verify that:
 
 1. the action is objectively necessary now;
-2. the same required fact cannot be obtained directly by the assistant through an available repository/file connector
-   or other non-user tool; and if the fact is host-local, the requested action is an automated collector rather than
+2. the required fact or authorized operation cannot reasonably be obtained or completed directly by the assistant through
+   an available repository/file connector or other non-user tool; select the execution surface under `80-development.md` §7.0 before delegation; and if the fact is host-local, the requested action is an automated collector rather than
    a request for the owner to manually search, inspect, filter, correlate or transcribe diagnostic evidence;
 3. it is the next dependent step, not a premature later step;
 4. required terminal, process, directory, and runtime state is known;
 5. every command, text, or payload intended for copying is alone in a dedicated code block;
 6. any exact requested user reply follows §2.2.5: mandatory approval is a functional bounded affirmative/decline
-   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`;
+   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`.
+   For a necessary delegated agent prompt, §2.2.5 also requires a functional exact-payload copy control when available;
 7. current communication authority has been loaded and, if this protocol changed during the session, its changed
    communication/workflow sections have been reloaded;
 8. when the action operates on a project component, its real entrypoint, dependency chain and side effects have
@@ -832,6 +833,16 @@ affirmative user message arrives and all applicable gates are satisfied. Do not
 infer consent from a generic reply, silence, CI status or another operation's
 approval. Existing trading, financial, destructive-action, PAPER/LIVE and
 owner-acceptance restrictions remain binding; this rule supplies no new authority.
+
+For a necessary delegated agent prompt (including Codex or Claude Code), first apply the owner-time priority in
+`00-core.md`, Result-first and `80-development.md` §7.0: complete authorized work directly whenever reasonably possible;
+never delegate merely to transfer work to the owner. If delegation is genuinely required, provide the entire bounded prompt
+alone in the copy-ready code block required by §2.2, and an available functional copy control that copies exactly that prompt
+(without explanation or manual selection). The code block's own functional copy control satisfies this requirement; if it is
+not available, offer a separate functional copy button when supported. A copy control does not send the prompt, execute work,
+or grant permission; any independent approval uses the affirmative/decline pair above. If functional copying is unavailable,
+retain the exact code block and state the limitation; never fabricate a control. Apply this through the existing §2.2.1 preflight,
+not a new workflow or gate.
 
 If functional buttons are unavailable, request the exact explicit authorization
 as text for a mandatory gate; for ordinary short choices a lettered list is
@@ -1736,6 +1747,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.62` closes the owner-time → execution routing → communication gap: preflight checks direct execution before delegation and functional exact-payload copying for necessary agent prompts; existing bounded approval buttons, code-block fallback, safety and trading authority remain unchanged.
 
 `4.61` makes strategic integrity observable at material Result-First transitions: connect the next action to the owner outcome and evidenced product edge/blocker in the existing summary; use #766 and the existing audit for significant drift. No new gate, safety or trading authority, or routine reporting obligation.
 
