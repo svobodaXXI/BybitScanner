@@ -134,6 +134,26 @@ step and choose again. If consecutive proposed tasks move no edge, do not
 expand the plan: state the actual obstacle or missing owner decision.
 This guard must not suppress required safety investigation.
 
+**Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
+Every workstream owns its contribution to the whole pipeline, not the perfection
+of its subsystem. At a material task transition or proposed change of priority,
+use the existing owner-facing result/next-action summary to make the link
+observable: name the current owner outcome, the nearest unproven product edge
+or evidenced mandatory blocker, and how the proposed action advances it. A
+local metric, READY, CI, release or completed repair is intermediate evidence,
+not a substitute for the outcome. If a previous action removed the blocker,
+reassess the product edge before opening another improvement; defer nonblocking
+debt. For MONOLITH under the current emergency P0, a successful restart does
+not justify a preventive release: establish the next missing evidence of a
+natural protected autonomous PAPER entry; repair only an evidenced blocker or
+mandatory safety failure. A legitimate absence of market opportunity is not a
+defect. Respect the owner's explicit goal, separate workstream ownership and
+all approval/safety boundaries. If a material deviation is identified, record
+the concrete choice, evidence and consequence once in the existing #766
+improvement record (or link its owning record); use the existing weekly audit
+for feedback, not a new checklist, recurring report, gate or monitoring service.
+Do not add ceremony to routine dependent steps.
+
 **Mandatory policy self-check (owner decision, 2026-12-10):** within the same
 anti-drift test, apply the management cycle above and the applicable routed
 contracts before choosing a material action or reporting its result. If the
