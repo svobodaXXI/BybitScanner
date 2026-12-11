@@ -3579,10 +3579,16 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             # from the same source snapshot as the Finrez episode index;
             # never dispatch to Scanner/Robot or query a private exchange API.
             params = parse_qs(parsed.query, keep_blank_values=True)
-            if (set(params) != {"account_id", "owner", "trade_episode_id", "source_revision"}
+            required = {"account_id", "owner", "trade_episode_id", "source_revision"}
+            allowed = required | ({"interval"} if market_context else set())
+            if (not required <= set(params) <= allowed
                     or any(len(v) != 1 for v in params.values())
                     or params["owner"][0] not in {"ROBOT", "MANUAL"}):
                 self._json_response(400, {"ok": False, "error": "episode_facts_scope_required"})
+                return
+            interval = params["interval"][0] if "interval" in params else None
+            if interval is not None and interval not in {"1", "5", "15", "60", "240", "D"}:
+                self._json_response(400, {"ok": False, "error": "unsupported_trade_timeframe"})
                 return
             if params["account_id"][0] != "paper":
                 self._json_response(404, {"ok": False, "error": "episode_facts_scope_unavailable"})
@@ -3618,8 +3624,14 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                             opened_at_ms=projection["opened_at_ms"],
                             closed_at_ms=projection["closed_at_ms"],
                             now_ms=int(time.time() * 1000),
+                            interval=interval,
                         )
-                    except RetrospectiveBarsError:
+                    except RetrospectiveBarsError as exc:
+                        if interval is not None and str(exc) in {
+                            "episode_market_window_too_large", "no_closed_episode_market_bars",
+                        }:
+                            self._json_response(422, {"ok": False, "error": str(exc)})
+                            return
                         self._json_response(503, {"ok": False, "error": "episode_market_history_unavailable"})
                         return
                     self._json_response(200, {

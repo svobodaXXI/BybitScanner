@@ -106,6 +106,42 @@ describe("original signal on a closed deal", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/diary/episode-candles?");
     expect(screen.queryByRole("region", { name: "График исходного сигнала" })).not.toBeInTheDocument();
+    const controls = screen.getByRole("group", { name: "Таймфрейм сделки" });
+    for (const label of ["D1", "H4", "H1", "M15", "M5", "M1"])
+      expect(within(controls).getByRole("button", { name: label })).toBeInTheDocument();
+    expect(within(controls).getByRole("button", { name: "M5" })).toHaveAttribute("aria-pressed", "true");
+    expect(parseEpisodeMarketContext(market, contextProps, "1")).toBeNull();
+
+    const forFrame = (id: string, period: number) => {
+      const first = Math.floor(props.openedAtMs / period) * period - 8 * period;
+      const last = Math.floor(props.closedAtMs / period) * period + 8 * period;
+      return { ...market, interval: id, last_open_ms: last,
+        bars: Array.from({ length: (last - first) / period + 1 }, (_, index) =>
+          ({ ...bars[0], open_time_ms: first + index * period })) };
+    };
+    let resolveOld!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    fireEvent.click(within(controls).getByRole("button", { name: "M1" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(fetchMock.mock.calls[1][0]).toContain("interval=1");
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => forFrame("60", 3_600_000) });
+    fireEvent.click(within(controls).getByRole("button", { name: "H1" }));
+    expect(await screen.findByText("Свечи Bybit · H1")).toBeInTheDocument();
+    expect(fetchMock.mock.calls[2][0]).toContain("interval=60");
+    expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
+    resolveOld({ ok: true, json: async () => forFrame("1", 60_000) });
+    await waitFor(() => expect(screen.getByText("Свечи Bybit · H1")).toBeInTheDocument());
+    expect(screen.queryByText("Свечи Bybit · M1")).not.toBeInTheDocument();
+
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => market });
+    fireEvent.click(within(controls).getByRole("button", { name: "M15" }));
+    expect(await screen.findByText("Подтверждённые рыночные свечи сделки недоступны.")).toBeInTheDocument();
+    expect(screen.queryByText("Свечи Bybit · M5")).not.toBeInTheDocument();
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 422,
+      json: async () => ({ error: "episode_market_window_too_large" }) });
+    fireEvent.click(within(controls).getByRole("button", { name: "M1" }));
+    expect(await screen.findByText(/окно сделки превышает 500 свечей/)).toBeInTheDocument();
+    expect(screen.queryByRole("application", { name: "Рыночный свечной график сделки" })).not.toBeInTheDocument();
   });
 
   it("accepts exact source identity, ignores Editor corrections and preserves original ray", () => {
