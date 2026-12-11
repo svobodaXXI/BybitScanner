@@ -262,6 +262,36 @@ describe("account-wide PAPER Full Close reconciliation", () => {
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/full-close")).toHaveLength(1);
   });
 
+  it("discloses stale retained positions after a failed refresh and retries inventory without replaying close", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(inventory([position]))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: vi.fn().mockResolvedValue({ status: "unknown", reconciliation_required: true }),
+      })
+      .mockRejectedValueOnce(new Error("inventory unavailable"))
+      .mockResolvedValueOnce(inventory([]));
+    vi.stubGlobal("fetch", fetchMock);
+    renderOverlay();
+
+    await confirmFullClose();
+
+    expect(await screen.findByText("Не удалось обновить позиции — показаны последние полученные данные")).toBeInTheDocument();
+    expect(screen.getByText("BTCUSDT")).toBeInTheDocument();
+    expect(screen.getByLabelText("Всего рабочих объёмов")).toHaveTextContent("⚔ —");
+    expect(screen.getByRole("button", { name: "Закрыть позицию BTCUSDT" })).toBeDisabled();
+    const retry = screen.getByRole("button", { name: "Повторить" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    fireEvent.click(retry);
+
+    expect(await screen.findByText("Нет открытых позиций")).toBeInTheDocument();
+    expect(screen.queryByText(/показаны последние полученные данные/)).not.toBeInTheDocument();
+    expect(screen.queryByText("BTCUSDT")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Закрыть список позиций" })).toBeEnabled();
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/full-close")).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/open-positions")).toHaveLength(3);
+  });
+
   it("settles an ambiguous close when authoritative inventory confirms FLAT", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(inventory([position]))
