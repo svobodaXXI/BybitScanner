@@ -38,14 +38,15 @@ restart, and expected outcome. Never require the user to infer missing setup.
 Immediately before sending any response that requires user action, verify that:
 
 1. the action is objectively necessary now;
-2. the same required fact cannot be obtained directly by the assistant through an available repository/file connector
-   or other non-user tool; and if the fact is host-local, the requested action is an automated collector rather than
+2. the required fact or authorized operation cannot reasonably be obtained or completed directly by the assistant through
+   an available repository/file connector or other non-user tool; select the execution surface under `80-development.md` §7.0 before delegation; and if the fact is host-local, the requested action is an automated collector rather than
    a request for the owner to manually search, inspect, filter, correlate or transcribe diagnostic evidence;
 3. it is the next dependent step, not a premature later step;
 4. required terminal, process, directory, and runtime state is known;
 5. every command, text, or payload intended for copying is alone in a dedicated code block;
 6. any exact requested user reply follows §2.2.5: mandatory approval is a functional bounded affirmative/decline
-   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`;
+   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`.
+   For a necessary delegated agent prompt, §2.2.5 also requires a functional exact-payload copy control when available;
 7. current communication authority has been loaded and, if this protocol changed during the session, its changed
    communication/workflow sections have been reloaded;
 8. when the action operates on a project component, its real entrypoint, dependency chain and side effects have
