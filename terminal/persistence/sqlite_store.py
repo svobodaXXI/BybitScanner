@@ -934,8 +934,13 @@ def _robot_candidate_view_from_packed(
     try:
         state = row[5]
         snapshot_payload = row[9]
-        snapshot = snapshot_payload if snapshot_payload is not None else {}
-    except (IndexError, TypeError) as exc:
+        # Only objects are embedded by SQL. Other JSON remains text so
+        # JSON null cannot masquerade as an intentionally omitted snapshot.
+        if isinstance(state, str):
+            state = json.loads(state) if state else None
+        snapshot = (json.loads(snapshot_payload) if isinstance(snapshot_payload, str)
+                    else snapshot_payload if snapshot_payload is not None else {})
+    except (IndexError, TypeError, json.JSONDecodeError) as exc:
         raise SchemaError("persisted Robot candidate projection is corrupt") from exc
     if not isinstance(snapshot, dict) or (state is not None and not isinstance(state, dict)):
         raise SchemaError("persisted Robot candidate JSON must contain objects")
@@ -6603,16 +6608,19 @@ class SQLiteStore:
         ).fetchone() is not None:
             linked_source += f" INDEXED BY {linked_index}"
         # Embed valid state/snapshot JSON in the one outer array. Python then
-        # parses the complete projection once, rather than parsing thousands of
-        # escaped JSON strings again. Invalid state remains text and therefore
-        # fails the same object validation below; snapshot hashes are unchanged.
+        # parses the normal object projection once. Non-object or invalid
+        # JSON remains text for the legacy decoder/validation semantics;
+        # in particular SQL NULL and persisted JSON null must stay distinct.
         packed_columns = (
             "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
             "CASE WHEN robot_state_json IS NULL THEN NULL "
-            "WHEN json_valid(robot_state_json) THEN json(robot_state_json) "
-            "ELSE robot_state_json END, state_revision, approved_at_ms, updated_at_ms, "
+            "WHEN json_valid(robot_state_json) THEN CASE "
+            "WHEN json_type(robot_state_json)='object' THEN json(robot_state_json) "
+            "ELSE robot_state_json END ELSE robot_state_json END, "
+            "state_revision, approved_at_ms, updated_at_ms, "
             "CASE WHEN snapshot IS NULL THEN NULL WHEN json_valid(snapshot) "
-            "THEN json(snapshot) ELSE snapshot END"
+            "THEN CASE WHEN json_type(snapshot)='object' THEN json(snapshot) "
+            "ELSE snapshot END ELSE snapshot END"
         )
         # The raw IS NOT NULL predicate preserves json_extract semantics even
         # for JSON accepted by json_extract but not by strict json_valid.
