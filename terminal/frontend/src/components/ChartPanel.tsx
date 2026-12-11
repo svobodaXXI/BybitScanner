@@ -47,7 +47,7 @@ import {
   translateLogicalRangeByPixels,
   translatePriceRangeByPixels,
 } from "../chart/gestureMath";
-import { chartPriceFormat } from "../chart/priceFormat";
+import { chartPriceFormat, historicalChartPriceFormat } from "../chart/priceFormat";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
 import { candleCloseStatus } from "../chart/candleCloseStatus";
 import { createFrameBatcher } from "../chart/frameBatcher";
@@ -284,6 +284,10 @@ export function ChartPanel({
   const candles = useMemo(() => newSignalMode && preceding
     ? [...preceding.candles, ...baseCandles] : baseCandles,
     [newSignalMode, preceding, baseCandles]);
+  const historicalPriceCandles = tickSize === null && (editorMode || readOnly) ? candles : null;
+  const displayPriceFormat = useMemo(() => tickSize !== null ? chartPriceFormat(tickSize)
+    : historicalPriceCandles ? historicalChartPriceFormat(historicalPriceCandles) : null,
+    [tickSize, historicalPriceCandles]);
   const [precedingStatus, setPrecedingStatus] = useState("");
   const expandedDraftKey = editorMode && signalIdentity && snapshotRevision && barsSha256
     ? JSON.stringify(["bybitscanner:expanded-owner-draft:v1", symbol, timeframe, signalIdentity,
@@ -790,9 +794,8 @@ export function ChartPanel({
     setRenderTick((v) => v + 1);
   }, [candles, editorMode, signalIdentity, referenceDrawings, precedingCount]);
   useEffect(() => {
-    const priceFormat = tickSize === null ? null : chartPriceFormat(tickSize);
-    if (priceFormat) seriesRef.current?.applyOptions({ priceFormat });
-  }, [tickSize]);
+    if (displayPriceFormat) seriesRef.current?.applyOptions({ priceFormat: displayPriceFormat });
+  }, [displayPriceFormat]);
   useEffect(() => {
     const series = seriesRef.current;
     if (!series) return;
@@ -825,9 +828,8 @@ export function ChartPanel({
     averageEntryLineRef.current.applyOptions({ price });
   }, [averageEntryPrice, symbol]);
   const drawingPriceFormatter = useMemo(() => {
-    const format = tickSize === null ? null : chartPriceFormat(tickSize);
-    return format?.formatter ?? ((price: number) => price.toFixed(4));
-  }, [tickSize]);
+    return displayPriceFormat?.formatter ?? ((price: number) => price.toFixed(4));
+  }, [displayPriceFormat]);
   const coordinates = useMemo<DrawingCoordinates>(() => {
     void renderTick;
     return {
