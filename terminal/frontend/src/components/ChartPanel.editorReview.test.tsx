@@ -425,6 +425,37 @@ it("isolates original ray and Fibonacci drawings from new-signal mode and restor
   expect(overlay()?.drawings).toEqual(corrected);
 });
 
+it("preserves owner Fibonacci anchors and undo history when selecting Box and movement", () => {
+  render(<ChartPanel candles={[]} tickSize={null} editorMode
+    signalIdentity="proposal-classification-preserves-draft-test"
+    originalPattern="Triangle Compression" />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0]!;
+  const fib: DrawingObject = {
+    id: "owner-fibo", type: "fibonacci",
+    anchors: [{ logical: 2, price: 0.0092 }, { logical: 7, price: 0.0087 }],
+    style: { color: "#8195aa", lineWidth: 1.5 }, locked: false, hidden: false,
+  };
+  const adjusted: DrawingObject = {
+    ...fib, anchors: [fib.anchors[0], { logical: 8, price: 0.0086 }],
+  };
+  act(() => overlay().onCommit([fib]));
+  act(() => overlay().onCommit([adjusted]));
+  expect(overlay().drawings).toEqual([adjusted]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Тип нового сигнала" }),
+    { target: { value: "Ikigai Box" } });
+  expect(overlay().drawings).toEqual([adjusted]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Направление движения графика" }),
+    { target: { value: "DOWN" } });
+  expect(overlay().drawings).toEqual([adjusted]);
+  expect(overlay().referenceDrawings).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
+  expect(overlay().drawings).toEqual([fib]);
+  fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
+  expect(overlay().drawings).toEqual([]);
+  expect(screen.getByRole("button", { name: "Undo drawing" })).toBeDisabled();
+});
+
 it("pans new-signal crosshair mode and routes the mouse wheel to the correct axis", async () => {
   const view = render(<ChartPanel candles={[]} tickSize={null} editorMode
     signalIdentity="clean-canvas-navigation" originalPattern="Rising Wedge" />);
