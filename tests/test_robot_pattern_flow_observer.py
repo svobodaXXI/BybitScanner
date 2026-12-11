@@ -2059,10 +2059,38 @@ class ObserverTests(unittest.TestCase):
                             freeze_trace.append("protected quote frozen")
                             return result
 
-                        # Observe the actual existing owner call, without another
-                        # clock read, quote, reservation or protection decision.
-                        with patch("robot_entry_limit.freeze_triangle_impulse_intent",
-                                   side_effect=trace_freeze):
+                        from terminal.application import triangle_impulse_entry, robot_reentry_adapter, robot_portfolio
+                        reserve = triangle_impulse_entry.reserve_triangle_first_impulse
+                        propose = robot_reentry_adapter.triangle_first_impulse_campaign_proposal
+                        capital_available = robot_portfolio.entry_capital_available
+
+                        def trace_reserve(*args, **kwargs):
+                            result = reserve(*args, **kwargs)
+                            freeze_trace.append(f"reservation returned {result is not None}")
+                            return result
+
+                        def trace_propose(*args, **kwargs):
+                            result = propose(*args, **kwargs)
+                            freeze_trace.append(f"campaign proposal: {result is not None}")
+                            return result
+
+                        def trace_capital(*args, **kwargs):
+                            result = capital_available(*args, **kwargs)
+                            freeze_trace.append(f"capital available: {result}")
+                            return result
+
+                        class TracedRollback(triangle_impulse_entry._RollbackEntry):
+                            def __init__(self, message):
+                                freeze_trace.append(f"rollback: {message}")
+                                super().__init__(message)
+
+                        # Observe actual owner decisions; no extra quote,
+                        # clock, reserve, order or risk evaluation.
+                        with patch("robot_entry_limit.freeze_triangle_impulse_intent", side_effect=trace_freeze), \
+                             patch.object(triangle_impulse_entry, "reserve_triangle_first_impulse", side_effect=trace_reserve), \
+                             patch.object(robot_reentry_adapter, "triangle_first_impulse_campaign_proposal", side_effect=trace_propose), \
+                             patch.object(robot_portfolio, "entry_capital_available", side_effect=trace_capital), \
+                             patch.object(triangle_impulse_entry, "_RollbackEntry", TracedRollback):
                             committed = runtime.call(commit)
                         self.assertIsNotNone(
                             committed, f"native {pattern} entry refused; freeze trace={freeze_trace!r}")
