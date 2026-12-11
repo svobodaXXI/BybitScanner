@@ -322,6 +322,65 @@ class ShadowObserverTests(unittest.TestCase):
             finally:
                 db.store.close()
 
+    def test_ascending_targeting_at_cap_does_not_reserve_or_erase_ownership(self):
+        self._check_flat_triangle_targeting_at_cap_does_not_reserve_or_erase_ownership(descending=False)
+
+    def test_descending_targeting_at_cap_does_not_reserve_or_erase_ownership(self):
+        self._check_flat_triangle_targeting_at_cap_does_not_reserve_or_erase_ownership(descending=True)
+
+    def _check_flat_triangle_targeting_at_cap_does_not_reserve_or_erase_ownership(self, *, descending):
+        from unittest.mock import patch
+        from terminal.application.robot_autopilot_shadow import admit_arrived_auto_candidate
+        from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+        from tests.test_robot_state_machine import AscendingNativeTargetingTests
+
+        candidate, _, now = AscendingNativeTargetingTests().fixture(descending=descending)
+        snapshot = candidate["signal_snapshot"]
+        db = self._db(autopilot="PAPER_AUTO")
+        for index in range(19):
+            db.store.create_robot_candidate(
+                candidate_id=f"phys-{index}", trading_account_id=ACCOUNT,
+                symbol=Symbol(f"PH{index}USDT"), status="APPROVED",
+                signal_snapshot={"pattern": "Falling Wedge", "slot": index},
+                approved_at_ms=2000 + index, updated_at_ms=2000 + index,
+            )
+
+        def arrive(ref):
+            create_signal_snapshot(snapshot, timeframe="5", store_dir=db.candidates,
+                                   candidate_id=ref)
+            return admit_arrived_auto_candidate(
+                db.store, ACCOUNT, source=SOURCE_SCANNER, candidate_ref=ref,
+                protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+                candidate_store_dir=db.candidates, clock_ms=lambda: now)
+
+        with patch.dict("os.environ", {"BYBITSCANNER_STOP_REENTRY_AUTO": "1"}):
+            admitted = arrive("ascending-targeting")
+            self.assertEqual((admitted.result.outcome, admitted.result.reason_code),
+                             (OUTCOME_ALLOW, REASON_ELIGIBLE))
+            self.assertTrue(admitted.candidate_created)
+            self.assertEqual(admitted.facts.portfolio_facts["occupied_ro"], 19)
+            self.assertEqual(admitted.facts.portfolio_facts["new_reserve_ro"], 0)
+            record = db.store.get_robot_candidate("ascending-targeting")
+            self.assertEqual(record.signal_snapshot["pattern"],
+                                 "Descending Triangle" if descending else "Ascending Triangle")
+            self.assertEqual(record.robot_state["phase"], "WAITING_BREAKOUT")
+            self.assertIsNone(record.robot_state["direction"])
+            self.assertEqual(record.robot_state["entry_capital_stage"]["stage"],
+                             TARGETING_CAPITAL_STAGE)
+            self.assertIsNone(db.store.get_robot_reentry_attempt_index(
+                ACCOUNT, record.candidate_id))
+            self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, record.symbol), ())
+            facts = collect_portfolio_facts(db.store, ACCOUNT)
+            self.assertTrue(facts["available"])
+            self.assertEqual(facts["occupied_ro"], 19)
+            self.assertIn(record.candidate_id,
+                          {item["candidate_id"] for item in facts["targeting_ideas"]})
+            self.assertIn(record.symbol.value, facts["owned_symbols"])
+            duplicate = arrive("ascending-duplicate")
+            self.assertEqual((duplicate.result.outcome, duplicate.result.reason_code),
+                             (OUTCOME_WAIT, REASON_SYMBOL_OWNED))
+            self.assertIsNone(db.store.get_robot_candidate("ascending-duplicate"))
+
     def test_paper_auto_ignores_pending_reservations_and_converts_own_ro_once(self):
         from terminal.application.robot_autopilot_shadow import admit_paper_auto_candidate
 

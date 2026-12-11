@@ -86,6 +86,172 @@ class ScannerWedgeClosedCandleCutoffTests(unittest.TestCase):
         self.assertEqual(result["result"]["scanner_source_candle_time_ms"],
                          int(decided.iloc[-1]["time"]))
 
+
+    def test_equal_high_family_uses_closed_m5_even_without_legacy_pivots(self):
+        frame = _frame()
+        geometry = {"upper_line": {"anchor_index": 10},
+                    "lower_line": {"anchor_index": 20}}
+        with patch.object(core, "load_candles", return_value=frame), \
+             patch.object(core, "find_pivots", return_value=([], [])), \
+             patch.object(core, "analyze_ascending", return_value={
+                 "pattern": "Ascending Triangle", "geometry": geometry,
+             }) as ascending, \
+             patch.object(core, "confirm_signal", return_value={}), \
+             patch.object(core, "calculate_final_score", return_value=70), \
+             patch.object(core, "evaluate_quality", return_value={}), \
+             patch.object(core, "evaluate_signal", return_value={"approved": True}), \
+             patch.object(core, "create_signal_payload", return_value={}), \
+             patch.object(core, "project_frozen_geometry_to_robot_1m", return_value={}), \
+             patch.object(core, "build_scanner_geometry_cursor_anchor", return_value={}), \
+             patch.object(core, "create_chart") as chart, \
+             patch.object(core.time, "time_ns", return_value=NOW_MS * 1_000_000):
+            result = core.analyze_symbol("TESTUSDT", timeframe="5")
+        self.assertIsNone(result["result"])
+        self.assertEqual(result["ascending_result"]["pattern"], "Ascending Triangle")
+        self.assertTrue(result["ascending_result"]["robot_handoff_ready"])
+        self.assertFalse(result["ascending_result"]["scanner_observational_only"])
+        self.assertEqual(ascending.call_count, 2)
+        decided, index = ascending.call_args_list[0].args
+        self.assertEqual(ascending.call_args_list[1].kwargs, {"direction": "SHORT"})
+        self.assertIsNone(result["descending_result"])
+        self.assertEqual(index, 58)
+        pd.testing.assert_frame_equal(decided, result["wedge_decision_candles"])
+        chart.assert_not_called()  # rendered only on the ordinary delivery edge
+
+    def test_ascending_native_scanner_filter_and_frozen_targeting(self):
+        # Real detector, score, confirmation, filter and cursor. Only market
+        # input and configuration are controlled. Archived OHLC lacks volume,
+        # so NaN means unavailable, never a fabricated volume confirmation.
+        import json
+        from pathlib import Path
+        from tests.test_geometry_ascending_triangle import _candles
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+
+        synthetic = _candles()
+        synthetic["time"] = (pd.RangeIndex(len(synthetic))+1)*300_000
+        synthetic["volume"] = 1.0
+        cases = [("SYNTHETIC", synthetic, 205, True)]
+        root = Path(__file__).resolve().parent / "fixtures" / "geometry_gold"
+        for filename, cutoff in [
+            ("EIGENUSDT_5m_early_impulse_20261124.json", 137),
+            ("CLUSDT_5m_strict_lower_20261112.json", 192),
+        ]:
+            source = json.loads((root / filename).read_text(encoding="utf-8"))
+            if "ohlc_int" in source:
+                frame = pd.DataFrame(source["ohlc_int"], columns=["open","high","low","close"])
+            else:
+                frame = pd.DataFrame(source["candles"], columns=source["columns"])
+            frame[["open","high","low","close"]] /= source["price_scale"]
+            first_open = source.get("first_open_ms", source.get("first_open_time_ms"))
+            frame["time"] = first_open + pd.RangeIndex(len(frame))*300_000
+            frame["volume"] = float("nan")
+            cases.append((source["symbol"], frame, cutoff, False))
+
+        for symbol, frame, cutoff, synthetic_case in cases:
+            with self.subTest(symbol=symbol), patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+                prefix = frame.iloc[:cutoff+1].copy()
+                result = core._ascending_result(symbol, "5", prefix)
+                if synthetic_case:
+                    self.assertIsNotNone(result)
+                    self.assertTrue(result["signal"]["approved"])
+                    self.assertEqual(result["confirmation"]["direction"], "WAIT")
+                if result is None:
+                    print("ASCENDING_SCANNER_FILTER", json.dumps({
+                        "symbol": symbol, "geometry_classified": False,
+                    }))
+                    continue
+                self.assertEqual(result["pattern"], "Ascending Triangle")
+                self.assertTrue(result["robot_handoff_ready"])
+                self.assertFalse(result["scanner_observational_only"])
+                self.assertIsNotNone(result["scanner_formation_id"])
+                self.assertEqual(result["scanner_source_candle_time_ms"], int(prefix.iloc[-1]["time"]))
+                self.assertEqual(result["robot_geometry"]["upper_line"]["slope"], 0)
+                self.assertEqual(result["scanner_geometry_cursor"]["geometry_index"], cutoff)
+                self.assertIsNotNone(build_wedge_geometry_snapshot(
+                    "scanner-filter", symbol, "5", result["geometry"], prefix,
+                    now_ms=int(prefix.iloc[-1]["time"])+300_000))
+                if not synthetic_case:
+                    self.assertFalse(result["confirmation"]["volume"])
+                print("ASCENDING_SCANNER_FILTER", json.dumps({
+                    "symbol": symbol, "geometry_classified": True,
+                    "volume_available": synthetic_case, "score": result["final_score"],
+                    "quality": result["quality"]["quality"],
+                    "signal_approved": result["signal"]["approved"],
+                    "confirmation_direction": result["confirmation"]["direction"],
+                    "formation_id": result["scanner_formation_id"],
+                    "robot_handoff_ready": result["robot_handoff_ready"],
+                }, default=lambda value: value.item(), sort_keys=True))
+
+    def test_short_native_scanner_filter_and_frozen_targeting(self):
+        from tests.test_geometry_ascending_triangle import _candles
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+
+        long = _candles()
+        short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                  high=220-long.low, low=220-long.high))
+        short["time"] = (pd.RangeIndex(len(short))+1)*300_000
+        short["volume"] = 1.0
+        prefix = short.iloc[:206].copy()
+        with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+            result = core._ascending_result("TESTUSDT", "5", prefix, direction="SHORT")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["pattern"], "Descending Triangle")
+        self.assertTrue(result["signal"]["approved"])
+        self.assertEqual(result["confirmation"]["direction"], "WAIT")
+        self.assertTrue(result["robot_handoff_ready"])
+        self.assertFalse(result["scanner_observational_only"])
+        self.assertEqual(result["robot_geometry"]["lower_line"]["slope"], 0)
+        self.assertEqual(result["scanner_geometry_cursor"]["geometry_index"], 205)
+        self.assertEqual(result["scanner_source_candle_time_ms"], int(prefix.iloc[-1]["time"]))
+        self.assertEqual(result["scanner_formation_id"],
+                         f"{int(prefix.iloc[120]['time'])}:{int(prefix.iloc[100]['time'])}")
+        snapshot = build_wedge_geometry_snapshot(
+            "short-filter", "TESTUSDT", "5", result["geometry"], short,
+            now_ms=int(prefix.iloc[-1]["time"])+300_000)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
+        self.assertEqual(len(snapshot["bars"]), 206)
+        self.assertIsNone(core._ascending_result("TESTUSDT", "1", prefix, direction="SHORT"))
+
+    def test_short_cake_real_scanner_filter_and_frozen_targeting(self):
+        import json
+        from pathlib import Path
+        from signal_geometry_producer import build_wedge_geometry_snapshot
+        source = json.loads((Path(__file__).parent / "fixtures" / "l_shape_currency"
+                             / "CAKEUSDT_5m_window.json").read_text(encoding="utf-8"))
+        frame = pd.DataFrame(source["candles"])
+        # This archive carries OHLC only; do not fabricate volume confirmation.
+        frame["volume"] = float("nan")
+        cutoff = 125
+        prefix = frame.iloc[:cutoff+1].copy()
+        with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+            result = core._ascending_result("CAKEUSDT", "5", prefix, direction="SHORT")
+        self.assertIsNotNone(result)
+        self.assertEqual(result["pattern"], "Descending Triangle")
+        self.assertTrue(result["robot_handoff_ready"])
+        self.assertFalse(result["scanner_observational_only"])
+        self.assertEqual(result["scanner_formation_id"],
+                         f"{int(prefix.iloc[91]['time'])}:{int(prefix.iloc[80]['time'])}")
+        self.assertEqual(result["scanner_source_candle_time_ms"], int(prefix.iloc[-1]["time"]))
+        self.assertEqual(result["scanner_geometry_cursor"]["geometry_index"], cutoff)
+        self.assertEqual(result["robot_geometry"]["lower_line"]["slope"], 0)
+        self.assertAlmostEqual(result["robot_geometry"]["lower_line"]["intercept"], 2.665)
+        self.assertFalse(result["confirmation"]["volume"])
+        snapshot = build_wedge_geometry_snapshot(
+            "short-cake-filter", "CAKEUSDT", "5", result["geometry"], frame,
+            now_ms=int(prefix.iloc[-1]["time"])+300_000)
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(len(snapshot["bars"]), cutoff+1)
+        self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
+        print("DESCENDING_SCANNER_FILTER", json.dumps({
+            "symbol": "CAKEUSDT", "score": result["final_score"],
+            "quality": result["quality"]["quality"],
+            "signal_approved": result["signal"]["approved"],
+            "confirmation_direction": result["confirmation"]["direction"],
+            "formation_id": result["scanner_formation_id"],
+            "robot_handoff_ready": result["robot_handoff_ready"],
+        }, default=lambda value: value.item(), sort_keys=True))
+
     def test_fully_closed_latest_bar_is_retained(self):
         frame = _frame()
         cutoff = int(frame.iloc[-1]["time"]) + 5 * 60_000

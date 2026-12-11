@@ -127,6 +127,20 @@ class TelegramSignalFormattingTests(unittest.TestCase):
                     ))
                     self.assertTrue(message.splitlines()[1].startswith(arrow))
 
+    def test_flat_triangle_arrow_is_fixed_before_impulse(self):
+        for pattern, expected, potential in (
+            ("Ascending Triangle", "↑ Поджатие (+2.29%)", 2.29),
+            ("Descending Triangle", "↓ Поджатие (-2.29%)", -2.29),
+        ):
+            for direction in ("WAIT", "LONG", "SHORT"):
+                with self.subTest(pattern=pattern, direction=direction):
+                    message = notification.format_signal(self._result(
+                        pattern=pattern, timeframe="5",
+                        confirmation={"direction": direction},
+                        potential={"signed_percent": potential},
+                    ))
+                    self.assertEqual(message.splitlines()[1], expected)
+
     def test_timeframe_line_uses_russian_compact_rendering(self):
         message = notification.format_signal(self._result(timeframe="5"))
 

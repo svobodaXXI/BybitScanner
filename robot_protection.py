@@ -1172,11 +1172,10 @@ def triangle_latest_opposite_extreme(
     ambiguous counted touch provenance rejects the preview; an earlier
     more distant extreme must not silently replace the latest confirmed one.
     """
-    from robot_state_machine import TRIANGLE_PATTERN, triangle_targeting_context
+    from robot_state_machine import triangle_pattern_directions, triangle_targeting_context
 
     try:
-        if (signal_snapshot.get("pattern") != TRIANGLE_PATTERN
-                or direction not in (DIRECTION_LONG, DIRECTION_SHORT)):
+        if direction not in triangle_pattern_directions(signal_snapshot.get("pattern")):
             raise RobotProtectionError("Triangle structural direction unavailable")
         geometry = signal_snapshot["geometry"]
         current = geometry["current_index"]
@@ -1211,11 +1210,31 @@ def triangle_latest_opposite_extreme(
         raise RobotProtectionError("Triangle frozen structural provenance invalid") from exc
 
 
+def triangle_frozen_reference_target(
+    signal_snapshot: Mapping[str, Any], direction: str,
+) -> tuple[Decimal, Decimal]:
+    """Use one frozen native target in quote, intent and actual-fill protection."""
+    from robot_state_machine import TRIANGLE_PATTERN, triangle_pattern_directions
+    from geometry.ascending_triangle import compression_frozen_reference_target
+
+    if not isinstance(signal_snapshot, Mapping):
+        raise RobotProtectionError("Triangle frozen snapshot unavailable")
+    pattern = signal_snapshot.get("pattern")
+    if direction not in triangle_pattern_directions(pattern):
+        raise RobotProtectionError("Triangle structural direction unavailable")
+    if pattern == TRIANGLE_PATTERN:
+        return wedge_frozen_reference_target(signal_snapshot, direction)
+    terms = compression_frozen_reference_target(signal_snapshot.get("geometry"), direction)
+    if terms is None:
+        raise RobotProtectionError("Compression frozen first-wave target unproven")
+    return terms
+
+
 def _triangle_protection_preview(
     signal_snapshot, direction, extreme, *, proposed_entry, quantity,
     tick_size, estimated_entry_fee,
 ) -> TriangleProtectionPreview:
-    reference, target = wedge_frozen_reference_target(signal_snapshot, direction)
+    reference, target = triangle_frozen_reference_target(signal_snapshot, direction)
     take = frozen_take_90(
         direction, frozen_signal_reference_price=reference,
         frozen_scanner_target_price=target,

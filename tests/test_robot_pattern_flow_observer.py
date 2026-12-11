@@ -1587,6 +1587,9 @@ class ObserverTests(unittest.TestCase):
     def test_ascending_native_m5_admission_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False, ascending=True)
 
+    def test_descending_native_m5_admission_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, descending=True)
+
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
         self._native_boundary_entry(wedge=True)
 
@@ -1620,9 +1623,10 @@ class ObserverTests(unittest.TestCase):
 
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
-                               retry_over_budget=False, ascending=False):
+                               retry_over_budget=False, ascending=False, descending=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
+        from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
         from scanner_geometry_cursor import (
             build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
@@ -1636,6 +1640,9 @@ class ObserverTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         triangle = not (wedge or l_shape or mirror)
+        compression = ascending or descending
+        direction = "SHORT" if descending else "LONG"
+        pattern = "Descending Triangle" if descending else "Ascending Triangle"
         # Account predates Moscow midnight; the real daily-loss gate stays on.
         offset = 20_000 * 86_400_000
         raw, detached, _, recent, window, now = L200WindowTests().recent_fixture(day_offset=offset)
@@ -1659,19 +1666,39 @@ class ObserverTests(unittest.TestCase):
         if ascending:
             geometry.update(
                 geometry_family="ascending_triangle",
-                upper_line={"slope": 0.0, "intercept": 101.0},
+                upper_line={"slope": 0.0, "intercept": 101.0, "anchor_index": 92},
                 apex={"index": 103, "price": 101.0, "valid_intersection": True},
             )
             geometry["pair_metrics"]["anchor_sequence"] = {
                 "family": "ascending_triangle", "valid": True,
                 "first_wave_single": True, "resistance": 101.0,
                 "first_wave_height": 10.0,
-                "first_wave_anchors": [{"index": 90, "price": 91.0},
-                                       {"index": 92, "price": 101.0}],
+                "primary_anchor": 90, "secondary_anchor": 92,
+                "first_wave_anchors": [{"index": 90, "price": 91.0, "type": "low"},
+                                       {"index": 92, "price": 101.0, "type": "high"}],
+            }
+        if descending:
+            geometry.update(
+                geometry_family="descending_triangle",
+                upper_line={"slope": -1.0, "intercept": 204.0},
+                lower_line={"slope": 0.0, "intercept": 101.0, "anchor_index": 92},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "descending_triangle", "valid": True,
+                "first_wave_single": True, "support": 101.0,
+                "first_wave_height": 10.0,
+                "primary_anchor": 90, "secondary_anchor": 92,
+                "first_wave_anchors": [{"index": 90, "price": 111.0, "type": "high"},
+                                       {"index": 92, "price": 101.0, "type": "low"}],
+            }
+            geometry["touches"] = {
+                "lower_touch_points": [{"index": 99, "price": "101", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
             }
         source_ms = offset + 1_500_000
         snapshot = {
-            "pattern": ("Ascending Triangle" if ascending else
+            "pattern": (pattern if compression else
                         "Falling Wedge" if wedge else "Triangle Compression"),
             "symbol": symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
@@ -1711,6 +1738,29 @@ class ObserverTests(unittest.TestCase):
         frames = deepcopy(detached["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**detached, "book_frames": frames}
+
+        def reflected_price(price):
+            return str(Decimal("202") - Decimal(price))
+
+        if descending:
+            # Mirror the synthetic L2 and publicTrade evidence, including REST
+            # overlap; production receipt, Admission and execution stay real.
+            mirrored_frames = []
+            for stamp, frame in frames:
+                data = frame["data"]
+                mirrored_frames.append((stamp, {**frame, "data": {**data,
+                    "b": [[reflected_price(price), qty] for price, qty in data["a"]],
+                    "a": [[reflected_price(price), qty] for price, qty in data["b"]],
+                }}))
+            prints = tuple(replace(p, price=Decimal(reflected_price(p.price)),
+                                   side="Sell" if p.side == "Buy" else "Buy")
+                           for p in detached["tape"]["prints"])
+            detached = {**detached, "book_frames": tuple(mirrored_frames),
+                        "tape": {**detached["tape"], "prints": prints}}
+            recent = deepcopy(recent)
+            for row in recent["result"]["list"]:
+                row["price"] = reflected_price(row["price"])
+                row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
         ctx = _Context(detached["tape"])
         hub = SimpleNamespace(
             list_contexts=lambda: (ctx,),
@@ -1723,6 +1773,8 @@ class ObserverTests(unittest.TestCase):
         )
         clock = [offset - 4 * 3_600_000]
         def book(bid, ask):
+            if descending:
+                bid, ask = reflected_price(ask), reflected_price(bid)
             return NormalizedOrderBook(
                 symbol=symbol, health=BookHealth.READY, received_at_ms=clock[0],
                 bids=(PriceLevel(Price(Decimal(bid)), Quantity(Decimal("1000"))),),
@@ -1764,12 +1816,12 @@ class ObserverTests(unittest.TestCase):
                     return owner.store.save_robot_candidate_state(
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
-                if ascending:
+                if compression:
                     from robot_candidate_store import create_signal_snapshot
                     from terminal.application.robot_admission import admit_robot_candidate, RobotAdmissionRejected
                     from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
                     candidates = Path(temp) / "scanner-candidates"
-                    identity = "ascending-native-e2e"
+                    identity = "descending-native-e2e" if descending else "ascending-native-e2e"
                     create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id=identity)
                     create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id="ascending-duplicate")
                     def admit(owner, candidate_id):
@@ -1779,7 +1831,7 @@ class ObserverTests(unittest.TestCase):
                                 clock_ms=lambda: clock[0])
                     record, created = runtime.call(lambda owner: admit(owner, identity))
                     self.assertTrue(created)
-                    self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+                    self.assertEqual(record.signal_snapshot["pattern"], pattern)
                     self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)
                     self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                         account, record.candidate_id)))
@@ -1959,6 +2011,7 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(len(observer.get_triangle_recent(record)), 1)
                     self.assertTrue(observer.pin_triangle_recent_for_entry(record))
                     self.assertEqual(triangle_flow_bounds(record, window[0]),
+                                     (Decimal("101"), Decimal("103")) if descending else
                                      (Decimal("99"), Decimal("101")))
                     pin = observer.pin_triangle_recent_for_entry
                     source_current = observer.triangle_impulse_source_current
@@ -1970,19 +2023,84 @@ class ObserverTests(unittest.TestCase):
                         with patch.object(owner._robot_breakout_monitor, "_get_closed_candle",
                                           side_effect=AssertionError("Triangle candle entry forbidden")):
                             self.assertFalse(owner._robot_breakout_monitor._advance_one(record))
-                    if ascending:
+                    if compression:
                         receipt, = observer.get_triangle_recent(record)
-                        self.assertEqual(receipt.pattern, "Ascending Triangle")
-                        self.assertEqual(receipt.absorption.direction, "LONG")
+                        self.assertEqual(receipt.pattern, pattern)
+                        self.assertEqual(receipt.absorption.direction, direction)
+                        from robot_protection import (
+                            RobotProtectionError, triangle_frozen_reference_target,
+                            triangle_latest_opposite_extreme,
+                        )
+                        self.assertEqual(triangle_frozen_reference_target(record.signal_snapshot, direction),
+                                         (Decimal("101"), Decimal("91" if descending else "111")))
+                        with self.assertRaises(RobotProtectionError):
+                            triangle_latest_opposite_extreme(record.signal_snapshot, "LONG" if descending else "SHORT")
+                        invalid = deepcopy(record.signal_snapshot)
+                        del invalid["geometry"]["pair_metrics"]["anchor_sequence"]["first_wave_anchors"]
+                        with self.assertRaises(RobotProtectionError):
+                            triangle_frozen_reference_target(invalid, direction)
                         runtime.call(verify_no_candle_entry)
                         self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                             account, record.candidate_id)))
-                    committed = runtime.call(commit)
-                    self.assertIsNotNone(committed, "native Triangle admission/entry refused")
-                    if ascending:
+                    if compression:
+                        from robot_entry_limit import freeze_triangle_impulse_intent, RobotEntryLimitError
+
+                        freeze_trace = []
+
+                        def trace_freeze(*args, **kwargs):
+                            try:
+                                result = freeze_triangle_impulse_intent(*args, **kwargs)
+                            except RobotEntryLimitError as exc:
+                                cause = exc
+                                while cause is not None:
+                                    freeze_trace.append(f"{type(cause).__name__}: {cause}")
+                                    cause = cause.__cause__
+                                raise
+                            freeze_trace.append("protected quote frozen")
+                            return result
+
+                        from terminal.application import triangle_impulse_entry, robot_reentry_adapter, robot_portfolio
+                        reserve = triangle_impulse_entry.reserve_triangle_first_impulse
+                        propose = robot_reentry_adapter.triangle_first_impulse_campaign_proposal
+                        capital_available = robot_portfolio.entry_capital_available
+
+                        def trace_reserve(*args, **kwargs):
+                            result = reserve(*args, **kwargs)
+                            freeze_trace.append(f"reservation returned {result is not None}")
+                            return result
+
+                        def trace_propose(*args, **kwargs):
+                            result = propose(*args, **kwargs)
+                            freeze_trace.append(f"campaign proposal: {result is not None}")
+                            return result
+
+                        def trace_capital(*args, **kwargs):
+                            result = capital_available(*args, **kwargs)
+                            freeze_trace.append(f"capital available: {result}")
+                            return result
+
+                        class TracedRollback(triangle_impulse_entry._RollbackEntry):
+                            def __init__(self, message):
+                                freeze_trace.append(f"rollback: {message}")
+                                super().__init__(message)
+
+                        # Observe actual owner decisions; no extra quote,
+                        # clock, reserve, order or risk evaluation.
+                        with patch("robot_entry_limit.freeze_triangle_impulse_intent", side_effect=trace_freeze), \
+                             patch.object(triangle_impulse_entry, "reserve_triangle_first_impulse", side_effect=trace_reserve), \
+                             patch.object(robot_reentry_adapter, "triangle_first_impulse_campaign_proposal", side_effect=trace_propose), \
+                             patch.object(robot_portfolio, "entry_capital_available", side_effect=trace_capital), \
+                             patch.object(triangle_impulse_entry, "_RollbackEntry", TracedRollback):
+                            committed = runtime.call(commit)
+                        self.assertIsNotNone(
+                            committed, f"native {pattern} entry refused; freeze trace={freeze_trace!r}")
+                    else:
+                        committed = runtime.call(commit)
+                        self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                    if compression:
                         self.assertEqual(committed.signal_snapshot, record.signal_snapshot)
-                        self.assertEqual(committed.robot_state["pattern"], "Ascending Triangle")
-                        self.assertEqual(committed.robot_state["direction"], "LONG")
+                        self.assertEqual(committed.robot_state["pattern"], pattern)
+                        self.assertEqual(committed.robot_state["direction"], direction)
                         self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                             account, record.candidate_id)), 1)
                         self.assertIsNone(runtime.call(commit))
@@ -2022,7 +2140,7 @@ class ObserverTests(unittest.TestCase):
                 trade = runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(account, symbol))
                 self.assertIsNotNone(trade, "native ordered event did not finalize the Triangle fill")
                 self.assertEqual(trade.candidate_id, record.candidate_id)
-                self.assertEqual(trade.direction, "LONG")
+                self.assertEqual(trade.direction, direction)
                 self.assertEqual(trade.entry_path, "LIMIT")
                 self.assertGreater(trade.entry_quantity, 0)
                 key = PositionKey(account, Category.LINEAR, symbol, 0)
@@ -2034,12 +2152,21 @@ class ObserverTests(unittest.TestCase):
                 from terminal.domain.models import OrderSide
                 self.assertEqual(protection.status, "confirmed_active")
                 self.assertIsNone(protection.pending_command_id)
+                exit_side = OrderSide.BUY if descending else OrderSide.SELL
                 self.assertEqual(protection.stop_loss, normalize_limit_price(
-                    trade.stop_price, instrument.tick_size, OrderSide.SELL))
+                    trade.stop_price, instrument.tick_size, exit_side))
                 self.assertEqual(protection.take_profit, normalize_limit_price(
-                    trade.take_price, instrument.tick_size, OrderSide.SELL))
-                self.assertLess(protection.stop_loss, trade.average_entry)
-                self.assertGreater(protection.take_profit, trade.average_entry)
+                    trade.take_price, instrument.tick_size, exit_side))
+                if descending:
+                    self.assertGreater(protection.stop_loss, trade.average_entry)
+                    self.assertLess(protection.take_profit, trade.average_entry)
+                else:
+                    self.assertLess(protection.stop_loss, trade.average_entry)
+                    self.assertGreater(protection.take_profit, trade.average_entry)
+                if compression:
+                    frozen_intent = committed.robot_state["execution"][intent_key]
+                    self.assertEqual(Decimal(frozen_intent["take_price"]), Decimal("92" if descending else "110"))
+                    self.assertEqual(trade.take_price, Decimal(frozen_intent["take_price"]))
                 if mirror:
                     self.assertEqual(trade.stop_price, Decimal("100.6") - instrument.tick_size)
                     self.assertEqual(trade.take_price, Decimal(snapshot["mirror_entry"]["target"]))
@@ -2229,7 +2356,10 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(len(runtime.call(lambda owner: owner.store.load_robot_reentry_campaign_trades(
                         account, record.candidate_id))), 2)
                 # The same ordered production protection path executes the TAKE.
-                take = protection.take_profit
+                # event() takes the original LONG-coordinate prices; mirror
+                # the actual SHORT TAKE back before constructing the book.
+                take = (Decimal(reflected_price(protection.take_profit))
+                        if descending else protection.take_profit)
                 event("triangle-take", str(take + instrument.tick_size),
                       str(take + 2 * instrument.tick_size))
                 closed = runtime.call(lambda owner: owner.store.get_robot_trade(trade.trade_id))
