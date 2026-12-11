@@ -1214,7 +1214,19 @@ class SQLiteStore:
     # Stable stays on schema 24: the indexes are created idempotently on open,
     # with no version bump (older builds ignore them), and a main that later
     # migrates to v25 finds them already present.
+    # Include malformed non-plan snapshots in the partial index without
+    # parsing them during index creation or writes. The actual portfolio read
+    # still extracts the lineage and fails on malformed JSON as before.
+    _PORTFOLIO_LINEAGE_EXPRESSION = "json_extract(signal_snapshot_json, '$.source_box_candidate_id')"
+    _PORTFOLIO_LINEAGE_INDEX_PREDICATE = (
+        "status <> 'BOX_PLAN_ONLY' AND CASE WHEN json_valid(signal_snapshot_json) THEN "
+        + _PORTFOLIO_LINEAGE_EXPRESSION + " IS NOT NULL ELSE 1 END"
+    )
+
     _ROBOT_CANDIDATE_READ_INDEXES = (
+        ("robot_candidates_portfolio_linked",
+         "robot_candidates(trading_account_id, candidate_id) WHERE "
+         + _PORTFOLIO_LINEAGE_INDEX_PREDICATE),
         ("robot_candidates_account_symbol", "robot_candidates(trading_account_id, symbol)"),
         ("robot_candidates_account_status", "robot_candidates(trading_account_id, status)"),
         # Hot protection path: skip terminal signal history and an ORDER BY sort.
@@ -6537,45 +6549,48 @@ class SQLiteStore:
         """
         self._assert_owner()
         account = trading_account_id.value
-        # Project the non-plan metadata and lineage together instead of
-        # reading each large candidate row again through a primary-key join.
-        # Only a linked child carries its snapshot in the intermediate relation.
-        # A non-plan named as a source (even a malformed lineage) still gets its
-        # original snapshot through the exact primary-key lookup below.
+        # Only linked children (and malformed non-plan snapshots) need JSON
+        # extraction to find lineage. A partial read index identifies those
+        # rows without scanning/parsing every historical non-plan snapshot.
+        # The real JSON value is still read from the same authoritative row.
         materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
         columns = (
             "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
             "robot_state_json, state_revision, approved_at_ms, updated_at_ms"
         )
-        projection = (
-            columns + ", json_extract(signal_snapshot_json, '$.source_box_candidate_id') AS source_id, "
-            "CASE WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL "
-            "THEN signal_snapshot_json END AS snapshot"
-        )
-        # sqlite3_step releases the GIL for every returned row. Under competing
-        # Scanner/market-data Python threads, thousands of direct cursor rows
-        # can delay the serialized owner far more than SQL execution itself.
-        # Keep the narrow #1699 projection, but cross the Python boundary once.
-        # Positional arrays avoid repeating field names in every JSON object.
+        lineage = self._PORTFOLIO_LINEAGE_EXPRESSION
+        if plan_only_status == "BOX_PLAN_ONLY":
+            linked_where = self._PORTFOLIO_LINEAGE_INDEX_PREDICATE
+            linked_params = (account,)
+        else:
+            linked_where = "(status < ? OR status > ?)"
+            linked_params = (account, plan_only_status, plan_only_status)
+        # Keep the single packed result to avoid per-row GIL handoffs. Do not
+        # force the index: a reader of an older store must still work without it.
+        # The raw IS NOT NULL predicate preserves json_extract semantics even
+        # for JSON accepted by json_extract but not by strict json_valid.
         packed = self._connection.execute(
-            f"""WITH nonplan AS {materialized}(
-                   SELECT {projection}
-                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
-                   UNION ALL
-                   SELECT {projection}
-                   FROM robot_candidates WHERE trading_account_id=? AND status > ?),
+            f"""WITH linked AS {materialized}(
+                   SELECT candidate_id, {lineage} AS source_id
+                   FROM robot_candidates WHERE trading_account_id=?
+                     AND {linked_where} AND {lineage} IS NOT NULL),
                named_sources(candidate_id) AS {materialized}(
-                   SELECT DISTINCT source_id FROM nonplan WHERE source_id IS NOT NULL),
+                   SELECT DISTINCT source_id FROM linked),
                reachable AS (
                    SELECT {columns}, CASE
-                       WHEN source_id IS NOT NULL THEN snapshot
-                       WHEN candidate_id IN (SELECT candidate_id FROM named_sources)
-                       THEN (SELECT signal_snapshot_json FROM robot_candidates r
-                             WHERE r.candidate_id=nonplan.candidate_id)
-                   END AS snapshot FROM nonplan
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END AS snapshot
+                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
                    UNION ALL
                    SELECT {columns}, CASE
-                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates WHERE trading_account_id=? AND status > ?
+                   UNION ALL
+                   SELECT {columns}, CASE
+                       WHEN {lineage} IS NOT NULL
                          OR candidate_id IN (SELECT candidate_id FROM named_sources)
                        THEN signal_snapshot_json END
                    FROM robot_candidates
@@ -6584,7 +6599,7 @@ class SQLiteStore:
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
                SELECT json_group_array(json_array({columns}, snapshot)) FROM reachable""",
-            (account, plan_only_status, account, plan_only_status,
+            (*linked_params, account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
         ).fetchone()[0]
         fields = (*columns.split(", "), "snapshot")
