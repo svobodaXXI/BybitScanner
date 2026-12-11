@@ -34,6 +34,7 @@ METASCALP_IMAGE = "MetaScalp.exe"
 SECRET_ENV = ("SWORDCOUNTER_BYBIT_API_KEY", "SWORDCOUNTER_BYBIT_API_SECRET")
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
 EXIT_OK, EXIT_PARTIAL, EXIT_BLOCKED = 0, 1, 2
 LAUNCHER_MUTEX_NAME = "Local\\SwordCounter.Launcher"
 WAVEOUT_READY_SUCCESSES = 2
@@ -45,8 +46,15 @@ class MetaScalpNotFound(RuntimeError):
     """The MetaScalp executable is unknown or missing; the launcher will not guess."""
 
 
-def probe_waveout() -> tuple[bool, str]:
+def _probe_waveout_native() -> tuple[bool, str]:
     """Open and immediately close the current WinMM default output device."""
+    try:
+        return _probe_waveout_native_inner()
+    except Exception as error:
+        return False, f"{type(error).__name__}: {error}"
+
+
+def _probe_waveout_native_inner() -> tuple[bool, str]:
     if sys.platform != "win32":
         return False, "WaveOut доступен только в Windows"
 
@@ -84,7 +92,24 @@ def probe_waveout() -> tuple[bool, str]:
     return True, ""
 
 
-def wait_for_waveout(*, probe: Callable[[], tuple[bool, str]] = probe_waveout,
+def probe_waveout(timeout: float) -> tuple[bool, str]:
+    """Run the native call out of process so a stuck driver cannot exceed the deadline."""
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+        python = python.with_name("python.exe")
+    try:
+        result = subprocess.run([str(python), "-m", "tools.SwordCounter.launcher", "--waveout-probe"],
+                                capture_output=True, text=True, timeout=max(timeout, 0.001),
+                                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    except subprocess.TimeoutExpired:
+        return False, "WaveOut probe превысил общий тайм-аут"
+    except Exception as error:
+        return False, f"{type(error).__name__}: {error}"
+    reason = (result.stdout or result.stderr or "WaveOut недоступен").strip()
+    return result.returncode == 0, "" if result.returncode == 0 else reason
+
+
+def wait_for_waveout(*, probe: Callable[[float], tuple[bool, str]] = probe_waveout,
                      monotonic: Callable[[], float] = time.monotonic,
                      sleep: Callable[[float], object] = time.sleep,
                      timeout: float = WAVEOUT_PROBE_TIMEOUT) -> tuple[bool, str]:
@@ -93,7 +118,10 @@ def wait_for_waveout(*, probe: Callable[[], tuple[bool, str]] = probe_waveout,
     consecutive = 0
     last_reason = "аудиовыход не обнаружен"
     while monotonic() < deadline:
-        ready, reason = probe()
+        try:
+            ready, reason = probe(deadline - monotonic())
+        except Exception as error:
+            ready, reason = False, f"{type(error).__name__}: {error}"
         if ready:
             consecutive += 1
             if consecutive >= WAVEOUT_READY_SUCCESSES:
@@ -171,6 +199,17 @@ def launch(root: Path, python: Path, metascalp_exe: Path, deps: Deps, *, dry_run
     problems = 0
     prefix = "DRY-RUN: " if dry_run else ""
 
+    if deps.swordcounter_running():
+        out("SwordCounter: уже запущен, второй экземпляр не запускается.\n")
+    else:
+        out(f"{prefix}SwordCounter: запуск {python} -m tools.SwordCounter (папка {root})\n")
+        if not dry_run:
+            try:
+                _spawn(deps, [str(python), "-m", "tools.SwordCounter"], cwd=str(root))
+            except OSError as error:
+                problems += 1
+                out(f"SwordCounter: не запущен ({type(error).__name__}).\n")
+
     running = deps.metascalp_running()
     if running is True:
         out("MetaScalp: уже запущен, второй экземпляр не запускается.\n")
@@ -192,16 +231,6 @@ def launch(root: Path, python: Path, metascalp_exe: Path, deps: Deps, *, dry_run
                 problems += 1
                 out(f"MetaScalp: не запущен ({type(error).__name__}).\n")
 
-    if deps.swordcounter_running():
-        out("SwordCounter: уже запущен, второй экземпляр не запускается.\n")
-    else:
-        out(f"{prefix}SwordCounter: запуск {python} -m tools.SwordCounter (папка {root})\n")
-        if not dry_run:
-            try:
-                _spawn(deps, [str(python), "-m", "tools.SwordCounter"], cwd=str(root))
-            except OSError as error:
-                problems += 1
-                out(f"SwordCounter: не запущен ({type(error).__name__}).\n")
     return EXIT_PARTIAL if problems else EXIT_OK
 
 
@@ -223,7 +252,13 @@ def main(argv: list[str] | None = None, *, guard: single_instance.SingleInstance
     parser = argparse.ArgumentParser(prog="SwordCounter launcher")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--metascalp-exe")
+    parser.add_argument("--waveout-probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.waveout_probe:
+        ready, reason = _probe_waveout_native()
+        if not ready and sys.stdout is not None:
+            sys.stdout.write(reason)
+        return EXIT_OK if ready else EXIT_PARTIAL
     guard = guard or single_instance.SingleInstance(LAUNCHER_MUTEX_NAME)
     if not guard.acquire():
         return EXIT_OK

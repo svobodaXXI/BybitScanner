@@ -56,7 +56,7 @@ def deps(*, metascalp=False, sword=False, audio=(True, ""), popen=None, environ=
     popen = popen or FakePopen()
     return lc.Deps(
         metascalp_running=lambda: metascalp, swordcounter_running=lambda: sword,
-        waveout_ready=lambda: audio,
+        waveout_ready=audio if callable(audio) else lambda: audio,
         popen=popen, environ=dict(ENV if environ is None else environ),
     ), popen
 
@@ -165,7 +165,7 @@ class LaunchTests(unittest.TestCase):
             sleeps.append(seconds)
             now[0] += seconds
 
-        self.assertEqual(lc.wait_for_waveout(probe=lambda: next(results),
+        self.assertEqual(lc.wait_for_waveout(probe=lambda _remaining: next(results),
                                              monotonic=lambda: now[0], sleep=sleep), (True, ""))
         self.assertEqual(sleeps, [1.0, 1.0, 1.0])
 
@@ -178,16 +178,43 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("BadDeviceId", text)
         self.assertIn("15", text)
 
+    def test_guardian_starts_before_audio_wait(self):
+        popen = FakePopen()
+
+        def audio():
+            self.assertEqual(popen.calls[0]["args"], [str(PYTHONW), "-m", "tools.SwordCounter"])
+            return False, "not ready"
+
+        d, _ = deps(audio=audio, popen=popen)
+        self.assertEqual(run(d)[0], lc.EXIT_PARTIAL)
+
+    def test_probe_timeout_and_exceptions_are_fail_closed(self):
+        with mock.patch.object(lc.subprocess, "run", side_effect=subprocess.TimeoutExpired("probe", 2)) as probe:
+            ready, reason = lc.probe_waveout(2.0)
+        self.assertFalse(ready)
+        self.assertIn("тайм-аут", reason)
+        self.assertEqual(probe.call_args.kwargs["timeout"], 2.0)
+
+        now = [0.0]
+        def broken(remaining):
+            now[0] += remaining
+            raise RuntimeError("audio subsystem failed")
+        ready, reason = lc.wait_for_waveout(probe=broken, monotonic=lambda: now[0],
+                                             sleep=lambda seconds: None, timeout=15.0)
+        self.assertFalse(ready)
+        self.assertEqual(now[0], 15.0)
+        self.assertIn("RuntimeError", reason)
+
     def test_neither_running_starts_both_as_independent_detached_processes(self):
         d, popen = deps()
         code, text = run(d)
         self.assertEqual(code, 0, text)
         self.assertEqual(len(popen.calls), 2)
-        meta, sword = popen.calls
-        self.assertEqual(meta["args"], [str(EXE)])
-        self.assertEqual(Path(meta["cwd"]), EXE.parent)
+        sword, meta = popen.calls
         self.assertEqual(sword["args"], [str(PYTHONW), "-m", "tools.SwordCounter"])
         self.assertEqual(Path(sword["cwd"]), ROOT)
+        self.assertEqual(meta["args"], [str(EXE)])
+        self.assertEqual(Path(meta["cwd"]), EXE.parent)
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         for call in popen.calls:
             self.assertEqual(call["creationflags"] & flags, flags)
@@ -244,7 +271,7 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn(SECRET_VALUE, everything)
         self.assertNotIn(SECRET_KEY, everything)
         self.assertNotIn("SWORDCOUNTER_BYBIT", " ".join(" ".join(c["args"]) for c in popen.calls))
-        meta, sword = popen.calls
+        sword, meta = popen.calls
         for name in lc.SECRET_ENV:
             self.assertNotIn(name, meta["env"])            # MetaScalp gets a scrubbed environment
         self.assertEqual(meta["env"]["PATH"], ENV["PATH"])
