@@ -927,6 +927,31 @@ def _robot_candidate_view_from_row(row: dict) -> RobotCandidatePortfolioView:
     )
 
 
+def _robot_candidate_view_from_packed(
+    row: list, account: TradingAccountId,
+) -> RobotCandidatePortfolioView:
+    """Decode the single packed portfolio result without reparsing every JSON cell."""
+    try:
+        state = row[5]
+        snapshot_payload = row[9]
+        snapshot = snapshot_payload if snapshot_payload is not None else {}
+    except (IndexError, TypeError) as exc:
+        raise SchemaError("persisted Robot candidate projection is corrupt") from exc
+    if not isinstance(snapshot, dict) or (state is not None and not isinstance(state, dict)):
+        raise SchemaError("persisted Robot candidate JSON must contain objects")
+    if snapshot_payload is not None and hashlib.sha256(
+            _canonical_json(snapshot).encode("utf-8")).hexdigest() != row[4]:
+        raise SchemaError("persisted Robot candidate snapshot hash mismatch")
+    return RobotCandidatePortfolioView(
+        candidate_id=row[0], trading_account_id=account,
+        symbol=Symbol(row[2]), status=row[3], signal_snapshot=snapshot,
+        snapshot_sha256=row[4], robot_state=state,
+        state_revision=int(row[6]),
+        approved_at_ms=(int(row[7]) if row[7] is not None else None),
+        updated_at_ms=int(row[8]),
+    )
+
+
 def _robot_candidate_from_row(row: sqlite3.Row) -> RobotCandidateRecord:
     try:
         snapshot = json.loads(row["signal_snapshot_json"])
@@ -6565,14 +6590,36 @@ class SQLiteStore:
         else:
             linked_where = "(status < ? OR status > ?)"
             linked_params = (account, plan_only_status, plan_only_status)
-        # Keep the single packed result to avoid per-row GIL handoffs. Do not
-        # force the index: a reader of an older store must still work without it.
+        # Keep the single packed result to avoid per-row GIL handoffs. A current
+        # store has the exact partial lineage index; explicitly select it because
+        # SQLite otherwise prefers the much larger account/status index on real
+        # long-lived stores. A query-only reader of an older store still falls
+        # back to the same scan and result without attempting a schema write.
+        linked_index = "robot_candidates_portfolio_linked"
+        linked_source = "robot_candidates"
+        if plan_only_status == "BOX_PLAN_ONLY" and self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (linked_index,),
+        ).fetchone() is not None:
+            linked_source += f" INDEXED BY {linked_index}"
+        # Embed valid state/snapshot JSON in the one outer array. Python then
+        # parses the complete projection once, rather than parsing thousands of
+        # escaped JSON strings again. Invalid state remains text and therefore
+        # fails the same object validation below; snapshot hashes are unchanged.
+        packed_columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "CASE WHEN robot_state_json IS NULL THEN NULL "
+            "WHEN json_valid(robot_state_json) THEN json(robot_state_json) "
+            "ELSE robot_state_json END, state_revision, approved_at_ms, updated_at_ms, "
+            "CASE WHEN snapshot IS NULL THEN NULL WHEN json_valid(snapshot) "
+            "THEN json(snapshot) ELSE snapshot END"
+        )
         # The raw IS NOT NULL predicate preserves json_extract semantics even
         # for JSON accepted by json_extract but not by strict json_valid.
         packed = self._connection.execute(
             f"""WITH linked AS {materialized}(
                    SELECT candidate_id, {lineage} AS source_id
-                   FROM robot_candidates WHERE trading_account_id=?
+                   FROM {linked_source} WHERE trading_account_id=?
                      AND {linked_where} AND {lineage} IS NOT NULL),
                named_sources(candidate_id) AS {materialized}(
                    SELECT DISTINCT source_id FROM linked),
@@ -6598,16 +6645,14 @@ class SQLiteStore:
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
-               SELECT json_group_array(json_array({columns}, snapshot)) FROM reachable""",
+               SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
             (*linked_params, account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
         ).fetchone()[0]
-        fields = (*columns.split(", "), "snapshot")
-        rows = [dict(zip(fields, row)) for row in json.loads(packed)]
+        rows = json.loads(packed)
         # Same order as ORDER BY approved_at_ms, candidate_id (NULLs first, BINARY ids).
-        rows.sort(key=lambda row: (row["approved_at_ms"] is not None, row["approved_at_ms"] or 0,
-                                   row["candidate_id"]))
-        return tuple(_robot_candidate_view_from_row(row) for row in rows)
+        rows.sort(key=lambda row: (row[7] is not None, row[7] or 0, row[0]))
+        return tuple(_robot_candidate_view_from_packed(row, trading_account_id) for row in rows)
 
     def load_robot_candidates(self, trading_account_id: TradingAccountId) -> tuple[RobotCandidateRecord, ...]:
         self._assert_owner()

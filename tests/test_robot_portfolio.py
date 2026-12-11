@@ -99,7 +99,18 @@ class PortfolioTests(unittest.TestCase):
         expected = read()  # existing read-only stores need no new index
         self.assertEqual({view.candidate_id for view in expected}, {"plain", "corrupt"})
         SQLiteStore._ensure_robot_candidate_read_indexes(conn)
-        self.assertEqual(read(), expected)
+        traced = []
+        conn.set_trace_callback(traced.append)
+        try:
+            with patch.object(json, "loads", wraps=json.loads) as loads:
+                self.assertEqual(read(), expected)
+        finally:
+            conn.set_trace_callback(None)
+        self.assertEqual(loads.call_count, 1)
+        self.assertTrue(any(
+            "INDEXED BY robot_candidates_portfolio_linked" in statement
+            for statement in traced
+        ))
         # Corrupt non-plan data must still fail closed, not disappear from
         # the indexed lineage lookup or prevent the index from being created.
         conn.execute("DROP INDEX robot_candidates_portfolio_linked")
