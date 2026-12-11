@@ -52,10 +52,11 @@ class FakePopen:
         return FakeProcess(self.calls[-1])
 
 
-def deps(*, metascalp=False, sword=False, popen=None, environ=None):
+def deps(*, metascalp=False, sword=False, audio=(True, ""), popen=None, environ=None):
     popen = popen or FakePopen()
     return lc.Deps(
         metascalp_running=lambda: metascalp, swordcounter_running=lambda: sword,
+        waveout_ready=lambda: audio,
         popen=popen, environ=dict(ENV if environ is None else environ),
     ), popen
 
@@ -155,6 +156,28 @@ class ProcessProbeTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_waveout_requires_two_successes_one_second_apart(self):
+        results = iter([(True, ""), (False, "device busy"), (True, ""), (True, "")])
+        now = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        self.assertEqual(lc.wait_for_waveout(probe=lambda: next(results),
+                                             monotonic=lambda: now[0], sleep=sleep), (True, ""))
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0])
+
+    def test_audio_timeout_blocks_only_metascalp_and_reports_reason(self):
+        d, popen = deps(audio=(False, "BadDeviceId calling waveOutOpen"))
+        code, text = run(d)
+        self.assertEqual(code, lc.EXIT_PARTIAL)
+        self.assertEqual([call["args"] for call in popen.calls],
+                         [[str(PYTHONW), "-m", "tools.SwordCounter"]])
+        self.assertIn("BadDeviceId", text)
+        self.assertIn("15", text)
+
     def test_neither_running_starts_both_as_independent_detached_processes(self):
         d, popen = deps()
         code, text = run(d)

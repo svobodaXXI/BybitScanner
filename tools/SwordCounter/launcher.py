@@ -18,9 +18,11 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
@@ -34,10 +36,77 @@ DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 EXIT_OK, EXIT_PARTIAL, EXIT_BLOCKED = 0, 1, 2
 LAUNCHER_MUTEX_NAME = "Local\\SwordCounter.Launcher"
+WAVEOUT_READY_SUCCESSES = 2
+WAVEOUT_PROBE_INTERVAL = 1.0
+WAVEOUT_PROBE_TIMEOUT = 15.0
 
 
 class MetaScalpNotFound(RuntimeError):
     """The MetaScalp executable is unknown or missing; the launcher will not guess."""
+
+
+def probe_waveout() -> tuple[bool, str]:
+    """Open and immediately close the current WinMM default output device."""
+    if sys.platform != "win32":
+        return False, "WaveOut доступен только в Windows"
+
+    from ctypes import wintypes
+
+    class WaveFormat(ctypes.Structure):
+        _fields_ = [
+            ("wFormatTag", wintypes.WORD),
+            ("nChannels", wintypes.WORD),
+            ("nSamplesPerSec", wintypes.DWORD),
+            ("nAvgBytesPerSec", wintypes.DWORD),
+            ("nBlockAlign", wintypes.WORD),
+            ("wBitsPerSample", wintypes.WORD),
+            ("cbSize", wintypes.WORD),
+        ]
+
+    winmm = ctypes.WinDLL("winmm", use_last_error=True)
+    winmm.waveOutOpen.argtypes = [ctypes.POINTER(ctypes.c_void_p), wintypes.UINT,
+                                  ctypes.POINTER(WaveFormat), ctypes.c_size_t,
+                                  ctypes.c_size_t, wintypes.DWORD]
+    winmm.waveOutOpen.restype = wintypes.UINT
+    winmm.waveOutClose.argtypes = [ctypes.c_void_p]
+    winmm.waveOutClose.restype = wintypes.UINT
+    winmm.waveOutGetErrorTextW.argtypes = [wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+    winmm.waveOutGetErrorTextW.restype = wintypes.UINT
+
+    fmt = WaveFormat(1, 1, 8000, 16000, 2, 16, 0)  # PCM mono; no sound is played.
+    handle = ctypes.c_void_p()
+    result = winmm.waveOutOpen(ctypes.byref(handle), 0xFFFFFFFF, ctypes.byref(fmt), 0, 0, 0)
+    if result:
+        message = ctypes.create_unicode_buffer(256)
+        winmm.waveOutGetErrorTextW(result, message, len(message))
+        return False, message.value or f"WaveOut error {result}"
+    winmm.waveOutClose(handle)
+    return True, ""
+
+
+def wait_for_waveout(*, probe: Callable[[], tuple[bool, str]] = probe_waveout,
+                     monotonic: Callable[[], float] = time.monotonic,
+                     sleep: Callable[[float], object] = time.sleep,
+                     timeout: float = WAVEOUT_PROBE_TIMEOUT) -> tuple[bool, str]:
+    """Require two successful probes one second apart within the bounded timeout."""
+    deadline = monotonic() + timeout
+    consecutive = 0
+    last_reason = "аудиовыход не обнаружен"
+    while monotonic() < deadline:
+        ready, reason = probe()
+        if ready:
+            consecutive += 1
+            if consecutive >= WAVEOUT_READY_SUCCESSES:
+                return True, ""
+        else:
+            consecutive = 0
+            if reason:
+                last_reason = reason
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(WAVEOUT_PROBE_INTERVAL, remaining))
+    return False, last_reason
 
 
 def find_metascalp(explicit: str | None = None, environ: Mapping[str, str] | None = None) -> Path:
@@ -77,13 +146,14 @@ def windowless_python(python: Path) -> Path:
 class Deps:
     metascalp_running: Callable[[], bool | None]
     swordcounter_running: Callable[[], bool]
+    waveout_ready: Callable[[], tuple[bool, str]]
     popen: Callable
     environ: Mapping[str, str]
 
 
 def live_deps() -> Deps:
     return Deps(metascalp_running=is_metascalp_running, swordcounter_running=single_instance.is_running,
-                popen=subprocess.Popen, environ=os.environ)
+                waveout_ready=wait_for_waveout, popen=subprocess.Popen, environ=os.environ)
 
 
 def _scrubbed(environ: Mapping[str, str]) -> dict[str, str]:
@@ -108,8 +178,13 @@ def launch(root: Path, python: Path, metascalp_exe: Path, deps: Deps, *, dry_run
         problems += 1
         out("MetaScalp: не удалось определить, запущен ли он; второй экземпляр не запускается.\n")
     else:
-        out(f"{prefix}MetaScalp: запуск {metascalp_exe}\n")
-        if not dry_run:
+        ready, reason = (True, "") if dry_run else deps.waveout_ready()
+        if not ready:
+            problems += 1
+            out(f"MetaScalp: не запущен — аудиовыход не готов за 15 секунд ({reason}).\n")
+        else:
+            out(f"{prefix}MetaScalp: запуск {metascalp_exe}\n")
+        if ready and not dry_run:
             try:
                 _spawn(deps, [str(metascalp_exe)], cwd=str(metascalp_exe.parent),
                        env=_scrubbed(deps.environ))
