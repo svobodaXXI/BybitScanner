@@ -47,7 +47,7 @@ export function historicalChartPriceFormat(
   return found ? {
     type: "custom",
     precision,
-    minMove: 10 ** -precision,
+    minMove: 1 / 10 ** precision,
     formatter: (price) => compactSmallPrice(price, precision),
   } : null;
 }
