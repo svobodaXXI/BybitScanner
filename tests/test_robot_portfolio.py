@@ -607,9 +607,24 @@ class PortfolioTests(unittest.TestCase):
                         robot_candidates=store.load_robot_candidates_for_portfolio(
                             ACCOUNT, plan_only_status="BOX_PLAN_ONLY"))
                 self.assertEqual(full, compact)
+                # Lost pristine proof remains a refusal even when the same
+                # transaction-local portfolio supplies both risk and capital.
+                with patch.object(store, "prove_approved_candidate_never_traded", return_value=False), \
+                        patch.object(store, "load_robot_candidates_for_portfolio",
+                                     wraps=store.load_robot_candidates_for_portfolio) as reads:
+                    rejection = []
+                    self.assertIsNone(runtime._robot_commit_box_impulse_entry(
+                        staged, epoch, ({}, 5000), rejection=rejection))
+                    self.assertEqual(rejection, ["COMMIT_CAPITAL"])
+                    self.assertEqual(reads.call_count, 1)
+                self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
+                self.assertEqual(store.load_active_paper_limits(ACCOUNT, record.symbol), ())
                 with patch.object(store, "load_robot_candidates",
-                                  side_effect=AssertionError("native commit read full history")):
+                                  side_effect=AssertionError("native commit read full history")), \
+                        patch.object(store, "load_robot_candidates_for_portfolio",
+                                     wraps=store.load_robot_candidates_for_portfolio) as reads:
                     committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
+                    self.assertEqual(reads.call_count, 1)
                 self.assertIsNotNone(committed)
                 self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
                 self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)

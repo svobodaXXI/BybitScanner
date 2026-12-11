@@ -282,6 +282,12 @@ def build_box_impulse_limit_intent(
 
 
 def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
+    limit, _ = _box_impulse_account_limit_and_portfolio(
+        store, account, now_ms=now_ms, daily_marks=daily_marks)
+    return limit
+
+
+def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_marks):
     """Reuse the existing account headroom and portfolio collectors.
 
     Pending Box and exactly owned standalone boundary LIMITs are bounded.
@@ -298,7 +304,7 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
         robot_candidates=store.load_robot_candidates_for_portfolio(
             account, plan_only_status="BOX_PLAN_ONLY"))
     if not paper_open_exposure_ready(portfolio):
-        return None
+        return None, portfolio
     active = store.load_active_paper_limits_for_account(account)
     if active:
         candidates = store.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
@@ -316,11 +322,11 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
                 continue
             matches = [candidate for candidate in candidates if candidate.symbol == order.symbol]
             if len(matches) != 1 or native_pending_entry_loss(store, matches[0], order) is None:
-                return None
+                return None, portfolio
     facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks)
     risk = account_risk_limit(daily_gate=facts.daily_gate,
                               committed_worst_case_usdt=facts.committed_worst_case_usdt)
-    return risk.limit_usdt if risk.decision == DECISION_OK else None
+    return (risk.limit_usdt if risk.decision == DECISION_OK else None), portfolio
 
 
 def commit_box_impulse_entry(
@@ -385,7 +391,7 @@ def commit_box_impulse_entry(
             return _box_reject(rejection, "COMMIT_RETRY_FLAT_PROOF")
         if coverage_ready(record.symbol.value) is not True:
             return _box_reject(rejection, "COMMIT_COVERAGE_UNREADY")
-        maximum = _box_impulse_account_limit(
+        maximum, portfolio = _box_impulse_account_limit_and_portfolio(
             store, account, now_ms=clock_ms(), daily_marks=daily_marks,
         )
         if maximum is None:
@@ -406,12 +412,13 @@ def commit_box_impulse_entry(
         if quantity < instrument.min_order_quantity:
             return _box_reject(rejection, "COMMIT_QUANTITY_MIN")
         if "entry_capital_stage" in record.robot_state:
-            from terminal.application.robot_portfolio import entry_capital_available
-            # Same serialized transaction as the first real owned LIMIT.
-            # No headroom, no commitment; a lost pristine proof is not ALLOW.
-            if not entry_capital_available(
-                    store, account, candidate_id=candidate_id,
-                    expected_revision=record.state_revision):
+            from terminal.application.robot_portfolio import _entry_capital_from_facts
+            # The account check above already collected these exact durable
+            # facts under this BEGIN IMMEDIATE; no writes intervened. Reuse
+            # them only here, never across transactions or from a caller cache.
+            # Retain exact identity and the canonical fail-closed predicate.
+            if (store.get_robot_candidate(candidate_id) != record
+                    or not _entry_capital_from_facts(record, portfolio)):
                 return _box_reject(rejection, "COMMIT_CAPITAL")
         receipt, book = get_receipt(record), get_book(record.symbol.value)
         intent = build_box_impulse_limit_intent(
