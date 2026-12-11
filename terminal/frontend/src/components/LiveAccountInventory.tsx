@@ -69,6 +69,12 @@ export function LiveAccountInventory({
     mainEntryAmounts ? mainEntryWorkingVolume(position, projection?.one_wv_usdt)
       : mainPositionWorkingVolume(position, projection?.one_wv_usdt));
   const totalEngagedWv = totalWorkingVolumes(engagedValues);
+  const accountState = projection
+    ? [projection.environment === "MAINNET" ? "MAIN" : projection.environment,
+        projection.status === "READY" && !projection.read_only ? "READY"
+          : projection.read_only && ["READY", "READ_ONLY"].includes(projection.status) ? "READ ONLY"
+          : projection.status].join(" · ")
+    : null;
   return createPortal(
     <div className="live-positions-surface" data-testid="live-positions-surface" role="presentation">
       <section aria-label="Открытые позиции" role="dialog">
