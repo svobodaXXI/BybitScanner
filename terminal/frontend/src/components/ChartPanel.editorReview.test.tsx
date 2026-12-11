@@ -5,7 +5,7 @@ import { DrawingOverlay } from "../chart/DrawingOverlay";
 import type { DrawingObject } from "../chart/drawingModel";
 import { buildOwnerChartDraftV3 } from "../geometryFeedback/ownerSignalDraft";
 
-const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn() }));
+const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn(), applyPriceOptions: vi.fn() }));
 vi.mock("../chart/DrawingOverlay", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../chart/DrawingOverlay")>();
   return { ...actual, DrawingOverlay: vi.fn(actual.DrawingOverlay) };
@@ -20,7 +20,7 @@ vi.mock("lightweight-charts", () => ({
       coordinateToPrice: () => 98,
       priceToCoordinate: () => 100,
       setData: vi.fn(),
-      applyOptions: vi.fn(),
+      applyOptions: viewport.applyPriceOptions,
     }),
     timeScale: () => ({
       subscribeVisibleLogicalRangeChange: vi.fn(),
@@ -42,6 +42,31 @@ vi.mock("lightweight-charts", () => ({
     clearCrosshairPosition: vi.fn(),
   }),
 }));
+
+it("uses the same observed candle precision for the frozen Editor price axis and drawings", () => {
+  const candles = [{
+    time: new Date(1800000000000).toISOString(),
+    open: 0.00912, high: 0.00924, low: 0.00871, close: 0.00893,
+  }];
+  const props = { tickSize: null, editorMode: true, symbol: "AZTECUSDT",
+    signalIdentity: "frozen-price-precision-test", timeframe: "5m" };
+  viewport.applyPriceOptions.mockClear();
+  const view = render(<ChartPanel {...props} candles={candles} />);
+  const axisFormat = () => viewport.applyPriceOptions.mock.lastCall?.[0]?.priceFormat;
+  const drawingFormatter = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0].priceFormatter;
+  expect(axisFormat()).toMatchObject({ precision: 5, minMove: 0.00001 });
+  expect(axisFormat().formatter(0.00871)).toBe("(2)871");
+  expect(drawingFormatter()).toBe(axisFormat().formatter);
+  const extended = [...candles, { ...candles[0],
+    time: new Date(1800000300000).toISOString(), low: 0.0087123 }];
+  view.rerender(<ChartPanel {...props} candles={extended} />);
+  expect(axisFormat()).toMatchObject({ precision: 7 });
+  expect(axisFormat().formatter(0.0087123)).toBe("(2)87123");
+  expect(drawingFormatter()).toBe(axisFormat().formatter);
+  view.rerender(<ChartPanel {...props} candles={extended} tickSize={0.0001} />);
+  expect(axisFormat()).toMatchObject({ precision: 4, minMove: 0.0001 });
+  expect(drawingFormatter()).toBe(axisFormat().formatter);
+});
 
 it("shows legacy DT/DB review as historical text, never a selectable pattern", () => {
   render(<ChartPanel candles={[]} tickSize={null} editorMode
