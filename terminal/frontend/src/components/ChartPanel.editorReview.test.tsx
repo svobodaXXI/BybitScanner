@@ -436,19 +436,24 @@ it("preserves owner Fibonacci anchors and undo history when selecting Box and mo
     anchors: [{ logical: 2, price: 0.0092 }, { logical: 7, price: 0.0087 }],
     style: { color: "#8195aa", lineWidth: 1.5 }, locked: false, hidden: false,
   };
+  const adjusted: DrawingObject = {
+    ...fib, anchors: [fib.anchors[0], { logical: 8, price: 0.0086 }],
+  };
   act(() => overlay().onCommit([fib]));
-  expect(overlay().drawings).toEqual([fib]);
+  act(() => overlay().onCommit([adjusted]));
+  expect(overlay().drawings).toEqual([adjusted]);
   fireEvent.change(screen.getByRole("combobox", { name: "Тип нового сигнала" }),
     { target: { value: "Ikigai Box" } });
-  expect(overlay().drawings).toEqual([fib]);
+  expect(overlay().drawings).toEqual([adjusted]);
   fireEvent.change(screen.getByRole("combobox", { name: "Направление движения графика" }),
     { target: { value: "DOWN" } });
-  expect(overlay().drawings).toEqual([fib]);
+  expect(overlay().drawings).toEqual([adjusted]);
   expect(overlay().referenceDrawings).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
-  expect(overlay().drawings).toEqual([]);
-  fireEvent.click(screen.getByRole("button", { name: "Redo drawing" }));
   expect(overlay().drawings).toEqual([fib]);
+  fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
+  expect(overlay().drawings).toEqual([]);
+  expect(screen.getByRole("button", { name: "Undo drawing" })).toBeDisabled();
 });
 
 it("pans new-signal crosshair mode and routes the mouse wheel to the correct axis", async () => {
