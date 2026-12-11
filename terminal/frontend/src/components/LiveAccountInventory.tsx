@@ -80,7 +80,7 @@ export function LiveAccountInventory({
       <section aria-label="Открытые позиции" role="dialog">
         <header>
           <button aria-label="Назад к графику" onClick={onClose} type="button">‹</button>
-          <div><h2>Открытые позиции</h2><span>{activeAccountName || projection?.account_id || "Активный счёт"}</span></div>
+          <div><h2>Открытые позиции</h2><span>{activeAccountName || projection?.account_id || "Активный счёт"}{accountState ? <> · <span aria-label="Состояние счёта">{accountState}</span></> : null}</span></div>
         </header>
         {projection ? <div className="live-positions-summary" aria-label="Сводка активного счёта">
           <span>Wallet<strong>{formatUsdt(projection.wallet_balance_usdt)}</strong></span>
