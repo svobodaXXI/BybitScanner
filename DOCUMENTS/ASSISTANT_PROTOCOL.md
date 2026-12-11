@@ -647,6 +647,8 @@ Independent safe commands may be batched, only within the limit of `2.2.2 COMMAN
 include every prerequisite: application/terminal, directory, runtime activation, exact input location, required
 restart, and expected outcome. Never require the user to infer missing setup.
 
+**Complete host-file handoff — owner rule 2026-12-12.** Apply the owner-time priority in `00-core.md` and the Result-first gate in `11-result-first.md` to the actual handoff, not just file creation. When a host-local collector/download is objectively necessary and the owner must attach its output to this chat, give one copy-ready operation from the known host state: collect/download, verify success and the intended file exists (and is nonempty where applicable), then automatically open Windows Explorer with that exact file selected (`explorer.exe /select,...`), or open the exact output folder for multiple files. The only remaining owner action should be dragging/attaching the prepared output. If the file already exists, do not download again: open/select the existing file. Never open a stale or partial output after failure; report the actual error. Do not ask the owner to navigate a path, find a file, or run a second Explorer command after a successful collector. The verification and Explorer tail are part of the same bounded operation, not a separate dependent authorization or diagnostic turn. This does not authorize GUI control by an agent, uploads to third parties, runtime mutations, or bypass of any approval/safety boundary; it applies to owner-executed commands for evidence handoff, not delivery of assistant-created repository artifacts.
+
 ### 2.2.1 USER-ACTION PREFLIGHT — HARD GATE
 
 Immediately before sending any response that requires user action, verify that:
@@ -665,6 +667,8 @@ Immediately before sending any response that requires user action, verify that:
 8. when the action operates on a project component, its real entrypoint, dependency chain and side effects have
    been resolved as required by `2.2.3`.
 
+9. if a host-local output must be attached to the chat, the copy-ready operation includes the complete host-file handoff above, including success-gated Explorer selection/folder opening; a printed path alone does not pass.
+
 If any condition fails, correct the response before sending it. This is an enforcement/preflight gate for the
 existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
 
@@ -672,7 +676,7 @@ existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
 
 One response contains at most 2 commands or blocks for the user to execute (PowerShell, bash, or any other shell).
 A chain joined with `;` or `&&`, and a multi-line script, each count as several commands. Dependent steps are given one
-per message, per `2.2`.
+per message, per `2.2`. A single bounded host-file handoff under `2.2` may include its internal collection, validation and Explorer tail in one block; do not split that mechanical sequence into extra owner turns. Independent approvals and safety checkpoints are not batched by this exception.
 
 Everything the assistant can do automatically is done directly with authorized tools first. For host-only evidence or
 an authorized deterministic host operation, use one copy-ready PowerShell block under `80-development.md` §7.0 rather than agent
