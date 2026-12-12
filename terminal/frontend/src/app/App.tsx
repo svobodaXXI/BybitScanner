@@ -675,6 +675,7 @@ export function App() {
     ? accountProjection.account_id : null;
   const mainChartPosition = mainChartAccountId !== null
     ? projectLiveProtectionPosition(accountProjection, tradingSymbol) : null;
+  const mainProtectionDisplayOnly = mainChartAccountId !== null && !liveProtectionAllowed;
   const mainExecutionHistory = useMainExecutionHistory(mainChartAccountId, tradingSymbol);
   const liveProtectionPosition = liveProtectionAllowed
     ? projectLiveProtectionPosition(accountProjection, tradingSymbol)
@@ -2088,7 +2089,8 @@ export function App() {
           onFastLimitPriceSelect={createFastLimitDraft}
           onActiveLimitAmend={mode === "TERMINAL" ? amendPaperLimit : undefined}
           onActiveLimitCancel={mode === "TERMINAL" ? cancelPaperLimit : undefined}
-          authoritativeStopPrice={mode === "TERMINAL" || (mode === "AUTOPILOT" && robotPosition) ? activeStopPrice : null}
+          authoritativeStopPrice={mode === "TERMINAL" || (mode === "AUTOPILOT" && robotPosition)
+            ? (mainProtectionDisplayOnly ? mainChartPosition?.stopLoss ?? null : activeStopPrice) : null}
           stopDraft={mode !== "TERMINAL" ? null : stopDraft}
           onStopDraftPriceChange={updateStopDraftPrice}
           onStopConfirm={() => {
@@ -2101,7 +2103,8 @@ export function App() {
           }}
           onStopEdit={beginStopEdit}
           onStopDelete={() => deleteProtection("STOP")}
-          authoritativeTakePrice={mode === "TERMINAL" || (mode === "AUTOPILOT" && robotPosition) ? activeTakePrice : null}
+          authoritativeTakePrice={mode === "TERMINAL" || (mode === "AUTOPILOT" && robotPosition)
+            ? (mainProtectionDisplayOnly ? mainChartPosition?.takeProfit ?? null : activeTakePrice) : null}
           takeDraft={mode !== "TERMINAL" ? null : takeDraft}
           onTakeDraftPriceChange={updateTakeDraftPrice}
           onTakeConfirm={() => {
@@ -2120,6 +2123,7 @@ export function App() {
           mainTradeMarkers={mainChartAccountId !== null ? mainExecutionHistory.markers : []}
           mainHistoryStatus={mainChartAccountId !== null ? mainExecutionHistory.status : undefined}
           readOnly={mode === "AUTOPILOT"}
+          protectionReadOnly={mode === "AUTOPILOT" || mainProtectionDisplayOnly}
           positionFooter={mode === "AUTOPILOT" ? (
             <RobotExecutionJournal
               selectedTradeId={activeRobotTradeId}
