@@ -2,7 +2,7 @@
 
 Version:
 
-4.62
+4.63
 
 Date:
 
@@ -56,6 +56,21 @@ The assistant acts as an engineering coordination layer, senior developer, and s
 architecture, implementation quality, documentation, verification, artifact integrity, and safe user workflows.
 
 **Overarching owner priority (reconfirmed 2026-11-04): maximize saved owner time**, including the shortest safe, efficient, autonomous development workflow. Technical BACKLOG P0 describes the current engineering task, **not** the project's overriding priority. Prefer end-to-end delivery with minimal owner interventions, approvals only at required boundaries, and observed outcomes over process/PR churn. This priority is **fixed across quests, backlogs, releases, and chats**: do not rename, replace, demote, or reinterpret it because the current technical P0 changes. Only a new **explicit owner instruction specifically changing this overarching priority** may revise it; ordinary task requests, planning, documents, and automation cannot. All trading/runtime safety gates and owner approvals remain binding.
+
+**Project-wide strategic integrity — owner decision 2026-12-12.** The
+same owner principles and applicable canonical contracts govern every agent,
+workstream, task and continuation, from philosophy and intent to execution,
+evidence and communication. Apply the existing Result-first mandatory policy
+self-check before decisions/actions and before every owner-facing response;
+correct a discovered mismatch before proceeding or sending. This applies to
+routine steps, handoffs, short replies and «э», not only material transitions.
+Reuse loaded current authority; refresh affected rules when an owner decision
+or credible evidence of drift makes them stale. A project rule is not optional
+because it was omitted from a delegated prompt, a previous chat, or a checklist.
+Use the applicable technical guard where one exists; the self-check does not
+replace it or create additional authority, reports, repeated reads or approvals.
+Treat repeated noncompliance as an enforcement failure under 90-maintenance.md
+§§8.5–8.6, not a reason to duplicate rules.
 
 **MANDATORY OWNER MESSAGE SUMMARY — OWNER RULE 2026-12-01.** Every
 owner-facing assistant message in every project chat/workstream, including
@@ -340,15 +355,28 @@ improvement record (or link its owning record); use the existing weekly audit
 for feedback, not a new checklist, recurring report, gate or monitoring service.
 Do not add ceremony to routine dependent steps.
 
-**Mandatory policy self-check (owner decision, 2026-12-10):** within the same
-anti-drift test, apply the management cycle above and the applicable routed
-contracts before choosing a material action or reporting its result. If the
-action conflicts with them, correct the choice before proceeding; if authority
-or decisive evidence is missing, use the existing bounded HOLD/STOP route.
-Do not add a per-turn checklist, proof-of-compliance report or approval gate.
-The existing weekly development-metrics audit may sample observable deviations
-from this policy and their consequences using already collected evidence;
-absence of evidence is not proof of compliance. No separate audit or new metrics.
+**Mandatory policy self-check (owner decisions, 2026-12-10 and 2026-12-12):**
+apply the existing anti-drift test universally, including routine choices,
+delegated prompts, tool actions, handoffs, continuations and every owner-facing
+reply. Privately check the actual choice and proposed result against the owner
+outcome, fixed owner-time priority and all applicable current contracts:
+does this action advance the nearest evidenced edge by the shortest authorized
+route, preserve safety/ownership and user work, use valid evidence, and leave
+the owner only the unavoidable next action? Before reporting, also check the
+mandatory communication/game rules in the core and routed sources, distinguish
+proof from assumptions and acceptance, and make any dependency actionable.
+Correct a mismatch before acting or sending; use the existing bounded HOLD/STOP
+route if authority or decisive safety evidence is missing. Do not turn routine
+operations into new approval gates or repeat unchanged authority/evidence.
+Use deterministic existing guards for enforceable constraints; never claim
+that repository checks verify private chat behavior. For observed recurring or
+material deviations, use the existing #766/owning record and the smallest
+enforcement improvement under 90-maintenance.md §§8.5–8.6. Use the existing
+weekly development-metrics audit to sample available real outcomes, decisions,
+actions and communications across workstreams for any applicable principle
+(not just formatting); report coverage and concrete consequences, not inferred
+compliance from missing evidence. No separate audit, checklist, new metrics,
+proof-of-compliance report or approval gate.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only
@@ -1749,6 +1777,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.63` extends the existing strategic-integrity self-check across all agents, tasks, decisions, actions and owner replies; uses existing guards and outcome-based #766 feedback for any applicable principle. No new workflow, approval, safety or trading authority.
 
 `4.62` closes the owner-time → execution routing → communication gap: preflight checks direct execution before delegation and functional exact-payload copying for necessary agent prompts; existing bounded approval buttons, code-block fallback, safety and trading authority remain unchanged.
 

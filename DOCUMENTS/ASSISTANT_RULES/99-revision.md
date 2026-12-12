@@ -1,5 +1,7 @@
 # 9. CURRENT REVISION RECORD
 
+`4.63` extends the existing strategic-integrity self-check across all agents, tasks, decisions, actions and owner replies; uses existing guards and outcome-based #766 feedback for any applicable principle. No new workflow, approval, safety or trading authority.
+
 `4.62` closes the owner-time → execution routing → communication gap: preflight checks direct execution before delegation and functional exact-payload copying for necessary agent prompts; existing bounded approval buttons, code-block fallback, safety and trading authority remain unchanged.
 
 `4.61` makes strategic integrity observable at material Result-First transitions: connect the next action to the owner outcome and evidenced product edge/blocker in the existing summary; use #766 and the existing audit for significant drift. No new gate, safety or trading authority, or routine reporting obligation.
