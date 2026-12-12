@@ -201,31 +201,33 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                                 and event.kind in {"FILLED", "STOP_FILLED"}
                             ]
                             trade = trades[0] if trades else None
-                            close_evidence.append({
-                                "source": source,
-                                "candidate_statuses": [(rec.candidate_id, rec.status) for rec in records],
-                                "trade_id": trade.trade_id if trade else None,
-                                "trade_exit_reason": trade.exit_reason if trade else None,
-                                "trade_exit_ms": trade.exit_time_ms if trade else None,
-                                "receipts": [(event.order_id, event.kind, owners[event.order_id][1],
-                                              event.virtual_time_ms) for event in receipts],
-                            })
-                            if trade is not None:
-                                self.assertIsNotNone(trade.exit_time_ms)
-                                record = by_id[trade.candidate_id]
-                                if trade.exit_reason == "STOP":
-                                    latest_stop[trade.direction] = (record, trade.exit_time_ms)
-                                    counts["stop"] += 1
-                                elif trade.exit_reason == "TAKE":
-                                    latest_stop.pop(trade.direction, None)
-                                    counts["take"] += 1
-                                else:
+                            # Flat before first fill is not a closed campaign.
+                            if trade is not None or receipts:
+                                close_evidence.append({
+                                    "source": source,
+                                    "candidate_statuses": [(rec.candidate_id, rec.status) for rec in records],
+                                    "trade_id": trade.trade_id if trade else None,
+                                    "trade_exit_reason": trade.exit_reason if trade else None,
+                                    "trade_exit_ms": trade.exit_time_ms if trade else None,
+                                    "receipts": [(event.order_id, event.kind, owners[event.order_id][1],
+                                                  event.virtual_time_ms) for event in receipts],
+                                })
+                                if trade is not None:
+                                    self.assertIsNotNone(trade.exit_time_ms)
+                                    record = by_id[trade.candidate_id]
+                                    if trade.exit_reason == "STOP":
+                                        latest_stop[trade.direction] = (record, trade.exit_time_ms)
+                                        counts["stop"] += 1
+                                    elif trade.exit_reason == "TAKE":
+                                        latest_stop.pop(trade.direction, None)
+                                        counts["take"] += 1
+                                    else:
+                                        counts["unclassified_close"] += 1
+                                elif receipts:
+                                    # Missing native terminal identity cannot
+                                    # be treated as a proven STOP/TAKE.
                                     counts["unclassified_close"] += 1
-                            elif receipts:
-                                # Missing native terminal identity cannot
-                                # be treated as a proven STOP/TAKE.
-                                counts["unclassified_close"] += 1
-                            closed.add(source)
+                                closed.add(source)
                         for obs in active.ikigai_scanner.observations:
                             if obs.available_at_ms != bar.end_ms:
                                 continue
@@ -274,6 +276,12 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                     report = run_verified_chunks(session, (chunk,), on_committed_m1=on_close)
                     final = session.account.snapshot(as_of_ms=chunk.end_ms, mark_price=candles[-1].close)
                     economics = _campaign_reports(starts, final)
+                    self.assertEqual(
+                        {row["source_candidate_id"] for row in economics
+                         if row["position_status"] == "FLAT" and row["virtual_fills"]},
+                        {row["source"] for row in close_evidence},
+                        "executed flat campaigns must have terminal evidence",
+                    )
                     self.assertEqual(sum(D(row["total_net_pnl"]) for row in economics), final.total_net_pnl)
                     self.assertEqual(sum(D(row["fees"]) for row in economics), final.fees)
                     self.assertEqual(counts["observed"], counts["busy"] + counts["invalid_plan"]
