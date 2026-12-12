@@ -45,10 +45,13 @@ vi.mock("../telegram/TelegramMiniAppBridge", () => ({
   TelegramMiniAppBridge: () => null,
 }));
 vi.mock("../components/ChartPanel", () => ({
-  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm, fastLimitActive, onFastLimitPriceSelect }: { activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void; fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) => (
+  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm, fastLimitActive, onFastLimitPriceSelect, authoritativeStopPrice, authoritativeTakePrice, protectionReadOnly }: { authoritativeStopPrice?: string | null; authoritativeTakePrice?: string | null; protectionReadOnly?: boolean; activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void; fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) => (
     <div data-testid="chart-region">
       {workspaceControls as ReactNode}
       <span data-testid="active-limit-count">{activeLimitOrders.length}</span>
+      <span data-testid="chart-stop">{authoritativeStopPrice ?? "none"}</span>
+      <span data-testid="chart-take">{authoritativeTakePrice ?? "none"}</span>
+      <span data-testid="protection-read-only">{String(protectionReadOnly)}</span>
       <span data-testid="source-line-count">{referenceDrawings.length}</span>
       <button type="button" disabled={!fastLimitActive} onClick={() => onFastLimitPriceSelect?.("102")}>Choose crossing chart price</button>
       {pendingLimitDraft && <button type="button" onClick={() => onPendingLimitConfirm?.(pendingLimitDraft.draftId)}>{`Confirm ${pendingLimitDraft.origin} ${pendingLimitDraft.price}`}</button>}
@@ -128,7 +131,7 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   }, { timeout: 3000 });
 });
 
-it("renders only selected writable MAIN limit orders in the manual chart", async () => {
+it.each([true, false])("renders scoped MAIN protection and only writable limits (trading=%s)", async (tradingEnabled) => {
   const accountId = "bybit-chart";
   const order = (symbol: string, order_id: string, status = "open") => ({
     account_id: accountId, symbol, order_id, status, side: "Buy",
@@ -148,8 +151,11 @@ it("renders only selected writable MAIN limit orders in the manual chart", async
     if (url === "/api/manual-main/accounts/" + accountId + "/summary")
       return reply({ ok: true, summary: {
         account_id: accountId, environment: "MAINNET", status: "READY",
-        refresh_generation: 1, trading_enabled: true, wallet_balance_usdt: "100",
-        total_equity_usdt: "100", available_balance_usdt: "100", positions: [],
+        refresh_generation: 1, trading_enabled: tradingEnabled, wallet_balance_usdt: "100",
+        total_equity_usdt: "100", available_balance_usdt: "100", positions: [
+          { account_id: accountId, symbol: "ETHUSDT", side: "Long", size: "1", average_entry: "200", stop_loss: "190", take_profit: "210" },
+          { account_id: accountId, symbol: "BTCUSDT", side: "Long", size: "1", average_entry: "100", stop_loss: "98", take_profit: "103" },
+        ],
         orders: [order("BTCUSDT", "active"), order("ETHUSDT", "other"),
           order("BTCUSDT", "closed", "cancelled")],
       } });
@@ -157,11 +163,19 @@ it("renders only selected writable MAIN limit orders in the manual chart", async
   });
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
-  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  const assertMainChart = () => {
+    expect(screen.getByTestId("chart-stop")).toHaveTextContent("98");
+    expect(screen.getByTestId("chart-take")).toHaveTextContent("103");
+    expect(screen.getByTestId("protection-read-only")).toHaveTextContent(String(!tradingEnabled));
+    expect(screen.getByTestId("active-limit-count")).toHaveTextContent(tradingEnabled ? "1" : "0");
+  };
+  await waitFor(assertMainChart);
   fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
   expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
+  expect(screen.getByTestId("chart-stop")).toHaveTextContent("none");
+  expect(screen.getByTestId("chart-take")).toHaveTextContent("none");
   fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
-  await waitFor(() => expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1"));
+  await waitFor(assertMainChart);
   expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
 });
 
