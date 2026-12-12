@@ -87,6 +87,30 @@ it("keeps live Terminal candles in view on narrow resize, without recentering ma
   }
 });
 
+it("shows confirmed MAIN protection without edit controls or switching to Robot chart mode", async () => {
+  const candles = [{ time: new Date(1800000000000).toISOString(),
+    open: 100, high: 110, low: 90, close: 100 }];
+  const onStopEdit = vi.fn(), onStopDelete = vi.fn(), onTakeEdit = vi.fn(), onTakeDelete = vi.fn();
+  const props = { candles, tickSize: 0.1, authoritativeStopPrice: "98", authoritativeTakePrice: "103",
+    onStopEdit, onStopDelete, onTakeEdit, onTakeDelete, mainHistoryStatus: "ready" as const };
+  const view = render(<ChartPanel {...props} protectionReadOnly />);
+  await waitFor(() => expect(screen.getByLabelText("Active STOP at 98")).toBeInTheDocument());
+  fireEvent.pointerDown(screen.getByLabelText("Active STOP at 98"), { pointerId: 1 });
+  fireEvent.pointerDown(screen.getByLabelText("Active TAKE at 103"), { pointerId: 2 });
+  for (const leg of ["STOP", "TAKE"]) {
+    expect(screen.queryByRole("button", { name: `Edit ${leg}` })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: `Delete ${leg}` })).not.toBeInTheDocument();
+  }
+  expect(onStopEdit).not.toHaveBeenCalled();
+  expect(onStopDelete).not.toHaveBeenCalled();
+  expect(onTakeEdit).not.toHaveBeenCalled();
+  expect(onTakeDelete).not.toHaveBeenCalled();
+  view.rerender(<ChartPanel {...props} />);
+  fireEvent.pointerDown(screen.getByLabelText("Active STOP at 98"), { pointerId: 3 });
+  expect(screen.getByRole("button", { name: "Edit STOP" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Delete STOP" })).toBeInTheDocument();
+});
+
 it("uses the same observed candle precision for the frozen Editor price axis and drawings", () => {
   const candles = [{
     time: new Date(1800000000000).toISOString(),
