@@ -115,6 +115,35 @@ def test_exact_root_owned_git_stage_is_verified_before_monolith_bootstrap(
     assert maintenance._verified_staged_module_bootstrap(
         target, stage, modules, **options,
     )
+    # Actual project layout: terminal.runtime has no __init__.py.
+    runtime = stage / "terminal/runtime"
+    namespaces = (
+        ("terminal", SimpleNamespace(__file__=None,
+                                     __path__=[str(stage / "terminal")])),
+        ("terminal.runtime", SimpleNamespace(__file__=None,
+                                             __path__=[str(runtime)])),
+        ("terminal.runtime.paper_http_server", SimpleNamespace(
+            __file__=str(runtime / "paper_http_server.py"))),
+    )
+    assert maintenance._verified_staged_module_bootstrap(
+        target, stage, modules + namespaces, **options,
+    )
+    untracked = stage / "terminal/untracked"
+    untracked.mkdir()
+    foreign = installed / "terminal/runtime"
+    foreign.mkdir(parents=True)
+    for name, paths in (
+        ("terminal.runtime", [str(runtime), str(foreign)]),
+        ("terminal.runtime", [str(foreign)]),
+        ("terminal.runtime", []),
+        ("terminal.runtime", [str(stage / "terminal")]),
+        ("terminal.untracked", [str(untracked)]),
+        ("tools", [str(stage / "tools")]),  # tracked regular package
+    ):
+        assert not maintenance._verified_staged_module_bootstrap(
+            target, stage, modules + ((name, SimpleNamespace(
+                __file__=None, __path__=paths)),), **options,
+        )
     # The approved stage alone is not sufficient: mixed or untracked modules
     # and a mutated tracked checkout cannot bootstrap runtime actions.
     assert not maintenance._verified_staged_module_bootstrap(
