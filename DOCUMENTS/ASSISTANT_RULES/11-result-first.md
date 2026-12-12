@@ -26,6 +26,14 @@ Use one cycle within the existing Result-First gate, not a separate process:
   work and owner handoffs. Use AGENTS.md as the librarian and `60-context.md`
   for task/risk-scoped sections, changed facts only, short agent briefs and
   evidence reuse; Project Instructions route rather than duplicate contracts.
+  **Optimal minimum / sufficient simplicity:** prefer the simplest complete
+  end-to-end solution that preserves all required outcomes and safeguards.
+  Reuse, consolidate or remove before adding; justify extra abstraction,
+  tooling, agents or process only by a real need. Compare total owner effort,
+  operational risk, maintenance and verification costs, not lines of code
+  or local brevity. Do not shift hidden work to the owner, another direction
+  or future maintainers; improve the existing path instead of speculative
+  rewrites. Simplicity never excuses missing proof, protection or functionality.
 - **PDCA:** establish a comparable baseline, make the smallest justified
   change, check actual effects and regressions, retain proven improvements
   at their owning boundary, and reassess the next constraint. Use existing
@@ -154,15 +162,28 @@ improvement record (or link its owning record); use the existing weekly audit
 for feedback, not a new checklist, recurring report, gate or monitoring service.
 Do not add ceremony to routine dependent steps.
 
-**Mandatory policy self-check (owner decision, 2026-12-10):** within the same
-anti-drift test, apply the management cycle above and the applicable routed
-contracts before choosing a material action or reporting its result. If the
-action conflicts with them, correct the choice before proceeding; if authority
-or decisive evidence is missing, use the existing bounded HOLD/STOP route.
-Do not add a per-turn checklist, proof-of-compliance report or approval gate.
-The existing weekly development-metrics audit may sample observable deviations
-from this policy and their consequences using already collected evidence;
-absence of evidence is not proof of compliance. No separate audit or new metrics.
+**Mandatory policy self-check (owner decisions, 2026-12-10 and 2026-12-12):**
+apply the existing anti-drift test universally, including routine choices,
+delegated prompts, tool actions, handoffs, continuations and every owner-facing
+reply. Privately check the actual choice and proposed result against the owner
+outcome, fixed owner-time priority and all applicable current contracts:
+does this action advance the nearest evidenced edge by the shortest authorized
+route, preserve safety/ownership and user work, use valid evidence, and leave
+the owner only the unavoidable next action? Before reporting, also check the
+mandatory communication/game rules in the core and routed sources, distinguish
+proof from assumptions and acceptance, and make any dependency actionable.
+Correct a mismatch before acting or sending; use the existing bounded HOLD/STOP
+route if authority or decisive safety evidence is missing. Do not turn routine
+operations into new approval gates or repeat unchanged authority/evidence.
+Use deterministic existing guards for enforceable constraints; never claim
+that repository checks verify private chat behavior. For observed recurring or
+material deviations, use the existing #766/owning record and the smallest
+enforcement improvement under 90-maintenance.md §§8.5–8.6. Use the existing
+weekly development-metrics audit to sample available real outcomes, decisions,
+actions and communications across workstreams for any applicable principle
+(not just formatting); report coverage and concrete consequences, not inferred
+compliance from missing evidence. No separate audit, checklist, new metrics,
+proof-of-compliance report or approval gate.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only

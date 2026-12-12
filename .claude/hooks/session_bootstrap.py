@@ -10,7 +10,6 @@ touched.
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -36,13 +35,15 @@ def _git_summary(root: Path) -> str:
 
 
 def _priority(root: Path) -> str:
-    path = root / "DOCUMENTS" / "PROJECT_STATE.md"
+    # Share the task harness parser; a stale PROJECT_STATE snapshot is not priority.
+    sys.path.insert(0, str(root))
+    from tools.dev.task_context import _current_backlog_priority
+
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return "unknown (PROJECT_STATE.md unreadable)"
-    match = re.search(r"^Current work priority:\s*\n+\s*([^\n]+)", text, re.MULTILINE)
-    return match.group(1).strip() if match else "unknown (see PROJECT_STATE.md)"
+        text = (root / "DOCUMENTS" / "BACKLOG.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return "UNRESOLVED (BACKLOG.md unreadable)"
+    return _current_backlog_priority(text)["heading"]
 
 
 def build_context() -> str:
@@ -57,7 +58,9 @@ def build_context() -> str:
         priority_line = "unknown"
     return (
         f"[session bootstrap] {git_line}\n"
-        f"priority={priority_line} (full detail: DOCUMENTS/PROJECT_STATE.md)"
+        f"priority={priority_line} (derived pointer: DOCUMENTS/BACKLOG.md; assignment wins)\n"
+        "Apply current AGENTS.md → 00-core.md + 11-result-first.md and task-matched contracts; "
+        "check decisions, execution and replies against them."
     )
 
 
