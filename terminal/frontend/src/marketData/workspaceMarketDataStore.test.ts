@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BackendWorkspaceMarketDataStore, FIRST_SNAPSHOT_DEADLINE_MS, RECOVERY_SNAPSHOT_DEADLINE_MS } from "./workspaceMarketDataStore";
+import { BackendWorkspaceMarketDataStore, FIRST_SNAPSHOT_DEADLINE_MS, RECOVERY_SNAPSHOT_DEADLINE_MS, STREAM_SILENCE_DEADLINE_MS } from "./workspaceMarketDataStore";
 
 class FakeSocket {
   onopen: (() => void) | null = null;
@@ -61,6 +61,58 @@ describe("multiplexed Workspace market-data store", () => {
     vi.advanceTimersByTime(1000);
     expect(sockets[2].url).not.toContain("stream_id=");
     store.dispose();
+  });
+
+  it("recovers a silently stalled established stream using accepted events only", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const sockets: FakeSocket[] = [];
+    const store = new BackendWorkspaceMarketDataStore((url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    });
+    try {
+      store.setSymbol("ONGUSDT", 4);
+      store.start();
+      sockets[0].message(snapshotEvent());
+      const heartbeat = {
+        stream_id: "stream-1", event_sequence: 2, symbol: "ONGUSDT",
+        workspace_generation: 4, kind: "health", state: "READY",
+        component: "stream", payload: { service_alive: true },
+      };
+      vi.advanceTimersByTime(10000);
+      sockets[0].message(heartbeat);
+      vi.advanceTimersByTime(10000);
+      sockets[0].message({ ...heartbeat, event_sequence: 3 });
+      vi.advanceTimersByTime(STREAM_SILENCE_DEADLINE_MS - 1);
+      expect(sockets[0].closed).toBe(false);
+      // Duplicate and old-generation messages cannot extend stream liveness.
+      sockets[0].message({ ...heartbeat, event_sequence: 3 });
+      sockets[0].message({ ...heartbeat, workspace_generation: 3, event_sequence: 4 });
+      vi.advanceTimersByTime(1);
+      expect(sockets[0].closed).toBe(true);
+      expect(store.getSnapshot().workspace).toBeUndefined();
+      expect(store.getSnapshot().book.health).toBe("DEGRADED");
+      expect(store.getSnapshot().candles).toHaveLength(1);
+      sockets[0].message({ ...heartbeat, event_sequence: 4 });
+      expect(store.getSnapshot().workspace).toBeUndefined();
+      vi.advanceTimersByTime(1000);
+      expect(sockets[1].url).toContain("symbol=ONGUSDT&interval=5");
+      expect(sockets[1].url).not.toContain("stream_id=");
+      vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS);
+      expect(sockets[1].closed).toBe(true);
+      expect(sockets).toHaveLength(3);
+      sockets[2].message({ ...snapshotEvent(), stream_id: "wrong", workspace_generation: 3 });
+      expect(store.getSnapshot().book.health).not.toBe("READY");
+      sockets[2].message({ ...snapshotEvent(), stream_id: "fresh" });
+      expect(store.getSnapshot().workspace).toMatchObject({ generation: 4, streamId: "fresh", interval: "5" });
+      expect(store.getSnapshot().book.health).toBe("READY");
+      vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS * 2);
+      expect(sockets).toHaveLength(3);
+      store.dispose();
+      vi.advanceTimersByTime(STREAM_SILENCE_DEADLINE_MS * 2);
+      expect(sockets).toHaveLength(3);
+    } finally { store.dispose(); }
   });
 
   it("keeps the old atomic view until a new symbol snapshot arrives", () => {
@@ -359,7 +411,7 @@ describe("multiplexed Workspace market-data store", () => {
       streamId: "stream-3", interval: "5", generation: 4,
       eventSequence: 1, state: "READY",
     });
-    vi.runOnlyPendingTimers();
+    vi.advanceTimersByTime(RECOVERY_SNAPSHOT_DEADLINE_MS * 2);
     expect(sockets).toHaveLength(3);
     store.dispose();
   });
