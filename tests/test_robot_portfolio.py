@@ -4,6 +4,8 @@ import json
 from dataclasses import replace
 import sqlite3
 import tempfile
+import time
+from statistics import median
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -608,6 +610,124 @@ class PortfolioTests(unittest.TestCase):
             self.store.load_native_monitor_portfolio_candidates(
                 ACCOUNT, approved_candidates=approved,
                 plan_only_status="BOX_PLAN_ONLY")
+
+    def test_native_monitor_real_distribution_terminal_metadata_benchmark(self):
+        # Disposable projection fixture matching the measured VPS closure
+        # cardinalities, not a copy of the owner's DB or a VPS latency claim.
+        # Actual frozen BOX handoff contracts are covered by the real-handoff
+        # tests separately. Here the legacy projection checks exact hashes.
+        rows = []
+        def add(ref, status, snapshot, state=None, raw_state=None):
+            encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+            payload = raw_state if raw_state is not None else (
+                None if state is None else json.dumps(state, separators=(",", ":")))
+            rows.append((ref, ACCOUNT.value, "LABUSDT", status, encoded,
+                         hashlib.sha256(encoded.encode()).hexdigest(),
+                         payload, int(payload is not None),
+                         None if status == "BOX_PLAN_ONLY" else 1, 1))
+
+        for i in range(46):
+            add(f"active-{i}", "APPROVED", {"id": f"active-{i}"},
+                {"phase": "WAITING_BREAKOUT"})
+        for i in range(854):
+            ref = f"plan-{i}"
+            snapshot = {"id": ref, "pattern": "IKIGAI_BOX"}
+            add(ref, "BOX_PLAN_ONLY", snapshot)
+            add(f"linked-{i}", "CLOSED" if i < 158 else "INVALIDATED",
+                dict(snapshot, source_box_candidate_id=ref),
+                {"phase": "BOX_ENTRY_READY", "source_box_candidate_id": ref})
+        for i in range(408):
+            ref = f"order-{i}"
+            add(ref, "CLOSED", {"id": ref},
+                {"execution": {"limit_order_ids": [ref]}})
+        for i in range(8):
+            ref = f"intent-{i}"
+            add(ref, "INVALIDATED", {"id": ref},
+                {"execution": {"late_market_intent": {"command_id": ref}}})
+        for i in range(2846):
+            ref = f"metadata-{i}"
+            add(ref, "INVALIDATED", {"id": ref},
+                {"phase": "WAITING_BREAKOUT",
+                 "execution": {"direction": "LONG", "status": "not_submitted",
+                               "limit_order_ids": [], "market_order_ids": [],
+                               "limit_order_id": None, "late_market_intent": {}}})
+        for i in range(2426):
+            ref = f"no-execution-{i}"
+            add(ref, "EXPIRED", {"id": ref}, {"phase": "EXPIRED_AT_APEX"})
+        self.store._connection.executemany(
+            "INSERT INTO robot_candidates VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+
+        timings = {kind: [] for kind in ("legacy", "previous_compact", "pruned")}
+        expected = None
+        with self.store.read_snapshot():
+            approved = self.store.load_robot_candidates_by_status(ACCOUNT, ("APPROVED",))
+            for cycle in range(5):
+                order = ("legacy", "previous_compact", "pruned")
+                for kind in order[cycle % 3:] + order[:cycle % 3]:
+                    start = time.perf_counter()
+                    if kind == "legacy":
+                        views = self.store.load_robot_candidates_for_portfolio(
+                            ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+                        verified = ()
+                    elif kind == "previous_compact":
+                        # Restore the installed compact retention predicate,
+                        # rather than compare to a different-sized fixture.
+                        with patch.object(SQLiteStore, "_NATIVE_MONITOR_RETAIN_STATE_SQL", "1"):
+                            views = self.store.load_native_monitor_portfolio_candidates(
+                                ACCOUNT, approved_candidates=approved,
+                                plan_only_status="BOX_PLAN_ONLY")
+                        verified = approved
+                    else:
+                        views = self.store.load_native_monitor_portfolio_candidates(
+                            ACCOUNT, approved_candidates=approved,
+                            plan_only_status="BOX_PLAN_ONLY")
+                        verified = approved
+                    facts = collect_portfolio_facts(
+                        self.store, ACCOUNT, auto_decisions=(),
+                        robot_candidates=views, _verified_robot_candidates=verified)
+                    timings[kind].append((time.perf_counter() - start) * 1000)
+                    self.assertTrue(facts["available"], facts.get("data_error"))
+                    if expected is None:
+                        expected = facts
+                    self.assertEqual(expected, facts)
+                    self.assertEqual(len(views), 2170 if kind == "pruned" else 7442)
+        print("NATIVE_MONITOR_REPRESENTATIVE_BENCHMARK",
+              {kind: round(median(values), 3) for kind, values in timings.items()},
+              "rows=7442->2170; equal facts; read+collect ms; five rotated runs")
+
+    def test_native_monitor_inert_state_preserves_python_json_and_corruption(self):
+        cases = {
+            "inert": '{"phase":"EXPIRED_AT_APEX","execution":{"limit_order_ids":[]}}',
+            "duplicate-execution": '{"execution":{},"execution":{"limit_order_id":"x"}}',
+            "duplicate-field": '{"execution":{"limit_order_ids":[],"limit_order_ids":["y"]}}',
+            "escaped-key": r'{"executi\u006fn":{"limit_order_id":"z"}}',
+            "malformed-execution": '{"execution":"bad"}',
+            "malformed-order-ids": '{"execution":{"limit_order_ids":17}}',
+            "malformed-intent": '{"execution":{"late_market_intent":"bad"}}',
+            "linked-state": '{"mirror_parent_candidate_id":"parent"}',
+        }
+        for ref, state in cases.items():
+            snapshot = json.dumps({"id": ref}, sort_keys=True, separators=(",", ":"))
+            self.store._connection.execute(
+                "INSERT INTO robot_candidates VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (ref, ACCOUNT.value, "LABUSDT", "INVALIDATED", snapshot,
+                 hashlib.sha256(snapshot.encode()).hexdigest(), state, 1, 1, 1))
+        with self.store.read_snapshot():
+            full = self.store.load_robot_candidates_for_portfolio(
+                ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+            compact = self.store.load_native_monitor_portfolio_candidates(
+                ACCOUNT, approved_candidates=(), plan_only_status="BOX_PLAN_ONLY")
+            self.assertEqual({c.candidate_id for c in compact}, set(cases) - {"inert"})
+            self.assertEqual(
+                collect_portfolio_facts(self.store, ACCOUNT, auto_decisions=(), robot_candidates=full),
+                collect_portfolio_facts(self.store, ACCOUNT, auto_decisions=(), robot_candidates=compact))
+
+        # A non-object historical state must still fail closed at the reader.
+        self.store._connection.execute(
+            "UPDATE robot_candidates SET robot_state_json='[]' WHERE candidate_id='inert'")
+        with self.assertRaises(SchemaError):
+            self.store.load_native_monitor_portfolio_candidates(
+                ACCOUNT, approved_candidates=(), plan_only_status="BOX_PLAN_ONLY")
 
     def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
         from types import SimpleNamespace
