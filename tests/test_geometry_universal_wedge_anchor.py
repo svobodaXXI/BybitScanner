@@ -1031,14 +1031,58 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
 
 
 class GeometryPerformanceProfileTest(unittest.TestCase):
-    """Temporary offline baseline for P0 scan latency; no runtime or policy."""
+    """Temporary same-run before/after proof on frozen archived windows."""
 
     def test_profile_closed_geometry_on_existing_archives(self):
-        import cProfile
-        import io
-        import pstats
+        import math
         import time
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        from geometry import engine, evaluation, envelope_metrics, pair_metrics, wedge_boundaries
+        from geometry.envelope_metrics import line_value
+        from statistics import median
 
+        def baseline(line, candles, side, end_index, current_index):
+            """Measure only the strict side from its own anchor through formation END.
+        
+            No price tolerance: allow only floating-point arithmetic roundoff.
+            None means evidence unavailable; never represents a measured clean line.
+            Breakout candles after END cannot change a frozen formation.
+            """
+            if candles is None:
+                return None
+            start = line.get("anchor_index")
+            if (not isinstance(start, int) or not isinstance(end_index, int)
+                    or start < 0 or end_index < start or end_index >= len(candles)
+                    or (current_index is not None and end_index > current_index)):
+                return None
+            if side not in ("upper", "lower"):
+                return None
+            try:
+                slope = float(line["slope"])
+                intercept = float(line["intercept"])
+                values = candles["high" if side == "upper" else "low"].to_numpy(copy=False)
+                breaches = []
+                for i in range(start, end_index + 1):
+                    actual = float(values[i])
+                    projected = line_value(line, i)
+                    product = slope * i
+                    if not all(math.isfinite(v) for v in (actual, projected, product, intercept)):
+                        return None
+                    if actual <= 0 or projected <= 0:
+                        return None
+                    # Account for the multiply/add and line-coefficient roundoff only.
+                    epsilon = 4 * (math.ulp(product) + math.ulp(intercept)
+                                   + math.ulp(actual) + math.ulp(projected))
+                    delta = actual - projected if side == "upper" else projected - actual
+                    if delta > epsilon:
+                        breaches.append(i)
+                return breaches
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, IndexError):
+                return None
+
+        optimized = envelope_metrics.evaluate_strict_wedge_wicks
+        modules = (envelope_metrics, engine, evaluation, pair_metrics, wedge_boundaries)
         cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
         bonk = json.loads(BONK_FIXTURE.read_text(encoding="utf-8"))
         frames = [("BONK", pd.DataFrame(bonk["candles"], columns=bonk["columns"]))]
@@ -1047,35 +1091,64 @@ class GeometryPerformanceProfileTest(unittest.TestCase):
                 cases[name]["candles"],
                 columns=["time", "open", "high", "low", "close", "volume"],
             )))
-        profile = cProfile.Profile()
+
+        def execute(frame, fn, trace=None):
+            data = frame.copy()
+            highs, lows = find_pivots(data.copy())
+            def checked(*args, **kwargs):
+                answer = fn(*args, **kwargs)
+                trace.append(answer)
+                return answer
+            with ExitStack() as stack:
+                for module in modules:
+                    stack.enter_context(patch.object(
+                        module, "evaluate_strict_wedge_wicks",
+                        checked if trace is not None else fn))
+                t0 = time.perf_counter()
+                result = analyze_geometry(highs, lows, len(data) - 1, data,
+                                          _freshness_predicate)
+                elapsed = time.perf_counter() - t0
+            return elapsed, json.dumps(None if result is None else result.to_dict(),
+                                       default=str, sort_keys=True)
+
         for name, frame in frames:
-            highs, lows = find_pivots(frame.copy())
-            self.assertGreaterEqual(len(highs), 4, name)
-            self.assertGreaterEqual(len(lows), 4, name)
-            t0 = time.perf_counter()
-            result = analyze_geometry(highs, lows, len(frame) - 1, frame,
-                                      _freshness_predicate)
-            elapsed = time.perf_counter() - t0
-            profiled = profile.runcall(analyze_geometry, highs, lows,
-                                       len(frame) - 1, frame, _freshness_predicate)
-            identity = lambda g: None if g is None else (
-                g.upper_line, g.lower_line, g.end_index, g.pair_metrics,
-                g.validation)
-            self.assertEqual(identity(result), identity(profiled), name)
-            print("GEOMETRY_BASELINE", name, "bars", len(frame),
-                  "pivots", len(highs), len(lows), "seconds", round(elapsed, 6),
-                  "family", None if result is None else
-                  result.pair_metrics.get("anchor_sequence", {}).get("family"),
-                  flush=True)
-        for order in ("cumulative", "tottime"):
-            out = io.StringIO()
-            stats = pstats.Stats(profile, stream=out).strip_dirs().sort_stats(order)
-            stats.print_stats(35)
-            print("GEOMETRY_PROFILE", order, "\n", out.getvalue(), flush=True)
-            out = io.StringIO()
-            stats.stream = out
-            stats.print_stats("geometry|evaluation.py|pair_metrics.py|envelope_metrics.py|touches.py|engine.py|triangle_boundaries.py|wedge_boundaries.py", 50)
-            print("GEOMETRY_PROFILE_PROJECT", order, "\n", out.getvalue(), flush=True)
+            before_trace, after_trace = [], []
+            _, expected = execute(frame, baseline, before_trace)
+            _, actual = execute(frame, optimized, after_trace)
+            self.assertEqual(expected, actual, name)
+            self.assertEqual(before_trace, after_trace, name)
+            self.assertTrue(before_trace, name)
+            times = {"before": [], "after": []}
+            for repeat in range(3):
+                order = (("before", baseline), ("after", optimized))
+                if repeat % 2:
+                    order = tuple(reversed(order))
+                for label, fn in order:
+                    elapsed, outcome = execute(frame, fn)
+                    self.assertEqual(expected, outcome, name)
+                    times[label].append(elapsed)
+            print("GEOMETRY_VARIANT", name, "strict_calls", len(before_trace),
+                  "before", times["before"], "after", times["after"],
+                  "median_speedup", median(times["before"])/median(times["after"]),
+                  "complete_model_and_call_trace_equal", True, flush=True)
+
+        # Direct edge controls: both sides, zero / NaN / infinite / negative
+        # inputs, and adjacent representable values around roundoff boundary.
+        line = {"anchor_index": 0, "slope": 0.125, "intercept": 1.0}
+        for side in ("upper", "lower"):
+            for value in (0.0, -1.0, float("nan"), float("inf"),
+                          1.0, math.nextafter(1.0, 0.0),
+                          math.nextafter(1.0, 2.0), 0.99, 1.01):
+                frame = pd.DataFrame({"high": [value, 1.125], "low": [value, 1.125]})
+                for end, current in ((0, 0), (1, 1), (1, 0), (2, 2)):
+                    self.assertEqual(baseline(line, frame, side, end, current),
+                                     optimized(line, frame, side, end, current))
+            for bad in (None, float("nan"), float("inf"), -1.0):
+                for key in ("slope", "intercept"):
+                    ray = {**line, key: bad}
+                    self.assertEqual(baseline(ray, frame, side, 1, 1),
+                                     optimized(ray, frame, side, 1, 1))
+        print("GEOMETRY_EDGE_PARITY", True, flush=True)
 
 
 if __name__ == "__main__":
