@@ -5,7 +5,9 @@ import { DrawingOverlay } from "../chart/DrawingOverlay";
 import type { DrawingObject } from "../chart/drawingModel";
 import { buildOwnerChartDraftV3 } from "../geometryFeedback/ownerSignalDraft";
 
-const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn(), applyPriceOptions: vi.fn() }));
+const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn(), applyPriceOptions: vi.fn(),
+  width: 360, scroll: vi.fn(), subscribeSize: vi.fn(), unsubscribeSize: vi.fn(),
+}));
 vi.mock("../chart/DrawingOverlay", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../chart/DrawingOverlay")>();
   return { ...actual, DrawingOverlay: vi.fn(actual.DrawingOverlay) };
@@ -28,7 +30,11 @@ vi.mock("lightweight-charts", () => ({
       getVisibleLogicalRange: () => ({ from: 0, to: 1 }),
       setVisibleLogicalRange: viewport.setTime,
       getScrollPosition: () => 0,
-      scrollToPosition: vi.fn(),
+      scrollToPosition: viewport.scroll,
+      width: () => viewport.width,
+      options: () => ({ barSpacing: 6 }),
+      subscribeSizeChange: viewport.subscribeSize,
+      unsubscribeSizeChange: viewport.unsubscribeSize,
       coordinateToLogical: () => 0,
       logicalToCoordinate: (value: number) => value * 10,
     }),
@@ -42,6 +48,44 @@ vi.mock("lightweight-charts", () => ({
     clearCrosshairPosition: vi.fn(),
   }),
 }));
+
+it("keeps live Terminal candles in view on narrow resize, without recentering manual history", async () => {
+  const candles = Array.from({ length: 60 }, (_, i) => ({
+    time: new Date(1800000000000 + i * 300000).toISOString(),
+    open: 100, high: 110, low: 90, close: 100,
+  }));
+  viewport.width = 90;
+  viewport.scroll.mockClear();
+  viewport.subscribeSize.mockClear();
+  const view = render(<ChartPanel candles={candles} tickSize={0.1} symbol="KERNELUSDT" />);
+  try {
+    expect(viewport.scroll).toHaveBeenLastCalledWith(5, false);
+    const resize = viewport.subscribeSize.mock.lastCall?.[0] as () => void;
+    expect(resize).toBeTypeOf("function");
+    viewport.width = 360;
+    act(() => resize());
+    await waitFor(() => expect(viewport.scroll).toHaveBeenLastCalledWith(18, false));
+    viewport.width = 90;
+    act(() => resize());
+    await waitFor(() => expect(viewport.scroll).toHaveBeenLastCalledWith(5, false));
+
+    const host = view.container.querySelector(".chart-engine") as HTMLElement;
+    Object.defineProperties(host, { clientWidth: { value: 154 }, clientHeight: { value: 300 } });
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 154, 300));
+    const stage = screen.getByRole("application", { name: "Interactive market chart" });
+    fireEvent.wheel(stage, { clientX: 40, clientY: 100, deltaY: 100 });
+    viewport.scroll.mockClear();
+    viewport.width = 120;
+    act(() => resize());
+    view.rerender(<ChartPanel candles={[...candles]} tickSize={0.1} symbol="KERNELUSDT" />);
+    expect(viewport.scroll).not.toHaveBeenCalled();
+    fireEvent.doubleClick(stage, { clientX: 40, clientY: 285 });
+    expect(viewport.scroll).toHaveBeenLastCalledWith(6, false);
+  } finally {
+    view.unmount();
+    viewport.width = 360;
+  }
+});
 
 it("uses the same observed candle precision for the frozen Editor price axis and drawings", () => {
   const candles = [{
