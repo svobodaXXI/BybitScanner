@@ -68,6 +68,72 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_native_acceleration_mask_uses_actual_halves_without_changing_gate(self):
+        from terminal.market_data import passive_box_replay as replay
+
+        record = _candidate()
+        record.signal_snapshot = {"pattern": "Triangle Compression"}
+
+        def trade(stamp, side, price, qty):
+            return SimpleNamespace(timestamp_ms=stamp, trade_id=str(stamp),
+                                   side=side, price=Decimal(price), quantity=Decimal(qty))
+
+        cases = (
+            ("LONG", (trade(1000, "Buy", "10", "1"), trade(11000, "Buy", "10", "2"),
+                      trade(12000, "Buy", "12", "2")), 2, "saturated_only"),
+            ("SHORT", (trade(1000, "Sell", "12", "1"), trade(11000, "Sell", "12", "2"),
+                       trade(12000, "Sell", "10", "2")), 2, "saturated_only"),
+            ("LONG", (trade(1000, "Sell", "10", "1"), trade(11000, "Buy", "12", "2")),
+             8, "single_print"),
+            ("LONG", (trade(1000, "Buy", "10", "2"), trade(11000, "Sell", "12", "1")),
+             15, "flat_price"),
+            ("LONG", (trade(1000, "Sell", "10", "1"), trade(11000, "Buy", "10", "2"),
+                      trade(12000, "Buy", "12", "2")), 0, None),
+        )
+        for direction, prints, mask, detail in cases:
+            with self.subTest(direction=direction, mask=mask):
+                snapshot = {"tape": {"prints": prints}}
+                long = direction == "LONG"
+                book = SimpleNamespace(event_ms=19000, available_at_ms=19000,
+                                       bids=((Decimal("12" if long else "7"), Decimal("1")),),
+                                       asks=((Decimal("13" if long else "8"), Decimal("1")),))
+                cursor = SimpleNamespace(window=lambda **_: ("OBSERVED", (book,)))
+                kwargs = dict(directions=(direction,), window=(0, 20000), decision_ms=20000,
+                              bounds_at_ms=lambda _: (Decimal("11" if not long else "9"),
+                                                      Decimal("13" if not long else "11")))
+                observed = []
+                canonical = replay.native_boundary_window_actionable(record, snapshot, cursor, **kwargs)
+                self.assertIs(canonical, mask == 0)
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs, on_acceleration=observed.append), canonical)
+                prefix = "accel_triangle_" + direction.lower() + "_"
+                self.assertIn(prefix + f"mask_{mask}", observed)
+                if detail:
+                    self.assertIn(prefix + detail, observed)
+                if mask == 2:
+                    self.assertIn(prefix + "fraction_only_local_crossing_book", observed)
+                def broken_stage(_):
+                    raise RuntimeError("diagnostic unavailable")
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs, on_acceleration=broken_stage), canonical)
+
+    def test_native_fixed_acceleration_diagnostic_uses_same_window(self):
+        from terminal.market_data import passive_box_replay as replay
+        record = _candidate()
+        record.signal_snapshot = {"pattern": "L-shape"}
+        prints = tuple(SimpleNamespace(timestamp_ms=t, trade_id=str(t), side="Buy",
+                                       price=Decimal(price), quantity=Decimal(qty))
+                       for t, price, qty in ((1000, "10", "1"), (11000, "10", "2"),
+                                             (12000, "12", "2")))
+        snapshot = {"tape": {"prints": prints}}
+        with patch.object(replay, "_l_shape_recent_scope", return_value=("BTCUSDT", "LONG")):
+            stages = []
+            kwargs = dict(window=(0, 20000), decision_ms=20000)
+            self.assertFalse(replay.native_fixed_window_actionable(record, snapshot, **kwargs))
+            self.assertFalse(replay.native_fixed_window_actionable(
+                record, snapshot, **kwargs, on_acceleration=stages.append))
+            self.assertEqual(stages, ["accel_l_shape_long_mask_2", "accel_l_shape_long_saturated_only"])
+
     def test_native_boundary_trigger_diagnostics_preserve_boolean(self):
         from terminal.market_data import passive_box_replay as replay
 

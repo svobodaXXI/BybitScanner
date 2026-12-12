@@ -585,7 +585,7 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_
         return reject("window_malformed")
 
 
-def _recent_print_transition(selected, *, symbol, start, end, decision_ms):
+def _recent_print_transition(selected, *, symbol, start, end, decision_ms, on_windows=None):
     """Same local taker-window calculation before and after independent REST proof."""
     midpoint = start + RECENT_BOX_WINDOW_MS // 2
     windows = tuple(aggregate_taker_prints(
@@ -596,7 +596,71 @@ def _recent_print_transition(selected, *, symbol, start, end, decision_ms):
     ) for left, right in ((start, midpoint), (midpoint, end)))
     if any(w is None for w in windows):
         return None
-    return compare_flow_windows(*windows, decision_ms=decision_ms)
+    transition = compare_flow_windows(*windows, decision_ms=decision_ms)
+    if on_windows is not None:
+        on_windows(windows)
+    return transition
+
+
+def _native_acceleration_diagnostic(record, direction, windows, selected, transition,
+                                    on_stage, *, crossing_probe=None):
+    """Bounded descriptive counters, never a substitute acceleration predicate.
+
+    Mask bits: 1=sign, 2=fraction growth, 4=notional growth, 8=price move.
+    Each evaluated direction has one mask (or unknown); only failed masks
+    are refined. The optional local fraction-only crossing is unattested.
+    """
+    if on_stage is None:
+        return
+    try:
+        pattern = {
+            "Triangle Compression": "triangle", "Falling Wedge": "falling_wedge",
+            "Rising Wedge": "rising_wedge", "IKIGAI_BOX": "box",
+            "L-shape": "l_shape", "MIRROR": "mirror",
+        }.get(record.signal_snapshot.get("pattern"), "unknown")
+        direction_label = {"LONG": "long", "SHORT": "short"}.get(direction, "unknown")
+        prefix = f"accel_{pattern}_{direction_label}_"
+        if len(windows) != 1 or direction_label == "unknown" or transition is None:
+            on_stage(prefix + "unknown")
+            return
+        previous, current = windows[0]
+        before, now = previous.delta_fraction, current.delta_fraction
+        if before is None or now is None:
+            on_stage(prefix + "unknown")
+            return
+        long = direction == "LONG"
+        sign = now > 0 if long else now < 0
+        growth = now > before if long else now < before
+        notional = (current.buy_notional_usdt > previous.buy_notional_usdt if long
+                    else current.sell_notional_usdt > previous.sell_notional_usdt)
+        price = current.price_change_bps
+        move = price > 0 if long else price < 0
+        mask = (int(not sign) + 2 * int(not growth) + 4 * int(not notional)
+                + 8 * int(not move))
+        canonical = transition.buy_wave_accelerating if long else transition.sell_wave_accelerating
+        if (mask == 0) != (canonical is True):
+            on_stage(prefix + "unknown")
+            return
+        on_stage(prefix + f"mask_{mask}")
+        if mask == 0:
+            return
+        if price == 0:
+            on_stage(prefix + "flat_price")
+            if sum(current.start_ms <= p.timestamp_ms < current.end_ms
+                   for p in selected) == 1:
+                on_stage(prefix + "single_print")
+        if mask == 2:
+            if before == now == (1 if long else -1):
+                on_stage(prefix + "saturated_only")
+            if crossing_probe is not None:
+                # The shared helper is read-only. Its result has no receipt
+                # authority and is deliberately never returned to the caller.
+                on_stage(prefix + ("fraction_only_local_crossing_book"
+                                   if crossing_probe() is not None
+                                   else "fraction_only_local_crossing_unproven"))
+    except Exception:
+        # Diagnostic failure must not change the canonical gate or result.
+        return
 
 
 def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
@@ -998,7 +1062,7 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
         return reject("boundary_trigger_input_unproven")
 
 
-def native_fixed_window_actionable(record, snapshot, *, window, decision_ms):
+def native_fixed_window_actionable(record, snapshot, *, window, decision_ms, on_acceleration=None):
     """Cheap necessary acceleration check for selected fixed-direction hosts.
 
     Use the original scope and taker transition. No proof of absorption,
@@ -1021,8 +1085,12 @@ def native_fixed_window_actionable(record, snapshot, *, window, decision_ms):
         symbol, direction = scope
         start, end = window
         selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
+        windows = []
         transition = _recent_print_transition(selected, symbol=symbol,
-            start=start, end=end, decision_ms=decision_ms)
+            start=start, end=end, decision_ms=decision_ms,
+            on_windows=windows.append if on_acceleration is not None else None)
+        _native_acceleration_diagnostic(record, direction, windows, selected, transition,
+                                        on_acceleration)
         if transition is None:
             return False
         return (transition.buy_wave_accelerating if direction == "LONG"
@@ -1032,7 +1100,7 @@ def native_fixed_window_actionable(record, snapshot, *, window, decision_ms):
 
 
 def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
-                                      window, decision_ms, bounds_at_ms, on_failure=None):
+                                      window, decision_ms, bounds_at_ms, on_failure=None, on_acceleration=None):
     """Scheduling precheck ONLY: no certificate, no REST, no entry authorization.
 
     A boundary entry already requires both the local acceleration and
@@ -1056,13 +1124,23 @@ def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
             return reject("boundary_trigger_input_unproven")
         start, end = window
         selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
+        windows = []
         transition = _recent_print_transition(selected, symbol=record.symbol.value,
-            start=start, end=end, decision_ms=decision_ms)
+            start=start, end=end, decision_ms=decision_ms,
+            on_windows=windows.append if on_acceleration is not None else None)
         if transition is None:
+            for direction in directions:
+                _native_acceleration_diagnostic(record, direction, windows, selected, transition,
+                                                on_acceleration)
             return reject("boundary_trigger_input_unproven")
         for direction in directions:
             accelerating = (transition.buy_wave_accelerating if direction == "LONG"
                             else transition.sell_wave_accelerating if direction == "SHORT" else False)
+            _native_acceleration_diagnostic(
+                record, direction, windows, selected, transition, on_acceleration,
+                crossing_probe=lambda: _boundary_crossing_facts(
+                    snapshot, cursor, direction=direction, start=start, end=end,
+                    decision_ms=decision_ms, transition=transition, bounds_at_ms=bounds_at_ms))
             if accelerating is not True:
                 failures.append("boundary_trigger_acceleration_absent")
                 continue
