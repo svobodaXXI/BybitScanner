@@ -5592,8 +5592,18 @@ class SQLiteStore:
         successor = self._box_latched_stop_shadow_owner(source_candidate_id)
         return bool(successor and successor["order_id"] == order_id.value)
 
-    def _prove_box_owned_position(self, candidate_id: str, *, terminal_exit_at_ms=None):
+    def _prove_box_owned_position(
+        self, candidate_id: str, *, terminal_exit_at_ms=None,
+        _terminal_ownership: tuple[BoxOrderOwnershipRecord, ...] | None = None,
+    ):
         from terminal.paper.box_ownership import BoxOwnershipError, prove_box_exposure
+
+        # The private terminal emergency proof has already read these exact
+        # ownership rows (including the proven STOP successor) in this same
+        # transaction. No other caller supplies rows; no cross-read cache.
+        if _terminal_ownership is not None and (
+                terminal_exit_at_ms is None or not self._connection.in_transaction):
+            raise PersistenceError("terminal Box ownership requires the same snapshot")
 
         candidate = self._box_ownership_candidate(candidate_id)
         baseline = self._connection.execute(
@@ -5602,12 +5612,19 @@ class SQLiteStore:
         if (baseline is None or baseline["symbol"] != candidate.symbol.value
                 or baseline["trading_account_id"] != candidate.trading_account_id.value):
             raise BoxOwnershipError("Box ownership baseline is missing or conflicts with plan")
-        ownership = list(self._connection.execute(
-            "SELECT * FROM box_order_ownership WHERE candidate_id=?", (candidate_id,),
-        ).fetchall())
-        successor = self._box_latched_stop_shadow_owner(candidate_id)
-        if successor is not None:
-            ownership.append(successor)
+        if _terminal_ownership is None:
+            ownership = list(self._connection.execute(
+                "SELECT * FROM box_order_ownership WHERE candidate_id=?", (candidate_id,),
+            ).fetchall())
+            successor = self._box_latched_stop_shadow_owner(candidate_id)
+            if successor is not None:
+                ownership.append(successor)
+        else:
+            ownership = [
+                {"order_id": item.order_id.value, "candidate_id": item.candidate_id,
+                 "role": item.role, "slot": item.slot}
+                for item in _terminal_ownership
+            ]
         for owner in ownership:
             if any(fill.symbol != candidate.symbol or fill.dedup_key.category is not Category.LINEAR
                    for fill in self.load_executions_for_order(
@@ -7179,7 +7196,9 @@ class SQLiteStore:
         ):
             return False
         exit_at = fills[0].exchange_timestamp_ms
-        proof = self._prove_box_owned_position(source_id, terminal_exit_at_ms=exit_at)
+        proof = self._prove_box_owned_position(
+            source_id, terminal_exit_at_ms=exit_at, _terminal_ownership=ownership,
+        )
         if not (
             proof.entry_quantity > 0 and proof.exit_quantity == proof.entry_quantity
             and proof.remaining_quantity == 0 and proof.last_execution_at_ms == exit_at
