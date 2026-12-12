@@ -1,6 +1,6 @@
 """PreToolUse hook (Edit|Write|NotebookEdit): path-scoped routing hint.
 
-Mirrors _scope_kind / _authority_refs from tools/dev/task_context.py, adapted to a
+Reuses the task-context scope classifier and scoped authority routes, adapted to a
 single touched path per tool call instead of a task-scoped path list. Advisory only:
 never sets permissionDecision, so it can never block or auto-approve a tool call --
 it only annotates. Must never throw or exit non-zero; a failure here degrades to
@@ -27,43 +27,6 @@ def _relative_path(root: Path, raw: str) -> str:
         return candidate.as_posix()
 
 
-def _scope_kind(path: str) -> str:
-    lowered = path.lower()
-    if lowered in {"agents.md", "claude.md"} or lowered.startswith("documents/"):
-        return "documentation"
-    if lowered.startswith("terminal/frontend/"):
-        return "frontend"
-    if lowered.startswith(("terminal/", "trading/", "paper_trader/")):
-        return "backend_trading"
-    if lowered.startswith((".claude/", "tools/project_sync/", "tools/dev/")):
-        return "developer_workflow"
-    return "project_code"
-
-
-_AUTHORITY_REFS = {
-    "frontend": (
-        "DOCUMENTS/PROJECT_STATE.md#TRADING_WORKSPACE_MANUAL_LIVE_TRADING_STATE",
-        "DOCUMENTS/CHANGE_REQUESTS/CR-TRADING-WORKSPACE-001.md",
-    ),
-    "backend_trading": (
-        "DOCUMENTS/PROJECT_STATE.md#TRADING_WORKSPACE_MANUAL_LIVE_TRADING_STATE",
-        "DOCUMENTS/CHANGE_REQUESTS/CR-TRADING-WORKSPACE-001.md",
-    ),
-    "documentation": (
-        "DOCUMENTS/PROJECT_RULES.md",
-        "DOCUMENTS/PROJECT_CONTRACTS.md#CONTRACT-DEVELOPMENT-LIFECYCLE-001",
-    ),
-    "developer_workflow": (
-        "DOCUMENTS/PROJECT_CONTRACTS.md#CONTRACT-DEVELOPMENT-LIFECYCLE-001",
-        "DOCUMENTS/PROJECT_CONTRACTS.md#CONTRACT-CONTEXT-DUMP-001",
-    ),
-    "project_code": (
-        "DOCUMENTS/PROJECT_RULES.md",
-        "DOCUMENTS/ARCHITECTURE.md",
-    ),
-}
-
-
 def _touched_path(tool_input: dict) -> str | None:
     for key in ("file_path", "notebook_path"):
         value = tool_input.get(key)
@@ -81,8 +44,11 @@ def build_context(payload: dict) -> str | None:
         return None
     root = _repo_root()
     relative = _relative_path(root, raw_path)
-    kind = _scope_kind(relative)
-    refs = _AUTHORITY_REFS.get(kind, ())
+    sys.path.insert(0, str(root))
+    from tools.dev.task_context import _scope_authority_refs, _scope_kind
+
+    kind = _scope_kind([relative])
+    refs = _scope_authority_refs(kind)
     ref_text = ", ".join(refs) if refs else "AGENTS.md routing (no extra scoped authority)"
     return f"[scope] {relative} -> {kind}; authority: {ref_text}"
 
