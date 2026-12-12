@@ -993,11 +993,12 @@ class PatternFlowObserver:
                             host, detached, cursor, directions=self._boundary_scope(host, decision),
                             window=window, decision_ms=decision,
                             bounds_at_ms=lambda stamp: self._boundary_bounds(host, stamp),
-                            on_failure=self._native_stage):
+                            on_failure=self._native_stage, on_acceleration=self._native_stage):
                         self._native_stage("boundary_trigger_absent")
                         continue
                 elif not native_fixed_window_actionable(
-                        host, detached, window=window, decision_ms=decision):
+                        host, detached, window=window, decision_ms=decision,
+                        on_acceleration=self._native_stage):
                     self._native_stage("fixed_trigger_absent")
                     continue
                 self._native_stage("actionable")
