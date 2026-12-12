@@ -1588,6 +1588,12 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=False, ascending=True)
 
     def test_descending_native_m5_admission_entry_fill_protection_and_take(self):
+        # A distinct synthetic instrument: ordinary lot normalization alone
+        # fits the existing reservation; no risk-budget or sizing override.
+        self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True)
+
+    def test_descending_native_m5_refuses_normalized_loss_above_reservation(self):
+        # Preserve the original 0.001-step fixture and its exact refusal.
         self._native_boundary_entry(wedge=False, descending=True)
 
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
@@ -1623,7 +1629,8 @@ class ObserverTests(unittest.TestCase):
 
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
-                               retry_over_budget=False, ascending=False, descending=False):
+                               retry_over_budget=False, ascending=False, descending=False,
+                               descending_safe_lot=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -1787,6 +1794,10 @@ class ObserverTests(unittest.TestCase):
         provider = SimpleNamespace(get_book=lambda _: current_book[0],
                                    get_current_book_update=lambda _: None)
         instrument = _instrument(symbol.value)
+        if descending_safe_lot:
+            self.assertTrue(descending)
+            instrument = replace(instrument, quantity_step=Decimal("0.03"),
+                                 min_order_quantity=Decimal("0.03"))
         with tempfile.TemporaryDirectory() as temp, patch("time.time", side_effect=lambda: clock[0] / 1000 + 0.0001), patch.dict(
                 os.environ, {"BYBITSCANNER_PAPER_DAILY_LOSS_GATE": "ENABLED",
                              "ROBOT_MIN_ENTRY_RR": "1.5",
@@ -2092,8 +2103,38 @@ class ObserverTests(unittest.TestCase):
                              patch.object(robot_portfolio, "entry_capital_available", side_effect=trace_capital), \
                              patch.object(triangle_impulse_entry, "_RollbackEntry", TracedRollback):
                             committed = runtime.call(commit)
+                        if descending and not descending_safe_lot:
+                            self.assertIsNone(committed, freeze_trace)
+                            self.assertEqual(freeze_trace, [
+                                "protected quote frozen", "campaign proposal: True",
+                                "capital available: True", "reservation returned True",
+                                "rollback: Triangle normalized risk or source no longer admissible",
+                            ])
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                                record.candidate_id)), record)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                                account, symbol)), ())
+                            self.assertFalse(runtime.call(lambda owner: owner.store.load_active_robot_entry_orders(
+                                account, symbol)))
+                            self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                                account, record.candidate_id)))
+                            self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
+                                account, symbol)))
+                            self.assertEqual(runtime.call(occupied), 0)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_runtime_state(
+                                account)).recovery_status, "READY")
+                            return
                         self.assertIsNotNone(
                             committed, f"native {pattern} entry refused; freeze trace={freeze_trace!r}")
+                        if descending_safe_lot:
+                            intent = committed.robot_state["execution"][intent_key]
+                            self.assertEqual(Decimal(intent["price"]), Decimal("100"))
+                            self.assertEqual(Decimal(intent["stop_price"]), Decimal("101.5"))
+                            self.assertEqual(Decimal(intent["quantity"]), Decimal("2.49"))
+                            self.assertEqual(Decimal(intent["maximum_allowed_loss"]), Decimal("4.55"))
+                            self.assertEqual(Decimal(intent["reserved_loss"]), Decimal("4.534041"))
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
+                                account, record.candidate_id)), Decimal("4.55"))
                     else:
                         committed = runtime.call(commit)
                         self.assertIsNotNone(committed, "native Triangle admission/entry refused")
