@@ -56,6 +56,79 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_historical_xrpusdt_box_pair_frozen_thesis_sensitivity(self):
+        # Archived SIMULATION replay, 2026-09-11 UTC, source
+        # BYBIT_PUBLIC_TRADES_RANGE_a03bff4bb5b8fe1759c1dacbe1d5cde1.
+        # Only the two SHORT geometries are historical; instrument/risk terms
+        # below are explicit hypothetical scenarios, not a replay of fills.
+        from research.simulator_v2.ikigai_observer import IkigaiObservation
+        from research.simulator_v2.ikigai_plan_preview import preview_box_plan
+        from terminal.application.robot_reentry_thesis import verified_same_thesis
+
+        def frozen(b, b_ms, available_ms, profile):
+            a = D("1.314")
+            b = D(b)
+            f = replace(
+                formation(), direction="SHORT",
+                anchor_start_price=float(a), anchor_end_price=float(b),
+                fibonacci_1_0=float(b),
+                fibonacci_1_618=float(b + (b - a) * D(".618")),
+                fibonacci_2_618=float(b + (b - a) * D("1.618")),
+            )
+            a_ms = 1789129800000
+            observed = IkigaiObservation(
+                "historical_thesis_sensitivity", "XRPUSDT", "5m", available_ms,
+                f"5m:SHORT:{a_ms}:{b_ms}", f, a_ms, b_ms,
+            )
+            plan = preview_box_plan(observed, terms=profile).plan
+            return {
+                "pattern": "IKIGAI_BOX",
+                "identity": {"direction": "SHORT"},
+                "plan": {
+                    "direction": plan.direction,
+                    "stop_price": str(plan.stop_price),
+                    "take_price": str(plan.take_price),
+                    "full_position": {"average_entry": str(plan.full_position.average_entry)},
+                },
+            }
+
+        def same(previous, current):
+            # Synthetic candidate identity; no claim of historical snapshot hash.
+            return verified_same_thesis(
+                previous_candidate_id="historical_pair_fixture",
+                previous_snapshot_sha256="a" * 64,
+                previous_snapshot=previous, new_snapshot=current,
+                direction="SHORT",
+            )
+
+        checked = 0
+        for tick in (D(".00001"), D(".0001"), D(".001")):
+            for fee in (D(".0002"), D(".0004"), D(".0006"), D(".0008"), D(".001")):
+                with self.subTest(tick=tick, fee=fee):
+                    profile = replace(
+                        terms(), tick_size=tick, entry_fee_rate=fee,
+                        exit_fee_rate=fee,
+                    )
+                    previous = frozen("1.3658", 1789130700000, 1789134600000, profile)
+                    current = frozen("1.3707", 1789131000000, 1789135200000, profile)
+                    self.assertTrue(same(previous, current))
+                    checked += 1
+                    if tick == D(".0001") and fee == D(".0006"):
+                        self.assertEqual(D(previous["plan"]["stop_price"]), D("1.4052"))
+                        self.assertEqual(D(current["plan"]["full_position"]["average_entry"]), D("1.4024"))
+                        self.assertEqual(D(current["plan"]["take_price"]), D("1.3743"))
+                    # A different valid price corridor cannot inherit this STOP.
+                    disjoint = {
+                        **current,
+                        "plan": {
+                            **current["plan"], "take_price": "2",
+                            "stop_price": "2.2",
+                            "full_position": {"average_entry": "2.1"},
+                        },
+                    }
+                    self.assertFalse(same(previous, disjoint))
+        self.assertEqual(checked, 15)
+
     def test_campaign_accounting_uses_native_account_deltas(self):
         account = VirtualAccount(
             simulation_run_id="box_accounting", symbol="BTCUSDT",
