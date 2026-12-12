@@ -1062,5 +1062,271 @@ class StrictWickRoundoffTest(unittest.TestCase):
                         {**line, key: invalid}, frame, side, 1, 1))
 
 
+class BodyZonePerformanceDiagnosticTest(unittest.TestCase):
+    """Temporary same-run before/after proof on frozen archived windows."""
+
+    def test_profile_closed_geometry_on_existing_archives(self):
+        import math
+        import time
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        from geometry import engine, evaluation, envelope_metrics, pair_metrics, wedge_boundaries
+        from geometry.envelope_metrics import line_value
+        from statistics import median
+
+        import numpy as np
+        from geometry.envelope_metrics import (
+            CONTAINMENT_ATR_MULTIPLIER, CONTAINMENT_STRICT_ZONE_RATIO,
+            ATR_PERIOD, calculate_atr,
+        )
+        fast_hits = [0]
+        baseline = envelope_metrics.evaluate_body_zone_breaches
+
+        def variant(
+            upper_line,
+            lower_line,
+            candles,
+            start_index,
+            current_index,
+            atr_multiplier=CONTAINMENT_ATR_MULTIPLIER,
+            strict_zone_ratio=CONTAINMENT_STRICT_ZONE_RATIO,
+            atr_period=ATR_PERIOD
+        ):
+            """
+            Direction-neutral raw candle-body breach detection against both
+            trendlines, using an ATR-derived tolerance instead of a fixed
+            percentage, and splitting the structure into an early/late zone by
+            `strict_zone_ratio` instead of a fixed 50/50 midpoint.
+        
+            Reused, pattern-aware interpretation (which side is "always strict"
+            vs. "strict-early/flexible-late", and any reversal-pattern exception)
+            is owned by the Wedge Layer (see wedge/integrity.py), not here. This
+            function only reports raw per-side, per-zone body-breach indices.
+        
+            A "body breach" compares the candle's body edge (max/min of open and
+            close), not its wick, against the trendline, per
+            DOCUMENTS/SCANNER_GEOMETRY_ATR_CONTAINMENT_DECISION.md Sections 3-5.
+        
+            Returns None when required inputs are unavailable, mirroring
+            evaluate_candle_containment().
+            """
+        
+            if (
+                candles is None
+                or upper_line is None
+                or lower_line is None
+                or start_index is None
+                or current_index is None
+            ):
+                return None
+        
+            try:
+                candle_count = len(candles)
+            except Exception:
+                return None
+        
+            if candle_count <= 0:
+                return None
+        
+            start = max(0, int(start_index))
+            end = min(int(current_index), candle_count - 1)
+        
+            if end < start:
+                return None
+        
+            atr_series = None
+            atr_cache_key = f"_scanner_atr_period_{int(atr_period)}"
+        
+            try:
+                atr_cache = candles.__dict__.setdefault(
+                    "_scanner_atr_cache",
+                    {}
+                )
+                atr_series = atr_cache.get(atr_cache_key)
+        
+                if atr_series is None:
+                    atr_series = calculate_atr(candles, period=atr_period)
+                    atr_cache[atr_cache_key] = atr_series
+            except Exception:
+                atr_series = None
+        
+            try:
+                open_values = candles["open"].to_numpy(copy=False)
+                close_values = candles["close"].to_numpy(copy=False)
+                atr_values = (
+                    atr_series.to_numpy(copy=False)
+                    if atr_series is not None
+                    else None
+                )
+            except Exception:
+                return None
+        
+            midpoint = start + round((end - start) * strict_zone_ratio)
+        
+            upper_body_breach_indices = []
+            lower_body_breach_early_indices = []
+            lower_body_breach_late_indices = []
+        
+            # Diagnostic only: ordinary float64 arrays and native numeric rays.
+            # Preserve the original scalar path for all other inputs.
+            ray_types = (float, int, np.float64)
+            coeff = (upper_line.get("slope"), upper_line.get("intercept"),
+                     lower_line.get("slope"), lower_line.get("intercept")) if (
+                         type(upper_line) is dict and type(lower_line) is dict) else ()
+            if (len(coeff) == 4 and all(type(v) in ray_types and math.isfinite(v) for v in coeff)
+                    and type(atr_multiplier) is float
+                    and all(type(v) is np.ndarray and v.dtype == np.dtype("float64")
+                            and v.ndim == 1 and len(v) > end
+                            for v in (open_values, close_values, atr_values))):
+                o, c = open_values[start:end + 1], close_values[start:end + 1]
+                if np.isfinite(o).all() and np.isfinite(c).all():
+                    fast_hits[0] += 1
+                    ix = np.arange(start, end + 1, dtype=np.float64)
+                    us, ui, ls, li = map(float, coeff)
+                    with np.errstate(all="ignore"):
+                        u = us * ix + ui
+                        l = ls * ix + li
+                        tolerance = atr_multiplier * atr_values[start:end + 1]
+                        upper = (np.maximum(o, c) - u) > tolerance
+                        lower = (l - np.minimum(o, c)) > tolerance
+                    upper_body_breach_indices = (np.flatnonzero(upper) + start).tolist()
+                    lower_body_breach_early_indices = (np.flatnonzero(lower & (ix <= midpoint)) + start).tolist()
+                    lower_body_breach_late_indices = (np.flatnonzero(lower & (ix > midpoint)) + start).tolist()
+                    return {
+                        "start_index": start, "end_index": end, "midpoint_index": midpoint,
+                        "atr_multiplier": atr_multiplier, "strict_zone_ratio": strict_zone_ratio,
+                        "upper_body_breach_indices": upper_body_breach_indices,
+                        "lower_body_breach_early_indices": lower_body_breach_early_indices,
+                        "lower_body_breach_late_indices": lower_body_breach_late_indices,
+                    }
+        
+            for index in range(start, end + 1):
+        
+                try:
+                    open_price = float(open_values[index])
+                    close_price = float(close_values[index])
+                except Exception:
+                    continue
+        
+                body_high = max(open_price, close_price)
+                body_low = min(open_price, close_price)
+        
+                upper_value = line_value(upper_line, index)
+                lower_value = line_value(lower_line, index)
+        
+                if upper_value is None or lower_value is None:
+                    continue
+        
+                atr_value = None
+        
+                if atr_values is not None:
+                    try:
+                        candidate = atr_values[index]
+                        if candidate == candidate:  # NaN check without importing math/numpy
+                            atr_value = float(candidate)
+                    except Exception:
+                        atr_value = None
+        
+                if atr_value is None:
+                    continue
+        
+                tolerance = atr_multiplier * atr_value
+        
+                if (body_high - upper_value) > tolerance:
+                    upper_body_breach_indices.append(index)
+        
+                if (lower_value - body_low) > tolerance:
+                    if index <= midpoint:
+                        lower_body_breach_early_indices.append(index)
+                    else:
+                        lower_body_breach_late_indices.append(index)
+        
+            return {
+                "start_index": start,
+                "end_index": end,
+                "midpoint_index": midpoint,
+                "atr_multiplier": atr_multiplier,
+                "strict_zone_ratio": strict_zone_ratio,
+                "upper_body_breach_indices": upper_body_breach_indices,
+                "lower_body_breach_early_indices": lower_body_breach_early_indices,
+                "lower_body_breach_late_indices": lower_body_breach_late_indices,
+            }
+        
+
+        optimized = variant
+        modules = tuple(m for m in (envelope_metrics, engine, evaluation, pair_metrics, wedge_boundaries)
+                        if getattr(m, "evaluate_body_zone_breaches", None) is baseline)
+        self.assertIn(envelope_metrics, modules)
+        cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
+        bonk = json.loads(BONK_FIXTURE.read_text(encoding="utf-8"))
+        frames = [("BONK", pd.DataFrame(bonk["candles"], columns=bonk["columns"]))]
+        for name in ("PONS", "AZTEC", "HIMS"):
+            frames.append((name, pd.DataFrame(
+                cases[name]["candles"],
+                columns=["time", "open", "high", "low", "close", "volume"],
+            )))
+
+        def execute(frame, fn, trace=None):
+            data = frame.copy()
+            highs, lows = find_pivots(data.copy())
+            def checked(*args, **kwargs):
+                answer = fn(*args, **kwargs)
+                trace.append(answer)
+                return answer
+            with ExitStack() as stack:
+                for module in modules:
+                    stack.enter_context(patch.object(
+                        module, "evaluate_body_zone_breaches",
+                        checked if trace is not None else fn))
+                t0 = time.perf_counter()
+                result = analyze_geometry(highs, lows, len(data) - 1, data,
+                                          _freshness_predicate)
+                elapsed = time.perf_counter() - t0
+            return elapsed, json.dumps(None if result is None else result.to_dict(),
+                                       default=str, sort_keys=True)
+
+        for name, frame in frames:
+            before_trace, after_trace = [], []
+            hit_start = fast_hits[0]
+            _, expected = execute(frame, baseline, before_trace)
+            _, actual = execute(frame, optimized, after_trace)
+            self.assertEqual(expected, actual, name)
+            self.assertEqual(before_trace, after_trace, name)
+            self.assertTrue(before_trace, name)
+            self.assertGreater(fast_hits[0], hit_start, name)
+            times = {"before": [], "after": []}
+            for repeat in range(3):
+                order = (("before", baseline), ("after", optimized))
+                if repeat % 2:
+                    order = tuple(reversed(order))
+                for label, fn in order:
+                    elapsed, outcome = execute(frame, fn)
+                    self.assertEqual(expected, outcome, name)
+                    times[label].append(elapsed)
+            print("BODY_ZONE_VARIANT", name, "body_calls", len(before_trace),
+                  "before", times["before"], "after", times["after"],
+                  "median_speedup", median(times["before"])/median(times["after"]),
+                  "fast_calls", fast_hits[0] - hit_start,
+                  "complete_model_and_call_trace_equal", True, flush=True)
+
+        # Direct threshold, midpoint, NaN and missing-data controls. The
+        # cached ATR is deterministic; both implementations consume it.
+        for value in (0.0, -1.0, 1.0, math.nan, math.inf,
+                      math.nextafter(1.0, 0.0), math.nextafter(1.0, 2.0)):
+            for period in (14, 2):
+                frame = pd.DataFrame({"open": [1., value, 2., 1., .5],
+                                      "close": [1., 1., value, .5, 1.]})
+                frame.__dict__["_scanner_atr_cache"] = {
+                    f"_scanner_atr_period_{period}": pd.Series([math.nan, 0., 1., 0., 1.])
+                }
+                upper = {"slope": 0.0, "intercept": 1.0}
+                lower = {"slope": 0.0, "intercept": 1.0}
+                for start, end in ((0, 4), (1, 3), (3, 3), (-1, 10), (4, 2)):
+                    for ratio in (0.0, 0.6, 1.0):
+                        args = (upper, lower, frame, start, end)
+                        kwargs = dict(atr_period=period, strict_zone_ratio=ratio)
+                        self.assertEqual(baseline(*args, **kwargs), variant(*args, **kwargs))
+        print("BODY_ZONE_EDGE_PARITY", True, flush=True)
+
 if __name__ == "__main__":
     unittest.main()
