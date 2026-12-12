@@ -1030,5 +1030,37 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
                     default=str,sort_keys=True))
 
 
+class StrictWickRoundoffTest(unittest.TestCase):
+    def test_strict_wick_roundoff_boundary_and_closed_end(self):
+        import math
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
+
+        line = {"anchor_index": 1, "slope": 0.125, "intercept": 1.0}
+        projected = 1.125
+        unit = math.ulp(projected)
+        # At index 1 the original bound is exactly 12.5 ULP:
+        # 4 * (ulp(.125) + ulp(1) + ulp(actual) + ulp(1.125)).
+        for side, sign in (("upper", 1), ("lower", -1)):
+            for offset, expected in ((12, []), (13, [1])):
+                with self.subTest(side=side, offset=offset):
+                    price = projected + sign * offset * unit
+                    frame = pd.DataFrame({
+                        "high": [1.0, price, 100.0],
+                        "low": [1.0, price, 0.001],
+                    })
+                    self.assertEqual(evaluate_strict_wedge_wicks(
+                        line, frame, side, 1, 2), expected)
+                    self.assertIsNone(evaluate_strict_wedge_wicks(
+                        line, frame, side, 1, 0))
+            for invalid in (0.0, -1.0, float("nan"), float("inf")):
+                frame = pd.DataFrame({"high": [1.0, invalid], "low": [1.0, invalid]})
+                self.assertIsNone(evaluate_strict_wedge_wicks(
+                    line, frame, side, 1, 1))
+            for invalid in (None, float("nan"), float("inf")):
+                for key in ("slope", "intercept"):
+                    self.assertIsNone(evaluate_strict_wedge_wicks(
+                        {**line, key: invalid}, frame, side, 1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

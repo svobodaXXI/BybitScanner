@@ -1157,17 +1157,22 @@ def evaluate_strict_wedge_wicks(line, candles, side, end_index, current_index):
         slope = float(line["slope"])
         intercept = float(line["intercept"])
         values = candles["high" if side == "upper" else "low"].to_numpy(copy=False)
+        if not math.isfinite(intercept):
+            return None
+        intercept_ulp = math.ulp(intercept)
         breaches = []
         for i in range(start, end_index + 1):
             actual = float(values[i])
-            projected = line_value(line, i)
-            product = slope * i
-            if not all(math.isfinite(v) for v in (actual, projected, product, intercept)):
+            # Same multiply/add as line_value; coefficients are already floats.
+            product = slope * float(i)
+            projected = product + intercept
+            if not (math.isfinite(actual) and math.isfinite(projected)
+                    and math.isfinite(product)):
                 return None
             if actual <= 0 or projected <= 0:
                 return None
-            # Account for the multiply/add and line-coefficient roundoff only.
-            epsilon = 4 * (math.ulp(product) + math.ulp(intercept)
+            # Preserve the exact operation order of the roundoff bound.
+            epsilon = 4 * (math.ulp(product) + intercept_ulp
                            + math.ulp(actual) + math.ulp(projected))
             delta = actual - projected if side == "upper" else projected - actual
             if delta > epsilon:
