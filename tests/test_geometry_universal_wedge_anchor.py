@@ -1111,369 +1111,53 @@ class BodyZoneBatchParityTest(unittest.TestCase):
         self.assertEqual(result["lower_body_breach_early_indices"], [])
         self.assertEqual(result["lower_body_breach_late_indices"], [])
 
-class ContainmentPerformanceDiagnosticTest(unittest.TestCase):
-    """Temporary same-run before/after proof on frozen archived windows."""
 
-    def test_profile_closed_geometry_on_existing_archives(self):
+class ContainmentBatchParityTest(unittest.TestCase):
+    def test_exact_percent_severe_runs_and_scalar_fallback(self):
         import math
-        import time
-        from contextlib import ExitStack
         from unittest.mock import patch
-        from geometry import engine, evaluation, envelope_metrics, pair_metrics, wedge_boundaries
-        from geometry.envelope_metrics import line_value
-        from statistics import median
+        from geometry import envelope_metrics as em
 
-        import numpy as np
-        fast_hits = [0]
-        baseline = envelope_metrics.evaluate_candle_containment
+        ray = {"slope": 0.0, "intercept": 1.0}
+        above = math.nextafter(1.125, math.inf)
+        below = math.nextafter(0.875, -math.inf)
+        hi = [1.125, above, 0.875, below, above, 1.0]
+        lo = [0.875, 1.0, below, below, above, 1.0]
+        results = []
+        for dtype in ("float64", object):
+            frame = pd.DataFrame({"high": pd.Series(hi, dtype=dtype),
+                                  "low": pd.Series(lo, dtype=dtype)})
+            with patch.object(em, "line_value", wraps=em.line_value) as scalar:
+                result = em.evaluate_candle_containment(ray, ray, frame, 0, 5, 12.5)
+            if dtype == "float64":
+                scalar.assert_not_called()
+            else:
+                self.assertGreater(scalar.call_count, 0)
+            results.append(result)
+        self.assertEqual(*results)
+        result = results[0]
+        self.assertEqual(result["evaluated_count"], 6)
+        self.assertEqual(result["upper_outside_indices"], [1, 4])
+        self.assertEqual(result["lower_outside_indices"], [2, 3])
+        self.assertEqual(result["fully_below_lower_indices"], [3])
+        self.assertEqual(result["fully_above_upper_indices"], [4])
+        self.assertEqual(result["outside_indices"], [1, 2, 3, 4])
+        self.assertEqual(result["severe_outside_indices"], [3, 4])
+        self.assertEqual(result["midpoint_index"], 2)
+        self.assertEqual(result["lower_early_max_run"], 1)
+        self.assertEqual(result["lower_late_max_run"], 1)
+        self.assertEqual(result["upper_max_outside_percent"], (above - 1.0)*100.0)
+        self.assertEqual(result["lower_max_outside_percent"], (1.0 - below)*100.0)
 
-        def variant(
-            upper_line,
-            lower_line,
-            candles,
-            start_index,
-            current_index,
-            tolerance_percent=0.15
-        ):
-            """
-            ????????? ???????? ????? ???????????? envelope ?????.
-        
-            Pivot envelope ? candle containment ????????
-            ???????????? ?????????.
-        
-            ??????? ???????:
-                high ?? ?????? ??????????? ?????????? ???? upper_line.
-        
-            ?????? ???????:
-                low ?? ?????? ??????????? ?????????? ???? lower_line.
-            """
-        
-            if (
-                candles is None
-                or upper_line is None
-                or lower_line is None
-                or start_index is None
-                or current_index is None
-            ):
-                return None
-        
-            try:
-                candle_count = len(candles)
-            except Exception:
-                return None
-        
-            if candle_count <= 0:
-                return None
-        
-            start = max(
-                0,
-                int(start_index)
-            )
-        
-            end = min(
-                int(current_index),
-                candle_count - 1
-            )
-        
-            if end < start:
-                return None
-        
-            try:
-                high_values = candles["high"].to_numpy(copy=False)
-                low_values = candles["low"].to_numpy(copy=False)
-            except Exception:
-                return None
-        
-            evaluated_indices = []
-        
-            upper_outside_indices = []
-            lower_outside_indices = []
-        
-            upper_outside_values = []
-            lower_outside_values = []
-        
-            fully_below_lower_indices = []
-            fully_above_upper_indices = []
-        
-            coeff = (upper_line.get("slope"), upper_line.get("intercept"),
-                     lower_line.get("slope"), lower_line.get("intercept")) if (
-                         type(upper_line) is dict and type(lower_line) is dict) else ()
-            fallback = lambda: baseline(upper_line, lower_line, candles,
-                                        start_index, current_index, tolerance_percent)
-            if not (len(coeff) == 4 and all((type(v) in (float, np.float64)
-                         or (type(v) is int and v.bit_length() <= 53))
-                        and math.isfinite(v) for v in coeff)
-                    and type(tolerance_percent) is float
-                    and math.isfinite(tolerance_percent)
-                    and all(type(v) is np.ndarray and v.dtype == np.dtype("float64")
-                            and v.ndim == 1 and len(v) > end
-                            for v in (high_values, low_values))):
-                return fallback()
-            h, l = high_values[start:end + 1], low_values[start:end + 1]
-            if not (np.isfinite(h).all() and np.isfinite(l).all()):
-                return fallback()
-            ix = np.arange(start, end + 1, dtype=np.float64)
-            us, ui, ls, li = map(float, coeff)
-            with np.errstate(all="ignore"):
-                u = us * ix + ui
-                lower = ls * ix + li
-                if not (np.isfinite(u).all() and np.isfinite(lower).all()
-                        and (u != 0).all() and (lower != 0).all()):
-                    return fallback()
-                upper_pct = (h - u) / np.abs(u) * 100.0
-                lower_pct = (lower - l) / np.abs(lower) * 100.0
-                below_pct = (lower - h) / np.abs(lower) * 100.0
-                above_pct = (l - u) / np.abs(u) * 100.0
-            fast_hits[0] += 1
-            evaluated_indices = list(range(start, end + 1))
-            um, lm = upper_pct > tolerance_percent, lower_pct > tolerance_percent
-            upper_outside_indices = (np.flatnonzero(um) + start).tolist()
-            lower_outside_indices = (np.flatnonzero(lm) + start).tolist()
-            upper_outside_values = upper_pct[um].tolist()
-            lower_outside_values = lower_pct[lm].tolist()
-            fully_below_lower_indices = (np.flatnonzero(below_pct > tolerance_percent) + start).tolist()
-            fully_above_upper_indices = (np.flatnonzero(above_pct > tolerance_percent) + start).tolist()
-        
-            evaluated_count = len(
-                evaluated_indices
-            )
-        
-            outside_union = sorted(
-                set(
-                    upper_outside_indices
-                    +
-                    lower_outside_indices
-                )
-            )
-        
-            severe_union = sorted(
-                set(
-                    fully_below_lower_indices
-                    +
-                    fully_above_upper_indices
-                )
-            )
-        
-            midpoint = start + ((end - start) // 2)
-        
-            upper_early_indices = [
-                index
-                for index in upper_outside_indices
-                if index <= midpoint
-            ]
-        
-            lower_early_indices = [
-                index
-                for index in lower_outside_indices
-                if index <= midpoint
-            ]
-        
-            upper_late_indices = [
-                index
-                for index in upper_outside_indices
-                if index > midpoint
-            ]
-        
-            lower_late_indices = [
-                index
-                for index in lower_outside_indices
-                if index > midpoint
-            ]
-        
-            def _max_consecutive_run(indices):
-                if not indices:
-                    return 0
-        
-                ordered = sorted(set(indices))
-                best = 1
-                current = 1
-        
-                for previous, current_index in zip(
-                    ordered,
-                    ordered[1:]
-                ):
-                    if current_index == previous + 1:
-                        current += 1
-                        best = max(best, current)
-                    else:
-                        current = 1
-        
-                return best
-        
-            return {
-                "tolerance_percent":
-                    tolerance_percent,
-        
-                "evaluated_count":
-                    evaluated_count,
-        
-                "outside_count":
-                    len(outside_union),
-        
-                "outside_ratio":
-                    (
-                        len(outside_union)
-                        / evaluated_count
-                        if evaluated_count
-                        else 0.0
-                    ),
-        
-                "outside_indices":
-                    outside_union,
-        
-                "upper_outside_count":
-                    len(upper_outside_indices),
-        
-                "upper_outside_indices":
-                    upper_outside_indices,
-        
-                "upper_max_outside_percent":
-                    (
-                        max(upper_outside_values)
-                        if upper_outside_values
-                        else 0.0
-                    ),
-        
-                "lower_outside_count":
-                    len(lower_outside_indices),
-        
-                "lower_outside_indices":
-                    lower_outside_indices,
-        
-                "lower_max_outside_percent":
-                    (
-                        max(lower_outside_values)
-                        if lower_outside_values
-                        else 0.0
-                    ),
-        
-                "fully_below_lower_count":
-                    len(fully_below_lower_indices),
-        
-                "fully_below_lower_indices":
-                    fully_below_lower_indices,
-        
-                "fully_above_upper_count":
-                    len(fully_above_upper_indices),
-        
-                "fully_above_upper_indices":
-                    fully_above_upper_indices,
-        
-                "severe_outside_count":
-                    len(severe_union),
-        
-                "severe_outside_indices":
-                    severe_union,
-        
-                "severe_outside_ratio":
-                    (
-                        len(severe_union)
-                        / evaluated_count
-                        if evaluated_count
-                        else 0.0
-                    ),
-        
-                "midpoint_index":
-                    midpoint,
-        
-                "upper_early_outside_count":
-                    len(upper_early_indices),
-        
-                "lower_early_outside_count":
-                    len(lower_early_indices),
-        
-                "upper_early_max_run":
-                    _max_consecutive_run(
-                        upper_early_indices
-                    ),
-        
-                "lower_early_max_run":
-                    _max_consecutive_run(
-                        lower_early_indices
-                    ),
-        
-                "upper_late_max_run":
-                    _max_consecutive_run(
-                        upper_late_indices
-                    ),
-        
-                "lower_late_max_run":
-                    _max_consecutive_run(
-                        lower_late_indices
-                    )
-            }
-
-        optimized = variant
-        modules = tuple(m for m in (envelope_metrics, engine, evaluation, pair_metrics, wedge_boundaries)
-                        if getattr(m, "evaluate_candle_containment", None) is baseline)
-        self.assertIn(envelope_metrics, modules)
-        cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
-        bonk = json.loads(BONK_FIXTURE.read_text(encoding="utf-8"))
-        frames = [("BONK", pd.DataFrame(bonk["candles"], columns=bonk["columns"]))]
-        for name in ("PONS", "AZTEC", "HIMS"):
-            frames.append((name, pd.DataFrame(
-                cases[name]["candles"],
-                columns=["time", "open", "high", "low", "close", "volume"],
-            )))
-
-        def execute(frame, fn, trace=None):
-            data = frame.copy()
-            highs, lows = find_pivots(data.copy())
-            def checked(*args, **kwargs):
-                answer = fn(*args, **kwargs)
-                trace.append(answer)
-                return answer
-            with ExitStack() as stack:
-                for module in modules:
-                    stack.enter_context(patch.object(
-                        module, "evaluate_candle_containment",
-                        checked if trace is not None else fn))
-                t0 = time.perf_counter()
-                result = analyze_geometry(highs, lows, len(data) - 1, data,
-                                          _freshness_predicate)
-                elapsed = time.perf_counter() - t0
-            return elapsed, json.dumps(None if result is None else result.to_dict(),
-                                       default=str, sort_keys=True)
-
-        for name, frame in frames:
-            before_trace, after_trace = [], []
-            hit_start = fast_hits[0]
-            _, expected = execute(frame, baseline, before_trace)
-            _, actual = execute(frame, optimized, after_trace)
-            self.assertEqual(expected, actual, name)
-            self.assertEqual(before_trace, after_trace, name)
-            self.assertTrue(before_trace, name)
-            self.assertGreater(fast_hits[0], hit_start, name)
-            times = {"before": [], "after": []}
-            for repeat in range(3):
-                order = (("before", baseline), ("after", optimized))
-                if repeat % 2:
-                    order = tuple(reversed(order))
-                for label, fn in order:
-                    elapsed, outcome = execute(frame, fn)
-                    self.assertEqual(expected, outcome, name)
-                    times[label].append(elapsed)
-            print("CONTAINMENT_VARIANT", name, "containment_calls", len(before_trace),
-                  "before", times["before"], "after", times["after"],
-                  "median_speedup", median(times["before"])/median(times["after"]),
-                  "fast_calls", fast_hits[0] - hit_start,
-                  "complete_model_and_call_trace_equal", True, flush=True)
-
-        # Direct exact boundary and fallback controls, including zero and
-        # negative projected rays and non-finite candles.
-        for value in (0., -1., 1., 1.125, math.nan, math.inf,
-                      math.nextafter(1.125, 0.), math.nextafter(1.125, 2.)):
-            for dtype in ("float64", object):
-                frame = pd.DataFrame({"high": pd.Series([1., value, 2., .5], dtype=dtype),
-                                      "low": pd.Series([.5, value, 1., .25], dtype=dtype)})
-                for intercept in (0., 1., -1., math.inf, None):
-                    upper = {"slope": .125, "intercept": intercept}
-                    lower = {"slope": 0., "intercept": .5}
-                    for start, end in ((0, 3), (1, 2), (-1, 10), (3, 2)):
-                        for tolerance in (0., .15, 12.5):
-                            args = (upper, lower, frame, start, end, tolerance)
-                            self.assertEqual(baseline(*args), variant(*args))
-        print("CONTAINMENT_EDGE_PARITY", True, flush=True)
+        for invalid_ray, high in (({"slope": 0., "intercept": 0.}, 2.),
+                                  (ray, math.nan), (ray, math.inf)):
+            frame = pd.DataFrame({"high": [high, 2.], "low": [0.5, 0.5]})
+            with patch.object(em, "line_value", wraps=em.line_value) as scalar:
+                actual = em.evaluate_candle_containment(invalid_ray, ray, frame, 0, 1)
+            self.assertGreater(scalar.call_count, 0)
+            expected = em.evaluate_candle_containment(
+                invalid_ray, ray, frame.astype(object), 0, 1)
+            self.assertEqual(actual, expected)
 
 if __name__ == "__main__":
     unittest.main()
