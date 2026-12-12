@@ -2206,6 +2206,15 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
+        self._triangle_selected_recent_lease(ascending=False)
+
+    def test_ascending_native_uses_same_lease_and_long_only_receipt(self):
+        self._triangle_selected_recent_lease(ascending=True)
+
+    def test_descending_native_uses_same_lease_and_short_only_receipt(self):
+        self._triangle_selected_recent_lease(ascending=False, descending=True)
+
+    def _triangle_selected_recent_lease(self, *, ascending, descending=False):
         from copy import deepcopy
         from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
@@ -2232,9 +2241,44 @@ class ObserverTests(unittest.TestCase):
                 "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
             },
         }
+        if ascending:
+            geometry.update(
+                geometry_family="ascending_triangle",
+                upper_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "ascending_triangle", "valid": True,
+                "first_wave_single": True, "resistance": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 91.0},
+                                       {"index": 92, "price": 101.0}],
+            }
+        if descending:
+            geometry.update(
+                geometry_family="descending_triangle",
+                upper_line={"slope": -1.0, "intercept": 204.0},
+                lower_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "descending_triangle", "valid": True,
+                "first_wave_single": True, "support": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 111.0},
+                                       {"index": 92, "price": 101.0}],
+            }
+            geometry["touches"] = {
+                "lower_touch_points": [{"index": 99, "price": "101", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+            }
+        pattern = ("Descending Triangle" if descending else
+                   "Ascending Triangle" if ascending else "Triangle Compression")
+        direction = "SHORT" if descending else "LONG"
         source_ms = 1_500_000
         record.signal_snapshot = {
-            "pattern": "Triangle Compression", "symbol": record.symbol.value,
+            "pattern": pattern,
+            "symbol": record.symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
             "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
@@ -2246,10 +2290,32 @@ class ObserverTests(unittest.TestCase):
         })
         self.assertIsNone(record.robot_state["direction"])
         self.assertEqual(triangle_flow_bounds(record, window[0]),
+                         (Decimal("101"), Decimal("103")) if descending else
                          (Decimal("99"), Decimal("101")))
         frames = deepcopy(original["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**original, "book_frames": frames}
+        if descending:
+            # Reflect every source fact, including the independent REST overlap.
+            # The production short-side join and observer remain unmodified.
+            def reflected_price(price):
+                return str(Decimal("202") - Decimal(price))
+            mirrored_frames = []
+            for stamp, frame in frames:
+                data = frame["data"]
+                mirrored_frames.append((stamp, {**frame, "data": {**data,
+                    "b": [[reflected_price(price), qty] for price, qty in data["a"]],
+                    "a": [[reflected_price(price), qty] for price, qty in data["b"]],
+                }}))
+            prints = tuple(replace(p, price=Decimal(reflected_price(p.price)),
+                                   side="Sell" if p.side == "Buy" else "Buy")
+                           for p in detached["tape"]["prints"])
+            detached = {**detached, "book_frames": tuple(mirrored_frames),
+                        "tape": {**detached["tape"], "prints": prints}}
+            recent = deepcopy(recent)
+            for row in recent["result"]["list"]:
+                row["price"] = reflected_price(row["price"])
+                row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
         snapshots = [detached]
         ctx = _Context(detached["tape"])
         calls, notifications, pins = [], [], []
@@ -2280,7 +2346,7 @@ class ObserverTests(unittest.TestCase):
                 self.assertTrue(observer.recent_once())
                 results = observer.get_triangle_recent(record)
                 self.assertEqual(len(results), 1)
-                self.assertEqual(results[0].absorption.direction, "LONG")
+                self.assertEqual(results[0].absorption.direction, direction)
                 self.assertFalse(results[0].trading_authorized)
                 self.assertEqual(notifications, [(record.candidate_id, 2)])
                 self.assertEqual(len(rest.requests), 1)
@@ -2298,6 +2364,25 @@ class ObserverTests(unittest.TestCase):
                     detached["book_frames"] + ((received, gap),)}
                 self.assertIsNone(observer.get_pinned_triangle_recent(record))
                 snapshots[0] = detached
+                if ascending or descending:
+                    self.assertEqual(results[0].pattern, pattern)
+                    self.assertEqual(record.robot_state["pattern"], pattern)
+                    self.assertEqual(observer._boundary_scope(record, now), (direction,))
+                    invalid = deepcopy(record)
+                    invalid.robot_state["direction"] = "LONG" if descending else "SHORT"
+                    self.assertEqual(observer.get_triangle_recent(invalid), ())
+                    self.assertEqual(observer._boundary_scope(record, now+45*60_000), ())
+                    self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
+                    late = replace(detached["tape"]["prints"][-1], trade_id="flat-triangle-return",
+                                   timestamp_ms=window[1]+1, received_at_ms=window[1]+1,
+                                   price=Decimal("102" if descending else "100"))
+                    snapshots[0] = {**detached, "tape": {**detached["tape"],
+                        "prints": detached["tape"]["prints"] + (late,)}}
+                    self.assertEqual(observer.get_triangle_recent(record), ())
+                    self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                    observer.release_triangle_entry_pin()
+                    self.assertEqual(pins, [])
+                    return  # Shared Admission/owned execution integration is a separate gate.
                 # Same real geometry + exact observed flow + independent
                 # executable READY book, no candle-derived direction.
                 from robot_entry_limit import (
@@ -2519,6 +2604,9 @@ class ObserverTests(unittest.TestCase):
     def test_triangle_native_paper_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False)
 
+    def test_ascending_native_m5_admission_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, ascending=True)
+
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
         self._native_boundary_entry(wedge=True)
 
@@ -2552,7 +2640,7 @@ class ObserverTests(unittest.TestCase):
 
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
-                               retry_over_budget=False):
+                               retry_over_budget=False, ascending=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
@@ -2588,9 +2676,24 @@ class ObserverTests(unittest.TestCase):
                 upper_line={"slope": -2, "intercept": 303},
                 lower_line={"slope": -1, "intercept": 200},
                 apex={"index": 103, "price": 97, "valid_intersection": True})
+        if ascending:
+            geometry.update(
+                geometry_family="ascending_triangle",
+                upper_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "ascending_triangle", "valid": True,
+                "first_wave_single": True, "resistance": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 91.0},
+                                       {"index": 92, "price": 101.0}],
+            }
         source_ms = offset + 1_500_000
         snapshot = {
-            "pattern": "Falling Wedge" if wedge else "Triangle Compression", "symbol": symbol.value,
+            "pattern": ("Ascending Triangle" if ascending else
+                        "Falling Wedge" if wedge else "Triangle Compression"),
+            "symbol": symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
             "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
@@ -2681,7 +2784,29 @@ class ObserverTests(unittest.TestCase):
                     return owner.store.save_robot_candidate_state(
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
-                record = runtime.call(stage)
+                if ascending:
+                    from robot_candidate_store import create_signal_snapshot
+                    from terminal.application.robot_admission import admit_robot_candidate, RobotAdmissionRejected
+                    from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                    candidates = Path(temp) / "scanner-candidates"
+                    identity = "ascending-native-e2e"
+                    create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id=identity)
+                    create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id="ascending-duplicate")
+                    def admit(owner, candidate_id):
+                        with owner.store.robot_admission_transaction():
+                            return admit_robot_candidate(candidate_id, store_dir=candidates,
+                                transaction_store=owner.store, mark_legacy_approved=False,
+                                clock_ms=lambda: clock[0])
+                    record, created = runtime.call(lambda owner: admit(owner, identity))
+                    self.assertTrue(created)
+                    self.assertEqual(record.signal_snapshot["pattern"], "Ascending Triangle")
+                    self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)
+                    self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)))
+                    with self.assertRaises(RobotAdmissionRejected):
+                        runtime.call(lambda owner: admit(owner, "ascending-duplicate"))
+                else:
+                    record = runtime.call(stage)
                 from terminal.application.robot_portfolio import collect_portfolio_facts
                 def occupied(owner):
                     facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
@@ -2865,8 +2990,22 @@ class ObserverTests(unittest.TestCase):
                         with patch.object(owner._robot_breakout_monitor, "_get_closed_candle",
                                           side_effect=AssertionError("Triangle candle entry forbidden")):
                             self.assertFalse(owner._robot_breakout_monitor._advance_one(record))
+                    if ascending:
+                        receipt, = observer.get_triangle_recent(record)
+                        self.assertEqual(receipt.pattern, "Ascending Triangle")
+                        self.assertEqual(receipt.absorption.direction, "LONG")
+                        runtime.call(verify_no_candle_entry)
+                        self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)))
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                    if ascending:
+                        self.assertEqual(committed.signal_snapshot, record.signal_snapshot)
+                        self.assertEqual(committed.robot_state["pattern"], "Ascending Triangle")
+                        self.assertEqual(committed.robot_state["direction"], "LONG")
+                        self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)), 1)
+                        self.assertIsNone(runtime.call(commit))
                 order_id = committed.robot_state["execution"]["limit_order_id"]
                 if not mirror:
                     # An actual durable standalone LIMIT must be a bounded
