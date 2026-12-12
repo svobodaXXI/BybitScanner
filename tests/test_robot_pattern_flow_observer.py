@@ -68,6 +68,46 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_native_boundary_trigger_diagnostics_preserve_boolean(self):
+        from terminal.market_data import passive_box_replay as replay
+
+        record = _candidate()
+        inside = SimpleNamespace(timestamp_ms=1000, price=Decimal("10"), side="Buy")
+        outside = SimpleNamespace(timestamp_ms=2000, price=Decimal("12"), side="Buy")
+        book = SimpleNamespace(event_ms=2500, available_at_ms=2500,
+                               bids=((Decimal("12"), Decimal("1")),),
+                               asks=((Decimal("13"), Decimal("1")),))
+        fast = SimpleNamespace(buy_wave_accelerating=True, sell_wave_accelerating=False)
+        flat = SimpleNamespace(buy_wave_accelerating=False, sell_wave_accelerating=False)
+        bounds = lambda _: (Decimal("9"), Decimal("11"))
+        cases = (
+            (flat, (inside, outside), (book,), bounds, ("LONG",),
+             False, "boundary_trigger_acceleration_absent"),
+            (fast, (outside,), (book,), bounds, ("LONG",),
+             False, "boundary_trigger_crossing_absent"),
+            (fast, (inside, outside), (), bounds, ("LONG",),
+             False, "boundary_trigger_book_unproven"),
+            (fast, (inside, outside), (book,), lambda _: None, ("LONG",),
+             False, "boundary_trigger_input_unproven"),
+            (None, (inside, outside), (book,), bounds, ("LONG",),
+             False, "boundary_trigger_input_unproven"),
+            (fast, (inside, outside), (book,), bounds, ("SHORT", "LONG"),
+             True, None),
+        )
+        for transition, prints, states, geometry, directions, expected, reason in cases:
+            with self.subTest(reason=reason), patch.object(
+                    replay, "_recent_print_transition", return_value=transition):
+                snapshot = {"tape": {"prints": prints}}
+                cursor = SimpleNamespace(window=lambda **_: ("OBSERVED", states))
+                kwargs = dict(directions=directions, window=(0, 3000),
+                              decision_ms=3000, bounds_at_ms=geometry)
+                failures = []
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs), expected)
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs, on_failure=failures.append), expected)
+                self.assertEqual(failures, [] if reason is None else [reason])
+
     def test_paper_native_flow_composition_preserves_capture_only_and_binds_capital_reader(self):
         import terminal.runtime.paper_http_server as server
         from terminal.application import robot_portfolio
