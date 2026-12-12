@@ -5258,8 +5258,15 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 self._json_response(400, {"ok": False, "error": "invalid_runtime_shutdown"})
                 return
             coverage = getattr(self.server, "robot_protection_coverage", None)
+            # call() may time out while its queued callback is still alive.
+            # Serialize cancellation with the *last*, irreversible owner seal.
+            # The waiter cancels before releasing the monitor/subscription guard.
+            commit_lock = threading.Lock()
+            cancelled = False
+            sealed = False
 
             def _shutdown_evidence(runtime):
+                nonlocal sealed
                 # All owner operations before this callback are drained first.
                 # With the monitor tick + subscription guard held externally,
                 # inspect durable and current protection evidence together.
@@ -5303,17 +5310,29 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                 # Atomic with owner-call admission. Reject every later owner
                 # request (even one already queued behind this proof) before
                 # responding success and scheduling serve_forever() exit.
-                self.server.runtime.seal_shutdown()
+                with commit_lock:
+                    if cancelled:
+                        return "runtime_shutdown_cancelled"
+                    self.server.runtime.seal_shutdown()
+                    sealed = True
                 return None
 
             try:
                 if coverage is None:
                     raise RuntimeError("protection coverage is unavailable")
                 with coverage.shutdown_idle_guard():
-                    blocked = self.server.runtime.call(_shutdown_evidence)
+                    try:
+                        blocked = self.server.runtime.call(_shutdown_evidence)
+                    finally:
+                        with commit_lock:
+                            cancelled = True
             except Exception:
-                self._json_response(503, {"ok": False, "error": "runtime_shutdown_unavailable"})
-                return
+                if not sealed:
+                    self._json_response(503, {"ok": False, "error": "runtime_shutdown_unavailable"})
+                    return
+                # A seal that won the race must always proceed to server exit,
+                # even if the waiter timed out or guard teardown raised.
+                blocked = None
             if blocked is not None:
                 self._json_response(409, {"ok": False, "error": blocked})
                 return

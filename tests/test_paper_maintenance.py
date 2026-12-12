@@ -6353,3 +6353,180 @@ def test_late_telegram_failure_proof_requires_exact_journal_identity(
             late._prove_failure(marker)
     else:
         late._prove_failure(marker)
+
+
+
+@pytest.mark.parametrize("defect", (None, "epoch", "prior_attempt", "unknown_exit"))
+def test_sealed_backend_exact_handoff_is_one_shot(monkeypatch, tmp_path, defect):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from tools import paper_sealed_backend_recovery as s
+    from tools import vps_release_identity as release
+
+    root, stage, directory = (tmp_path / n for n in ("root", "stage", "transactions"))
+    root.mkdir()
+    stage.mkdir()
+    directory.mkdir(mode=0o700)
+    db = root / "paper.sqlite3"
+    db.touch()
+    marker = directory / (".stop-invoked-" + s.PRIOR)
+    marker.write_bytes(s.MARKER)
+    marker.chmod(0o600)
+    target = "a" * 40
+    uid = os.geteuid()
+    steps = []
+    # Simulate the protected staged execution boundary, not a local signal.
+    monkeypatch.setattr(s, "__file__", str(stage / "tools" / "paper_sealed_backend_recovery.py"))
+    monkeypatch.setattr(s.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(s, "_trusted_journal", lambda *_a: None)
+    monkeypatch.setattr(s, "_trusted_file", lambda path, _uid: path.read_bytes())
+    monkeypatch.setattr(release, "verify_release", lambda *_a: s.OLD)
+    monkeypatch.setattr(release, "create_manifest", lambda *_a: {"build_sha": target})
+    monkeypatch.setattr(s, "_run", lambda *_a: "")
+    monkeypatch.setattr(s, "_environment", lambda *_a: {})
+    monkeypatch.setattr(s, "_database_path", lambda *_a: db)
+    monkeypatch.setattr(s, "_prove_failure", lambda *_a: ("boot", 123))
+    monkeypatch.setattr(s, "RuntimeShutdown", lambda **_kw: SimpleNamespace(
+        _backend="http://127.0.0.1:8765", _telegram="http://127.0.0.1:8766"))
+    monkeypatch.setattr(s, "_systemd_state", lambda *_a, **_kw: None)
+    monkeypatch.setattr(s, "_telegram_state", lambda *_a: s.PRESENT)
+    monkeypatch.setattr(s, "_attest_backend", lambda *_a: None)
+    monkeypatch.setattr(s, "_frozen_snapshot", lambda *_a: nullcontext(object()))
+    def epoch(*_a):
+        if defect == "epoch":
+            raise ValueError("epoch changed")
+    monkeypatch.setattr(s, "_prove_epoch", epoch)
+    monkeypatch.setattr(s, "_service_pid", lambda: s.PID)
+    monkeypatch.setattr(s, "_process_start_token", lambda _pid: s.START)
+    monkeypatch.setattr(s, "_has_exact_local_listener", lambda _pid: True)
+    def signal(pid, start):
+        assert (pid, start) == (s.PID, s.START)
+        assert s._receipt(directory, "attempt", target, 0)
+        steps.append("SIGNAL")
+    monkeypatch.setattr(s, "_send_exact_sigint", signal)
+    def wait(_uid):
+        if defect == "unknown_exit":
+            raise ValueError("exit unknown")
+        steps.append("EXIT")
+    monkeypatch.setattr(s, "_wait_backend_exit", wait)
+    monkeypatch.setattr(s, "_finish_telegram", lambda *_a: steps.append("TELEGRAM"))
+    monkeypatch.setattr(s, "_prove_stopped", lambda *_a: steps.append("STOPPED"))
+    if defect == "prior_attempt":
+        s._record(directory, "attempt", target)
+    kwargs = dict(stage=stage, root=root, env_file=None, uid=0)
+    if defect:
+        with pytest.raises(ValueError):
+            s.seal(directory, target, **kwargs)
+        assert steps == (["SIGNAL"] if defect == "unknown_exit" else [])
+        assert not s._path(directory, "proven").exists()
+        if defect == "unknown_exit":
+            with pytest.raises(ValueError, match="no_replay"):
+                s.seal(directory, target, **kwargs)
+            assert steps == ["SIGNAL"]
+    else:
+        s.seal(directory, target, **kwargs)
+        assert steps == ["SIGNAL", "EXIT", "TELEGRAM", "STOPPED"]
+        assert s._receipt(directory, "proven", target, 0)
+        s.seal(directory, target, **kwargs)
+        assert steps == ["SIGNAL", "EXIT", "TELEGRAM", "STOPPED", "STOPPED"]
+    assert marker.read_bytes() == s.MARKER
+    assert not (directory / (".stop-confirmed-" + s.PRIOR)).exists()
+
+
+@pytest.mark.parametrize("defect", (None, "missing_seal", "foreign_boot", "wrong_pid"))
+def test_sealed_backend_continuation_requires_exact_seal_journal(monkeypatch, tmp_path, defect):
+    from tools import paper_sealed_backend_recovery as s
+    # Deliberately isolate the journal predicate from real host /proc.
+    invocation = "a" * 32
+    row = {"MESSAGE": s.SEAL_MESSAGE, "_PID": str(s.PID), "_BOOT_ID": "boot",
+           "_SYSTEMD_UNIT": s.BACKEND, "_SYSTEMD_INVOCATION_ID": invocation,
+           "__REALTIME_TIMESTAMP": str(1797095108000000)}
+    if defect == "foreign_boot":
+        row["_BOOT_ID"] = "other"
+    if defect == "wrong_pid":
+        row["_PID"] = "1"
+    if defect == "missing_seal":
+        row["MESSAGE"] = "unrelated"
+    monkeypatch.setattr(s, "_journal", lambda *_a: [row])
+    if defect:
+        with pytest.raises(ValueError, match="exact_seal_evidence_missing"):
+            s._prove_seal(invocation, "boot", 1797093000)
+    else:
+        s._prove_seal(invocation, "boot", 1797093000)
+
+
+@pytest.mark.parametrize("defect", (None, "no_late_exit", "wrong_epoch"))
+def test_exact_sealed_backend_exit_continues_without_replaying_stop(
+    monkeypatch, tmp_path, defect,
+):
+    import json
+    from tools import paper_maintenance as m, vps_release_identity as release
+    from tools import paper_sealed_backend_recovery as late
+    from tools import vps_gitless_release_activate as activation
+
+    root, stage, transactions = (tmp_path / n for n in ("root", "stage", "transactions"))
+    root.mkdir()
+    stage.mkdir()
+    transactions.mkdir(mode=0o700)
+    marker = transactions / (".stop-invoked-" + late.PRIOR)
+    marker.write_bytes(late.MARKER)
+    marker.chmod(0o600)
+    target = "a" * 40
+    uid = os.geteuid()
+    installed = [late.OLD]
+    steps = []
+    monkeypatch.setattr(release, "verify_release", lambda *_a, **_kw: installed[0])
+    monkeypatch.setattr(release, "create_manifest", lambda *_a: {"build_sha": target})
+    monkeypatch.setattr(m, "_impulse_preset_configuration_blocker", lambda *_a: None)
+    monkeypatch.setattr(m, "_durable_editor_freeze", lambda *_a: "d" * 64)
+    monkeypatch.setattr(m, "_editor_core_frozen", lambda *_a, **_kw: True)
+    def failed_proof(_marker):
+        if defect == "no_late_exit":
+            raise ValueError("late exit missing")
+    def stopped_proof(*_a):
+        if defect == "wrong_epoch":
+            raise ValueError("STOP epoch changed")
+    def seal(directory, sha, **kw):
+        failed_proof(marker)
+        stopped_proof()
+        late._record(directory, "attempt", sha)
+        late._record(directory, "proven", sha)
+    monkeypatch.setattr(late, "seal", seal)
+    def no_stop(*_a, **_kw):
+        pytest.fail("canonical STOP replayed")
+    monkeypatch.setattr(m, "RuntimeShutdown", no_stop)
+    def install(sha, **kw):
+        assert sha == target and kw["stopped_proof"].runtime_stopped
+        steps.append("INSTALL")
+        journal = transactions / target
+        journal.mkdir(mode=0o700)
+        blobs = {"terminal/runtime/paper_http_server.py": "e" * 40,
+                 "tools/vps_release_identity.py": "e" * 40}
+        for name, value in (("old.json", late.OLD), ("target.json", target)):
+            (journal / name).write_text(json.dumps({"build_sha": value, "blobs": blobs}))
+        (journal / "units.json").write_text(json.dumps({u: True for u in activation.UNITS}))
+        installed[0] = target
+        return "INSTALLED_STOPPED: exact"
+    def resume(sha, **kw):
+        assert sha == target and kw["allow_degraded_telegram"] is True
+        steps.append("RESUME")
+        return m._CORE_FROZEN
+    monkeypatch.setattr(activation, "activate_staged_release", install)
+    monkeypatch.setattr(m, "resume_installed_release", resume)
+    result = m.deploy_staged_editor_only(
+        target, stage=stage, root=root, transactions=transactions, trusted_uid=uid,
+        preflight=lambda *_a, **_kw: None, require_paper_preset=True,
+        auto_prepare_paused=True, allow_degraded_telegram=True,
+    )
+    assert marker.read_bytes() == late.MARKER
+    assert not (transactions / (".stop-confirmed-" + late.PRIOR)).exists()
+    assert not (transactions / (".stop-confirmed-" + target)).exists()
+    if defect:
+        assert result.startswith("BLOCKED: sealed_backend_stop_recovery_unproven")
+        assert not steps and not late._path(transactions, "proven").exists()
+    else:
+        assert result == m._CORE_FROZEN and steps == ["INSTALL", "RESUME"]
+        assert late.completed(transactions, late.PRIOR, uid=uid)
+        assert not late.successor_entitled(transactions, "c" * 40, late.OLD, uid=uid)
+        assert m._record_one_shot_stop_intent(transactions, "c" * 40, uid=uid, root=root)
+
