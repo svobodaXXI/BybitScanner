@@ -174,27 +174,57 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                 latest_stop = {}
                 closed = set()
                 counts = dict(observed=0, busy=0, invalid_plan=0, admitted=0,
-                              post_stop=0, incompatible=0, rejected=0, stop=0, take=0)
+                              post_stop=0, incompatible=0, rejected=0, stop=0, take=0,
+                              unclassified_close=0)
                 incompatible = []
+                close_evidence = []
                 starts = []
                 with ConnectedSimulationRobot(session, tick_size=tick, terms=profile) as robot:
                     def on_close(active, bar):
                         robot.after_committed_minute()
                         source = robot.current_candidate_id
                         if source and source not in closed and robot.can_admit:
-                            cid = "box-robot-" + source.removeprefix("box-plan-")
-                            trade = robot._store.get_robot_trade("robot-trade-" + cid)
-                            record = robot._store.get_robot_candidate(cid)
+                            records = robot._store.load_robot_candidates_for_box_source(
+                                robot.account_id, source,
+                            )
+                            by_id = {record.candidate_id: record for record in records}
+                            trades = [
+                                trade for trade in robot._store.load_robot_trades_with_events_since(
+                                    robot.account_id, 0,
+                                ) if trade.candidate_id in by_id
+                            ]
+                            self.assertLessEqual(len(trades), 1)
+                            owners = robot.order_ownership(include_virtual_stop=True)
+                            receipts = [
+                                event for event in active.exchange.events
+                                if owners.get(event.order_id, (None, None))[0] == source
+                                and event.kind in {"FILLED", "STOP_FILLED"}
+                            ]
+                            trade = trades[0] if trades else None
+                            close_evidence.append({
+                                "source": source,
+                                "candidate_statuses": [(rec.candidate_id, rec.status) for rec in records],
+                                "trade_id": trade.trade_id if trade else None,
+                                "trade_exit_reason": trade.exit_reason if trade else None,
+                                "trade_exit_ms": trade.exit_time_ms if trade else None,
+                                "receipts": [(event.order_id, event.kind, owners[event.order_id][1],
+                                              event.virtual_time_ms) for event in receipts],
+                            })
                             if trade is not None:
                                 self.assertIsNotNone(trade.exit_time_ms)
-                                self.assertIsNotNone(record)
-                                self.assertEqual(trade.candidate_id, cid)
+                                record = by_id[trade.candidate_id]
                                 if trade.exit_reason == "STOP":
                                     latest_stop[trade.direction] = (record, trade.exit_time_ms)
                                     counts["stop"] += 1
                                 elif trade.exit_reason == "TAKE":
                                     latest_stop.pop(trade.direction, None)
                                     counts["take"] += 1
+                                else:
+                                    counts["unclassified_close"] += 1
+                            elif receipts:
+                                # Missing native terminal identity cannot
+                                # be treated as a proven STOP/TAKE.
+                                counts["unclassified_close"] += 1
                             closed.add(source)
                         for obs in active.ikigai_scanner.observations:
                             if obs.available_at_ms != bar.end_ms:
@@ -252,6 +282,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                                 drawdown_pct=str(report.max_drawdown_percent),
                                 fills=final.applied_fills, position=str(final.position_quantity),
                                 incompatible_ids=incompatible, campaigns=list(economics),
+                                close_evidence=close_evidence,
                                 chunk_sha256=chunk.sha256)
 
             baseline, filtered = run(False), run(True)
