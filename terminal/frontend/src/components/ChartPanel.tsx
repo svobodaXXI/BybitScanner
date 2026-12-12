@@ -37,6 +37,7 @@ import {
 } from "../chart/crosshairInteraction";
 import {
   DEFAULT_RIGHT_OFFSET_BARS,
+  liveRightOffset,
   replaceSeriesDataPreservingViewport,
 } from "../chart/followLatest";
 import {
@@ -710,7 +711,7 @@ export function ChartPanel({
         visible: true,
         borderColor: "#303b47",
         timeVisible: true,
-        rightOffset: DEFAULT_RIGHT_OFFSET_BARS,
+        rightOffset: !editorMode && !readOnly ? 0 : DEFAULT_RIGHT_OFFSET_BARS,
         fixRightEdge: false,
       },
       handleScroll: {
@@ -742,9 +743,25 @@ export function ChartPanel({
     const listener = () => {
       setRenderTick((v) => v + 1);
     };
-    chart.timeScale().subscribeVisibleLogicalRangeChange(listener);
+    const timeScale = chart.timeScale();
+    const manualLiveChart = !editorMode && !readOnly;
+    let resizeFrame: number | null = null;
+    const onSizeChange = () => {
+      if (!followLatestRef.current) return;
+      if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null;
+        if (followLatestRef.current && timeScale.getVisibleLogicalRange()) {
+          timeScale.scrollToPosition(liveRightOffset(timeScale.width(), timeScale.options().barSpacing), false);
+        }
+      });
+    };
+    timeScale.subscribeVisibleLogicalRangeChange(listener);
+    if (manualLiveChart) timeScale.subscribeSizeChange(onSizeChange);
     return () => {
-      chart.timeScale().unsubscribeVisibleLogicalRangeChange(listener);
+      if (manualLiveChart) timeScale.unsubscribeSizeChange(onSizeChange);
+      if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+      timeScale.unsubscribeVisibleLogicalRangeChange(listener);
       chart.remove();
       panBatcherRef.current?.cancel();
       panBatcherRef.current = null;
@@ -769,6 +786,9 @@ export function ChartPanel({
       followLatestRef.current,
       series,
       timeScale,
+      !editorMode && !readOnly && followLatestRef.current
+        ? liveRightOffset(timeScale.width(), timeScale.options().barSpacing)
+        : DEFAULT_RIGHT_OFFSET_BARS,
     );
     const previousCount = previousEditorBars.current;
     previousEditorBars.current = candles.length;
@@ -792,7 +812,7 @@ export function ChartPanel({
       timeScale.setVisibleLogicalRange({ from: to - span, to });
     }
     setRenderTick((v) => v + 1);
-  }, [candles, editorMode, signalIdentity, referenceDrawings, precedingCount]);
+  }, [candles, editorMode, readOnly, signalIdentity, referenceDrawings, precedingCount]);
   useEffect(() => {
     if (displayPriceFormat) seriesRef.current?.applyOptions({ priceFormat: displayPriceFormat });
   }, [displayPriceFormat]);
@@ -1204,8 +1224,12 @@ export function ChartPanel({
       const timeScale = chartRef.current?.timeScale();
       if (!timeScale) return;
       applyFollowLatest(true);
-      timeScale.applyOptions({ rightOffset: DEFAULT_RIGHT_OFFSET_BARS });
-      timeScale.scrollToRealTime();
+      if (!editorMode && !readOnly) {
+        timeScale.scrollToPosition(liveRightOffset(timeScale.width(), timeScale.options().barSpacing), false);
+      } else {
+        timeScale.applyOptions({ rightOffset: DEFAULT_RIGHT_OFFSET_BARS });
+        timeScale.scrollToRealTime();
+      }
     };
   const visiblePendingLimitDrafts =
     pendingLimitDrafts ??

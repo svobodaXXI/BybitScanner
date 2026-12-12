@@ -1,6 +1,12 @@
 export const FOLLOW_LATEST_THRESHOLD_BARS = 1.5;
 export const DEFAULT_RIGHT_OFFSET_BARS = 18;
 
+/** Leave at least two thirds of a narrow live viewport for market bars. */
+export function liveRightOffset(width: number, barSpacing: number): number {
+  if (!Number.isFinite(width) || !Number.isFinite(barSpacing) || width <= 0 || barSpacing <= 0) return 0;
+  return Math.min(DEFAULT_RIGHT_OFFSET_BARS, Math.floor(width / barSpacing / 3));
+}
+
 export function isAtLatest(
   range: { from: number; to: number } | null,
   candleCount: number,
