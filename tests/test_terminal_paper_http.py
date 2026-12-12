@@ -3677,9 +3677,10 @@ def test_runtime_shutdown_refuses_backend_exit_while_scanner_child_is_active():
             server.server_close()
 
 
-def test_runtime_shutdown_seals_only_on_complete_evidence():
+@pytest.mark.parametrize("outcome", ("normal", "late_callback", "late_reply", "guard_exit_error"))
+def test_runtime_shutdown_seals_only_on_complete_evidence(outcome):
     """No special shutdown API: existing route seals after durable+coverage proof."""
-    from contextlib import nullcontext
+    from contextlib import contextmanager
     from types import SimpleNamespace
 
     class Owner:
@@ -3695,14 +3696,24 @@ def test_runtime_shutdown_seals_only_on_complete_evidence():
     class Runtime:
         def __init__(self):
             self.seals = 0
+            self.late = None
         def call(self, fn):
-            return fn(Owner())
+            if outcome == "late_callback":
+                self.late = fn
+                raise TimeoutError("owner waiter timed out")
+            result = fn(Owner())
+            if outcome == "late_reply":
+                raise TimeoutError("owner reply timed out after seal")
+            return result
         def seal_shutdown(self):
             self.seals += 1
 
     class Coverage:
+        @contextmanager
         def shutdown_idle_guard(self):
-            return nullcontext()
+            yield
+            if outcome == "guard_exit_error":
+                raise RuntimeError("guard teardown failed after seal")
         def health(self):
             return {"healthy": True, "covered_symbols": (), "armed_symbols": (),
                     "coverage_roles": {}, "unhealthy_symbols": {}}
@@ -3733,8 +3744,17 @@ def test_runtime_shutdown_seals_only_on_complete_evidence():
         server.handle_request()
         client.join(timeout=5)
         assert not client.is_alive()
-        assert response == {"status": 200, "body": {"ok": True, "shutdown": "scheduled"}}
-        assert server.runtime.seals == 1
-        assert ended.wait(3)
+        if outcome == "late_callback":
+            assert response == {"status": 503, "body": {
+                "ok": False, "error": "runtime_shutdown_unavailable"}}
+            # The original owner callback may still execute after the waiter
+            # and both guards have left; it must never strand a sealed server.
+            assert server.runtime.late(Owner()) == "runtime_shutdown_cancelled"
+            assert server.runtime.seals == 0
+            assert not ended.is_set()
+        else:
+            assert response == {"status": 200, "body": {"ok": True, "shutdown": "scheduled"}}
+            assert server.runtime.seals == 1
+            assert ended.wait(3)
     finally:
         server.server_close()
