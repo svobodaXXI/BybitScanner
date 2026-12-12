@@ -10,6 +10,8 @@ type SocketFactory = (url: string) => WebSocket;
 // A silent replacement socket may never deliver onclose either.
 export const FIRST_SNAPSHOT_DEADLINE_MS = 2000;
 export const RECOVERY_SNAPSHOT_DEADLINE_MS = 10000;
+// The server sends market events or an idle heartbeat every 10 seconds.
+export const STREAM_SILENCE_DEADLINE_MS = 30000;
 type NavigationTransport = {
   attempts: number; opens: number; closes: number; rejected: number; timeouts: number;
   handshakeTimeouts: number; snapshotTimeouts: number;
@@ -58,6 +60,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
   private started = false;
   private fastSwitchRetryAvailable = false;
   private firstSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamSilenceTimer: ReturnType<typeof setTimeout> | null = null;
   private firstSnapshotRecoveryAvailable = false;
   private navigationTransport: NavigationTransport | null = null;
   private awaitingFirstSnapshot = false;
@@ -73,6 +76,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
   dispose = () => {
     this.started = false;
     this.clearFirstSnapshotTimer();
+    this.clearStreamSilenceTimer();
     this.firstSnapshotRecoveryAvailable = false;
     this.awaitingFirstSnapshot = false;
     this.navigationTransport = null;
@@ -149,6 +153,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
     let openedAt: number | null = null;
     const socket = this.socketFactory(websocketUrl(path));
     this.socket = socket;
+    const noteAcceptedEvent = this.watchStreamSilence(socket);
     if (this.awaitingFirstSnapshot && this.navigationTransport) this.navigationTransport.attempts++;
     socket.onopen = () => {
       if (this.socket === socket && this.awaitingFirstSnapshot && this.navigationTransport) {
@@ -210,6 +215,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
       }
       this.fastSwitchRetryAvailable = false;
       this.projection = result.state;
+      noteAcceptedEvent();
       this.emit();
     };
 
@@ -218,6 +224,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
       if (this.socket !== socket) return;
       this.socket = null;
       this.clearFirstSnapshotTimer();
+      this.clearStreamSilenceTimer();
       if (this.awaitingFirstSnapshot && this.navigationTransport) this.navigationTransport.closes++;
       this.markDisconnected();
       const delayMs = this.fastSwitchRetryAvailable ? 250 : 1000;
@@ -229,6 +236,7 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
   private requireFreshSnapshot(socket: WebSocket) {
     if (this.socket !== socket) return;
     this.clearFirstSnapshotTimer();
+    this.clearStreamSilenceTimer();
     this.socket = null;
     socket.close();
     this.projection = {
@@ -249,8 +257,35 @@ export class BackendWorkspaceMarketDataStore implements MarketDataPort {
     this.firstSnapshotTimer = null;
   }
 
+  private watchStreamSilence(socket: WebSocket): () => void {
+    let lastAcceptedAt = performance.now();
+    const check = () => {
+      if (this.socket !== socket) return;
+      this.streamSilenceTimer = null;
+      const remaining = STREAM_SILENCE_DEADLINE_MS - (performance.now() - lastAcceptedAt);
+      if (remaining > 0) {
+        this.streamSilenceTimer = setTimeout(check, Math.ceil(remaining));
+        return;
+      }
+      // Do not resume a silently stalled stream or count recovery as navigation.
+      // Reuse the fresh-snapshot path and its slower, bounded retry cadence.
+      this.awaitingFirstSnapshot = true;
+      this.firstSnapshotRecoveryAvailable = false;
+      this.navigationTransport = null;
+      this.requireFreshSnapshot(socket);
+    };
+    this.streamSilenceTimer = setTimeout(check, STREAM_SILENCE_DEADLINE_MS);
+    return () => { lastAcceptedAt = performance.now(); };
+  }
+
+  private clearStreamSilenceTimer() {
+    if (this.streamSilenceTimer !== null) clearTimeout(this.streamSilenceTimer);
+    this.streamSilenceTimer = null;
+  }
+
   private replaceConnection(allowResume: boolean) {
     this.clearFirstSnapshotTimer();
+    this.clearStreamSilenceTimer();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     const socket = this.socket;
