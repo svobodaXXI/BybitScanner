@@ -32,6 +32,8 @@ Rising Wedge hypothesis:
 
 import math
 
+import numpy as np
+
 from .candidate import DEFAULT_TOLERANCE_PERCENT
 from confirmation import calculate_atr
 
@@ -1083,6 +1085,40 @@ def evaluate_body_zone_breaches(
     upper_body_breach_indices = []
     lower_body_breach_early_indices = []
     lower_body_breach_late_indices = []
+
+    # Batch ordinary float64 arrays and native numeric rays.
+    # Preserve the original scalar path for all other inputs.
+    coeff = (upper_line.get("slope"), upper_line.get("intercept"),
+             lower_line.get("slope"), lower_line.get("intercept")) if (
+                 type(upper_line) is dict and type(lower_line) is dict) else ()
+    if (len(coeff) == 4 and all((type(v) in (float, np.float64)
+                 or (type(v) is int and v.bit_length() <= 53))
+                and math.isfinite(v) for v in coeff)
+            and type(atr_multiplier) is float
+            and abs(midpoint) <= 2**53
+            and all(type(v) is np.ndarray and v.dtype == np.dtype("float64")
+                    and v.ndim == 1 and len(v) > end
+                    for v in (open_values, close_values, atr_values))):
+        o, c = open_values[start:end + 1], close_values[start:end + 1]
+        if np.isfinite(o).all() and np.isfinite(c).all():
+            ix = np.arange(start, end + 1, dtype=np.float64)
+            us, ui, ls, li = map(float, coeff)
+            with np.errstate(all="ignore"):
+                u = us * ix + ui
+                l = ls * ix + li
+                tolerance = atr_multiplier * atr_values[start:end + 1]
+                upper = (np.maximum(o, c) - u) > tolerance
+                lower = (l - np.minimum(o, c)) > tolerance
+            upper_body_breach_indices = (np.flatnonzero(upper) + start).tolist()
+            lower_body_breach_early_indices = (np.flatnonzero(lower & (ix <= midpoint)) + start).tolist()
+            lower_body_breach_late_indices = (np.flatnonzero(lower & (ix > midpoint)) + start).tolist()
+            return {
+                "start_index": start, "end_index": end, "midpoint_index": midpoint,
+                "atr_multiplier": atr_multiplier, "strict_zone_ratio": strict_zone_ratio,
+                "upper_body_breach_indices": upper_body_breach_indices,
+                "lower_body_breach_early_indices": lower_body_breach_early_indices,
+                "lower_body_breach_late_indices": lower_body_breach_late_indices,
+            }
 
     for index in range(start, end + 1):
 
