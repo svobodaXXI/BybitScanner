@@ -11,7 +11,7 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type DrawingCoordinates,
   DrawingOverlay,
@@ -152,6 +152,8 @@ export function ChartPanel({
   positionFooter,
   readOnly = false,
   protectionReadOnly = readOnly,
+  limitReadOnly = readOnly,
+  limitEditAuthorityKey,
   robotTradeMarkers = [],
   mainTradeMarkers = [],
   editorTradeMarkers = [],
@@ -218,6 +220,9 @@ export function ChartPanel({
   readOnly?: boolean;
   /** Display verified protection without enabling edits or changing the chart mode. */
   protectionReadOnly?: boolean;
+  /** Observe confirmed limits without permitting chart order interactions. */
+  limitReadOnly?: boolean;
+  limitEditAuthorityKey?: string | null;
   /** Confirmed Telegram card TradeMarkers. Never projected for manual/Editor. */
   robotTradeMarkers?: readonly RobotTradeMarker[];
   /** Account-scoped MAIN factual executions; display does not grant trading rights. */
@@ -941,6 +946,7 @@ export function ChartPanel({
     const ratio = Math.max(0, Math.min(1, y / plotHeight));
     return range.to - ratio * (range.to - range.from);
   };
+  const limitsObserveOnly = readOnly || limitReadOnly;
   const activeLimitEdit = useActiveLimitEdit({
     priceAtClientY: (clientY) => {
       const host = hostRef.current;
@@ -951,21 +957,28 @@ export function ChartPanel({
     normalizePrice: (price, side) =>
       normalizeLimitDraftPrice(price, tickSize === null ? null : String(tickSize), side),
     amend: async (orderId, price) => {
-      if (!onActiveLimitAmend) throw new Error("active Limit amend unavailable");
+      if (limitsObserveOnly || !onActiveLimitAmend) throw new Error("active Limit amend unavailable");
       await onActiveLimitAmend(orderId, price);
     },
     cancelOrder: async (orderId) => {
-      if (!onActiveLimitCancel) throw new Error("active Limit cancel unavailable");
+      if (limitsObserveOnly || !onActiveLimitCancel) throw new Error("active Limit cancel unavailable");
       await onActiveLimitCancel(orderId);
     },
   });
+  // A prior account/symbol or writable session must not leave a selected order
+  // or batch confirmation behind when the same chart becomes read-only.
+  useLayoutEffect(() => {
+    activeLimitEdit.dismiss();
+    setConfirmAllPendingOpen(false);
+    setDismissAllPendingOpen(false);
+  }, [limitsObserveOnly, limitEditAuthorityKey]);
   const onPointerDown = (event: React.PointerEvent) => {
     if (targetsPendingLimitLine(event.target)) return;
 
     const p = relative(event);
     if (!p) return;
 
-    if (fastLimitActive && onFastLimitPriceSelect) {
+    if (!limitsObserveOnly && fastLimitActive && onFastLimitPriceSelect) {
       const price = fastLimitPriceAtY(p.y);
       if (price !== null && price !== undefined) {
         event.preventDefault();
@@ -1234,12 +1247,10 @@ export function ChartPanel({
         timeScale.scrollToRealTime();
       }
     };
-  const visiblePendingLimitDrafts =
-    pendingLimitDrafts ??
-    (pendingLimitDraft ? [pendingLimitDraft] : []);
-  const hasVisibleLimitCandidates =
-    visiblePendingLimitDrafts.length > 0 ||
-    activeLimitEdit.activeCandidate !== null;
+  const visiblePendingLimitDrafts = limitsObserveOnly ? [] :
+    (pendingLimitDrafts ?? (pendingLimitDraft ? [pendingLimitDraft] : []));
+  const hasVisibleLimitCandidates = !limitsObserveOnly && (
+    visiblePendingLimitDrafts.length > 0 || activeLimitEdit.activeCandidate !== null);
   const deleteSelected = useCallback(() => {
     if (selectedId) {
       commit(drawings.filter((d) => d.id !== selectedId));
@@ -1631,7 +1642,7 @@ export function ChartPanel({
         })()}
         {activeLimitOrders.map((order) => {
           const editState = activeLimitEdit.state;
-          const selected = editState.mode !== "ACTIVE" && editState.orderId === order.order_id;
+          const selected = !limitsObserveOnly && editState.mode !== "ACTIVE" && editState.orderId === order.order_id;
           const editing = selected && (
             editState.mode === "EDITING" ||
             editState.mode === "PENDING_CONFIRM" ||
@@ -1658,10 +1669,10 @@ export function ChartPanel({
               aria-label={`Active ${order.side} Limit at ${displayedPrice}`}
               data-active-limit-line
               data-active-limit-edit={order.order_id}
-              onPointerDown={readOnly ? undefined : (event) => activeLimitEdit.pointerDown(event, order)}
-              onPointerMove={readOnly ? undefined : activeLimitEdit.pointerMove}
-              onPointerUp={readOnly ? undefined : activeLimitEdit.pointerUp}
-              onPointerCancel={readOnly ? undefined : activeLimitEdit.pointerCancel}
+              onPointerDown={limitsObserveOnly ? undefined : (event) => activeLimitEdit.pointerDown(event, order)}
+              onPointerMove={limitsObserveOnly ? undefined : activeLimitEdit.pointerMove}
+              onPointerUp={limitsObserveOnly ? undefined : activeLimitEdit.pointerUp}
+              onPointerCancel={limitsObserveOnly ? undefined : activeLimitEdit.pointerCancel}
               style={{
                 top,
                 right:
@@ -1670,13 +1681,13 @@ export function ChartPanel({
               }}
             >
               <span>{displayedPrice}</span>
-              {!readOnly && editing && (activeLimitEdit.state.mode === "PENDING_CONFIRM" || activeLimitEdit.state.mode === "AMENDING" || activeLimitEdit.state.mode === "CANCELLING") ? (
+              {!limitsObserveOnly && editing && (activeLimitEdit.state.mode === "PENDING_CONFIRM" || activeLimitEdit.state.mode === "AMENDING" || activeLimitEdit.state.mode === "CANCELLING") ? (
                 <div className="active-limit-actions">
                   <TradingControlButton className="active-limit-confirm" aria-label={`Confirm amend ${order.order_id}`} onTap={() => void activeLimitEdit.confirm()} disabled={activeLimitEdit.state.mode !== "PENDING_CONFIRM"}>✓</TradingControlButton>
                   <TradingControlButton className="active-limit-dismiss" aria-label={`Cancel Limit ${order.order_id}`} onTap={() => void activeLimitEdit.cancel().catch(() => {})} disabled={activeLimitEdit.state.mode !== "PENDING_CONFIRM"}>×</TradingControlButton>
                 </div>
               ) : null}
-              {!readOnly && activeCancelVisible ? (
+              {!limitsObserveOnly && activeCancelVisible ? (
                 <div className="active-limit-actions">
                   <TradingControlButton className="active-limit-dismiss" aria-label={`Cancel Limit ${order.order_id}`} onTap={() => void activeLimitEdit.cancel().catch(() => {})} disabled={activeLimitEdit.state.mode !== "ACTIVE_CANCEL"}>×</TradingControlButton>
                 </div>
@@ -1753,7 +1764,7 @@ export function ChartPanel({
           </div>
         ) : null}
 
-        {confirmAllPendingOpen ? (
+        {!limitsObserveOnly && confirmAllPendingOpen ? (
           <div
             className="pending-limit-batch-confirmation submit-all"
             data-active-limit-global-actions
@@ -1801,7 +1812,7 @@ export function ChartPanel({
           </div>
         ) : null}
 
-        {dismissAllPendingOpen ? (
+        {!limitsObserveOnly && dismissAllPendingOpen ? (
           <div
             className="pending-limit-batch-confirmation dismiss-all"
             data-active-limit-global-actions

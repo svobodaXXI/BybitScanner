@@ -676,6 +676,7 @@ export function App() {
   const mainChartPosition = mainChartAccountId !== null
     ? projectLiveProtectionPosition(accountProjection, tradingSymbol) : null;
   const mainProtectionDisplayOnly = mainChartAccountId !== null && !liveProtectionAllowed;
+  const mainLimitDisplayOnly = mainChartAccountId !== null && !liveLimitAllowed;
   const mainExecutionHistory = useMainExecutionHistory(mainChartAccountId, tradingSymbol);
   const liveProtectionPosition = liveProtectionAllowed
     ? projectLiveProtectionPosition(accountProjection, tradingSymbol)
@@ -796,6 +797,10 @@ export function App() {
     : liveLimitAllowed && accountProjection
       ? projectLiveLimitOrders(accountProjection.orders, tradingSymbol)
       : [];
+  // Observation uses the verified selected MAIN projection; mutation inventory remains gated.
+  const displayedLimitOrders = mainLimitDisplayOnly && accountProjection
+    ? projectLiveLimitOrders(accountProjection.orders, tradingSymbol)
+    : activeLimitOrders;
   const activeStopPrice = currentPaperState?.ok
     ? authoritativeStopPrice(currentPaperState)
     : liveProtectionPosition?.stopLoss ?? null;
@@ -803,8 +808,8 @@ export function App() {
     ? authoritativeTakePrice(currentPaperState)
     : liveProtectionPosition?.takeProfit ?? null;
   const domOwnOrders = useMemo(
-    () => projectPaperLimitOrders(activeLimitOrders, tradingSymbol),
-    [activeLimitOrders, tradingSymbol],
+    () => projectPaperLimitOrders(displayedLimitOrders, tradingSymbol),
+    [displayedLimitOrders, tradingSymbol],
   );
   const bestBid = market.book.bids[0]?.price;
   const bestAsk = market.book.asks[0]?.price;
@@ -2062,7 +2067,7 @@ export function App() {
           symbol={mode === "EDITOR" && frozenSignal ? launchLink?.symbol ?? market.book.symbol : market.book.symbol}
           timeframe={mode === "EDITOR" && frozenSignal ? launchLink?.timeframe ?? timeframe : timeframe}
           activeLimitOrders={
-            mode === "TERMINAL" ? activeLimitOrders :
+            mode === "TERMINAL" ? displayedLimitOrders :
             mode === "AUTOPILOT" && robotPosition && currentPaperState?.ok ? currentPaperState.active_limit_orders : []
           }
           pendingLimitDraft={scopedLimitDraftState.draft}
@@ -2087,8 +2092,14 @@ export function App() {
           onPendingLimitConfirm={submitLimitDraft}
           fastLimitActive={fastLimitActive}
           onFastLimitPriceSelect={createFastLimitDraft}
-          onActiveLimitAmend={mode === "TERMINAL" ? amendPaperLimit : undefined}
-          onActiveLimitCancel={mode === "TERMINAL" ? cancelPaperLimit : undefined}
+          onActiveLimitAmend={draftAuthorityKey ? async (orderId, price) => {
+            if (currentDraftAuthorityKey.current !== draftAuthorityKey) return;
+            await amendPaperLimit(orderId, price);
+          } : undefined}
+          onActiveLimitCancel={draftAuthorityKey ? async (orderId) => {
+            if (currentDraftAuthorityKey.current !== draftAuthorityKey) return null;
+            return cancelPaperLimit(orderId);
+          } : undefined}
           authoritativeStopPrice={mode === "TERMINAL" || (mode === "AUTOPILOT" && robotPosition)
             ? (mainProtectionDisplayOnly ? mainChartPosition?.stopLoss ?? null : activeStopPrice) : null}
           stopDraft={mode !== "TERMINAL" ? null : stopDraft}
@@ -2124,6 +2135,8 @@ export function App() {
           mainHistoryStatus={mainChartAccountId !== null ? mainExecutionHistory.status : undefined}
           readOnly={mode === "AUTOPILOT"}
           protectionReadOnly={mode === "AUTOPILOT" || mainProtectionDisplayOnly}
+          limitReadOnly={draftAuthorityKey === null}
+          limitEditAuthorityKey={draftAuthorityKey}
           positionFooter={mode === "AUTOPILOT" ? (
             <RobotExecutionJournal
               selectedTradeId={activeRobotTradeId}
@@ -2179,9 +2192,11 @@ export function App() {
                     centerPrice={ladderCenterPrice}
                     onCenterPriceChange={setLadderCenterPrice}
                     ownOrders={mode === "AUTOPILOT" && !robotPosition ? [] : domOwnOrders}
-                    ownOrdersReadOnly={mode === "AUTOPILOT"}
+                    ownOrdersReadOnly={draftAuthorityKey === null}
+                    ownOrdersAccountLabel={mainChartAccountId !== null ? "MAIN" : "PAPER"}
                     positionSummary={mode === "AUTOPILOT" ? robotPosition : null}
                     onOwnOrderCancel={(orderId) => {
+                      if (!draftAuthorityKey || currentDraftAuthorityKey.current !== draftAuthorityKey) return;
                       void cancelPaperLimit(orderId).catch(() => {});
                     }}
                     compression={domCompression}

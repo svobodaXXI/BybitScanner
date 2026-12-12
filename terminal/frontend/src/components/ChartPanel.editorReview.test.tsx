@@ -87,6 +87,49 @@ it("keeps live Terminal candles in view on narrow resize, without recentering ma
   }
 });
 
+it("retains observed MAIN limit price and discards stale order editing and batch confirmation on authority loss", async () => {
+  const candles = [{ time: new Date(1800000000000).toISOString(),
+    open: 100, high: 110, low: 90, close: 100 }];
+  const order = { order_id: "main-limit", order_link_id: "", symbol: "BTCUSDT",
+    side: "Buy" as const, price: "99", quantity: "1", time_in_force: "GTC" as const };
+  const onActiveLimitAmend = vi.fn(async () => {}), onActiveLimitCancel = vi.fn(async () => {});
+  const props = { candles, tickSize: 0.1, activeLimitOrders: [order],
+    onActiveLimitAmend, onActiveLimitCancel };
+  const view = render(<ChartPanel {...props} limitEditAuthorityKey="main:1" />);
+  await waitFor(() => expect(screen.getByLabelText("Active Buy Limit at 99")).toBeInTheDocument());
+  vi.useFakeTimers();
+  try {
+    const line = screen.getByLabelText("Active Buy Limit at 99");
+    fireEvent.pointerDown(line, { pointerId: 1, button: 0 });
+    act(() => vi.advanceTimersByTime(300));
+    fireEvent.pointerMove(line, { pointerId: 1, clientY: 100 });
+    fireEvent.pointerUp(line, { pointerId: 1 });
+    expect(screen.getByRole("button", { name: "Confirm amend main-limit" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm all pending Limit drafts" }));
+    expect(screen.getByText("Confirm all pending limits?")).toBeInTheDocument();
+    view.rerender(<ChartPanel {...props} limitReadOnly limitEditAuthorityKey={null} />);
+    const observed = screen.getByLabelText("Active Buy Limit at 99");
+    fireEvent.pointerDown(observed, { pointerId: 2, button: 0 });
+    fireEvent.pointerUp(observed, { pointerId: 2 });
+    expect(screen.queryByRole("button", { name: "Confirm amend main-limit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel Limit main-limit" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Confirm all pending Limit drafts" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Confirm all pending limits?")).not.toBeInTheDocument();
+    view.rerender(<ChartPanel {...props} limitEditAuthorityKey="main:2" />);
+    expect(screen.queryByText("Confirm all pending limits?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel Limit main-limit" })).not.toBeInTheDocument();
+    const restored = screen.getByLabelText("Active Buy Limit at 99");
+    fireEvent.pointerDown(restored, { pointerId: 3, button: 0 });
+    fireEvent.pointerUp(restored, { pointerId: 3 });
+    expect(screen.getByRole("button", { name: "Cancel Limit main-limit" })).toBeInTheDocument();
+    expect(onActiveLimitAmend).not.toHaveBeenCalled();
+    expect(onActiveLimitCancel).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
+
 it("shows confirmed MAIN protection without edit controls or switching to Robot chart mode", async () => {
   const candles = [{ time: new Date(1800000000000).toISOString(),
     open: 100, high: 110, low: 90, close: 100 }];

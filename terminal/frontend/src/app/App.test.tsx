@@ -15,8 +15,8 @@ afterEach(() => {
 
 vi.mock("../components/AccountMenu", () => ({ AccountMenu: () => null }));
 vi.mock("../components/DomPanel", () => ({
-  DomPanel: ({ fastLimitActive, onFastLimitPriceSelect }: { fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) =>
-    <div data-testid="dom-panel"><button type="button" disabled={!fastLimitActive}
+  DomPanel: ({ fastLimitActive, onFastLimitPriceSelect, ownOrders, ownOrdersReadOnly, ownOrdersAccountLabel }: { fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void; ownOrders?: readonly { id: string }[]; ownOrdersReadOnly?: boolean; ownOrdersAccountLabel?: string }) =>
+    <div data-testid="dom-panel"><span data-testid="dom-order-ids">{ownOrders?.map((order) => order.id).join(",") || "none"}</span><span data-testid="dom-order-access">{ownOrdersAccountLabel}:{String(ownOrdersReadOnly)}</span><button type="button" disabled={!fastLimitActive}
       onClick={() => onFastLimitPriceSelect?.("98")}>Choose DOM price</button><button type="button" disabled={!fastLimitActive}
       onClick={() => onFastLimitPriceSelect?.("102")}>Choose crossing DOM price</button></div>,
 }));
@@ -45,10 +45,11 @@ vi.mock("../telegram/TelegramMiniAppBridge", () => ({
   TelegramMiniAppBridge: () => null,
 }));
 vi.mock("../components/ChartPanel", () => ({
-  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm, fastLimitActive, onFastLimitPriceSelect, authoritativeStopPrice, authoritativeTakePrice, protectionReadOnly }: { authoritativeStopPrice?: string | null; authoritativeTakePrice?: string | null; protectionReadOnly?: boolean; activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void; fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) => (
+  ChartPanel: ({ activeLimitOrders, workspaceControls, referenceDrawings, pendingLimitDraft, onPendingLimitConfirm, fastLimitActive, onFastLimitPriceSelect, authoritativeStopPrice, authoritativeTakePrice, protectionReadOnly, limitReadOnly }: { limitReadOnly?: boolean; authoritativeStopPrice?: string | null; authoritativeTakePrice?: string | null; protectionReadOnly?: boolean; activeLimitOrders: unknown[]; workspaceControls: unknown; referenceDrawings: readonly unknown[]; pendingLimitDraft?: { draftId: string; origin: string; price: string } | null; onPendingLimitConfirm?: (id: string) => void; fastLimitActive?: boolean; onFastLimitPriceSelect?: (price: string) => void }) => (
     <div data-testid="chart-region">
       {workspaceControls as ReactNode}
       <span data-testid="active-limit-count">{activeLimitOrders.length}</span>
+      <span data-testid="limit-read-only">{String(limitReadOnly)}</span>
       <span data-testid="chart-stop">{authoritativeStopPrice ?? "none"}</span>
       <span data-testid="chart-take">{authoritativeTakePrice ?? "none"}</span>
       <span data-testid="protection-read-only">{String(protectionReadOnly)}</span>
@@ -131,7 +132,7 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   }, { timeout: 3000 });
 });
 
-it.each([true, false])("renders only selected writable MAIN limit orders in the manual chart; protection remains visible (trading=%s)", async (tradingEnabled) => {
+it.each([{ tradingEnabled: true, status: "READY" }, { tradingEnabled: false, status: "READY" }, { tradingEnabled: false, status: "READ_ONLY" }])("renders only selected writable MAIN limit orders in the manual chart; scoped observation remains visible (%o)", async ({ tradingEnabled, status }) => {
   const accountId = "bybit-chart";
   const order = (symbol: string, order_id: string, status = "open") => ({
     account_id: accountId, symbol, order_id, status, side: "Buy",
@@ -150,7 +151,7 @@ it.each([true, false])("renders only selected writable MAIN limit orders in the 
       return reply({ ok: true });
     if (url === "/api/manual-main/accounts/" + accountId + "/summary")
       return reply({ ok: true, summary: {
-        account_id: accountId, environment: "MAINNET", status: "READY",
+        account_id: accountId, environment: "MAINNET", status,
         refresh_generation: 1, trading_enabled: tradingEnabled, wallet_balance_usdt: "100",
         total_equity_usdt: "100", available_balance_usdt: "100", positions: [
           { account_id: accountId, symbol: "ETHUSDT", side: "Long", size: "1", average_entry: "200", stop_loss: "190", take_profit: "210" },
@@ -167,13 +168,18 @@ it.each([true, false])("renders only selected writable MAIN limit orders in the 
     expect(screen.getByTestId("chart-stop")).toHaveTextContent("98");
     expect(screen.getByTestId("chart-take")).toHaveTextContent("103");
     expect(screen.getByTestId("protection-read-only")).toHaveTextContent(String(!tradingEnabled));
-    expect(screen.getByTestId("active-limit-count")).toHaveTextContent(tradingEnabled ? "1" : "0");
+    expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1");
+    expect(screen.getByTestId("limit-read-only")).toHaveTextContent(String(!tradingEnabled));
+    expect(screen.getByTestId("dom-order-ids")).toHaveTextContent(/^active$/);
+    expect(screen.getByTestId("dom-order-access")).toHaveTextContent(`MAIN:${!tradingEnabled}`);
+    if (!tradingEnabled) expect(screen.getByRole("button", { name: "Hold MAIN buy" })).toBeDisabled();
   };
   await waitFor(assertMainChart);
   fireEvent.click(screen.getByRole("button", { name: "Open Autopilot" }));
   expect(screen.getByTestId("active-limit-count")).toHaveTextContent("0");
   expect(screen.getByTestId("chart-stop")).toHaveTextContent("none");
   expect(screen.getByTestId("chart-take")).toHaveTextContent("none");
+  expect(screen.getByTestId("dom-order-ids")).toHaveTextContent("none");
   fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
   await waitFor(assertMainChart);
   expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
