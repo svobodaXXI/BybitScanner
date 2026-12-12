@@ -151,6 +151,7 @@ export function ChartPanel({
   workspaceControls,
   positionFooter,
   readOnly = false,
+  protectionReadOnly = readOnly,
   robotTradeMarkers = [],
   mainTradeMarkers = [],
   editorTradeMarkers = [],
@@ -215,6 +216,8 @@ export function ChartPanel({
   positionFooter?: ReactNode;
   /** Robot observation: no active order or protection interactions. */
   readOnly?: boolean;
+  /** Display verified protection without enabling edits or changing the chart mode. */
+  protectionReadOnly?: boolean;
   /** Confirmed Telegram card TradeMarkers. Never projected for manual/Editor. */
   robotTradeMarkers?: readonly RobotTradeMarker[];
   /** Account-scoped MAIN factual executions; display does not grant trading rights. */
@@ -1560,7 +1563,8 @@ export function ChartPanel({
           }}
         />
         {(() => {
-          const displayedPrice = stopDraft?.price ?? authoritativeStopPrice;
+          const displayedDraft = protectionReadOnly ? null : stopDraft;
+          const displayedPrice = displayedDraft?.price ?? authoritativeStopPrice;
           if (displayedPrice === null) return null;
           const numericPrice = Number(displayedPrice);
           if (!Number.isFinite(numericPrice)) return null;
@@ -1572,8 +1576,8 @@ export function ChartPanel({
                 chartRef.current?.priceScale("right").width() ||
                 PRICE_SCALE_WIDTH_FALLBACK
               }
-              mode={stopDraft?.mode ?? "ACTIVE"}
-              submitting={stopDraft?.status === "submitting"}
+              mode={displayedDraft?.mode ?? "ACTIVE"}
+              submitting={displayedDraft?.status === "submitting"}
               onDragClientY={(clientY) => {
                 const host = hostRef.current;
                 const series = seriesRef.current;
@@ -1587,12 +1591,13 @@ export function ChartPanel({
               onCancel={onStopCancelDraft}
               onEdit={onStopEdit}
               onDelete={() => void onStopDelete?.()}
-              readOnly={readOnly}
+              readOnly={protectionReadOnly || readOnly}
             />
           );
         })()}
         {(() => {
-          const displayedPrice = takeDraft?.price ?? authoritativeTakePrice;
+          const displayedDraft = protectionReadOnly ? null : takeDraft;
+          const displayedPrice = displayedDraft?.price ?? authoritativeTakePrice;
           if (displayedPrice === null) return null;
           const numericPrice = Number(displayedPrice);
           if (!Number.isFinite(numericPrice)) return null;
@@ -1605,8 +1610,8 @@ export function ChartPanel({
                 chartRef.current?.priceScale("right").width() ||
                 PRICE_SCALE_WIDTH_FALLBACK
               }
-              mode={takeDraft?.mode ?? "ACTIVE"}
-              submitting={takeDraft?.status === "submitting"}
+              mode={displayedDraft?.mode ?? "ACTIVE"}
+              submitting={displayedDraft?.status === "submitting"}
               onDragClientY={(clientY) => {
                 const host = hostRef.current;
                 const series = seriesRef.current;
@@ -1620,7 +1625,7 @@ export function ChartPanel({
               onCancel={onTakeCancelDraft}
               onEdit={onTakeEdit}
               onDelete={() => void onTakeDelete?.()}
-              readOnly={readOnly}
+              readOnly={protectionReadOnly || readOnly}
             />
           );
         })()}
