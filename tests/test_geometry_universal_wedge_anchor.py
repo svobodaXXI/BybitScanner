@@ -1111,5 +1111,53 @@ class BodyZoneBatchParityTest(unittest.TestCase):
         self.assertEqual(result["lower_body_breach_early_indices"], [])
         self.assertEqual(result["lower_body_breach_late_indices"], [])
 
+
+class ContainmentBatchParityTest(unittest.TestCase):
+    def test_exact_percent_severe_runs_and_scalar_fallback(self):
+        import math
+        from unittest.mock import patch
+        from geometry import envelope_metrics as em
+
+        ray = {"slope": 0.0, "intercept": 1.0}
+        above = math.nextafter(1.125, math.inf)
+        below = math.nextafter(0.875, -math.inf)
+        hi = [1.125, above, 0.875, below, above, 1.0]
+        lo = [0.875, 1.0, below, below, above, 1.0]
+        results = []
+        for dtype in ("float64", object):
+            frame = pd.DataFrame({"high": pd.Series(hi, dtype=dtype),
+                                  "low": pd.Series(lo, dtype=dtype)})
+            with patch.object(em, "line_value", wraps=em.line_value) as scalar:
+                result = em.evaluate_candle_containment(ray, ray, frame, 0, 5, 12.5)
+            if dtype == "float64":
+                scalar.assert_not_called()
+            else:
+                self.assertGreater(scalar.call_count, 0)
+            results.append(result)
+        self.assertEqual(*results)
+        result = results[0]
+        self.assertEqual(result["evaluated_count"], 6)
+        self.assertEqual(result["upper_outside_indices"], [1, 4])
+        self.assertEqual(result["lower_outside_indices"], [2, 3])
+        self.assertEqual(result["fully_below_lower_indices"], [3])
+        self.assertEqual(result["fully_above_upper_indices"], [4])
+        self.assertEqual(result["outside_indices"], [1, 2, 3, 4])
+        self.assertEqual(result["severe_outside_indices"], [3, 4])
+        self.assertEqual(result["midpoint_index"], 2)
+        self.assertEqual(result["lower_early_max_run"], 1)
+        self.assertEqual(result["lower_late_max_run"], 1)
+        self.assertEqual(result["upper_max_outside_percent"], (above - 1.0)*100.0)
+        self.assertEqual(result["lower_max_outside_percent"], (1.0 - below)*100.0)
+
+        for invalid_ray, high in (({"slope": 0., "intercept": 0.}, 2.),
+                                  (ray, math.nan), (ray, math.inf)):
+            frame = pd.DataFrame({"high": [high, 2.], "low": [0.5, 0.5]})
+            with patch.object(em, "line_value", wraps=em.line_value) as scalar:
+                actual = em.evaluate_candle_containment(invalid_ray, ray, frame, 0, 1)
+            self.assertGreater(scalar.call_count, 0)
+            expected = em.evaluate_candle_containment(
+                invalid_ray, ray, frame.astype(object), 0, 1)
+            self.assertEqual(actual, expected)
+
 if __name__ == "__main__":
     unittest.main()
