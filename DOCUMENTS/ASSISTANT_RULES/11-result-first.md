@@ -26,6 +26,14 @@ Use one cycle within the existing Result-First gate, not a separate process:
   work and owner handoffs. Use AGENTS.md as the librarian and `60-context.md`
   for task/risk-scoped sections, changed facts only, short agent briefs and
   evidence reuse; Project Instructions route rather than duplicate contracts.
+  **Optimal minimum / sufficient simplicity:** prefer the simplest complete
+  end-to-end solution that preserves all required outcomes and safeguards.
+  Reuse, consolidate or remove before adding; justify extra abstraction,
+  tooling, agents or process only by a real need. Compare total owner effort,
+  operational risk, maintenance and verification costs, not lines of code
+  or local brevity. Do not shift hidden work to the owner, another direction
+  or future maintainers; improve the existing path instead of speculative
+  rewrites. Simplicity never excuses missing proof, protection or functionality.
 - **PDCA:** establish a comparable baseline, make the smallest justified
   change, check actual effects and regressions, retain proven improvements
   at their owning boundary, and reassess the next constraint. Use existing
