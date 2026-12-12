@@ -307,6 +307,73 @@ class RobotAutopilotPersistenceTests(unittest.TestCase):
             self.assertEqual(full["reentry_breakdown"][0]["count"], 2)
             self.assertEqual(sum(r["count"] for r in full["reentry_breakdown"]), 6)
 
+    def test_bounded_allow_identities_share_sample_without_full_audit(self):
+        from terminal.application.robot_autopilot import RobotAutoAdmissionResult
+        from unittest.mock import patch
+
+        with self._shadow_store() as store:
+            shadow = eligible_facts()
+            record_auto_decision(
+                store, trading_account_id=ACCOUNT, candidate_ref="shadow",
+                pattern="L-shape", symbol=Symbol("TESTUSDT"), timeframe="5",
+                source_identity="shadow", snapshot_sha256=None, facts=shadow,
+                result=RobotAutoAdmissionResult(OUTCOME_ALLOW, REASON_ELIGIBLE),
+                evaluated_at_ms=2050,
+            )
+            store.update_robot_autopilot_state(
+                ACCOUNT, mode="PAPER_AUTO", expected_version=2, updated_at_ms=1200,
+            )
+            facts = eligible_facts(autopilot_mode="PAPER_AUTO")
+            expected = []
+            for idx, (at_ms, outcome, reason, cid) in enumerate((
+                (1999, OUTCOME_ALLOW, REASON_ELIGIBLE, "before"),
+                (2000, OUTCOME_ALLOW, REASON_ELIGIBLE, "at-start"),
+                (2100, OUTCOME_ALLOW, REASON_ELIGIBLE, None),
+                (2100, OUTCOME_ALLOW, REASON_ELIGIBLE, "tied"),
+                (2200, OUTCOME_WAIT, REASON_SYMBOL_OWNED, None),
+                (2300, OUTCOME_ALLOW, REASON_ELIGIBLE, "at-end"),
+            )):
+                record, _ = record_auto_decision(
+                    store, trading_account_id=ACCOUNT, candidate_ref=f"candidate-{idx}",
+                    pattern="L-shape", symbol=Symbol("TESTUSDT"), timeframe="5",
+                    source_identity=f"source-{idx}", snapshot_sha256=None,
+                    facts=facts, result=RobotAutoAdmissionResult(outcome, reason),
+                    evaluated_at_ms=at_ms, resulting_candidate_id=cid,
+                )
+                if idx in (1, 2, 3):
+                    expected.append({
+                        "decision_id": record.decision_id, "candidate_ref": record.candidate_ref,
+                        "resulting_candidate_id": cid, "pattern": "L-shape",
+                        "symbol": "TESTUSDT", "timeframe": "5", "evaluated_at_ms": at_ms,
+                    })
+            expected.sort(key=lambda row: (row["evaluated_at_ms"], row["decision_id"]), reverse=True)
+        args = dict(since_ms=2000, until_ms=2300, limit=5)
+        with SQLiteStore.open_reader(self.db) as reader:
+            baseline = reader.summarize_recent_robot_auto_decisions(ACCOUNT, **args)
+            self.assertNotIn("allow_identities", baseline)
+            with patch(
+                "terminal.persistence.sqlite_store._robot_auto_decision_from_row",
+                side_effect=AssertionError("unexpected full audit hydration"),
+            ):
+                full = reader.summarize_recent_robot_auto_decisions(
+                    ACCOUNT, **args, include_allow_identities=True,
+                )
+                truncated = reader.summarize_recent_robot_auto_decisions(
+                    ACCOUNT, since_ms=2000, until_ms=2300, limit=3,
+                    include_allow_identities=True, include_reentry_breakdown=True,
+                )
+            self.assertEqual(full.pop("allow_identities"), expected)
+            self.assertEqual(full, baseline)
+            self.assertEqual(full["sample_count"], 5)
+            self.assertIs(full["truncated"], False)
+            self.assertIs(truncated["truncated"], True)
+            self.assertEqual(truncated["allow_identities"], expected[:2])
+            self.assertEqual(truncated["reentry_breakdown"], [])
+            with self.assertRaises(ValueError):
+                reader.summarize_recent_robot_auto_decisions(
+                    ACCOUNT, **args, include_allow_identities=1,
+                )
+
     def test_bounded_admission_summary_rejects_invalid_scope(self):
         with self._open() as store:
             for account, since, until, limit in (
