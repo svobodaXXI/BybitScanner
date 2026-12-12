@@ -927,40 +927,6 @@ def _robot_candidate_view_from_row(row: dict) -> RobotCandidatePortfolioView:
     )
 
 
-def _native_monitor_inert_state(payload: str | None) -> int:
-    """Prove that a terminal state contributes no execution or lineage edge.
-
-    The caller supplies the same SQLite-normalized object JSON used by the
-    packed portfolio decoder. Parse at the same nesting depth, with Python's
-    JSON semantics (including duplicate keys), not SQLite path semantics.
-    Unknown or malformed data is retained for the original decoder/collector.
-    """
-    if not isinstance(payload, str):
-        return 0
-    try:
-        state = json.loads("[[" + payload + "]]")[0][0]
-    except (ValueError, TypeError, RecursionError):
-        return 0
-    if not isinstance(state, dict) or any(
-            state.get(key) is not None
-            for key in ("source_box_candidate_id", "mirror_parent_candidate_id")):
-        return 0
-    execution = state.get("execution")
-    if execution is None:
-        return 1
-    if not isinstance(execution, dict):
-        return 0
-    for key in ("limit_order_ids", "market_order_ids"):
-        value = execution.get(key)
-        if value is not None and value != []:
-            return 0
-    single = execution.get("limit_order_id")
-    if single is not None and single != "":
-        return 0
-    intent = execution.get("late_market_intent")
-    return int(intent is None or intent == {})
-
-
 def _robot_candidate_view_from_packed(
     row: list, account: TradingAccountId,
 ) -> RobotCandidatePortfolioView:
@@ -6696,24 +6662,6 @@ class SQLiteStore:
         rows.sort(key=lambda row: (row[7] is not None, row[7] or 0, row[0]))
         return tuple(_robot_candidate_view_from_packed(row, trading_account_id) for row in rows)
 
-    # Retain anything whose legacy projection could fail validation. Only
-    # ordinary, well-typed terminal rows with proven inert state may be elided.
-    # No durable UDF/index or schema change: the function lives on this reader.
-    _NATIVE_MONITOR_RETAIN_STATE_SQL = """CASE
-        WHEN status IN ('CLOSED','EXPIRED','INVALIDATED')
-          AND typeof(candidate_id)='text' AND typeof(snapshot_sha256)='text'
-          AND typeof(symbol)='text' AND symbol GLOB '[A-Za-z0-9]*'
-          AND typeof(state_revision)='integer'
-          AND typeof(approved_at_ms)='integer'
-          AND typeof(updated_at_ms)='integer'
-          AND typeof(robot_state_json)='text'
-        THEN CASE WHEN json_valid(robot_state_json)
-          THEN CASE WHEN json_type(robot_state_json)='object'
-            THEN 1-native_monitor_inert_state(json(robot_state_json))
-            ELSE 1 END
-          ELSE 1 END
-        ELSE 1 END"""
-
     def load_native_monitor_portfolio_candidates(
         self, trading_account_id: TradingAccountId, *,
         approved_candidates: Iterable[RobotCandidateRecord], plan_only_status: str,
@@ -6727,9 +6675,8 @@ class SQLiteStore:
         Box lineage, Box order owners and open Robot trades. Retain every named
         source even if its status is invalid for a Box handoff, and keep the
         original read set for referenced Box plans (including closed trades).
-        The lineage CTE still evaluates non-plan lineage. Only validated inert
-        terminal states without ownership/lineage edges may be omitted; all
-        linked snapshots and potentially malformed state remain on the old path.
+        The lineage CTE still evaluates non-plan lineage and every non-null
+        historical state is retained so ambiguous ownership cannot disappear.
         """
         self._assert_owner()
         approved = tuple(approved_candidates)
@@ -6766,54 +6713,46 @@ class SQLiteStore:
             "THEN CASE WHEN json_type(snapshot)='object' THEN json(snapshot) "
             "ELSE snapshot END ELSE snapshot END"
         )
-        self._connection.create_function(
-            "native_monitor_inert_state", 1, _native_monitor_inert_state,
-            deterministic=True)
-        try:
-            packed = self._connection.execute(
-                f"""WITH linked AS {materialized}(
-                       SELECT candidate_id, {lineage} AS source_id
-                       FROM {linked_source} WHERE trading_account_id=?
-                         AND {self._PORTFOLIO_LINEAGE_INDEX_PREDICATE}
-                         AND {lineage} IS NOT NULL),
-                   named_sources(candidate_id) AS {materialized}(
-                       SELECT DISTINCT source_id FROM linked),
-                   roots(candidate_id) AS {materialized}(
-                       SELECT candidate_id FROM linked
-                       UNION SELECT candidate_id FROM box_order_ownership
-                             WHERE trading_account_id=?
-                       UNION SELECT candidate_id FROM robot_trades
-                             WHERE trading_account_id=? AND exit_time_ms IS NULL),
-                   reachable AS (
-                       SELECT {columns}, CASE
-                           WHEN candidate_id IN (SELECT candidate_id FROM linked)
-                             OR candidate_id IN (SELECT candidate_id FROM named_sources)
-                           THEN signal_snapshot_json END AS snapshot
-                       FROM robot_candidates
-                       WHERE trading_account_id=? AND (status < ? OR status > ?)
-                         AND status!='APPROVED'
-                         AND (status='OPEN'
-                              OR (robot_state_json IS NOT NULL
-                                  AND ({self._NATIVE_MONITOR_RETAIN_STATE_SQL}))
-                              OR candidate_id IN (SELECT candidate_id FROM roots)
-                              OR candidate_id IN (SELECT candidate_id FROM named_sources))
-                       UNION ALL
-                       SELECT {columns}, CASE
-                           WHEN {lineage} IS NOT NULL
-                             OR candidate_id IN (SELECT candidate_id FROM named_sources)
-                           THEN signal_snapshot_json END
-                       FROM robot_candidates
-                       WHERE trading_account_id=? AND status=?
-                         AND candidate_id IN (
-                           SELECT candidate_id FROM named_sources
-                           UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
-                           UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
-                   SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
-                (account, account, account, account, plan_only_status, plan_only_status,
-                 account, plan_only_status, account, account),
-            ).fetchone()[0]
-        finally:
-            self._connection.create_function("native_monitor_inert_state", 1, None)
+        packed = self._connection.execute(
+            f"""WITH linked AS {materialized}(
+                   SELECT candidate_id, {lineage} AS source_id
+                   FROM {linked_source} WHERE trading_account_id=?
+                     AND {self._PORTFOLIO_LINEAGE_INDEX_PREDICATE}
+                     AND {lineage} IS NOT NULL),
+               named_sources(candidate_id) AS {materialized}(
+                   SELECT DISTINCT source_id FROM linked),
+               roots(candidate_id) AS {materialized}(
+                   SELECT candidate_id FROM linked
+                   UNION SELECT candidate_id FROM box_order_ownership
+                         WHERE trading_account_id=?
+                   UNION SELECT candidate_id FROM robot_trades
+                         WHERE trading_account_id=? AND exit_time_ms IS NULL),
+               reachable AS (
+                   SELECT {columns}, CASE
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END AS snapshot
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+                     AND status!='APPROVED'
+                     AND (status='OPEN' OR robot_state_json IS NOT NULL
+                          OR candidate_id IN (SELECT candidate_id FROM roots)
+                          OR candidate_id IN (SELECT candidate_id FROM named_sources))
+                   UNION ALL
+                   SELECT {columns}, CASE
+                       WHEN {lineage} IS NOT NULL
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND status=?
+                     AND candidate_id IN (
+                       SELECT candidate_id FROM named_sources
+                       UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
+                       UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
+               SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
+            (account, account, account, account, plan_only_status, plan_only_status,
+             account, plan_only_status, account, account),
+        ).fetchone()[0]
         rows = json.loads(packed)
         result: list[RobotCandidateRecord | RobotCandidatePortfolioView] = [
             _robot_candidate_view_from_packed(row, trading_account_id) for row in rows
