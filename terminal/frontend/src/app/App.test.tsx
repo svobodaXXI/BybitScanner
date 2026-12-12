@@ -131,7 +131,7 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   }, { timeout: 3000 });
 });
 
-it.each([true, false])("renders scoped MAIN protection and only writable limits (trading=%s)", async (tradingEnabled) => {
+it.each([true, false])("renders only selected writable MAIN limit orders in the manual chart; protection remains visible (trading=%s)", async (tradingEnabled) => {
   const accountId = "bybit-chart";
   const order = (symbol: string, order_id: string, status = "open") => ({
     account_id: accountId, symbol, order_id, status, side: "Buy",
