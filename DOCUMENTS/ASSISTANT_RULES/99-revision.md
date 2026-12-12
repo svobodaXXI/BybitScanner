@@ -1,5 +1,7 @@
 # 9. CURRENT REVISION RECORD
 
+`4.64` integrates the owner's «Кредо Кузницы прибыли» into the existing Result-first entry as its semantic core, applied through the existing universal self-check. No new procedure, safety, runtime, approval or trading authority.
+
 `4.63` extends the existing strategic-integrity self-check across all agents, tasks, decisions, actions and owner replies; uses existing guards and outcome-based #766 feedback for any applicable principle; makes the optimal minimum an explicit Lean decision criterion and exposes the current priority and protocol version at task entry. No new workflow, approval, safety or trading authority.
 
 `4.62` closes the owner-time → execution routing → communication gap: preflight checks direct execution before delegation and functional exact-payload copying for necessary agent prompts; existing bounded approval buttons, code-block fallback, safety and trading authority remain unchanged.
