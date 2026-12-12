@@ -5475,6 +5475,7 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
     def post(url, payload, _timeout):
         assert url.endswith("/api/runtime/intent")
         name = payload["intent"]
+        assert _timeout == (intent.INTENT_TIMEOUT_S if name == "ROBOT" else 30)
         steps.append(name)
         if name == "SCANNER":
             scanner[0] = "SCANNER_RUNNING"

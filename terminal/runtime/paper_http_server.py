@@ -457,7 +457,11 @@ class BackendRuntimeIntentPorts:
         warm = getattr(self._runtime, "warm_robot_closed_candles", None)
         if warm is not None:
             warm()
-        return self._runtime.call(lambda runtime: runtime.robot_start())
+        # START runs durable recovery before returning. A generic 15-second
+        # owner wait can expire while the already-dispatched mutation is still
+        # completing (16-18 seconds observed on VPS). Keep the wait bounded
+        # and local to this intent; never replay an uncertain command.
+        return self._runtime.call(lambda runtime: runtime.robot_start(), timeout=60.0)
 
     def resume_robot(self):
         return self._runtime.call(lambda runtime: runtime.robot_resume())

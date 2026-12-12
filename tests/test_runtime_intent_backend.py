@@ -166,6 +166,39 @@ class RuntimeIntentBackendTests(_BackendServerMixin, unittest.TestCase):
         })
         self.assertEqual(runtime.calls, ["robot:start", "scanner:start"])
 
+    def test_robot_start_receipt_wait_covers_slow_owner_without_replay(self):
+        # Model the real owner wait boundary without a wall-clock sleep.
+        # The owner may commit even after the caller's wait expires.
+        for duration, expected_status in ((17.475, 200), (61.0, 409)):
+            with self.subTest(duration=duration):
+                runtime = FakePaperRuntime(robot=STOPPED)
+                server = self._serve(runtime)
+                start_waits = []
+
+                def simulated_owner_call(operation, timeout=15.0):
+                    before = runtime.calls.count("robot:start")
+                    result = operation(runtime)
+                    if runtime.calls.count("robot:start") != before:
+                        start_waits.append(timeout)
+                        if duration > timeout:
+                            raise TimeoutError("PAPER runtime operation timed out")
+                    return result
+
+                with mock.patch.object(server.runtime, "call", side_effect=simulated_owner_call):
+                    status, payload = self._post(server, {"intent": "ALL"})
+                self.assertEqual(status, expected_status)
+                self.assertEqual(start_waits, [60.0])
+                self.assertEqual(runtime.calls.count("robot:start"), 1)
+                if expected_status == 200:
+                    self.assertEqual(payload["changed"], ["robot:start", "scanner:start"])
+                    self.assertEqual(payload["final"], {
+                        "robot": "READY", "scanner": "RUNNING", "protection": "HEALTHY",
+                    })
+                else:
+                    self.assertEqual(payload["blocked_by"], ["ROBOT_START_FAILED"])
+                    self.assertEqual(runtime.scanner, "SCANNER_STOPPED")
+                    self.assertEqual(runtime.calls, ["robot:start"])
+
     def test_already_converged_all_is_a_noop(self):
         runtime = FakePaperRuntime(robot=READY, scanner="SCANNER_RUNNING")
         status, payload = self._post(self._serve(runtime), {"intent": "ALL"})
