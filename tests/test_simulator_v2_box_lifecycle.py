@@ -56,6 +56,305 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_historical_xrpusdt_box_pair_frozen_thesis_sensitivity(self):
+        # Archived SIMULATION replay, 2026-09-11 UTC, source
+        # BYBIT_PUBLIC_TRADES_RANGE_a03bff4bb5b8fe1759c1dacbe1d5cde1.
+        # Only the two SHORT geometries are historical; instrument/risk terms
+        # below are explicit hypothetical scenarios, not a replay of fills.
+        from research.simulator_v2.ikigai_observer import IkigaiObservation
+        from research.simulator_v2.ikigai_plan_preview import preview_box_plan
+        from terminal.application.robot_reentry_thesis import verified_same_thesis
+
+        def frozen(b, b_ms, available_ms, profile):
+            a = D("1.314")
+            b = D(b)
+            f = replace(
+                formation(), direction="SHORT",
+                anchor_start_price=float(a), anchor_end_price=float(b),
+                fibonacci_1_0=float(b),
+                fibonacci_1_618=float(b + (b - a) * D(".618")),
+                fibonacci_2_618=float(b + (b - a) * D("1.618")),
+            )
+            a_ms = 1789129800000
+            observed = IkigaiObservation(
+                "historical_thesis_sensitivity", "XRPUSDT", "5m", available_ms,
+                f"5m:SHORT:{a_ms}:{b_ms}", f, a_ms, b_ms,
+            )
+            plan = preview_box_plan(observed, terms=profile).plan
+            return {
+                "pattern": "IKIGAI_BOX",
+                "identity": {"direction": "SHORT"},
+                "plan": {
+                    "direction": plan.direction,
+                    "stop_price": str(plan.stop_price),
+                    "take_price": str(plan.take_price),
+                    "full_position": {"average_entry": str(plan.full_position.average_entry)},
+                },
+            }
+
+        def same(previous, current):
+            # Synthetic candidate identity; no claim of historical snapshot hash.
+            return verified_same_thesis(
+                previous_candidate_id="historical_pair_fixture",
+                previous_snapshot_sha256="a" * 64,
+                previous_snapshot=previous, new_snapshot=current,
+                direction="SHORT",
+            )
+
+        checked = 0
+        for tick in (D(".00001"), D(".0001"), D(".001")):
+            for fee in (D(".0002"), D(".0004"), D(".0006"), D(".0008"), D(".001")):
+                with self.subTest(tick=tick, fee=fee):
+                    profile = replace(
+                        terms(), tick_size=tick, entry_fee_rate=fee,
+                        exit_fee_rate=fee,
+                    )
+                    previous = frozen("1.3658", 1789130700000, 1789134600000, profile)
+                    current = frozen("1.3707", 1789131000000, 1789135200000, profile)
+                    self.assertTrue(same(previous, current))
+                    checked += 1
+                    if tick == D(".0001") and fee == D(".0006"):
+                        self.assertEqual(D(previous["plan"]["stop_price"]), D("1.4052"))
+                        self.assertEqual(D(current["plan"]["full_position"]["average_entry"]), D("1.4024"))
+                        self.assertEqual(D(current["plan"]["take_price"]), D("1.3743"))
+                    # A different valid price corridor cannot inherit this STOP.
+                    disjoint = {
+                        **current,
+                        "plan": {
+                            **current["plan"], "take_price": "2",
+                            "stop_price": "2.2",
+                            "full_position": {"average_entry": "2.1"},
+                        },
+                    }
+                    self.assertFalse(same(previous, disjoint))
+        self.assertEqual(checked, 15)
+
+    def test_historical_m1_thesis_filter_paired_research(self):
+        """Geometric filter only, not canonical full Admission or risk budgets."""
+        import json
+        from research.simulator_v2.ikigai_plan_preview import preview_box_plan
+        from research.simulator_v2.report import run_verified_chunks
+        from terminal.application.robot_reentry_thesis import verified_same_thesis
+
+        series = json.loads(
+            (Path(__file__).parent / "fixtures" / "box_reentry_m1_20261211.json").read_text(
+                encoding="utf-8"
+            )
+        )["series"]
+        xrp = json.loads(
+            (Path(__file__).parent / "fixtures" / "box_reentry_xrp_m1_20260910_11.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(xrp["source_id"], "BYBIT_PUBLIC_TRADES_RANGE_a03bff4bb5b8fe1759c1dacbe1d5cde1")
+        self.assertEqual([len(rows) for rows in xrp["chunks"]], [1440, 1440])
+        datasets = [
+            (symbol, [rows], "owner_BOX_20261211_M1_" + symbol,
+             int(rows[0][0]), None)
+            for symbol, rows in series.items()
+        ]
+        datasets.append(("XRPUSDT", xrp["chunks"], xrp["source_id"],
+                         1789084800000, (
+                             "bd93691025f84c8c0c9073c6d93c60c38211024653acf8c920477b63a83a9d48",
+                             "b7471acc703bc410161eadc1eaa3c8d3866b605ec634485599614cc17446a5e0",
+                         )))
+        for symbol, daily_rows, source_id, start_ms, expected_hashes in datasets:
+            chunks = []
+            for rows in daily_rows:
+                candles = tuple(Candle(
+                    start_ms=int(row[0]), interval_ms=60_000,
+                    open=D(row[1]), high=D(row[2]), low=D(row[3]),
+                    close=D(row[4]), volume=D(row[5]),
+                ) for row in rows)
+                chunk = HistoryChunk(
+                    symbol=symbol, start_ms=candles[0].start_ms,
+                    end_ms=candles[-1].end_ms, source_id=source_id,
+                    candles=candles, sha256=_checksum(_rows(candles)),
+                )
+                chunks.append(chunk)
+            hashes = tuple(chunk.sha256 for chunk in chunks)
+            if expected_hashes is not None:
+                self.assertEqual(hashes, expected_hashes)
+                self.assertEqual(tuple(p["m1_sha256"] for p in xrp["archive_proofs"]), hashes)
+            else:
+                self.assertEqual(sum(len(chunk.candles) for chunk in chunks), 600)
+            # Explicit research assumptions; the earlier XRP report did not
+            # serialize its original risk profile. No claim of exact PnL reproduction.
+            tick = D(".00001") if symbol == "AZTECUSDT" else D(".0001")
+            qty = {"ARXUSDT": D("1000"), "AZTECUSDT": D("16000"), "XRPUSDT": D("160")}[symbol]
+            profile = replace(
+                terms(), tick_size=tick, working_quantity=qty,
+                maximum_notional_usdt=D("250"), maximum_loss_usdt=D("10"),
+                entry_fee_rate=D(".0006") if symbol == "XRPUSDT" else D(".0002"),
+            )
+
+            def run(filtered):
+                session = VirtualReplaySession(
+                    simulation_run_id=symbol.lower() + ("_filtered" if filtered else "_baseline"),
+                    symbol=symbol, initial_balance=D("1000"),
+                    maker_fee_rate=D(".0002"), taker_fee_rate=D(".0006"),
+                    ikigai_scanner_config=IkigaiScannerConfig(
+                        window_bars=300, timeframes=("5m",) if symbol == "XRPUSDT" else ("1m", "5m"),
+                    ),
+                )
+                latest_stop = {}
+                closed = set()
+                counts = dict(observed=0, busy=0, invalid_plan=0, admitted=0,
+                              post_stop=0, incompatible=0, rejected=0, stop=0, take=0,
+                              unclassified_close=0)
+                incompatible = []
+                close_evidence = []
+                post_stop_evidence = []
+                admission_evidence = []
+                starts = []
+                with ConnectedSimulationRobot(session, tick_size=tick, terms=profile) as robot:
+                    def on_close(active, bar):
+                        # XRP first day is strictly scanner warmup.
+                        if bar.start_ms < start_ms:
+                            return
+                        robot.after_committed_minute()
+                        source = robot.current_candidate_id
+                        if source and source not in closed and robot.can_admit:
+                            records = robot._store.load_robot_candidates_for_box_source(
+                                robot.account_id, source,
+                            )
+                            by_id = {record.candidate_id: record for record in records}
+                            trades = [
+                                trade for trade in robot._store.load_robot_trades_with_events_since(
+                                    robot.account_id, 0,
+                                ) if trade.candidate_id in by_id
+                            ]
+                            self.assertLessEqual(len(trades), 1)
+                            owners = robot.order_ownership(include_virtual_stop=True)
+                            receipts = [
+                                event for event in active.exchange.events
+                                if owners.get(event.order_id, (None, None))[0] == source
+                                and event.kind in {"FILLED", "STOP_FILLED"}
+                            ]
+                            trade = trades[0] if trades else None
+                            # Flat before first fill is not a closed campaign.
+                            if trade is not None or receipts:
+                                close_evidence.append({
+                                    "source": source,
+                                    "candidate_statuses": [(rec.candidate_id, rec.status) for rec in records],
+                                    "trade_id": trade.trade_id if trade else None,
+                                    "trade_exit_reason": trade.exit_reason if trade else None,
+                                    "trade_exit_ms": trade.exit_time_ms if trade else None,
+                                    "receipts": [(event.order_id, event.kind, owners[event.order_id][1],
+                                                  event.virtual_time_ms) for event in receipts],
+                                })
+                                if trade is not None:
+                                    self.assertIsNotNone(trade.exit_time_ms)
+                                    record = by_id[trade.candidate_id]
+                                    if trade.exit_reason == "STOP":
+                                        latest_stop[trade.direction] = (record, trade.exit_time_ms)
+                                        counts["stop"] += 1
+                                    elif trade.exit_reason == "TAKE":
+                                        latest_stop.pop(trade.direction, None)
+                                        counts["take"] += 1
+                                    else:
+                                        counts["unclassified_close"] += 1
+                                elif receipts:
+                                    # Missing native terminal identity cannot
+                                    # be treated as a proven STOP/TAKE.
+                                    counts["unclassified_close"] += 1
+                                closed.add(source)
+                        for obs in active.ikigai_scanner.observations:
+                            if obs.available_at_ms != bar.end_ms:
+                                continue
+                            counts["observed"] += 1
+                            if not robot.can_admit:
+                                counts["busy"] += 1
+                                continue
+                            try:
+                                plan = preview_box_plan(obs, terms=profile).plan
+                            except ValueError:
+                                counts["invalid_plan"] += 1
+                                continue
+                            prior = latest_stop.get(plan.direction)
+                            if prior is not None:
+                                record, stop_at = prior
+                                counts["post_stop"] += 1
+                                # Compare only the canonical frozen corridor;
+                                # this is not a full campaign Admission emulation.
+                                current = {
+                                    "pattern": "IKIGAI_BOX",
+                                    "identity": {"direction": plan.direction},
+                                    "plan": {
+                                        "direction": plan.direction,
+                                        "stop_price": str(plan.stop_price),
+                                        "take_price": str(plan.take_price),
+                                        "full_position": {"average_entry": str(plan.full_position.average_entry)},
+                                    },
+                                }
+                                compatible = (obs.available_at_ms > stop_at and verified_same_thesis(
+                                    previous_candidate_id=record.candidate_id,
+                                    previous_snapshot_sha256=record.snapshot_sha256,
+                                    previous_snapshot=record.signal_snapshot,
+                                    new_snapshot=current, direction=plan.direction,
+                                ))
+                                post_stop_evidence.append({
+                                    "formation_id": obs.formation_id,
+                                    "observed_at_ms": obs.available_at_ms,
+                                    "prior_candidate_id": record.candidate_id,
+                                    "prior_stop_at_ms": stop_at,
+                                    "compatible": compatible,
+                                })
+                                if not compatible:
+                                    counts["incompatible"] += 1
+                                    incompatible.append(obs.formation_id)
+                                    if filtered:
+                                        counts["rejected"] += 1
+                                        continue
+                            before = active.account.snapshot(as_of_ms=bar.end_ms, mark_price=bar.close)
+                            robot.admit(obs)
+                            starts.append((robot.current_candidate_id, before))
+                            admission_evidence.append({
+                                "source": robot.current_candidate_id,
+                                "formation_id": obs.formation_id,
+                                "available_at_ms": obs.available_at_ms,
+                                "direction": plan.direction,
+                            })
+                            counts["admitted"] += 1
+
+                    report = run_verified_chunks(session, chunks, on_committed_m1=on_close)
+                    final = session.account.snapshot(as_of_ms=chunks[-1].end_ms,
+                                                     mark_price=chunks[-1].candles[-1].close)
+                    economics = _campaign_reports(starts, final)
+                    self.assertEqual(
+                        {row["source_candidate_id"] for row in economics
+                         if row["position_status"] == "FLAT" and row["virtual_fills"]},
+                        {row["source"] for row in close_evidence},
+                        "executed flat campaigns must have terminal evidence",
+                    )
+                    self.assertEqual(sum(D(row["total_net_pnl"]) for row in economics), final.total_net_pnl)
+                    self.assertEqual(sum(D(row["fees"]) for row in economics), final.fees)
+                    self.assertEqual(counts["observed"], counts["busy"] + counts["invalid_plan"]
+                                     + counts["rejected"] + counts["admitted"])
+                    return dict(counts, pnl=str(final.total_net_pnl), fees=str(final.fees),
+                                drawdown_pct=str(report.max_drawdown_percent),
+                                fills=final.applied_fills, position=str(final.position_quantity),
+                                incompatible_ids=incompatible, campaigns=list(economics),
+                                close_evidence=close_evidence,
+                                post_stop_evidence=post_stop_evidence,
+                                admission_evidence=admission_evidence,
+                                chunk_sha256=hashes)
+
+            baseline, filtered = run(False), run(True)
+            self.assertEqual(baseline["observed"], filtered["observed"])
+            self.assertEqual(baseline["chunk_sha256"], filtered["chunk_sha256"])
+            self.assertEqual(baseline["rejected"], 0)
+            self.assertEqual(filtered["rejected"], filtered["incompatible"])
+            print("BOX_REENTRY_AB " + json.dumps({
+                "symbol": symbol, "minutes": sum(len(chunk.candles) for chunk in chunks),
+                "warmup_minutes": (start_ms - chunks[0].start_ms) // 60_000,
+                "baseline": baseline, "filtered": filtered,
+                "terms": {"tick": str(tick), "quantity": str(qty),
+                    "entry_fee": str(profile.entry_fee_rate), "exit_fee": ".0006",
+                    "maker_fee": ".0002", "taker_fee": ".0006", "loss_ceiling": "10"},
+                "delta_pnl": str(D(filtered["pnl"]) - D(baseline["pnl"])),
+            }, sort_keys=True), flush=True)
+
     def test_campaign_accounting_uses_native_account_deltas(self):
         account = VirtualAccount(
             simulation_run_id="box_accounting", symbol="BTCUSDT",
