@@ -2652,7 +2652,7 @@ def _start_active_stopped_paper(
     backend identity. Ambiguous effects are never replayed.
     """
     from tools.runtime_intent import (
-        expected_database_identity, http_get, http_post_json,
+        INTENT_TIMEOUT_S, expected_database_identity, http_get, http_post_json,
     )
     from tools.stop_robot_runtime import _database_path
     from tools.vps_paper_auto_start import (
@@ -2769,7 +2769,10 @@ def _start_active_stopped_paper(
         def post_intent(intent: str) -> dict | None:
             reply = http_post_json(
                 "http://127.0.0.1:8765/api/runtime/intent",
-                {"intent": intent}, 30,
+                # ROBOT may legitimately exceed the generic owner wait.
+                # Use the canonical intent transport budget for this one
+                # fenced call; the SCANNER timeout and all gates stay intact.
+                {"intent": intent}, INTENT_TIMEOUT_S if intent == "ROBOT" else 30,
             )
             body = reply.json()
             return body if (reply.status == 200

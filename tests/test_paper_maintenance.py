@@ -5382,6 +5382,59 @@ def test_legacy_unsealed_paused_successor_only_retires_prior_after_editor_ready(
     )
 
 
+@pytest.mark.parametrize("duration, expected_status", ((17.475, 200), (61.0, 409)))
+def test_robot_start_receipt_wait_covers_slow_owner_without_replay(
+    monkeypatch, duration, expected_status,
+):
+    """Exercise the actual HTTP handler in the mandatory maintenance suite."""
+    import threading
+    from terminal.runtime.paper_http_server import PaperHttpHandler
+    from tests.test_runtime_intent_backend import FakePaperRuntime, FakeProtection, STOPPED
+
+    runtime = FakePaperRuntime(robot=STOPPED)
+    start_waits = []
+
+    def simulated_owner_call(operation, timeout=15.0):
+        before = runtime.calls.count("robot:start")
+        result = operation(runtime)
+        if runtime.calls.count("robot:start") != before:
+            start_waits.append(timeout)
+            # Model a committed operation whose owner wait expires.
+            if duration > timeout:
+                raise TimeoutError("PAPER runtime operation timed out")
+        return result
+
+    monkeypatch.setattr(
+        "terminal.runtime.paper_http_server._scanner_acceptance_ready", lambda: True,
+    )
+    handler = PaperHttpHandler.__new__(PaperHttpHandler)
+    handler.path = "/api/runtime/intent"
+    handler.server = SimpleNamespace(
+        runtime=SimpleNamespace(call=simulated_owner_call),
+        robot_protection_coverage=FakeProtection(),
+        runtime_intent_lock=threading.Lock(),
+        operator_token="",
+    )
+    handler._payload = lambda fields: {"intent": "ALL"}
+    replies = []
+    handler._json_response = lambda status, body: replies.append((status, body))
+    handler.do_POST()
+    assert len(replies) == 1
+    status, payload = replies[0]
+    assert status == expected_status
+    assert start_waits == [60.0]
+    assert runtime.calls.count("robot:start") == 1
+    if expected_status == 200:
+        assert payload["changed"] == ["robot:start", "scanner:start"]
+        assert payload["final"] == {
+            "robot": "READY", "scanner": "RUNNING", "protection": "HEALTHY",
+        }
+    else:
+        assert payload["blocked_by"] == ["ROBOT_START_FAILED"]
+        assert runtime.scanner == "SCANNER_STOPPED"
+        assert runtime.calls == ["robot:start"]
+
+
 @pytest.mark.parametrize("transport", ("ready", "degraded", "unsealed"))
 @pytest.mark.parametrize("robot_reply", (
     "ok", "lost_committed", "lost_stopped", "lost_protection",
@@ -5475,6 +5528,7 @@ def test_active_stopped_paper_monolith_runs_one_guarded_intent_sequence(
     def post(url, payload, _timeout):
         assert url.endswith("/api/runtime/intent")
         name = payload["intent"]
+        assert _timeout == (intent.INTENT_TIMEOUT_S if name == "ROBOT" else 30)
         steps.append(name)
         if name == "SCANNER":
             scanner[0] = "SCANNER_RUNNING"
