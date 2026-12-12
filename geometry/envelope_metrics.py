@@ -758,15 +758,15 @@ def evaluate_candle_containment(
                     lower_pct = (lower - l) / np.abs(lower) * 100.0
                     below_pct = (lower - h) / np.abs(lower) * 100.0
                     above_pct = (l - u) / np.abs(u) * 100.0
-                evaluated_indices = list(range(start, end + 1))
-                um, lm = upper_pct > tolerance_percent, lower_pct > tolerance_percent
-                upper_outside_indices = (np.flatnonzero(um) + start).tolist()
-                lower_outside_indices = (np.flatnonzero(lm) + start).tolist()
-                upper_outside_values = upper_pct[um].tolist()
-                lower_outside_values = lower_pct[lm].tolist()
-                fully_below_lower_indices = (np.flatnonzero(below_pct > tolerance_percent) + start).tolist()
-                fully_above_upper_indices = (np.flatnonzero(above_pct > tolerance_percent) + start).tolist()
-                batched = True
+                    evaluated_indices = list(range(start, end + 1))
+                    um, lm = upper_pct > tolerance_percent, lower_pct > tolerance_percent
+                    upper_outside_indices = (np.flatnonzero(um) + start).tolist()
+                    lower_outside_indices = (np.flatnonzero(lm) + start).tolist()
+                    upper_outside_values = upper_pct[um].tolist()
+                    lower_outside_values = lower_pct[lm].tolist()
+                    fully_below_lower_indices = (np.flatnonzero(below_pct > tolerance_percent) + start).tolist()
+                    fully_above_upper_indices = (np.flatnonzero(above_pct > tolerance_percent) + start).tolist()
+                    batched = True
 
     if not batched:
         for index in range(
