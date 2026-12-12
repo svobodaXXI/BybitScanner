@@ -1191,6 +1191,7 @@ def deploy_staged_editor_only(
     require_paper_preset: bool = False,
     auto_prepare_paused: bool = False,
     allow_degraded_telegram: bool = False,
+    sealed_backend_editor_only: bool = False,
 ) -> str:
     """Single bounded intent: preflight -> canonical STOP -> Gitless switch -> Editor.
 
@@ -1230,6 +1231,14 @@ def deploy_staged_editor_only(
     installed_units = unit_dir or UNIT_DIR
     journal_root = transactions or TRANSACTIONS
     journal = journal_root / target
+
+    if sealed_backend_editor_only and (
+        auto_prepare_paused or require_paper_preset or allow_degraded_telegram
+        or confirmed_stop_only or dual_orphan_handoff
+        or proven_one_flat_orphan_handoff or take_closed_approved_handoff
+        or stop is not None or resume is not None or installer is not None
+    ):
+        return "BLOCKED: sealed_backend_editor_only_conflicting_intent; no STOP"
 
     # The degraded path is deliberately unavailable to exceptional handoffs
     # or generic legacy invocations of the Editor-only installer.
@@ -1330,6 +1339,11 @@ def deploy_staged_editor_only(
             if not journal.is_dir() or journal.is_symlink():
                 return "BLOCKED: installed_release_unproven_without_transaction"
             current = None
+        if sealed_backend_editor_only:
+            from tools.paper_sealed_backend_recovery import OLD, PRIOR
+            if (current != OLD or target in (OLD, PRIOR)
+                    or journal.exists() or journal.is_symlink()):
+                return "BLOCKED: sealed_backend_editor_only_identity; no STOP"
         if confirmed_stop_only:
             # Owner authorized continuation of a durable, exact prior STOP, not a
             # second STOP or a new attempt. Refuse any different transaction shape.
@@ -1419,6 +1433,11 @@ def deploy_staged_editor_only(
                     root=root, uid=trusted_uid,
                 )
             ] if journal_root.is_dir() else []
+            if sealed_backend_editor_only and (
+                len(pending) != 1
+                or pending[0].name != ".stop-invoked-" + PRIOR
+            ):
+                return "BLOCKED: sealed_backend_editor_only_prior_STOP_missing_or_ambiguous; no STOP"
             if pending:
                 from tools import paper_late_telegram_stop_recovery as late_stop
                 from tools import paper_sealed_backend_recovery as sealed_stop
@@ -1430,9 +1449,10 @@ def deploy_staged_editor_only(
                         and pending[0].name == ".stop-invoked-" + incident.PRIOR
                         and current == incident.OLD
                         and target not in (incident.PRIOR, incident.OLD)
-                        and auto_prepare_paused and require_paper_preset
-                        and allow_degraded_telegram and not confirmed_stop_only
-                        and stop is None):
+                        and ((auto_prepare_paused and require_paper_preset
+                              and allow_degraded_telegram)
+                             or (sealed_backend_editor_only and incident is sealed_stop))
+                        and not confirmed_stop_only and stop is None):
                     # Only an exact incident-scoped continuation. Original
                     # intent stays intact; no second STOP or invented STOP success.
                     (preflight or inspect_staged_release)(
@@ -3995,7 +4015,8 @@ def _stop_exact_installed_paper_once(
 
 
 
-def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
+def main(argv=None, *, _owner_update_and_start: bool = False,
+         _sealed_backend_editor_only: bool = False) -> int:
     parser = _MaintenanceParser(description="Fail-closed one-action PAPER maintenance")
     parser.add_argument("sha")
     parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal"),
@@ -4187,6 +4208,24 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
                             if bundle is not None else []
                         ),
                     ])
+                sealed_editor = False
+                if args.action == "update" and args.expected_installed_sha is not None:
+                    from tools.paper_sealed_backend_recovery import OLD
+                    if args.expected_installed_sha == OLD:
+                        # The pinned staged update is an exact continuation,
+                        # never a fallback to ordinary STOP or PAPER_AUTO.
+                        stage = Path("/var/lib") / ("bybitscanner-stage-git-" + args.sha)
+                        project_modules = tuple(
+                            (name, mod) for name, mod in sys.modules.items()
+                            if name in ("tools", "terminal")
+                            or name.startswith(("tools.", "terminal."))
+                        )
+                        if not _verified_staged_module_bootstrap(
+                            args.sha, stage, (("__main__", sys.modules[__name__]),) + project_modules,
+                        ):
+                            print("BLOCKED: sealed_backend_editor_stage_unproven; no STOP")
+                            return 2
+                        sealed_editor = True
                 owner_flags = (
                     ["--update-editor-only-from-stable"] if args.action.startswith("update")
                     else ["--resume-installed-editor-only"]
@@ -4194,7 +4233,8 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
                 if args.action in ("start", "update-and-start"):
                     owner_flags.append("--start-paper-after-editor")
                 return main([args.sha, "--env-file", str(args.env_file), *owner_flags],
-                            _owner_update_and_start=args.action == "update-and-start")
+                            _owner_update_and_start=args.action == "update-and-start",
+                            **({"_sealed_backend_editor_only": True} if sealed_editor else {}))
         except (OSError, ValueError, BlockingIOError) as exc:
             print("BLOCKED: owner_action_global_lock_unproven; no mutation")
             return 2
@@ -4214,6 +4254,9 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
         except (OSError, ValueError) as exc:
             print("BLOCKED: approved_editor_staging_unproven:"
                   + str(exc).replace(chr(10), " ")[:160] + "; no STOP attempted")
+            return 2
+        if _sealed_backend_editor_only and stage is None:
+            print("BLOCKED: sealed_backend_editor_stage_missing; no STOP")
             return 2
         # UI binaries are ignored by Git. Seal them before STOP if Editor
         # sources changed; a backend-only READY cannot prove the web UI.
@@ -4296,7 +4339,8 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
         return main([args.sha, "--env-file", str(args.env_file),
                      *mode, *frontend_flags,
                      *(["--start-paper-after-editor"] if args.start_paper_after_editor else [])],
-                    _owner_update_and_start=_owner_update_and_start)
+                    _owner_update_and_start=_owner_update_and_start,
+                    **({"_sealed_backend_editor_only": True} if _sealed_backend_editor_only else {}))
     if args.continue_confirmed_stop_only and (
         not args.staged_gitless_editor_only or args.resume_installed_editor_only
         or args.start_paper_after_editor or args.publish_frontend_only
@@ -4510,6 +4554,7 @@ def main(argv=None, *, _owner_update_and_start: bool = False) -> int:
             confirmed_stop_only=args.continue_confirmed_stop_only,
             require_paper_preset=args.start_paper_after_editor,
             auto_prepare_paused=_owner_update_and_start,
+            **({"sealed_backend_editor_only": True} if _sealed_backend_editor_only else {}),
             **({"allow_degraded_telegram": True} if _owner_update_and_start else {}),
         )
     elif args.resume_installed_editor_only:

@@ -6455,9 +6455,13 @@ def test_sealed_backend_continuation_requires_exact_seal_journal(monkeypatch, tm
         s._prove_seal(invocation, "boot", 1797093000)
 
 
-@pytest.mark.parametrize("defect", (None, "no_late_exit", "wrong_epoch"))
+@pytest.mark.parametrize("defect, editor_only", (
+    (None, False), ("no_late_exit", False), ("wrong_epoch", False),
+    (None, True), ("no_late_exit", True), ("wrong_epoch", True),
+    ("missing_marker", True), ("ambiguous_marker", True),
+))
 def test_exact_sealed_backend_exit_continues_without_replaying_stop(
-    monkeypatch, tmp_path, defect,
+    monkeypatch, tmp_path, defect, editor_only,
 ):
     import json
     from tools import paper_maintenance as m, vps_release_identity as release
@@ -6471,6 +6475,12 @@ def test_exact_sealed_backend_exit_continues_without_replaying_stop(
     marker = transactions / (".stop-invoked-" + late.PRIOR)
     marker.write_bytes(late.MARKER)
     marker.chmod(0o600)
+    if defect == "missing_marker":
+        marker.unlink()
+    if defect == "ambiguous_marker":
+        extra = transactions / (".stop-invoked-" + "b" * 40)
+        extra.write_bytes(late.MARKER)
+        extra.chmod(0o600)
     target = "a" * 40
     uid = os.geteuid()
     installed = [late.OLD]
@@ -6508,25 +6518,76 @@ def test_exact_sealed_backend_exit_continues_without_replaying_stop(
         installed[0] = target
         return "INSTALLED_STOPPED: exact"
     def resume(sha, **kw):
-        assert sha == target and kw["allow_degraded_telegram"] is True
+        assert sha == target
+        assert kw.get("allow_degraded_telegram", False) is not editor_only
         steps.append("RESUME")
-        return m._CORE_FROZEN
+        return "READY: exact EDITOR_ONLY" if editor_only else m._CORE_FROZEN
     monkeypatch.setattr(activation, "activate_staged_release", install)
     monkeypatch.setattr(m, "resume_installed_release", resume)
     result = m.deploy_staged_editor_only(
         target, stage=stage, root=root, transactions=transactions, trusted_uid=uid,
-        preflight=lambda *_a, **_kw: None, require_paper_preset=True,
-        auto_prepare_paused=True, allow_degraded_telegram=True,
+        preflight=lambda *_a, **_kw: None, require_paper_preset=not editor_only,
+        auto_prepare_paused=not editor_only, allow_degraded_telegram=not editor_only,
+        sealed_backend_editor_only=editor_only,
     )
-    assert marker.read_bytes() == late.MARKER
+    if defect == "missing_marker":
+        assert not marker.exists()
+    else:
+        assert marker.read_bytes() == late.MARKER
     assert not (transactions / (".stop-confirmed-" + late.PRIOR)).exists()
     assert not (transactions / (".stop-confirmed-" + target)).exists()
     if defect:
-        assert result.startswith("BLOCKED: sealed_backend_stop_recovery_unproven")
+        expected = ("BLOCKED: sealed_backend_editor_only_prior_STOP_missing_or_ambiguous"
+                    if defect in ("missing_marker", "ambiguous_marker")
+                    else "BLOCKED: sealed_backend_stop_recovery_unproven")
+        assert result.startswith(expected)
         assert not steps and not late._path(transactions, "proven").exists()
     else:
-        assert result == m._CORE_FROZEN and steps == ["INSTALL", "RESUME"]
+        expected = "READY: exact EDITOR_ONLY" if editor_only else m._CORE_FROZEN
+        assert result == expected and steps == ["INSTALL", "RESUME"]
         assert late.completed(transactions, late.PRIOR, uid=uid)
         assert not late.successor_entitled(transactions, "c" * 40, late.OLD, uid=uid)
         assert m._record_one_shot_stop_intent(transactions, "c" * 40, uid=uid, root=root)
 
+
+
+@pytest.mark.parametrize("verified_stage", (True, False))
+def test_pinned_sealed_backend_owner_update_never_starts_paper(
+    monkeypatch, tmp_path, verified_stage,
+):
+    from contextlib import nullcontext
+    from tools import paper_maintenance as m, vps_release_identity as release
+    from tools import paper_sealed_backend_recovery as late
+
+    target = "a" * 40
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setattr(m, "REPO", tmp_path)
+    monkeypatch.setattr(m, "_owner_action_lifecycle_guard", lambda: nullcontext())
+    monkeypatch.setattr(release, "verify_release", lambda *_a, **_kw: late.OLD)
+    monkeypatch.setattr(m, "_verified_staged_module_bootstrap",
+                        lambda *_a, **_kw: verified_stage)
+    steps = []
+    def prepare(sha):
+        assert sha == target
+        steps.append("STAGE")
+        return stage
+    monkeypatch.setattr(m, "_prepare_approved_editor_stage", prepare)
+    monkeypatch.setattr(m, "_prepare_editor_frontend_bundle", lambda *_a, **_kw: None)
+    def deploy(sha, **kw):
+        assert sha == target and kw["stage"] == stage
+        assert kw["sealed_backend_editor_only"] is True
+        assert kw["require_paper_preset"] is False
+        assert kw["auto_prepare_paused"] is False
+        assert not kw.get("allow_degraded_telegram", False)
+        steps.append("EDITOR_ONLY")
+        return "READY: exact EDITOR_ONLY"
+    monkeypatch.setattr(m, "deploy_staged_editor_only", deploy)
+    def forbidden(*_a, **_kw):
+        pytest.fail("unapproved runtime or generic maintenance action")
+    monkeypatch.setattr(m, "start_installed_paper_from_editor", forbidden)
+    monkeypatch.setattr(m, "run_maintenance", forbidden)
+    rc = m.main([target, "--action", "update",
+                 "--expected-installed-sha", late.OLD])
+    assert rc == (0 if verified_stage else 2)
+    assert steps == (["STAGE", "EDITOR_ONLY"] if verified_stage else [])
