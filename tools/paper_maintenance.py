@@ -3615,11 +3615,20 @@ def _verified_staged_module_bootstrap(
         for name, module in modules:
             path = getattr(module, "__file__", None)
             if path is None:
-                # Namespace packages must also be confined to this checkout.
-                if (name not in ("tools", "terminal")
+                # PEP 420 permits nested namespaces (e.g. terminal.runtime).
+                # Require a single exact stage directory backed by tracked
+                # descendants; an empty/untracked or mixed namespace is not proof.
+                parts = name.split(".")
+                if (parts[0] not in ("tools", "terminal")
+                        or not all(part.isidentifier() for part in parts)):
+                    return False
+                namespace = stage.joinpath(*parts)
+                prefix = "/".join(parts) + "/"
+                if (not namespace.is_dir() or namespace.resolve() != namespace
                         or tuple(Path(p).resolve() for p in
-                                 getattr(module, "__path__", ()))
-                            != (stage / name,)):
+                                 getattr(module, "__path__", ())) != (namespace,)
+                        or prefix + "__init__.py" in tracked
+                        or not any(blob.startswith(prefix) for blob in tracked)):
                     return False
                 continue
             origin = Path(path).resolve()
