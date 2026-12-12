@@ -1044,7 +1044,7 @@ class GeometryPerformanceProfileTest(unittest.TestCase):
 
         def baseline(line, candles, side, end_index, current_index):
             """Measure only the strict side from its own anchor through formation END.
-        
+
             No price tolerance: allow only floating-point arithmetic roundoff.
             None means evidence unavailable; never represents a measured clean line.
             Breakout candles after END cannot change a frozen formation.
