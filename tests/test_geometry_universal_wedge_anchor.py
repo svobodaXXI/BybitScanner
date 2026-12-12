@@ -1030,5 +1030,53 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
                     default=str,sort_keys=True))
 
 
+class GeometryPerformanceProfileTest(unittest.TestCase):
+    """Temporary offline baseline for P0 scan latency; no runtime or policy."""
+
+    def test_profile_closed_geometry_on_existing_archives(self):
+        import cProfile
+        import io
+        import pstats
+        import time
+
+        cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
+        bonk = json.loads(BONK_FIXTURE.read_text(encoding="utf-8"))
+        frames = [("BONK", pd.DataFrame(bonk["candles"], columns=bonk["columns"]))]
+        for name in ("PONS", "AZTEC", "HIMS"):
+            frames.append((name, pd.DataFrame(
+                cases[name]["candles"],
+                columns=["time", "open", "high", "low", "close", "volume"],
+            )))
+        profile = cProfile.Profile()
+        for name, frame in frames:
+            highs, lows = find_pivots(frame.copy())
+            self.assertGreaterEqual(len(highs), 4, name)
+            self.assertGreaterEqual(len(lows), 4, name)
+            t0 = time.perf_counter()
+            result = analyze_geometry(highs, lows, len(frame) - 1, frame,
+                                      _freshness_predicate)
+            elapsed = time.perf_counter() - t0
+            profiled = profile.runcall(analyze_geometry, highs, lows,
+                                       len(frame) - 1, frame, _freshness_predicate)
+            identity = lambda g: None if g is None else (
+                g.upper_line, g.lower_line, g.end_index, g.pair_metrics,
+                g.validation)
+            self.assertEqual(identity(result), identity(profiled), name)
+            print("GEOMETRY_BASELINE", name, "bars", len(frame),
+                  "pivots", len(highs), len(lows), "seconds", round(elapsed, 6),
+                  "family", None if result is None else
+                  result.pair_metrics.get("anchor_sequence", {}).get("family"),
+                  flush=True)
+        for order in ("cumulative", "tottime"):
+            out = io.StringIO()
+            stats = pstats.Stats(profile, stream=out).strip_dirs().sort_stats(order)
+            stats.print_stats(35)
+            print("GEOMETRY_PROFILE", order, "\n", out.getvalue(), flush=True)
+            out = io.StringIO()
+            stats.stream = out
+            stats.print_stats("geometry|evaluation.py|pair_metrics.py|envelope_metrics.py|touches.py|engine.py|triangle_boundaries.py|wedge_boundaries.py", 50)
+            print("GEOMETRY_PROFILE_PROJECT", order, "\n", out.getvalue(), flush=True)
+
+
 if __name__ == "__main__":
     unittest.main()
