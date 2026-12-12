@@ -1030,125 +1030,36 @@ class OpOwnerGeometryEvidenceTest(unittest.TestCase):
                     default=str,sort_keys=True))
 
 
-class GeometryPerformanceProfileTest(unittest.TestCase):
-    """Temporary same-run before/after proof on frozen archived windows."""
-
-    def test_profile_closed_geometry_on_existing_archives(self):
+class StrictWickRoundoffTest(unittest.TestCase):
+    def test_strict_wick_roundoff_boundary_and_closed_end(self):
         import math
-        import time
-        from contextlib import ExitStack
-        from unittest.mock import patch
-        from geometry import engine, evaluation, envelope_metrics, pair_metrics, wedge_boundaries
-        from geometry.envelope_metrics import line_value
-        from statistics import median
+        from geometry.envelope_metrics import evaluate_strict_wedge_wicks
 
-        def baseline(line, candles, side, end_index, current_index):
-            """Measure only the strict side from its own anchor through formation END.
-
-            No price tolerance: allow only floating-point arithmetic roundoff.
-            None means evidence unavailable; never represents a measured clean line.
-            Breakout candles after END cannot change a frozen formation.
-            """
-            if candles is None:
-                return None
-            start = line.get("anchor_index")
-            if (not isinstance(start, int) or not isinstance(end_index, int)
-                    or start < 0 or end_index < start or end_index >= len(candles)
-                    or (current_index is not None and end_index > current_index)):
-                return None
-            if side not in ("upper", "lower"):
-                return None
-            try:
-                slope = float(line["slope"])
-                intercept = float(line["intercept"])
-                values = candles["high" if side == "upper" else "low"].to_numpy(copy=False)
-                breaches = []
-                for i in range(start, end_index + 1):
-                    actual = float(values[i])
-                    projected = line_value(line, i)
-                    product = slope * i
-                    if not all(math.isfinite(v) for v in (actual, projected, product, intercept)):
-                        return None
-                    if actual <= 0 or projected <= 0:
-                        return None
-                    # Account for the multiply/add and line-coefficient roundoff only.
-                    epsilon = 4 * (math.ulp(product) + math.ulp(intercept)
-                                   + math.ulp(actual) + math.ulp(projected))
-                    delta = actual - projected if side == "upper" else projected - actual
-                    if delta > epsilon:
-                        breaches.append(i)
-                return breaches
-            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, IndexError):
-                return None
-
-        optimized = envelope_metrics.evaluate_strict_wedge_wicks
-        modules = (envelope_metrics, engine, evaluation, pair_metrics, wedge_boundaries)
-        cases = json.loads(FORMATION_FIT_FIXTURE.read_text(encoding="utf-8"))["cases"]
-        bonk = json.loads(BONK_FIXTURE.read_text(encoding="utf-8"))
-        frames = [("BONK", pd.DataFrame(bonk["candles"], columns=bonk["columns"]))]
-        for name in ("PONS", "AZTEC", "HIMS"):
-            frames.append((name, pd.DataFrame(
-                cases[name]["candles"],
-                columns=["time", "open", "high", "low", "close", "volume"],
-            )))
-
-        def execute(frame, fn, trace=None):
-            data = frame.copy()
-            highs, lows = find_pivots(data.copy())
-            def checked(*args, **kwargs):
-                answer = fn(*args, **kwargs)
-                trace.append(answer)
-                return answer
-            with ExitStack() as stack:
-                for module in modules:
-                    stack.enter_context(patch.object(
-                        module, "evaluate_strict_wedge_wicks",
-                        checked if trace is not None else fn))
-                t0 = time.perf_counter()
-                result = analyze_geometry(highs, lows, len(data) - 1, data,
-                                          _freshness_predicate)
-                elapsed = time.perf_counter() - t0
-            return elapsed, json.dumps(None if result is None else result.to_dict(),
-                                       default=str, sort_keys=True)
-
-        for name, frame in frames:
-            before_trace, after_trace = [], []
-            _, expected = execute(frame, baseline, before_trace)
-            _, actual = execute(frame, optimized, after_trace)
-            self.assertEqual(expected, actual, name)
-            self.assertEqual(before_trace, after_trace, name)
-            self.assertTrue(before_trace, name)
-            times = {"before": [], "after": []}
-            for repeat in range(3):
-                order = (("before", baseline), ("after", optimized))
-                if repeat % 2:
-                    order = tuple(reversed(order))
-                for label, fn in order:
-                    elapsed, outcome = execute(frame, fn)
-                    self.assertEqual(expected, outcome, name)
-                    times[label].append(elapsed)
-            print("GEOMETRY_VARIANT", name, "strict_calls", len(before_trace),
-                  "before", times["before"], "after", times["after"],
-                  "median_speedup", median(times["before"])/median(times["after"]),
-                  "complete_model_and_call_trace_equal", True, flush=True)
-
-        # Direct edge controls: both sides, zero / NaN / infinite / negative
-        # inputs, and adjacent representable values around roundoff boundary.
-        line = {"anchor_index": 0, "slope": 0.125, "intercept": 1.0}
-        for side in ("upper", "lower"):
-            for value in (0.0, -1.0, float("nan"), float("inf"),
-                          1.0, math.nextafter(1.0, 0.0),
-                          math.nextafter(1.0, 2.0), 0.99, 1.01):
-                frame = pd.DataFrame({"high": [value, 1.125], "low": [value, 1.125]})
-                for end, current in ((0, 0), (1, 1), (1, 0), (2, 2)):
-                    self.assertEqual(baseline(line, frame, side, end, current),
-                                     optimized(line, frame, side, end, current))
-            for bad in (None, float("nan"), float("inf"), -1.0):
+        line = {"anchor_index": 1, "slope": 0.125, "intercept": 1.0}
+        projected = 1.125
+        unit = math.ulp(projected)
+        # At index 1 the original bound is exactly 12.5 ULP:
+        # 4 * (ulp(.125) + ulp(1) + ulp(actual) + ulp(1.125)).
+        for side, sign in (("upper", 1), ("lower", -1)):
+            for offset, expected in ((12, []), (13, [1])):
+                with self.subTest(side=side, offset=offset):
+                    price = projected + sign * offset * unit
+                    frame = pd.DataFrame({
+                        "high": [1.0, price, 100.0],
+                        "low": [1.0, price, 0.001],
+                    })
+                    self.assertEqual(evaluate_strict_wedge_wicks(
+                        line, frame, side, 1, 2), expected)
+                    self.assertIsNone(evaluate_strict_wedge_wicks(
+                        line, frame, side, 1, 0))
+            for invalid in (0.0, -1.0, float("nan"), float("inf")):
+                frame = pd.DataFrame({"high": [1.0, invalid], "low": [1.0, invalid]})
+                self.assertIsNone(evaluate_strict_wedge_wicks(
+                    line, frame, side, 1, 1))
+            for invalid in (None, float("nan"), float("inf")):
                 for key in ("slope", "intercept"):
-                    ray = {**line, key: bad}
-                    self.assertEqual(baseline(ray, frame, side, 1, 1),
-                                     optimized(ray, frame, side, 1, 1))
-        print("GEOMETRY_EDGE_PARITY", True, flush=True)
+                    self.assertIsNone(evaluate_strict_wedge_wicks(
+                        {**line, key: invalid}, frame, side, 1, 1))
 
 
 if __name__ == "__main__":
