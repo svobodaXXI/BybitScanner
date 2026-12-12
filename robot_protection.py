@@ -1372,13 +1372,15 @@ def box_stop_for_actual_entry(
         raise RobotProtectionError("actual Box entry is not on the loss side of frozen TAKE")
 
     current = frozen_stop if existing_stop is None else _decimal(existing_stop, "existing Box STOP")
+    # A confirmed LIMIT fill may improve to P4 or beyond it. The STOP
+    # must protect both the frozen grid boundary and the actual fill.
     if direction == DIRECTION_LONG:
-        if not current < p4 < entry:
+        if not (current < p4 and current < entry):
             raise RobotProtectionError("LONG Box STOP/P4/entry geometry is invalid")
         if existing_stop is not None and current < frozen_stop:
             raise RobotProtectionError("existing LONG Box STOP widens frozen risk")
     else:
-        if not current > p4 > entry:
+        if not (current > p4 and current > entry):
             raise RobotProtectionError("SHORT Box STOP/P4/entry geometry is invalid")
         if existing_stop is not None and current > frozen_stop:
             raise RobotProtectionError("existing SHORT Box STOP widens frozen risk")
@@ -1403,6 +1405,7 @@ def box_stop_for_actual_entry(
             stop > 0
             and stop % tick == 0
             and sign * (p4 - stop) > 0
+            and sign * (entry - stop) > 0
             and risk(stop) > 0
             and Decimal(2) * risk(stop) <= reward
         )
@@ -1622,6 +1625,7 @@ def build_l_shape_protection_plan(
     *,
     average_entry: Decimal,
     tick_size: Decimal | None = None,
+    existing_stop: Decimal | None = None,
 ) -> ProtectionPlan:
     """Build shared protection requests from immutable L-shape STOP/target terms.
 
@@ -1652,6 +1656,8 @@ def build_l_shape_protection_plan(
     except robot_l_shape.RobotLShapeError as exc:
         raise RobotProtectionError(str(exc)) from exc
     stop = limited_stop(direction, entry_price=entry, preferred_stop=preferred)
+    if existing_stop is not None:
+        stop = tighten_stop(direction, existing_stop=existing_stop, proposed_stop=stop)
     take = terms.target
     if direction == DIRECTION_LONG and not (stop < entry < take):
         raise RobotProtectionError("LONG L-shape protection geometry is invalid")

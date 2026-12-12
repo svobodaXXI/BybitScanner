@@ -198,6 +198,7 @@ class ExecutionEngine:
             execution,
             projection,
             command_id=command.command_id if command is not None else None,
+            enforce_paper_open_cap=True,
         )
 
     def apply_paper_limit_execution(

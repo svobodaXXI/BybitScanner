@@ -570,12 +570,6 @@ def send_signal(
         # Preserve a failed delivery result for the bounded retry path.
         return False
 
-    # Do not emit an orphan text-only Scanner card when its image was
-    # missing at send time. The caller can retain/retry the same signal.
-    all_delivered = send_message_to_recipients(
-        message
-    )
-
     owner_chat_id = get_telegram_owner_chat_id()
     # A transient pandas DataFrame is used only by immutable presentation
     # archive; never persist it in the durable Robot candidate JSON.
@@ -588,6 +582,12 @@ def send_signal(
     )
     robot_candidate_id = handoff.candidate_id
     robot_candidate_failed = handoff.persistence_failed
+
+    # Persist the existing Robot handoff before synchronous Telegram I/O.
+    # The missing-chart guard above still prevents orphan cards/handoffs.
+    all_delivered = send_message_to_recipients(
+        message
+    )
 
     source_token, archived_image = archive_source_chart(
         symbol=symbol, timeframe=timeframe, pattern=result.get("pattern", ""),

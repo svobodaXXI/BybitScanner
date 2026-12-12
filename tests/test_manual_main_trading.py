@@ -155,6 +155,127 @@ def test_main_transport_allows_first_attempt_but_no_retry(tmp_path, operation):
         ledger.close()
 
 
+def test_main_summary_reports_scoped_reconciliation_without_mutation(setup):
+    from terminal.runtime.manual_main_read_server import MainReadHandler, PREFIX
+
+    trader, accounts, api, ledger = setup
+    other = "bybit-other"
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 0}
+    ledger.reserve(ACCOUNT, "pending-test", "fp1", "limit")
+    ledger.reserve(other, "unknown-test", "fp2", "limit")
+    ledger.finish(other, "unknown-test", "UNKNOWN", None)
+    assert ledger.reconciliation_counts(other) == {"pending": 0, "unknown": 1}
+
+    handler = object.__new__(MainReadHandler)
+    handler.path = f"{PREFIX}/accounts/{ACCOUNT}/summary"
+    handler.accounts = accounts
+    handler.trader = trader
+    responses = []
+    handler._json = lambda status, body: responses.append((status, body))
+    handler.do_GET()
+    status, body = responses[-1]
+    assert status == 200
+    assert body["summary"]["action_reconciliation"] == {"pending": 1, "unknown": 0}
+    ledger.finish(ACCOUNT, "pending-test", "UNKNOWN", None)
+    handler.do_GET()
+    assert responses[-1][1]["summary"]["action_reconciliation"] == {"pending": 0, "unknown": 1}
+    with pytest.raises(ManualMainTradeBlocked, match="main_reconciliation_required"):
+        trader.submit("market", MARKET)
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("match", ["exact", "empty", "wrong_link"])
+def test_main_unknown_evidence_is_read_only_and_exact(setup, match):
+    from terminal.runtime.manual_main_read_server import MainReadHandler, PREFIX
+
+    trader, accounts, api, ledger = setup
+    action = MARKET["client_action_id"]
+    ledger.reserve(ACCOUNT, action, "fp", "limit")
+    ledger.finish(ACCOUNT, action, "UNKNOWN", None)
+    ledger.reserve("bybit-other", "other-action", "fp2", "market")
+    reads = []
+
+    def read(**kwargs):
+        reads.append(kwargs)
+        row = {"orderLinkId": action if match == "exact" else "unrelated",
+               "orderId": "exchange-1", "symbol": "BTCUSDT", "orderType": "Limit",
+               "orderStatus": "Filled", "cumExecQty": "0.1"}
+        return {"retCode": 0, "result": {"category": "linear",
+                 "list": [] if match == "empty" else [row]}}
+
+    api.get_open_orders = read
+    api.get_order_history = read
+    handler = object.__new__(MainReadHandler)
+    handler.path = f"{PREFIX}/accounts/{ACCOUNT}/reconciliation-evidence"
+    handler.accounts = accounts
+    handler.trader = trader
+    responses = []
+    handler._json = lambda status, body: responses.append((status, body))
+    handler.do_GET()
+    status, body = responses[-1]
+    assert status == 200
+    evidence = body["evidence"]
+    assert evidence["action_id"] == action
+    assert evidence["operation"] == "limit"
+    assert evidence["state"] == "UNKNOWN"
+    expected = {"exact": "MATCHED", "empty": "NOT_FOUND_INCONCLUSIVE",
+                "wrong_link": "AMBIGUOUS"}[match]
+    assert {row["status"] for row in evidence["sources"].values()} == {expected}
+    assert reads == [{"category": "linear", "settleCoin": "USDT",
+                      "orderLinkId": action, "limit": 50}] * 2
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    with pytest.raises(ManualMainTradeBlocked, match="main_reconciliation_required"):
+        trader.submit("market", {**MARKET, "client_action_id": "test-action-next"})
+    assert api.calls == []
+
+
+def test_pending_and_non_create_operations_do_not_query_by_client_id(setup):
+    trader, _, api, ledger = setup
+    action = MARKET["client_action_id"]
+    ledger.reserve(ACCOUNT, action, "fp", "stop")
+    assert trader.reconciliation_evidence(ACCOUNT)["status"] == "EXACT_ORDER_LINK_UNAVAILABLE"
+    ledger.finish(ACCOUNT, action, "UNKNOWN", None)
+    assert trader.reconciliation_evidence(ACCOUNT)["status"] == "EXACT_ORDER_LINK_UNAVAILABLE"
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("operation", ["market", "limit"])
+def test_http_journal_fence_reports_blocked_new_action_without_dispatch(setup, operation):
+    import io
+    import json
+    from terminal.runtime.manual_main_read_server import MainReadHandler
+
+    trader, _, api, ledger = setup
+    ledger.reserve(ACCOUNT, "previous-action", "fp", "limit")
+    ledger.finish(ACCOUNT, "previous-action", "UNKNOWN", None)
+    request = MARKET if operation == "market" else {**MARKET, "limit_price": "99"}
+    raw = json.dumps(request).encode()
+    handler = object.__new__(MainReadHandler)
+    handler.trader = trader
+    handler.headers = {
+        "Host": "terminal.example", "Origin": "https://terminal.example",
+        "Content-Type": "application/json", "Content-Length": str(len(raw)),
+    }
+    handler.rfile = io.BytesIO(raw)
+    responses = []
+    handler._json = lambda status, body: responses.append((status, body))
+    handler._trade(operation)
+    assert responses == [(409, {
+        "ok": False, "error": "main_reconciliation_required", "status": "blocked",
+        "reason_code": "main_reconciliation_required", "command_id": None,
+        "order_link_id": None, "reconciliation_required": False,
+    })]
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    assert api.calls == []
+
+
+def test_reconciliation_read_failure_is_not_zero(tmp_path):
+    ledger = ManualMainTradeLedger(tmp_path / "actions.sqlite3")
+    ledger.close()
+    assert ledger.reconciliation_counts(ACCOUNT) is None
+
+
 def test_exchange_timeout_is_fenced_without_retry_across_restart(tmp_path):
     path = tmp_path / "actions.sqlite3"
     accounts = FakeAccounts()
@@ -373,3 +494,50 @@ def test_main_worker_restarts_from_the_same_protected_policy_without_orders(tmp_
     path.write_text("invalid policy")
     server.main()
     assert observed[-1] == (False, None)
+
+
+def test_legacy_recovery_preserves_original_identity_and_never_replays(setup):
+    from terminal.application.manual_main_trading import LEGACY_ZERO_ATTEMPT_ACTION
+    import hashlib
+    import json
+
+    trader, _, api, ledger = setup
+    request = {**MARKET, "client_action_id": LEGACY_ZERO_ATTEMPT_ACTION, "limit_price": "99"}
+    fingerprint = hashlib.sha256(json.dumps(
+        {"operation": "limit", "payload": request},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode()).hexdigest()
+    ledger.reserve(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, fingerprint, "limit")
+    ledger.finish(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, "UNKNOWN", None)
+    ledger.reserve("bybit-other", "other-unresolved", "a" * 64, "limit")
+    ledger.finish("bybit-other", "other-unresolved", "UNKNOWN", None)
+    with pytest.raises(ManualMainTradeBlocked, match="identity_changed"):
+        ledger.reconcile_legacy_zero_attempt((ACCOUNT, "b" * 64), "c" * 64)
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 1}
+    ledger.reconcile_legacy_zero_attempt((ACCOUNT, fingerprint), "c" * 64)
+    assert ledger.reconciliation_counts(ACCOUNT) == {"pending": 0, "unknown": 0}
+    assert ledger.reconciliation_counts("bybit-other") == {"pending": 0, "unknown": 1}
+    original = trader.submit("limit", request)
+    assert original["status"] == "rejected"
+    assert original["reason_code"] == "historical_transport_not_dispatched"
+    assert original["order_id"] is None
+    assert api.calls == []
+    with pytest.raises(ManualMainTradeBlocked):
+        ledger.reconcile_legacy_zero_attempt((ACCOUNT, fingerprint), "c" * 64)
+    assert ledger._conn.execute(
+        "SELECT previous_state,resolved_state,fingerprint,proof_sha256 FROM manual_main_legacy_recovery"
+    ).fetchall() == [("UNKNOWN", "NOT_DISPATCHED", fingerprint, "c" * 64)]
+
+
+@pytest.mark.parametrize("operation,state", [("market", "UNKNOWN"), ("limit", "PENDING")])
+def test_legacy_recovery_refuses_wrong_operation_or_state(setup, operation, state):
+    from terminal.application.manual_main_trading import LEGACY_ZERO_ATTEMPT_ACTION
+
+    _, _, api, ledger = setup
+    ledger.reserve(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, "a" * 64, operation)
+    if state == "UNKNOWN":
+        ledger.finish(ACCOUNT, LEGACY_ZERO_ATTEMPT_ACTION, "UNKNOWN", None)
+    with pytest.raises(ManualMainTradeBlocked, match="identity_mismatch"):
+        ledger.reconcile_legacy_zero_attempt((ACCOUNT, "a" * 64), "b" * 64)
+    assert ledger.reconciliation_counts(ACCOUNT)[state.lower()] == 1
+    assert api.calls == []

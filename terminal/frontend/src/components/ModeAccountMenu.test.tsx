@@ -232,3 +232,57 @@ describe("Terminal Full Close confirmation scope", () => {
     await waitFor(() => expect(dialog()).not.toBeInTheDocument());
   });
 });
+
+
+it("confirms a crossing MAIN gesture only in its original symbol and session", async () => {
+  const fetchMock = vi.fn(async (_url: string, _options?: RequestInit) => ({
+    ok: true, json: async () => ({
+      status: "accepted_pending", reason_code: "exchange_ack", command_id: "cmd-market",
+      reconciliation_required: false,
+    }),
+  }));
+  vi.stubGlobal("fetch", fetchMock);
+  const props = {
+    mode: "TERMINAL" as const, onModeChange: vi.fn(), paperState: null,
+    activeLimitOrders: [], refreshPaperState: async () => {}, refreshMain: async () => {},
+    sizingReferencePrice: "100", authoritativeTickSize: "0.5",
+    limitDraftState: EMPTY_LIMIT_DRAFT_STATE, dispatchLimitDraft: vi.fn(),
+    onLimitDraftConfirm: vi.fn(), onPositionSideChange: vi.fn(),
+    modeAccountId: main.id, mutationsAllowed: false, liveMarketAllowed: true,
+  };
+  const mainProjection = {
+    ...projection, account_id: main.id, provider: "BYBIT" as const,
+    environment: "MAINNET" as const, read_only: false,
+    capabilities: { market: true, limit: true, stop: true, take: true, full_close: true },
+  };
+  const action = {
+    client_action_id: "gesture-1", account_id: main.id, session_generation: 1,
+    symbol: "BTCUSDT", side: "Buy" as const, volume: { unit: "usdt" as const, amount: "10" },
+    sizing_reference_price: "100", slippage_type: "Percent" as const, slippage_value: "0.5",
+  };
+  const marketCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/manual-main/trade/market");
+  const dialog = () => screen.queryByRole("dialog", { name: "Confirm LIVE Market order" });
+  const { rerender } = render(<ModePanel {...props} symbol="BTCUSDT"
+    accountWorkspaceProjection={mainProjection} liveMarketGesture={action} />);
+  expect(dialog()).toHaveTextContent("BUY MARKET BTCUSDT");
+  expect(marketCalls()).toHaveLength(0);
+  rerender(<ModePanel {...props} symbol="ETHUSDT" accountWorkspaceProjection={mainProjection} liveMarketGesture={action} />);
+  expect(dialog()).toBeNull();
+  rerender(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={mainProjection} liveMarketGesture={action} />);
+  expect(dialog()).toBeNull();
+  const nextSession = { ...mainProjection, session_generation: 2 };
+  rerender(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={nextSession}
+    liveMarketGesture={{ ...action, client_action_id: "gesture-stale" }} />);
+  expect(dialog()).toBeNull();
+  expect(marketCalls()).toHaveLength(0);
+  rerender(<ModePanel {...props} symbol="BTCUSDT" accountWorkspaceProjection={nextSession}
+    liveMarketGesture={{ ...action, client_action_id: "gesture-fresh", session_generation: 2 }} />);
+  expect(dialog()).toHaveTextContent("BUY MARKET BTCUSDT");
+  expect(marketCalls()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "CONFIRM LIVE MARKET" }));
+  await waitFor(() => expect(marketCalls()).toHaveLength(1));
+  expect(JSON.parse(String(marketCalls()[0]?.[1]?.body))).toMatchObject({
+    account_id: main.id, session_generation: 2, symbol: "BTCUSDT", side: "Buy", confirmed: true,
+  });
+  await waitFor(() => expect(dialog()).toBeNull());
+});

@@ -674,6 +674,152 @@ def test_stale_auth_login_cannot_complete_gateway_release(tmp_path):
     assert not any("paper-backend" in " ".join(call) for call in calls)
 
 
+def _stale_auth_fixture(tmp_path, *, unit_delta=None, keep_stale=False,
+                        restart_fails=False, denial_after=True, proxy_only=False,
+                        systemd255=False, dbus_reply="a(sasbttttuii) 0",
+                        dbus_exit=0, missing_field=None):
+    params, _, _, calls = _gateway_deploy_fixture(tmp_path)
+    root, unit_dir = params["root"], params["unit_dir"]
+    installed = unit_dir / gateway.AUTH_UNIT
+    installed.write_text("[Service]\nUser=bybitscanner\n")
+    state = dict.fromkeys(gateway._AUTH_EMPTY_FIELDS, "")
+    state.update(LoadState="loaded", ActiveState="active", SubState="running",
+                 MainPID="4097926", FragmentPath=str(installed), NeedDaemonReload="no",
+                 User="bybitscanner", Group="bybitscanner", WorkingDirectory=str(root),
+                 ControlGroup="/system.slice/" + gateway.AUTH_UNIT, Type="simple",
+                 Requires="-.mount system.slice sysinit.target", Wants="network.target",
+                 WantedBy="multi-user.target", Conflicts="shutdown.target",
+                 ExecStart=("{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 "
+                            + str(root / "deploy/terminal_ingress/auth_server.py")
+                            + " ; ignore_errors=no ; pid=4097926 ; status=0/0 }"))
+    state.update(unit_delta or {})
+    if systemd255:
+        state["Wants"] = "tmp.mount"
+        for field in gateway._AUTH_HOOK_FIELDS:
+            del state[field]
+    if missing_field is not None:
+        del state[missing_field]
+    old_run, old_open = params["run"], params["open_url"]
+    restarted = [False]
+    stale = b"<html>old login</html>"
+
+    def run(argv, **kwargs):
+        if argv[:3] == ["busctl", "--system", "get-property"]:
+            assert argv[3:6] == [
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1/unit/bybitscanner_2dterminal_2dauth_2eservice",
+                "org.freedesktop.systemd1.Service",
+            ]
+            assert argv[6] in gateway._AUTH_HOOK_FIELDS
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=dbus_exit, stdout=dbus_reply + "\n")
+        if argv[:3] == ["systemctl", "show", gateway.AUTH_UNIT]:
+            calls.append(tuple(argv))
+            return SimpleNamespace(returncode=0, stdout="\n".join(
+                key + "=" + value for key, value in state.items()))
+        if argv == ["systemctl", "restart", gateway.AUTH_UNIT]:
+            calls.append(tuple(argv))
+            if restart_fails:
+                return SimpleNamespace(returncode=1, stdout="")
+            restarted[0] = True
+            state["MainPID"] = "4097927"
+            return SimpleNamespace(returncode=0, stdout="")
+        return old_run(argv, **kwargs)
+
+    def open_url(url, **kwargs):
+        if url.startswith("http://127.0.0.1:8091/login?"):
+            class DirectLogin(_GatewayHealth):
+                def read(self, *_args):
+                    return b"<html>other login</html>" if proxy_only else stale
+            return DirectLogin()
+        if url.startswith("http://127.0.0.1:8081/login?") and (
+                not restarted[0] or keep_stale):
+            class StaleLogin(_GatewayHealth):
+                def read(self, *_args):
+                    return stale
+            return StaleLogin()
+        if restarted[0] and not denial_after and url == "http://127.0.0.1:8081/api/manual-main/health":
+            return _GatewayHealth()
+        return old_open(url, **kwargs)
+
+    params.update(run=run, open_url=open_url, recover_stale_login=True)
+    return params, calls
+
+
+def test_authorized_stale_login_refresh_once_then_gateway_ready(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert [call for call in calls if call[:2] == ("systemctl", "restart")] == [
+        ("systemctl", "restart", gateway.AUTH_UNIT)]
+
+
+@pytest.mark.parametrize("delta", [
+    {"PartOf": "bybitscanner-paper-backend.service"},
+    {"ExecStop": "{ path=/bin/false }"},
+    {"DropInPaths": "/etc/systemd/system/unknown.conf"},
+    {"ExecStart": "{ path=/bin/sh ; argv[]=/bin/sh ; ignore_errors=no ; pid=1 }"},
+    {"NeedDaemonReload": "yes"},
+    {"Wants": "bybitscanner-paper-backend.service"},
+    {"Requires": "-.mount tmp.mount"},
+])
+def test_stale_login_unknown_unit_blocks_without_restart(tmp_path, delta):
+    params, calls = _stale_auth_fixture(tmp_path, unit_delta=delta)
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+def test_systemd255_missing_hooks_proven_empty_and_tmp_mount_allowed(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path, systemd255=True)
+    assert gateway.prepare_gateway("a" * 40, **params).startswith("READY:")
+    assert [call[-1] for call in calls if call[0] == "busctl"] == [
+        *gateway._AUTH_HOOK_FIELDS, *gateway._AUTH_HOOK_FIELDS,
+    ]
+    assert [call for call in calls if call[:2] == ("systemctl", "restart")] == [
+        ("systemctl", "restart", gateway.AUTH_UNIT)]
+
+
+@pytest.mark.parametrize("reply, exit_code", [
+    ("a(sasbttttuii) 1", 0), ("as 0", 0), ("", 0),
+    ("a(sasbttttuii) 0", 1),
+])
+def test_systemd255_missing_hook_without_exact_dbus_proof_blocks(tmp_path, reply, exit_code):
+    params, calls = _stale_auth_fixture(tmp_path, systemd255=True,
+                                        dbus_reply=reply, dbus_exit=exit_code)
+    with pytest.raises(gateway.MainGatewayBlocked):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+def test_missing_non_hook_property_never_inferred_empty(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path, systemd255=True, missing_field="PartOf")
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_unit_properties_unproven"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[0] == "busctl" or call[:2] == ("systemctl", "restart")
+                   for call in calls)
+
+
+def test_proxy_only_mismatch_does_not_restart_auth(tmp_path):
+    params, calls = _stale_auth_fixture(tmp_path, proxy_only=True)
+    with pytest.raises(gateway.MainGatewayBlocked, match="terminal_auth_stale_sidecar_unproven"):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert not any(call[:2] == ("systemctl", "restart") for call in calls)
+
+
+@pytest.mark.parametrize("kwargs, reason", [
+    ({"keep_stale": True}, "terminal_auth_login_stale_or_mismatched"),
+    ({"restart_fails": True}, "gateway_command_failed"),
+    ({"denial_after": False}, "main_gateway_auth_bypassed"),
+])
+def test_auth_refresh_failure_blocks_without_retry(tmp_path, kwargs, reason):
+    params, calls = _stale_auth_fixture(tmp_path, **kwargs)
+    with pytest.raises(gateway.MainGatewayBlocked, match=reason):
+        gateway.prepare_gateway("a" * 40, **params)
+    assert [call for call in calls if call[:2] == ("systemctl", "restart")] == [
+        ("systemctl", "restart", gateway.AUTH_UNIT)]
+
+
 def test_unavailable_login_is_not_ready(tmp_path):
     from urllib.error import URLError
     params, _site_path, _original, _calls = _gateway_deploy_fixture(tmp_path)
@@ -903,3 +1049,82 @@ def test_main_policy_revocation_survives_ingress_failure(tmp_path, monkeypatch):
     assert not params["port_listening"]()
     assert calls.count(("systemctl", "stop", gateway.UNIT)) == 1
     assert not any(call[1:2] == ("start",) for call in calls)
+
+
+def test_legacy_recovery_preflight_is_read_only_and_exact_proof_required(tmp_path, monkeypatch):
+    from tools import vps_manual_main_legacy_recovery as recovery
+
+    pwd = pytest.importorskip("pwd")
+    grp = pytest.importorskip("grp")
+    monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=1000))
+    monkeypatch.setattr(grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=1000))
+    monkeypatch.setattr(recovery.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(gateway, "_main_policy", lambda: True)
+    revision = gateway.manual_main_policy_revision(True)
+    site = tmp_path / "nginx"
+    site.write_bytes(b"unchanged")
+    monkeypatch.setattr(gateway, "_unit_attested", lambda *a, **k: tmp_path / "unit")
+    state = ["active"]
+    monkeypatch.setattr(gateway, "_service_state", lambda **k: state[0])
+    monkeypatch.setattr(gateway, "inspect_authenticated_site",
+                        lambda **k: (site, b"unchanged", b"unchanged"))
+    monkeypatch.setattr(gateway, "_read_gateway_health", lambda **k: None)
+    monkeypatch.setattr(gateway, "_verify_anonymous_denial", lambda **k: None)
+    monkeypatch.setattr(gateway, "_verify_effective_login", lambda **k: None)
+    monkeypatch.setattr(gateway, "_main_port_listening", lambda: False)
+    monkeypatch.setattr(recovery, "_sdk_evidence", lambda root: {"sdk": "a" * 64})
+    monkeypatch.setattr(recovery, "_journal_evidence", lambda **k: "b" * 64)
+    identity = ("bybit-main-one", "c" * 64)
+    monkeypatch.setattr(recovery, "_ledger_evidence", lambda *a, **k: (identity, "d" * 64))
+    events = []
+    monkeypatch.setattr(recovery, "_observe",
+                        lambda account, **k: events.append(("observe", k.get("resolved", False))))
+
+    def command(argv, **kwargs):
+        assert argv == ["systemctl", "stop", gateway.UNIT]
+        events.append("stop")
+        state[0] = "inactive"
+
+    def commit(*args, **kwargs):
+        assert state[0] == "inactive"
+        events.append("commit")
+
+    def prepare(*args, **kwargs):
+        events.append("start")
+        state[0] = "active"
+
+    monkeypatch.setattr(gateway, "_command", command)
+    monkeypatch.setattr(recovery, "_commit", commit)
+    monkeypatch.setattr(gateway, "prepare_gateway", prepare)
+    target = "e" * 40
+    args = dict(root=tmp_path, expected_revision=revision, run=None, open_url=None,
+                verify=lambda root: target)
+    preflight = recovery.recover(target, apply_proof=None, **args)
+    assert events == [("observe", False)]
+    proof = preflight.split("proof_sha256=")[1]
+    with pytest.raises(gateway.MainGatewayBlocked, match="approved_proof_changed"):
+        recovery.recover(target, apply_proof="f" * 64, **args)
+    assert events == [("observe", False), ("observe", False)]
+    recovery.recover(target, apply_proof=proof, **args)
+    assert events[-5:] == [("observe", False), "stop", "commit", "start", ("observe", True)]
+
+
+@pytest.mark.parametrize("source_status", ["MATCHED", "UNAVAILABLE", "AMBIGUOUS"])
+def test_legacy_recovery_rejects_nonmatching_exchange_observation(source_status):
+    from io import BytesIO
+    from tools import vps_manual_main_legacy_recovery as recovery
+
+    evidence = {"ok": True, "evidence": {
+        "status": "OBSERVATION_ONLY", "operation": "limit", "state": "UNKNOWN",
+        "action_id": recovery.LEGACY_ZERO_ATTEMPT_ACTION,
+        "sources": {"realtime": {"status": source_status},
+                    "history": {"status": "NOT_FOUND_INCONCLUSIVE"}},
+    }}
+
+    def open_url(url, **kwargs):
+        response = BytesIO(json.dumps(evidence).encode())
+        response.status = 200
+        return response
+
+    with pytest.raises(gateway.MainGatewayBlocked, match="exchange_contradiction_or_unavailable"):
+        recovery._observe("bybit-main-one", open_url=open_url)

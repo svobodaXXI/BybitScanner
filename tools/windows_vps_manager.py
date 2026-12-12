@@ -253,10 +253,16 @@ def gui_owner_status(
         if (returncode == 0 and match
                 and verify_start_sha in ("installed", match.group(2))
                 and [line for line in lines if line.startswith("INSTALLED_SHA=")]
-                    == ["INSTALLED_SHA=" + match.group(2)]
-                and [line for line in lines if line.startswith("POSTCHECK=")]
-                    == ["POSTCHECK=VERIFIED_PAPER_READY"]):
-            return "success"
+                    == ["INSTALLED_SHA=" + match.group(2)]):
+            postchecks = [line for line in lines if line.startswith("POSTCHECK=")]
+            if postchecks == ["POSTCHECK=VERIFIED_PAPER_READY"]:
+                return "success"
+            if (postchecks == ["POSTCHECK=VERIFIED_PAPER_CORE_ONLY"]
+                    and [line for line in lines if line.startswith("PAPER_CORE_READINESS=")]
+                        == ["PAPER_CORE_READINESS=READY"]
+                    and [line for line in lines if line.startswith("TELEGRAM_READINESS=")]
+                        == ["TELEGRAM_READINESS=NOT_READY"]):
+                return "degraded"
         return "unproven"
     if verify_sha and states[0] == "STATUS=FINISHED_OK":
         if (returncode == 0 and EXACT_SHA.fullmatch(verify_sha)
@@ -344,7 +350,7 @@ def watch_owner_request(
             observed = gui_owner_status(
                 reply.stdout, reply.returncode, request, verify_sha=verify_sha,
                 verify_start_sha=verify_start_sha)
-            if observed in ("success", "failed"):
+            if observed in ("success", "degraded", "failed"):
                 return observed, reply.stdout.strip()
             if ((verify_sha or verify_start_sha) and "STATUS=FINISHED_OK" in reply.stdout.splitlines()
                     and "REQUEST_ID=" + request in reply.stdout.splitlines()):
@@ -751,9 +757,11 @@ def run_cli(options: argparse.Namespace) -> int:
         # Require the exact request ID and matching state/code; SSH failure
         # or an unrelated/partial reply must remain UNPROVEN.
         if "REQUEST_ID=" + req in lines:
-            if (gui_owner_status(output, completed.returncode, req,
-                                 verify_sha=sha, verify_start_sha=verify_start_sha) == "success"):
-                print("OPERATION_FINISHED_OK; request_id=" + req)
+            verdict = gui_owner_status(output, completed.returncode, req,
+                                       verify_sha=sha, verify_start_sha=verify_start_sha)
+            if verdict in ("success", "degraded"):
+                print(("OPERATION_FINISHED_CORE_ONLY" if verdict == "degraded"
+                       else "OPERATION_FINISHED_OK") + "; request_id=" + req)
                 mark_request_terminal(req)
                 return 0
             if completed.returncode == 3 and "STATUS=RUNNING" in lines:
@@ -786,9 +794,9 @@ def run_cli(options: argparse.Namespace) -> int:
             proof_cmd, req, initially_submitted=submitted)
         print(proof)
         print("OWNER_RESULT=" + state.upper() + "; request_id=" + req)
-        if state in ("success", "failed"):
+        if state in ("success", "degraded", "failed"):
             mark_request_terminal(req)
-        return 0 if state == "success" else 2
+        return 0 if state in ("success", "degraded") else 2
     if completed.returncode != 0:
         print("REMOTE_STATUS_UNPROVEN; request_id=" + req)
         return 2
@@ -1128,7 +1136,7 @@ class VPSManager(tk.Tk):
                     elif mode == "resume" and state == "submitted":
                         state, output = watch_owner_request(
                             command, request, initially_submitted=True)
-                    if state in ("success", "failed"):
+                    if state in ("success", "degraded", "failed"):
                         mark_request_terminal(request)
                 elif mode == "preflight":
                     state = ("observed" if result.returncode == 0 and
@@ -1189,11 +1197,15 @@ class VPSManager(tk.Tk):
                 state = "unproven"
                 details += "\nPOSTCHECK=UNPROVEN_TARGET_OR_RECEIPT"
             if mode in ("start", "update-and-start") and (
-                    not verify_start_sha or state == "success"
-                    and "POSTCHECK=VERIFIED_PAPER_READY" not in details):
+                    not verify_start_sha
+                    or state == "success" and "POSTCHECK=VERIFIED_PAPER_READY" not in details
+                    or state == "degraded" and (
+                        "POSTCHECK=VERIFIED_PAPER_CORE_ONLY" not in details.splitlines()
+                        or "PAPER_CORE_READINESS=READY" not in details.splitlines()
+                        or "TELEGRAM_READINESS=NOT_READY" not in details.splitlines())):
                 state = "unproven"
                 details += "\nPOSTCHECK=UNPROVEN_START_TARGET_OR_RECEIPT"
-            if state in ("success", "failed"):
+            if state in ("success", "degraded", "failed"):
                 mark_request_terminal(request)
             self.events.put((state, (precheck_receipt + "\n" if precheck_receipt else "")
                              + (output or "Ответ запуска неизвестен")
@@ -1235,6 +1247,7 @@ class VPSManager(tk.Tk):
                 self.busy = False
                 labels = {
                     "success": "Успешно · монолит завершил операцию; приёмка владельцем отдельно",
+                    "degraded": "PAPER подтверждён · Telegram недоступен; полная приёмка не пройдена",
                     "observed": "Данные VPS получены · готовность ещё не доказана",
                     "submitted": "Отправлено / выполняется",
                     "failed": "Операция завершилась ошибкой",

@@ -3,8 +3,11 @@ import { expect, it, vi } from "vitest";
 import { ChartPanel } from "./ChartPanel";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
 import type { DrawingObject } from "../chart/drawingModel";
+import { buildOwnerChartDraftV3 } from "../geometryFeedback/ownerSignalDraft";
 
-const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn() }));
+const viewport = vi.hoisted(() => ({ setTime: vi.fn(), setPrice: vi.fn(), applyPriceOptions: vi.fn(),
+  width: 360, scroll: vi.fn(), subscribeSize: vi.fn(), unsubscribeSize: vi.fn(),
+}));
 vi.mock("../chart/DrawingOverlay", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../chart/DrawingOverlay")>();
   return { ...actual, DrawingOverlay: vi.fn(actual.DrawingOverlay) };
@@ -19,7 +22,7 @@ vi.mock("lightweight-charts", () => ({
       coordinateToPrice: () => 98,
       priceToCoordinate: () => 100,
       setData: vi.fn(),
-      applyOptions: vi.fn(),
+      applyOptions: viewport.applyPriceOptions,
     }),
     timeScale: () => ({
       subscribeVisibleLogicalRangeChange: vi.fn(),
@@ -27,7 +30,11 @@ vi.mock("lightweight-charts", () => ({
       getVisibleLogicalRange: () => ({ from: 0, to: 1 }),
       setVisibleLogicalRange: viewport.setTime,
       getScrollPosition: () => 0,
-      scrollToPosition: vi.fn(),
+      scrollToPosition: viewport.scroll,
+      width: () => viewport.width,
+      options: () => ({ barSpacing: 6 }),
+      subscribeSizeChange: viewport.subscribeSize,
+      unsubscribeSizeChange: viewport.unsubscribeSize,
       coordinateToLogical: () => 0,
       logicalToCoordinate: (value: number) => value * 10,
     }),
@@ -41,6 +48,69 @@ vi.mock("lightweight-charts", () => ({
     clearCrosshairPosition: vi.fn(),
   }),
 }));
+
+it("keeps live Terminal candles in view on narrow resize, without recentering manual history", async () => {
+  const candles = Array.from({ length: 60 }, (_, i) => ({
+    time: new Date(1800000000000 + i * 300000).toISOString(),
+    open: 100, high: 110, low: 90, close: 100,
+  }));
+  viewport.width = 90;
+  viewport.scroll.mockClear();
+  viewport.subscribeSize.mockClear();
+  const view = render(<ChartPanel candles={candles} tickSize={0.1} symbol="KERNELUSDT" />);
+  try {
+    expect(viewport.scroll).toHaveBeenLastCalledWith(5, false);
+    const resize = viewport.subscribeSize.mock.lastCall?.[0] as () => void;
+    expect(resize).toBeTypeOf("function");
+    viewport.width = 360;
+    act(() => resize());
+    await waitFor(() => expect(viewport.scroll).toHaveBeenLastCalledWith(18, false));
+    viewport.width = 90;
+    act(() => resize());
+    await waitFor(() => expect(viewport.scroll).toHaveBeenLastCalledWith(5, false));
+
+    const host = view.container.querySelector(".chart-engine") as HTMLElement;
+    Object.defineProperties(host, { clientWidth: { value: 154 }, clientHeight: { value: 300 } });
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 154, 300));
+    const stage = screen.getByRole("application", { name: "Interactive market chart" });
+    fireEvent.wheel(stage, { clientX: 40, clientY: 100, deltaY: 100 });
+    viewport.scroll.mockClear();
+    viewport.width = 120;
+    act(() => resize());
+    view.rerender(<ChartPanel candles={[...candles]} tickSize={0.1} symbol="KERNELUSDT" />);
+    expect(viewport.scroll).not.toHaveBeenCalled();
+    fireEvent.doubleClick(stage, { clientX: 40, clientY: 285 });
+    expect(viewport.scroll).toHaveBeenLastCalledWith(6, false);
+  } finally {
+    view.unmount();
+    viewport.width = 360;
+  }
+});
+
+it("uses the same observed candle precision for the frozen Editor price axis and drawings", () => {
+  const candles = [{
+    time: new Date(1800000000000).toISOString(),
+    open: 0.00912, high: 0.00924, low: 0.00871, close: 0.00893,
+  }];
+  const props = { tickSize: null, editorMode: true, symbol: "AZTECUSDT",
+    signalIdentity: "frozen-price-precision-test", timeframe: "5m" };
+  viewport.applyPriceOptions.mockClear();
+  const view = render(<ChartPanel {...props} candles={candles} />);
+  const axisFormat = () => viewport.applyPriceOptions.mock.lastCall?.[0]?.priceFormat;
+  const drawingFormatter = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0].priceFormatter;
+  expect(axisFormat()).toMatchObject({ precision: 5, minMove: 0.00001 });
+  expect(axisFormat().formatter(0.00871)).toBe("(2)871");
+  expect(drawingFormatter()).toBe(axisFormat().formatter);
+  const extended = [...candles, { ...candles[0],
+    time: new Date(1800000300000).toISOString(), low: 0.0087123 }];
+  view.rerender(<ChartPanel {...props} candles={extended} />);
+  expect(axisFormat()).toMatchObject({ precision: 7 });
+  expect(axisFormat().formatter(0.0087123)).toBe("(2)87123");
+  expect(drawingFormatter()).toBe(axisFormat().formatter);
+  view.rerender(<ChartPanel {...props} candles={extended} tickSize={0.0001} />);
+  expect(axisFormat()).toMatchObject({ precision: 4, minMove: 0.0001 });
+  expect(drawingFormatter()).toBe(axisFormat().formatter);
+});
 
 it("shows legacy DT/DB review as historical text, never a selectable pattern", () => {
   render(<ChartPanel candles={[]} tickSize={null} editorMode
@@ -415,14 +485,47 @@ it("isolates original ray and Fibonacci drawings from new-signal mode and restor
   render(<ChartPanel candles={[]} tickSize={null} editorMode signalIdentity="clean-canvas-test"
     originalPattern="Ikigai Box" referenceDrawings={source} editableSeedDrawings={corrected} />);
   const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0];
+  expect(overlay()?.chronologicalOwnerFibonacci).toBe(false);
   expect(overlay()?.referenceDrawings).toEqual(source);
   expect(overlay()?.drawings).toEqual(corrected);
   fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  expect(overlay()?.chronologicalOwnerFibonacci).toBe(true);
   expect(overlay()?.referenceDrawings).toEqual([]);
   expect(overlay()?.drawings).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "Вернуться к исправлению" }));
   expect(overlay()?.referenceDrawings).toEqual(source);
   expect(overlay()?.drawings).toEqual(corrected);
+});
+
+it("preserves owner Fibonacci anchors and undo history when selecting Box and movement", () => {
+  render(<ChartPanel candles={[]} tickSize={null} editorMode
+    signalIdentity="proposal-classification-preserves-draft-test"
+    originalPattern="Triangle Compression" />);
+  fireEvent.click(screen.getByRole("button", { name: "Создать новый сигнал" }));
+  const overlay = () => vi.mocked(DrawingOverlay).mock.lastCall?.[0]!;
+  const fib: DrawingObject = {
+    id: "owner-fibo", type: "fibonacci",
+    anchors: [{ logical: 2, price: 0.0092 }, { logical: 7, price: 0.0087 }],
+    style: { color: "#8195aa", lineWidth: 1.5 }, locked: false, hidden: false,
+  };
+  const adjusted: DrawingObject = {
+    ...fib, anchors: [fib.anchors[0], { logical: 8, price: 0.0086 }],
+  };
+  act(() => overlay().onCommit([fib]));
+  act(() => overlay().onCommit([adjusted]));
+  expect(overlay().drawings).toEqual([adjusted]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Тип нового сигнала" }),
+    { target: { value: "Ikigai Box" } });
+  expect(overlay().drawings).toEqual([adjusted]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Направление движения графика" }),
+    { target: { value: "DOWN" } });
+  expect(overlay().drawings).toEqual([adjusted]);
+  expect(overlay().referenceDrawings).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
+  expect(overlay().drawings).toEqual([fib]);
+  fireEvent.click(screen.getByRole("button", { name: "Undo drawing" }));
+  expect(overlay().drawings).toEqual([]);
+  expect(screen.getByRole("button", { name: "Undo drawing" })).toBeDisabled();
 });
 
 it("pans new-signal crosshair mode and routes the mouse wheel to the correct axis", async () => {
@@ -452,6 +555,58 @@ it("pans new-signal crosshair mode and routes the mouse wheel to the correct axi
     expect(viewport.setTime).toHaveBeenCalled();
     expect(viewport.setPrice).toHaveBeenCalled();
   });
+});
+
+it.each([false, true])("draws and serializes canonical owner Box Fibonacci regardless of gesture order (%s)", (reverse) => {
+  const candles = Array.from({ length: 30 }, (_, i) => ({
+    time: new Date(1800000000000 + i * 300000).toISOString(),
+    open: 100, high: 110, low: 90, close: 100,
+  }));
+  const context = {
+    setTransform: vi.fn(), clearRect: vi.fn(), beginPath: vi.fn(),
+    moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fill: vi.fn(),
+    fillRect: vi.fn(), fillText: vi.fn(), arc: vi.fn(), save: vi.fn(),
+    restore: vi.fn(), setLineDash: vi.fn(), rect: vi.fn(), clip: vi.fn(),
+  };
+  const ctx = vi.spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const onCommit = vi.fn();
+  const props = {
+    drawings: [] as DrawingObject[], selectedId: null, tool: "fibonacci" as const, magnet: false, candles,
+    candleAligned: true, chronologicalOwnerFibonacci: true,
+    coordinates: { logicalToX: (n: number) => 20 + n * 10, xToLogical: (n: number) => (n - 20) / 10,
+      priceToY: (n: number) => 200 - n, yToPrice: (n: number) => 200 - n },
+    onCommit, onSelect: vi.fn(), onDrawingGesture: vi.fn(), onDrawingComplete: vi.fn(),
+  };
+  const view = render(<DrawingOverlay {...props} />);
+  try {
+    const canvas = screen.getByLabelText("Drawing layer");
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
+    Object.defineProperty(canvas, "setPointerCapture", { value: vi.fn() });
+    const points = reverse ? [[170, 110], [120, 90]] : [[120, 90], [170, 110]];
+    mousePointer(canvas, "pointerdown", points[0][0], points[0][1]);
+    mousePointer(canvas, "pointerup", points[0][0], points[0][1]);
+    expect(onCommit).not.toHaveBeenCalled();
+    mousePointer(canvas, "pointerdown", points[1][0], points[1][1]);
+    expect(context.fillText).toHaveBeenCalledWith("0  110.0000", expect.any(Number), expect.any(Number));
+    expect(context.fillText).toHaveBeenCalledWith("1  90.0000", expect.any(Number), expect.any(Number));
+    mousePointer(canvas, "pointerup", points[1][0], points[1][1]);
+    expect(onCommit).toHaveBeenCalledOnce();
+    const drawings = onCommit.mock.calls[0][0] as DrawingObject[];
+    expect(drawings[0].anchors).toEqual([{ logical: 10, price: 110 }, { logical: 15, price: 90 }]);
+    const archived = buildOwnerChartDraftV3({
+      symbol: "AZTECUSDT", timeframe: "5m", pattern: "Ikigai Box", formationMovement: "DOWN",
+      drawings, frozenCandles: candles, note: "", idempotencyKey: "owner-fib-gesture-test-001",
+    });
+    expect(archived.proposed_boundaries).toEqual([{
+      id: "first_impulse_fibonacci", type: "fibonacci",
+      anchors: [{ bar_open_time_ms: Date.parse(candles[10].time), price: 110 },
+                { bar_open_time_ms: Date.parse(candles[15].time), price: 90 }],
+    }]);
+  } finally {
+    view.unmount();
+    ctx.mockRestore();
+  }
 });
 
 it("recaptures a displaced future ray anchor without allowing new out-of-window anchors", () => {

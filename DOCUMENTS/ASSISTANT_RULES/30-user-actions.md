@@ -15,8 +15,10 @@ Payload intended for copying, pasting, sending, or execution must appear alone i
 Immediately before an external-tool payload, state what to copy, where to paste it, whether to run/send it, and
 whether the result must be returned. Explanations remain outside the block.
 
-If an exact user reply is required—even `да`, `A`, `готово`, or `разрешаю`—use `Сейчас сделай:` followed by a
-copy-ready block.
+If an exact user reply is required, apply `50-communication.md` §2.2.5 first. For mandatory approvals,
+use functional affirmative and decline reply buttons when available, not a copy-ready reply block.
+Use `Сейчас сделай:` with an exact copy-ready reply only when functional reply buttons are unavailable
+or the required reply is not a suitable short choice. Commands and external-tool payloads remain copy-ready.
 
 For dependent commands:
 
@@ -29,23 +31,30 @@ Independent safe commands may be batched, only within the limit of `2.2.2 COMMAN
 include every prerequisite: application/terminal, directory, runtime activation, exact input location, required
 restart, and expected outcome. Never require the user to infer missing setup.
 
+**Complete host-file handoff — owner rule 2026-12-12.** Apply the owner-time priority in `00-core.md` and the Result-first gate in `11-result-first.md` to the actual handoff, not just file creation. When a host-local collector/download is objectively necessary and the owner must attach its output to this chat, give one copy-ready operation from the known host state: collect/download, verify success and the intended file exists (and is nonempty where applicable), then automatically open Windows Explorer with that exact file selected (`explorer.exe /select,...`), or open the exact output folder for multiple files. The only remaining owner action should be dragging/attaching the prepared output. If the file already exists, do not download again: open/select the existing file. Never open a stale or partial output after failure; report the actual error. Do not ask the owner to navigate a path, find a file, or run a second Explorer command after a successful collector. The verification and Explorer tail are part of the same bounded operation, not a separate dependent authorization or diagnostic turn. This does not authorize GUI control by an agent, uploads to third parties, runtime mutations, or bypass of any approval/safety boundary; it applies to owner-executed commands for evidence handoff, not delivery of assistant-created repository artifacts.
+
+**Complete reverse host-file handoff and recovery — owner rule 2026-12-12.** The same owner-time priority applies when an assistant-supplied non-repository research/evidence input must be executed or opened on the owner's host. Prefer one self-contained, copy-ready operation with no separate script download when practicable. If a separate artifact is necessary, verify its current availability to the owner, use the known exact filename and host location (resolve the actual Windows Downloads known folder rather than guessing a profile path), and automate bounded discovery, identity/uniqueness validation and execution. Do not execute an ambiguous, stale or unverified file; do not recursively search unrelated folders. If a user-mediated file picker or Explorer is genuinely necessary, initialize it in the known relevant directory, with the expected filename/filter where supported, never the default home directory when the target folder is known. A missing input is not a successful handoff: provide the missing artifact or a self-contained alternative before asking the owner to run it. After a failed handoff, use the observed error to repair only the failed stage and preserve successful work/cache; do not send the owner to manually hunt for a file or repeat successful collection. Include success-gated output verification and exact Explorer selection from the forward handoff above when the result must return to chat. This mechanical chain is one bounded operation, not a series of owner decisions. It does not authorize arbitrary downloaded-code execution, untrusted inputs, repository publication via the owner, runtime changes or a bypass of existing permissions.
+
 ### 2.2.1 USER-ACTION PREFLIGHT — HARD GATE
 
 Immediately before sending any response that requires user action, verify that:
 
 1. the action is objectively necessary now;
-2. the same required fact cannot be obtained directly by the assistant through an available repository/file connector
-   or other non-user tool; and if the fact is host-local, the requested action is an automated collector rather than
+2. the required fact or authorized operation cannot reasonably be obtained or completed directly by the assistant through
+   an available repository/file connector or other non-user tool; select the execution surface under `80-development.md` §7.0 before delegation; and if the fact is host-local, the requested action is an automated collector rather than
    a request for the owner to manually search, inspect, filter, correlate or transcribe diagnostic evidence;
 3. it is the next dependent step, not a premature later step;
 4. required terminal, process, directory, and runtime state is known;
 5. every command, text, or payload intended for copying is alone in a dedicated code block;
-6. any exact requested user reply—including `готово`, `да`, `PASS`, `A`, `э`, or another literal confirmation—is
-   itself in a copy-ready block introduced by `Сейчас сделай:`;
+6. any exact requested user reply follows §2.2.5: mandatory approval is a functional bounded affirmative/decline
+   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`.
+   For a necessary delegated agent prompt, §2.2.5 also requires a functional exact-payload copy control when available;
 7. current communication authority has been loaded and, if this protocol changed during the session, its changed
    communication/workflow sections have been reloaded;
 8. when the action operates on a project component, its real entrypoint, dependency chain and side effects have
    been resolved as required by `2.2.3`.
+
+9. for either direction of a host-file handoff, verify the complete applicable cycle above: input availability and exact location/identity, self-contained execution or correctly initialized necessary picker, recovery of only the failed stage, and success-gated Explorer selection/folder opening for output returned to chat. A guessed path, a picker in the wrong directory, or a printed output path alone does not pass.
 
 If any condition fails, correct the response before sending it. This is an enforcement/preflight gate for the
 existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
@@ -54,7 +63,7 @@ existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
 
 One response contains at most 2 commands or blocks for the user to execute (PowerShell, bash, or any other shell).
 A chain joined with `;` or `&&`, and a multi-line script, each count as several commands. Dependent steps are given one
-per message, per `2.2`.
+per message, per `2.2`. A single bounded host-file handoff under `2.2` may include its internal input resolution, validation, execution, recovery and Explorer tail in one block; do not split that mechanical sequence into extra owner turns. Independent approvals and safety checkpoints are not batched by this exception.
 
 Everything the assistant can do automatically is done directly with authorized tools first. For host-only evidence or
 an authorized deterministic host operation, use one copy-ready PowerShell block under `80-development.md` §7.0 rather than agent

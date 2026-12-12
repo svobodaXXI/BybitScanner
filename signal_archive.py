@@ -280,6 +280,15 @@ def find_unique_legacy_frozen_source_id(original: Mapping) -> str | None:
     ticker alone nor the current market supplies original Editor geometry.
     Unknown, excessive, or ambiguous archive contents fail closed.
     """
+    return _find_unique_legacy_frozen_source_id(
+        original, roots=_read_roots(), max_records=LEGACY_SOURCE_MAX_RECORDS,
+    )
+
+
+def _find_unique_legacy_frozen_source_id(
+    original: Mapping, *, roots: tuple[Path, ...], max_records: int,
+) -> str | None:
+    """Shared proof; offline callers must supply a complete immutable snapshot."""
     fields = ("symbol", "timeframe", "pattern", "text", "image_sha256")
     if any(not isinstance(original.get(field), str) or not original[field]
            for field in fields):
@@ -291,53 +300,62 @@ def find_unique_legacy_frozen_source_id(original: Mapping) -> str | None:
     if type(timestamp) is not int or timestamp <= 0:
         return None
 
-    match = None
-    scanned = 0
-    for root in _read_roots():
-        if not root.exists():
-            continue
-        if root.is_symlink() or not root.is_dir():
-            return None
-        try:
+    # Prove the existing global record budget before opening any metadata.
+    # An over-budget archive cannot establish uniqueness under this contract,
+    # even if a matching record would have appeared early in enumeration.
+    # Keep one bounded list of paths; never read 20,000 JSONs just to reject.
+    paths = []
+    try:
+        for root in roots:
+            if not root.exists():
+                continue
+            if root.is_symlink() or not root.is_dir():
+                return None
             for path in root.glob("*.json"):
                 if path.name.endswith(".geometry.json"):
                     continue
-                scanned += 1
-                if scanned > LEGACY_SOURCE_MAX_RECORDS:
+                if len(paths) >= max_records:
                     return None
-                if path.is_symlink() or path.stat().st_size > 65_536:
-                    return None  # Uninspected metadata could hide a second source.
-                try:
-                    candidate = json.loads(path.read_text(encoding="utf-8"))
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(candidate, dict):
-                    continue
-                source_id = candidate.get("candidate_id")
-                if not (isinstance(source_id, str)
-                        and source_id.startswith("source-original:")
-                        and len(source_id) == len("source-original:") + 24
-                        and all(ch in "0123456789abcdef" for ch in source_id[16:])
-                        and path.name == _key(source_id) + ".json"):
-                    continue
-                source_at = candidate.get("sent_at_ms")
-                if (type(source_at) is not int or source_at <= 0
-                        or not 0 <= timestamp - source_at <= LEGACY_SOURCE_MAX_DELAY_MS
-                        or any(candidate.get(field) != original[field] for field in fields)):
-                    continue
-                # Both the immutable image bytes and geometry have to validate
-                # in this SAME root. No metadata-only or cross-root pairing.
-                intact = load_original_signal([source_id], directory=root)
-                if intact is None:
-                    continue
-                frozen = load_frozen_signal_geometry(source_id, directory=root)
-                if (frozen is None or frozen.get("signal_id") != source_id
-                        or frozen.get("symbol") != original["symbol"]
-                        or str(frozen.get("timeframe")) != original["timeframe"]):
-                    continue
-                if match is not None:
-                    return None  # Multiple candidates: never guess.
-                match = source_id
-        except OSError:
-            return None
+                paths.append((root, path))
+    except OSError:
+        return None
+
+    match = None
+    try:
+        for root, path in paths:
+            if path.is_symlink() or path.stat().st_size > 65_536:
+                return None  # Uninspected metadata could hide a second source.
+            try:
+                candidate = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(candidate, dict):
+                continue
+            source_id = candidate.get("candidate_id")
+            if not (isinstance(source_id, str)
+                    and source_id.startswith("source-original:")
+                    and len(source_id) == len("source-original:") + 24
+                    and all(ch in "0123456789abcdef" for ch in source_id[16:])
+                    and path.name == _key(source_id) + ".json"):
+                continue
+            source_at = candidate.get("sent_at_ms")
+            if (type(source_at) is not int or source_at <= 0
+                    or not 0 <= timestamp - source_at <= LEGACY_SOURCE_MAX_DELAY_MS
+                    or any(candidate.get(field) != original[field] for field in fields)):
+                continue
+            # Both the immutable image bytes and geometry have to validate
+            # in this SAME root. No metadata-only or cross-root pairing.
+            intact = load_original_signal([source_id], directory=root)
+            if intact is None:
+                continue
+            frozen = load_frozen_signal_geometry(source_id, directory=root)
+            if (frozen is None or frozen.get("signal_id") != source_id
+                    or frozen.get("symbol") != original["symbol"]
+                    or str(frozen.get("timeframe")) != original["timeframe"]):
+                continue
+            if match is not None:
+                return None  # Multiple candidates: never guess.
+            match = source_id
+    except OSError:
+        return None
     return match

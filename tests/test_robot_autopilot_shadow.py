@@ -285,7 +285,12 @@ class ShadowObserverTests(unittest.TestCase):
                 self.assertIsNone(result.candidate.robot_state.get("execution"))
                 self.assertIsNone(db.store.get_robot_reentry_attempt_index(ACCOUNT, "tri-stage"))
                 self.assertEqual(db.store.load_active_paper_limits(ACCOUNT, Symbol("ONGUSDT")), ())
-                self.assertEqual(collect_portfolio_facts(db.store, ACCOUNT)["occupied_ro"], 1)
+                facts = collect_portfolio_facts(db.store, ACCOUNT)
+                self.assertTrue(facts["available"])
+                self.assertEqual(facts["occupied_ro"], 0)
+                self.assertEqual(facts["targeting_ideas"][0]["candidate_id"], "tri-stage")
+                self.assertIn("ONGUSDT", facts["owned_symbols"])
+                self.assertEqual(result.facts.portfolio_facts["new_reserve_ro"], 0)
 
                 # Ordinary durable recovery must not request or replay candles
                 # for this directionless, never-executed targeting host.
@@ -317,7 +322,7 @@ class ShadowObserverTests(unittest.TestCase):
             finally:
                 db.store.close()
 
-    def test_paper_auto_rechecks_competing_cap_and_converts_own_ro_once(self):
+    def test_paper_auto_ignores_pending_reservations_and_converts_own_ro_once(self):
         from terminal.application.robot_autopilot_shadow import admit_paper_auto_candidate
 
         def reserve_ideas(db, count):
@@ -360,9 +365,10 @@ class ShadowObserverTests(unittest.TestCase):
 
                 self.assertEqual(
                     (result.result.outcome, result.result.reason_code),
-                    (OUTCOME_WAIT, REASON_PORTFOLIO_AGGREGATE_CAP),
+                    (OUTCOME_ALLOW, REASON_ELIGIBLE),
                 )
-                self.assertIsNone(db.store.get_robot_candidate("auto-race"))
+                self.assertIsNotNone(db.store.get_robot_candidate("auto-race"))
+                self.assertEqual(Decimal(result.facts.portfolio_facts["open_exposure_usdt"]), 0)
             finally:
                 db.store.close()
 

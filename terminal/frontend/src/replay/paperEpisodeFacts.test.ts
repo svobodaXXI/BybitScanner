@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseReplayDocument, type ReplayDocument } from "./replayModel";
 import { isReplayUsdtSymbol, parseRunCoordinates, makeWedgeRunRequest, onlyWedges, parseWedgeStatus } from "./runSetup";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visibleBoxPlanTimeline, visiblePaperFibonacci, visiblePaperBoundaryDrawings, editorEpisodeTradeMarkers, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
 } from "./paperEpisodeFacts";
 
 const t = Date.UTC(2026, 9, 1);
@@ -567,6 +567,25 @@ it("shows only verified saved Box plan after its decision, without converting pl
     box_plan_geometry: {...box, fibonacci: {...box.fibonacci, f1618: "92"}} });
   expect(visiblePaperFibonacci(contradictory, overlay, box.decision_time_ms)).toEqual([]);
   expect(contradictory.execution_allocations).toEqual(facts.execution_allocations);
+  expect(visibleBoxPlanTimeline(facts, overlay, box.decision_time_ms - 1)).toEqual([]);
+  expect(visibleBoxPlanTimeline(facts, overlay, null)).toEqual([]);
+  expect(visibleBoxPlanTimeline(null, overlay, box.decision_time_ms)).toEqual([]);
+  expect(visibleBoxPlanTimeline(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), source.opened_at_ms)).toEqual([]);
+  expect(visibleBoxPlanTimeline(facts, overlay, source.opened_at_ms - 1)).toEqual([]);
+  const [planEvent] = visibleBoxPlanTimeline(facts, overlay, source.opened_at_ms);
+  expect(planEvent).toEqual(expect.objectContaining({
+    id: "box-plan:" + box.source_candidate_id, timeMs: source.opened_at_ms,
+    summary: "План Ikigai Box подтверждён к первому входу · не решение Admission",
+  }));
+  expect(planEvent.details).toContain(new Date(box.decision_time_ms).toISOString());
+  expect(planEvent.details).toContain("время расчёта неизвестно");
+  expect(planEvent.details).toContain("плановые P1–P4: 94 / 93.2 / 92.4 / 91.6");
+  expect(planEvent.details).toContain("выставление заявок не подтверждается");
+  expect(planEvent.provenance).toContain(box.robot_candidate_id);
+  expect(planEvent.provenance).toContain(box.source_snapshot_sha256);
+  expect(visibleBoxPlanTimeline(enriched, overlay, source.opened_at_ms)).toEqual([planEvent]);
+  expect(planEvent).not.toHaveProperty("executionId");
+  expect(facts.execution_allocations).toHaveLength(source.execution_allocations.length);
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms - 1)).toBeUndefined();
   expect(visibleBoxPlan(facts, overlay, box.decision_time_ms)).toEqual(facts.box_plan_geometry);
   expect(visibleBoxPlan(facts, matchPaperFactsToMarket(facts, market("ETHUSDT")), box.decision_time_ms)).toBeUndefined();
@@ -574,6 +593,7 @@ it("shows only verified saved Box plan after its decision, without converting pl
     { decision_time_ms: source.opened_at_ms + 1 }, { limit_prices: ["94"] }]) {
     const bad = parsePaperEpisodeFacts({ ...source, setup_context: d2, box_plan_geometry: { ...box, ...patch } });
     expect(bad.box_plan_geometry).toBeUndefined();
+    expect(visibleBoxPlanTimeline(bad, overlay, source.opened_at_ms)).toEqual([]);
     expect(bad.execution_allocations).toEqual(facts.execution_allocations);
   }
 });
@@ -749,10 +769,35 @@ it("labels only the exact autonomous partial and final catapult fills", () => {
   const doc = { ...source, execution_allocations: allocations, robot_exit_actions: labels };
   expect(parsePaperEpisodeFacts(doc).execution_allocations.map(a => a.robot_exit_action))
     .toEqual([undefined, "WEDGE_PARTIAL", "CATAPULT_REMAINDER"]);
+  expect(parsePaperEpisodeFacts(doc).execution_allocations[1].robot_partial_reason).toBeUndefined();
+  for (const reason of ["PLUS_TWO_R", "IMPULSE_FADE", "UNKNOWN", "invalid"]) {
+    const parsed = parsePaperEpisodeFacts({...doc, robot_exit_actions: [
+      {...labels[0], partial_reason: reason}, {...labels[1], partial_reason: reason},
+    ]});
+    expect(parsed.execution_allocations[1].robot_partial_reason)
+      .toBe(reason === "PLUS_TWO_R" || reason === "IMPULSE_FADE" ? reason : undefined);
+    expect(parsed.execution_allocations[2].robot_partial_reason).toBeUndefined();
+    expect(parsed.execution_allocations[1].robot_exit_action).toBe("WEDGE_PARTIAL");
+  }
   const stop = {action_id: "robot-be-stop-" + "a".repeat(32),
     partial_execution_id: "partial", occurred_at_ms: t + 6 * 300000,
     previous_stop: "98", stop_price: "100"};
   expect(parsePaperEpisodeFacts({...doc, robot_breakeven_stop: stop}).robot_breakeven_stop).toEqual(stop);
+  const unchanged = {kind: "NO_CHANGE", partial_execution_id: "partial",
+    occurred_at_ms: stop.occurred_at_ms, stop_price: "100"};
+  expect(parsePaperEpisodeFacts({...doc, robot_breakeven_stop_unchanged: unchanged})
+    .robot_breakeven_stop_unchanged).toEqual(unchanged);
+  for (const bad of [{...unchanged, partial_execution_id: "exec-2"},
+    {...unchanged, occurred_at_ms: source.closed_at_ms + 1},
+    {...unchanged, stop_price: "0"}, {...unchanged, action_id: stop.action_id}]) {
+    const parsed = parsePaperEpisodeFacts({...doc, robot_breakeven_stop_unchanged: bad});
+    expect(parsed.robot_breakeven_stop_unchanged).toBeUndefined();
+    expect(parsed.execution_allocations).toHaveLength(3);
+  }
+  const conflicting = parsePaperEpisodeFacts({...doc, robot_breakeven_stop: stop,
+    robot_breakeven_stop_unchanged: unchanged});
+  expect(conflicting.robot_breakeven_stop).toBeUndefined();
+  expect(conflicting.robot_breakeven_stop_unchanged).toBeUndefined();
   for (const bad of [
     {...stop, partial_execution_id: "exec-2"},
     {...stop, occurred_at_ms: source.closed_at_ms + 1},
@@ -774,4 +819,32 @@ it("labels only the exact autonomous partial and final catapult fills", () => {
     expect(parsed.execution_allocations.every(a => a.robot_exit_action === undefined)).toBe(true);
     expect(parsed.pnl_usdt).toBe(source.pnl_usdt);
   }
+});
+
+it("keeps confirmed partial, STOP amendment and terminal close causal at a tied timestamp", () => {
+  const timeMs = source.closed_at_ms;
+  const partial = { id: "paper:2:partial", timeMs, executionId: "partial" };
+  const close = { id: "paper:10:close", timeMs, executionId: "close" };
+  const stop = { id: "stop:action", timeMs };
+  const unrelated = { id: "geometry:1:trade", timeMs };
+  const earlier = { id: "paper:0:entry", timeMs: timeMs - 1, executionId: "entry" };
+  const rows = [close, earlier, stop, unrelated, partial];
+  const facts = {
+    closed_at_ms: timeMs,
+    robot_breakeven_stop: {
+      action_id: "action", partial_execution_id: "partial", occurred_at_ms: timeMs,
+      previous_stop: "98", stop_price: "100",
+    },
+    execution_allocations: [
+      { ...source.execution_allocations[1], execution_id: "close", allocation_role: "CLOSE" as const, controller: "ROBOT" as const, order_side: "Sell" as const },
+    ],
+  };
+  expect(orderPaperTimeline(rows, facts)).toEqual([earlier, unrelated, partial, stop, close]);
+  expect(orderPaperTimeline(rows, { ...facts, robot_breakeven_stop: undefined }))
+    .toEqual([earlier, unrelated, close, partial, stop]);
+  const earlierPartial = { ...partial, timeMs: timeMs - 2 };
+  expect(orderPaperTimeline([close, earlier, stop, unrelated, earlierPartial], facts))
+    .toEqual([earlierPartial, earlier, unrelated, stop, close]);
+  expect(orderPaperTimeline([close, earlier, stop, unrelated], facts))
+    .toEqual([earlier, unrelated, close, stop]);
 });

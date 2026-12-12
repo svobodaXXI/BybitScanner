@@ -160,3 +160,112 @@ def observe_naked_breakout_return(
         boundary_at_reversal_close=level(as_of_index),
         observed_return_side="LONG" if downside else "SHORT",
     )
+
+
+@dataclass(frozen=True)
+class ExternalWedgeArcObservation:
+    """Closed-candle facts about one excursion from a caller-frozen wedge ray.
+
+    EDGE_RETURN means crossing that same ray, not necessarily containment
+    between both wedge rays. This cannot attest source availability, apex,
+    trade eligibility, impulse timing or an executable entry.
+    """
+
+    source_identity: tuple[str, int, int, float, float]
+    direction: str
+    phase: str
+    excursion_index: int
+    extreme_index: int
+    extreme_price: float
+    turn_index: int | None
+    turn_close_time_ms: int | None
+    return_index: int | None
+    evaluated_close_time_ms: int
+    strategy_confirmed: bool = False
+
+
+def observe_external_wedge_arc(
+    candles: Sequence[Mapping], *, boundary: Mapping, direction: str,
+    as_of_index: int,
+) -> ExternalWedgeArcObservation | None:
+    """Observe exterior close, local turn and edge return, without a distance gate.
+
+    The caller must bind the lower ray for LONG/Falling or upper ray for
+    SHORT/Rising to the original host, with freeze preceding the excursion.
+    Uses the existing closed-prefix and 4..6-bar arc/ATR rules, with a genuine
+    declining leg required in signed price coordinates. A newer or equal
+    exterior extreme invalidates the previously observed local turn; later
+    turns may form in the same excursion. Neither a turn nor an edge return
+    certifies a trade. Return is emitted at its close only, never on a later
+    unrelated inside bar. No price or availability after as_of is consulted.
+    """
+    if (type(as_of_index) is not int or direction not in ("LONG", "SHORT")
+            or not isinstance(boundary, Mapping)):
+        return None
+    try:
+        source_id = boundary["source_id"]
+        frozen, anchor = boundary["frozen_at_index"], boundary["anchor_index"]
+        raw_price, raw_slope = boundary["anchor_price"], boundary["slope_per_bar"]
+        if type(raw_price) not in (int, float) or type(raw_slope) not in (int, float):
+            return None
+        price, slope = float(raw_price), float(raw_slope)
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    if (not isinstance(source_id, str) or not source_id.strip()
+            or type(frozen) is not int or type(anchor) is not int
+            or not 0 <= anchor <= frozen < as_of_index
+            or not math.isfinite(price) or price <= 0 or not math.isfinite(slope)):
+        return None
+    prices = _closed_prefix(candles, as_of_index)
+    if prices is None:
+        return None
+    levels = [price + slope * (i - anchor) for i in range(frozen, as_of_index + 1)]
+    if not all(math.isfinite(v) and v > 0 for v in levels):
+        return None
+
+    import pandas as pd
+    from confirmation import calculate_atr
+    from .reversal_patterns import ARC_MAX_RUN, is_smooth_arc
+
+    frame = pd.DataFrame(prices, columns=["open", "high", "low", "close", "end"])
+    atr = calculate_atr(frame)
+    sign = 1 if direction == "LONG" else -1
+    signed = pd.DataFrame({"low": frame["low"] if sign == 1 else -frame["high"]})
+    def inside(i):
+        return sign * (prices[i][3] - levels[i - frozen])
+
+    active = extreme = turn = returned = None
+    for i in range(frozen + 1, as_of_index + 1):
+        offset = inside(i)
+        if active is None:
+            if offset < 0 and inside(i - 1) > 0:
+                active = extreme = i
+                turn = returned = None
+            continue
+        if signed["low"].iloc[i] <= signed["low"].iloc[extreme]:
+            extreme, turn = i, None
+        if turn is None and i > extreme and math.isfinite(atr.iloc[i]) and atr.iloc[i] > 0:
+            start = max(active, i - ARC_MAX_RUN + 1)
+            window = signed.iloc[start:i + 1]
+            if is_smooth_arc(window, len(window) - 1, atr_value=atr.iloc[i],
+                             require_decline=True):
+                turn = i
+        if offset > 0:
+            returned = i
+            if i != as_of_index:
+                active = extreme = turn = returned = None
+
+    if active is None:
+        return None
+    return ExternalWedgeArcObservation(
+        source_identity=(source_id, frozen, anchor, price, slope),
+        direction=direction,
+        phase="EDGE_RETURN" if returned is not None else "TURN" if turn is not None else "EXCURSION",
+        excursion_index=active,
+        extreme_index=extreme,
+        extreme_price=float(sign * signed["low"].iloc[extreme]),
+        turn_index=turn,
+        turn_close_time_ms=None if turn is None else prices[turn][4],
+        return_index=returned,
+        evaluated_close_time_ms=prices[as_of_index][4],
+    )

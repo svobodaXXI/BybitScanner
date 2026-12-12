@@ -15,7 +15,8 @@ import time
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
 
-from terminal.exchange.bybit_v5_adapter import BybitCredentials
+from terminal.exchange.bybit_v5_adapter import BybitCredentials, BybitV5ReadAdapter
+from terminal.domain.models import TradingAccountId
 
 _ACTION = re.compile(r"[A-Za-z0-9_-]{8,36}\Z")
 _SYMBOL = re.compile(r"[A-Z0-9]{2,22}\Z")
@@ -24,6 +25,12 @@ _OPERATIONS = frozenset({
     "stop", "stop/amend", "stop/delete",
     "take", "take/amend", "take/delete", "full-close",
 })
+
+
+# One incident only: #930, old attested build with a zero-attempt Pybit transport.
+# Never use this identity for generic reconciliation or automatic recovery.
+LEGACY_ZERO_ATTEMPT_ACTION = "6ee7773f-664d-4bc2-9362-48aeb75b4a75"
+LEGACY_ZERO_ATTEMPT_BUILD = "16394fa439386203fbee751f6f63e398c75d9097"
 
 
 class ManualMainTradeBlocked(ValueError):
@@ -119,6 +126,99 @@ class ManualMainTradeLedger:
                 (status, order_id, account, action_id),
             )
 
+    def reconciliation_counts(self, account_id: str) -> dict[str, int] | None:
+        """Read only: unavailable evidence is never reported as zero."""
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT state, COUNT(*) FROM manual_main_actions "
+                    "WHERE account_id=? AND state IN ('PENDING','UNKNOWN') GROUP BY state",
+                    (account_id,),
+                ).fetchall()
+        except sqlite3.Error:
+            return None
+        counts = {"pending": 0, "unknown": 0}
+        for state, count in rows:
+            counts[state.lower()] = count
+        return counts
+
+    def unresolved_actions(self, account_id: str) -> list[tuple[str, str, str]]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT action_id, operation, state FROM manual_main_actions "
+                "WHERE account_id=? AND state IN ('PENDING','UNKNOWN') LIMIT 2",
+                (account_id,),
+            ).fetchall()
+
+    @staticmethod
+    def _legacy_zero_attempt_identity(conn) -> tuple[str, str]:
+        rows = conn.execute(
+            "SELECT account_id,fingerprint,operation,state,order_id FROM manual_main_actions "
+            "WHERE action_id=?", (LEGACY_ZERO_ATTEMPT_ACTION,),
+        ).fetchall()
+        _require(len(rows) == 1, "legacy_main_action_not_unique")
+        account, fingerprint, operation, state, order_id = rows[0]
+        _require(isinstance(account, str) and account.startswith("bybit-")
+                 and isinstance(fingerprint, str)
+                 and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None
+                 and operation == "limit" and state == "UNKNOWN" and order_id is None,
+                 "legacy_main_identity_mismatch")
+        unresolved = conn.execute(
+            "SELECT action_id,state FROM manual_main_actions WHERE account_id=? "
+            "AND state IN ('PENDING','UNKNOWN')", (account,),
+        ).fetchall()
+        _require(unresolved == [(LEGACY_ZERO_ATTEMPT_ACTION, "UNKNOWN")],
+                 "legacy_main_additional_unresolved")
+        return account, fingerprint
+
+    @classmethod
+    def inspect_legacy_zero_attempt(cls, path: Path) -> tuple[str, str]:
+        """Read-only preflight for the single historical incident."""
+        _require(path.is_file() and not path.is_symlink(), "legacy_main_ledger_missing")
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            return cls._legacy_zero_attempt_identity(conn)
+        finally:
+            conn.close()
+
+    def reconcile_legacy_zero_attempt(self, identity: tuple[str, str], proof: str) -> None:
+        """Only for the separately authorized host-maintenance operation.
+
+        No exchange calls. The old action remains reserved forever and cannot
+        be replayed. The incident audit and transition commit atomically.
+        """
+        _require(isinstance(proof, str) and re.fullmatch(r"[0-9a-f]{64}", proof) is not None,
+                 "legacy_main_proof_invalid")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                _require(self._legacy_zero_attempt_identity(self._conn) == identity,
+                         "legacy_main_identity_changed")
+                account, fingerprint = identity
+                self._conn.execute("""CREATE TABLE IF NOT EXISTS manual_main_legacy_recovery (
+                    account_id TEXT NOT NULL, action_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, operation TEXT NOT NULL,
+                    previous_state TEXT NOT NULL, resolved_state TEXT NOT NULL,
+                    incident_build TEXT NOT NULL, proof_sha256 TEXT NOT NULL,
+                    resolved_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, action_id))""")
+                self._conn.execute(
+                    "INSERT INTO manual_main_legacy_recovery VALUES (?,?,?,?,?,?,?,?,?)",
+                    (account, LEGACY_ZERO_ATTEMPT_ACTION, fingerprint, "limit", "UNKNOWN",
+                     "NOT_DISPATCHED", LEGACY_ZERO_ATTEMPT_BUILD, proof, int(time.time() * 1000)),
+                )
+                updated = self._conn.execute(
+                    "UPDATE manual_main_actions SET state='NOT_DISPATCHED' "
+                    "WHERE account_id=? AND action_id=? AND fingerprint=? AND operation='limit' "
+                    "AND state='UNKNOWN' AND order_id IS NULL",
+                    (account, LEGACY_ZERO_ATTEMPT_ACTION, fingerprint),
+                )
+                _require(updated.rowcount == 1, "legacy_main_compare_and_set_failed")
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def close(self) -> None:
         self._conn.close()
 
@@ -136,6 +236,31 @@ class ManualMainTrader:
     @property
     def enabled(self) -> bool:
         return self._enabled is True
+
+    def reconciliation_counts(self, account_id: str) -> dict[str, int] | None:
+        return self._ledger.reconciliation_counts(account_id)
+
+    def reconciliation_evidence(self, account_id: str) -> dict:
+        """Observe the unresolved identity without changing its durable state."""
+        with self._lock:
+            stored = self._accounts._lookup(account_id)
+            _require(stored.environment == "MAINNET", "main_environment_required")
+            rows = self._ledger.unresolved_actions(account_id)
+            if not rows:
+                return {"status": "NO_UNRESOLVED_ACTION"}
+            if len(rows) != 1:
+                return {"status": "AMBIGUOUS_LEDGER"}
+            action_id, operation, state = rows[0]
+            evidence = {"action_id": action_id, "operation": operation, "state": state}
+            if state != "UNKNOWN" or operation not in {"market", "limit", "full-close"}:
+                return {**evidence, "status": "EXACT_ORDER_LINK_UNAVAILABLE"}
+            _require(_ACTION.fullmatch(action_id), "invalid_client_action")
+            adapter = BybitV5ReadAdapter(
+                TradingAccountId(account_id), BybitCredentials(stored.api_key, stored.api_secret),
+                testnet=False, http_factory=self._http_factory,
+            )
+            return {**evidence, "status": "OBSERVATION_ONLY",
+                    "sources": adapter.order_link_evidence(action_id)}
 
     def can_trade(self, account_id: str) -> bool:
         if not self.enabled:
@@ -266,7 +391,8 @@ class ManualMainTrader:
             "status": "accepted_pending" if state == "ACKNOWLEDGED" else
                       "unknown" if state in ("UNKNOWN", "PENDING") else "rejected",
             "reason_code": "exchange_ack" if state == "ACKNOWLEDGED" else
-                           "reconciliation_required" if state in ("UNKNOWN", "PENDING") else "exchange_rejected",
+                           "reconciliation_required" if state in ("UNKNOWN", "PENDING") else
+                           "historical_transport_not_dispatched" if state == "NOT_DISPATCHED" else "exchange_rejected",
             "command_id": action_id,
             "order_id": order_id,
             "reconciliation_required": state in ("UNKNOWN", "PENDING"),

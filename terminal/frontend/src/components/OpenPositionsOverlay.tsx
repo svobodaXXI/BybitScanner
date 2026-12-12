@@ -13,6 +13,7 @@ import {
   positionPnlPercent,
 } from "../marketData/positionPnl";
 import { PaperFullCloseSubmissionController } from "../orders/paperFullCloseSubmission";
+import { readWorkingVolume, totalWorkingVolumes, formatWorkingVolume, workingVolumeTotalClass } from "../marketData/positionWorkingVolume";
 
 type MutationRunner = <T>(key: string, operation: () => Promise<T>) => Promise<T>;
 
@@ -61,6 +62,7 @@ export function OpenPositionsOverlay({
   const visiblePositions = robotOnly
     ? observedPositions.filter((position) => Boolean(position.robot_trade_id))
     : observedPositions;
+  const totalEngagedWv = loading || loadError ? null : totalWorkingVolumes(visiblePositions.map(position => readWorkingVolume(position.engaged_wv)));
   const activePositionIndex = visiblePositions.findIndex(
     (position) => position.symbol === activeSymbol,
   );
@@ -318,11 +320,15 @@ export function OpenPositionsOverlay({
           </div>
         </header>
 
+        {!robotOnly ? <p className={workingVolumeTotalClass(totalEngagedWv)} aria-label="Всего рабочих объёмов">⚔ {formatWorkingVolume(totalEngagedWv)}</p> : null}
         {loading ? <p className="paper-open-positions-state">Загрузка...</p> : null}
-        {!loading && loadError && positions.length === 0 ? (
+        {!loading && loadError && (!robotOnly || positions.length === 0) ? (
           <div className="paper-open-positions-state">
-            <p>Не удалось получить позиции</p>
-            <button onClick={() => void refresh()} type="button">Повторить</button>
+            <p role="status">{!robotOnly && positions.length > 0
+              ? "Не удалось обновить позиции — показаны последние полученные данные"
+              : "Не удалось получить позиции"}</p>
+            <button disabled={pendingSymbol !== null || bulkPending}
+              onClick={() => void refresh()} type="button">Повторить</button>
           </div>
         ) : null}
         {!loading && !loadError && robotOnly && !attributionAvailable ? (
@@ -372,7 +378,7 @@ export function OpenPositionsOverlay({
                   >×</button> : null}
                   <div className="paper-open-position-metrics">
                     <span>Объем: {Number(position.engaged_notional_usdt).toFixed(2)} USDT</span>
-                    <span>⚔ {Number(position.engaged_wv).toFixed(1)}</span>
+                    <span>⚔ {formatWorkingVolume(readWorkingVolume(position.engaged_wv))}</span>
                     <span className={Number(position.unrealized_pnl) > 0 ? "profit" : Number(position.unrealized_pnl) < 0 ? "loss" : ""}>
                       {formatPnl(position)}
                     </span>

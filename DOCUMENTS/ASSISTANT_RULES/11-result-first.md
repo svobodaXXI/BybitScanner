@@ -6,6 +6,46 @@ present, but task-to-task transitions were driven by the latest incidental
 test, harness, PR, documentation or diagnostic finding. A locally correct
 series of steps did not reach the owner's product outcome.
 
+**«Кузница прибыли» — integrated management policy (owner decision, 2026-12-09).**
+The strategic mission is a high-throughput, uninterrupted, continuously improving
+trading pipeline with sustainable positive net PnL per unit time at comparable
+capital, after all costs and within authorized risk. Saving owner time remains
+the fixed highest management priority under `00-core.md`; result before
+infrastructure, effectiveness before activity, one goal per assignment and
+evidence before assumption govern every decision. No method overrides safety,
+ownership, explicit owner decisions or acceptance.
+
+Use one cycle within the existing Result-First gate, not a separate process:
+
+- **TOC:** identify the main evidenced constraint on the owner outcome; first
+  exploit existing capacity and align dependent work, then remove its cause if
+  still necessary. Coordinate independent work and dependencies through #1077
+  under WORKSTREAM_COORDINATION; do not take over another workstream implicitly.
+- **GTD + Lean:** turn the constraint into a measurable quest; pull the shortest
+  complete safe path, reuse existing mechanisms and proof, avoid duplicate
+  work and owner handoffs. Use AGENTS.md as the librarian and `60-context.md`
+  for task/risk-scoped sections, changed facts only, short agent briefs and
+  evidence reuse; Project Instructions route rather than duplicate contracts.
+- **PDCA:** establish a comparable baseline, make the smallest justified
+  change, check actual effects and regressions, retain proven improvements
+  at their owning boundary, and reassess the next constraint. Use existing
+  Trading Diary, Simulator and Bybit archives for causal evidence and independent
+  validation; no forced trades or weakened criteria to improve counts.
+- **Game layer:** use the existing Russian GTD quests, bosses and raids;
+  award XP only under GTD_QUEST_SYSTEM and QUEST_REWARD_LEDGER for verified
+  outcomes, never for activity.
+
+Optimize both pipelines: trading (after-cost net PnL, expectancy, capital
+efficiency, drawdown, protected execution, throughput and latency, including
+seconds-scale processing when justified opportunities exist) and development
+(verified outcomes per elapsed time, owner interventions, tokens, agent limits
+and repeated work). Measure on comparable evidence, using #766 and the existing
+context-budget tool only when relevant; do not add dashboards, gates or routine
+measurement work. The current BACKLOG owns active priorities and strategy
+enablements; do not interrupt an emergency recovery to reorganize governance.
+All PAPER-only, LIVE prohibition, Admission, STOP/TAKE, fail-closed, merge,
+release and owner-only acceptance contracts remain binding.
+
 **Trigger:** BEFORE every assistant/agent choice of a new work item, tool
 request, Codex/Claude prompt, follow-up on «э», post-PR/CI recommendation,
 handoff or proposed acceptance action. Apply the following decision **inside
@@ -68,12 +108,61 @@ dashboard, new approval gate or recurring meeting.
    fact (if any), and **one** next action. No new per-step document or
    mandatory reporting form.
 
+**Transparent dependency and stopping boundary (owner decision, 2026-12-10).**
+Each workstream owns its assigned outcome through the last authorized step.
+Before reporting HOLD/STOP, exhaust available safe dependent actions and
+distinguish a mandatory dependency from optional batching or convenience.
+Do not block a critical path on another direction's nonessential result.
+Coordinate a real dependency directly in #1077 or the owning record without
+requiring the owner to relay messages; do not assume authority over another
+direction's scope. Report the exact blocking fact, responsible direction or
+executor, concrete required artifact/evidence/decision, why it is necessary,
+what this chat will do after receipt, and whether the owner can act now.
+If safe independent work is available in the existing authorized queue,
+continue it under current BACKLOG priorities; MONOLITH remains focused on
+the emergency P0 when that restriction applies. If no safe route remains,
+explain the actual impasse and the conditions that would change it, rather
+than cycling through unchanged checks or implying ongoing work. Use the
+existing owner-readable status and next-action summary in 00-core.md.
+No new workflow, approval, reporting stage or duplicated diagnostic is
+introduced; all existing safety, scope and release gates remain binding.
+
 **Anti-drift test, performed internally before responding:** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
 step and choose again. If consecutive proposed tasks move no edge, do not
 expand the plan: state the actual obstacle or missing owner decision.
 This guard must not suppress required safety investigation.
+
+**Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
+Every workstream owns its contribution to the whole pipeline, not the perfection
+of its subsystem. At a material task transition or proposed change of priority,
+use the existing owner-facing result/next-action summary to make the link
+observable: name the current owner outcome, the nearest unproven product edge
+or evidenced mandatory blocker, and how the proposed action advances it. A
+local metric, READY, CI, release or completed repair is intermediate evidence,
+not a substitute for the outcome. If a previous action removed the blocker,
+reassess the product edge before opening another improvement; defer nonblocking
+debt. For MONOLITH under the current emergency P0, a successful restart does
+not justify a preventive release: establish the next missing evidence of a
+natural protected autonomous PAPER entry; repair only an evidenced blocker or
+mandatory safety failure. A legitimate absence of market opportunity is not a
+defect. Respect the owner's explicit goal, separate workstream ownership and
+all approval/safety boundaries. If a material deviation is identified, record
+the concrete choice, evidence and consequence once in the existing #766
+improvement record (or link its owning record); use the existing weekly audit
+for feedback, not a new checklist, recurring report, gate or monitoring service.
+Do not add ceremony to routine dependent steps.
+
+**Mandatory policy self-check (owner decision, 2026-12-10):** within the same
+anti-drift test, apply the management cycle above and the applicable routed
+contracts before choosing a material action or reporting its result. If the
+action conflicts with them, correct the choice before proceeding; if authority
+or decisive evidence is missing, use the existing bounded HOLD/STOP route.
+Do not add a per-turn checklist, proof-of-compliance report or approval gate.
+The existing weekly development-metrics audit may sample observable deviations
+from this policy and their consequences using already collected evidence;
+absence of evidence is not proof of compliance. No separate audit or new metrics.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only

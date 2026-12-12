@@ -42,6 +42,9 @@ on:
       - "tools/inspect_bybit_historical_pair.py"
       - "tests/test_bybit_historical_archive_pair.py"
       - "terminal/market_data/pattern_flow_observer.py"
+      - "terminal/market_data/passive_box_replay.py"
+      - "terminal/market_data/sustained_absorption.py"
+      - "tests/test_sustained_absorption.py"
       - "terminal/market_data/pattern_flow_shadow_evidence.py"
       - "tests/test_robot_pattern_flow_shadow_evidence.py"
       - "tests/test_robot_pattern_flow_observer.py"
@@ -89,6 +92,8 @@ on:
       - "tests/test_robot_breakout_monitor.py"
       - "tests/test_robot_protected_postfill_recovery.py"
       - "tests/test_robot_recovery_coordinator.py"
+      - "robot_restart_recovery.py"
+      - "tests/test_robot_restart_recovery.py"
       - "tests/test_terminal_paper_http.py"
       - "tests/test_terminal_persistence.py"
       - "tests/test_robot_approved_historical_limit_proof.py"
@@ -174,7 +179,7 @@ jobs:
       - name: Verify shared causal Impulse Flow rules without order runtime
         run: python -m unittest tests.test_robot_entry_flow_evidence tests.test_robot_pattern_flow_overlay tests.test_wedge_candle_exhaustion_research tests.test_wedge_arc_candle_research tests.test_bybit_historical_archive_pair -v
       - name: Verify no autonomous Impulse candidate and verified read-only flow source
-        run: python -m unittest tests.test_robot_pattern_flow_source tests.test_robot_pattern_flow_observer tests.test_robot_pattern_flow_shadow_evidence -v
+        run: python -m unittest tests.test_robot_pattern_flow_source tests.test_robot_pattern_flow_observer tests.test_robot_pattern_flow_shadow_evidence tests.test_sustained_absorption -v
       - name: Verify publicTrade observation without order runtime
         run: python -m unittest tests.test_public_trade_impulse_observation -v
       - name: Verify subscribed-only Scanner source diagnostics
@@ -323,6 +328,7 @@ jobs:
           tests.test_robot_entry_limit
           tests.test_robot_breakout_monitor
           tests.test_robot_recovery_coordinator
+          tests.test_robot_restart_recovery.RobotRestartRecoveryTests.test_mirror_pending_entry_restart_preserves_exact_order_and_epoch
           tests.test_robot_breakout_monitor_admission_catchup
           tests.test_robot_breakout_monitor_late_admission
           tests.test_robot_late_admission

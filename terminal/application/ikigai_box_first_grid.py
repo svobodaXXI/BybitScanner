@@ -109,10 +109,31 @@ class BoxImpulseLimitIntent:
     maximum_allowed_loss: Decimal
 
 
+def _box_impulse_stop_not_crossed(direction: str, book, stop: Decimal) -> bool:
+    """Same executable exit-side STOP boundary at intent and owned LIMIT match."""
+    if not stop.is_finite() or stop <= 0:
+        return False
+    if direction == "LONG":
+        quote = book.bids[0].price.value
+        return quote.is_finite() and quote > stop
+    if direction == "SHORT":
+        quote = book.asks[0].price.value
+        return quote.is_finite() and 0 < quote < stop
+    return False
+
+
+def _box_reject(rejection: list[str] | None, reason: str) -> None:
+    # Record only the first failed existing gate, without logging or I/O on owner.
+    if rejection is not None and not rejection:
+        rejection.append(reason)
+    return None
+
+
 def build_box_impulse_limit_intent(
     record: RobotCandidateRecord, source: RobotCandidateRecord,
     receipt, book, *, quantity: Decimal, qty_step: Decimal,
     maximum_allowed_loss_usdt: Decimal, now_ms: int, max_book_age_ms: int,
+    rejection: list[str] | None = None,
 ) -> BoxImpulseLimitIntent | None:
     """One price-bounded LIMIT under the owner-approved vNext first-attempt terms.
 
@@ -151,7 +172,7 @@ def build_box_impulse_limit_intent(
                 or type(record.updated_at_ms) is not int
                 or type(record.approved_at_ms) is not int
                 or not 0 <= record.approved_at_ms <= record.updated_at_ms <= now_ms):
-            return None
+            return _box_reject(rejection, "INTENT_INPUT_OR_IDENTITY")
         # The original grid planner remains the sole source of frozen bounds,
         # direction, quantities and tick-normalized TAKE/STOP inputs.
         slots = build_box_first_grid_specs(source, created_at_ms=now_ms)
@@ -159,9 +180,9 @@ def build_box_impulse_limit_intent(
         if (record.robot_state["direction"] != direction
                 or any(s.quantity != slots[0].quantity for s in slots)
                 or quantity > slots[0].quantity):
-            return None
+            return _box_reject(rejection, "INTENT_PLAN_QUANTITY")
         if not isinstance(receipt, BoxRecentPrintJoin):
-            return None
+            return _box_reject(rejection, "INTENT_RECEIPT_MISSING")
         bound, flow = receipt.absorption, receipt.print_transition
         metric = bound.observation
         if (bound.candidate_id != record.candidate_id
@@ -190,18 +211,18 @@ def build_box_impulse_limit_intent(
                 or not metric.repeated_recovery_observed
                 or not (flow.buy_wave_accelerating if direction == "LONG"
                         else flow.sell_wave_accelerating)):
-            return None
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF")
         if (not isinstance(book, NormalizedOrderBook)
                 or book.symbol != source.symbol or book.health is not BookHealth.READY
                 or type(book.received_at_ms) is not int
                 or not 0 <= now_ms - book.received_at_ms <= max_book_age_ms
                 or not book.bids or not book.asks
                 or book.bids[0].price.value >= book.asks[0].price.value):
-            return None
+            return _box_reject(rejection, "INTENT_BOOK_UNREADY")
         if any(stamp is not None and (type(stamp) is not int
                 or not 0 <= stamp <= now_ms) for stamp in (
                     book.source_event_at_ms, book.source_matching_engine_cts_ms)):
-            return None
+            return _box_reject(rejection, "INTENT_BOOK_CLOCK")
         side = slots[0].side
         price = (book.asks[0].price.value if direction == "LONG"
                  else book.bids[0].price.value)
@@ -209,13 +230,15 @@ def build_box_impulse_limit_intent(
         tick = _decimal(inputs["tick_size"], "frozen tick")
         if (not isinstance(price, Decimal) or not price.is_finite()
                 or price <= 0 or price % tick):
-            return None
+            return _box_reject(rejection, "INTENT_PRICE_TICK")
         p1, p4 = slots[0].price, slots[3].price
         if not (p4 < price <= p1 if direction == "LONG" else p1 <= price < p4):
-            return None
+            return _box_reject(rejection, "INTENT_PRICE_OUTSIDE_GRID")
         stop = robot_protection.box_stop_for_actual_entry(
             source.signal_snapshot, average_entry=price,
         )
+        if not _box_impulse_stop_not_crossed(direction, book, stop):
+            return _box_reject(rejection, "INTENT_STOP_CROSSED")
         rr = robot_protection.box_actual_fill_net_rr(
             source.signal_snapshot, average_entry=price, stop=stop,
         )
@@ -224,13 +247,13 @@ def build_box_impulse_limit_intent(
         # No invented slippage allowance or unlimited account-risk budget.
         fee_rates = tuple(Decimal(inputs[k]) for k in ("entry_fee_rate", "stop_fee_rate"))
         if any(not fee.is_finite() or not 0 <= fee < 1 for fee in fee_rates):
-            return None
+            return _box_reject(rejection, "INTENT_FEE_INVALID")
         loss = position_worst_case_loss_usdt(
             direction=direction, quantity=quantity, entry_price=price,
             stop_price=stop, fee_rate=max(fee_rates),
         )
         if rr < 2 or loss is None or loss <= 0 or loss > maximum_allowed_loss_usdt:
-            return None
+            return _box_reject(rejection, "INTENT_RR_OR_RISK")
         # One stable identity for the first attempt, not one identity per poll.
         identity = hashlib.sha256(
             f"{BOX_IMPULSE_LIMIT_MODE}\0{source.candidate_id}\0{record.candidate_id}".encode()
@@ -255,26 +278,33 @@ def build_box_impulse_limit_intent(
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
             robot_protection.RobotProtectionError):
-        return None
+        return _box_reject(rejection, "INTENT_INVALID_FACTS")
 
 
 def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
+    limit, _ = _box_impulse_account_limit_and_portfolio(
+        store, account, now_ms=now_ms, daily_marks=daily_marks)
+    return limit
+
+
+def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_marks):
     """Reuse the existing account headroom and portfolio collectors.
 
-    The legacy loss collector only bounds pending Box orders. An unowned
-    or non-Box working LIMIT cannot be silently omitted from its commitments.
-    The existing candidate reservation already occupies one RO; do not charge
-    a second RO for its one smaller order.
+    Pending Box and exactly owned standalone boundary LIMITs are bounded.
+    Unknown working LIMITs cannot be silently omitted from commitments.
+    Existing candidate reservations establish identity, not executed exposure.
+    Retain the loss commitment checks; actual exposure is fenced on fill.
     """
     from mirror_retest_sidecar import read_account_facts
     from retest_account_risk import DECISION_OK, account_risk_limit
-    from terminal.application.robot_portfolio import collect_portfolio_facts
+    from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
-    portfolio = collect_portfolio_facts(store, account)
-    if (portfolio.get("available") is not True
-            or type(portfolio.get("occupied_ro")) is not int
-            or not 0 <= portfolio["occupied_ro"] <= portfolio["cap_ro"]):
-        return None
+    portfolio = collect_portfolio_facts(
+        store, account, auto_decisions=(),
+        robot_candidates=store.load_robot_candidates_for_portfolio(
+            account, plan_only_status="BOX_PLAN_ONLY"))
+    if not paper_open_exposure_ready(portfolio):
+        return None, portfolio
     active = store.load_active_paper_limits_for_account(account)
     if active:
         candidates = store.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
@@ -286,20 +316,25 @@ def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
             if not isinstance(source_id, str):
                 continue
             owners.update(o.order_id.value for o in store.load_box_order_ownership(source_id))
-        if any(order.order_id.value not in owners for order in active):
-            return None
+        from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+        for order in active:
+            if order.order_id.value in owners:
+                continue
+            matches = [candidate for candidate in candidates if candidate.symbol == order.symbol]
+            if len(matches) != 1 or native_pending_entry_loss(store, matches[0], order) is None:
+                return None, portfolio
     facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks)
     risk = account_risk_limit(daily_gate=facts.daily_gate,
                               committed_worst_case_usdt=facts.committed_worst_case_usdt)
-    return risk.limit_usdt if risk.decision == DECISION_OK else None
+    return (risk.limit_usdt if risk.decision == DECISION_OK else None), portfolio
 
 
 def commit_box_impulse_entry(
     store, *, candidate_id: str, expected_revision: int, expected_ready_version: int,
     get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
-    max_book_age_ms: int,
+    max_book_age_ms: int, rejection: list[str] | None = None,
 ) -> RobotCandidateRecord | None:
-    """Atomic owner-side first-entry primitive, not a production activation.
+    """Atomic owner-side standalone Box entry, including already admitted STOP retries.
 
     Caller must select the approved standalone mode and arm protection first.
     Callbacks read only already-available in-process facts; no network IO.
@@ -325,38 +360,42 @@ def commit_box_impulse_entry(
                 or record.robot_state.get("execution") not in (None, {})
                 or record.robot_state.get("mirror_parent_candidate_id") is not None
                 or store.robot_symbol_quarantine_candidate_ids(account, record.symbol)):
-            return None
+            return _box_reject(rejection, "COMMIT_CANDIDATE_OR_READY")
         source_id = record.signal_snapshot.get("source_box_candidate_id")
         if not isinstance(source_id, str):
-            return None
+            return _box_reject(rejection, "COMMIT_SOURCE_ID")
         source = store.get_robot_candidate(source_id)
         if source is None or source.status != "BOX_PLAN_ONLY":
-            return None
+            return _box_reject(rejection, "COMMIT_SOURCE_PLAN")
         if store.load_box_order_ownership(source_id):
-            return None
+            return _box_reject(rejection, "COMMIT_SOURCE_OWNED")
         if any(c.candidate_id != candidate_id for c in
                store.load_active_robot_candidates_for_symbol(account, record.symbol)):
-            return None
+            return _box_reject(rejection, "COMMIT_SYMBOL_OWNED")
         key = PositionKey(account, Category.LINEAR, record.symbol, 0)
         position = store.get_position_projection(key)
         if (position is not None and (position.side is not PositionSide.FLAT
                                      or position.quantity.value != 0)):
-            return None
+            return _box_reject(rejection, "COMMIT_NONFLAT")
         if (store.load_active_paper_limits(account, record.symbol)
                 or store.get_protection_projection(key) is not None
                 or any(o.symbol == record.symbol for o in
                        store.load_unresolved_paper_protection_obligations(account))):
-            return None
+            return _box_reject(rejection, "COMMIT_EXISTING_LIMIT_OR_PROTECTION")
         attempt = store.get_robot_reentry_attempt_index(account, candidate_id)
-        if attempt not in (None, 1):
-            return None
+        if attempt not in (None, 1, 2, 3):
+            return _box_reject(rejection, "COMMIT_ATTEMPT_INDEX")
+        retry = attempt in (2, 3)
+        if retry and (position is None or position.sync_state != "synced"
+                      or not store.prove_approved_candidate_never_traded(record)):
+            return _box_reject(rejection, "COMMIT_RETRY_FLAT_PROOF")
         if coverage_ready(record.symbol.value) is not True:
-            return None
-        maximum = _box_impulse_account_limit(
+            return _box_reject(rejection, "COMMIT_COVERAGE_UNREADY")
+        maximum, portfolio = _box_impulse_account_limit_and_portfolio(
             store, account, now_ms=clock_ms(), daily_marks=daily_marks,
         )
         if maximum is None:
-            return None
+            return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
         # The existing account collector reserves the full legacy grid's
         # planned loss while this genuine ENTRY remains working. Do not
         # exceed that conservative existing accounting bound or the exact
@@ -367,27 +406,47 @@ def commit_box_impulse_entry(
         if reserved is not None:
             maximum = min(maximum, reserved)
         if instrument.tick_size != _decimal(source.signal_snapshot["inputs"]["tick_size"], "tick"):
-            return None
+            return _box_reject(rejection, "COMMIT_TICK_MISMATCH")
         quantity = floor_to_step(min(_decimal(plan["limit_quantities"][0], "slice"),
                                      instrument.max_order_quantity), instrument.quantity_step)
         if quantity < instrument.min_order_quantity:
-            return None
+            return _box_reject(rejection, "COMMIT_QUANTITY_MIN")
+        if "entry_capital_stage" in record.robot_state:
+            from terminal.application.robot_portfolio import _entry_capital_from_facts
+            # The account check above already collected these exact durable
+            # facts under this BEGIN IMMEDIATE; no writes intervened. Reuse
+            # them only here, never across transactions or from a caller cache.
+            # Retain exact identity and the canonical fail-closed predicate.
+            if (store.get_robot_candidate(candidate_id) != record
+                    or not _entry_capital_from_facts(record, portfolio)):
+                return _box_reject(rejection, "COMMIT_CAPITAL")
         receipt, book = get_receipt(record), get_book(record.symbol.value)
         intent = build_box_impulse_limit_intent(
             record, source, receipt, book, quantity=quantity, qty_step=instrument.quantity_step,
             maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms,
+            rejection=rejection,
         )
         if intent is None:
-            return None
+            return _box_reject(rejection, "COMMIT_INTENT_UNPROVEN")
         spec = intent.order
         if (not instrument.min_price <= spec.price <= instrument.max_price
                 or spec.price * spec.quantity < instrument.min_notional_value
                 or coverage_ready(record.symbol.value) is not True
                 or get_receipt(record) != receipt
                 or get_book(record.symbol.value) != book):
-            return None
+            return _box_reject(rejection, "COMMIT_FINAL_MARKET_OR_COVERAGE")
         if clock_ms() > intent.expires_at_ms:
-            return None
+            return _box_reject(rejection, "COMMIT_DEADLINE")
+        if retry:
+            from terminal.application.robot_reentry_adapter import read_reserved_native_stop_retry
+            # The frozen source plan's attempt=1 is its immutable schema,
+            # not the logical campaign attempt. Never reopen the old source
+            # or reserve another attempt here. Require fresh flow after the
+            # new plan's actual confirmation, Admission and reservation.
+            if (reserved is None or read_reserved_native_stop_retry(
+                    store, account, record=record, flow_start_ms=receipt.start_ms,
+                    flow_end_ms=receipt.end_ms, now_ms=clock_ms()) != reserved):
+                return _box_reject(rejection, "COMMIT_RETRY_LINEAGE")
         # Existing FLAT journal baseline, single real ENTRY identity and
         # candidate intent share the very same BEGIN IMMEDIATE. No synthetic
         # slots. An exception rolls back all three, including the risk record.
@@ -472,7 +531,7 @@ def box_impulse_entry_window_valid(record, order, *, ready_version, event_ms, no
 
 
 def box_impulse_event_price_valid(record, book):
-    """Keep actual executable price inside the frozen envelope, even on a gap."""
+    """Require the frozen entry envelope and the durable reserved STOP on this book."""
     from terminal.market_data.models import BookHealth, NormalizedOrderBook
     try:
         plan = record.signal_snapshot["plan"]
@@ -482,6 +541,12 @@ def box_impulse_event_price_valid(record, book):
         if (not isinstance(book, NormalizedOrderBook) or book.health is not BookHealth.READY
                 or book.symbol != record.symbol or not book.bids or not book.asks
                 or book.bids[0].price.value >= book.asks[0].price.value):
+            return False
+        # The post-fill Box lifecycle retains this reserved STOP as its
+        # minimum protection (never widens it on price improvement).
+        intent = record.robot_state["execution"]["box_impulse_intent"]
+        stop = _decimal(intent["stop_price"], "reserved impulse STOP")
+        if not _box_impulse_stop_not_crossed(direction, book, stop):
             return False
         if direction == "LONG":
             return p4 < book.asks[0].price.value <= p1

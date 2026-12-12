@@ -315,6 +315,64 @@ def triangle_flow_bounds(record, event_ms: int):
         return None
 
 
+def wedge_flow_bounds(record, event_ms: int):
+    """Frozen Wedge boundaries in the forming M1 slot, without a candle trigger."""
+    from decimal import Decimal
+    from scanner_geometry_cursor import (
+        ScannerGeometryCursorError, build_scanner_geometry_cursor_anchor,
+        project_frozen_geometry_to_robot_1m, project_latest_geometry_index,
+    )
+
+    try:
+        snapshot, state = record.signal_snapshot, record.robot_state
+        if (type(event_ms) is not int or event_ms <= 0
+                or record.status != "APPROVED"
+                or record.trading_account_id.value != "paper"
+                or snapshot.get("symbol") != record.symbol.value
+                or snapshot.get("pattern") not in _PATTERN_DIRECTION
+                or state.get("phase") != PHASE_WAITING_BREAKOUT
+                or state.get("execution") not in (None, {})
+                or state.get("breakout_index") is not None
+                or state.get("retest_index") is not None
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int
+                or not 0 <= record.approved_at_ms <= record.updated_at_ms <= event_ms):
+            return None
+        frozen = _validate_state(snapshot, state)
+        timeframe = snapshot.get("scanner_source_timeframe")
+        source_ms = snapshot.get("scanner_source_candle_time_ms")
+        if (timeframe not in ("1", "5")
+                or type(source_ms) is not int or source_ms <= 0
+                or source_ms % (int(timeframe) * 60_000)
+                or snapshot.get("robot_handoff_ready") is not True):
+            return None
+        expected = project_frozen_geometry_to_robot_1m(
+            snapshot["geometry"], source_timeframe=timeframe,
+        )
+        source_index = expected["current_index"]
+        if (snapshot.get("robot_geometry") != expected
+                or snapshot.get("scanner_geometry_cursor") != build_scanner_geometry_cursor_anchor(
+                    geometry_index=source_index, source_candle_time_ms=source_ms, timeframe="1")
+                or state["geometry_cursor"] < source_index
+                or event_ms < source_ms + int(timeframe) * 60_000
+                or event_ms < source_ms + (state["geometry_cursor"] - source_index + 1) * 60_000):
+            return None
+        coordinate = Decimal(source_index) + Decimal(event_ms - source_ms) / Decimal(60_000)
+        if coordinate >= Decimal(str(frozen["apex_index"])):
+            return None
+        index = project_latest_geometry_index(
+            snapshot, latest_closed_candle_time_ms=event_ms // 60_000 * 60_000,
+        )
+        lower = Decimal(str(boundary_price(snapshot, side="lower", geometry_index=index)))
+        upper = Decimal(str(boundary_price(snapshot, side="upper", geometry_index=index)))
+        if not (lower.is_finite() and upper.is_finite() and 0 < lower < upper):
+            return None
+        return lower, upper
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
+            RobotStateMachineError, ScannerGeometryCursorError):
+        return None
+
+
 def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     """Stage the candle context; skip all M1 constituents of the closed M5 bar."""
     if not isinstance(candidate, Mapping) or candidate.get("status") != "APPROVED":

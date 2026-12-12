@@ -23,6 +23,7 @@ export type PaperAllocation = {
   allocation_role: "OPEN" | "REVERSAL_OPEN" | "INCREASE" | "REDUCE" | "CLOSE";
   controller: "ROBOT" | "MANUAL";
   robot_exit_action?: RobotExitAction;
+  robot_partial_reason?: "PLUS_TWO_R" | "IMPULSE_FADE";
 };
 
 export type D2DecisionObservation = {
@@ -79,6 +80,9 @@ export type PaperCandidateGeometry = {
 };
 
 export type PaperBoxPlanGeometry = {
+  source_candidate_id: string;
+  robot_candidate_id: string;
+  source_snapshot_sha256: string;
   decision_time_ms: number;
   a_time_ms: number;
   b_time_ms: number;
@@ -121,6 +125,13 @@ export type PaperBreakevenStop = {
   stop_price: string;
 };
 
+export type PaperSufficientStop = {
+  kind: "NO_CHANGE";
+  partial_execution_id: string;
+  occurred_at_ms: number;
+  stop_price: string;
+};
+
 export type PaperEpisodeFacts = {
   schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1";
   namespace: "PAPER_READ_ONLY";
@@ -143,7 +154,36 @@ export type PaperEpisodeFacts = {
   geometry_revisions?: GeometryRevisionObservation[];
   campaign_context?: PaperCampaignContext;
   robot_breakeven_stop?: PaperBreakevenStop;
+  robot_breakeven_stop_unchanged?: PaperSufficientStop;
 };
+
+/** Keep the proven partial → STOP amendment → terminal close order when
+ * exchange timestamps tie. Other rows keep their original sorted slots. */
+export function orderPaperTimeline<T extends { id: string; timeMs: number; executionId?: string }>(
+  rows: T[], facts: Pick<PaperEpisodeFacts, "robot_breakeven_stop" | "robot_breakeven_stop_unchanged" | "closed_at_ms" | "execution_allocations">,
+): T[] {
+  const ordered = [...rows].sort((a, b) => a.timeMs - b.timeMs || a.id.localeCompare(b.id));
+  const stop = facts.robot_breakeven_stop ?? facts.robot_breakeven_stop_unchanged;
+  if (!stop || stop.occurred_at_ms !== facts.closed_at_ms) return ordered;
+  const stopId = "action_id" in stop ? "stop:" + stop.action_id
+    : "stop:unchanged:" + stop.partial_execution_id;
+  if (!ordered.some(row => row.id === stopId && row.timeMs === stop.occurred_at_ms) ||
+      !ordered.some(row => row.executionId === stop.partial_execution_id && row.timeMs <= stop.occurred_at_ms))
+    return ordered;
+  const closeIds = new Set(facts.execution_allocations
+    .filter(row => row.allocation_role === "CLOSE" && row.occurred_at_ms === stop.occurred_at_ms)
+    .map(row => row.execution_id));
+  const rank = (row: T): number => {
+    if (row.timeMs !== stop.occurred_at_ms) return -1;
+    if (row.executionId === stop.partial_execution_id) return 0;
+    if (row.id === stopId) return 1;
+    if (row.executionId !== undefined && closeIds.has(row.executionId)) return 2;
+    return -1;
+  };
+  const linked = ordered.filter(row => rank(row) >= 0).sort((a, b) => rank(a) - rank(b));
+  let next = 0;
+  return ordered.map(row => rank(row) >= 0 ? linked[next++] : row);
+}
 
 export type PaperMarker = {
   time_ms: number;
@@ -496,6 +536,9 @@ function parseBoxPlanGeometry(raw: unknown, facts: Record<string, unknown>, open
   if (!Array.isArray(row.limit_prices) || row.limit_prices.length !== 4)
     throw new Error("Неполная сетка Box");
   const result = {
+    source_candidate_id: row.source_candidate_id,
+    robot_candidate_id: row.source_candidate_id.replace(/^box-plan-/, "box-robot-"),
+    source_snapshot_sha256: row.source_snapshot_sha256,
     decision_time_ms: decision, a_time_ms: a, b_time_ms: b,
     anchors: { a_price: decimal(anchors.a_price, "A", true), b_price: decimal(anchors.b_price, "B", true) },
     fibonacci: { f1: decimal(fib.f1, "F1", true), f1618: decimal(fib.f1618, "F1.618", true),
@@ -533,6 +576,27 @@ export function visibleBoxPlan(facts: PaperEpisodeFacts | null, overlay: PaperOv
   const plan = facts?.box_plan_geometry;
   return overlay.status === "MATCHED" && plan && at !== null && at >= plan.decision_time_ms
     ? plan : undefined;
+}
+
+/** The scanner's decision_time_ms is the as-of candle's open time,
+ * not a wall-clock calculation or approval timestamp. The episode proves
+ * the frozen plan by first fill; do not reveal a runtime decision earlier. */
+export function visibleBoxPlanTimeline(facts: PaperEpisodeFacts | null, overlay: PaperOverlay, at: number | null) {
+  const plan = visibleBoxPlan(facts, overlay, at);
+  if (!plan || !facts || at === null || at < facts.opened_at_ms) return [];
+  return [{
+    id: "box-plan:" + plan.source_candidate_id,
+    timeMs: facts.opened_at_ms,
+    category: "PAPER · замороженный торговый план",
+    summary: "План Ikigai Box подтверждён к первому входу · не решение Admission",
+    details: "Исходная свеча плана: " + new Date(plan.decision_time_ms).toISOString() +
+      " · время расчёта неизвестно · A " + plan.anchors.a_price + " · B " + plan.anchors.b_price +
+      " · плановые P1–P4: " + plan.limit_prices.join(" / ") +
+      " · выставление заявок не подтверждается этим событием",
+    provenance: "source_candidate_id " + plan.source_candidate_id +
+      " · robot_candidate_id " + plan.robot_candidate_id +
+      " · source_snapshot_sha256 " + plan.source_snapshot_sha256,
+  }];
 }
 
 /** Adapt immutable native Fibonacci anchors to the existing drawing tool.
@@ -740,6 +804,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
   if (f.owner === "ROBOT" && Array.isArray(f.robot_exit_actions)
       && f.robot_exit_actions.length <= allocations.length) {
     const labels = new Map<PaperAllocation, RobotExitAction>();
+    const reasons = new Map<PaperAllocation, "PLUS_TWO_R" | "IMPULSE_FADE">();
     let valid = true;
     for (const raw of f.robot_exit_actions) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) { valid = false; break; }
@@ -753,12 +818,20 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
                || ((action === "CATAPULT_FULL" || action === "CATAPULT_REMAINDER")
                    && item.allocation_role === "CLOSE"))) { valid = false; break; }
       labels.set(item, action as RobotExitAction);
+      if (action === "WEDGE_PARTIAL" &&
+          (row.partial_reason === "PLUS_TWO_R" || row.partial_reason === "IMPULSE_FADE"))
+        reasons.set(item, row.partial_reason);
     }
-    if (valid) for (const [item, label] of labels) item.robot_exit_action = label;
+    if (valid) for (const [item, label] of labels) {
+      item.robot_exit_action = label;
+      const reason = reasons.get(item);
+      if (reason) item.robot_partial_reason = reason;
+    }
   }
 
   let breakeven: PaperBreakevenStop | undefined;
-  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop !== undefined) {
+  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop !== undefined
+      && f.robot_breakeven_stop_unchanged === undefined) {
     try {
       const row = object(f.robot_breakeven_stop);
       const actionId = id(row.action_id, "action_id");
@@ -776,6 +849,24 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
           occurred_at_ms: stamp, previous_stop: previousStop, stop_price: stopPrice };
       }
     } catch { /* Missing or malformed optional proof never hides factual executions. */ }
+  }
+
+  let sufficient: PaperSufficientStop | undefined;
+  if (f.owner === "ROBOT" && f.cohort === "ROBOT" && f.robot_breakeven_stop === undefined
+      && f.robot_breakeven_stop_unchanged !== undefined) {
+    try {
+      const row = object(f.robot_breakeven_stop_unchanged);
+      const partialId = id(row.partial_execution_id, "partial_execution_id");
+      const stamp = time(row.occurred_at_ms, "occurred_at_ms");
+      const stopPrice = decimal(row.stop_price, "stop_price", true);
+      const partials = allocations.filter(a => a.execution_id === partialId &&
+        a.robot_exit_action === "WEDGE_PARTIAL");
+      if (row.kind === "NO_CHANGE" && Object.keys(row).length === 4 && partials.length === 1
+          && stamp >= partials[0].occurred_at_ms && stamp <= closed) {
+        sufficient = { kind: "NO_CHANGE", partial_execution_id: partialId,
+          occurred_at_ms: stamp, stop_price: stopPrice };
+      }
+    } catch { /* Optional evidence never hides factual executions. */ }
   }
 
   const d2 = f.setup_context !== undefined
@@ -817,6 +908,7 @@ export function parsePaperEpisodeFacts(input: unknown): PaperEpisodeFacts {
     ...(revisions ? { geometry_revisions: revisions } : {}),
     ...(campaign ? { campaign_context: campaign } : {}),
     ...(breakeven ? { robot_breakeven_stop: breakeven } : {}),
+    ...(sufficient ? { robot_breakeven_stop_unchanged: sufficient } : {}),
   };
 }
 

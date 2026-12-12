@@ -2,11 +2,11 @@
 
 Version:
 
-4.60
+4.62
 
 Date:
 
-2026-11-30
+2026-12-12
 
 Document Type:
 
@@ -68,6 +68,37 @@ before the summary. Nothing follows it. Before sending, check this format;
 do not claim a result, acceptance or authorization beyond the evidence.
 This is a universal communication rule, not an additional workflow stage,
 report, approval gate or change to trading/runtime authority.
+
+**OWNER-READABLE WORK STATUS AND NEXT ACTION — OWNER RULE 2026-12-10.**
+Clarity outranks brevity: the owner must not have to infer whether this chat
+can advance, who owns a dependency, or whether the owner can help. For every
+substantive response, distinguish proven results from what remains and explain
+the practical meaning of technical status codes in plain Russian. In the
+existing bold ИТОГ, explicitly identify the applicable next-action mode:
+
+- **Продолжаем:** name the concrete remaining authorized action this chat can
+  perform; if a new message is needed, say «Напиши „э“ — я …» with that action.
+- **Требуется твоё действие:** name the objectively necessary action now,
+  where/how to perform it and what it will achieve; use the existing
+  copy-ready and approval rules in 30-user-actions.md and 50-communication.md.
+- **Внешняя зависимость:** name the responsible direction, required concrete
+  result or evidence, why it is necessary, and this chat's next action after
+  it arrives; explicitly say whether the owner can help and whether «э»
+  can advance any useful remaining work now.
+- **Тупик / BLOCKED:** state the precise barrier, exhausted available safe
+  routes and what could actually unlock progress; if there is no available
+  path or owner action, say so plainly. Do not equate this with a temporary
+  dependency or merely ending a response.
+- **Завершено:** state the evidenced outcome and any distinct pending
+  acceptance; do not imply acceptance that has not occurred.
+
+Use the applicable mode naturally, not a mandatory five-section template or
+extra report. A normal chat does not continue working after its response
+without a new turn; never imply background work or monitoring unless an
+actual authorized automation exists. Do not solicit «э» merely to repeat an
+unchanged HOLD. The body provides enough explanation for the owner to make
+the next decision; the concise ИТОГ remains the final actionable summary.
+This changes communication only, not ownership, safety or approvals.
 
 Authority and reality are **scope-specific**, not a universal file-read order:
 
@@ -161,6 +192,46 @@ present, but task-to-task transitions were driven by the latest incidental
 test, harness, PR, documentation or diagnostic finding. A locally correct
 series of steps did not reach the owner's product outcome.
 
+**«Кузница прибыли» — integrated management policy (owner decision, 2026-12-09).**
+The strategic mission is a high-throughput, uninterrupted, continuously improving
+trading pipeline with sustainable positive net PnL per unit time at comparable
+capital, after all costs and within authorized risk. Saving owner time remains
+the fixed highest management priority under `00-core.md`; result before
+infrastructure, effectiveness before activity, one goal per assignment and
+evidence before assumption govern every decision. No method overrides safety,
+ownership, explicit owner decisions or acceptance.
+
+Use one cycle within the existing Result-First gate, not a separate process:
+
+- **TOC:** identify the main evidenced constraint on the owner outcome; first
+  exploit existing capacity and align dependent work, then remove its cause if
+  still necessary. Coordinate independent work and dependencies through #1077
+  under WORKSTREAM_COORDINATION; do not take over another workstream implicitly.
+- **GTD + Lean:** turn the constraint into a measurable quest; pull the shortest
+  complete safe path, reuse existing mechanisms and proof, avoid duplicate
+  work and owner handoffs. Use AGENTS.md as the librarian and `60-context.md`
+  for task/risk-scoped sections, changed facts only, short agent briefs and
+  evidence reuse; Project Instructions route rather than duplicate contracts.
+- **PDCA:** establish a comparable baseline, make the smallest justified
+  change, check actual effects and regressions, retain proven improvements
+  at their owning boundary, and reassess the next constraint. Use existing
+  Trading Diary, Simulator and Bybit archives for causal evidence and independent
+  validation; no forced trades or weakened criteria to improve counts.
+- **Game layer:** use the existing Russian GTD quests, bosses and raids;
+  award XP only under GTD_QUEST_SYSTEM and QUEST_REWARD_LEDGER for verified
+  outcomes, never for activity.
+
+Optimize both pipelines: trading (after-cost net PnL, expectancy, capital
+efficiency, drawdown, protected execution, throughput and latency, including
+seconds-scale processing when justified opportunities exist) and development
+(verified outcomes per elapsed time, owner interventions, tokens, agent limits
+and repeated work). Measure on comparable evidence, using #766 and the existing
+context-budget tool only when relevant; do not add dashboards, gates or routine
+measurement work. The current BACKLOG owns active priorities and strategy
+enablements; do not interrupt an emergency recovery to reorganize governance.
+All PAPER-only, LIVE prohibition, Admission, STOP/TAKE, fail-closed, merge,
+release and owner-only acceptance contracts remain binding.
+
 **Trigger:** BEFORE every assistant/agent choice of a new work item, tool
 request, Codex/Claude prompt, follow-up on «э», post-PR/CI recommendation,
 handoff or proposed acceptance action. Apply the following decision **inside
@@ -223,12 +294,61 @@ dashboard, new approval gate or recurring meeting.
    fact (if any), and **one** next action. No new per-step document or
    mandatory reporting form.
 
+**Transparent dependency and stopping boundary (owner decision, 2026-12-10).**
+Each workstream owns its assigned outcome through the last authorized step.
+Before reporting HOLD/STOP, exhaust available safe dependent actions and
+distinguish a mandatory dependency from optional batching or convenience.
+Do not block a critical path on another direction's nonessential result.
+Coordinate a real dependency directly in #1077 or the owning record without
+requiring the owner to relay messages; do not assume authority over another
+direction's scope. Report the exact blocking fact, responsible direction or
+executor, concrete required artifact/evidence/decision, why it is necessary,
+what this chat will do after receipt, and whether the owner can act now.
+If safe independent work is available in the existing authorized queue,
+continue it under current BACKLOG priorities; MONOLITH remains focused on
+the emergency P0 when that restriction applies. If no safe route remains,
+explain the actual impasse and the conditions that would change it, rather
+than cycling through unchanged checks or implying ongoing work. Use the
+existing owner-readable status and next-action summary in 00-core.md.
+No new workflow, approval, reporting stage or duplicated diagnostic is
+introduced; all existing safety, scope and release gates remain binding.
+
 **Anti-drift test, performed internally before responding:** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
 step and choose again. If consecutive proposed tasks move no edge, do not
 expand the plan: state the actual obstacle or missing owner decision.
 This guard must not suppress required safety investigation.
+
+**Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
+Every workstream owns its contribution to the whole pipeline, not the perfection
+of its subsystem. At a material task transition or proposed change of priority,
+use the existing owner-facing result/next-action summary to make the link
+observable: name the current owner outcome, the nearest unproven product edge
+or evidenced mandatory blocker, and how the proposed action advances it. A
+local metric, READY, CI, release or completed repair is intermediate evidence,
+not a substitute for the outcome. If a previous action removed the blocker,
+reassess the product edge before opening another improvement; defer nonblocking
+debt. For MONOLITH under the current emergency P0, a successful restart does
+not justify a preventive release: establish the next missing evidence of a
+natural protected autonomous PAPER entry; repair only an evidenced blocker or
+mandatory safety failure. A legitimate absence of market opportunity is not a
+defect. Respect the owner's explicit goal, separate workstream ownership and
+all approval/safety boundaries. If a material deviation is identified, record
+the concrete choice, evidence and consequence once in the existing #766
+improvement record (or link its owning record); use the existing weekly audit
+for feedback, not a new checklist, recurring report, gate or monitoring service.
+Do not add ceremony to routine dependent steps.
+
+**Mandatory policy self-check (owner decision, 2026-12-10):** within the same
+anti-drift test, apply the management cycle above and the applicable routed
+contracts before choosing a material action or reporting its result. If the
+action conflicts with them, correct the choice before proceeding; if authority
+or decisive evidence is missing, use the existing bounded HOLD/STOP route.
+Do not add a per-turn checklist, proof-of-compliance report or approval gate.
+The existing weekly development-metrics audit may sample observable deviations
+from this policy and their consequences using already collected evidence;
+absence of evidence is not proof of compliance. No separate audit or new metrics.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only
@@ -511,8 +631,10 @@ Payload intended for copying, pasting, sending, or execution must appear alone i
 Immediately before an external-tool payload, state what to copy, where to paste it, whether to run/send it, and
 whether the result must be returned. Explanations remain outside the block.
 
-If an exact user reply is required—even `да`, `A`, `готово`, or `разрешаю`—use `Сейчас сделай:` followed by a
-copy-ready block.
+If an exact user reply is required, apply `50-communication.md` §2.2.5 first. For mandatory approvals,
+use functional affirmative and decline reply buttons when available, not a copy-ready reply block.
+Use `Сейчас сделай:` with an exact copy-ready reply only when functional reply buttons are unavailable
+or the required reply is not a suitable short choice. Commands and external-tool payloads remain copy-ready.
 
 For dependent commands:
 
@@ -525,23 +647,30 @@ Independent safe commands may be batched, only within the limit of `2.2.2 COMMAN
 include every prerequisite: application/terminal, directory, runtime activation, exact input location, required
 restart, and expected outcome. Never require the user to infer missing setup.
 
+**Complete host-file handoff — owner rule 2026-12-12.** Apply the owner-time priority in `00-core.md` and the Result-first gate in `11-result-first.md` to the actual handoff, not just file creation. When a host-local collector/download is objectively necessary and the owner must attach its output to this chat, give one copy-ready operation from the known host state: collect/download, verify success and the intended file exists (and is nonempty where applicable), then automatically open Windows Explorer with that exact file selected (`explorer.exe /select,...`), or open the exact output folder for multiple files. The only remaining owner action should be dragging/attaching the prepared output. If the file already exists, do not download again: open/select the existing file. Never open a stale or partial output after failure; report the actual error. Do not ask the owner to navigate a path, find a file, or run a second Explorer command after a successful collector. The verification and Explorer tail are part of the same bounded operation, not a separate dependent authorization or diagnostic turn. This does not authorize GUI control by an agent, uploads to third parties, runtime mutations, or bypass of any approval/safety boundary; it applies to owner-executed commands for evidence handoff, not delivery of assistant-created repository artifacts.
+
+**Complete reverse host-file handoff and recovery — owner rule 2026-12-12.** The same owner-time priority applies when an assistant-supplied non-repository research/evidence input must be executed or opened on the owner's host. Prefer one self-contained, copy-ready operation with no separate script download when practicable. If a separate artifact is necessary, verify its current availability to the owner, use the known exact filename and host location (resolve the actual Windows Downloads known folder rather than guessing a profile path), and automate bounded discovery, identity/uniqueness validation and execution. Do not execute an ambiguous, stale or unverified file; do not recursively search unrelated folders. If a user-mediated file picker or Explorer is genuinely necessary, initialize it in the known relevant directory, with the expected filename/filter where supported, never the default home directory when the target folder is known. A missing input is not a successful handoff: provide the missing artifact or a self-contained alternative before asking the owner to run it. After a failed handoff, use the observed error to repair only the failed stage and preserve successful work/cache; do not send the owner to manually hunt for a file or repeat successful collection. Include success-gated output verification and exact Explorer selection from the forward handoff above when the result must return to chat. This mechanical chain is one bounded operation, not a series of owner decisions. It does not authorize arbitrary downloaded-code execution, untrusted inputs, repository publication via the owner, runtime changes or a bypass of existing permissions.
+
 ### 2.2.1 USER-ACTION PREFLIGHT — HARD GATE
 
 Immediately before sending any response that requires user action, verify that:
 
 1. the action is objectively necessary now;
-2. the same required fact cannot be obtained directly by the assistant through an available repository/file connector
-   or other non-user tool; and if the fact is host-local, the requested action is an automated collector rather than
+2. the required fact or authorized operation cannot reasonably be obtained or completed directly by the assistant through
+   an available repository/file connector or other non-user tool; select the execution surface under `80-development.md` §7.0 before delegation; and if the fact is host-local, the requested action is an automated collector rather than
    a request for the owner to manually search, inspect, filter, correlate or transcribe diagnostic evidence;
 3. it is the next dependent step, not a premature later step;
 4. required terminal, process, directory, and runtime state is known;
 5. every command, text, or payload intended for copying is alone in a dedicated code block;
-6. any exact requested user reply—including `готово`, `да`, `PASS`, `A`, `э`, or another literal confirmation—is
-   itself in a copy-ready block introduced by `Сейчас сделай:`;
+6. any exact requested user reply follows §2.2.5: mandatory approval is a functional bounded affirmative/decline
+   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`.
+   For a necessary delegated agent prompt, §2.2.5 also requires a functional exact-payload copy control when available;
 7. current communication authority has been loaded and, if this protocol changed during the session, its changed
    communication/workflow sections have been reloaded;
 8. when the action operates on a project component, its real entrypoint, dependency chain and side effects have
    been resolved as required by `2.2.3`.
+
+9. for either direction of a host-file handoff, verify the complete applicable cycle above: input availability and exact location/identity, self-contained execution or correctly initialized necessary picker, recovery of only the failed stage, and success-gated Explorer selection/folder opening for output returned to chat. A guessed path, a picker in the wrong directory, or a printed output path alone does not pass.
 
 If any condition fails, correct the response before sending it. This is an enforcement/preflight gate for the
 existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
@@ -550,7 +679,7 @@ existing `COPY_READY_ACTION_BLOCK_RULE`, not a second copy-ready specification.
 
 One response contains at most 2 commands or blocks for the user to execute (PowerShell, bash, or any other shell).
 A chain joined with `;` or `&&`, and a multi-line script, each count as several commands. Dependent steps are given one
-per message, per `2.2`.
+per message, per `2.2`. A single bounded host-file handoff under `2.2` may include its internal input resolution, validation, execution, recovery and Explorer tail in one block; do not split that mechanical sequence into extra owner turns. Independent approvals and safety checkpoints are not batched by this exception.
 
 Everything the assistant can do automatically is done directly with authorized tools first. For host-only evidence or
 an authorized deterministic host operation, use one copy-ready PowerShell block under `80-development.md` §7.0 rather than agent
@@ -706,6 +835,16 @@ affirmative user message arrives and all applicable gates are satisfied. Do not
 infer consent from a generic reply, silence, CI status or another operation's
 approval. Existing trading, financial, destructive-action, PAPER/LIVE and
 owner-acceptance restrictions remain binding; this rule supplies no new authority.
+
+For a necessary delegated agent prompt (including Codex or Claude Code), first apply the owner-time priority in
+`00-core.md`, Result-first and `80-development.md` §7.0: complete authorized work directly whenever reasonably possible;
+never delegate merely to transfer work to the owner. If delegation is genuinely required, provide the entire bounded prompt
+alone in the copy-ready code block required by §2.2, and an available functional copy control that copies exactly that prompt
+(without explanation or manual selection). The code block's own functional copy control satisfies this requirement; if it is
+not available, offer a separate functional copy button when supported. A copy control does not send the prompt, execute work,
+or grant permission; any independent approval uses the affirmative/decline pair above. If functional copying is unavailable,
+retain the exact code block and state the limitation; never fabricate a control. Apply this through the existing §2.2.1 preflight,
+not a new workflow or gate.
 
 If functional buttons are unavailable, request the exact explicit authorization
 as text for a mandatory gate; for ordinary short choices a lettered list is
@@ -1610,6 +1749,10 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.62` closes the owner-time → execution routing → communication gap: preflight checks direct execution before delegation and functional exact-payload copying for necessary agent prompts; existing bounded approval buttons, code-block fallback, safety and trading authority remain unchanged.
+
+`4.61` makes strategic integrity observable at material Result-First transitions: connect the next action to the owner outcome and evidenced product edge/blocker in the existing summary; use #766 and the existing audit for significant drift. No new gate, safety or trading authority, or routine reporting obligation.
 
 `4.60` resolves the owner-reported short-iteration failure: concise prompts and focused checks are not execution-time limits; remove the ambiguous ten-minute stop wording and the legacy guide's stop-after-one-check wording. Continue to the complete authorized outcome or genuine blocker, preserve anti-loop safeguards, required verification and all merge/runtime/trading/acceptance gates.
 

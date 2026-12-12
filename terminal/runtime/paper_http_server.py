@@ -457,7 +457,11 @@ class BackendRuntimeIntentPorts:
         warm = getattr(self._runtime, "warm_robot_closed_candles", None)
         if warm is not None:
             warm()
-        return self._runtime.call(lambda runtime: runtime.robot_start())
+        # START runs durable recovery before returning. A generic 15-second
+        # owner wait can expire while the already-dispatched mutation is still
+        # completing (16-18 seconds observed on VPS). Keep the wait bounded
+        # and local to this intent; never replay an uncertain command.
+        return self._runtime.call(lambda runtime: runtime.robot_start(), timeout=60.0)
 
     def resume_robot(self):
         return self._runtime.call(lambda runtime: runtime.robot_resume())
@@ -2430,6 +2434,11 @@ class RobotProtectionCoverageManager:
         # any other admission failure), and only leaves once admission for
         # that symbol succeeds again. Never cleared by silently continuing.
         self._unhealthy: dict[str, str] = {}
+        # A recovery may not overtake the ordered barrier for the continuity
+        # revision it is meant to reconcile. Revisions also prevent an older
+        # recovery callback from clearing a newer disconnect of the same symbol.
+        self._continuity_revision: dict[str, int] = {}
+        self._disconnect_barrier_pending: dict[str, int] = {}
         self._recovery_inflight: set[str] = set()
         # Proven-recovered fences whose release waits for off-owner candle evidence.
         self._release_retry: set[str] = set()
@@ -2537,6 +2546,17 @@ class RobotProtectionCoverageManager:
             # A later watchdog pass retries without touching the Robot fence.
             return
 
+    def _disconnect_recovery_targets_locked(self) -> set[str]:
+        # A failed pre-dispatch caller can release its arm before OR after the
+        # ordered disconnect barrier executes. The lost feed still needs its
+        # canonical recovery callback; dropping its context/unhealthy record
+        # here would strand the durable fence without a recovery source.
+        # This is subscription retention, not entry or reconciliation authority.
+        return {
+            symbol for symbol, reason in self._unhealthy.items()
+            if symbol in self._covered and reason.startswith("websocket_disconnect:")
+        }
+
     def resync(self, *, shutdown_strict: bool = False) -> None:
         """Reconcile subscriptions with the owner's current coverage targets.
 
@@ -2575,9 +2595,20 @@ class RobotProtectionCoverageManager:
             durable_symbol, durable_reason = durable_loss
             if durable_symbol in durable:
                 with self._lock:
-                    self._unhealthy.setdefault(durable_symbol, durable_reason)
+                    if durable_symbol not in self._unhealthy:
+                        self._unhealthy[durable_symbol] = durable_reason
+                        self._continuity_revision[durable_symbol] = (
+                            self._continuity_revision.get(durable_symbol, 0) + 1
+                        )
+                    elif durable_symbol not in self._continuity_revision:
+                        # A restarted manager imports durable loss without an
+                        # in-memory generation. Give that existing fence one
+                        # local revision so canonical recovery can own it.
+                        self._continuity_revision[durable_symbol] = 1
         with self._lock:
             wanted = durable | self._armed
+            if not shutdown_strict:
+                wanted |= self._disconnect_recovery_targets_locked()
             self._roles = {
                 symbol: str(
                     roles.get(symbol, "ENTRY_PENDING" if symbol in self._armed else "UNKNOWN")
@@ -2585,9 +2616,18 @@ class RobotProtectionCoverageManager:
                 for symbol in wanted
             }
             unhealthy = dict(self._unhealthy)
+            unhealthy_revisions = {
+                symbol: self._continuity_revision.setdefault(symbol, 1)
+                for symbol in unhealthy
+            }
         for symbol, reason in unhealthy.items():
             if symbol in wanted:
-                self._enqueue_runtime_fence(symbol, reason)
+                with self._lock:
+                    if symbol in self._disconnect_barrier_pending:
+                        continue
+                self._enqueue_runtime_fence(
+                    symbol, reason, revision=unhealthy_revisions[symbol],
+                )
                 self._recover_unhealthy_symbol(symbol, reason)
         with self._subscription_lock:
             with self._lock:
@@ -2597,6 +2637,8 @@ class RobotProtectionCoverageManager:
                 for symbol in durable:
                     self._armed_since.pop(symbol, None)
                 wanted = durable | self._armed
+                if not shutdown_strict:
+                    wanted |= self._disconnect_recovery_targets_locked()
                 current = set(self._covered)
                 to_add = wanted - current
                 to_drop = current - wanted
@@ -2622,6 +2664,13 @@ class RobotProtectionCoverageManager:
                         self._roles.pop(symbol, None)
                     continue
                 with self._lock:
+                    # A disconnect or a fresh arm can arrive after to_drop
+                    # was computed. Recheck under the same lock as the
+                    # disconnect callback before destroying recovery evidence.
+                    if (symbol in self._armed
+                            or symbol in self._disconnect_recovery_targets_locked()):
+                        self._roles.setdefault(symbol, "UNKNOWN")
+                        continue
                     context = self._covered.pop(symbol, None)
                     self._unhealthy.pop(symbol, None)
                     self._roles.pop(symbol, None)
@@ -2801,9 +2850,15 @@ class RobotProtectionCoverageManager:
         with self._lock:
             if symbol in self._recovery_inflight:
                 return False
+            if (
+                self._unhealthy.get(symbol) != reason
+                or symbol in self._disconnect_barrier_pending
+            ):
+                return False
             context = self._covered.get(symbol)
             if context is None:
                 return False
+            revision = self._continuity_revision.setdefault(symbol, 1)
             self._recovery_inflight.add(symbol)
         try:
             snapshot = self._load_authoritative_recovery_snapshot(symbol, context)
@@ -2824,8 +2879,8 @@ class RobotProtectionCoverageManager:
                     reason=reason,
                 ))
                 if recovered:
-                    self._mark_healthy(symbol)
-                    self._release_continuity_fence(runtime, symbol)
+                    if self._mark_healthy(symbol, revision):
+                        self._release_continuity_fence(runtime, symbol)
                 return recovered
 
             return bool(self._runtime.call(_recover_on_owner))
@@ -2854,6 +2909,9 @@ class RobotProtectionCoverageManager:
                 return
             coverage_role = self._roles.get(symbol, "UNKNOWN")
             continuity_reason = f"websocket_disconnect:{reason or 'UNKNOWN'}"
+            revision = self._continuity_revision.get(symbol, 0) + 1
+            self._continuity_revision[symbol] = revision
+            self._disconnect_barrier_pending[symbol] = revision
             self._unhealthy[symbol] = continuity_reason
         evidence = self._continuity_evidence(
             symbol, source_generation=generation, coverage_role=coverage_role)
@@ -2867,13 +2925,25 @@ class RobotProtectionCoverageManager:
                 symbol=symbol,
                 coverage_role=coverage_role,
             )
+            # Admission to protection FIFO is the ordering boundary. From now
+            # on its barrier runs before any ordinary watchdog recovery, while
+            # a fresh WS snapshot admitted later remains correctly ordered.
+            with self._lock:
+                if self._disconnect_barrier_pending.get(symbol) == revision:
+                    self._disconnect_barrier_pending.pop(symbol, None)
         except ProtectionIngressOverflow:
+            with self._lock:
+                if self._disconnect_barrier_pending.get(symbol) == revision:
+                    self._disconnect_barrier_pending.pop(symbol, None)
             LOGGER.error(
                 "Robot protection disconnect barrier ingress overflow; "
                 "symbol=%s generation=%s reason=%s",
                 symbol, generation, continuity_reason,
             )
         except Exception:
+            with self._lock:
+                if self._disconnect_barrier_pending.get(symbol) == revision:
+                    self._disconnect_barrier_pending.pop(symbol, None)
             LOGGER.exception(
                 "Robot protection disconnect barrier admission failed; "
                 "symbol=%s generation=%s reason=%s",
@@ -2911,7 +2981,11 @@ class RobotProtectionCoverageManager:
         message_type = payload.get("messageType")
         with self._lock:
             continuity_reason = self._unhealthy.get(symbol)
+            continuity_revision = self._continuity_revision.get(symbol, 0)
+            barrier_pending = symbol in self._disconnect_barrier_pending
         if continuity_reason is not None and message_type != "snapshot":
+            return
+        if continuity_reason is not None and barrier_pending:
             return
         def _evaluate_ordered_event(runtime):
             # The immutable event was admitted before any later disconnect
@@ -2927,8 +3001,8 @@ class RobotProtectionCoverageManager:
                         reason=continuity_reason,
                     )
                     if recovered:
-                        self._mark_healthy(symbol)
-                        self._release_continuity_fence(runtime, symbol)
+                        if self._mark_healthy(symbol, continuity_revision):
+                            self._release_continuity_fence(runtime, symbol)
                     return recovered
             return runtime.process_robot_market_event(
                 symbol, book, event_id=book_update_id, received_at_ms=received_at_ms,
@@ -2967,9 +3041,19 @@ class RobotProtectionCoverageManager:
             return
     def _enqueue_runtime_fence(
         self, symbol: str, reason: str, evidence: Mapping[str, object] | None = None,
+        *, revision: int | None = None,
     ) -> None:
         try:
-            fence = lambda runtime: _fence_with_evidence(runtime, symbol, reason, evidence)
+            def fence(runtime):
+                if revision is not None:
+                    with self._lock:
+                        if (
+                            self._continuity_revision.get(symbol) != revision
+                            or self._unhealthy.get(symbol) != reason
+                        ):
+                            return False
+                return _fence_with_evidence(runtime, symbol, reason, evidence)
+
             submit_fence = getattr(self._runtime, "enqueue_continuity_fence", None)
             if submit_fence is not None:
                 submit_fence(fence)
@@ -2987,8 +3071,12 @@ class RobotProtectionCoverageManager:
         self, symbol: str, reason: str, evidence: Mapping[str, object] | None = None,
     ) -> None:
         with self._lock:
+            revision = (
+                self._continuity_revision.get(symbol, 0) + 1
+            )
+            self._continuity_revision[symbol] = revision
             self._unhealthy[symbol] = reason
-        self._enqueue_runtime_fence(symbol, reason, evidence)
+        self._enqueue_runtime_fence(symbol, reason, evidence, revision=revision)
 
     def _continuity_evidence(self, symbol: str, **known: object) -> dict[str, object]:
         """MDC-DIAG-1: bounded facts for the fence about to be queued; never raises.
@@ -3009,9 +3097,15 @@ class RobotProtectionCoverageManager:
         except Exception:
             return {}  # the fail-closed fence that follows must never depend on this
 
-    def _mark_healthy(self, symbol: str) -> None:
+    def _mark_healthy(self, symbol: str, revision: int) -> bool:
         with self._lock:
+            if (
+                self._continuity_revision.get(symbol) != revision
+                or symbol in self._disconnect_barrier_pending
+            ):
+                return False
             self._unhealthy.pop(symbol, None)
+            return True
 
     def _release_continuity_fence(self, runtime, symbol: str) -> None:
         """Owner thread only, after a proven recovery. The runtime releases only
@@ -3104,6 +3198,7 @@ class RobotProtectionCoverageManager:
             covered = dict(self._covered)
             self._covered.clear()
             self._recovery_inflight.clear()
+            self._disconnect_barrier_pending.clear()
         for symbol, context in covered.items():
             context.remove_update_listener(self._LISTENER)
             context.remove_disconnect_listener(self._LISTENER)
@@ -3488,10 +3583,16 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             # from the same source snapshot as the Finrez episode index;
             # never dispatch to Scanner/Robot or query a private exchange API.
             params = parse_qs(parsed.query, keep_blank_values=True)
-            if (set(params) != {"account_id", "owner", "trade_episode_id", "source_revision"}
+            required = {"account_id", "owner", "trade_episode_id", "source_revision"}
+            allowed = required | ({"interval"} if market_context else set())
+            if (not required <= set(params) <= allowed
                     or any(len(v) != 1 for v in params.values())
                     or params["owner"][0] not in {"ROBOT", "MANUAL"}):
                 self._json_response(400, {"ok": False, "error": "episode_facts_scope_required"})
+                return
+            interval = params["interval"][0] if "interval" in params else None
+            if interval is not None and interval not in {"1", "5", "15", "60", "240", "D"}:
+                self._json_response(400, {"ok": False, "error": "unsupported_trade_timeframe"})
                 return
             if params["account_id"][0] != "paper":
                 self._json_response(404, {"ok": False, "error": "episode_facts_scope_unavailable"})
@@ -3527,8 +3628,14 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                             opened_at_ms=projection["opened_at_ms"],
                             closed_at_ms=projection["closed_at_ms"],
                             now_ms=int(time.time() * 1000),
+                            interval=interval,
                         )
-                    except RetrospectiveBarsError:
+                    except RetrospectiveBarsError as exc:
+                        if interval is not None and str(exc) in {
+                            "episode_market_window_too_large", "no_closed_episode_market_bars",
+                        }:
+                            self._json_response(422, {"ok": False, "error": str(exc)})
+                            return
                         self._json_response(503, {"ok": False, "error": "episode_market_history_unavailable"})
                         return
                     self._json_response(200, {
@@ -5700,6 +5807,39 @@ def _route_console_text_to_log_queue() -> None:
     sys.stderr = _QueuedConsoleText("console.stderr", logging.WARNING)
 
 
+def _paper_flow_hub(instruments, *, enabled: bool):
+    # Eight passive slots validated on VPS public sources (2026-12-08).
+    # Source capacity only; capture-only stays at one.
+    return MarketDataHub(
+        instruments, create_symbol_context,
+        connection_factory=create_bybit_websocket_connection,
+        flow_only_capacity=8 if enabled else 1,
+    )
+
+
+def _paper_flow_observer(hub, database_path, *, enabled: bool,
+                         wedge_capture: bool, box_capture: bool):
+    from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+    if not (enabled or wedge_capture or box_capture):
+        return None
+    observer = PatternFlowObserver(
+        hub, create_bybit_rest_session(), database_path,
+        wedge_capture_path=(database_path.with_suffix(".wedge-pre-breakout.json")
+                            if wedge_capture else None),
+        box_capture_path=(database_path.with_suffix(".box-l2-passive.json")
+                          if box_capture else None),
+        capture_only=not enabled,
+    )
+    if enabled:
+        from terminal.application.robot_portfolio import read_native_monitor_selection
+        # One fresh query-only capital snapshot per observer pass, not per
+        # lease. No unproven ETA or score is passed as near-entry evidence.
+        observer.bind_native_monitor_selection(
+            lambda candidates: read_native_monitor_selection(database_path, candidates),
+        )
+    return observer
+
+
 def main() -> None:
     _install_console_log_queue(
         os.environ.get("BYBITSCANNER_LOG_LEVEL", "INFO").upper(),
@@ -5721,11 +5861,11 @@ def main() -> None:
         instruments = InstrumentRegistry(rest_session)
         instruments.refresh()
         instrument_snapshot = instruments.get("ONGUSDT")
-        hub = MarketDataHub(
-            instruments,
-            create_symbol_context,
-            connection_factory=create_bybit_websocket_connection,
+        from terminal.market_data.pattern_flow_observer import (
+            pattern_flow_enabled, impulse_early_paper_enabled,
         )
+        robot_pattern_flow_enabled = pattern_flow_enabled()
+        hub = _paper_flow_hub(instruments, enabled=robot_pattern_flow_enabled)
         initial_market = hub.subscribe("ONGUSDT")
         hub.start()
         book_provider = LiveOrderBookProvider(
@@ -5734,9 +5874,6 @@ def main() -> None:
             hub=hub,
         )
         # Independent opt-ins: passive source alone does NOT enable new entries.
-        from terminal.market_data.pattern_flow_observer import (
-            PatternFlowObserver, pattern_flow_enabled, impulse_early_paper_enabled,
-        )
         runtime = SerializedPaperRuntime(lambda: create_configured_paper_runtime(
             database_path,
             book_provider=book_provider,
@@ -5797,33 +5934,18 @@ def main() -> None:
         # DEFAULT OFF: even passive flow evidence can DEFER a real entry.
         # It must never alter PAPER decisions without an independent,
         # owner-approved activation. OFF creates no session/thread/DB reads.
-        pattern_flow_observer = None
-        robot_pattern_flow_enabled = pattern_flow_enabled()
-        wedge_capture_enabled = os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1"
-        box_passive_capture_enabled = (
-            os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1"
+        pattern_flow_observer = _paper_flow_observer(
+            hub, database_path, enabled=robot_pattern_flow_enabled,
+            wedge_capture=os.environ.get("BYBITSCANNER_WEDGE_CAPTURE_PAPER") == "1",
+            box_capture=os.environ.get("BYBITSCANNER_BOX_PASSIVE_CAPTURE_PAPER") == "1",
         )
-        if robot_pattern_flow_enabled or wedge_capture_enabled or box_passive_capture_enabled:
-            pattern_flow_observer = PatternFlowObserver(
-                hub, create_bybit_rest_session(), database_path,
-                wedge_capture_path=(
-                    database_path.with_suffix(".wedge-pre-breakout.json")
-                    if wedge_capture_enabled else None
-                ),
-                box_capture_path=(
-                    database_path.with_suffix(".box-l2-passive.json")
-                    if box_passive_capture_enabled else None
-                ),
-                capture_only=not robot_pattern_flow_enabled,
-            )
-            if robot_pattern_flow_enabled:
-                # Only the existing owner-approved Robot-flow gate may bind
-                # advisory source evidence into live PAPER decisions.
-                runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
-                    pattern_flow_observer.get,
-                    box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
-                    box_impulse_observer=pattern_flow_observer,
-                ))
+        if robot_pattern_flow_enabled:
+            # The existing PAPER gate and canonical owner binding are unchanged.
+            runtime.call(lambda owned: owned.bind_robot_pattern_flow_observer(
+                pattern_flow_observer.get,
+                box_impulse_source_current=pattern_flow_observer.box_impulse_source_current,
+                box_impulse_observer=pattern_flow_observer,
+            ))
         # One canonical Robot-start request also binds optional PRIVATE Box
         # inspection; no extra owner RPC, capture, subscription or public API.
         from terminal.market_data.private_box_host_evidence import PrivateBoxCapture

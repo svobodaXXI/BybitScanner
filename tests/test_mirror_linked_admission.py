@@ -6,6 +6,9 @@ import unittest
 from unittest.mock import patch
 
 import mirror_retest_robot as mirror
+from terminal.application.robot_admission import (
+    RobotAdmissionRejected, admit_robot_candidate, box_plan_admission_handle,
+)
 from terminal.application.robot_autopilot import (
     OUTCOME_ALLOW,
     OUTCOME_WAIT,
@@ -24,6 +27,9 @@ from tests import test_mirror_robot_box_cycle as cycle
 
 class MirrorLinkedAdmissionTests(unittest.TestCase):
     def setUp(self):
+        overlay = patch.dict("os.environ", {mirror.ENV_FLAG: "1"})
+        overlay.start()
+        self.addCleanup(overlay.stop)
         self.h = cycle.MirrorBoxCycleTests(
             "test_full_mirror_cycle_partial_take_break_even_retest_close_and_net_pnl"
         )
@@ -131,6 +137,34 @@ class MirrorLinkedAdmissionTests(unittest.TestCase):
             [item["identity"] for item in portfolio["reservations"]],
             [f"robot:{parent.candidate_id}"],
         )
+
+    def test_overlay_off_disallows_linked_paper_auto_and_manual_admission(self):
+        parent = self.add_active_wedge()
+        source = self.save_box()
+        with patch.dict("os.environ", {mirror.ENV_FLAG: "0"}):
+            self.assert_wait_without_orders(self.admit(source), source)
+            with self.h.store.robot_admission_transaction():
+                with self.assertRaises(RobotAdmissionRejected):
+                    admit_robot_candidate(
+                        box_plan_admission_handle(source.candidate_id),
+                        transaction_store=self.h.store,
+                        clock_ms=lambda: cycle.NOW,
+                        linked_mirror_parent_candidate_id=parent.candidate_id,
+                    )
+        self.assertEqual(self.h.store.load_box_order_ownership(source.candidate_id), ())
+        self.assertEqual(self.h.market_submissions, [])
+
+    def test_overlay_off_preserves_independent_box_admission(self):
+        source = self.save_box()
+        with patch.dict("os.environ", {mirror.ENV_FLAG: "0"}):
+            admission = self.admit(source)
+        self.assertEqual(
+            (admission.result.outcome, admission.result.reason_code),
+            (OUTCOME_ALLOW, REASON_ELIGIBLE),
+        )
+        self.assertIsNotNone(admission.candidate)
+        self.assertIsNone(admission.candidate.robot_state.get("mirror_parent_candidate_id"))
+        self.assertEqual(self.h.store.load_box_order_ownership(source.candidate_id), ())
 
     def test_opposite_direction_stays_symbol_owned_without_orders(self):
         self.add_active_wedge(direction="LONG")

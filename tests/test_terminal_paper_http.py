@@ -2355,6 +2355,139 @@ def test_protection_resync_reaps_only_proven_abandoned_pre_limit_arms():
     manager.close()
 
 
+def test_robot_protection_coverage_manager_retains_released_arm_until_canonical_recovery():
+    """Both release/barrier orders keep the context needed by the original fence."""
+    for release_before_barrier in (False, True):
+        hub = MarketDataHub(
+            _CoverageRegistry(["AAVEUSDT"]), _coverage_context,
+            connection_factory=lambda *args, **kwargs: None,
+        )
+        runtime = _FakeCoverageRuntime()
+        manager = RobotProtectionCoverageManager(hub, runtime, resync_interval_s=60)
+        try:
+            assert manager.arm_entry_coverage("AAVEUSDT")
+            context = hub.get("AAVEUSDT")
+            queued = []
+            original_enqueue = runtime.enqueue
+            runtime.enqueue = lambda operation, **_kw: queued.append(operation)
+            manager._on_disconnect("AAVEUSDT", 1, "WebSocketConnectionClosedException")
+            assert len(queued) == 1
+            if release_before_barrier:
+                manager.release_entry_coverage("AAVEUSDT")
+            queued.pop()(runtime)
+            if not release_before_barrier:
+                manager.release_entry_coverage("AAVEUSDT")
+            runtime.enqueue = original_enqueue
+            assert manager.health()["armed_symbols"] == ()
+
+            # REST is unavailable: the watchdog must neither drop the context
+            # nor claim healthy coverage merely because the arm was released.
+            manager._load_authoritative_recovery_snapshot = lambda *_: None
+            manager.resync()
+            assert hub.has_context("AAVEUSDT")
+            assert manager.health()["unhealthy_symbols"] == {
+                "AAVEUSDT": "websocket_disconnect:WebSocketConnectionClosedException",
+            }
+            assert runtime.recovery_calls == []
+
+            # A fresh authoritative snapshot follows the existing recovery
+            # path. A refused recovery still retains the subscription.
+            runtime.recover_result = False
+            _apply_book_snapshot(context.public_orderbook, bid="100", ask="101", update_id=1)
+            assert len(runtime.recovery_calls) == 1
+            assert not manager.is_healthy()
+            manager.resync()
+            assert hub.has_context("AAVEUSDT")
+
+            runtime.recover_result = True
+            _apply_book_snapshot(context.public_orderbook, bid="100", ask="101", update_id=2)
+            assert len(runtime.recovery_calls) == 2
+            assert manager.is_healthy()
+            manager.resync()
+            assert not hub.has_context("AAVEUSDT")
+            assert manager.health()["covered_symbols"] == ()
+        finally:
+            manager.close()
+
+
+def test_disconnect_barrier_cannot_refence_after_durable_ready_recovery():
+    """The disconnect publication and its ordered barrier must be atomic.
+
+    Reproduce the PR #1702 review interleaving against a real temporary PAPER
+    runtime: pause after ``_unhealthy`` is published, let watchdog recovery
+    fence/reconcile/resume READY, then admit the delayed original barrier.
+    """
+    from tests.test_continuity_recovery_candidate_snapshot import (
+        ACCOUNT, _book, _runtime,
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        runtime = SerializedPaperRuntime(lambda: _runtime(temp))
+        hub = MarketDataHub(
+            _CoverageRegistry(["AAVEUSDT"]), _coverage_context,
+            connection_factory=lambda *args, **kwargs: None,
+        )
+        manager = RobotProtectionCoverageManager(hub, runtime, resync_interval_s=60)
+        published = threading.Event()
+        release_barrier = threading.Event()
+        disconnect_errors: list[BaseException] = []
+        original_evidence = manager._continuity_evidence
+
+        def delayed_evidence(symbol, **known):
+            published.set()
+            assert release_barrier.wait(timeout=5)
+            return original_evidence(symbol, **known)
+
+        manager._continuity_evidence = delayed_evidence
+        manager._load_authoritative_recovery_snapshot = (
+            lambda *_: ("AAVEUSDT:rest-recovery:1:1", _book("AAVEUSDT"))
+        )
+
+        def disconnect():
+            try:
+                manager._on_disconnect("AAVEUSDT", 1, "OSError")
+            except BaseException as error:
+                disconnect_errors.append(error)
+
+        try:
+            assert manager.arm_entry_coverage("AAVEUSDT")
+            worker = threading.Thread(target=disconnect)
+            worker.start()
+            assert published.wait(timeout=5)
+            assert manager.health()["unhealthy_symbols"] == {
+                "AAVEUSDT": "websocket_disconnect:OSError",
+            }
+
+            manager.release_entry_coverage("AAVEUSDT")
+            manager.resync()
+            # The watchdog must not recover before the exact disconnect
+            # barrier is executed, even though its REST snapshot is ready.
+            assert not manager.is_healthy()
+            assert runtime.call(
+                lambda owner: owner.store.get_robot_runtime_state(ACCOUNT).recovery_status
+            ) == "READY"
+
+            release_barrier.set()
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+            assert disconnect_errors == []
+            # A call is an ordinary owner request; admitted protection tasks
+            # drain before it, so this observes the delayed barrier's result.
+            assert runtime.call(
+                lambda owner: owner.store.get_robot_runtime_state(ACCOUNT).recovery_status
+            ) == "RECONCILIATION_REQUIRED"
+
+            manager.resync()
+            assert manager.is_healthy()
+            assert runtime.call(
+                lambda owner: owner.store.get_robot_runtime_state(ACCOUNT).recovery_status
+            ) == "READY"
+        finally:
+            release_barrier.set()
+            manager.close()
+            runtime.close()
+
+
 def test_robot_protection_coverage_manager_subscribes_and_forwards_updates():
     hub = MarketDataHub(
         _CoverageRegistry(["BTCUSDT"]), _coverage_context,

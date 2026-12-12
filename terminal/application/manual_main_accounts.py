@@ -158,6 +158,18 @@ class ManualMainAccounts:
                 raise ManualMainAccountError("manual_main_unconfigured")
             return self._reconciler.refresh(account_id)
 
+    def refresh_selected_on_startup(self) -> dict[str, object] | None:
+        """Refresh only the saved manual MAIN selection, never PAPER or all accounts."""
+        with self._lock:
+            selected = self.terminal_preference()
+            if selected is None or selected == "paper":
+                return None
+            self._lookup(selected)
+            if self._manager.account(TradingAccountId(selected)).status is not TradingAccountStatus.DISCONNECTED:
+                # A concurrent explicit refresh has already taken ownership.
+                return None
+            return self.refresh(selected)
+
     def summary(self, account_id: str) -> dict[str, object] | None:
         with self._lock:
             self._lookup(account_id)

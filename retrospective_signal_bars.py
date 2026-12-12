@@ -284,11 +284,12 @@ def fetch_closed_trade_timeframe(
 
 def fetch_closed_episode_market_window(
     *, symbol: str, opened_at_ms: int, closed_at_ms: int,
-    now_ms: int, session=None,
+    now_ms: int, session=None, interval: str | None = None,
 ) -> dict:
     """Read-only public market context for an already proven closed episode.
 
-    Choose a real interval covering the full episode in one bounded REST request.
+    Default to the smallest real interval fitting one bounded REST request.
+    An explicit display interval is exact: never substitute a coarser one.
     No archived signal, strategy geometry or interpolated prices are needed.
     """
     import re
@@ -296,7 +297,12 @@ def fetch_closed_episode_market_window(
             or any(type(value) is not int for value in (opened_at_ms, closed_at_ms, now_ms))
             or not 0 <= opened_at_ms <= closed_at_ms <= now_ms):
         raise RetrospectiveBarsError("invalid_episode_market_window")
-    for interval, period in sorted({**TF_MS, "240": 14_400_000}.items(), key=lambda item: item[1]):
+    intervals = {**TF_MS, "240": 14_400_000}
+    if interval is not None and (not isinstance(interval, str) or interval not in intervals):
+        raise RetrospectiveBarsError("unsupported_trade_timeframe")
+    selected = ([(interval, intervals[interval])] if interval is not None
+                else sorted(intervals.items(), key=lambda item: item[1]))
+    for interval, period in selected:
         entry = opened_at_ms // period * period
         exit_open = closed_at_ms // period * period
         first = max(0, entry - 8 * period)

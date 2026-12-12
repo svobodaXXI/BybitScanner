@@ -95,23 +95,39 @@ class FindMetaScalpTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
+    def test_busy_launcher_mutex_exits_before_probing_or_spawning(self):
+        busy = mock.Mock(**{"acquire.return_value": False})
+        with mock.patch.object(lc, "find_metascalp") as find_metascalp, \
+                mock.patch.object(lc, "live_deps") as live_deps:
+            self.assertEqual(lc.main([], guard=busy), lc.EXIT_OK)
+        find_metascalp.assert_not_called()
+        live_deps.assert_not_called()
+        busy.release.assert_not_called()
+
     def test_unknown_metascalp_location_starts_nothing(self):
         d, popen = deps()
         out = io.StringIO()
+        guard = mock.Mock(**{"acquire.return_value": True})
         with mock.patch.object(lc, "live_deps", return_value=d), \
                 mock.patch.object(lc, "find_metascalp", side_effect=lc.MetaScalpNotFound("unknown")), \
                 mock.patch.object(lc.sys, "stdout", out):
-            self.assertEqual(lc.main([]), lc.EXIT_BLOCKED)
+            self.assertEqual(lc.main([], guard=guard), lc.EXIT_BLOCKED)
         self.assertEqual(popen.calls, [])
         self.assertIn("unknown", out.getvalue())
+        guard.release.assert_called_once()
 
     def test_dry_run_entry_point_starts_nothing(self):
         d, popen = deps()
+        guard = mock.Mock(**{"acquire.return_value": True})
         with mock.patch.object(lc, "live_deps", return_value=d), \
                 mock.patch.object(lc, "find_metascalp", return_value=EXE), \
                 mock.patch.object(lc.sys, "stdout", io.StringIO()):
-            self.assertEqual(lc.main(["--dry-run"]), 0)
+            self.assertEqual(lc.main(["--dry-run"], guard=guard), 0)
         self.assertEqual(popen.calls, [])
+        guard.release.assert_called_once()
+
+    def test_launcher_mutex_is_scoped_to_the_current_user_session(self):
+        self.assertTrue(lc.LAUNCHER_MUTEX_NAME.startswith("Local\\"))
 
 
 class ProcessProbeTests(unittest.TestCase):
@@ -139,16 +155,21 @@ class ProcessProbeTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_launcher_has_no_audio_dependency(self):
+        source = Path(lc.__file__).read_text(encoding="utf-8").lower()
+        for forbidden in ("waveout", "winmm", "audio_ready", "аудиовыход"):
+            self.assertNotIn(forbidden, source)
+
     def test_neither_running_starts_both_as_independent_detached_processes(self):
         d, popen = deps()
         code, text = run(d)
         self.assertEqual(code, 0, text)
         self.assertEqual(len(popen.calls), 2)
-        meta, sword = popen.calls
-        self.assertEqual(meta["args"], [str(EXE)])
-        self.assertEqual(Path(meta["cwd"]), EXE.parent)
+        sword, meta = popen.calls
         self.assertEqual(sword["args"], [str(PYTHONW), "-m", "tools.SwordCounter"])
         self.assertEqual(Path(sword["cwd"]), ROOT)
+        self.assertEqual(meta["args"], [str(EXE)])
+        self.assertEqual(Path(meta["cwd"]), EXE.parent)
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         for call in popen.calls:
             self.assertEqual(call["creationflags"] & flags, flags)
@@ -205,7 +226,7 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn(SECRET_VALUE, everything)
         self.assertNotIn(SECRET_KEY, everything)
         self.assertNotIn("SWORDCOUNTER_BYBIT", " ".join(" ".join(c["args"]) for c in popen.calls))
-        meta, sword = popen.calls
+        sword, meta = popen.calls
         for name in lc.SECRET_ENV:
             self.assertNotIn(name, meta["env"])            # MetaScalp gets a scrubbed environment
         self.assertEqual(meta["env"]["PATH"], ENV["PATH"])

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sqlite3
 import subprocess
 import time
 
@@ -28,7 +29,8 @@ SOURCES = ("tools/github_diagnostic_runtime.py", "tools/github_diagnostic_journa
 PINNED = SOURCES + tuple("deploy/systemd/" + name for name in NAMES)
 OWNER_SOURCES = ("tools/vps_owner_control.py", "tools/paper_maintenance.py",
                  "tools/runtime_intent.py", "tools/stop_robot_runtime.py")
-START_SOURCES = ("tools/flat_paper_recovery_transition.py", "tools/vps_check.py")
+START_SOURCES = ("tools/flat_paper_recovery_transition.py", "tools/vps_check.py",
+                 "tools/vps_release_resume.py", "tools/vps_systemd_unit_prepare.py")
 
 
 def _config(directory=CONFIG_DIR, *, uid=0):
@@ -96,6 +98,61 @@ def read_pin_status(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
         return "UNPROVEN"
 
 
+def _retargeted_drain_proven(transactions, old_sha, target, transaction, *, uid):
+    """Recognize only a protected PAUSED continuation to a different target.
+
+    The caller holds the release/journal locks and has already verified the
+    exact installed manifest and pinned receipt reader. This is diagnostic
+    continuity only, never STOP/install authorization.
+    """
+    from tools.paper_maintenance import (
+        _confirmed_stop_receipt, _known_drain_receipt,
+        _unsealed_paused_payload, _unsealed_paused_receipt,
+    )
+
+    # A successor with its own STOP/deferred intent is not this transition.
+    phases = ("deferred", "continuation-invoked", "completed")
+    forbidden = (
+        ".stop-invoked-" + target, ".stop-confirmed-" + target,
+        *(".known-natural-drain-" + phase + "-" + target for phase in phases),
+    )
+    if any(os.path.lexists(transactions / name) for name in forbidden):
+        raise ValueError("conflicting retargeted transition receipts")
+
+    matches = []
+    prefix = ".unsealed-paused-invoked-"
+    for path in transactions.glob(prefix + "*"):
+        prior = path.name.removeprefix(prefix)
+        if not SHA40.fullmatch(prior) or prior in (old_sha, target):
+            continue
+        if _trusted_file(path, uid) == _unsealed_paused_payload(old_sha, prior, target):
+            matches.append(prior)
+    if len(matches) != 1:
+        return False
+
+    prior = matches[0]
+    if os.path.lexists(transactions / prior):
+        raise ValueError("prior transition already installed")
+    if _confirmed_stop_receipt(transactions, prior, old_sha, uid=uid):
+        raise ValueError("prior STOP unexpectedly confirmed")
+    # The canonical legacy PAUSED continuation can seal both phases without
+    # a deferred receipt. Validate a deferred receipt if present, but require
+    # the exact protected invoked/completed pair in either case. The confirmed
+    # STOP reader above also validates the original STOP intent bytes.
+    _known_drain_receipt(
+        transactions, prior, old_sha, phase="deferred", uid=uid,
+    )
+    if any(_known_drain_receipt(transactions, prior, old_sha, phase=phase, uid=uid)
+           for phase in phases[1:]):
+        raise ValueError("conflicting same-target drain continuation")
+    if not _unsealed_paused_receipt(
+        transactions, old_sha, prior, target, "completed", uid,
+    ):
+        return False
+    _trusted_file(transaction / "units.json", uid)
+    return True
+
+
 def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSACTIONS,
                       config_dir=CONFIG_DIR, state_dir=STATE_DIR,
                       unit_dir=Path("/etc/systemd/system"), uid=0):
@@ -154,15 +211,20 @@ def carry_forward_pin(*, root=ROOT, manifest_path=MANIFEST, transactions=TRANSAC
             # The initial failed STOP never becomes an ordinary success.
             # Its same-target deferred continuation has its own three
             # immutable, exact predecessor/target receipts.
-            ordinary = _confirmed_stop_receipt(transactions, target, old_sha, uid=uid)
-            phases = tuple(
-                _known_drain_receipt(transactions, target, old_sha, phase=phase, uid=uid)
-                for phase in ("deferred", "continuation-invoked", "completed")
-            )
-            if ordinary:
-                if any(phases):
-                    raise ValueError("conflicting owner transition receipts")
-            elif not all(phases):
+            if os.path.lexists(transactions / (".stop-invoked-" + target)):
+                ordinary = _confirmed_stop_receipt(transactions, target, old_sha, uid=uid)
+                phases = tuple(
+                    _known_drain_receipt(transactions, target, old_sha, phase=phase, uid=uid)
+                    for phase in ("deferred", "continuation-invoked", "completed")
+                )
+                if ordinary:
+                    if any(phases):
+                        raise ValueError("conflicting owner transition receipts")
+                elif not all(phases):
+                    raise ValueError("owner transition unproven")
+            elif not _retargeted_drain_proven(
+                transactions, old_sha, target, transaction, uid=uid,
+            ):
                 raise ValueError("owner transition unproven")
             info = unit_dir.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
@@ -190,6 +252,99 @@ def assert_enable_ready(expected_sha, *, root=ROOT, manifest_path=MANIFEST,
     journal = DiagnosticJournal(state_dir)
     with journal._lock():
         journal._load()
+
+
+def _paper_activity_snapshot(store, until_ms, expected_sha):
+    from terminal.domain.models import TradingAccountId
+
+    account = TradingAccountId("paper")
+    since_ms = until_ms - protocol.ACTIVITY_WINDOW_MS
+    with store.read_snapshot():
+        if (store.get_robot_runtime_state(account) is None
+                or store.get_robot_autopilot_state(account) is None):
+            raise ValueError("PAPER runtime history unavailable")
+        summary = store.summarize_recent_robot_auto_decisions(
+            account, since_ms=since_ms, until_ms=until_ms,
+            limit=protocol.ACTIVITY_SAMPLE_LIMIT, include_reentry_breakdown=True,
+        )
+        result = dict(state="OBSERVED", build_sha=expected_sha, since_ms=since_ms,
+                      until_ms=until_ms, sample_count=summary["sample_count"],
+                      truncated=summary["truncated"])
+        result.update(dict.fromkeys(protocol._ACTIVITY_COUNTS, 0))
+        for row in summary["counts"]:
+            if row["mode"] != "PAPER_AUTO":
+                continue
+            outcome, reason, count = row["outcome"], row["reason_code"], row["count"]
+            bucket = {"ALLOW": "paper_auto_allow", "WAIT": "paper_auto_wait"}.get(
+                outcome, "paper_auto_other")
+            result[bucket] += count
+            if outcome == "WAIT":
+                reason_bucket = {
+                    "PORTFOLIO_AGGREGATE_CAP": "wait_portfolio_cap",
+                    "REENTRY_THESIS_UNPROVEN": "wait_reentry",
+                    "SYMBOL_OWNED": "wait_symbol_owned",
+                }.get(reason)
+                if reason_bucket is not None:
+                    result[reason_bucket] += count
+        result["last_attempt_trade_unproven"] = sum(
+            row["count"] for row in summary["reentry_breakdown"]
+            if row["blocker"] == "LAST_ATTEMPT_TRADE_UNPROVEN")
+        result["approved_candidates"] = sum(
+            c.status == "APPROVED" for c in store.load_active_robot_candidate_states(account))
+        result["working_entry_limits"] = len(store.load_active_robot_entry_orders(account))
+        result["entries"] = sum(
+            since_ms <= t.entry_time_ms < until_ms
+            for t in store.load_robot_trades_with_events_since(account, since_ms))
+        result["open_positions"] = len(store.load_open_position_projections(account))
+    return result
+
+
+def _read_paper_activity(*, root, manifest_path, expected_sha, fetch, clock, uid,
+                         env_file=Path("/etc/bybitscanner/paper.env")):
+    """One bounded off-owner read-only snapshot, with no public raw fields."""
+    unknown = {"state": "UNKNOWN"}
+    try:
+        # Additional imported reader sources are authenticated against the
+        # exact installed release before loading or touching persistence.
+        if verify_release(root, manifest_path, require_protected_manifest=(uid == 0)) != expected_sha:
+            return unknown
+        from tools.stop_robot_runtime import _database_path, _environment
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tools.github_status_reporter import BACKEND
+
+        path = _database_path(root, _environment(env_file))
+        if not path.is_file() or path.is_symlink():
+            return unknown
+        before = fetch(BACKEND + "/api/health")
+        if (before.get("ok") is not True or before.get("component") != "paper_backend"
+                or before.get("mode") != "paper" or before.get("paper_live_safe") is not True
+                or before.get("build_sha") != expected_sha
+                or not isinstance(before.get("process_instance_id"), str)
+                or not before["process_instance_id"]):
+            return unknown
+        # SQLite mode=ro fails if the DB disappears; never create a database,
+        # migrate, acquire a writer lock or import a second runtime owner.
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=1, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            deadline = time.monotonic() + 2
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
+            store = SQLiteStore(connection, path, 1000)
+            if before.get("database_identity") != store.database_identity:
+                return unknown
+            result = _paper_activity_snapshot(store, clock() * 1000, expected_sha)
+        finally:
+            connection.close()
+        after = fetch(BACKEND + "/api/health")
+        identity_fields = ("ok", "component", "mode", "paper_live_safe", "build_sha",
+                           "process_instance_id", "database_identity")
+        if any(after.get(k) != before.get(k) for k in identity_fields):
+            return unknown
+        return result
+    except Exception:
+        return unknown
 
 
 def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
@@ -225,7 +380,10 @@ def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
         return DiagnosticJournal(state_dir).run_once(
             enabled=True, issuer_public=issuer, responder_key=responder,
             audience=config["audience"], clock=clock, fetch=fetch, transport=transport,
-            owner_status=owner_status)
+            owner_status=owner_status,
+            paper_activity=lambda: _read_paper_activity(
+                root=root, manifest_path=manifest_path, expected_sha=config['release_sha'],
+                fetch=fetch, clock=clock, uid=uid))
 
 
 def enable_diagnostic(expected_sha: str, *, root=ROOT, unit_dir=Path("/etc/systemd/system"),
