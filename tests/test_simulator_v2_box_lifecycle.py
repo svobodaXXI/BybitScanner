@@ -141,25 +141,51 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                 encoding="utf-8"
             )
         )["series"]
-        for symbol, rows in series.items():
-            candles = tuple(Candle(
-                start_ms=int(row[0]), interval_ms=60_000,
-                open=D(row[1]), high=D(row[2]), low=D(row[3]),
-                close=D(row[4]), volume=D(row[5]),
-            ) for row in rows)
-            self.assertEqual(len(candles), 600)
-            chunk = HistoryChunk(
-                symbol=symbol, start_ms=candles[0].start_ms,
-                end_ms=candles[-1].end_ms,
-                source_id="owner_BOX_20261211_M1_" + symbol,
-                candles=candles, sha256=_checksum(_rows(candles)),
+        xrp = json.loads(
+            (Path(__file__).parent / "fixtures" / "box_reentry_xrp_m1_20260910_11.json").read_text(
+                encoding="utf-8"
             )
-            # Explicit research assumptions, not verified exchange terms.
-            tick = D(".0001") if symbol == "ARXUSDT" else D(".00001")
-            qty = D("1000") if symbol == "ARXUSDT" else D("16000")
+        )
+        self.assertEqual(xrp["source_id"], "BYBIT_PUBLIC_TRADES_RANGE_a03bff4bb5b8fe1759c1dacbe1d5cde1")
+        self.assertEqual([len(rows) for rows in xrp["chunks"]], [1440, 1440])
+        datasets = [
+            (symbol, [rows], "owner_BOX_20261211_M1_" + symbol,
+             int(rows[0][0]), None)
+            for symbol, rows in series.items()
+        ]
+        datasets.append(("XRPUSDT", xrp["chunks"], xrp["source_id"],
+                         1789084800000, (
+                             "bd93691025f84c8c0c9073c6d93c60c38211024653acf8c920477b63a83a9d48",
+                             "b7471acc703bc410161eadc1eaa3c8d3866b605ec634485599614cc17446a5e0",
+                         )))
+        for symbol, daily_rows, source_id, start_ms, expected_hashes in datasets:
+            chunks = []
+            for rows in daily_rows:
+                candles = tuple(Candle(
+                    start_ms=int(row[0]), interval_ms=60_000,
+                    open=D(row[1]), high=D(row[2]), low=D(row[3]),
+                    close=D(row[4]), volume=D(row[5]),
+                ) for row in rows)
+                chunk = HistoryChunk(
+                    symbol=symbol, start_ms=candles[0].start_ms,
+                    end_ms=candles[-1].end_ms, source_id=source_id,
+                    candles=candles, sha256=_checksum(_rows(candles)),
+                )
+                chunks.append(chunk)
+            hashes = tuple(chunk.sha256 for chunk in chunks)
+            if expected_hashes is not None:
+                self.assertEqual(hashes, expected_hashes)
+                self.assertEqual(tuple(p["m1_sha256"] for p in xrp["archive_proofs"]), hashes)
+            else:
+                self.assertEqual(sum(len(chunk.candles) for chunk in chunks), 600)
+            # Explicit research assumptions; the earlier XRP report did not
+            # serialize its original risk profile. No claim of exact PnL reproduction.
+            tick = D(".00001") if symbol == "AZTECUSDT" else D(".0001")
+            qty = {"ARXUSDT": D("1000"), "AZTECUSDT": D("16000"), "XRPUSDT": D("160")}[symbol]
             profile = replace(
                 terms(), tick_size=tick, working_quantity=qty,
                 maximum_notional_usdt=D("250"), maximum_loss_usdt=D("10"),
+                entry_fee_rate=D(".0006") if symbol == "XRPUSDT" else D(".0002"),
             )
 
             def run(filtered):
@@ -168,7 +194,7 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                     symbol=symbol, initial_balance=D("1000"),
                     maker_fee_rate=D(".0002"), taker_fee_rate=D(".0006"),
                     ikigai_scanner_config=IkigaiScannerConfig(
-                        window_bars=300, timeframes=("1m", "5m"),
+                        window_bars=300, timeframes=("5m",) if symbol == "XRPUSDT" else ("1m", "5m"),
                     ),
                 )
                 latest_stop = {}
@@ -178,9 +204,14 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                               unclassified_close=0)
                 incompatible = []
                 close_evidence = []
+                post_stop_evidence = []
+                admission_evidence = []
                 starts = []
                 with ConnectedSimulationRobot(session, tick_size=tick, terms=profile) as robot:
                     def on_close(active, bar):
+                        # XRP first day is strictly scanner warmup.
+                        if bar.start_ms < start_ms:
+                            return
                         robot.after_committed_minute()
                         source = robot.current_candidate_id
                         if source and source not in closed and robot.can_admit:
@@ -262,6 +293,13 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                                     previous_snapshot=record.signal_snapshot,
                                     new_snapshot=current, direction=plan.direction,
                                 ))
+                                post_stop_evidence.append({
+                                    "formation_id": obs.formation_id,
+                                    "observed_at_ms": obs.available_at_ms,
+                                    "prior_candidate_id": record.candidate_id,
+                                    "prior_stop_at_ms": stop_at,
+                                    "compatible": compatible,
+                                })
                                 if not compatible:
                                     counts["incompatible"] += 1
                                     incompatible.append(obs.formation_id)
@@ -271,10 +309,17 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                             before = active.account.snapshot(as_of_ms=bar.end_ms, mark_price=bar.close)
                             robot.admit(obs)
                             starts.append((robot.current_candidate_id, before))
+                            admission_evidence.append({
+                                "source": robot.current_candidate_id,
+                                "formation_id": obs.formation_id,
+                                "available_at_ms": obs.available_at_ms,
+                                "direction": plan.direction,
+                            })
                             counts["admitted"] += 1
 
-                    report = run_verified_chunks(session, (chunk,), on_committed_m1=on_close)
-                    final = session.account.snapshot(as_of_ms=chunk.end_ms, mark_price=candles[-1].close)
+                    report = run_verified_chunks(session, chunks, on_committed_m1=on_close)
+                    final = session.account.snapshot(as_of_ms=chunks[-1].end_ms,
+                                                     mark_price=chunks[-1].candles[-1].close)
                     economics = _campaign_reports(starts, final)
                     self.assertEqual(
                         {row["source_candidate_id"] for row in economics
@@ -291,7 +336,9 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                                 fills=final.applied_fills, position=str(final.position_quantity),
                                 incompatible_ids=incompatible, campaigns=list(economics),
                                 close_evidence=close_evidence,
-                                chunk_sha256=chunk.sha256)
+                                post_stop_evidence=post_stop_evidence,
+                                admission_evidence=admission_evidence,
+                                chunk_sha256=hashes)
 
             baseline, filtered = run(False), run(True)
             self.assertEqual(baseline["observed"], filtered["observed"])
@@ -299,9 +346,12 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(baseline["rejected"], 0)
             self.assertEqual(filtered["rejected"], filtered["incompatible"])
             print("BOX_REENTRY_AB " + json.dumps({
-                "symbol": symbol, "minutes": len(candles), "baseline": baseline,
-                "filtered": filtered, "terms": {"tick": str(tick), "quantity": str(qty),
-                    "entry_fee": ".0002", "exit_fee": ".0006", "loss_ceiling": "10"},
+                "symbol": symbol, "minutes": sum(len(chunk.candles) for chunk in chunks),
+                "warmup_minutes": (start_ms - chunks[0].start_ms) // 60_000,
+                "baseline": baseline, "filtered": filtered,
+                "terms": {"tick": str(tick), "quantity": str(qty),
+                    "entry_fee": str(profile.entry_fee_rate), "exit_fee": ".0006",
+                    "maker_fee": ".0002", "taker_fee": ".0006", "loss_ceiling": "10"},
                 "delta_pnl": str(D(filtered["pnl"]) - D(baseline["pnl"])),
             }, sort_keys=True), flush=True)
 
