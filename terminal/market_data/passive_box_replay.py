@@ -922,11 +922,16 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
 
 
 def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
-                             decision_ms, transition, bounds_at_ms):
+                             decision_ms, transition, bounds_at_ms, on_failure=None):
     """Shared local crossing facts, without independently attested receipt authority."""
+    def reject(reason):
+        if on_failure is not None:
+            on_failure(reason)
+        return None
+
     try:
         if not callable(bounds_at_ms):
-            return None
+            return reject("boundary_trigger_input_unproven")
 
         def bounds(stamp):
             lower, upper = bounds_at_ms(stamp)
@@ -966,23 +971,23 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
             directional_count += int(p.side == side)
 
         if first_outside is None or last_outside is None:
-            return None
+            return reject("boundary_trigger_crossing_absent")
         _, states = cursor.window(start=start, end=end,
                                   decision=decision_ms)
         if not states:
-            return None
+            return reject("boundary_trigger_book_unproven")
         book = states[-1]
         # An outside print alone is not enough: a strictly later complete
         # two-sided book must also have cleared the same frozen boundary.
         if (book.event_ms <= last_outside
                 or end - book.event_ms > 2000):
-            return None
+            return reject("boundary_trigger_book_unproven")
         bid, ask = book.bids[0][0], book.asks[0][0]
         lower_book, upper_book = bounds(book.event_ms)
         lower_end, upper_end = bounds(end)
         if not (bid > max(upper_book, upper_end) if long
                 else ask < min(lower_book, lower_end)):
-            return None
+            return reject("boundary_trigger_book_unproven")
         return BoundaryCrossingObservation(
             inside_at, first_outside, last_outside, directional_count,
             book.event_ms, book.available_at_ms, upper_end if long else lower_end,
@@ -990,7 +995,7 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
             else transition.sell_wave_accelerating,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
-        return None
+        return reject("boundary_trigger_input_unproven")
 
 
 def native_fixed_window_actionable(record, snapshot, *, window, decision_ms):
@@ -1027,36 +1032,54 @@ def native_fixed_window_actionable(record, snapshot, *, window, decision_ms):
 
 
 def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
-                                      window, decision_ms, bounds_at_ms):
+                                      window, decision_ms, bounds_at_ms, on_failure=None):
     """Scheduling precheck ONLY: no certificate, no REST, no entry authorization.
 
     A boundary entry already requires both the local acceleration and
     crossing. Do not spend the shared REST pass on a window that cannot
     satisfy those same necessary conditions. Final join still requires
     independent exact overlap and all owner gates.
+
+    On a rejected window report one fixed diagnostic label. For multiple
+    directions prefer unproven inputs, then the deepest reached predicate.
+    A successful direction suppresses all failure labels.
     """
+    failures = []
+
+    def reject(reason):
+        if on_failure is not None:
+            on_failure(reason)
+        return False
+
     try:
         if window is None:
-            return False
+            return reject("boundary_trigger_input_unproven")
         start, end = window
         selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
         transition = _recent_print_transition(selected, symbol=record.symbol.value,
             start=start, end=end, decision_ms=decision_ms)
         if transition is None:
-            return False
+            return reject("boundary_trigger_input_unproven")
         for direction in directions:
             accelerating = (transition.buy_wave_accelerating if direction == "LONG"
                             else transition.sell_wave_accelerating if direction == "SHORT" else False)
             if accelerating is not True:
+                failures.append("boundary_trigger_acceleration_absent")
                 continue
             crossing = _boundary_crossing_facts(snapshot, cursor, direction=direction,
                 start=start, end=end, decision_ms=decision_ms, transition=transition,
-                bounds_at_ms=bounds_at_ms)
+                bounds_at_ms=bounds_at_ms, on_failure=failures.append)
             if crossing is not None and crossing.wave_accelerating is True:
                 return True
-        return False
+        for reason in ("boundary_trigger_input_unproven",
+                       "boundary_trigger_book_unproven",
+                       "boundary_trigger_crossing_absent",
+                       "boundary_trigger_acceleration_absent"):
+            if reason in failures:
+                return reject(reason)
+        return reject("boundary_trigger_input_unproven")
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
-        return False
+        return reject("boundary_trigger_input_unproven")
 
 
 def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,
