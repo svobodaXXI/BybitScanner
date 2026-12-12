@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   OriginalEpisodeSignalChart, parseOriginalTradeSignal, parseOriginalTradeContinuation,
-  parseOriginalTradeTimeframe, visibleOriginalBoundaryDrawings, parseEpisodeMarketContext,
+  parseOriginalTradeTimeframe, visibleOriginalBoundaryDrawings, parseEpisodeMarketContext, parseExactMirrorTradeOriginal,
 } from "./OriginalEpisodeSignalChart";
 
 
@@ -80,6 +80,79 @@ beforeEach(() => { vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockRetur
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("original signal on a closed deal", () => {
+  it("uses the exact MIRROR breakout proof rather than the entry candidate and retains its level on M1", async () => {
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper",
+      owner: "ROBOT" as const, revision: 3 };
+    const mirrorProps = { ...props, candidateId: "entry-42", timeframe: "1m",
+      pattern: "MIRROR", marketScope: scope };
+    const levelId = "lvl-" + "a".repeat(24);
+    const archiveId = "mirror-origin:" + "b".repeat(24);
+    const mirrorSnapshot = { schema_version: 1, signal_id: archiveId, symbol: "BTCUSDT", timeframe: "5",
+      bars: [{ ...snapshot.bars[0], open_time_ms: t - interval }, snapshot.bars[0]],
+      mirror_origin: { level_id: levelId, source: "swing_zone", pattern: null, retest_confirmed: false },
+      boundaries: [{ boundary_id: levelId, kind: "horizontal-ray",
+        anchors: [{ bar_open_time_ms: t - interval, price: 99 }] }],
+    };
+    const facts = {
+      ok: true, schema: "BYBITSCANNER_CLOSED_EPISODE_FACTS_V1", namespace: "PAPER_READ_ONLY",
+      source: "PAPER_EXECUTIONS_ATTRIBUTED", source_revision: scope.revision, account_id: "paper",
+      owner: "ROBOT", cohort: "ROBOT", trade_episode_id: scope.episodeId, symbol: "BTCUSDT",
+      side: "LONG", opened_at_ms: props.openedAtMs, closed_at_ms: props.closedAtMs,
+      realized_price_pnl_usdt: "1", known_execution_fees_usdt: "0.1",
+      pnl_usdt: "0.9", pnl_basis: "REALIZED_PRICE_MINUS_EXECUTION_FEES",
+      replay_evidence: "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
+      execution_allocations: props.executions.map((fill, i) => ({
+        execution_id: "exec-" + i, order_id: "order-" + i, order_side: fill.orderSide,
+        execution_price: String(fill.price), allocated_quantity: "1", allocated_fee: "0.05",
+        occurred_at_ms: fill.at, allocation_role: i ? "CLOSE" : "OPEN", controller: "ROBOT",
+      })),
+      setup_context: { status: "D2_STORE_ABSENT", source: "TRADING_DIARY_D2",
+        geometry_status: "NOT_EXPORTED", decision_scope: "D2_OBSERVATIONS_NOT_ROBOT_RUNTIME_LOG" },
+      mirror_original_geometry: {
+        verified_signal: { trade_episode_id: scope.episodeId, source_revision: scope.revision,
+          candidate_id: "entry-42", pattern: "MIRROR", source_timeframe: "1m",
+          status: "PROVEN", provenance: "DURABLE_ROBOT_TRADE_METADATA_NOT_ORIGINAL_GEOMETRY",
+          evidence_scope: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE" },
+        signal_time_ms: t + interval,
+        mirror_lineage: { level_id: levelId, level_timeframe: "5", entry_timeframe: "1",
+          confirmation_open_ms: t + 360_000, confirmation_close_ms: t + 420_000,
+          candidate_snapshot_sha256: "c".repeat(64) },
+        geometry: { schema: "BYBITSCANNER_ARCHIVED_SIGNAL_GEOMETRY_V1",
+          source: "ORIGINAL_TELEGRAM_SIGNAL_ARCHIVE", linkage_basis: "EXACT_MIRROR_FROZEN_ENTRY_BREAKOUT_ARCHIVE",
+          integrity: "LOCAL_ARCHIVE_HASH_ONLY_NOT_CRYPTOGRAPHIC_PROOF", signal_id: archiveId,
+          sent_at_ms: t + 350_000, sha256: "a".repeat(64), snapshot: mirrorSnapshot },
+      },
+    };
+    const original = parseExactMirrorTradeOriginal(facts, mirrorProps);
+    expect(original?.snapshot.signal_id).toBe(archiveId);
+    expect(parseExactMirrorTradeOriginal(facts, { ...mirrorProps, candidateId: "foreign" })).toBeNull();
+    expect(parseExactMirrorTradeOriginal(facts, { ...mirrorProps,
+      marketScope: { ...scope, revision: 4 } })).toBeNull();
+    expect(parseExactMirrorTradeOriginal({ ...facts, mirror_original_geometry: {
+      ...facts.mirror_original_geometry, mirror_lineage: { ...facts.mirror_original_geometry.mirror_lineage,
+        level_id: "lvl-" + "d".repeat(24) },
+    } }, mirrorProps)).toBeNull();
+    const fetchMock = vi.fn(async (url: string) => {
+      const after = Number(url.split("after_ms=")[1]);
+      const alternate = url.includes("/candles?");
+      const step = alternate ? 60_000 : interval;
+      const bars = Array.from({ length: 20 }, (_, i) => ({
+        ...snapshot.bars[0], open_time_ms: after + (i + 1) * step,
+      }));
+      return new Response(JSON.stringify({ ok: true, signal_id: archiveId,
+        source_revision: "a".repeat(64), interval: "1",
+        as_of_ms: bars[bars.length - 1].open_time_ms, bars }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...mirrorProps} mirrorOriginal={original} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
+    expect(fetchMock.mock.calls[0][0]).toContain("signal_id=" + encodeURIComponent(archiveId));
+    fireEvent.click(screen.getByRole("button", { name: "M1" }));
+    const market = await screen.findByRole("region", { name: "Рыночный контекст M1" });
+    await waitFor(() => expect(within(market).getByText(/Исполнения: 2\/2/)).toBeInTheDocument());
+    expect(market.querySelector(".diary-archive-drawing-layer")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([url]) => url.includes(encodeURIComponent(archiveId)))).toBe(true);
+  });
   it("loads a real market candle chart without archived candidate geometry, rejecting mismatched episodes", async () => {
     const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper", owner: "ROBOT" as const, revision: 8 };
     const contextProps = { ...props, candidateId: null, timeframe: null, pattern: null, marketScope: scope };
@@ -438,6 +511,59 @@ describe("original signal on a closed deal", () => {
     expect(fetchMock.mock.calls.filter(([url]) =>
       String(url).includes("/signal-geometry/candles?"))).toHaveLength(4);
     expect(fetchMock).toHaveBeenCalledTimes(6); // archive, source continuation, four M1 pages
+  });
+
+  it.each([true, false])("loads a 190-minute deal in one exact M1 window (matching revision: %s)", async (valid) => {
+    const minute = 60_000;
+    const lateClose = t + 200 * minute + 2000;
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper",
+      owner: "ROBOT" as const, revision: 8 };
+    const first = t + 2 * minute;
+    const rows = Array.from({ length: 207 }, (_, i) => ({
+      ...snapshot.bars[0], open_time_ms: first + i * minute,
+    }));
+    const market = {
+      ok: true, schema: "BYBITSCANNER_CLOSED_EPISODE_MARKET_V1",
+      market_source: "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC",
+      account_id: "paper", owner: "ROBOT", trade_episode_id: scope.episodeId,
+      source_revision: valid ? 8 : 9, symbol: "BTCUSDT", side: "LONG",
+      opened_at_ms: props.openedAtMs, closed_at_ms: lateClose,
+      interval: "1", last_open_ms: rows[rows.length - 1].open_time_ms,
+      complete_through_close: true, bars: rows,
+    };
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/api/diary/episode-candles?"))
+        return new Response(JSON.stringify(market), { status: 200 });
+      if (url.includes("/signal-geometry/candles?")) {
+        const after = Number(url.split("after_ms=")[1]);
+        const bars = Array.from({ length: 20 }, (_, i) => ({
+          ...snapshot.bars[0], open_time_ms: after + (i + 1) * minute,
+        }));
+        return new Response(JSON.stringify({ ok: true, signal_id: "candidate-42",
+          source_revision: "a".repeat(64), interval: "1", as_of_ms: bars[19].open_time_ms, bars,
+        }), { status: 200 });
+      }
+      const payload = url.includes("/continuation?")
+        ? (url.endsWith(String(t + interval)) ? extension : secondPage) : archived;
+      return new Response(JSON.stringify(payload), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...props} marketScope={scope} closedAtMs={lateClose}
+      executions={[props.executions[0], { at: lateClose, price: 100.5, orderSide: "Sell" }]} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "M1" }));
+    const view = await screen.findByRole("region", { name: "Рыночный контекст M1" });
+    await waitFor(() => expect(within(view).getByText(
+      valid ? /Исполнения: 2\/2/ : /Исполнения: 1\/2/,
+    )).toBeInTheDocument());
+    const windows = fetchMock.mock.calls.filter(([url]) => url.includes("/api/diary/episode-candles?"));
+    expect(windows).toHaveLength(1);
+    expect(windows[0][0]).toContain("trade_episode_id=" + scope.episodeId);
+    expect(windows[0][0]).toContain("source_revision=8");
+    expect(windows[0][0]).toContain("interval=1");
+    expect(fetchMock.mock.calls.filter(([url]) => url.includes("/signal-geometry/candles?")))
+      .toHaveLength(valid ? 0 : 5);
+    if (!valid) expect(screen.getByText(/только часть проверенных свечей/)).toBeInTheDocument();
   });
 
   it("keeps partial verified candles when a later page is inconsistent", async () => {
