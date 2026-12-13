@@ -2838,8 +2838,12 @@ class ObserverTests(unittest.TestCase):
                 pins.append((context, expires_at_ms)) or True,
             release_box_flow_handoff=lambda context: pins.clear(),
         )
+        capture_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(capture_dir.cleanup)
+        witness = Path(capture_dir.name) / "native-refusal.json"
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
-                                       get_candidates=lambda: (record,))
+                                       get_candidates=lambda: (record,),
+                                       native_refusal_capture_path=witness if native_pool else None)
         try:
             with patch("terminal.market_data.pattern_flow_observer.read_triangle_flow_hosts",
                        return_value=((record, 2),)) as hosts:
@@ -2867,6 +2871,7 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(observer._native_stage_counts.get("boundary_trigger_absent"), 1)
                         self.assertEqual(rest.requests, [])
                         self.assertEqual(notifications, [])
+                        self.assertFalse(witness.exists())
                         snapshots[0] = detached
                         selected = observer._sync_flow_probe((record,))
                         self.assertIsNotNone(selected)
@@ -2876,6 +2881,16 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(boundary.call_args.kwargs["directions"],
                                          observer._boundary_scope(record, now))
                         self.assertTrue(observer.recent_once())
+                    observer._flush_native_refusal()
+                    receipt = json.loads(witness.read_text())
+                    self.assertEqual(receipt["candidate_id"], record.candidate_id)
+                    self.assertEqual(receipt["pattern"], record.signal_snapshot["pattern"])
+                    self.assertEqual(receipt["decision_ms"], now)
+                    self.assertEqual(receipt["reason"], "boundary_trigger_absent")
+                    self.assertIn("boundary_trigger_acceleration_absent", receipt["diagnostic_labels"])
+                    self.assertEqual(receipt["directions"], list(observer._boundary_scope(record, now)))
+                    self.assertTrue(all(p["price"] == "101" for p in receipt["prints"]))
+                    self.assertTrue(receipt["prints"])
                     self.assertEqual(observer._native_stage_counts.get("fixed_trigger_absent", 0), 0)
                     self.assertEqual(observer._native_stage_counts.get("pool_exception", 0), 0)
                 else:
