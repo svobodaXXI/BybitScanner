@@ -56,6 +56,28 @@ class AscendingTriangleTest(unittest.TestCase):
                 self.assertIsNone(analyze_ascending_triangle(
                     frame, 205, _fresh, direction=direction))
 
+    def test_intermediate_flat_shortfalls_are_bounded(self):
+        for missed in (0, 1, 2, 3):
+            highs = [110] + [109.9]*missed + [110]*(4-missed)
+            lows = [80, 85, 90, 95, 100]
+            prices = [60]
+            for high, low in zip(highs, lows):
+                prices.extend((high, low))
+            prices.append(108)
+            indices = [0] + list(range(160, 341, 20)) + [350]
+            close = np.interp(np.arange(351), indices, prices)
+            long = pd.DataFrame(dict(open=close, close=close, high=close+0.1,
+                                     low=close-0.1))
+            short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                      high=220-long.low, low=220-long.high))
+            for direction, frame in (("LONG", long), ("SHORT", short)):
+                with self.subTest(direction=direction, missed=missed):
+                    pairs = list(build_ascending_triangle_pairs(
+                        frame, 345, 208, direction=direction))
+                    self.assertEqual(bool(pairs), missed <= 2)
+                    if pairs:
+                        self.assertEqual(pairs[0][4]["primary_anchor"], 160)
+
     def test_common_engine_returns_only_valid_fresh_family(self):
         result = analyze_ascending_triangle(_candles(), 205, _fresh)
         self.assertIsNotNone(result)
