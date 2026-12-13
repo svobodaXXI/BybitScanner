@@ -18,8 +18,7 @@ class DualTimeframeScannerContractTests(unittest.TestCase):
         from threading import Event
         import pandas as pd
         from analyzer.candles import (
-            ScannerCandleLookahead, scanner_candle_lookahead,
-            scanner_prefetch_next, load_scanner_candles,
+            ScannerCandleLookahead, load_scanner_candles,
         )
         bucket = 60_000_000
         frame = pd.DataFrame({"time": [bucket - 300_000 * i for i in range(199, -1, -1)]})
@@ -35,14 +34,31 @@ class DualTimeframeScannerContractTests(unittest.TestCase):
             calls.append(("ordinary", symbol, limit))
             return frame.copy()
 
-        with patch.object(ScannerCandleLookahead, "_fetch", fetch), scanner_candle_lookahead():
-            scanner_prefetch_next("BBBUSDT")
-            first = load_scanner_candles("AAAUSDT", "5", 200, bucket + 10, fallback=fallback)
-            self.assertTrue(fetched.wait(2), "next public read did not overlap current analysis")
-            scanner_prefetch_next(None)
-            second = load_scanner_candles("BBBUSDT", "5", 200, bucket + 500, fallback=fallback)
-            self.assertIsNot(first, frame)
-            self.assertIs(second, frame)
+        seen = []
+
+        def analyze(symbol, *, timeframe):
+            cutoff = bucket + (10 if symbol == "AAAUSDT" else 500)
+            loaded = load_scanner_candles(symbol, timeframe, 200, cutoff, fallback=fallback)
+            seen.append(loaded)
+            if symbol == "AAAUSDT":
+                self.assertTrue(fetched.wait(2), "next public read did not overlap current analysis")
+            return {"symbol": symbol, "result": None, "data": None}
+
+        with (
+            patch.object(ScannerCandleLookahead, "_fetch", fetch),
+            patch.object(main, "MAX_SYMBOLS", None),
+            patch.object(main, "get_symbols", return_value=["AAAUSDT", "BBBUSDT"]),
+            patch.object(main, "analyze_symbol", side_effect=analyze),
+            patch.object(main, "send_message"),
+            patch("horn_scanner.horn_observation_enabled", return_value=False),
+            patch("mirror_scanner.mirror_observation_enabled", return_value=False),
+            patch("horn_scanner.write_progress"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            main.run_scan_pass()
+        self.assertEqual(len(seen), 2)
+        self.assertIsNot(seen[0], frame)
+        self.assertIs(seen[1], frame)
         self.assertEqual(calls, [("ordinary", "AAAUSDT", 200), ("prefetch", "BBBUSDT", 200)])
 
     def test_scanner_lookahead_refuses_old_crossed_gapped_or_failed_source(self):
