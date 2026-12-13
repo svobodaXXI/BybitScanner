@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from robot_candidate_store import create_signal_snapshot
 from robot_failure_diagnostics import record_robot_incident
-from robot_state_machine import is_supported_pattern
+from robot_state_machine import TRIANGLE_PATTERNS, is_supported_pattern
 
 
 # Optional observer of persisted Robot candidates (Autopilot SHADOW, issue #446).
@@ -105,7 +105,7 @@ def is_robot_executable_signal(
             and signal_snapshot.get("robot_handoff_ready") is True
         )
 
-    if pattern == "Triangle Compression":
+    if pattern in TRIANGLE_PATTERNS:
         # M5 Scanner provenance is targeting only; the PAPER owner later
         # binds direction/risk to an independent fresh intrabar impulse.
         from robot_state_machine import initialize_triangle_from_m5, RobotStateMachineError, PHASE_WAITING_BREAKOUT

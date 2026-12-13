@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from pattern_robot_integration import is_robot_executable_signal
+from robot_state_machine import TRIANGLE_PATTERNS
 from robot_candidate_store import approve_candidate, load_candidate
 from terminal.application.robot_admission import (
     active_robot_owner_candidate_ids,
@@ -447,7 +448,7 @@ def _fresh_facts(
     portfolio = _without_own_shadow_reservation(portfolio, candidate, prior_shadow_allow)
     if mode == PAPER_AUTO_MODE:
         portfolio = _physical_capital_only(portfolio)
-        if candidate.pattern == "Triangle Compression":
+        if candidate.pattern in TRIANGLE_PATTERNS:
             # Canonical Triangle staging cannot submit; its atomic impulse
             # transaction checks the next physical RO before reservation.
             portfolio["new_reserve_ro"] = 0
@@ -597,7 +598,7 @@ def _auto_reentry_proposal_for_candidate(
         return None
     if source not in {SOURCE_SCANNER, SOURCE_BOX_PLAN} or not candidate.valid:
         raise ReentryProposalRejected("SOURCE_UNVERIFIED", "unverified source cannot bypass reentry campaign")
-    if source == SOURCE_SCANNER and candidate.pattern == "Triangle Compression":
+    if source == SOURCE_SCANNER and candidate.pattern in TRIANGLE_PATTERNS:
         # Inert directionless targeting reservation, never an order permit.
         # The canonical entry transaction requires actual directional proof.
         return None
