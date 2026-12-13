@@ -196,6 +196,70 @@ export function isValidCachedEditorDraft(
   }
 }
 
+/** Recover legacy local drafts without interpreting unrelated drawings as source lines.
+ * Only references explicitly derived from the verified one-anchor level may be
+ * upgraded. If no later real candle exists, retain the old cache untouched.
+ */
+export function recoverCachedEditorDraft(
+  value: unknown,
+  references: readonly DrawingObject[],
+  candles: readonly Candle[],
+): DrawingObject[] | null {
+  if (isValidCachedEditorDraft(value, references, candles)) return value;
+  if (!Array.isArray(value)) return null;
+  const legacy = references.map((reference) => reference.reviewOnlySecondAnchor &&
+      value.some((line) => line?.id === `editable:${reference.id}` && line.type === "horizontal-ray")
+    ? { ...reference, type: "horizontal-ray" as const, anchors: [reference.anchors[0]] }
+    : reference);
+  if (!isValidCachedEditorDraft(value, legacy, candles)) return null;
+  const migrated = value.map((line) => {
+    const reference = references.find((item) => line.id === `editable:${item.id}`);
+    if (!reference?.reviewOnlySecondAnchor || line.type !== "horizontal-ray") return line;
+    const first = line.anchors[0];
+    const end = reference.anchors[1].logical > first.logical
+      ? reference.anchors[1].logical : candles.length - 1;
+    return { ...line, type: "ray" as const, anchors: [first, { logical: end, price: first.price }] };
+  });
+  return isValidCachedEditorDraft(migrated, references, candles) ? migrated : null;
+}
+
+/** Present save errors in Russian without altering the underlying guard codes. */
+export function geometryReviewErrorMessage(error: unknown): string {
+  const messages: Record<string, string> = {
+    "Frozen candle window is empty": "Нет исходных свечей",
+    "Invalid candle timestamp": "Неверное время свечи",
+    "Candle timestamps must be strictly increasing": "Нарушен порядок свечей",
+    "Duplicate/empty drawing ID": "Повторяющийся или отсутствующий идентификатор линии",
+    "Incomplete drawing geometry": "Неполная геометрия линии",
+    "Drawing anchor does not map to a frozen candle": "Опорная точка не соответствует исходной свече",
+    "Drawing anchor price is invalid": "Некорректная цена опорной точки",
+    "Immutable signal provenance is missing": "Не подтверждён исходный сигнал",
+    "Invalid review label": "Некорректный вид исправления",
+    "Corrected geometry is empty": "Исправленная геометрия отсутствует",
+    "Frozen source geometry is unavailable": "Исходная геометрия недоступна",
+    "Duplicated Scanner lines": "Повторяющиеся линии Сканера",
+    "Original editable line is missing or changed type": "Исходная редактируемая линия удалена или изменён её тип",
+    "Unexpected extra drawings in the correction": "В исправлении есть лишние линии",
+    "No geometry changes to submit": "Геометрия не изменилась",
+    "boundary_topology_changed": "Тип линии или количество опорных точек не соответствует исходной геометрии",
+    "unchanged_corrected_geometry": "Геометрия не изменилась",
+    "unexpected_boundary_identity": "Линия не соответствует исходному сигналу",
+    "anchor_not_in_frozen_window": "Опорная точка вне допустимого диапазона свечей или нарушен порядок точек",
+    "invalid_anchor_price": "Некорректная цена опорной точки",
+    "source_snapshot_revision_conflict": "Исходный сигнал изменился. Откройте его заново",
+    "geometry_feedback_unavailable": "Сохранение исправлений недоступно",
+    "Failed to fetch": "Нет связи с сервером",
+    "NetworkError when attempting to fetch resource.": "Нет связи с сервером",
+  };
+  if (!(error instanceof Error)) return "Неизвестная ошибка";
+  const suffix = "; запись не подтверждена, повторите сохранение";
+  const uncertain = error.message.endsWith(suffix);
+  const reason = uncertain ? error.message.slice(0, -suffix.length) : error.message;
+  const translated = messages[reason] ??
+    (/^[А-Яа-яЁё]/.test(reason) && !/[a-zA-Z]/.test(reason) ? reason : "Сохранение не выполнено");
+  return translated + (uncertain ? suffix : "");
+}
+
 /** Only the owner's editable copies of the frozen Scanner lines may be submitted.
  * Other saved/manual drawings must never silently become detector training data.
  */
