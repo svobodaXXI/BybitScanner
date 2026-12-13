@@ -6385,6 +6385,28 @@ def test_late_telegram_failure_proof_requires_exact_journal_identity(
 
 
 
+def test_sealed_backend_original_marker_matches_canonical_writer(tmp_path):
+    from tools import paper_maintenance as m
+    from tools import paper_sealed_backend_recovery as s
+
+    directory = tmp_path / "transactions"
+    uid = os.geteuid()
+    assert m._record_one_shot_stop_intent(directory, s.PRIOR, uid=uid)
+    marker = directory / (".stop-invoked-" + s.PRIOR)
+    original = marker.read_bytes()
+    assert original == br"STOP_INVOKED; not install authorization\n"
+    assert s._original(directory, uid) == marker
+    assert marker.read_bytes() == original
+    for incorrect in (b"STOP_INVOKED; not install authorization\n", b""):
+        marker.write_bytes(incorrect)
+        with pytest.raises(ValueError, match="original_STOP_intent_unproven"):
+            s._original(directory, uid)
+    marker.write_bytes(original)
+    marker.chmod(0o644)
+    with pytest.raises(ValueError, match="original_STOP_intent_unproven"):
+        s._original(directory, uid)
+
+
 @pytest.mark.parametrize("defect", (None, "epoch", "prior_attempt", "unknown_exit"))
 def test_sealed_backend_exact_handoff_is_one_shot(monkeypatch, tmp_path, defect):
     from contextlib import nullcontext
@@ -6502,8 +6524,9 @@ def test_exact_sealed_backend_exit_continues_without_replaying_stop(
     stage.mkdir()
     transactions.mkdir(mode=0o700)
     marker = transactions / (".stop-invoked-" + late.PRIOR)
-    marker.write_bytes(late.MARKER)
-    marker.chmod(0o600)
+    assert m._record_one_shot_stop_intent(
+        transactions, late.PRIOR, uid=os.geteuid(), root=root,
+    )
     if defect == "missing_marker":
         marker.unlink()
     if defect == "ambiguous_marker":

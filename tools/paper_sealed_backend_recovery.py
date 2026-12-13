@@ -40,7 +40,9 @@ STATES = (
     ("SCANNER_STOPPED", None, 215, 1797092963479),
     ("OFF", "owner", 207, 1797092962331),
 )
-MARKER = b"STOP_INVOKED; not install authorization\n"
+# Exact bytes written by OLD's _record_one_shot_stop_intent (literal \n).
+# Never normalize or rewrite the original failed STOP intent.
+MARKER = br"STOP_INVOKED; not install authorization\n"
 REFUSAL = ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
            "PAPER backend refused shutdown: runtime_shutdown_unavailable; no retry, no deployment")
 SEAL_MESSAGE = "RuntimeError: PAPER shutdown sealed; book update refused"
