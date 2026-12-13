@@ -123,6 +123,55 @@ class PortfolioTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             read()
 
+    def test_box_source_read_reuses_lineage_index_without_changing_proof(self):
+        conn = self.store._connection
+        for ref, symbol, stamp, source in (
+            ("linked-late", "MANUSDT", 3, "box-source"),
+            ("linked-other-symbol", "OTHERUSDT", 2, "box-source"),
+            ("other-source", "MANUSDT", 1, "other"),
+        ):
+            self.store.create_robot_candidate(
+                candidate_id=ref, trading_account_id=ACCOUNT,
+                symbol=Symbol(symbol), status="APPROVED",
+                signal_snapshot={"id": ref, "source_box_candidate_id": source},
+                approved_at_ms=stamp, updated_at_ms=stamp)
+        self.candidate("plain", "MANUSDT")
+        conn.execute("UPDATE robot_candidates SET status='INVALIDATED' "
+                     "WHERE candidate_id='linked-other-symbol'")
+        conn.execute(
+            """INSERT INTO robot_candidates (
+                candidate_id, trading_account_id, symbol, status,
+                signal_snapshot_json, snapshot_sha256, robot_state_json,
+                state_revision, approved_at_ms, updated_at_ms
+            ) VALUES ('unused-plan', ?, 'MANUSDT', 'BOX_PLAN_ONLY',
+                      'bad json', ?, NULL, 0, NULL, 1)""",
+            (ACCOUNT.value, "f" * 64),
+        )
+
+        def read():
+            return self.store.load_robot_candidates_for_box_source(ACCOUNT, "box-source")
+
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        expected = read()
+        self.assertEqual([r.candidate_id for r in expected],
+                         ["linked-other-symbol", "linked-late"])
+        SQLiteStore._ensure_robot_candidate_read_indexes(conn)
+        traced = []
+        conn.set_trace_callback(traced.append)
+        try:
+            self.assertEqual(read(), expected)
+        finally:
+            conn.set_trace_callback(None)
+        self.assertTrue(any("INDEXED BY robot_candidates_portfolio_linked" in statement
+                            for statement in traced))
+        conn.execute("UPDATE robot_candidates SET signal_snapshot_json='bad json' "
+                     "WHERE candidate_id='plain'")
+        with self.assertRaises(sqlite3.OperationalError):
+            read()
+        conn.execute("DROP INDEX robot_candidates_portfolio_linked")
+        with self.assertRaises(sqlite3.OperationalError):
+            read()
+
     def test_portfolio_reachable_json_null_is_not_an_omitted_snapshot(self):
         self.candidate("plain", "MANUSDT")
         conn = self.store._connection
