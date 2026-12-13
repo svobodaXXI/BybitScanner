@@ -265,7 +265,7 @@ describe("original signal on a closed deal", () => {
       expect(page.range_to_ms).toBe(expected.toMs);
     }
 
-    let resolveOld!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
+    let resolveOld!: (value: { ok: boolean; json: () => Promise<ReturnType<typeof historyPage>> }) => void;
     fetchMock.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
     fireEvent.click(within(controls).getByRole("button", { name: "M1" }));
     const oldCall = fetchMock.mock.calls.at(-1)!;
