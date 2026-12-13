@@ -5858,6 +5858,11 @@ def _paper_flow_observer(hub, database_path, *, enabled: bool,
                             if wedge_capture else None),
         box_capture_path=(database_path.with_suffix(".box-l2-passive.json")
                           if box_capture else None),
+        # Bounded passive refusal witness, not a new trading/legacy capture gate.
+        # An explicit owner OFF is retained on ordinary releases.
+        native_refusal_capture_path=(database_path.with_suffix(".native-refusal.json")
+            if enabled and os.environ.get("BYBITSCANNER_NATIVE_REFUSAL_CAPTURE_PAPER", "1") == "1"
+            else None),
         capture_only=not enabled,
     )
     if enabled:
