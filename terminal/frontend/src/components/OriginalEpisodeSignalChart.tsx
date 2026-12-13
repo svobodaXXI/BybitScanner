@@ -259,6 +259,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
   const previousFrame = useRef<string | null>(null);
   const focusedExecutions = useRef(false);
   const updatingHistory = useRef(false);
+  const historyGestureUntil = useRef(0);
   const historyView = useRef({ historyViewport, onHistoryEdge, count: bars.length, frame });
   historyView.current = { historyViewport, onHistoryEdge, count: bars.length, frame };
   const [markerCount, setMarkerCount] = useState(0);
@@ -329,7 +330,8 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     const onViewportChange = () => {
       refreshTriangles();
       const state = historyView.current;
-      if (!state.historyViewport || updatingHistory.current || !state.count) return;
+      if (!state.historyViewport || updatingHistory.current || !state.count
+          || Date.now() > historyGestureUntil.current) return;
       const visible = chart.timeScale().getVisibleRange?.();
       if (visible && typeof visible.from === "number" && typeof visible.to === "number"
           && visible.from < visible.to) {
@@ -367,6 +369,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     if (!sameFrame) focusedExecutions.current = false;
     const viewport = sameFrame ? chart.timeScale().getVisibleLogicalRange() : null;
     updatingHistory.current = true;
+    historyGestureUntil.current = 0;
     candles.setData(bars.map(bar => ({
       time: utc(bar.open_time_ms),
       open: bar.open, high: bar.high, low: bar.low, close: bar.close,
@@ -390,7 +393,11 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       const from = Math.max(bars[0].open_time_ms, Math.floor(desired.fromMs / period) * period);
       const to = Math.min(bars[bars.length - 1].open_time_ms, Math.floor(desired.toMs / period) * period);
       if (from < to) chart.timeScale().setVisibleRange({ from: utc(from), to: utc(to) });
-      else chart.timeScale().fitContent();
+      else if (from === to && bars.length > 1) {
+        const left = Math.max(bars[0].open_time_ms, from - period);
+        const right = Math.min(bars[bars.length - 1].open_time_ms, to + period);
+        chart.timeScale().setVisibleRange({ from: utc(left), to: utc(right) });
+      } else chart.timeScale().fitContent();
     } else if (fullscreen) {
       chart.timeScale().fitContent();
     } else if (executions.length > 0 && found === executions.length && !focusedExecutions.current) {
@@ -433,6 +440,12 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     <div className="diary-original-signal-plot">
       <div className="diary-trade-chart-host">
         <div ref={host} className="diary-interactive-trade-chart" role="application"
+          onWheelCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
+          onPointerDownCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
+          onPointerMoveCapture={event => {
+            if (event.buttons || event.pointerType === "touch")
+              historyGestureUntil.current = Date.now() + 1000;
+          }}
           aria-label={chartLabel ?? "Интерактивный свечной график сделки"} />
         {referenceDrawings.length > 0 && (
           <div className="diary-archive-drawing-layer" aria-hidden="true">
@@ -510,12 +523,12 @@ export function planEpisodeHistoryPage(
     // Stay around the selected absolute viewport center when zooming to M1.
     first += Math.floor((count - MARKET_PAGE_LIMIT) / 2) * period;
     last = first + (MARKET_PAGE_LIMIT - 1) * period;
-  } else if (count < 40) {
-    // Load native context outside the viewport for coarse frames, without
-    // changing the shared absolute zoom simply because the frame changed.
-    first = Math.max(0, first - Math.floor((40 - count) / 2) * period);
-    last = Math.min(lastClosed, Math.max(last, first + 39 * period));
-    first = Math.max(0, Math.min(first, last - 39 * period));
+  } else if (count < 8) {
+    // A small native cushion makes a coarse chart navigable. It is loaded
+    // outside the common absolute viewport, not a new time-based zoom.
+    first = Math.max(0, first - Math.floor((8 - count) / 2) * period);
+    last = Math.min(lastClosed, Math.max(last, first + 7 * period));
+    first = Math.max(0, Math.min(first, last - 7 * period));
   }
   return { fromMs: first, toMs: last };
 }
