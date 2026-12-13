@@ -14,6 +14,69 @@ import signal_memory
 
 
 class DualTimeframeScannerContractTests(unittest.TestCase):
+    def test_scanner_lookahead_overlaps_only_next_symbol_and_keeps_order(self):
+        from threading import Event
+        import pandas as pd
+        from analyzer.candles import (
+            ScannerCandleLookahead, scanner_candle_lookahead,
+            scanner_prefetch_next, load_scanner_candles,
+        )
+        bucket = 60_000_000
+        frame = pd.DataFrame({"time": [bucket - 300_000 * i for i in range(199, -1, -1)]})
+        fetched = Event()
+        calls = []
+
+        def fetch(state, symbol, limit):
+            calls.append(("prefetch", symbol, limit))
+            fetched.set()
+            return bucket + 100, bucket + 300, frame
+
+        def fallback(symbol, timeframe, limit):
+            calls.append(("ordinary", symbol, limit))
+            return frame.copy()
+
+        with patch.object(ScannerCandleLookahead, "_fetch", fetch), scanner_candle_lookahead():
+            scanner_prefetch_next("BBBUSDT")
+            first = load_scanner_candles("AAAUSDT", "5", 200, bucket + 10, fallback=fallback)
+            self.assertTrue(fetched.wait(2), "next public read did not overlap current analysis")
+            scanner_prefetch_next(None)
+            second = load_scanner_candles("BBBUSDT", "5", 200, bucket + 500, fallback=fallback)
+            self.assertIsNot(first, frame)
+            self.assertIs(second, frame)
+        self.assertEqual(calls, [("ordinary", "AAAUSDT", 200), ("prefetch", "BBBUSDT", 200)])
+
+    def test_scanner_lookahead_refuses_old_crossed_gapped_or_failed_source(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import pandas as pd
+        from analyzer.candles import ScannerCandleLookahead
+        bucket = 60_000_000
+        frame = pd.DataFrame({"time": [bucket - 300_000 * i for i in range(199, -1, -1)]})
+        gapped = frame.copy()
+        gapped.loc[198, "time"] -= 300_000
+        for label, sample, cutoff, wanted in (
+            ("old", (bucket + 1, bucket + 100, frame), bucket + 3000, "AAAUSDT"),
+            ("rollover", (bucket - 100, bucket + 100, frame), bucket + 500, "AAAUSDT"),
+            ("future", (bucket + 600, bucket + 700, frame), bucket + 500, "AAAUSDT"),
+            ("gap", (bucket + 100, bucket + 200, gapped), bucket + 500, "AAAUSDT"),
+            ("empty", (bucket + 100, bucket + 200, frame.iloc[:0]), bucket + 500, "AAAUSDT"),
+            ("wrong symbol", (bucket + 100, bucket + 200, frame), bucket + 500, "BBBUSDT"),
+        ):
+            with self.subTest(label=label):
+                state = ScannerCandleLookahead()
+                future = Future()
+                future.set_result(sample)
+                state.pending = (wanted, 200, future)
+                fallback = Mock(return_value=frame.copy())
+                try:
+                    self.assertIs(state.load("AAAUSDT", "5", 200, cutoff, fallback), fallback.return_value)
+                    fallback.assert_called_once_with("AAAUSDT", "5", 200)
+                    self.assertIsNone(state.pending)
+                    if label == "empty":
+                        self.assertTrue(state.disabled)
+                finally:
+                    state.close()
+
     def test_each_symbol_runs_only_5m_discovery(self):
         calls: list[tuple[str, str]] = []
         progress = []
