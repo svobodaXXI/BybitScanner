@@ -148,8 +148,9 @@ def run_scan_pass(
     """Run one Scanner pass; observers receive persisted candidates and progress."""
     from pattern_robot_integration import robot_candidate_observer as observe
     from telegram_gateway_client import scanner_delivery_budget
+    from analyzer.candles import scanner_candle_lookahead
 
-    with observe(robot_candidate_observer), scanner_delivery_budget():
+    with observe(robot_candidate_observer), scanner_delivery_budget(), scanner_candle_lookahead():
         return _run_scan_pass(
             box_plan_preparer=box_plan_preparer,
             control_checkpoint=control_checkpoint,
@@ -266,6 +267,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             e
         )
 
+    from analyzer.candles import scanner_prefetch_next
+
     for position, symbol in enumerate(symbols, 1):
         # Owner 30.11.2026: M5 alone discovers new patterns. M1 remains
         # auxiliary data for MIRROR and downstream trade management.
@@ -278,6 +281,10 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                 return
             horn = l_shape = None
             try:
+                # Keep MIRROR's existing auxiliary fetch sequence unchanged.
+                # Only one next M5 request may overlap this symbol's analysis.
+                if not mirror_enabled:
+                    scanner_prefetch_next(symbols[position] if position < len(symbols) else None)
                 analysis_result = analyze_symbol(symbol, timeframe=timeframe)
 
                 if not analysis_result:

@@ -2763,6 +2763,7 @@ class ObserverTests(unittest.TestCase):
             config.MODE, config.MIN_SCORE = "hunter", 60
             candles = ModuleType("analyzer.candles")
             candles.load_candles = forbidden_io
+            candles.load_scanner_candles = forbidden_io
             charts = ModuleType("analyzer.charts")
             charts.create_chart = forbidden_io
             reports = ModuleType("analyzer.reports")
