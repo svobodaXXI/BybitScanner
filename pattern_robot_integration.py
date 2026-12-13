@@ -13,7 +13,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Mapping
 
-from robot_candidate_store import create_signal_snapshot
+from robot_candidate_store import (create_signal_snapshot, load_candidate,
+                                   RobotCandidateNotFound, RobotCandidateError)
+from signal_geometry_snapshot import canonical_bytes
 from robot_failure_diagnostics import record_robot_incident
 from robot_state_machine import TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS, is_supported_pattern
 
@@ -162,11 +164,26 @@ def prepare_robot_handoff(
         return RobotHandoffResult(executable=executable)
 
     try:
-        candidate = create_signal_snapshot(
-            signal_snapshot,
-            timeframe=str(timeframe).strip(),
-            **({"candidate_id": candidate_id} if candidate_id is not None else {}),
-        )
+        # A native H&S source has a deterministic immutable identity. A
+        # Telegram retry may reuse only that exact persisted source, never
+        # allocate a second candidate or overwrite a changed payload.
+        candidate = None
+        if (candidate_id is not None and signal_snapshot.get("pattern") in HEAD_SHOULDERS_PATTERNS
+                and signal_snapshot["geometry_snapshot"]["signal_id"] == candidate_id):
+            try:
+                candidate = load_candidate(candidate_id)
+            except RobotCandidateNotFound:
+                pass
+            if candidate is not None and (
+                    candidate["timeframe"] != str(timeframe).strip()
+                    or canonical_bytes(candidate["signal_snapshot"]) != canonical_bytes(signal_snapshot)):
+                raise RobotCandidateError("H&S immutable candidate identity mismatch")
+        if candidate is None:
+            candidate = create_signal_snapshot(
+                signal_snapshot,
+                timeframe=str(timeframe).strip(),
+                **({"candidate_id": candidate_id} if candidate_id is not None else {}),
+            )
     except Exception as error:
         symbol = (
             str(signal_snapshot.get("symbol", "")).strip()

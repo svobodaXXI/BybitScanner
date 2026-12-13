@@ -620,3 +620,81 @@ class HeadShouldersGeometryTests(unittest.TestCase):
                         self.assertFalse(validate_head_shoulders_source(bad), keys)
         self.assertFalse(validate_head_shoulders_source(None))
         self.assertFalse(validate_head_shoulders_source({}))
+
+
+class HeadShouldersScannerProducerTests(unittest.TestCase):
+    def _frame(self, direction):
+        frame, _ = synthetic(direction, 0)
+        frame = pd.concat([frame.iloc[[0]]] * 24 + [frame], ignore_index=True)
+        frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+        return frame
+
+    def test_scanner_catchup_native_source_and_no_cold_history(self):
+        from head_shoulders_scanner import advance_head_shoulders
+        from pattern_robot_integration import is_robot_executable_signal
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                frame = self._frame(direction)
+                # Source confirmation is index 77; skip it between passes.
+                first = frame.iloc[:78]
+                initial = advance_head_shoulders(
+                    "TESTUSDT", first, {}, now_ms=int(first.iloc[-1].time))
+                self.assertIsNotNone(initial)
+                state, ready, count = initial
+                self.assertEqual((ready, count), ((), 0))
+                second = frame.iloc[:80]
+                now = int(second.iloc[-1].time)
+                state, ready, count = advance_head_shoulders(
+                    "TESTUSDT", second, state, now_ms=now)
+                self.assertEqual(count, 1)
+                source, = ready
+                self.assertEqual(source["geometry"]["direction"], direction)
+                self.assertEqual(source["scanner_source_candle_time_ms"], int(frame.iloc[77].time))
+                self.assertTrue(is_robot_executable_signal(source, timeframe="5"))
+                self.assertEqual(advance_head_shoulders(
+                    "TESTUSDT", second, state, now_ms=now)[1], ready)
+                self.assertEqual(advance_head_shoulders(
+                    "TESTUSDT", second, {}, now_ms=now)[1], ())
+                self.assertIsNone(advance_head_shoulders(
+                    "TESTUSDT", second.drop(index=76), state, now_ms=now))
+                self.assertIsNone(advance_head_shoulders(
+                    "TESTUSDT", second, state, now_ms=now+300000))
+
+    def test_scanner_rejects_consumed_close_and_preserves_pending_identity(self):
+        from head_shoulders_scanner import advance_head_shoulders
+        frame = self._frame("SHORT")
+        first = frame.iloc[:78]
+        state, _, _ = advance_head_shoulders(
+            "TESTUSDT", first, {}, now_ms=int(first.iloc[-1].time))
+        second = frame.iloc[:80].copy()
+        second.loc[78, ["open", "high", "low", "close"]] = [149, 150, 148, 149]
+        next_state, ready, count = advance_head_shoulders(
+            "TESTUSDT", second, state, now_ms=int(second.iloc[-1].time))
+        self.assertEqual((ready, count, next_state["pending"]), ((), 0, {}))
+
+    def test_scanner_delivery_retry_reuses_frozen_source_and_other_memory(self):
+        from unittest.mock import patch
+        from head_shoulders_scanner import HeadShouldersScan
+        frame = self._frame("SHORT")
+        stored = {"unrelated": {"value": 1}}
+        def save(value):
+            stored.clear()
+            stored.update(deepcopy(value))
+        with patch("head_shoulders_scanner.load_memory", side_effect=lambda: deepcopy(stored)), \
+                patch("head_shoulders_scanner.save_memory", side_effect=save), \
+                patch("head_shoulders_scanner._publish", side_effect=[False, True]) as publish:
+            first = HeadShouldersScan()
+            self.assertEqual(first.process("TESTUSDT", frame.iloc[:78], timeframe="5",
+                now_ms=int(frame.iloc[77].time)), (0, 0))
+            first.flush()
+            second = HeadShouldersScan()
+            self.assertEqual(second.process("TESTUSDT", frame.iloc[:80], timeframe="5",
+                now_ms=int(frame.iloc[79].time)), (1, 0))
+            stored["unrelated"]["value"] = 2
+            third = HeadShouldersScan()
+            self.assertEqual(third.process("TESTUSDT", frame.iloc[:80], timeframe="5",
+                now_ms=int(frame.iloc[79].time)), (0, 1))
+            self.assertEqual(publish.call_args_list[0].args[0], publish.call_args_list[1].args[0])
+            self.assertEqual(stored["unrelated"]["value"], 2)
+            self.assertEqual(stored["head_shoulders_cursor:TESTUSDT:5"]["pending"], {})

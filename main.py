@@ -173,7 +173,12 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
     box_observation_count = 0
     horn_found_count = 0
     horn_sent_count = 0
+    head_shoulders_found_count = 0
+    head_shoulders_sent_count = 0
     error_count = 0
+
+    from head_shoulders_scanner import HeadShouldersScan
+    head_shoulders_scan = HeadShouldersScan(test_mode=config.TELEGRAM_TEST_MODE)
 
     symbols = get_symbols()
 
@@ -215,6 +220,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             "timeframe": timeframe,
             "horn_found": horn_found_count,
             "horn_sent": horn_sent_count,
+            "head_shoulders_found": head_shoulders_found_count,
+            "head_shoulders_sent": head_shoulders_sent_count,
             "mirror_candidates": mirror_candidate_count,
             "sent_to_telegram": sent_to_telegram_count,
             "errors": error_count,
@@ -277,6 +284,7 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             if control_checkpoint is not None and not control_checkpoint():
                 report_progress(position, symbol, timeframe, status="INTERRUPTED",
                                 log=False, notify=False)
+                head_shoulders_scan.flush()
                 print("[SCANNER] current pass stopped by owner")
                 return
             horn = l_shape = None
@@ -312,6 +320,22 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
                     except Exception as observation_error:
                         error_count += 1
                         print(f"{symbol:<15} {timeframe}m L-SHAPE ERROR: {observation_error}")
+
+                # Independent H&S on the same fetched M5 candles. No Wedge
+                # result, new REST request or candle-derived entry is required.
+                if analysis_result.get("data") is not None:
+                    try:
+                        found, sent = head_shoulders_scan.process(
+                            symbol, analysis_result["data"], timeframe=timeframe,
+                            now_ms=int(time.time() * 1000),
+                        )
+                        head_shoulders_found_count += found
+                        head_shoulders_sent_count += sent
+                        approved_pattern_count += found
+                        sent_to_telegram_count += sent
+                    except Exception as hs_error:
+                        error_count += 1
+                        print(f"{symbol:<15} {timeframe}m H&S ERROR: {hs_error}")
 
                 # Closed Double Top/Bottom is an auxiliary argument only.
                 # No independent Robot candidate, STOP-reentry or order.
@@ -598,6 +622,7 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
             if control_checkpoint is not None and not control_checkpoint():
                 report_progress(position, symbol, "5", status="INTERRUPTED",
                                 log=False, notify=False)
+                head_shoulders_scan.flush()
                 print("[SCANNER] current pass stopped by owner")
                 return
             found, sent, failed = observe_mirror_symbol(symbol, mirror_inputs)
@@ -610,6 +635,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
         report_progress(position, symbol, "5",
                         status="COMPLETE" if position == len(symbols) else "RUNNING")
 
+    head_shoulders_scan.flush()
+
     if not symbols:
         report_progress(0, "", "", status="COMPLETE", log=False, notify=False)
 
@@ -618,6 +645,8 @@ def _run_scan_pass(*, box_plan_preparer=None, control_checkpoint=None, progress_
         print(f"Наблюдений коробки Икигаи: {box_observation_count}")
     if horn_found_count:
         print(f"Рупор (наблюдение): найдено {horn_found_count}, отправлено {horn_sent_count}")
+    if head_shoulders_found_count or head_shoulders_sent_count:
+        print(f"Голова и плечи: найдено {head_shoulders_found_count}, отправлено {head_shoulders_sent_count}")
     print(f"Отправлено в Telegram: {sent_to_telegram_count}")
     print(f"Просканировано тикеров: {len(symbols)}")
 
