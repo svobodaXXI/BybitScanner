@@ -3249,12 +3249,14 @@ class ObserverTests(unittest.TestCase):
             from geometry.head_shoulders import build_head_shoulders_source, find_head_shoulders
             from tests.test_geometry_head_shoulders import synthetic
             from robot_state_machine import STATE_VERSION
+            import pandas as pd
             frame, _ = synthetic(direction, 0)
+            frame = pd.concat([frame.iloc[[0]]] * 24 + [frame.iloc[:54]], ignore_index=True)
             columns = ["open", "high", "low", "close"]
             frame[columns] = (frame[columns] - 49).round(8)
             source_ms = raw.approved_at_ms//300000*300000-300000
-            frame["time"] = [source_ms+(i-53)*300000 for i in range(len(frame))]
-            geometry = find_head_shoulders(frame, 53, max_span=40)
+            frame["time"] = [source_ms+(i-len(frame)+1)*300000 for i in range(len(frame))]
+            geometry = find_head_shoulders(frame, len(frame)-1, max_span=round(len(frame)*.6))
             snapshot = build_head_shoulders_source(
                 "native-hs-test", symbol.value, "5", geometry, frame, now_ms=raw.approved_at_ms)
             self.assertIsNotNone(snapshot)
@@ -3447,9 +3449,12 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(receipt.absorption.direction, direction)
                     self.assertTrue(observer.pin_head_shoulders_recent_for_entry(record))
                     intent_key = "head_shoulders_impulse_intent"
-                    def commit(owner):
+                    def commit(owner, evidence=()):
                         return owner._robot_commit_head_shoulders_impulse_entry(
-                            record, started.version, ({}, 5000), instrument)
+                            record, started.version, ({}, 5000), instrument, hs_candles=evidence)
+                    self.assertIsNone(runtime.call(lambda owner: commit(owner, None)))
+                    self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)))
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "H&S real owner entry refused")
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(

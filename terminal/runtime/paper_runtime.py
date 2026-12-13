@@ -1926,6 +1926,19 @@ class PaperRuntime:
             else:
                 return _box_reject(rejection, "DISPATCH_COVERAGE_DEADLINE")
             prepared = None
+            hs_candles = None
+            if head_shoulders:
+                # Use the established off-owner closed-evidence loader.
+                # No REST inside Admission or the matcher.
+                fetch = getattr(self.robot_catchup_evidence, "fetch", None)
+                if not callable(fetch):
+                    return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
+                try:
+                    hs_candles = tuple(fetch(symbol, record.signal_snapshot))
+                except Exception:
+                    return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
+                if get_receipt(record) is None or int(time.time() * 1000) > deadline:
+                    return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_DEADLINE")
             if mirror:
                 # The established MIRROR campaign replay may read candles;
                 # prepare off-owner before the bounded atomic transaction.
@@ -1942,15 +1955,19 @@ class PaperRuntime:
                 if prepared is None or get_receipt(record) != current_receipt or int(time.time() * 1000) > deadline:
                     return _box_reject(rejection, "DISPATCH_MIRROR_CAMPAIGN_OR_SOURCE")
             dispatch_started = True
-            if mirror:
+            if head_shoulders:
+                result = self._dispatch_robot_command(
+                    lambda owner: owner._robot_commit_head_shoulders_impulse_entry(
+                        record, ready_epoch, marks, instrument, hs_candles=hs_candles,
+                        rejection=rejection))
+            elif mirror:
                 result = self._dispatch_robot_command(
                     lambda owner: owner._robot_commit_mirror_impulse_entry(
                         record, ready_epoch, marks, instrument, prepared_campaign=prepared,
                         rejection=rejection))
             else:
                 result = self._dispatch_robot_command(
-                    lambda owner: (owner._robot_commit_head_shoulders_impulse_entry if head_shoulders else
-                                   owner._robot_commit_l_shape_impulse_entry if l_shape else
+                    lambda owner: (owner._robot_commit_l_shape_impulse_entry if l_shape else
                                    owner._robot_commit_wedge_impulse_entry if wedge
                                    else owner._robot_commit_triangle_impulse_entry)(
                         record, ready_epoch, marks, instrument, rejection=rejection))
@@ -1979,13 +1996,15 @@ class PaperRuntime:
             record, ready_epoch, marks, instrument, wedge=False, mirror=True,
             prepared_campaign=prepared_campaign, rejection=rejection)
 
-    def _robot_commit_head_shoulders_impulse_entry(self, record, ready_epoch, marks, instrument, *, rejection=None):
+    def _robot_commit_head_shoulders_impulse_entry(self, record, ready_epoch, marks, instrument, *,
+                                                   hs_candles=None, rejection=None):
         return self._robot_commit_boundary_impulse_entry(
-            record, ready_epoch, marks, instrument, wedge=False, head_shoulders=True, rejection=rejection)
+            record, ready_epoch, marks, instrument, wedge=False, head_shoulders=True,
+            hs_candles=hs_candles, rejection=rejection)
 
     def _robot_commit_boundary_impulse_entry(self, record, ready_epoch, marks, instrument, *, wedge,
                                             l_shape=False, mirror=False, head_shoulders=False,
-                                            prepared_campaign=None, rejection=None):
+                                            prepared_campaign=None, hs_candles=None, rejection=None):
         """Serialized PAPER owner: same PreTradeGuard and durable LIMIT creator.
 
         Instrument and marks must already be prepared off-owner. No REST,
@@ -2005,6 +2024,19 @@ class PaperRuntime:
                 or instrument.symbol != record.symbol.value
                 or instrument.category is not Category.LINEAR or instrument.status != "Trading"):
             return _box_reject(rejection, "OWNER_GATE_OR_INSTRUMENT")
+        hs_frontier = None
+        if head_shoulders:
+            stamp = int(time.time() * 1000)
+            try:
+                current = self.store.get_robot_candidate(record.candidate_id)
+                if current != record or hs_candles is None:
+                    return _box_reject(rejection, "OWNER_HS_FRESHNESS_UNAVAILABLE")
+                if pattern_freshness.pattern_candidate_fresh(
+                        current.signal_snapshot, hs_candles, now_ms=stamp) is not True:
+                    return _box_reject(rejection, "OWNER_HS_FORMATION_TERMINAL")
+                hs_frontier = stamp // 300000
+            except Exception:
+                return _box_reject(rejection, "OWNER_HS_FRESHNESS_UNAVAILABLE")
         context = PaperCommandContextProvider(
             store=self.store, account_id=self._paper_account_id, instrument=instrument,
         )
@@ -2018,6 +2050,9 @@ class PaperRuntime:
             nonlocal coverage_operand
             # Observe the actual existing short-circuit evaluation. No extra
             # coverage/health sample, logging, or I/O on the owner thread.
+            if head_shoulders and int(time.time() * 1000) // 300000 != hs_frontier:
+                coverage_operand = "HS_CLOSED_FRONTIER_CHANGED"
+                return False
             if coverage(symbol) is not True:
                 coverage_operand = "SYMBOL_COVERAGE_NOT_TRUE"
                 return False
@@ -3174,6 +3209,9 @@ class PaperRuntime:
                         valid = (
                             ready and owned == order
                             and robot_entries.get(order_id) == (symbol, state.version)
+                            # New closed M5 evidence has not been certified by
+                            # this intent. Never extend the old source proof.
+                            and (not head_shoulders or now // 300000 == intent["decision_ms"] // 300000)
                             and window_valid(
                                 candidate, order, ready_version=state.version,
                                 event_ms=event_received_at_ms, now_ms=now)
