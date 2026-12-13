@@ -358,6 +358,61 @@ class ObserverTests(unittest.TestCase):
                         self.assertIsNone(attempt())
                         self.assertEqual(store.get_robot_candidate(stored.candidate_id), stored)
                         self.assertFalse(store.load_active_paper_limits(account, stored.symbol))
+
+                        from terminal.application.triangle_impulse_entry import (
+                            commit_head_shoulders_impulse_entry, head_shoulders_owned_order_identity_valid,
+                            head_shoulders_impulse_entry_window_valid, native_pending_entry_loss,
+                        )
+                        from terminal.api.models import CommandResultStatus
+                        from terminal.domain.models import OrderId
+                        calls = []
+                        def commit(quantity=Decimal("1")):
+                            def native_create(request):
+                                calls.append(request)
+                                order, created = store.create_paper_limit(
+                                    client_action_id=request.client_action_id.value,
+                                    request_fingerprint="hs-normalized-test-intent",
+                                    order_id=OrderId("hs-native-entry"), order_link_id="hs-native-entry",
+                                    trading_account_id=account, symbol=stored.symbol,
+                                    side=request.side, price=request.limit_price, quantity=quantity,
+                                    created_at_ms=now, robot_entry=True, admission_transaction=True)
+                                self.assertTrue(created)
+                                return SimpleNamespace(status=CommandResultStatus.COMPLETED,
+                                                       order_id=order.order_id.value)
+                            return commit_head_shoulders_impulse_entry(
+                                store, candidate_id=stored.candidate_id,
+                                expected_revision=stored.state_revision, expected_ready_version=runtime.version,
+                                get_pinned_receipt=lambda _: proof, get_book=lambda _: book,
+                                coverage_ready=lambda _: True, tick_size=Decimal(".01"),
+                                daily_marks=lambda: {}, clock_ms=lambda: now, create_entry=native_create)
+                        # Isolate the account-cap and actual normalized-size boundary.
+                        # The real runtime limit guard and protection fill remain next.
+                        with patch("terminal.application.triangle_impulse_entry._box_impulse_account_limit",
+                                   return_value=Decimal("100")):
+                            self.assertIsNone(commit(Decimal("100")))
+                            self.assertIsNone(attempt())
+                            self.assertEqual(store.get_robot_candidate(stored.candidate_id), stored)
+                            self.assertFalse(store.load_active_paper_limits(account, stored.symbol))
+                            committed = commit()
+                            self.assertIsNotNone(committed)
+                            self.assertEqual(attempt(), 1)
+                            self.assertEqual(committed.robot_state["direction"], direction)
+                            execution = committed.robot_state["execution"]
+                            self.assertEqual(execution["limit_order_id"], "hs-native-entry")
+                            native_order, = store.load_active_paper_limits(account, stored.symbol)
+                            self.assertTrue(head_shoulders_owned_order_identity_valid(committed, native_order))
+                            self.assertEqual(native_pending_entry_loss(store, committed, native_order),
+                                             Decimal(execution["head_shoulders_impulse_intent"]["reserved_loss"]))
+                            def eligible(event=now, clock=now, epoch=runtime.version, order=native_order):
+                                return head_shoulders_impulse_entry_window_valid(
+                                    committed, order, ready_version=epoch, event_ms=event, now_ms=clock)
+                            self.assertTrue(eligible())
+                            self.assertFalse(eligible(epoch=runtime.version+1))
+                            self.assertFalse(eligible(clock=window[1]+5001))
+                            self.assertFalse(eligible(order=replace(native_order, filled_quantity=Decimal(".5"))))
+                            self.assertFalse(eligible(order=replace(native_order, quantity=Decimal("2"))))
+                            self.assertIsNone(commit())
+                            self.assertEqual(len(calls), 2)
                     finally:
                         store.close()
 
