@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   CandlestickSeries, ColorType, CrosshairMode, createChart,
@@ -246,18 +246,22 @@ const noDrawingAction = () => {};
 /** Read-only overlay never receives editable objects or commits. */
 /** Same lightweight-charts engine / Moscow axis as Terminal, but without orders or drawing tools. */
 function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true,
-  chartLabel, marketScope, historyViewport, onHistoryEdge, historyNavigation }: {
+  chartLabel, marketScope, historyViewport, onHistoryEdge, historyNavigation,
+  timeframeNavigation, historyStatus }: {
   original: OriginalEvidence | null; bars: readonly Bar[]; frame: string;
   executions: readonly TradeExecutionPoint[]; side: OriginalSignalChartProps["side"];
   showGeometry?: boolean; chartLabel?: string; marketScope?: EpisodeMarketScope;
   historyViewport?: { current: HistoryRange };
   onHistoryEdge?: (direction: HistoryDirection) => void;
+  timeframeNavigation?: ReactNode;
+  historyStatus?: string;
   historyNavigation?: {
     canEarlier: boolean; canLater: boolean;
     navigate: (direction: HistoryDirection) => void;
     message: string;
   };
 }) {
+  const hasBars = bars.length > 0;
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<IChartApi | null>(null);
   const series = useRef<ISeriesApi<"Candlestick", Time> | null>(null);
@@ -370,11 +374,17 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       focusedExecutions.current = false;
       chart.remove();
     };
-  }, [fullscreen]);
+  }, [fullscreen, hasBars]);
 
   useEffect(() => {
     const chart = api.current, candles = series.current;
-    if (!chart || !candles || !bars.length) return;
+    if (!bars.length) {
+      fillMarkers.current = [];
+      setTriangles([]);
+      setMarkerCount(0);
+      return;
+    }
+    if (!chart || !candles) return;
     const sameFrame = previousFrame.current === frame;
     if (!sameFrame) focusedExecutions.current = false;
     const viewport = sameFrame ? chart.timeScale().getVisibleLogicalRange() : null;
@@ -448,7 +458,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     ? proposedEditorHref : null;
   const chartBody = (
     <div className="diary-original-signal-plot">
-      {historyNavigation && <div className="diary-trade-chart-controls" role="group" aria-label="История свечей">
+      {hasBars && historyNavigation && <div className="diary-trade-chart-controls" role="group" aria-label="История свечей">
         <button type="button" disabled={!historyNavigation.canEarlier}
           onClick={() => historyNavigation.navigate("earlier")}>Показать предыдущие свечи</button>
         <button type="button" disabled={!historyNavigation.canLater}
@@ -457,6 +467,8 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
           {" — "}{editorMoscowCrosshairTime(utc(bars[bars.length - 1].open_time_ms))}</small>
         {historyNavigation.message && <small role="status">{historyNavigation.message}</small>}
       </div>}
+      {timeframeNavigation}
+      {hasBars && <>
       <div className="diary-trade-chart-host">
         <div ref={host} className="diary-interactive-trade-chart" role="application"
           onWheelCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
@@ -504,6 +516,8 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
         </div>
         <small>Исполнения: {markerCount}/{executions.length}</small>
       </div>
+      </>}
+      {historyStatus && <p className="diary-finrez-basis" role="status">{historyStatus}</p>}
     </div>
   );
   return fullscreen ? createPortal(
@@ -747,26 +761,26 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
     <div className="diary-trade-panel" role="region" aria-label={original
       ? (alternate ? "Рыночный контекст " + timeframeLabel(frame) : "График исходного сигнала")
       : "Рыночный график закрытой сделки"}>
-      <div className="diary-trade-timeframes" role="group" aria-label="Таймфрейм сделки">
-        {TIMEFRAMES.map(option => <button key={option.id} type="button"
-          aria-pressed={frame === option.id} onClick={() => selectFrame(option.id)}>{option.label}</button>)}
-      </div>
-      {candles.length > 0 && <>
-        <h4>{result ? "Свечи Bybit · " : "Неизменяемый архив · "}{timeframeLabel(frame)}</h4>
-        <InteractiveTradeChart original={original} bars={candles} frame={frame}
-          executions={executions} side={side} marketScope={marketScope}
-          historyViewport={viewport} onHistoryEdge={extend} showGeometry={!!original}
-          historyNavigation={result ? {
-            canEarlier, canLater, navigate: direction => extend(direction, true), message,
-          } : undefined}
-          chartLabel={original ? (alternate ? "Рыночный контекст " + timeframeLabel(frame) : undefined)
-            : "Рыночный свечной график сделки"} />
-        {result && !result.complete && <small role="status">Свеча закрытия сделки вне загруженного диапазона.</small>}
-        {result && (Math.floor(viewport.current.fromMs / period) * period < candles[0].open_time_ms
-          || Math.floor(viewport.current.toMs / period) * period > candles[candles.length - 1].open_time_ms)
-          && <small role="status">Загружена часть выбранного периода; продолжение доступно страницами.</small>}
-      </>}
-      {message && !result && <p className="diary-finrez-basis" role="status">{message}</p>}
+      {candles.length > 0 && <h4>{result ? "Свечи Bybit · " : "Неизменяемый архив · "}{timeframeLabel(frame)}</h4>}
+      <InteractiveTradeChart original={original} bars={candles} frame={frame}
+        executions={executions} side={side} marketScope={marketScope}
+        historyViewport={viewport} onHistoryEdge={extend} showGeometry={!!original}
+        timeframeNavigation={
+          <div className="diary-trade-timeframes" role="group" aria-label="Таймфрейм сделки">
+            {TIMEFRAMES.map(option => <button key={option.id} type="button"
+              aria-pressed={frame === option.id} onClick={() => selectFrame(option.id)}>{option.label}</button>)}
+          </div>
+        }
+        historyStatus={!result ? message : undefined}
+        historyNavigation={result ? {
+          canEarlier, canLater, navigate: direction => extend(direction, true), message,
+        } : undefined}
+        chartLabel={original ? (alternate ? "Рыночный контекст " + timeframeLabel(frame) : undefined)
+          : "Рыночный свечной график сделки"} />
+      {result && !result.complete && <small role="status">Свеча закрытия сделки вне загруженного диапазона.</small>}
+      {result && (Math.floor(viewport.current.fromMs / period) * period < candles[0].open_time_ms
+        || Math.floor(viewport.current.toMs / period) * period > candles[candles.length - 1].open_time_ms)
+        && <small role="status">Загружена часть выбранного периода; продолжение доступно страницами.</small>}
     </div>
   );
 }
