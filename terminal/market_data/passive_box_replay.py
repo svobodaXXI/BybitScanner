@@ -1215,6 +1215,58 @@ def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
         return reject("boundary_trigger_input_unproven")
 
 
+def join_head_shoulders_recent_prints(record, snapshot, cursor, recent_response, *,
+                                      window, decision_ms):
+    """Read-only exact candidate/neckline join; never an entry or expiry permit.
+
+    The pending H&S adapter uses the existing inert WAITING_BREAKOUT state
+    contract. Do not select or admit these records in the runtime here.
+    """
+    from robot_state_machine import STATE_VERSION
+    from terminal.application.robot_admission import candidate_snapshot_sha256
+
+    try:
+        frozen, state = record.signal_snapshot, record.robot_state
+        symbol = record.symbol.value
+        direction = {"Head and Shoulders": "SHORT",
+                     "Inverse Head and Shoulders": "LONG"}.get(frozen.get("pattern"))
+        if (type(decision_ms) is not int or direction is None
+                or record.status != "APPROVED" or record.trading_account_id.value != "paper"
+                or not isinstance(symbol, str) or not symbol.isalnum()
+                or not symbol.endswith("USDT") or frozen.get("symbol") != symbol
+                or not isinstance(record.candidate_id, str) or not record.candidate_id
+                or type(record.state_revision) is not int or record.state_revision < 0
+                or state.get("pattern") != frozen["pattern"]
+                or state.get("state_version") != STATE_VERSION
+                or state.get("phase") != "WAITING_BREAKOUT"
+                or state.get("direction") is not None
+                or state.get("execution") not in (None, {})
+                or type(record.approved_at_ms) is not int
+                or type(record.updated_at_ms) is not int
+                or type(frozen.get("scanner_source_candle_time_ms")) is not int
+                or not 0 < frozen["scanner_source_candle_time_ms"] + 300000
+                       <= record.approved_at_ms <= record.updated_at_ms <= decision_ms
+                or record.snapshot_sha256 != candidate_snapshot_sha256(frozen)):
+            return None
+        bounds = head_shoulders_boundary_query(frozen)
+        if bounds is None:
+            return None
+        at_decision = bounds(decision_ms)
+        if at_decision is None or at_decision.direction != direction:
+            return None
+        joined = _join_pattern_recent_prints(
+            record, snapshot, cursor, recent_response, symbol=symbol,
+            direction=direction, window=window, decision_ms=decision_ms)
+        if joined is None:
+            return None
+        crossing = _observe_boundary_crossing(joined, snapshot, cursor, bounds_at_ms=bounds)
+        if crossing is None or crossing.wave_accelerating is not True:
+            return None
+        return replace(joined, boundary_crossing=crossing)
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
 def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,
                                 direction, window, decision_ms, bounds_at_ms=None):
     """Measure the same source as Box, without Box levels or entry predicates.

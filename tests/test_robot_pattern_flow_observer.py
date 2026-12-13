@@ -151,6 +151,94 @@ class ObserverTests(unittest.TestCase):
                     wrong = trade(11000, first.price, opposite, "2")
                     self.assertFalse(check((inside, wrong, last)))
 
+    def test_head_shoulders_exact_recent_join_is_candidate_bound(self):
+        from copy import deepcopy
+        from fractions import Fraction
+        from dataclasses import replace
+        from geometry.head_shoulders import (
+            build_head_shoulders_source, find_head_shoulders,
+        )
+        from tests.test_geometry_head_shoulders import synthetic
+        from tests.test_sustained_absorption import L200WindowTests
+        from robot_state_machine import STATE_VERSION
+        from terminal.application.robot_admission import candidate_snapshot_sha256
+        from terminal.market_data import passive_box_replay as replay
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction):
+                record, snapshot, _, recent, window, now = L200WindowTests().recent_fixture(
+                    day_offset=20000*86400000)
+                frames = deepcopy(snapshot["book_frames"])
+                frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+                snapshot["book_frames"] = frames
+                if direction == "SHORT":
+                    def mirror(price):
+                        return str(Decimal(202)-Decimal(price))
+                    snapshot["book_frames"] = tuple(
+                        (stamp, {**frame, "data": {**frame["data"],
+                         "b": [[mirror(price), qty] for price, qty in frame["data"]["a"]],
+                         "a": [[mirror(price), qty] for price, qty in frame["data"]["b"]]}})
+                        for stamp, frame in frames)
+                    snapshot["tape"]["prints"] = tuple(
+                        replace(p, price=Decimal(mirror(p.price)),
+                                side="Sell" if p.side == "Buy" else "Buy")
+                        for p in snapshot["tape"]["prints"])
+                    for row in recent["result"]["list"]:
+                        row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
+                        row["price"] = mirror(row["price"])
+
+                frame, _ = synthetic(direction, 0)
+                frame[["open", "high", "low", "close"]] -= 49
+                last_source = record.approved_at_ms//300000*300000-300000
+                frame["time"] = [last_source+(i-53)*300000 for i in range(len(frame))]
+                geometry = find_head_shoulders(frame, 53, max_span=40)
+                record.signal_snapshot = build_head_shoulders_source(
+                    "source-test", record.symbol.value, "5", geometry, frame,
+                    now_ms=record.approved_at_ms)
+                self.assertIsNotNone(record.signal_snapshot)
+                record.snapshot_sha256 = candidate_snapshot_sha256(record.signal_snapshot)
+                record.robot_state = {"pattern": record.signal_snapshot["pattern"],
+                                      "phase": "WAITING_BREAKOUT", "direction": None,
+                                      "state_version": STATE_VERSION}
+
+                def join(host=record, source=snapshot, response=recent):
+                    cursor = replay.L200BookCursor(record.symbol.value, 1,
+                                                   record.updated_at_ms, epoch=1)
+                    self.assertTrue(cursor.advance(source["book_frames"], decision=now))
+                    return replay.join_head_shoulders_recent_prints(
+                        host, source, cursor, response, window=window, decision_ms=now)
+                result = join()
+                self.assertIsNotNone(result)
+                self.assertEqual(result.candidate_id, record.candidate_id)
+                self.assertEqual(result.state_revision, record.state_revision)
+                self.assertEqual(result.snapshot_sha256, record.snapshot_sha256)
+                self.assertEqual(result.generation, 1)
+                self.assertEqual(result.book_epoch, 1)
+                self.assertEqual(result.matched_prints, 3)
+                self.assertEqual(result.absorption.direction, direction)
+                self.assertEqual(result.boundary_crossing.boundary_at_end, Fraction(101))
+                self.assertTrue(result.boundary_crossing.wave_accelerating)
+                self.assertFalse(result.source_complete)
+                self.assertFalse(result.trading_authorized)
+
+                corrupted = deepcopy(record)
+                corrupted.signal_snapshot["geometry"]["head_height"] += 1
+                self.assertIsNone(join(corrupted))
+                corrupted.snapshot_sha256 = candidate_snapshot_sha256(corrupted.signal_snapshot)
+                self.assertIsNone(join(corrupted))
+                owned = deepcopy(record)
+                owned.robot_state["execution"] = {"order": "already-owned"}
+                self.assertIsNone(join(owned))
+                wrong_direction = deepcopy(record)
+                wrong_direction.robot_state["direction"] = direction
+                self.assertIsNone(join(wrong_direction))
+                before_source = deepcopy(record)
+                before_source.approved_at_ms = last_source
+                self.assertIsNone(join(before_source))
+                unavailable = deepcopy(recent)
+                unavailable["result"]["list"][1]["size"] = "999"
+                self.assertIsNone(join(response=unavailable))
+
     def test_native_acceleration_mask_uses_actual_halves_without_changing_gate(self):
         from terminal.market_data import passive_box_replay as replay
 
