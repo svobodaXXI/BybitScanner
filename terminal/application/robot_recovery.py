@@ -8,7 +8,7 @@ never submits, retries, amends, cancels, or closes an exchange order.
 from __future__ import annotations
 
 import robot_l_shape
-from robot_state_machine import RobotStateMachineError, TRIANGLE_PATTERNS
+from robot_state_machine import RobotStateMachineError, TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS
 from scanner_geometry_cursor import ScannerGeometryCursorError
 
 from dataclasses import dataclass
@@ -216,7 +216,8 @@ class RobotRecoveryCoordinator:
             decisions = list(position_decisions)
             for candidate in approved:
                 staged_triangle = self._is_staged_triangle(candidate)
-                if staged_triangle and (
+                staged_hs = self._is_staged_head_shoulders(candidate)
+                if (staged_triangle or staged_hs) and (
                     not self._store.prove_approved_candidate_never_traded(candidate)
                     or self._store.get_robot_reentry_attempt_index(
                         self._account_id, candidate.candidate_id) is not None
@@ -225,6 +226,21 @@ class RobotRecoveryCoordinator:
                 ):
                     raise RobotRecoveryError("Triangle targeting has unproven execution lineage")
                 try:
+                    if staged_hs:
+                        from robot_state_machine import initialize_head_shoulders_targeting
+                        from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                        canonical = initialize_head_shoulders_targeting(self._candidate_payload(candidate))
+                        canonical["entry_capital_stage"] = {
+                            "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": candidate.snapshot_sha256}
+                        current = dict(candidate.robot_state)
+                        current.pop("revision", None)
+                        if current != canonical or candidate.signal_snapshot.get("symbol") != candidate.symbol.value:
+                            raise RobotRecoveryError("H&S staged targeting state is not canonical")
+                        # Restart establishes no market freshness or entry authority.
+                        decisions.append(RestartDecision(
+                            RESUME_WAITING, candidate_id=candidate.candidate_id,
+                            reason="HEAD_SHOULDERS_TARGETING_NO_REPLAY", state=current))
+                        continue
                     if staged_triangle:
                         from robot_state_machine import (
                             initialize_triangle_from_m5, triangle_snapshot_live_at,
@@ -506,21 +522,25 @@ class RobotRecoveryCoordinator:
 
     def _validate_pending_boundary_entry(self, candidate, *, hold_reconciling):
         phase = (candidate.robot_state or {}).get("phase")
-        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+        if phase not in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
             return
         from terminal.application.triangle_impulse_entry import (
             triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
             l_shape_owned_order_identity_valid, mirror_owned_order_identity_valid,
+            head_shoulders_owned_order_identity_valid,
         )
 
         wedge = phase == "WEDGE_IMPULSE_ENTRY"
         l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
         mirror = phase == "MIRROR_IMPULSE_ENTRY"
-        identity_valid = (mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
+        head_shoulders = phase == "HEAD_SHOULDERS_IMPULSE_ENTRY"
+        identity_valid = (head_shoulders_owned_order_identity_valid if head_shoulders else
+                          mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
                           wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
-        family = "MIRROR" if mirror else "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
+        family = "H&S" if head_shoulders else "MIRROR" if mirror else "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
         try:
-            intent = candidate.robot_state["execution"]["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+            intent = candidate.robot_state["execution"]["head_shoulders_impulse_intent" if head_shoulders else
+                "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                 "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             order = self._store.get_robot_paper_limit_by_create_action(
                 self._account_id, candidate.symbol, intent["client_action_id"])
@@ -552,6 +572,13 @@ class RobotRecoveryCoordinator:
         )
 
     @staticmethod
+    def _is_staged_head_shoulders(candidate) -> bool:
+        state = candidate.robot_state or {}
+        return (candidate.signal_snapshot.get("pattern") in HEAD_SHOULDERS_PATTERNS
+                and state.get("phase") == "WAITING_BREAKOUT"
+                and state.get("execution") in (None, {}))
+
+    @staticmethod
     def _needs_geometry_evidence(candidate) -> bool:
         """True if recovery asks the geometry-index provider about this candidate."""
         return not (
@@ -562,8 +589,9 @@ class RobotRecoveryCoordinator:
             )
             or robot_l_shape.is_l_shape_snapshot(candidate.signal_snapshot)
             or RobotRecoveryCoordinator._is_staged_triangle(candidate)
+            or RobotRecoveryCoordinator._is_staged_head_shoulders(candidate)
             or (candidate.robot_state or {}).get("phase") in (
-                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
+                "TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY")
         )
 
     def symbols_needing_geometry_evidence(self) -> tuple[str, ...]:

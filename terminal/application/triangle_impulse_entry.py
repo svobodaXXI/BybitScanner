@@ -16,6 +16,7 @@ from robot_entry_limit import (
     triangle_impulse_intent_matches_source, freeze_wedge_impulse_intent,
     L_SHAPE_IMPULSE_LIMIT_MODE, freeze_l_shape_impulse_intent,
     MIRROR_IMPULSE_LIMIT_MODE, freeze_mirror_impulse_intent,
+    HEAD_SHOULDERS_IMPULSE_LIMIT_MODE, head_shoulders_impulse_intent_matches_source,
 )
 from robot_state_machine import TRIANGLE_PATTERN, TRIANGLE_PATTERNS, triangle_pattern_directions
 from terminal.api.models import CommandResultStatus
@@ -23,6 +24,7 @@ from terminal.application.ikigai_box_first_grid import _box_impulse_account_limi
 from terminal.application.robot_admission import (
     PAPER_ACCOUNT_ID, reserve_triangle_first_impulse, read_wedge_impulse_reservation,
     read_l_shape_impulse_reservation, read_mirror_impulse_reservation,
+    reserve_head_shoulders_first_impulse,
 )
 from terminal.application.robot_reentry_adapter import REENTRY_ADVERSE_SLIPPAGE_FRACTION
 from terminal.persistence.sqlite_store import PersistenceError
@@ -31,6 +33,8 @@ TRIANGLE_IMPULSE_ENTRY_PHASE = "TRIANGLE_IMPULSE_ENTRY"
 WEDGE_IMPULSE_ENTRY_PHASE = "WEDGE_IMPULSE_ENTRY"
 L_SHAPE_IMPULSE_ENTRY_PHASE = "L_SHAPE_IMPULSE_ENTRY"
 MIRROR_IMPULSE_ENTRY_PHASE = "MIRROR_IMPULSE_ENTRY"
+HEAD_SHOULDERS_IMPULSE_ENTRY_PHASE = "HEAD_SHOULDERS_IMPULSE_ENTRY"
+_HEAD_SHOULDERS_DIRECTIONS = {"Head and Shoulders": "SHORT", "Inverse Head and Shoulders": "LONG"}
 
 
 @dataclass(frozen=True)
@@ -183,20 +187,38 @@ def commit_mirror_impulse_entry(
         prepared_campaign=prepared_campaign, rejection=rejection)
 
 
+def commit_head_shoulders_impulse_entry(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size,
+    daily_marks, clock_ms, create_entry, max_book_age_ms=1000, rejection=None,
+):
+    """Atomic H&S first entry primitive; runtime/fill binding still separate."""
+    return _commit_boundary_impulse_entry(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
+        max_book_age_ms=max_book_age_ms, wedge=False, head_shoulders=True, rejection=rejection)
+
+
 def _commit_boundary_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, daily_marks,
     clock_ms, create_entry, max_book_age_ms, wedge, l_shape=False, mirror=False,
-    prepared_campaign=None, rejection=None,
+    prepared_campaign=None, rejection=None, head_shoulders=False,
 ):
-    patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
-    mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
-        WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
-    phase = MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
-        WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE)
-    intent_key = "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else (
-        "wedge_impulse_intent" if wedge else "triangle_impulse_intent")
+    patterns = tuple(_HEAD_SHOULDERS_DIRECTIONS) if head_shoulders else (
+        ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
+            ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
+    mode = HEAD_SHOULDERS_IMPULSE_LIMIT_MODE if head_shoulders else (
+        MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE))
+    phase = HEAD_SHOULDERS_IMPULSE_ENTRY_PHASE if head_shoulders else (
+        MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
+            WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE))
+    intent_key = "head_shoulders_impulse_intent" if head_shoulders else (
+        "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else (
+            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"))
     if store.in_robot_admission_transaction():
         raise ValueError("Boundary impulse entry owns its Admission transaction")
     account = PAPER_ACCOUNT_ID
@@ -215,7 +237,8 @@ def _commit_boundary_impulse_entry(
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
             book = get_book(record.symbol.value)
-            reserve = (read_mirror_impulse_reservation if mirror else read_l_shape_impulse_reservation if l_shape else
+            reserve = (reserve_head_shoulders_first_impulse if head_shoulders else
+                       read_mirror_impulse_reservation if mirror else read_l_shape_impulse_reservation if l_shape else
                        read_wedge_impulse_reservation if wedge else reserve_triangle_first_impulse)
             try:
                 reserved = reserve(
@@ -263,12 +286,14 @@ def _commit_boundary_impulse_entry(
                             and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)
                     except (RobotEntryLimitError, PersistenceError):
                         return False
+                matcher = (head_shoulders_impulse_intent_matches_source if head_shoulders
+                           else triangle_impulse_intent_matches_source)
                 return (
-                    attempt_index in ((2, 3) if proposal.previous_stop_exec_id is not None else (1,))
+                    (not head_shoulders or proposal.previous_stop_exec_id is None)
+                    and attempt_index in ((2, 3) if proposal.previous_stop_exec_id is not None else (1,))
                     and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
                     and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal.reserved_risk_usdt
-                    and triangle_impulse_intent_matches_source(
-                        intent, record, receipt, ready_version=expected_ready_version))
+                    and matcher(intent, record, receipt, ready_version=expected_ready_version))
             if (not source_current()
                     or store.get_robot_paper_limit_by_create_action(
                         account, record.symbol, intent["client_action_id"]) is not None):
@@ -355,17 +380,44 @@ def mirror_owned_order_identity_valid(record, order) -> bool:
     return _boundary_owned_order_identity_valid(record, order, wedge=False, mirror=True)
 
 
-def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False, mirror=False) -> bool:
+def head_shoulders_owned_order_identity_valid(record, order) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=False, head_shoulders=True)
+
+
+def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False, mirror=False,
+                                         head_shoulders=False) -> bool:
     """Durable identity, independent of whether the source is still live.
 
     Required for cancellation and protection even after restart/expiry.
     """
     try:
         execution = record.robot_state["execution"]
-        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+        intent = execution["head_shoulders_impulse_intent" if head_shoulders else
+                           "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
-        mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
-            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
+        mode = HEAD_SHOULDERS_IMPULSE_LIMIT_MODE if head_shoulders else (
+            MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+                WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE))
+        if head_shoulders:
+            from robot_protection import head_shoulders_frozen_protection_terms, frozen_take_90, structural_stop
+            pattern = record.signal_snapshot["pattern"]
+            direction = _HEAD_SHOULDERS_DIRECTIONS.get(pattern)
+            if (direction is None or record.robot_state["pattern"] != pattern
+                    or record.robot_state["direction"] != direction
+                    or type(intent["crossing_at_ms"]) is not int
+                    or not intent["flow_start_ms"] <= intent["crossing_at_ms"] < intent["flow_end_ms"]):
+                return False
+            extreme, reference, target = head_shoulders_frozen_protection_terms(
+                record.signal_snapshot, direction, crossing_at_ms=intent["crossing_at_ms"])
+            if (Decimal(intent["structural_extreme"]) != extreme
+                    or Decimal(intent["frozen_reference"]) != reference
+                    or Decimal(intent["frozen_target"]) != target
+                    or Decimal(intent["take_price"]) != frozen_take_90(
+                        direction, frozen_signal_reference_price=reference, frozen_scanner_target_price=target)
+                    or Decimal(intent["stop_price"]) != structural_stop(
+                        direction, average_entry=Decimal(intent["price"]),
+                        structural_extreme=extreme, tick_size=Decimal(intent["tick_size"]))):
+                return False
         if l_shape or mirror:
             from robot_l_shape import frozen_terms
             if (record.signal_snapshot["pattern"] != ("MIRROR" if mirror else "L-shape")
@@ -383,14 +435,16 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
                 return False
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
-            and record.signal_snapshot["pattern"] in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-                ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
+            and record.signal_snapshot["pattern"] in (tuple(_HEAD_SHOULDERS_DIRECTIONS) if head_shoulders else
+                ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
+                    ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
             and (record.signal_snapshot["pattern"] not in TRIANGLE_PATTERNS - {TRIANGLE_PATTERN}
                  or (record.robot_state["pattern"] == record.signal_snapshot["pattern"]
                      and record.robot_state["direction"] in triangle_pattern_directions(record.signal_snapshot["pattern"])))
             and (not wedge or record.robot_state["direction"] ==
                  {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
-            and record.robot_state["phase"] == (MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
+            and record.robot_state["phase"] == (HEAD_SHOULDERS_IMPULSE_ENTRY_PHASE if head_shoulders else
+                MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
                 WEDGE_IMPULSE_ENTRY_PHASE if wedge else TRIANGLE_IMPULSE_ENTRY_PHASE)
             and execution["entry_mode"] == mode
             and intent["version"] == mode
@@ -429,6 +483,8 @@ def native_pending_entry_loss(store, record, order) -> Decimal | None:
                 "Falling Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
                 "Rising Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
                 "L-shape": (l_shape_owned_order_identity_valid, "l_shape_impulse_intent"),
+                **{name: (head_shoulders_owned_order_identity_valid, "head_shoulders_impulse_intent")
+                   for name in _HEAD_SHOULDERS_DIRECTIONS},
             }.get(pattern)
         )
         if (policy is None or record.status != "APPROVED" or order.status != "open"
@@ -444,7 +500,7 @@ def native_pending_entry_loss(store, record, order) -> Decimal | None:
                 or store.get_robot_paper_limit_by_create_action(
                     PAPER_ACCOUNT_ID, record.symbol, intent["client_action_id"]) != order
                 or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, record.candidate_id)
-                    not in (1, 2, 3)):
+                    not in ((1,) if pattern in _HEAD_SHOULDERS_DIRECTIONS else (1, 2, 3))):
             return None
         loss = position_worst_case_loss_usdt(
             direction=intent["direction"], quantity=Decimal(1),
@@ -487,13 +543,22 @@ def mirror_impulse_entry_window_valid(record, order, *, ready_version, event_ms,
         wedge=False, mirror=True)
 
 
-def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge, l_shape=False, mirror=False):
+def head_shoulders_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    return _boundary_impulse_entry_window_valid(
+        record, order, ready_version=ready_version, event_ms=event_ms, now_ms=now_ms,
+        wedge=False, head_shoulders=True)
+
+
+def _boundary_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms, wedge,
+                                         l_shape=False, mirror=False, head_shoulders=False):
     """No new epoch, partial fill or expired wave may authorize another fill."""
     try:
-        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge, l_shape=l_shape, mirror=mirror):
+        if not _boundary_owned_order_identity_valid(record, order, wedge=wedge, l_shape=l_shape,
+                                                    mirror=mirror, head_shoulders=head_shoulders):
             return False
         execution = record.robot_state["execution"]
-        intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+        intent = execution["head_shoulders_impulse_intent" if head_shoulders else
+                           "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                            "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
         from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
         decision, expires = intent["decision_ms"], intent["expires_at_ms"]

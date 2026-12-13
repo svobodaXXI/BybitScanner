@@ -261,6 +261,9 @@ class RobotBreakoutMonitor:
         get_admission_catchup_candles: Callable[
             [str, Mapping[str, object]], tuple[Mapping[str, object], ...]
         ] | None = None,
+        get_head_shoulders_candles: Callable[
+            [str, Mapping[str, object]], tuple[Mapping[str, object], ...] | None
+        ] | None = None,
         get_market_book: Callable[[str], NormalizedOrderBook | None] | None = None,
         market_preflight: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
         submit_market: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
@@ -325,6 +328,9 @@ class RobotBreakoutMonitor:
         ):
             get_admission_catchup_candles = load_scanner_catchup_closed_candles
         self._get_admission_catchup_candles = get_admission_catchup_candles
+        # Bound only to the background monitor; owner one-shot monitors
+        # never fetch closed M5 over REST.
+        self._get_head_shoulders_candles = get_head_shoulders_candles
         self._action_executor = action_executor
         self._tick_size_provider = tick_size_provider
         self._clock_ms = clock_ms
@@ -716,6 +722,21 @@ class RobotBreakoutMonitor:
         for record in self._store().load_robot_candidates_by_status(
             self._account_id, ("APPROVED", "OPEN"),
         ):
+            hs_candles = None
+            if (self._head_shoulders_targeting(record)
+                    and self._get_head_shoulders_candles is not None):
+                # Prepare evidence before the native-entry lock. Slow REST
+                # must not block other symbols' impulse callbacks. The exact
+                # durable revision is re-read below after this fetch.
+                try:
+                    runtime = self._store().get_robot_runtime_state(self._account_id)
+                    if runtime is not None and runtime.mode != "ROBOT_STOPPED":
+                        evidence = self._get_head_shoulders_candles(
+                            record.symbol.value, record.signal_snapshot)
+                        if evidence is not None:
+                            hs_candles = tuple(evidence)
+                except Exception:
+                    pass  # unproven continuity is WAIT, not invalidation
             # Keep each complete action serialized with native handoff. A
             # callback may have changed a later record since enumeration.
             with self._tick_lock:
@@ -767,7 +788,9 @@ class RobotBreakoutMonitor:
                                 self._store(), self._account_id, record, now_ms=self._now_ms()) is not None:
                             advanced.append(record.candidate_id)
                             continue  # receipt must bind the new revision
-                    if self._advance_one(record):
+                    if (self._advance_one(record, hs_candles=hs_candles)
+                            if self._head_shoulders_targeting(record)
+                            else self._advance_one(record)):
                         advanced.append(record.candidate_id)
                 except Exception as error:
                     print(
@@ -904,8 +927,8 @@ class RobotBreakoutMonitor:
             execution = record.robot_state.get("execution") or {}
 
             if (record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS
-                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
-                if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY")):
+                if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
                     try:
                         if self._advance_owned_triangle_impulse(record, fill_only=True):
                             advanced.append(record.candidate_id)
@@ -1416,9 +1439,79 @@ class RobotBreakoutMonitor:
             pass
         return True
 
-    def _advance_one(self, record: RobotCandidateRecord) -> bool:
-        if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+    def _head_shoulders_targeting(self, record: RobotCandidateRecord) -> bool:
+        # Filter the family first: the pre-lock evidence pass must never
+        # inspect unrelated candidates' H&S-specific eligibility or abort
+        # the ordinary fresh-read/peer-isolation boundary.
+        snapshot = record.signal_snapshot
+        if (not isinstance(snapshot, Mapping)
+                or snapshot.get("pattern") not in robot_state_machine.HEAD_SHOULDERS_PATTERNS):
+            return False
+        state = record.robot_state
+        return (self._account_id.value == "paper"
+                and getattr(record, "trading_account_id", None) == self._account_id
+                and record.status == "APPROVED"
+                and isinstance(state, Mapping) and state.get("phase") == "WAITING_BREAKOUT"
+                and state.get("direction") is None and state.get("execution") in (None, {}))
+
+    def _advance_head_shoulders_targeting(self, record, hs_candles) -> bool:
+        """Only terminal evidence may retire inert aiming; never authorize entry."""
+        import pattern_freshness
+        from terminal.application.robot_portfolio import _unreserved_targeting
+
+        store = self._store()
+        runtime = store.get_robot_runtime_state(self._account_id)
+        stopped = runtime is not None and runtime.mode == "ROBOT_STOPPED"
+        if not stopped:
+            if hs_candles is None:
+                return False
+            try:
+                fresh = pattern_freshness.pattern_candidate_fresh(
+                    record.signal_snapshot, hs_candles, now_ms=self._now_ms())
+            except pattern_freshness.PatternFreshnessError:
+                return False
+            if fresh is not False:
+                return False
+        # Serialize the exact revision and existing no-execution / no-protection
+        # proof with Admission and the first impulse reservation. A concurrent
+        # fill, ownership or revision change must preserve the real owner.
+        with store.robot_admission_transaction():
+            current = store.get_robot_candidate(record.candidate_id)
+            if (current != record or not _unreserved_targeting(
+                    store, self._account_id, record, verified_candidate=current)
+                    or store.robot_symbol_quarantine_candidate_ids(
+                        self._account_id, record.symbol)):
+                return False
+            if stopped:
+                runtime = store.get_robot_runtime_state(self._account_id)
+                if runtime is None or runtime.mode != "ROBOT_STOPPED":
+                    return False
+            now = self._now_ms()
+            store.save_robot_candidate_state(
+                record.candidate_id, status="INVALIDATED",
+                robot_state={**record.robot_state, "execution": {
+                    "stopped_without_entry_at_ms": now,
+                    "stopped_without_entry_reason": (
+                        "ROBOT_STOPPED before H&S impulse" if stopped
+                        else "HEAD_SHOULDERS_FORMATION_TERMINAL"),
+                }},
+                expected_revision=record.state_revision, updated_at_ms=now,
+            )
+        return True
+
+    def _advance_one(self, record: RobotCandidateRecord, *, hs_candles=None) -> bool:
+        if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
             return self._advance_owned_triangle_impulse(record)
+        if record.signal_snapshot.get("pattern") in robot_state_machine.HEAD_SHOULDERS_PATTERNS:
+            # Inert targeting never falls back to the candle entry machine.
+            state = record.robot_state
+            if self._head_shoulders_targeting(record):
+                return self._advance_head_shoulders_targeting(record, hs_candles)
+            if state is None:
+                self._invalidate_unsupported_pattern(
+                    record, robot_state_machine.RobotStateMachineError("H&S targeting state unavailable"))
+                return True
+            return False
         if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
             if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
                 return self._advance_owned_triangle_impulse(record)
@@ -1759,12 +1852,19 @@ class RobotBreakoutMonitor:
     def on_mirror_impulse_observation(self, record, ready_epoch) -> bool:
         return self._on_boundary_impulse_observation(record, ready_epoch, wedge=False, mirror=True)
 
-    def _on_boundary_impulse_observation(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False) -> bool:
+    def on_head_shoulders_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(
+            record, ready_epoch, wedge=False, head_shoulders=True)
+
+    def _on_boundary_impulse_observation(self, record, ready_epoch, *, wedge, l_shape=False,
+                                         mirror=False, head_shoulders=False) -> bool:
         """One intrabar owner attempt, under the same idle guard as Box."""
         from terminal.market_data.passive_box_replay import (
             triangle_recent_directions, wedge_recent_directions, l_shape_recent_directions, mirror_recent_directions,
+            head_shoulders_recent_directions,
         )
-        directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
+        directions = (head_shoulders_recent_directions if head_shoulders else
+                      mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                       wedge_recent_directions if wedge else triangle_recent_directions)
         if (self._account_id.value != "paper" or not self._started or self._stop.is_set()
                 or record.trading_account_id != self._account_id
@@ -1773,6 +1873,7 @@ class RobotBreakoutMonitor:
             logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_SCOPE_OR_STOPPED")
             return False
         step = getattr(self._action_executor,
+                       "head_shoulders_impulse_entry" if head_shoulders else
                        "mirror_impulse_entry" if mirror else "l_shape_impulse_entry" if l_shape else
                        "wedge_impulse_entry" if wedge else "triangle_impulse_entry", None)
         if not callable(step) or not self._tick_lock.acquire(blocking=False):
@@ -2153,21 +2254,25 @@ class RobotBreakoutMonitor:
         from terminal.application.triangle_impulse_entry import (
             triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
             l_shape_owned_order_identity_valid, mirror_owned_order_identity_valid,
+            head_shoulders_owned_order_identity_valid,
         )
 
         phase = (record.robot_state or {}).get("phase")
         wedge = phase == "WEDGE_IMPULSE_ENTRY"
         l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
         mirror = phase == "MIRROR_IMPULSE_ENTRY"
-        identity_valid = (mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
+        head_shoulders = phase == "HEAD_SHOULDERS_IMPULSE_ENTRY"
+        identity_valid = (head_shoulders_owned_order_identity_valid if head_shoulders else
+                          mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
                           wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
-        family = "MIRROR" if mirror else "L_SHAPE" if l_shape else "WEDGE" if wedge else "TRIANGLE"
+        family = "HEAD_SHOULDERS" if head_shoulders else "MIRROR" if mirror else "L_SHAPE" if l_shape else "WEDGE" if wedge else "TRIANGLE"
         execution = dict((record.robot_state or {}).get("execution") or {})
         if self._hold_unproven_emergency_close(record, execution):
             return False
         store = self._store()
         try:
-            intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+            intent = execution["head_shoulders_impulse_intent" if head_shoulders else
+                               "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             order = store.get_robot_paper_limit_by_create_action(
                 self._account_id, record.symbol, intent["client_action_id"])
@@ -3482,7 +3587,20 @@ class RobotBreakoutMonitor:
         average_entry = entry_evidence.average_entry
         try:
             payload = self._candidate_payload(record)
-            if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
+            if record.signal_snapshot.get("pattern") in ("Head and Shoulders", "Inverse Head and Shoulders"):
+                from terminal.application.triangle_impulse_entry import head_shoulders_owned_order_identity_valid
+
+                intent = execution["head_shoulders_impulse_intent"]
+                order = self._store().get_robot_paper_limit_by_create_action(
+                    self._account_id, record.symbol, intent["client_action_id"])
+                if (order is None or not head_shoulders_owned_order_identity_valid(record, order)
+                        or order.status not in INACTIVE_LIMIT_STATUSES
+                        or order.filled_quantity != entry_evidence.quantity):
+                    raise robot_protection.RobotProtectionError("H&S exact filled entry ownership unproven")
+                plan = robot_protection.build_head_shoulders_owned_protection_plan(
+                    payload, record.robot_state, average_entry=average_entry,
+                    tick_size=self._tick_size_provider(record.symbol.value))
+            elif record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
                 intent = execution["triangle_impulse_intent"]
                 if execution.get("entry_mode") != robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
                     raise robot_protection.RobotProtectionError("Triangle owned intent missing")
@@ -4185,7 +4303,8 @@ class RobotBreakoutMonitor:
         current = dict(fresh.robot_state.get("execution") or {})
         if current.get("entry_mode") in (
                 robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE, robot_entry_limit.WEDGE_IMPULSE_LIMIT_MODE,
-                robot_entry_limit.L_SHAPE_IMPULSE_LIMIT_MODE, robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE):
+                robot_entry_limit.L_SHAPE_IMPULSE_LIMIT_MODE, robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE,
+                robot_entry_limit.HEAD_SHOULDERS_IMPULSE_LIMIT_MODE):
             return fresh  # A new READY epoch cannot renew the original impulse.
         if execution is not None:
             execution["entry_admission_version"] = state.version

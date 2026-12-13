@@ -112,6 +112,29 @@ def reconcile_restart(
                 )
             )
             continue
+        if state.get("phase") == "HEAD_SHOULDERS_IMPULSE_ENTRY":
+            from geometry.head_shoulders import validate_head_shoulders_source
+            direction = {"Head and Shoulders": "SHORT", "Inverse Head and Shoulders": "LONG"}.get(snapshot.get("pattern"))
+            execution = state.get("execution") or {}
+            intent = execution.get("head_shoulders_impulse_intent") if isinstance(execution, Mapping) else None
+            if (direction is None or state.get("pattern") != snapshot.get("pattern")
+                    or state.get("direction") != direction or not validate_head_shoulders_source(snapshot)
+                    or not isinstance(intent, Mapping)
+                    or execution.get("entry_mode") != "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"
+                    or intent.get("version") != execution.get("entry_mode")
+                    or intent.get("candidate_id") != candidate_id or intent.get("direction") != direction
+                    or not isinstance(intent.get("order_id"), str) or not intent["order_id"]
+                    or intent["order_id"] != execution.get("limit_order_id")
+                    or not isinstance(intent.get("client_action_id"), str) or not intent["client_action_id"]
+                    or type(intent.get("entry_admission_version")) is not int
+                    or intent["entry_admission_version"] != execution.get("entry_admission_version")):
+                raise RobotRestartError("H&S pending entry ownership is unproven")
+            # No source pin survives restart; retain exact ownership for
+            # cancellation/finalization, never grant new entry authority.
+            decisions.append(RestartDecision(
+                RESUME_WAITING, candidate_id=candidate_id,
+                reason="HEAD_SHOULDERS_IMPULSE_ENTRY_RETAINED_FOR_OWNER", state=state))
+            continue
         if state.get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
             wedge = state.get("phase") == "WEDGE_IMPULSE_ENTRY"
             l_shape = state.get("phase") == "L_SHAPE_IMPULSE_ENTRY"

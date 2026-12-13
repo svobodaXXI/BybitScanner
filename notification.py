@@ -35,7 +35,8 @@ from pattern_robot_integration import prepare_robot_handoff
 
 from signal_archive import load_frozen_signal_geometry, record_original_signal
 from signal_geometry_producer import build_box_geometry_snapshot, build_wedge_geometry_snapshot
-from signal_geometry_snapshot import canonical_bytes
+from signal_geometry_snapshot import canonical_bytes, validate_snapshot
+from robot_state_machine import HEAD_SHOULDERS_PATTERNS
 
 from timeframe_format import format_timeframe_ru
 
@@ -56,6 +57,8 @@ PATTERN_LABELS_RU = {
     "Triangle Compression": "Треугольник",
     "Ascending Triangle": "Поджатие",
     "Descending Triangle": "Поджатие",
+    "Head and Shoulders": "Голова и плечи",
+    "Inverse Head and Shoulders": "Перевёрнутая голова и плечи",
     "No wedge": "Клин не найден",
     "Unknown": "Неизвестная структура",
 }
@@ -132,7 +135,7 @@ CHARTS_DIR = "charts"
 
 def archive_source_chart(*, symbol, timeframe, pattern, text, chart_path,
                          formation_id=None, geometry=None, frozen_candles=None,
-                         box_formation=None):
+                         box_formation=None, geometry_snapshot=None):
     """Archive the exact original chart for identity-based Telegram navigation.
 
     Returns (callback token or None, PNG bytes or None). This is presentation
@@ -153,13 +156,21 @@ def archive_source_chart(*, symbol, timeframe, pattern, text, chart_path,
     # OHLC and rays in the deterministic handle; retries of the same source
     # still resolve to exactly one archived record.
     provisional_id = "source-original:" + "0" * 24
-    frozen = (
-        build_box_geometry_snapshot(
-            provisional_id, symbol, timeframe, box_formation, frozen_candles,
-        ) if box_formation is not None else build_wedge_geometry_snapshot(
-            provisional_id, symbol, timeframe, geometry, frozen_candles,
+    if geometry_snapshot is not None:
+        try:
+            validate_snapshot(geometry_snapshot, candidate_id=geometry_snapshot["signal_id"],
+                              symbol=symbol, timeframe=timeframe)
+            frozen = {**geometry_snapshot, "signal_id": provisional_id}
+        except (KeyError, ValueError, TypeError):
+            return None, image
+    else:
+        frozen = (
+            build_box_geometry_snapshot(
+                provisional_id, symbol, timeframe, box_formation, frozen_candles,
+            ) if box_formation is not None else build_wedge_geometry_snapshot(
+                provisional_id, symbol, timeframe, geometry, frozen_candles,
+            )
         )
-    )
     token_input = (
         f"{symbol}|{timeframe}|".encode("utf-8")
         + image + str(text).encode("utf-8")
@@ -347,6 +358,23 @@ def format_signal(
         pattern,
         pattern
     )
+    if pattern in HEAD_SHOULDERS_PATTERNS:
+        from geometry.head_shoulders import head_shoulders_measured_projection
+        geometry = result["geometry"]
+        projection = head_shoulders_measured_projection(
+            result, result["scanner_source_candle_time_ms"] + 300000,
+        )
+        if projection is None:
+            return None
+        potential = 100 * (projection["geometric_target"] /
+                           projection["neckline_price"] - 1)
+        arrow = DIRECTION_ARROWS[geometry["direction"]]
+        marker = "\n🧪 TEST MODE" if test_mode else ""
+        return (f"{SCANNER_EMOJI} Сканер: {result['symbol']}\n"
+                f"{arrow} {pattern_label} ({potential:+.2f}%)\n"
+                f"{format_timeframe_ru(result['timeframe'])}{marker}\n"
+                f"Выраженность головы: {geometry['head_prominence_fraction']:.1%}; "
+                f"разница плеч: {geometry['shoulder_mismatch_fraction']:.1%}")
 
     score = result.get(
         "final_score",
@@ -519,7 +547,9 @@ def build_tradingview_keyboard(
 
 def send_signal(
     result,
-    test_mode=False
+    test_mode=False,
+    *,
+    chart_path=None,
 ):
     """
     Отправляет сигнал в Telegram.
@@ -560,11 +590,12 @@ def send_signal(
         )
     )
 
-    chart_path = os.path.join(
+    chart_path = chart_path or os.path.join(
         CHARTS_DIR,
         (f"{symbol}_analysis.png" if timeframe == "5"
          else f"{symbol}_{timeframe}_analysis.png")
     )
+    hs = result.get("pattern") in HEAD_SHOULDERS_PATTERNS
 
     if not os.path.exists(
         chart_path
@@ -586,22 +617,22 @@ def send_signal(
         handoff_payload,
         timeframe=timeframe,
         enabled=bool(owner_chat_id) and not test_mode,
+        **({"candidate_id": result["geometry_snapshot"]["signal_id"]} if hs else {}),
     )
     robot_candidate_id = handoff.candidate_id
     robot_candidate_failed = handoff.persistence_failed
 
-    if (result.get("pattern") in ("Ascending Triangle", "Descending Triangle")
+    if ((hs or result.get("pattern") in ("Ascending Triangle", "Descending Triangle"))
             and not test_mode and not robot_candidate_id):
         # Compression is trading-only: never publish an orphan card without
         # the durable candidate that the owner would be shown.
-        print(f"[COMPRESSION HANDOFF FAILED] {symbol} {timeframe}m")
+        print(f"[NATIVE PATTERN HANDOFF FAILED] {symbol} {timeframe}m")
         return False
 
     # Persist the existing Robot handoff before synchronous Telegram I/O.
     # The missing-chart guard above still prevents orphan cards/handoffs.
-    all_delivered = send_message_to_recipients(
-        message
-    )
+    if not hs:
+        all_delivered = send_message_to_recipients(message)
 
     source_token, archived_image = archive_source_chart(
         symbol=symbol, timeframe=timeframe, pattern=result.get("pattern", ""),
@@ -609,7 +640,12 @@ def send_signal(
         formation_id=result.get("scanner_formation_id"),
         geometry=result.get("geometry"),
         frozen_candles=result.get("_frozen_geometry_candles"),
+        **({"geometry_snapshot": result["geometry_snapshot"]} if hs else {}),
     ) if owner_chat_id and not test_mode else (None, None)
+    if hs:
+        if not test_mode and not source_token:
+            return False  # no orphan H&S card without exact Editor evidence
+        all_delivered = send_message_to_recipients(message)
     owner_photo_response = None
 
     for chat_id in get_telegram_chat_ids():
