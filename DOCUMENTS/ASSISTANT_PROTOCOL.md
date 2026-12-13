@@ -2,11 +2,11 @@
 
 Version:
 
-4.64
+4.65
 
 Date:
 
-2026-12-12
+2026-12-13
 
 Document Type:
 
@@ -235,6 +235,40 @@ Apply the credo through the existing mandatory policy self-check below,
 not a separate recitation, prompt, checklist or gate. The existing core
 priority, applicable safety/approval contracts and #766 evidence feedback
 remain authoritative.
+
+**«Конвейер прибыли» — единый механизм реализации философии (owner directive, 2026-12-13).**
+[Source: #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7671826682).
+Monolith, end-to-end automation and «Шоу должно продолжаться» are mutually
+dependent means of the same strategic outcome, not separate initiatives:
+- Monolith preserves one accountable execution/lifecycle chain, from approved
+  change and verified delivery through STOP → UPDATE → START, recovery and
+  actual protected operation. Existing durable operation identity, phase
+  receipts and bounded idempotent continuation support one authorized outcome
+  or a precise blocker, without replaying irreversible effects.
+- End-to-end automation removes manual transitions, avoidable downtime and
+  repeated owner intervention at the owning boundary. Automate the proven
+  safe path and eliminate causes rather than automate repeated workarounds;
+  required owner authority and acceptance remain explicit.
+- «Шоу должно продолжаться»: continue independent authorized useful work and
+  independently proven safe execution/protection during local failure. Isolate
+  candidate/symbol/position failures only under proven independence; account
+  or global uncertainty remains fail-closed. Never trade through a failed gate.
+
+Connect the existing trading chain (Scanner → causal geometry/evidence →
+durable candidate → Admission → order/fill → protection/exit → Diary/net PnL)
+to analysis/replay, justified improvement, verification and separately
+authorized delivery. Each direction owns its contribution to the whole, with
+one owner per contract. COORDINATION owns project-wide alignment and #766
+feedback; MONOLITH owns shared technical lifecycle/recovery and the independent
+P0 execution audit; other technical ownership is unchanged. Current BACKLOG
+controls priority; do not make P0 depend on governance work. The queue lives
+in existing owning records and #1077, not a new process or authority.
+Assess actual end-to-end outcomes using comparable evidence: avoidable owner
+interventions/time, successful transition and recovery duration, fault scope,
+signal-to-protected-fill, after-cost net PnL and drawdown. Retain proven
+improvements through the existing PDCA/Distill loop; do not treat local
+PASS, CI, merge, or READY as the final result. No new required metric,
+approval, report, gate, runtime or trading authority.
 
 Use one cycle within the existing Result-First gate, not a separate process:
 
@@ -1805,6 +1839,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.65` connects Monolith, end-to-end automation and «Шоу должно продолжаться» to the existing «Кузница прибыли» Result-first policy, ownership and measurable feedback, per owner directive 2026-12-13. No new process, priority, gate, safety, runtime, approval or trading authority.
 
 `4.64` integrates the owner's «Кредо Кузницы прибыли» into the existing Result-first entry as its semantic core, applied through the existing universal self-check. No new procedure, safety, runtime, approval or trading authority.
 

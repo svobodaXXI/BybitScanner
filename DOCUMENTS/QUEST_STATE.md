@@ -6,6 +6,10 @@
 
 ---
 
+## 🏰 Планёрка — 13.12.2026: «Конвейер прибыли»
+
+COORDINATION принял [HANDOFF](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7671878519), [HANDOFF_ACCEPTED](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7671903486). Единая [очередь владельца](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7671826682) и [Result-first](ASSISTANT_RULES/11-result-first.md) — каноническая связь «Кузницы прибыли», Монолита, сквозной автоматизации и «Шоу должно продолжаться». Следующий этап — проверять фактические разрывы и эффект их устранения через существующий #766 и owning records; полный пилот после P0. MONOLITH независимо ведёт P0 и [аудит торгового конвейера](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7671867959); не задерживать и не дублировать. «Расчистка арсенала» сохраняется в очереди #766. Полномочия и XP без изменений.
+
 ## 🏰 Планёрка — 28.11.2026: «Расчистка арсенала»
 
 COORDINATION / [#766](https://github.com/svobodaXXI/BybitScanner/issues/766). В [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7237199737) опубликовано поручение владельца довести полезные исторические наработки в существующих направлениях. Публикация не доказывает получение/выполнение каждым треком. #1400 merged в main (маршрутизация к stable); #1403 merged в stable (протокол 4.59, явное разрешение через новое сообщение). Продолжать проверку оставшихся исторических PR по доказанным результатам направлений; не закрывать и не удалять ветки автоматически. Основные ветки, runtime и торговые полномочия не менять.
