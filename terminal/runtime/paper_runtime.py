@@ -2955,8 +2955,9 @@ class PaperRuntime:
             execution = candidate.robot_state.get("execution") or {}
             stamp = execution.get("entry_admission_version")
             if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") in TRIANGLE_PATTERNS
-                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
+                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY")):
                 if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
+                        ("HEAD_SHOULDERS_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"),
                         ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
                         ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"),
                         ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"),
@@ -3118,6 +3119,14 @@ class PaperRuntime:
             candidate_state = candidate.robot_state or {}
             execution = candidate_state.get("execution") or {}
             if not isinstance(execution, Mapping):
+                continue
+            if (candidate_state.get("phase") == "HEAD_SHOULDERS_IMPULSE_ENTRY"
+                    or execution.get("entry_mode") == "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"):
+                # The H&S live source pin is not yet registered. Retain the
+                # owned order for cancellation/protection, never match it here.
+                order_id = execution.get("limit_order_id")
+                if isinstance(order_id, str):
+                    stale_impulse_ids.add(order_id)
                 continue
             if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") in TRIANGLE_PATTERNS
                     or candidate_state.get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
@@ -3306,8 +3315,9 @@ class PaperRuntime:
                 execution = candidate.robot_state.get("execution") or {}
                 phase = candidate.robot_state.get("phase")
                 if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") in TRIANGLE_PATTERNS
-                        or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY")):
+                        or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY")):
                     if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
+                            ("HEAD_SHOULDERS_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"),
                             ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
                             ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"),
                         ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"))):
@@ -3950,7 +3960,7 @@ class PaperRuntime:
         context_provider: "PaperCommandContextProvider",
     ) -> int:
         if any(c.status in {"APPROVED", "OPEN"}
-               and (c.robot_state or {}).get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
+               and (c.robot_state or {}).get("phase") in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY")
                for c in self.store.load_active_robot_candidates_for_symbol(self._paper_account_id, symbol)):
             # Use only the ordered Robot event pipeline, never the older
             # generic matcher/protection close for an owned Triangle.
@@ -4175,8 +4185,9 @@ class PaperRuntime:
             execution = candidate.robot_state.get("execution") or {}
             # This lightweight projection deliberately has no signal_snapshot.
             # Keep coverage for the durable Triangle entry phase and mode.
-            if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+            if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
                 if (phase, execution.get("entry_mode")) not in (
+                        ("HEAD_SHOULDERS_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"),
                         ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
                         ("WEDGE_IMPULSE_ENTRY", "WEDGE_IMPULSE_LIMIT_V1"),
                         ("L_SHAPE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_LIMIT_V1"),

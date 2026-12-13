@@ -904,8 +904,8 @@ class RobotBreakoutMonitor:
             execution = record.robot_state.get("execution") or {}
 
             if (record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS
-                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
-                if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+                    or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY")):
+                if phase in ("TRIANGLE_IMPULSE_ENTRY", "WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
                     try:
                         if self._advance_owned_triangle_impulse(record, fill_only=True):
                             advanced.append(record.candidate_id)
@@ -1417,7 +1417,7 @@ class RobotBreakoutMonitor:
         return True
 
     def _advance_one(self, record: RobotCandidateRecord) -> bool:
-        if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY"):
+        if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
             return self._advance_owned_triangle_impulse(record)
         if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
             if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
@@ -2153,21 +2153,25 @@ class RobotBreakoutMonitor:
         from terminal.application.triangle_impulse_entry import (
             triangle_owned_order_identity_valid, wedge_owned_order_identity_valid,
             l_shape_owned_order_identity_valid, mirror_owned_order_identity_valid,
+            head_shoulders_owned_order_identity_valid,
         )
 
         phase = (record.robot_state or {}).get("phase")
         wedge = phase == "WEDGE_IMPULSE_ENTRY"
         l_shape = phase == "L_SHAPE_IMPULSE_ENTRY"
         mirror = phase == "MIRROR_IMPULSE_ENTRY"
-        identity_valid = (mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
+        head_shoulders = phase == "HEAD_SHOULDERS_IMPULSE_ENTRY"
+        identity_valid = (head_shoulders_owned_order_identity_valid if head_shoulders else
+                          mirror_owned_order_identity_valid if mirror else l_shape_owned_order_identity_valid if l_shape else
                           wedge_owned_order_identity_valid if wedge else triangle_owned_order_identity_valid)
-        family = "MIRROR" if mirror else "L_SHAPE" if l_shape else "WEDGE" if wedge else "TRIANGLE"
+        family = "HEAD_SHOULDERS" if head_shoulders else "MIRROR" if mirror else "L_SHAPE" if l_shape else "WEDGE" if wedge else "TRIANGLE"
         execution = dict((record.robot_state or {}).get("execution") or {})
         if self._hold_unproven_emergency_close(record, execution):
             return False
         store = self._store()
         try:
-            intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+            intent = execution["head_shoulders_impulse_intent" if head_shoulders else
+                               "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             order = store.get_robot_paper_limit_by_create_action(
                 self._account_id, record.symbol, intent["client_action_id"])
@@ -3482,7 +3486,20 @@ class RobotBreakoutMonitor:
         average_entry = entry_evidence.average_entry
         try:
             payload = self._candidate_payload(record)
-            if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
+            if record.signal_snapshot.get("pattern") in ("Head and Shoulders", "Inverse Head and Shoulders"):
+                from terminal.application.triangle_impulse_entry import head_shoulders_owned_order_identity_valid
+
+                intent = execution["head_shoulders_impulse_intent"]
+                order = self._store().get_robot_paper_limit_by_create_action(
+                    self._account_id, record.symbol, intent["client_action_id"])
+                if (order is None or not head_shoulders_owned_order_identity_valid(record, order)
+                        or order.status not in INACTIVE_LIMIT_STATUSES
+                        or order.filled_quantity != entry_evidence.quantity):
+                    raise robot_protection.RobotProtectionError("H&S exact filled entry ownership unproven")
+                plan = robot_protection.build_head_shoulders_owned_protection_plan(
+                    payload, record.robot_state, average_entry=average_entry,
+                    tick_size=self._tick_size_provider(record.symbol.value))
+            elif record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
                 intent = execution["triangle_impulse_intent"]
                 if execution.get("entry_mode") != robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE:
                     raise robot_protection.RobotProtectionError("Triangle owned intent missing")
@@ -4185,7 +4202,8 @@ class RobotBreakoutMonitor:
         current = dict(fresh.robot_state.get("execution") or {})
         if current.get("entry_mode") in (
                 robot_entry_limit.TRIANGLE_IMPULSE_LIMIT_MODE, robot_entry_limit.WEDGE_IMPULSE_LIMIT_MODE,
-                robot_entry_limit.L_SHAPE_IMPULSE_LIMIT_MODE, robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE):
+                robot_entry_limit.L_SHAPE_IMPULSE_LIMIT_MODE, robot_entry_limit.MIRROR_IMPULSE_LIMIT_MODE,
+                robot_entry_limit.HEAD_SHOULDERS_IMPULSE_LIMIT_MODE):
             return fresh  # A new READY epoch cannot renew the original impulse.
         if execution is not None:
             execution["entry_admission_version"] = state.version

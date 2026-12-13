@@ -401,6 +401,32 @@ class ObserverTests(unittest.TestCase):
                             self.assertEqual(execution["limit_order_id"], "hs-native-entry")
                             native_order, = store.load_active_paper_limits(account, stored.symbol)
                             self.assertTrue(head_shoulders_owned_order_identity_valid(committed, native_order))
+                            from robot_restart_recovery import reconcile_restart, RESUME_WAITING, RobotRestartError
+                            payload = {"candidate_id": committed.candidate_id, "status": committed.status,
+                                       "signal_snapshot": committed.signal_snapshot,
+                                       "robot_state": committed.robot_state}
+                            def recover(candidate=payload):
+                                return reconcile_restart(
+                                    durable_mode="ROBOT_RUNNING", open_robot_positions=(),
+                                    approved_candidates=(candidate,), latest_geometry_index_by_candidate={})
+                            mode, decisions = recover()
+                            self.assertEqual(mode, "ROBOT_RUNNING")
+                            self.assertEqual(decisions[0].status, RESUME_WAITING)
+                            self.assertEqual(decisions[0].state, committed.robot_state)
+                            bad = deepcopy(payload)
+                            bad["robot_state"]["execution"]["head_shoulders_impulse_intent"]["order_id"] = "foreign"
+                            with self.assertRaises(RobotRestartError):
+                                recover(bad)
+                            protection = robot_protection.build_head_shoulders_owned_protection_plan(
+                                payload, committed.robot_state, average_entry=actual, tick_size=Decimal(".01"))
+                            self.assertEqual(protection.take_price, quote.take_price)
+                            self.assertTrue(robot_protection.stop_within_limit(
+                                direction, entry_price=actual, stop_price=protection.stop_price))
+                            bad = deepcopy(committed.robot_state)
+                            bad["execution"]["head_shoulders_impulse_intent"]["frozen_target"] = "1"
+                            with self.assertRaises(robot_protection.RobotProtectionError):
+                                robot_protection.build_head_shoulders_owned_protection_plan(
+                                    payload, bad, average_entry=actual, tick_size=Decimal(".01"))
                             self.assertEqual(native_pending_entry_loss(store, committed, native_order),
                                              Decimal(execution["head_shoulders_impulse_intent"]["reserved_loss"]))
                             def eligible(event=now, clock=now, epoch=runtime.version, order=native_order):

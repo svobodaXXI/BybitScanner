@@ -1290,6 +1290,46 @@ def head_shoulders_frozen_protection_terms(signal_snapshot, direction, *, crossi
         raise RobotProtectionError("H&S protection terms unproven") from exc
 
 
+def build_head_shoulders_owned_protection_plan(candidate, state, *, average_entry, tick_size):
+    """Rebuild the approved immutable crossing economics after an owned fill.
+
+    The caller proves actual order/fill ownership and uses the existing
+    protection submitter/reconciliation path. Never renew the source clock.
+    """
+    try:
+        from robot_entry_limit import HEAD_SHOULDERS_IMPULSE_LIMIT_MODE
+
+        execution = state["execution"]
+        intent = execution["head_shoulders_impulse_intent"]
+        direction = state["direction"]
+        if (execution["entry_mode"] != HEAD_SHOULDERS_IMPULSE_LIMIT_MODE
+                or intent["version"] != HEAD_SHOULDERS_IMPULSE_LIMIT_MODE
+                or intent["candidate_id"] != candidate["candidate_id"]
+                or intent["direction"] != direction
+                or tick_size != _decimal(intent["tick_size"], "H&S frozen tick")
+                or type(intent["crossing_at_ms"]) is not int
+                or not intent["flow_start_ms"] <= intent["crossing_at_ms"] < intent["flow_end_ms"]):
+            raise RobotProtectionError("H&S owned intent invalid")
+        extreme, reference, target = head_shoulders_frozen_protection_terms(
+            candidate["signal_snapshot"], direction, crossing_at_ms=intent["crossing_at_ms"])
+        if (extreme != _decimal(intent["structural_extreme"], "H&S frozen shoulder")
+                or reference != _decimal(intent["frozen_reference"], "H&S frozen reference")
+                or target != _decimal(intent["frozen_target"], "H&S frozen target")
+                or structural_stop(direction, average_entry=_decimal(intent["price"], "H&S frozen entry"),
+                                   structural_extreme=extreme, tick_size=tick_size)
+                    != _decimal(intent["stop_price"], "H&S frozen STOP")):
+            raise RobotProtectionError("H&S frozen protection changed")
+        plan = build_protection_plan(
+            candidate, state, average_entry=average_entry, structural_extreme=extreme,
+            tick_size=tick_size, frozen_signal_reference_price=reference,
+            frozen_scanner_target_price=target, existing_stop=_decimal(intent["stop_price"], "H&S frozen STOP"))
+        if plan.take_price != _decimal(intent["take_price"], "H&S frozen TAKE"):
+            raise RobotProtectionError("H&S frozen TAKE changed")
+        return plan
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError) as exc:
+        raise RobotProtectionError("H&S owned protection unproven") from exc
+
+
 def preview_head_shoulders_impulse_protection(signal_snapshot, direction, *,
                                              crossing_at_ms, proposed_entry, quantity,
                                              tick_size, estimated_entry_fee):
