@@ -1726,8 +1726,35 @@ class ObserverTests(unittest.TestCase):
             # Use the same causal candle shape already tested by the geometry
             # suite. Translate the INPUT candles to the existing L2 fixture's
             # flat level; never modify the resulting geometry or handoff.
-            from analyzer import core
+            import importlib.util
+            import sys
+            from types import ModuleType
             from tests.test_geometry_ascending_triangle import _candles
+
+            # This PAPER-only suite deliberately has no local config.py.
+            # Load the real Scanner module in an isolated namespace with
+            # only its unused external I/O imports replaced. All detector,
+            # scoring, confirmation and handoff functions remain real.
+            def forbidden_io(*args, **kwargs):
+                raise AssertionError("offline Scanner test attempted external I/O")
+
+            config = ModuleType("config")
+            config.TIMEFRAME, config.CANDLE_LIMIT = "5", 200
+            config.MODE, config.MIN_SCORE = "hunter", 60
+            candles = ModuleType("analyzer.candles")
+            candles.load_candles = forbidden_io
+            charts = ModuleType("analyzer.charts")
+            charts.create_chart = forbidden_io
+            reports = ModuleType("analyzer.reports")
+            reports.create_report = forbidden_io
+            spec = importlib.util.spec_from_file_location(
+                "analyzer._offline_compression_core",
+                Path(__file__).resolve().parents[1] / "analyzer" / "core.py",
+            )
+            core = importlib.util.module_from_spec(spec)
+            with patch.dict(sys.modules, {"config": config, "analyzer.candles": candles,
+                                           "analyzer.charts": charts, "analyzer.reports": reports}):
+                spec.loader.exec_module(core)
             self.assertTrue(compression)
             frame = _candles().iloc[:206].copy()
             for column in ("open", "high", "low", "close"):
