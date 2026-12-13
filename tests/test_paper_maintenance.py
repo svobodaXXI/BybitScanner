@@ -6597,16 +6597,78 @@ def test_consumed_sealed_handoff_continues_only_after_exact_exit_proof(
     monkeypatch.setattr(s, "_prove_stopped", stopped)
     monkeypatch.setattr(s, "RuntimeShutdown", lambda **_kw: pytest.fail("new runtime shutdown"))
     monkeypatch.setattr(s, "_send_exact_sigint", lambda *_a: pytest.fail("signal replay"))
-    kwargs = dict(stage=stage, root=root, env_file=None, uid=0)
+    kwargs = dict(stage=stage, root=root, env_file=None, uid=0, allow_interrupted=True)
     if defect:
         with pytest.raises(ValueError):
             s.seal(directory, target, **kwargs)
         assert not s._path(directory, "proven").exists()
     else:
-        s.seal(directory, target, **kwargs)
-        assert s._receipt(directory, "proven", target, 0)
-        # Re-observation may resume only the same proved target, never retarget again.
-        s.seal(directory, target, **kwargs)
+        with pytest.raises(ValueError, match="requires_pinned_EDITOR_ONLY"):
+            s.seal(directory, target, **{**kwargs, "allow_interrupted": False})
+        # Use the actual monolith coordinator and actual consumed-attempt seal
+        # through all remaining phases. Only external I/O boundaries are faked.
+        from tools import paper_maintenance as m
+        from tools import vps_gitless_release_activate as activation
+        from tools import vps_manual_main_gateway as gateway
+        from tools import vps_terminal_frontend_publish as frontend
+
+        steps = []
+        installed = [s.OLD]
+        monkeypatch.setattr(release, "verify_release", lambda *_a: installed[0])
+        monkeypatch.setattr(m, "_impulse_preset_configuration_blocker", lambda *_a: None)
+        monkeypatch.setattr(m, "_release_preset_environment", lambda *_a: {})
+        monkeypatch.setattr(m, "_environment", lambda *_a: {})
+        monkeypatch.setattr(m, "_require_gateway_coordinator_contract", lambda *_a: None)
+        monkeypatch.setattr(gateway, "inspect_authenticated_site", lambda **_kw: steps.append("AUTH_PREFLIGHT"))
+        monkeypatch.setattr(frontend, "inspect_bundle", lambda *_a: steps.append("BUNDLE_PREFLIGHT"))
+        monkeypatch.setattr(m, "_proven_prior_exceptional_completion", lambda *_a, **_kw: False)
+        monkeypatch.setattr(m, "RuntimeShutdown", lambda **_kw: pytest.fail("canonical STOP replay"))
+        monkeypatch.setattr(m, "_start_active_stopped_paper", lambda *_a, **_kw: pytest.fail("PAPER START"))
+        for rel in ("deploy/systemd/bybitscanner-manual-main-read.service",
+                    "deploy/terminal_ingress/nginx-authenticated.conf"):
+            f = stage / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.touch()
+        def gateway_phase(phase, sha, **_kw):
+            assert sha == (s.OLD if phase == "quiesce" else target)
+            assert phase in ("quiesce", "prepare")
+            assert s._receipt(directory, "proven", target, 0)
+            steps.append("MAIN_"+phase.upper())
+            return "READY: gateway"
+        monkeypatch.setattr(m, "_installed_gateway_phase", gateway_phase)
+        def install(sha, **kw):
+            assert sha == target and kw["stopped_proof"].runtime_stopped
+            steps.append("INSTALL")
+            journal = directory / target
+            journal.mkdir(mode=0o700)
+            blobs = {"terminal/runtime/paper_http_server.py": "e" * 40,
+                     "tools/vps_release_identity.py": "e" * 40}
+            for name, value in (("old.json", s.OLD), ("target.json", target)):
+                (journal / name).write_text(json.dumps({"build_sha": value, "blobs": blobs}))
+            (journal / "units.json").write_text(json.dumps({u: True for u in activation.UNITS}))
+            installed[0] = target
+            return "INSTALLED_STOPPED: exact"
+        def resume(sha, **kw):
+            assert sha == target and not kw.get("allow_degraded_telegram", False)
+            steps.append("EDITOR")
+            return "READY: exact EDITOR_ONLY"
+        def publish(sha, **kw):
+            assert sha == target and (directory / target / "editor-ready").read_bytes() == target.encode("ascii")
+            steps.append("FRONTEND")
+            return "FRONTEND_READY: exact"
+        monkeypatch.setattr(activation, "activate_staged_release", install)
+        monkeypatch.setattr(m, "resume_installed_release", resume)
+        monkeypatch.setattr(frontend, "publish_frontend", publish)
+        result = m.deploy_staged_editor_only(
+            target, stage=stage, root=root, transactions=directory, trusted_uid=uid,
+            preflight=lambda *_a, **_kw: steps.append("INSTALL_PREFLIGHT"),
+            frontend_bundle=stage / "dist", sealed_backend_editor_only=True,
+        )
+        assert result == "READY: exact EDITOR_ONLY"
+        assert steps == ["BUNDLE_PREFLIGHT", "AUTH_PREFLIGHT", "INSTALL_PREFLIGHT",
+                         "MAIN_QUIESCE", "INSTALL", "EDITOR", "MAIN_PREPARE", "FRONTEND"]
+        assert s.completed(directory, s.PRIOR, uid=uid)
+        assert not s.successor_entitled(directory, "c"*40, s.OLD, uid=uid)
         with pytest.raises(ValueError):
             s.seal(directory, "c" * 40, **kwargs)
     assert attempt.read_bytes() == attempt_bytes
