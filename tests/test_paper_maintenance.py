@@ -5179,6 +5179,144 @@ def test_legacy_unsealed_paused_flat_continues_only_remaining_phases_once(
     assert calls.count("install") == 2
 
 
+@pytest.mark.parametrize("drift", [None, "message", "boot", "invocation", "pid",
+                                  "start_token", "listener", "success_receipt"])
+def test_unsealed_stopped_requires_exact_original_refusal(
+    monkeypatch, unsealed_paused_case, drift,
+):
+    import json
+    from types import SimpleNamespace
+    from tools import paper_maintenance as maintenance
+    from tools import flat_paper_recovery_transition as transition
+    from tools import paper_interrupted_stop_recovery as recovery
+
+    _, _, journal, old, prior, _, marker = unsealed_paused_case
+    monkeypatch.setattr(maintenance, "_UNSEALED_STOPPED_PRIOR", prior)
+    monkeypatch.setattr(maintenance, "_UNSEALED_STOPPED_OLD", old)
+    # The shared trust helper has its own file-system tests. Preserve the actual
+    # marker and success-receipt checks here; simulate only host evidence.
+    monkeypatch.setattr(recovery, "_trusted_journal", lambda *_a: None)
+    monkeypatch.setattr(transition, "_service_pid", lambda: 2550988 if drift == "pid" else 2550987)
+    monkeypatch.setattr(transition, "_process_start_token",
+                        lambda _pid: "419965113" if drift == "start_token" else "419965112")
+    monkeypatch.setattr(transition, "_has_exact_local_listener", lambda _pid: drift != "listener")
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop", lambda _marker: True)
+
+    unit = "bybitscanner-owner-0e05473096da425ca35509d4e4523976.service"
+    invocation = "d" * 32
+    boot = "e" * 32
+    read_text = Path.read_text
+    def read(path, *args, **kwargs):
+        if str(path) == "/proc/sys/kernel/random/boot_id":
+            return boot
+        return read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read)
+    fields = dict(LoadState="loaded", ActiveState="failed", SubState="failed",
+                  Result="exit-code", ExecMainStatus="2",
+                  Description="BybitScanner update-and-start " + prior + " origin=windows-pc",
+                  InvocationID=invocation)
+    row = {
+        "MESSAGE": ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
+                    "PAPER backend refused shutdown: runtime_shutdown_unavailable; no retry, no deployment"),
+        "_UID": "0", "_SYSTEMD_UNIT": unit, "_SYSTEMD_INVOCATION_ID": invocation,
+        "_BOOT_ID": boot,
+        "__REALTIME_TIMESTAMP": str(marker.stat().st_mtime_ns // 1000 + 1000000),
+    }
+    if drift == "message":
+        row["MESSAGE"] = "BLOCKED: unknown POST outcome"
+    elif drift == "boot":
+        row["_BOOT_ID"] = "f" * 32
+    elif drift == "invocation":
+        row["_SYSTEMD_INVOCATION_ID"] = "a" * 32
+    elif drift == "success_receipt":
+        (journal / (".stop-confirmed-" + prior)).touch()
+    def run(argv, **kwargs):
+        if argv[0] == "systemctl":
+            assert unit in argv
+            stdout = "\n".join(f"{key}={value}" for key, value in fields.items())
+        else:
+            assert argv[0] == "journalctl" and "_SYSTEMD_INVOCATION_ID=" + invocation in argv
+            stdout = json.dumps(row)
+        return SimpleNamespace(returncode=0, stdout=stdout)
+    monkeypatch.setattr(maintenance.subprocess, "run", run)
+    if drift is None:
+        maintenance._require_unsealed_stopped_refusal(journal, old, prior, os.geteuid())
+    else:
+        with pytest.raises(ValueError, match="unsealed_stopped:"):
+            maintenance._require_unsealed_stopped_refusal(journal, old, prior, os.geteuid())
+
+
+@pytest.mark.parametrize("outcome", ["success", "refusal_unproven", "owner_changed", "shutdown_unknown"])
+def test_unsealed_stopped_refusal_reuses_one_shot_fence(
+    monkeypatch, unsealed_paused_case, outcome,
+):
+    from tools import paper_maintenance as maintenance
+    from tools.stop_robot_runtime import ShutdownResult
+
+    root, stage, journal, old, prior, target, marker = unsealed_paused_case
+    monkeypatch.setattr(maintenance, "_UNSEALED_STOPPED_PRIOR", prior)
+    monkeypatch.setattr(maintenance, "_UNSEALED_STOPPED_OLD", old)
+    calls = []
+
+    def prove(directory, actual_old, actual_prior, uid):
+        assert (directory, actual_old, actual_prior) == (journal, old, prior)
+        calls.append("refusal-proof")
+        if outcome == "refusal_unproven" or (
+                outcome == "owner_changed" and calls.count("refusal-proof") > 1):
+            raise ValueError("unsealed_stopped:original_owner_changed")
+
+    class Owner:
+        def __init__(self, **_kwargs):
+            pass
+        def require_known_unsealed_shutdown_ready(self, sha, instance):
+            assert (sha, instance) == (old, maintenance._UNSEALED_STOPPED_INSTANCE)
+            calls.append("stopped-proof")
+        def continue_known_unsealed_shutdown(self, sha, instance):
+            assert (sha, instance) == (old, maintenance._UNSEALED_STOPPED_INSTANCE)
+            assert maintenance._unsealed_paused_receipt(
+                journal, old, prior, target, "invoked", os.geteuid())
+            calls.append("final-phases")
+            if outcome == "shutdown_unknown":
+                raise TimeoutError("unknown final POST")
+            return ShutdownResult("all", True, "stopped", runtime_stopped=True)
+
+    monkeypatch.setattr(maintenance, "_require_unsealed_stopped_refusal", prove)
+    monkeypatch.setattr(maintenance, "RuntimeShutdown", Owner)
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop",
+                        lambda original: original == marker)
+    def install(_sha, **kw):
+        assert kw["stopped_proof"].ok is True
+        assert kw["stopped_proof"].runtime_stopped is True
+        calls.append("install")
+        return "INSTALLED_STOPPED: exact"
+
+    options = dict(
+        stage=stage, root=root, transactions=journal, trusted_uid=os.geteuid(),
+        preflight=lambda *_a, **_kw: calls.append("preflight"),
+        installer=install, resume=lambda *_a, **_kw: "READY: EDITOR_ONLY",
+    )
+    first = maintenance.deploy_staged_editor_only(target, **options)
+    if outcome == "success":
+        assert first == "READY: EDITOR_ONLY"
+        assert calls == ["refusal-proof", "stopped-proof", "preflight",
+                         "refusal-proof", "final-phases", "install"]
+        assert maintenance.deploy_staged_editor_only(target, **options) == "READY: EDITOR_ONLY"
+        assert calls.count("final-phases") == 1
+    else:
+        assert first.startswith("BLOCKED:")
+        assert "install" not in calls
+        assert not maintenance._unsealed_paused_receipt(
+            journal, old, prior, target, "completed", os.geteuid())
+        if outcome != "refusal_unproven":
+            assert maintenance._unsealed_paused_receipt(
+                journal, old, prior, target, "invoked", os.geteuid())
+            assert maintenance.deploy_staged_editor_only(target, **options).startswith("BLOCKED:")
+            assert calls.count("final-phases") == (1 if outcome == "shutdown_unknown" else 0)
+        else:
+            assert calls == ["refusal-proof"]
+    assert marker.read_bytes() == br"STOP_INVOKED; not install authorization\n"
+
+
 def test_legacy_unsealed_paused_missing_original_process_continuity_never_preflights(
     monkeypatch, unsealed_paused_case,
 ):

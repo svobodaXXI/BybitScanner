@@ -912,6 +912,77 @@ def _legacy_paused_backend_predates_stop(marker: Path) -> bool:
         return False
 
 
+# Exact 13 Dec timeout refusal: this installed Backend contains #1746's
+# cancellation/commit gate. A returned 503 plus a live exact owner proves the
+# prior final callback did not seal. Never apply this to older/unknown builds.
+_UNSEALED_STOPPED_PRIOR = "7365dec310dec74317cb7b4a5f0c45edff5357ec"
+_UNSEALED_STOPPED_OLD = "496adb04931a0c4a0e2f9ff9247f544a5bd86d11"
+_UNSEALED_STOPPED_INSTANCE = "ed459508-0b54-4f8a-acd8-a1f21de71585"
+
+
+def _require_unsealed_stopped_refusal(directory: Path, old: str, prior: str, uid: int) -> None:
+    """Verify the exact returned refusal, not merely a missing install journal."""
+    from tools.flat_paper_recovery_transition import (
+        _service_pid, _process_start_token, _has_exact_local_listener,
+    )
+    from tools.paper_interrupted_stop_recovery import _trusted_journal
+    from tools.vps_gitless_release_activate import _trusted_file
+
+    def require(ok, reason):
+        if not ok:
+            raise ValueError("unsealed_stopped:" + reason)
+
+    require(old == _UNSEALED_STOPPED_OLD and prior == _UNSEALED_STOPPED_PRIOR,
+            "incident_build_changed")
+    _trusted_journal(directory, uid)
+    marker = directory / (".stop-invoked-" + prior)
+    require(_trusted_file(marker, uid) == br"STOP_INVOKED; not install authorization\n"
+            and not marker.stat().st_mode & 0o077, "original_STOP_intent_unproven")
+    for path in (directory / prior, directory / (".stop-confirmed-" + prior)):
+        require(not path.exists() and not path.is_symlink(), "original_success_or_install_exists")
+    unit = "bybitscanner-owner-0e05473096da425ca35509d4e4523976.service"
+    def run(*argv):
+        result = subprocess.run(list(argv), capture_output=True, text=True,
+                                timeout=12, check=False)
+        require(result.returncode == 0, "system_evidence_unavailable")
+        return result.stdout
+    fields = {}
+    for line in run("systemctl", "show", unit, "--no-pager",
+                    "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,Description,InvocationID").splitlines():
+        key, value = line.split("=", 1)
+        require(key not in fields, "duplicate_unit_property")
+        fields[key] = value
+    expected = {"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed",
+                "Result": "exit-code", "ExecMainStatus": "2",
+                "Description": "BybitScanner update-and-start " + prior + " origin=windows-pc"}
+    require(all(fields.get(key) == value for key, value in expected.items()),
+            "failed_owner_identity")
+    invocation = fields.get("InvocationID", "")
+    require(re.fullmatch(r"[0-9a-f]{32}", invocation) and invocation != "0"*32,
+            "failed_owner_invocation")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
+    rows = [json.loads(line) for line in run(
+        "journalctl", "--no-pager", "--quiet", "--output=json", "--unit=" + unit,
+        "_SYSTEMD_INVOCATION_ID=" + invocation,
+    ).splitlines() if line.strip()]
+    require(all(isinstance(row, dict) for row in rows), "invalid_journal")
+    refusals = [row for row in rows if isinstance(row.get("MESSAGE"), str)
+                and row["MESSAGE"].startswith("BLOCKED:")]
+    require(len(refusals) == 1, "failed_owner_refusal_not_unique")
+    row = refusals[0]
+    observed = int(row["__REALTIME_TIMESTAMP"]) // 1000000
+    intent = marker.stat().st_mtime_ns // 1000000000
+    require(row["MESSAGE"] == ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
+                               "PAPER backend refused shutdown: runtime_shutdown_unavailable; no retry, no deployment")
+            and row.get("_UID") == "0" and row.get("_SYSTEMD_UNIT") == unit
+            and row.get("_SYSTEMD_INVOCATION_ID") == invocation
+            and row.get("_BOOT_ID") == boot and intent <= observed <= intent + 300,
+            "failed_owner_refusal_unproven")
+    require(_service_pid() == 2550987 and _process_start_token(2550987) == "419965112"
+            and _has_exact_local_listener(2550987)
+            and _legacy_paused_backend_predates_stop(marker), "original_owner_changed")
+
+
 def _unsealed_paused_successor_proven(
     journal: Path, prior: str, *, root: Path, uid: int,
     target: str | None = None, require_ready: bool,
@@ -1589,10 +1660,14 @@ def deploy_staged_editor_only(
                             return "BLOCKED: legacy_paused_continuation_already_invoked; no retry"
                         env = _environment(env_file)
                         owner = RuntimeShutdown(root=root, env=env)
+                        stopped_refusal = prior == _UNSEALED_STOPPED_PRIOR
                         try:
-                            prepare_ready = (auto_prepare_paused and require_paper_preset
+                            prepare_ready = (not stopped_refusal and auto_prepare_paused and require_paper_preset
                                              and owner._robot_state() == ("ROBOT_RUNNING", "READY"))
-                            if not prepare_ready:
+                            if stopped_refusal:
+                                _require_unsealed_stopped_refusal(journal_root, current, prior, trusted_uid)
+                                owner.require_known_unsealed_shutdown_ready(current, _UNSEALED_STOPPED_INSTANCE)
+                            elif not prepare_ready:
                                 owner.require_known_natural_drain_ready(current)
                             if not _legacy_paused_backend_predates_stop(pending[0]):
                                 return ("BLOCKED: prior_STOP_outcome_unproven:"
@@ -1664,7 +1739,15 @@ def deploy_staged_editor_only(
                                 if (flat is None or flat[:2] != ("ROBOT_RUNNING", "PAUSED")
                                         or not _legacy_paused_backend_predates_stop(pending[0])):
                                     raise ValueError("legacy_PAUSED_flat_unproven")
-                            result = owner.continue_known_natural_drain(current)
+                            if stopped_refusal:
+                                # Recheck the exact old process after consuming the
+                                # existing one-shot fence, before the final POST.
+                                _require_unsealed_stopped_refusal(journal_root, current, prior, trusted_uid)
+                                result = owner.continue_known_unsealed_shutdown(
+                                    current, _UNSEALED_STOPPED_INSTANCE,
+                                )
+                            else:
+                                result = owner.continue_known_natural_drain(current)
                         except Exception as exc:
                             return ("BLOCKED: legacy_paused_continuation_unknown:"
                                     + type(exc).__name__
