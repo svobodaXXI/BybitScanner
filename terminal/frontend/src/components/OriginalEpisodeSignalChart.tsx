@@ -12,6 +12,7 @@ import { nativeBoundaryAnchorCount } from "../chart/nativeBoundaryKinds";
 import { tradeTrianglePoints, tradeMarkerPaint } from "../chart/robotTradeMarkers";
 import { parseSignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
 import type { ChartTimeframe } from "../marketData/timeframes";
+import { parsePaperEpisodeFacts } from "../replay/paperEpisodeFacts";
 
 /** Read-only historical evidence in the TERMINAL Statistics view.
  * This component must NEVER import geometry feedback/review drawings.
@@ -36,6 +37,7 @@ export type OriginalSignalChartProps = {
   closedAtMs: number;
   executions: readonly TradeExecutionPoint[];
   marketScope?: EpisodeMarketScope;
+  mirrorOriginal?: OriginalEvidence | null;
 };
 
 function frameMs(frame: string): number | null {
@@ -120,6 +122,36 @@ export function parseOriginalTradeSignal(
       timeframe: String(source.timeframe), bars, boundaries },
     revision: response.snapshot_revision, intervalMs,
   };
+}
+
+/** Consume the same exact episode-to-breakout proof as Machine Time, not a
+ * symbol/time search or a substitution of the entry candidate ID. */
+export function parseExactMirrorTradeOriginal(
+  input: unknown, identity: OriginalSignalChartProps,
+): OriginalEvidence | null {
+  if (identity.pattern !== "MIRROR" || !identity.candidateId || !identity.marketScope) return null;
+  try {
+    const facts = parsePaperEpisodeFacts(input);
+    const proof = facts.candidate_geometry;
+    const scope = identity.marketScope;
+    if (!proof?.original_timeframe || proof.pattern !== "MIRROR" ||
+        frameMs(proof.timeframe) !== frameMs(identity.timeframe ?? "") ||
+        facts.account_id !== scope.accountId || facts.owner !== scope.owner ||
+        facts.source_revision !== scope.revision || facts.trade_episode_id !== scope.episodeId ||
+        facts.symbol !== identity.symbol || facts.side !== identity.side ||
+        facts.opened_at_ms !== identity.openedAtMs || facts.closed_at_ms !== identity.closedAtMs)
+      return null;
+    const raw = (input as { mirror_original_geometry?: {
+      verified_signal?: { candidate_id?: string }; geometry?: { snapshot?: unknown };
+    } }).mirror_original_geometry;
+    if (raw?.verified_signal?.candidate_id !== identity.candidateId) return null;
+    return parseOriginalTradeSignal({
+      ok: true, snapshot_revision: proof.geometry.sha256, snapshot: raw.geometry?.snapshot,
+    }, { candidateId: proof.geometry.signal_id, symbol: identity.symbol,
+      timeframe: proof.original_timeframe, pattern: "MIRROR", openedAtMs: identity.openedAtMs });
+  } catch {
+    return null; // Optional archive proof must not hide factual executions.
+  }
 }
 
 /** The existing Editor API returns ALL candles since the immutable source,
@@ -420,7 +452,9 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
 type MarketEvidence = { frame: string; bars: Bar[]; complete: boolean };
 
 /** A public-market view is distinct from immutable source geometry. */
-export function parseEpisodeMarketContext(raw: unknown, props: OriginalSignalChartProps): MarketEvidence | null {
+export function parseEpisodeMarketContext(
+  raw: unknown, props: OriginalSignalChartProps, requestedFrame: string | null = null,
+): MarketEvidence | null {
   const scope = props.marketScope;
   if (!scope || !raw || typeof raw !== "object") return null;
   const payload = raw as Record<string, unknown>;
@@ -432,6 +466,7 @@ export function parseEpisodeMarketContext(raw: unknown, props: OriginalSignalCha
       || payload.opened_at_ms !== props.openedAtMs || payload.closed_at_ms !== props.closedAtMs
       || typeof payload.interval !== "string"
       || !TIMEFRAMES.some(item => item.id === payload.interval)
+      || (requestedFrame !== null && payload.interval !== requestedFrame)
       || !Array.isArray(payload.bars) || !payload.bars.length || payload.bars.length > 500) return null;
   const period = frameMs(payload.interval)!;
   const first = Math.max(0, Math.floor(props.openedAtMs / period) * period - 8 * period);
@@ -448,43 +483,71 @@ export function parseEpisodeMarketContext(raw: unknown, props: OriginalSignalCha
   return { frame: payload.interval, bars, complete: last >= exitOpen };
 }
 
+function episodeMarketUrl(scope: EpisodeMarketScope, requestedFrame: string | null = null): string {
+  const params = new URLSearchParams({
+    account_id: scope.accountId, owner: scope.owner,
+    trade_episode_id: scope.episodeId, source_revision: String(scope.revision),
+  });
+  if (requestedFrame !== null) params.set("interval", requestedFrame);
+  return "/api/diary/episode-candles?" + params.toString();
+}
+
 function EpisodeMarketFallback(props: OriginalSignalChartProps) {
   const { marketScope, symbol, side, openedAtMs, closedAtMs, executions } = props;
   const [result, setResult] = useState<MarketEvidence | null>(null);
+  const [requestedFrame, setRequestedFrame] = useState<string | null>(null);
   const [message, setMessage] = useState("Загружаю свечи сделки…");
+  const requestGeneration = useRef(0);
   useEffect(() => {
     if (!marketScope) return;
     const controller = new AbortController();
-    let active = true;
+    const generation = ++requestGeneration.current;
+    const active = () => generation === requestGeneration.current && !controller.signal.aborted;
     setResult(null);
     setMessage("Загружаю свечи сделки…");
-    const params = new URLSearchParams({
-      account_id: marketScope.accountId, owner: marketScope.owner,
-      trade_episode_id: marketScope.episodeId, source_revision: String(marketScope.revision),
-    });
     void (async () => {
       try {
-        const response = await fetch("/api/diary/episode-candles?" + params.toString(),
+        const response = await fetch(episodeMarketUrl(marketScope, requestedFrame),
           { cache: "no-store", signal: controller.signal });
         if (response.status === 409) {
-          if (active) setMessage("История обновилась — откройте Статистику заново.");
+          if (active()) setMessage("История обновилась — откройте Статистику заново.");
+          return;
+        }
+        if (response.status === 422) {
+          const error = await response.json();
+          if (active()) setMessage(error?.error === "episode_market_window_too_large"
+            ? "На выбранном таймфрейме окно сделки превышает 500 свечей. Выберите более крупный таймфрейм."
+            : "Подтверждённые закрытые свечи выбранного таймфрейма пока недоступны.");
           return;
         }
         if (!response.ok) throw new Error("market_history_unavailable");
-        const evidence = parseEpisodeMarketContext(await response.json(), props);
+        const evidence = parseEpisodeMarketContext(await response.json(), props, requestedFrame);
         if (!evidence) throw new Error("market_history_mismatch");
-        if (!active) return;
+        if (!active()) return;
         setResult(evidence);
         setMessage(evidence.complete ? "" : "Свеча закрытия сделки ещё не закрыта.");
       } catch {
-        if (active) setMessage("Подтверждённые рыночные свечи сделки недоступны.");
+        if (active()) setMessage("Подтверждённые рыночные свечи сделки недоступны.");
       }
     })();
-    return () => { active = false; controller.abort(); };
+    return () => { controller.abort(); };
   }, [marketScope?.episodeId, marketScope?.accountId, marketScope?.owner,
-      marketScope?.revision, symbol, side, openedAtMs, closedAtMs]);
+      marketScope?.revision, symbol, side, openedAtMs, closedAtMs, requestedFrame]);
+
+  function selectFrame(next: string) {
+    if (requestedFrame === next) return;
+    requestGeneration.current++;
+    setResult(null);
+    setMessage("Загружаю свечи сделки…");
+    setRequestedFrame(next);
+  }
   return (
     <div className="diary-trade-panel" role="region" aria-label="Рыночный график закрытой сделки">
+      <div className="diary-trade-timeframes" role="group" aria-label="Таймфрейм сделки">
+        {TIMEFRAMES.map(option => <button key={option.id} type="button"
+          aria-pressed={(requestedFrame ?? result?.frame) === option.id}
+          onClick={() => selectFrame(option.id)}>{option.label}</button>)}
+      </div>
       {result && <>
         <h4>Свечи Bybit · {timeframeLabel(result.frame)}</h4>
         <InteractiveTradeChart original={null} bars={result.bars} frame={result.frame}
@@ -497,7 +560,7 @@ function EpisodeMarketFallback(props: OriginalSignalChartProps) {
 }
 
 export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
-  const { candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, executions, side } = props;
+  const { candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, executions, side, mirrorOriginal } = props;
   const [original, setOriginal] = useState<OriginalEvidence | null>(null);
   const [archiveUnavailable, setArchiveUnavailable] = useState(false);
   const [barsByFrame, setBarsByFrame] = useState<Record<string, Bar[]>>({});
@@ -524,12 +587,15 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
     setMessage("Проверяю архив первоначального сигнала…");
     void (async () => {
       try {
-        const response = await fetch("/api/workspace/signal-geometry?signal_id="
-          + encodeURIComponent(candidateId), { cache: "no-store", signal: controller.signal });
-        if (!response.ok) throw new Error("source_unavailable");
-        const evidence = parseOriginalTradeSignal(await response.json() as unknown, {
-          candidateId, symbol, timeframe, pattern, openedAtMs,
-        });
+        let evidence = mirrorOriginal ?? null;
+        if (!evidence) {
+          const response = await fetch("/api/workspace/signal-geometry?signal_id="
+            + encodeURIComponent(candidateId), { cache: "no-store", signal: controller.signal });
+          if (!response.ok) throw new Error("source_unavailable");
+          evidence = parseOriginalTradeSignal(await response.json() as unknown, {
+            candidateId, symbol, timeframe, pattern, openedAtMs,
+          });
+        }
         if (!evidence) throw new Error("source_mismatch");
         if (!active) return;
         setOriginal(evidence);
@@ -554,7 +620,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
       }
     })();
     return () => { active = false; activeRequest.current?.abort(); controller.abort(); };
-  }, [candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs]);
+  }, [candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, mirrorOriginal]);
 
   async function fetchTradeBars(
     evidence: OriginalEvidence, selected: string, afterMs: number,
@@ -621,7 +687,25 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
     const afterMs = Math.max(firstAllowed,
       Math.floor(openedAtMs / period) * period - 8 * period);
     try {
-      const loaded = await loadThroughClose(original, next, [], afterMs);
+      // A long alternate-frame episode can already be returned as one
+      // bounded, exact-scope market window. Use it only at the selected
+      // timeframe; never substitute coarser OHLC or weaken the archive proof.
+      let loaded: { bars: Bar[]; complete: boolean } | null = null;
+      if (props.marketScope && Math.floor(closedAtMs / period) * period - afterMs > 100 * period) {
+        const controller = new AbortController();
+        activeRequest.current = controller;
+        try {
+          const response = await fetch(episodeMarketUrl(props.marketScope, next),
+            { cache: "no-store", signal: controller.signal });
+          if (response.ok) {
+            const market = parseEpisodeMarketContext(await response.json(), props, next);
+            if (market?.frame === next && market.complete)
+              loaded = { bars: market.bars, complete: true };
+          }
+        } catch { /* Preserve the existing bounded verified-page fallback. */ }
+        if (controller.signal.aborted) return;
+      }
+      loaded ??= await loadThroughClose(original, next, [], afterMs);
       if (!loaded.bars.length) throw new Error("verified_candles_unavailable");
       setBarsByFrame(prior => ({ ...prior, [next]: loaded.bars }));
       setMessage(loaded.complete
@@ -673,7 +757,10 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
     <section className="diary-detail-section" aria-label="Исходный сигнал сделки">
       <h3>{archiveUnavailable && props.marketScope
         ? "Свечной график сделки" : "Свечной график · исходный сигнал Робота"}</h3>
-      {archiveUnavailable && props.marketScope && <EpisodeMarketFallback {...props} />}
+      {archiveUnavailable && props.marketScope && <EpisodeMarketFallback
+        key={JSON.stringify([props.marketScope.accountId, props.marketScope.owner,
+          props.marketScope.episodeId, props.marketScope.revision, symbol, side, openedAtMs, closedAtMs])}
+        {...props} />}
       {original && (
         <div className="diary-trade-timeframes" role="group" aria-label="Таймфрейм сделки">
           {TIMEFRAMES.map(option => <button key={option.id} type="button"
@@ -687,7 +774,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
           {alternateFrame && <h4>Рыночный контекст · {timeframeLabel(frame)}</h4>}
           <InteractiveTradeChart original={original} bars={candles} frame={frame}
             executions={executions} side={side} marketScope={props.marketScope}
-            showGeometry={!alternateFrame}
+            showGeometry={!alternateFrame || !!mirrorOriginal}
             chartLabel={alternateFrame ? "Рыночный контекст " + timeframeLabel(frame) : undefined} />
         </div>
       )}

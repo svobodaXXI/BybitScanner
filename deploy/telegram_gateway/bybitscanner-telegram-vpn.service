@@ -1,0 +1,27 @@
+# Independently provisioned, owner-authorized Gateway-only VPN.
+# Not part of the trading runtime unit installation set.
+[Unit]
+Description=BybitScanner Telegram Gateway local VPN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=xray.json:/etc/bybitscanner/telegram-vpn/xray.json
+ExecStartPre=/opt/bybitscanner-telegram-vpn/xray run -test -config %d/xray.json
+ExecStart=/opt/bybitscanner-telegram-vpn/xray run -config %d/xray.json
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

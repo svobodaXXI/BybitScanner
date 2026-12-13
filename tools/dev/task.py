@@ -119,6 +119,8 @@ def start(
             "STATUS PASS", f"TASK {metadata['task_id']}",
             f"BRANCH {metadata['branch']}",
             f"SCOPE {', '.join(metadata['scope'])}", f"AUTHORITY {refs}",
+            f"PROTOCOL_VERSION {context['workflow']['assistant_protocol_version']}",
+            f"PRIORITY_HINT {context['project_priority']['source']}: {context['project_priority']['heading']} (non-authoritative)",
             f"GOVERNANCE {governance.status} warnings={warning_text}",
             "VERIFICATION AUTO_FROM_SCOPE", "BLOCKERS NONE",
         ))

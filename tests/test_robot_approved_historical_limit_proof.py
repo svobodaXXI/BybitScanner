@@ -101,3 +101,89 @@ def test_post_approval_execution_on_another_order_still_blocks_proof(tmp_path: P
         assert not store.prove_approved_candidate_never_traded(candidate)
     finally:
         store.close()
+
+def test_pristine_proof_ignores_unrelated_history_cost_without_skipping_evidence(tmp_path: Path):
+    path = tmp_path / "paper.sqlite3"
+    store = SQLiteStore.open(path)
+    indexes = (
+        "paper_limit_orders_account_symbol",
+        "trading_commands_account_symbol",
+        "executions_account_symbol_time",
+        "executions_account_order_proof",
+    )
+
+    def steps(current, expected):
+        count = 0
+
+        def tick():
+            nonlocal count
+            count += 1
+            return 0
+
+        current._connection.set_progress_handler(tick, 1)
+        try:
+            assert current.prove_approved_candidate_never_traded(candidate) is expected
+        finally:
+            current._connection.set_progress_handler(None, 0)
+        return count
+
+    try:
+        candidate = _seed_candidate_and_prior_limit(store)
+        small = steps(store, True)
+        with store._transaction():
+            store._connection.executemany(
+                """INSERT INTO paper_limit_orders (
+                    order_id, order_link_id, trading_account_id, symbol, side, price,
+                    quantity, filled_quantity, time_in_force, status, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(f"hist-order-{i}", f"hist-link-{i}", ACCOUNT.value, f"HIST{i % 40}USDT",
+                  "Buy", "1", "1", "0", "GTC", "cancelled", 1, 2) for i in range(1000)],
+            )
+            store._connection.executemany(
+                """INSERT INTO executions (
+                    trading_account_id, category, exec_id, order_id, symbol, side,
+                    price, quantity, fee, exchange_timestamp_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(ACCOUNT.value, "linear", f"hist-exec-{i}", f"hist-execution-order-{i}",
+                  f"HIST{i % 40}USDT", "Buy", "1", "1", "0", 2) for i in range(1000)],
+            )
+            store._connection.executemany(
+                """INSERT INTO trading_commands (
+                    command_id, order_link_id, trading_account_id, category, symbol,
+                    position_idx, command_kind, side, requested_notional, origin,
+                    controller, current_state, version, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(f"hist-command-{i}", f"hist-command-link-{i}", ACCOUNT.value, "linear",
+                  f"HIST{i % 40}USDT", 0, "create_market", "Buy", "1",
+                  "terminal_manual", "manual", "filled", 1, 1, 2) for i in range(1000)],
+            )
+        indexed = steps(store, True)
+        assert indexed - small < 250
+        for name in indexes:
+            store._connection.execute(f"DROP INDEX {name}")
+        unindexed = steps(store, True)
+        assert unindexed > indexed * 5
+        version = store._connection.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        store.close()
+
+    reopened = SQLiteStore.open(path)
+    try:
+        assert reopened._connection.execute("PRAGMA user_version").fetchone()[0] == version
+        assert steps(reopened, True) < unindexed // 5
+        reopened._connection.execute(
+            """INSERT INTO executions (
+                trading_account_id, category, exec_id, order_id, symbol,
+                side, price, quantity, fee, exchange_timestamp_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ACCOUNT.value, "linear", "late-target-exec", "unrelated-target-order", SYMBOL,
+             "Buy", "1", "1", "0", 1001),
+        )
+        steps(reopened, False)
+        for name in indexes:
+            reopened._connection.execute(f"DROP INDEX {name}")
+        steps(reopened, False)
+        assert reopened.get_robot_candidate(candidate.candidate_id).status == "APPROVED"
+    finally:
+        reopened.close()
+

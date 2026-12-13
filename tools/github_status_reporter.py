@@ -1,4 +1,4 @@
-"""Read-only, PUBLIC and deliberately coarse VPS/PAPER status -> GitHub Issue #1212.
+"""Read-only, PUBLIC and deliberately coarse VPS/PAPER status -> GitHub Issue #1654 (archive #1212).
 
 One short-lived run from a separately authorized systemd timer; never imported by
 the trading owner. GitHub is observation only, never runtime/trading authority.
@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 
-ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1212/comments"
+ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1654/comments"
 BACKEND = "http://127.0.0.1:8765"
 TELEGRAM = "http://127.0.0.1:8766"
 TOKEN_FILE = Path("/etc/bybitscanner/github-status.token")
@@ -410,6 +410,8 @@ def wedge_archive_watch(*, token, state_dir, build_sha, now_ms, post,
 # Separate redacted receipt: preserve signed/public status V1.
 BE_EVIDENCE_PATH = "/api/robot/wedge-breakeven-evidence"
 BE_RESULTS = {"NONE", "UNKNOWN", "CONFIRMED"}
+# Bound noisy non-confirmation transitions; historical confirmation is immediate.
+BE_NONCONFIRMATION_INTERVAL_MS = 30 * 60_000
 
 
 def _be_receipt(raw):
@@ -440,18 +442,24 @@ def wedge_breakeven_watch(*, token, state_dir, build_sha, now_ms, post, fetch=_g
                 or meta.st_mode & 0o077 or meta.st_size > 4096):
             raise ValueError("unsafe breakeven watch state")
         state = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(state, dict) or set(state) != {"last_result", "pending"}
+        if (not isinstance(state, dict)
+                or set(state) not in ({"last_result", "pending"},
+                                      {"last_result", "pending", "last_report_at_ms"})
                 or (state["last_result"] is not None and
                     (type(state["last_result"]) is not str
                      or state["last_result"] not in BE_RESULTS))):
             raise ValueError("invalid breakeven watch state")
+        # Legacy state has no timestamp; keep its pending bytes and sticky result.
+        last_report = state.setdefault("last_report_at_ms", None)
+        if last_report is not None and (type(last_report) is not int or last_report < 0):
+            raise ValueError("invalid breakeven report time")
         if state["pending"] is not None:
             _be_receipt(state["pending"])
             if (state["last_result"] == "CONFIRMED"
                     or state["pending"]["result"] == state["last_result"]):
                 raise ValueError("invalid breakeven pending transition")
     else:
-        state = {"last_result": None, "pending": None}
+        state = {"last_result": None, "pending": None, "last_report_at_ms": None}
 
     if state["last_result"] == "CONFIRMED":
         return
@@ -469,6 +477,10 @@ def wedge_breakeven_watch(*, token, state_dir, build_sha, now_ms, post, fetch=_g
             pass
         if result == state["last_result"]:
             return
+        last_report = state["last_report_at_ms"]
+        if (result != "CONFIRMED" and last_report is not None
+                and now_ms - last_report < BE_NONCONFIRMATION_INTERVAL_MS):
+            return
         state["pending"] = _be_receipt({
             "observed_at": datetime.fromtimestamp(now_ms / 1000, timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"),
@@ -482,6 +494,7 @@ def wedge_breakeven_watch(*, token, state_dir, build_sha, now_ms, post, fetch=_g
     post(token, "BYBITSCANNER_WEDGE_BREAKEVEN_V1\nevent_id=" + event_id
          + "\n~~~~json\n" + payload + "\n~~~~")
     state["last_result"] = receipt["result"]
+    state["last_report_at_ms"] = max(now_ms, state["last_report_at_ms"] or 0)
     state["pending"] = None
     _save(path, state)
 

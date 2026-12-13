@@ -288,6 +288,48 @@ def test_episode_market_window_uses_real_closed_candles_and_rejects_wrong_symbol
         fetch_closed_episode_market_window(**args)
 
 
+def test_episode_market_window_respects_explicit_interval_and_never_substitutes(monkeypatch):
+    import pytest
+    import retrospective_signal_bars as source
+
+    periods = {"1": 60_000, "5": 300_000, "15": 900_000, "60": 3_600_000,
+               "240": 14_400_000, "D": 86_400_000}
+    calls = []
+
+    def fetch(*, symbol, interval, after_ms, count, session, require_identity):
+        assert symbol == "BTCUSDT" and require_identity
+        period = periods[interval]
+        calls.append((interval, after_ms, count))
+        return after_ms + count * period, [
+            {"open_time_ms": after_ms + i * period, "open": 100, "high": 102,
+             "low": 99, "close": 101}
+            for i in range(1, count + 1)
+        ]
+
+    monkeypatch.setattr(source, "_fetch_verified_market_bars", fetch)
+    opened = 1_800_000_000_000
+    args = dict(symbol="BTCUSDT", opened_at_ms=opened, closed_at_ms=opened + 300_001,
+                now_ms=opened + 20 * periods["D"])
+    for interval, period in periods.items():
+        result = source.fetch_closed_episode_market_window(**args, interval=interval)
+        assert result["interval"] == interval == calls[-1][0]
+        assert result["complete_through_close"]
+        assert result["bars"][0]["open_time_ms"] == (opened // period - 8) * period
+        assert len(result["bars"]) <= 500
+    before = len(calls)
+    with pytest.raises(source.RetrospectiveBarsError, match="unsupported_trade_timeframe"):
+        source.fetch_closed_episode_market_window(**args, interval="2")
+    long_trade = {**args, "closed_at_ms": opened + 600 * periods["1"]}
+    with pytest.raises(source.RetrospectiveBarsError, match="episode_market_window_too_large"):
+        source.fetch_closed_episode_market_window(**long_trade, interval="1")
+    assert len(calls) == before
+    assert source.fetch_closed_episode_market_window(**long_trade)["interval"] == "5"
+    partial = source.fetch_closed_episode_market_window(
+        **{**args, "now_ms": args["closed_at_ms"]}, interval="D")
+    assert not partial["complete_through_close"]
+    assert partial["last_open_ms"] + periods["D"] <= args["closed_at_ms"]
+
+
 def test_episode_candles_route_proves_exact_scope_before_public_read(tmp_path: Path, monkeypatch):
     import retrospective_signal_bars
     from terminal.diary.ticker_finrez import EpisodeFactsNotFound, EpisodeFactsSourceChanged
@@ -308,7 +350,9 @@ def test_episode_candles_route_proves_exact_scope_before_public_read(tmp_path: P
 
     def fetch(**kwargs):
         calls.append(kwargs)
-        return {"market_source": "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC", "interval": "1",
+        if kwargs.get("interval") == "D":
+            raise retrospective_signal_bars.RetrospectiveBarsError("episode_market_window_too_large")
+        return {"market_source": "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC", "interval": kwargs.get("interval") or "1",
                 "bars": [{"open_time_ms": 600_000, "open": 100, "high": 101, "low": 99, "close": 100}],
                 "last_open_ms": 600_000, "complete_through_close": False}
 
@@ -327,7 +371,10 @@ def test_episode_candles_route_proves_exact_scope_before_public_read(tmp_path: P
         root = f"http://127.0.0.1:{server.server_address[1]}/api/diary/episode-candles"
         query = f"?account_id=paper&owner=ROBOT&trade_episode_id={episode_id}&source_revision=9"
         assert _get(root + query + "&symbol=ETHUSDT")[0] == 400
-        assert _get(root + query.replace("source_revision=9", "source_revision=8"))[0] == 409
+        for invalid in ("&interval=", "&interval=2", "&interval=1&interval=5"):
+            assert _get(root + query + invalid)[0] == 400
+        assert _get(root.replace("episode-candles", "episode-facts") + query + "&interval=5")[0] == 400
+        assert _get(root + query.replace("source_revision=9", "source_revision=8") + "&interval=5")[0] == 409
         assert _get(root + query.replace("owner=ROBOT", "owner=MANUAL"))[0] == 404
         assert _get(root + query.replace("account_id=paper", "account_id=bybit-main"))[0] == 404
         assert calls == []
@@ -340,6 +387,14 @@ def test_episode_candles_route_proves_exact_scope_before_public_read(tmp_path: P
         assert calls[0]["symbol"] == "BTCUSDT"
         assert calls[0]["opened_at_ms"] == 600_000
         assert calls[0]["closed_at_ms"] == 900_000
+        assert calls[0]["interval"] is None
+        status, payload = _get(root + query + "&interval=240")
+        assert status == 200 and payload["interval"] == "240"
+        assert calls[-1]["interval"] == "240"
+        status, payload = _get(root + query + "&interval=D")
+        assert status == 422 and payload["error"] == "episode_market_window_too_large"
+        assert calls[-1]["interval"] == "D"
+        assert len(calls) == 3
         assert not server.diary_source_db_path.exists()
     finally:
         server.shutdown()

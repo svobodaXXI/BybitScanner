@@ -54,6 +54,8 @@ PATTERN_LABELS_RU = {
     "Falling Wedge": "Клин",
     "Rising Wedge": "Клин",
     "Triangle Compression": "Треугольник",
+    "Ascending Triangle": "Поджатие",
+    "Descending Triangle": "Поджатие",
     "No wedge": "Клин не найден",
     "Unknown": "Неизвестная структура",
 }
@@ -371,6 +373,9 @@ def format_signal(
         # A wedge's own slope, not the (possibly not-yet-happened) breakout
         # direction: fixed for the pattern and never changes after breakout.
         arrow = WEDGE_GEOMETRY_ARROWS[pattern]
+    elif pattern in ("Ascending Triangle", "Descending Triangle"):
+        # The pattern has one permitted targeting side, not a confirmed entry.
+        arrow = "↑" if pattern == "Ascending Triangle" else "↓"
     else:
         confirmation = result.get("confirmation") or {}
         arrow = DIRECTION_ARROWS.get(confirmation.get("direction"), "")
@@ -446,6 +451,7 @@ def build_tradingview_keyboard(
     robot_status_button=False,
     signal_id=None,
     editor_available=True,
+    autopilot_available=True,
 ):
     """Telegram inline keyboard for TradingView and read-only owner navigation."""
 
@@ -490,7 +496,8 @@ def build_tradingview_keyboard(
     # The Robot automatically selects its own candidates. The owner's button
     # is view-only navigation and must never approve or create a candidate.
     tf = {"1": "1m", "5": "5m", "15": "15m", "60": "1h", "D": "1d"}.get(timeframe, timeframe)
-    if include_review_actions and tf in ("15s", "1m", "5m", "15m", "1h", "1d"):
+    if (include_review_actions and autopilot_available
+            and tf in ("15s", "1m", "5m", "15m", "1h", "1d")):
         keyboard.append([_owner_workspace_button("AUTOPILOT", symbol, tf, signal_id=signal_id)])
 
     # Owner callback targets the listener on the PC, not the phone browser.
@@ -570,12 +577,6 @@ def send_signal(
         # Preserve a failed delivery result for the bounded retry path.
         return False
 
-    # Do not emit an orphan text-only Scanner card when its image was
-    # missing at send time. The caller can retain/retry the same signal.
-    all_delivered = send_message_to_recipients(
-        message
-    )
-
     owner_chat_id = get_telegram_owner_chat_id()
     # A transient pandas DataFrame is used only by immutable presentation
     # archive; never persist it in the durable Robot candidate JSON.
@@ -588,6 +589,19 @@ def send_signal(
     )
     robot_candidate_id = handoff.candidate_id
     robot_candidate_failed = handoff.persistence_failed
+
+    if (result.get("pattern") in ("Ascending Triangle", "Descending Triangle")
+            and not test_mode and not robot_candidate_id):
+        # Compression is trading-only: never publish an orphan card without
+        # the durable candidate that the owner would be shown.
+        print(f"[COMPRESSION HANDOFF FAILED] {symbol} {timeframe}m")
+        return False
+
+    # Persist the existing Robot handoff before synchronous Telegram I/O.
+    # The missing-chart guard above still prevents orphan cards/handoffs.
+    all_delivered = send_message_to_recipients(
+        message
+    )
 
     source_token, archived_image = archive_source_chart(
         symbol=symbol, timeframe=timeframe, pattern=result.get("pattern", ""),
@@ -615,6 +629,7 @@ def send_signal(
                         else None
                     ),
                     signal_id=(f"source-original:{source_token}" if is_owner and source_token else None),
+                    autopilot_available=not robot_candidate_failed,
                 )
             )
 

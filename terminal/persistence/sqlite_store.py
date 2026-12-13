@@ -927,6 +927,36 @@ def _robot_candidate_view_from_row(row: dict) -> RobotCandidatePortfolioView:
     )
 
 
+def _robot_candidate_view_from_packed(
+    row: list, account: TradingAccountId,
+) -> RobotCandidatePortfolioView:
+    """Decode the single packed portfolio result without reparsing every JSON cell."""
+    try:
+        state = row[5]
+        snapshot_payload = row[9]
+        # Only objects are embedded by SQL. Other JSON remains text so
+        # JSON null cannot masquerade as an intentionally omitted snapshot.
+        if isinstance(state, str):
+            state = json.loads(state) if state else None
+        snapshot = (json.loads(snapshot_payload) if isinstance(snapshot_payload, str)
+                    else snapshot_payload if snapshot_payload is not None else {})
+    except (IndexError, TypeError, json.JSONDecodeError) as exc:
+        raise SchemaError("persisted Robot candidate projection is corrupt") from exc
+    if not isinstance(snapshot, dict) or (state is not None and not isinstance(state, dict)):
+        raise SchemaError("persisted Robot candidate JSON must contain objects")
+    if snapshot_payload is not None and hashlib.sha256(
+            _canonical_json(snapshot).encode("utf-8")).hexdigest() != row[4]:
+        raise SchemaError("persisted Robot candidate snapshot hash mismatch")
+    return RobotCandidatePortfolioView(
+        candidate_id=row[0], trading_account_id=account,
+        symbol=Symbol(row[2]), status=row[3], signal_snapshot=snapshot,
+        snapshot_sha256=row[4], robot_state=state,
+        state_revision=int(row[6]),
+        approved_at_ms=(int(row[7]) if row[7] is not None else None),
+        updated_at_ms=int(row[8]),
+    )
+
+
 def _robot_candidate_from_row(row: sqlite3.Row) -> RobotCandidateRecord:
     try:
         snapshot = json.loads(row["signal_snapshot_json"])
@@ -1192,6 +1222,7 @@ class SQLiteStore:
             cls._initialize_or_validate_schema(connection)
             cls._ensure_robot_candidate_read_indexes(connection)
             cls._ensure_auto_decision_read_indexes(connection)
+            cls._ensure_paper_ledger_read_indexes(connection)
             cls._ensure_robot_entry_orders(connection)
             return cls(
                 connection, database_path, busy_timeout_ms,
@@ -1213,7 +1244,19 @@ class SQLiteStore:
     # Stable stays on schema 24: the indexes are created idempotently on open,
     # with no version bump (older builds ignore them), and a main that later
     # migrates to v25 finds them already present.
+    # Include malformed non-plan snapshots in the partial index without
+    # parsing them during index creation or writes. The actual portfolio read
+    # still extracts the lineage and fails on malformed JSON as before.
+    _PORTFOLIO_LINEAGE_EXPRESSION = "json_extract(signal_snapshot_json, '$.source_box_candidate_id')"
+    _PORTFOLIO_LINEAGE_INDEX_PREDICATE = (
+        "status <> 'BOX_PLAN_ONLY' AND CASE WHEN json_valid(signal_snapshot_json) THEN "
+        + _PORTFOLIO_LINEAGE_EXPRESSION + " IS NOT NULL ELSE 1 END"
+    )
+
     _ROBOT_CANDIDATE_READ_INDEXES = (
+        ("robot_candidates_portfolio_linked",
+         "robot_candidates(trading_account_id, candidate_id) WHERE "
+         + _PORTFOLIO_LINEAGE_INDEX_PREDICATE),
         ("robot_candidates_account_symbol", "robot_candidates(trading_account_id, symbol)"),
         ("robot_candidates_account_status", "robot_candidates(trading_account_id, status)"),
         # Hot protection path: skip terminal signal history and an ORDER BY sort.
@@ -1223,11 +1266,15 @@ class SQLiteStore:
         # Partial index prevents each protected-book event from parsing all
         # historical candidates on a symbol. Only anomalous recovery markers
         # enter this tiny index; exact candidate evidence stays in the main row.
-        ("robot_candidates_emergency_quarantine",
+        # Extend the exact predicate without dropping existing indexes.
+        # Existing stores acquire the new index on their normal open.
+        ("robot_candidates_emergency_quarantine_v3",
          "robot_candidates(trading_account_id, symbol) "
          "WHERE robot_state_json IS NOT NULL AND ("
          "json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL "
-         "OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL)"),
+         "OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL "
+         "OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL "
+         "OR json_type(robot_state_json, '$.execution.wedge_catapult_intent') IS NOT NULL)"),
     )
 
     @staticmethod
@@ -1292,6 +1339,42 @@ class SQLiteStore:
         ]
         if not missing:
             return  # steady state: no write transaction on open
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for name, target in missing:
+                connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+    # Admission repeatedly proves pristine targeting against the durable ledgers.
+    # Restrict the existing exact reads by account/symbol or order identity; do
+    # not skip terminal rows or change the execution/ownership proof.
+    _PAPER_LEDGER_READ_INDEXES = (
+        ("paper_limit_orders_account_symbol", "paper_limit_orders(trading_account_id, symbol)"),
+        ("trading_commands_account_symbol", "trading_commands(trading_account_id, symbol)"),
+        ("executions_account_symbol_time",
+         "executions(trading_account_id, symbol, exchange_timestamp_ms)"),
+        ("executions_account_order_proof",
+         "executions(trading_account_id, order_id, symbol, quantity, exchange_timestamp_ms)"),
+    )
+
+    @staticmethod
+    def _ensure_paper_ledger_read_indexes(connection: sqlite3.Connection) -> None:
+        present = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name IN ('paper_limit_orders', 'trading_commands', 'executions')"
+            )
+        }
+        missing = [
+            (name, target)
+            for name, target in SQLiteStore._PAPER_LEDGER_READ_INDEXES
+            if name not in present
+        ]
+        if not missing:
+            return
         connection.execute("BEGIN IMMEDIATE")
         try:
             for name, target in missing:
@@ -5509,8 +5592,18 @@ class SQLiteStore:
         successor = self._box_latched_stop_shadow_owner(source_candidate_id)
         return bool(successor and successor["order_id"] == order_id.value)
 
-    def _prove_box_owned_position(self, candidate_id: str, *, terminal_exit_at_ms=None):
+    def _prove_box_owned_position(
+        self, candidate_id: str, *, terminal_exit_at_ms=None,
+        _terminal_ownership: tuple[BoxOrderOwnershipRecord, ...] | None = None,
+    ):
         from terminal.paper.box_ownership import BoxOwnershipError, prove_box_exposure
+
+        # The private terminal emergency proof has already read these exact
+        # ownership rows (including the proven STOP successor) in this same
+        # transaction. No other caller supplies rows; no cross-read cache.
+        if _terminal_ownership is not None and (
+                terminal_exit_at_ms is None or not self._connection.in_transaction):
+            raise PersistenceError("terminal Box ownership requires the same snapshot")
 
         candidate = self._box_ownership_candidate(candidate_id)
         baseline = self._connection.execute(
@@ -5519,12 +5612,19 @@ class SQLiteStore:
         if (baseline is None or baseline["symbol"] != candidate.symbol.value
                 or baseline["trading_account_id"] != candidate.trading_account_id.value):
             raise BoxOwnershipError("Box ownership baseline is missing or conflicts with plan")
-        ownership = list(self._connection.execute(
-            "SELECT * FROM box_order_ownership WHERE candidate_id=?", (candidate_id,),
-        ).fetchall())
-        successor = self._box_latched_stop_shadow_owner(candidate_id)
-        if successor is not None:
-            ownership.append(successor)
+        if _terminal_ownership is None:
+            ownership = list(self._connection.execute(
+                "SELECT * FROM box_order_ownership WHERE candidate_id=?", (candidate_id,),
+            ).fetchall())
+            successor = self._box_latched_stop_shadow_owner(candidate_id)
+            if successor is not None:
+                ownership.append(successor)
+        else:
+            ownership = [
+                {"order_id": item.order_id.value, "candidate_id": item.candidate_id,
+                 "role": item.role, "slot": item.slot}
+                for item in _terminal_ownership
+            ]
         for owner in ownership:
             if any(fill.symbol != candidate.symbol or fill.dedup_key.category is not Category.LINEAR
                    for fill in self.load_executions_for_order(
@@ -5877,6 +5977,19 @@ class SQLiteStore:
         stamp_ok = (type(stamp) is int and reserved_at_ms <= stamp <= candidate.updated_at_ms)
         two_fields = {"stopped_without_entry_at_ms", "stopped_without_entry_reason"}
 
+        # Admission catch-up marks a replay-discovered retest before any
+        # submission. Frozen recovery preserves that marker when retiring
+        # a proven never-traded Wedge. All symbol-ledger vetoes still apply.
+        if (pattern in ("Falling Wedge", "Rising Wedge")
+                and phase == "RETEST_DETECTED" and stamp_ok
+                and keys == two_fields | {"entry_mode"}
+                and execution["entry_mode"] == "LATE_ADMISSION_MARKET"
+                and reason in (
+                    "ROBOT_STOPPED before Wedge entry (no order, fill or exposure)",
+                    "FROZEN_RECONCILING before Wedge entry (no order, fill or exposure)",
+                )):
+            return True
+
         # The old L-shape retest monitor also handled standalone MIRROR.
         # This does not enable that strategy; it only reads terminal history.
         if (pattern in ("L-shape", "MIRROR") and phase == "RETEST_DETECTED"
@@ -5935,6 +6048,37 @@ class SQLiteStore:
             # and terminal CAS timestamp after proving never-started flat.
             never_started = (keys == {"stopped_without_entry_reason"}
                              and reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT")
+            # Historical reconciliation preserved the monitor's diagnostic-only
+            # execution fields when it retired a never-started Box. Recognize
+            # the exact observed failure receipt, not arbitrary intent fields.
+            # The caller still proves the entire symbol journal and ownership.
+            if (reason == "RECONCILED_NEVER_STARTED_BOX_NO_BASELINE_FLAT"
+                    and keys == {"stopped_without_entry_reason", "mirror",
+                                 "attempt_count", "last_attempt_at_ms",
+                                 "last_execution_error", "paper_candidate_error"}):
+                mirror = execution["mirror"]
+                failure = execution["paper_candidate_error"]
+                last_attempt = execution["last_attempt_at_ms"]
+                attempts = execution["attempt_count"]
+                error = "Box ownership requires reconciled FLAT position and journal"
+                never_started = (
+                    isinstance(mirror, dict)
+                    and set(mirror) == {"strategy_id", "decision", "reason", "decided_at_ms"}
+                    and mirror["strategy_id"] == "MIRROR_RETEST"
+                    and mirror["decision"] == "NOT_ATTACHED"
+                    and mirror["reason"] == "no_active_campaign"
+                    and type(mirror["decided_at_ms"]) is int
+                    and type(last_attempt) is int
+                    and reserved_at_ms <= mirror["decided_at_ms"] <= last_attempt
+                        <= candidate.updated_at_ms
+                    and execution["last_execution_error"] == error
+                    and isinstance(failure, dict)
+                    and set(failure) == {"fingerprint", "consecutive"}
+                    and failure["fingerprint"] == "PersistenceError:" + error
+                    and type(attempts) is int
+                    and type(failure["consecutive"]) is int
+                    and 0 < failure["consecutive"] <= attempts
+                )
             if native_stop or never_started:
                 source_id = candidate.signal_snapshot.get("source_box_candidate_id")
                 if not isinstance(source_id, str) or state.get("source_box_candidate_id") != source_id:
@@ -6447,44 +6591,198 @@ class SQLiteStore:
 
         P0 RUN #3: the collector reads identity, status, Robot state and lineage, and
         compares full snapshots only across a handoff. So only handoff participants
-        carry (and hash-verify) their snapshot; all rows arrive as one aggregated row.
+        carry (and hash-verify) their snapshot; rows arrive as one packed result.
         Status ranges keep the reads on the (account, status) index.
         """
         self._assert_owner()
         account = trading_account_id.value
-        text = self._connection.execute(
-            """WITH named_sources(candidate_id) AS (
-                   SELECT json_extract(signal_snapshot_json, '$.source_box_candidate_id')
-                   FROM robot_candidates
-                   WHERE trading_account_id=? AND (status < ? OR status > ?)),
+        # Only linked children (and malformed non-plan snapshots) need JSON
+        # extraction to find lineage. A partial read index identifies those
+        # rows without scanning/parsing every historical non-plan snapshot.
+        # The real JSON value is still read from the same authoritative row.
+        materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
+        columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "robot_state_json, state_revision, approved_at_ms, updated_at_ms"
+        )
+        lineage = self._PORTFOLIO_LINEAGE_EXPRESSION
+        if plan_only_status == "BOX_PLAN_ONLY":
+            linked_where = self._PORTFOLIO_LINEAGE_INDEX_PREDICATE
+            linked_params = (account,)
+        else:
+            linked_where = "(status < ? OR status > ?)"
+            linked_params = (account, plan_only_status, plan_only_status)
+        # Keep the single packed result to avoid per-row GIL handoffs. A current
+        # store has the exact partial lineage index; explicitly select it because
+        # SQLite otherwise prefers the much larger account/status index on real
+        # long-lived stores. A query-only reader of an older store still falls
+        # back to the same scan and result without attempting a schema write.
+        linked_index = "robot_candidates_portfolio_linked"
+        linked_source = "robot_candidates"
+        if plan_only_status == "BOX_PLAN_ONLY" and self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (linked_index,),
+        ).fetchone() is not None:
+            linked_source += f" INDEXED BY {linked_index}"
+        # Embed valid state/snapshot JSON in the one outer array. Python then
+        # parses the normal object projection once. Non-object or invalid
+        # JSON remains text for the legacy decoder/validation semantics;
+        # in particular SQL NULL and persisted JSON null must stay distinct.
+        packed_columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "CASE WHEN robot_state_json IS NULL THEN NULL "
+            "WHEN json_valid(robot_state_json) THEN CASE "
+            "WHEN json_type(robot_state_json)='object' THEN json(robot_state_json) "
+            "ELSE robot_state_json END ELSE robot_state_json END, "
+            "state_revision, approved_at_ms, updated_at_ms, "
+            "CASE WHEN snapshot IS NULL THEN NULL WHEN json_valid(snapshot) "
+            "THEN CASE WHEN json_type(snapshot)='object' THEN json(snapshot) "
+            "ELSE snapshot END ELSE snapshot END"
+        )
+        # The raw IS NOT NULL predicate preserves json_extract semantics even
+        # for JSON accepted by json_extract but not by strict json_valid.
+        packed = self._connection.execute(
+            f"""WITH linked AS {materialized}(
+                   SELECT candidate_id, {lineage} AS source_id
+                   FROM {linked_source} WHERE trading_account_id=?
+                     AND {linked_where} AND {lineage} IS NOT NULL),
+               named_sources(candidate_id) AS {materialized}(
+                   SELECT DISTINCT source_id FROM linked),
                reachable AS (
-                   SELECT * FROM robot_candidates
-                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+                   SELECT {columns}, CASE
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END AS snapshot
+                   FROM robot_candidates WHERE trading_account_id=? AND status < ?
                    UNION ALL
-                   SELECT * FROM robot_candidates
+                   SELECT {columns}, CASE
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates WHERE trading_account_id=? AND status > ?
+                   UNION ALL
+                   SELECT {columns}, CASE
+                       WHEN {lineage} IS NOT NULL
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates
                    WHERE trading_account_id=? AND status=? AND candidate_id IN (
                        SELECT candidate_id FROM named_sources
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
-               SELECT json_group_array(json_object(
-                   'candidate_id', candidate_id, 'trading_account_id', trading_account_id,
-                   'symbol', symbol, 'status', status, 'snapshot_sha256', snapshot_sha256,
-                   'robot_state_json', robot_state_json, 'state_revision', state_revision,
-                   'approved_at_ms', approved_at_ms, 'updated_at_ms', updated_at_ms,
-                   'snapshot', CASE
-                       WHEN json_extract(signal_snapshot_json, '$.source_box_candidate_id') IS NOT NULL
-                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
-                       THEN signal_snapshot_json END))
-               FROM reachable""",
-            (account, plan_only_status, plan_only_status,
-             account, plan_only_status, plan_only_status,
+               SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
+            (*linked_params, account, plan_only_status, account, plan_only_status,
              account, plan_only_status, account, account),
         ).fetchone()[0]
-        rows = json.loads(text)
+        rows = json.loads(packed)
         # Same order as ORDER BY approved_at_ms, candidate_id (NULLs first, BINARY ids).
-        rows.sort(key=lambda row: (row["approved_at_ms"] is not None, row["approved_at_ms"] or 0,
-                                   row["candidate_id"]))
-        return tuple(_robot_candidate_view_from_row(row) for row in rows)
+        rows.sort(key=lambda row: (row[7] is not None, row[7] or 0, row[0]))
+        return tuple(_robot_candidate_view_from_packed(row, trading_account_id) for row in rows)
+
+    def load_native_monitor_portfolio_candidates(
+        self, trading_account_id: TradingAccountId, *,
+        approved_candidates: Iterable[RobotCandidateRecord], plan_only_status: str,
+    ) -> tuple[RobotCandidateRecord | RobotCandidatePortfolioView, ...]:
+        """Exact candidate closure for the native monitor's empty-audit snapshot.
+
+        ``approved_candidates`` must be the complete full-record APPROVED cohort
+        read by the caller inside the same ``read_snapshot``. Reuse those rows;
+        read only the remaining candidates which can affect portfolio facts when
+        ``auto_decisions=()``: OPEN candidates, durable Robot state/ownership,
+        Box lineage, Box order owners and open Robot trades. Retain every named
+        source even if its status is invalid for a Box handoff, and keep the
+        original read set for referenced Box plans (including closed trades).
+        The lineage CTE still evaluates non-plan lineage and every non-null
+        historical state is retained so ambiguous ownership cannot disappear.
+        """
+        self._assert_owner()
+        approved = tuple(approved_candidates)
+        approved_by_id = {candidate.candidate_id: candidate for candidate in approved}
+        if (len(approved_by_id) != len(approved)
+                or any(candidate.trading_account_id != trading_account_id
+                       or candidate.status != "APPROVED" for candidate in approved)):
+            raise ValueError("invalid same-snapshot APPROVED candidate cohort")
+        if plan_only_status != "BOX_PLAN_ONLY":
+            raise ValueError("native monitor candidate closure requires BOX_PLAN_ONLY")
+
+        account = trading_account_id.value
+        materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
+        columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "robot_state_json, state_revision, approved_at_ms, updated_at_ms"
+        )
+        lineage = self._PORTFOLIO_LINEAGE_EXPRESSION
+        linked_index = "robot_candidates_portfolio_linked"
+        linked_source = "robot_candidates"
+        if self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (linked_index,),
+        ).fetchone() is not None:
+            linked_source += f" INDEXED BY {linked_index}"
+        packed_columns = (
+            "candidate_id, trading_account_id, symbol, status, snapshot_sha256, "
+            "CASE WHEN robot_state_json IS NULL THEN NULL "
+            "WHEN json_valid(robot_state_json) THEN CASE "
+            "WHEN json_type(robot_state_json)='object' THEN json(robot_state_json) "
+            "ELSE robot_state_json END ELSE robot_state_json END, "
+            "state_revision, approved_at_ms, updated_at_ms, "
+            "CASE WHEN snapshot IS NULL THEN NULL WHEN json_valid(snapshot) "
+            "THEN CASE WHEN json_type(snapshot)='object' THEN json(snapshot) "
+            "ELSE snapshot END ELSE snapshot END"
+        )
+        packed = self._connection.execute(
+            f"""WITH linked AS {materialized}(
+                   SELECT candidate_id, {lineage} AS source_id
+                   FROM {linked_source} WHERE trading_account_id=?
+                     AND {self._PORTFOLIO_LINEAGE_INDEX_PREDICATE}
+                     AND {lineage} IS NOT NULL),
+               named_sources(candidate_id) AS {materialized}(
+                   SELECT DISTINCT source_id FROM linked),
+               roots(candidate_id) AS {materialized}(
+                   SELECT candidate_id FROM linked
+                   UNION SELECT candidate_id FROM box_order_ownership
+                         WHERE trading_account_id=?
+                   UNION SELECT candidate_id FROM robot_trades
+                         WHERE trading_account_id=? AND exit_time_ms IS NULL),
+               reachable AS (
+                   SELECT {columns}, CASE
+                       WHEN candidate_id IN (SELECT candidate_id FROM linked)
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END AS snapshot
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND (status < ? OR status > ?)
+                     AND status!='APPROVED'
+                     AND (status='OPEN' OR robot_state_json IS NOT NULL
+                          OR candidate_id IN (SELECT candidate_id FROM roots)
+                          OR candidate_id IN (SELECT candidate_id FROM named_sources))
+                   UNION ALL
+                   SELECT {columns}, CASE
+                       WHEN {lineage} IS NOT NULL
+                         OR candidate_id IN (SELECT candidate_id FROM named_sources)
+                       THEN signal_snapshot_json END
+                   FROM robot_candidates
+                   WHERE trading_account_id=? AND status=?
+                     AND candidate_id IN (
+                       SELECT candidate_id FROM named_sources
+                       UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
+                       UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
+               SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
+            (account, account, account, account, plan_only_status, plan_only_status,
+             account, plan_only_status, account, account),
+        ).fetchone()[0]
+        rows = json.loads(packed)
+        result: list[RobotCandidateRecord | RobotCandidatePortfolioView] = [
+            _robot_candidate_view_from_packed(row, trading_account_id) for row in rows
+        ]
+        if any(candidate.candidate_id in approved_by_id for candidate in result):
+            raise PersistenceError("native monitor candidate closure duplicated APPROVED rows")
+        result.extend(approved)
+        result.sort(key=lambda candidate: (
+            candidate.approved_at_ms is not None,
+            candidate.approved_at_ms or 0,
+            candidate.candidate_id,
+        ))
+        return tuple(result)
 
     def load_robot_candidates(self, trading_account_id: TradingAccountId) -> tuple[RobotCandidateRecord, ...]:
         self._assert_owner()
@@ -6583,8 +6881,8 @@ class SQLiteStore:
         """Prove the durable scope of an unresolved post-fill emergency close.
 
         A legacy pending marker, an emergency dispatch intent (including Box
-        EXIT-0), or an unresolved canonical STOP/TAKE protection obligation
-        fences the symbol.
+        EXIT-0), an unresolved Wedge catapult, or a canonical unresolved
+        STOP/TAKE protection obligation fences the symbol.
         Terminal history is included: changing candidate status alone cannot
         erase an ambiguous close. A successful persisted close or an obligation
         reaching RESOLVED releases its own derived marker. Missing or foreign
@@ -6599,6 +6897,7 @@ class SQLiteStore:
                     json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.wedge_catapult_intent') IS NOT NULL
                  )
                ORDER BY candidate_id""",
             (trading_account_id.value, symbol.value),
@@ -6644,6 +6943,14 @@ class SQLiteStore:
                     trading_account_id, symbol, str(row["candidate_id"]), box_intent,
                 ):
                     blocked.append(str(row["candidate_id"]))
+            if "wedge_catapult_intent" in execution and not (
+                row["status"] == "CLOSED"
+                and self._closed_catapult_intent_terminal_proven(
+                    trading_account_id, symbol, str(row["candidate_id"]),
+                    execution["wedge_catapult_intent"],
+                )
+            ):
+                blocked.append(str(row["candidate_id"]))
         # An authoritative STOP/TAKE close has its own persisted obligation.
         # Until RESOLVED it must also fence this exact symbol, including when
         # the Robot candidate status was already changed by another callback.
@@ -6669,6 +6976,23 @@ class SQLiteStore:
                 )
             blocked.append(str(row["candidate_id"]))
         return tuple(sorted(set(blocked)))
+
+    def _closed_catapult_intent_terminal_proven(
+        self, account: TradingAccountId, symbol: Symbol,
+        candidate_id: str, intent: object,
+    ) -> bool:
+        from terminal.application.robot_manual_close_proof import (
+            historical_catapult_fence_released,
+        )
+
+        if not self._connection.in_transaction:
+            with self.read_snapshot():
+                return self._closed_catapult_intent_terminal_proven(
+                    account, symbol, candidate_id, intent)
+        candidate = self.get_robot_candidate(candidate_id)
+        return (candidate is not None and candidate.trading_account_id == account
+                and candidate.symbol == symbol
+                and historical_catapult_fence_released(self, candidate, intent))
 
     def _closed_emergency_intent_terminal_proven(
         self, account: TradingAccountId, symbol: Symbol,
@@ -6872,7 +7196,9 @@ class SQLiteStore:
         ):
             return False
         exit_at = fills[0].exchange_timestamp_ms
-        proof = self._prove_box_owned_position(source_id, terminal_exit_at_ms=exit_at)
+        proof = self._prove_box_owned_position(
+            source_id, terminal_exit_at_ms=exit_at, _terminal_ownership=ownership,
+        )
         if not (
             proof.entry_quantity > 0 and proof.exit_quantity == proof.entry_quantity
             and proof.remaining_quantity == 0 and proof.last_execution_at_ms == exit_at
@@ -6932,7 +7258,7 @@ class SQLiteStore:
     def robot_account_quarantines(
         self, trading_account_id: TradingAccountId,
     ) -> dict[str, tuple[str, ...]]:
-        """Report durable emergency and unresolved protection symbol fences.
+        """Report durable emergency, catapult and unresolved protection symbol fences.
 
         Keep the listing aligned with the exact admission/fill predicate.
         This reports local scope, not a certificate of independent account risk.
@@ -6945,6 +7271,7 @@ class SQLiteStore:
                     json_type(robot_state_json, '$.execution.emergency_close_pending') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.emergency_close_intent') IS NOT NULL
                     OR json_type(robot_state_json, '$.execution.box_emergency_close_intent') IS NOT NULL
+                    OR json_type(robot_state_json, '$.execution.wedge_catapult_intent') IS NOT NULL
                  )
                UNION
                SELECT symbol FROM paper_protection_obligations

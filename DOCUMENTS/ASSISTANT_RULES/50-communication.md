@@ -22,6 +22,16 @@ infer consent from a generic reply, silence, CI status or another operation's
 approval. Existing trading, financial, destructive-action, PAPER/LIVE and
 owner-acceptance restrictions remain binding; this rule supplies no new authority.
 
+For a necessary delegated agent prompt (including Codex or Claude Code), first apply the owner-time priority in
+`00-core.md`, Result-first and `80-development.md` §7.0: complete authorized work directly whenever reasonably possible;
+never delegate merely to transfer work to the owner. If delegation is genuinely required, provide the entire bounded prompt
+alone in the copy-ready code block required by §2.2, and an available functional copy control that copies exactly that prompt
+(without explanation or manual selection). The code block's own functional copy control satisfies this requirement; if it is
+not available, offer a separate functional copy button when supported. A copy control does not send the prompt, execute work,
+or grant permission; any independent approval uses the affirmative/decline pair above. If functional copying is unavailable,
+retain the exact code block and state the limitation; never fabricate a control. Apply this through the existing §2.2.1 preflight,
+not a new workflow or gate.
+
 If functional buttons are unavailable, request the exact explicit authorization
 as text for a mandatory gate; for ordinary short choices a lettered list is
 sufficient. Do not fabricate controls or require manual copying when a functional

@@ -11,7 +11,7 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type DrawingCoordinates,
   DrawingOverlay,
@@ -37,6 +37,7 @@ import {
 } from "../chart/crosshairInteraction";
 import {
   DEFAULT_RIGHT_OFFSET_BARS,
+  liveRightOffset,
   replaceSeriesDataPreservingViewport,
 } from "../chart/followLatest";
 import {
@@ -47,7 +48,7 @@ import {
   translateLogicalRangeByPixels,
   translatePriceRangeByPixels,
 } from "../chart/gestureMath";
-import { chartPriceFormat } from "../chart/priceFormat";
+import { chartPriceFormat, historicalChartPriceFormat } from "../chart/priceFormat";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
 import { candleCloseStatus } from "../chart/candleCloseStatus";
 import { createFrameBatcher } from "../chart/frameBatcher";
@@ -150,6 +151,9 @@ export function ChartPanel({
   workspaceControls,
   positionFooter,
   readOnly = false,
+  protectionReadOnly = readOnly,
+  limitReadOnly = readOnly,
+  limitEditAuthorityKey,
   robotTradeMarkers = [],
   mainTradeMarkers = [],
   editorTradeMarkers = [],
@@ -214,6 +218,11 @@ export function ChartPanel({
   positionFooter?: ReactNode;
   /** Robot observation: no active order or protection interactions. */
   readOnly?: boolean;
+  /** Display verified protection without enabling edits or changing the chart mode. */
+  protectionReadOnly?: boolean;
+  /** Observe confirmed limits without permitting chart order interactions. */
+  limitReadOnly?: boolean;
+  limitEditAuthorityKey?: string | null;
   /** Confirmed Telegram card TradeMarkers. Never projected for manual/Editor. */
   robotTradeMarkers?: readonly RobotTradeMarker[];
   /** Account-scoped MAIN factual executions; display does not grant trading rights. */
@@ -284,6 +293,10 @@ export function ChartPanel({
   const candles = useMemo(() => newSignalMode && preceding
     ? [...preceding.candles, ...baseCandles] : baseCandles,
     [newSignalMode, preceding, baseCandles]);
+  const historicalPriceCandles = tickSize === null && (editorMode || readOnly) ? candles : null;
+  const displayPriceFormat = useMemo(() => tickSize !== null ? chartPriceFormat(tickSize)
+    : historicalPriceCandles ? historicalChartPriceFormat(historicalPriceCandles) : null,
+    [tickSize, historicalPriceCandles]);
   const [precedingStatus, setPrecedingStatus] = useState("");
   const expandedDraftKey = editorMode && signalIdentity && snapshotRevision && barsSha256
     ? JSON.stringify(["bybitscanner:expanded-owner-draft:v1", symbol, timeframe, signalIdentity,
@@ -706,7 +719,7 @@ export function ChartPanel({
         visible: true,
         borderColor: "#303b47",
         timeVisible: true,
-        rightOffset: DEFAULT_RIGHT_OFFSET_BARS,
+        rightOffset: !editorMode && !readOnly ? 0 : DEFAULT_RIGHT_OFFSET_BARS,
         fixRightEdge: false,
       },
       handleScroll: {
@@ -738,9 +751,25 @@ export function ChartPanel({
     const listener = () => {
       setRenderTick((v) => v + 1);
     };
-    chart.timeScale().subscribeVisibleLogicalRangeChange(listener);
+    const timeScale = chart.timeScale();
+    const manualLiveChart = !editorMode && !readOnly;
+    let resizeFrame: number | null = null;
+    const onSizeChange = () => {
+      if (!followLatestRef.current) return;
+      if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = null;
+        if (followLatestRef.current && timeScale.getVisibleLogicalRange()) {
+          timeScale.scrollToPosition(liveRightOffset(timeScale.width(), timeScale.options().barSpacing), false);
+        }
+      });
+    };
+    timeScale.subscribeVisibleLogicalRangeChange(listener);
+    if (manualLiveChart) timeScale.subscribeSizeChange(onSizeChange);
     return () => {
-      chart.timeScale().unsubscribeVisibleLogicalRangeChange(listener);
+      if (manualLiveChart) timeScale.unsubscribeSizeChange(onSizeChange);
+      if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+      timeScale.unsubscribeVisibleLogicalRangeChange(listener);
       chart.remove();
       panBatcherRef.current?.cancel();
       panBatcherRef.current = null;
@@ -765,6 +794,9 @@ export function ChartPanel({
       followLatestRef.current,
       series,
       timeScale,
+      !editorMode && !readOnly && followLatestRef.current
+        ? liveRightOffset(timeScale.width(), timeScale.options().barSpacing)
+        : DEFAULT_RIGHT_OFFSET_BARS,
     );
     const previousCount = previousEditorBars.current;
     previousEditorBars.current = candles.length;
@@ -788,11 +820,10 @@ export function ChartPanel({
       timeScale.setVisibleLogicalRange({ from: to - span, to });
     }
     setRenderTick((v) => v + 1);
-  }, [candles, editorMode, signalIdentity, referenceDrawings, precedingCount]);
+  }, [candles, editorMode, readOnly, signalIdentity, referenceDrawings, precedingCount]);
   useEffect(() => {
-    const priceFormat = tickSize === null ? null : chartPriceFormat(tickSize);
-    if (priceFormat) seriesRef.current?.applyOptions({ priceFormat });
-  }, [tickSize]);
+    if (displayPriceFormat) seriesRef.current?.applyOptions({ priceFormat: displayPriceFormat });
+  }, [displayPriceFormat]);
   useEffect(() => {
     const series = seriesRef.current;
     if (!series) return;
@@ -825,9 +856,8 @@ export function ChartPanel({
     averageEntryLineRef.current.applyOptions({ price });
   }, [averageEntryPrice, symbol]);
   const drawingPriceFormatter = useMemo(() => {
-    const format = tickSize === null ? null : chartPriceFormat(tickSize);
-    return format?.formatter ?? ((price: number) => price.toFixed(4));
-  }, [tickSize]);
+    return displayPriceFormat?.formatter ?? ((price: number) => price.toFixed(4));
+  }, [displayPriceFormat]);
   const coordinates = useMemo<DrawingCoordinates>(() => {
     void renderTick;
     return {
@@ -916,6 +946,7 @@ export function ChartPanel({
     const ratio = Math.max(0, Math.min(1, y / plotHeight));
     return range.to - ratio * (range.to - range.from);
   };
+  const limitsObserveOnly = readOnly || limitReadOnly;
   const activeLimitEdit = useActiveLimitEdit({
     priceAtClientY: (clientY) => {
       const host = hostRef.current;
@@ -926,21 +957,28 @@ export function ChartPanel({
     normalizePrice: (price, side) =>
       normalizeLimitDraftPrice(price, tickSize === null ? null : String(tickSize), side),
     amend: async (orderId, price) => {
-      if (!onActiveLimitAmend) throw new Error("active Limit amend unavailable");
+      if (limitsObserveOnly || !onActiveLimitAmend) throw new Error("active Limit amend unavailable");
       await onActiveLimitAmend(orderId, price);
     },
     cancelOrder: async (orderId) => {
-      if (!onActiveLimitCancel) throw new Error("active Limit cancel unavailable");
+      if (limitsObserveOnly || !onActiveLimitCancel) throw new Error("active Limit cancel unavailable");
       await onActiveLimitCancel(orderId);
     },
   });
+  // A prior account/symbol or writable session must not leave a selected order
+  // or batch confirmation behind when the same chart becomes read-only.
+  useLayoutEffect(() => {
+    activeLimitEdit.dismiss();
+    setConfirmAllPendingOpen(false);
+    setDismissAllPendingOpen(false);
+  }, [limitsObserveOnly, limitEditAuthorityKey]);
   const onPointerDown = (event: React.PointerEvent) => {
     if (targetsPendingLimitLine(event.target)) return;
 
     const p = relative(event);
     if (!p) return;
 
-    if (fastLimitActive && onFastLimitPriceSelect) {
+    if (!limitsObserveOnly && fastLimitActive && onFastLimitPriceSelect) {
       const price = fastLimitPriceAtY(p.y);
       if (price !== null && price !== undefined) {
         event.preventDefault();
@@ -1202,15 +1240,17 @@ export function ChartPanel({
       const timeScale = chartRef.current?.timeScale();
       if (!timeScale) return;
       applyFollowLatest(true);
-      timeScale.applyOptions({ rightOffset: DEFAULT_RIGHT_OFFSET_BARS });
-      timeScale.scrollToRealTime();
+      if (!editorMode && !readOnly) {
+        timeScale.scrollToPosition(liveRightOffset(timeScale.width(), timeScale.options().barSpacing), false);
+      } else {
+        timeScale.applyOptions({ rightOffset: DEFAULT_RIGHT_OFFSET_BARS });
+        timeScale.scrollToRealTime();
+      }
     };
-  const visiblePendingLimitDrafts =
-    pendingLimitDrafts ??
-    (pendingLimitDraft ? [pendingLimitDraft] : []);
-  const hasVisibleLimitCandidates =
-    visiblePendingLimitDrafts.length > 0 ||
-    activeLimitEdit.activeCandidate !== null;
+  const visiblePendingLimitDrafts = limitsObserveOnly ? [] :
+    (pendingLimitDrafts ?? (pendingLimitDraft ? [pendingLimitDraft] : []));
+  const hasVisibleLimitCandidates = !limitsObserveOnly && (
+    visiblePendingLimitDrafts.length > 0 || activeLimitEdit.activeCandidate !== null);
   const deleteSelected = useCallback(() => {
     if (selectedId) {
       commit(drawings.filter((d) => d.id !== selectedId));
@@ -1273,10 +1313,7 @@ export function ChartPanel({
                     setProposalPattern(pattern);
                     setProposalWedgeSubtype("");
                     setProposalStatus("");
-                    proposalHistoryRef.current = new DrawingHistory([]);
-                    historyRef.current = proposalHistoryRef.current;
-                    setDrawings([]);
-                    setTool("crosshair");
+                    // Classification changes must not destroy the owner’s drawing draft.
                   }}>
                   <option value="" disabled>Выберите паттерн</option>
                   <option value="Wedge">Клин</option>
@@ -1525,6 +1562,7 @@ export function ChartPanel({
           magnet={magnet}
           candles={candles}
           candleAligned={editorMode && signalIdentity !== null}
+          chronologicalOwnerFibonacci={editorMode && newSignalMode}
           priceScaleWidth={chartRef.current?.priceScale("right").width() || PRICE_SCALE_WIDTH_FALLBACK}
           coordinates={coordinates}
           priceFormatter={drawingPriceFormatter}
@@ -1536,7 +1574,8 @@ export function ChartPanel({
           }}
         />
         {(() => {
-          const displayedPrice = stopDraft?.price ?? authoritativeStopPrice;
+          const displayedDraft = protectionReadOnly ? null : stopDraft;
+          const displayedPrice = displayedDraft?.price ?? authoritativeStopPrice;
           if (displayedPrice === null) return null;
           const numericPrice = Number(displayedPrice);
           if (!Number.isFinite(numericPrice)) return null;
@@ -1548,8 +1587,8 @@ export function ChartPanel({
                 chartRef.current?.priceScale("right").width() ||
                 PRICE_SCALE_WIDTH_FALLBACK
               }
-              mode={stopDraft?.mode ?? "ACTIVE"}
-              submitting={stopDraft?.status === "submitting"}
+              mode={displayedDraft?.mode ?? "ACTIVE"}
+              submitting={displayedDraft?.status === "submitting"}
               onDragClientY={(clientY) => {
                 const host = hostRef.current;
                 const series = seriesRef.current;
@@ -1563,12 +1602,13 @@ export function ChartPanel({
               onCancel={onStopCancelDraft}
               onEdit={onStopEdit}
               onDelete={() => void onStopDelete?.()}
-              readOnly={readOnly}
+              readOnly={protectionReadOnly || readOnly}
             />
           );
         })()}
         {(() => {
-          const displayedPrice = takeDraft?.price ?? authoritativeTakePrice;
+          const displayedDraft = protectionReadOnly ? null : takeDraft;
+          const displayedPrice = displayedDraft?.price ?? authoritativeTakePrice;
           if (displayedPrice === null) return null;
           const numericPrice = Number(displayedPrice);
           if (!Number.isFinite(numericPrice)) return null;
@@ -1581,8 +1621,8 @@ export function ChartPanel({
                 chartRef.current?.priceScale("right").width() ||
                 PRICE_SCALE_WIDTH_FALLBACK
               }
-              mode={takeDraft?.mode ?? "ACTIVE"}
-              submitting={takeDraft?.status === "submitting"}
+              mode={displayedDraft?.mode ?? "ACTIVE"}
+              submitting={displayedDraft?.status === "submitting"}
               onDragClientY={(clientY) => {
                 const host = hostRef.current;
                 const series = seriesRef.current;
@@ -1596,13 +1636,13 @@ export function ChartPanel({
               onCancel={onTakeCancelDraft}
               onEdit={onTakeEdit}
               onDelete={() => void onTakeDelete?.()}
-              readOnly={readOnly}
+              readOnly={protectionReadOnly || readOnly}
             />
           );
         })()}
         {activeLimitOrders.map((order) => {
           const editState = activeLimitEdit.state;
-          const selected = editState.mode !== "ACTIVE" && editState.orderId === order.order_id;
+          const selected = !limitsObserveOnly && editState.mode !== "ACTIVE" && editState.orderId === order.order_id;
           const editing = selected && (
             editState.mode === "EDITING" ||
             editState.mode === "PENDING_CONFIRM" ||
@@ -1629,10 +1669,10 @@ export function ChartPanel({
               aria-label={`Active ${order.side} Limit at ${displayedPrice}`}
               data-active-limit-line
               data-active-limit-edit={order.order_id}
-              onPointerDown={readOnly ? undefined : (event) => activeLimitEdit.pointerDown(event, order)}
-              onPointerMove={readOnly ? undefined : activeLimitEdit.pointerMove}
-              onPointerUp={readOnly ? undefined : activeLimitEdit.pointerUp}
-              onPointerCancel={readOnly ? undefined : activeLimitEdit.pointerCancel}
+              onPointerDown={limitsObserveOnly ? undefined : (event) => activeLimitEdit.pointerDown(event, order)}
+              onPointerMove={limitsObserveOnly ? undefined : activeLimitEdit.pointerMove}
+              onPointerUp={limitsObserveOnly ? undefined : activeLimitEdit.pointerUp}
+              onPointerCancel={limitsObserveOnly ? undefined : activeLimitEdit.pointerCancel}
               style={{
                 top,
                 right:
@@ -1641,13 +1681,13 @@ export function ChartPanel({
               }}
             >
               <span>{displayedPrice}</span>
-              {!readOnly && editing && (activeLimitEdit.state.mode === "PENDING_CONFIRM" || activeLimitEdit.state.mode === "AMENDING" || activeLimitEdit.state.mode === "CANCELLING") ? (
+              {!limitsObserveOnly && editing && (activeLimitEdit.state.mode === "PENDING_CONFIRM" || activeLimitEdit.state.mode === "AMENDING" || activeLimitEdit.state.mode === "CANCELLING") ? (
                 <div className="active-limit-actions">
                   <TradingControlButton className="active-limit-confirm" aria-label={`Confirm amend ${order.order_id}`} onTap={() => void activeLimitEdit.confirm()} disabled={activeLimitEdit.state.mode !== "PENDING_CONFIRM"}>✓</TradingControlButton>
                   <TradingControlButton className="active-limit-dismiss" aria-label={`Cancel Limit ${order.order_id}`} onTap={() => void activeLimitEdit.cancel().catch(() => {})} disabled={activeLimitEdit.state.mode !== "PENDING_CONFIRM"}>×</TradingControlButton>
                 </div>
               ) : null}
-              {!readOnly && activeCancelVisible ? (
+              {!limitsObserveOnly && activeCancelVisible ? (
                 <div className="active-limit-actions">
                   <TradingControlButton className="active-limit-dismiss" aria-label={`Cancel Limit ${order.order_id}`} onTap={() => void activeLimitEdit.cancel().catch(() => {})} disabled={activeLimitEdit.state.mode !== "ACTIVE_CANCEL"}>×</TradingControlButton>
                 </div>
@@ -1724,7 +1764,7 @@ export function ChartPanel({
           </div>
         ) : null}
 
-        {confirmAllPendingOpen ? (
+        {!limitsObserveOnly && confirmAllPendingOpen ? (
           <div
             className="pending-limit-batch-confirmation submit-all"
             data-active-limit-global-actions
@@ -1772,7 +1812,7 @@ export function ChartPanel({
           </div>
         ) : null}
 
-        {dismissAllPendingOpen ? (
+        {!limitsObserveOnly && dismissAllPendingOpen ? (
           <div
             className="pending-limit-batch-confirmation dismiss-all"
             data-active-limit-global-actions

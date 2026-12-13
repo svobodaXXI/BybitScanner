@@ -8,7 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from robot_state_machine import PHASE_EXPIRED_AT_APEX, resume_without_replay
+from robot_state_machine import (
+    TRIANGLE_PATTERNS, triangle_pattern_directions,
+    PHASE_EXPIRED_AT_APEX, resume_without_replay,
+)
 import robot_l_shape
 
 ROBOT_STOPPED = "ROBOT_STOPPED"
@@ -117,9 +120,10 @@ def reconcile_restart(
             mode = "MIRROR_IMPULSE_LIMIT_V1" if mirror else "L_SHAPE_IMPULSE_LIMIT_V1" if l_shape else (
                 "WEDGE_IMPULSE_LIMIT_V1" if wedge else "TRIANGLE_IMPULSE_LIMIT_V1")
             if (pattern not in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-                    ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
+                    ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
                     or ((l_shape or mirror) and robot_l_shape.frozen_terms(snapshot).direction != state.get("direction"))
                     or state.get("pattern") != pattern
+                    or (pattern in TRIANGLE_PATTERNS and state.get("direction") not in triangle_pattern_directions(pattern))
                     or (wedge and state.get("direction") !=
                         {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[pattern])):
                 raise RobotRestartError("Boundary pending entry ownership is unproven")

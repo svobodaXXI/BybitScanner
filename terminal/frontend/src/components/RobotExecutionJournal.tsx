@@ -35,17 +35,20 @@ export function RobotExecutionJournal({ selectedTradeId, markers, revisions = []
   return (
     <section className="robot-execution-journal" aria-label="Журнал подтверждённых событий робота">
       <strong>События на графике <small>МСК · исполнения, заявки и наблюдения геометрии Robot</small></strong>
-      {!selectedTradeId ? <p>Выберите открытую позицию робота.</p>
-        : markers === null && !events.length ? <p>Данные исполнений недоступны.</p>
-          : events.length === 0 ? <p>Подтверждённых исполнений пока нет.</p>
-            : <ol>
-                {events.slice(-16).map(event => (
-                  <li key={event.key}>
-                    <time dateTime={new Date(event.at).toISOString()}>{moscowTime(event.at)}.{String(event.at%1000).padStart(3,"0")}</time>
-                    <span>{event.text}</span>
-                  </li>
-                ))}
-              </ol>}
+      {!selectedTradeId ? <p>Выберите открытую позицию робота.</p> : <>
+        {markers === null ? <p>Данные исполнений недоступны.</p>
+          : verified.length === 0 ? <p>Подтверждённых исполнений пока нет.</p> : null}
+        {markers !== null && verified.length < markers.length && <p>Часть данных исполнений не подтверждена.</p>}
+        {events.length > 16 && <p>Показаны последние 16 из {events.length} доступных событий.</p>}
+        {events.length > 0 && <ol>
+          {events.slice(-16).map(event => (
+            <li key={event.key}>
+              <time dateTime={new Date(event.at).toISOString()}>{moscowTime(event.at)}.{String(event.at%1000).padStart(3,"0")}</time>
+              <span>{event.text}</span>
+            </li>
+          ))}
+        </ol>}
+      </>}
     </section>
   );
 }

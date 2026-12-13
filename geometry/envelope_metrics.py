@@ -32,6 +32,8 @@ Rising Wedge hypothesis:
 
 import math
 
+import numpy as np
+
 from .candidate import DEFAULT_TOLERANCE_PERCENT
 from confirmation import calculate_atr
 
@@ -730,104 +732,141 @@ def evaluate_candle_containment(
     fully_below_lower_indices = []
     fully_above_upper_indices = []
 
-    for index in range(
-        start,
-        end + 1
-    ):
+    # Keep the original scalar evaluation for non-native or invalid inputs.
+    coeff = (upper_line.get("slope"), upper_line.get("intercept"),
+             lower_line.get("slope"), lower_line.get("intercept")) if (
+                 type(upper_line) is dict and type(lower_line) is dict) else ()
+    batched = False
+    if (len(coeff) == 4 and all((type(v) in (float, np.float64)
+                 or (type(v) is int and v.bit_length() <= 53))
+                and math.isfinite(v) for v in coeff)
+            and type(tolerance_percent) is float
+            and math.isfinite(tolerance_percent)
+            and all(type(v) is np.ndarray and v.dtype == np.dtype("float64")
+                    and v.ndim == 1 and len(v) > end
+                    for v in (high_values, low_values))):
+        h, l = high_values[start:end + 1], low_values[start:end + 1]
+        if np.isfinite(h).all() and np.isfinite(l).all():
+            ix = np.arange(start, end + 1, dtype=np.float64)
+            us, ui, ls, li = map(float, coeff)
+            with np.errstate(all="ignore"):
+                u = us * ix + ui
+                lower = ls * ix + li
+                if (np.isfinite(u).all() and np.isfinite(lower).all()
+                        and (u != 0).all() and (lower != 0).all()):
+                    upper_pct = (h - u) / np.abs(u) * 100.0
+                    lower_pct = (lower - l) / np.abs(lower) * 100.0
+                    below_pct = (lower - h) / np.abs(lower) * 100.0
+                    above_pct = (l - u) / np.abs(u) * 100.0
+                    evaluated_indices = list(range(start, end + 1))
+                    um, lm = upper_pct > tolerance_percent, lower_pct > tolerance_percent
+                    upper_outside_indices = (np.flatnonzero(um) + start).tolist()
+                    lower_outside_indices = (np.flatnonzero(lm) + start).tolist()
+                    upper_outside_values = upper_pct[um].tolist()
+                    lower_outside_values = lower_pct[lm].tolist()
+                    fully_below_lower_indices = (np.flatnonzero(below_pct > tolerance_percent) + start).tolist()
+                    fully_above_upper_indices = (np.flatnonzero(above_pct > tolerance_percent) + start).tolist()
+                    batched = True
 
-        try:
-            high = float(high_values[index])
-            low = float(low_values[index])
-        except Exception:
-            continue
-
-        upper_value = line_value(
-            upper_line,
-            index
-        )
-
-        lower_value = line_value(
-            lower_line,
-            index
-        )
-
-        if (
-            upper_value is None
-            or lower_value is None
+    if not batched:
+        for index in range(
+            start,
+            end + 1
         ):
-            continue
 
-        evaluated_indices.append(
-            index
-        )
+            try:
+                high = float(high_values[index])
+                low = float(low_values[index])
+            except Exception:
+                continue
 
-        upper_outside = outside_percent(
-            high,
-            upper_value,
-            "upper"
-        )
-
-        lower_outside = outside_percent(
-            low,
-            lower_value,
-            "lower"
-        )
-
-        if (
-            upper_outside is not None
-            and upper_outside
-            > tolerance_percent
-        ):
-            upper_outside_indices.append(
+            upper_value = line_value(
+                upper_line,
                 index
             )
 
-            upper_outside_values.append(
-                upper_outside
-            )
-
-        if (
-            lower_outside is not None
-            and lower_outside
-            > tolerance_percent
-        ):
-            lower_outside_indices.append(
+            lower_value = line_value(
+                lower_line,
                 index
             )
 
-            lower_outside_values.append(
-                lower_outside
-            )
+            if (
+                upper_value is None
+                or lower_value is None
+            ):
+                continue
 
-        high_below_lower = outside_percent(
-            high,
-            lower_value,
-            "lower"
-        )
-
-        if (
-            high_below_lower is not None
-            and high_below_lower
-            > tolerance_percent
-        ):
-            fully_below_lower_indices.append(
+            evaluated_indices.append(
                 index
             )
 
-        low_above_upper = outside_percent(
-            low,
-            upper_value,
-            "upper"
-        )
-
-        if (
-            low_above_upper is not None
-            and low_above_upper
-            > tolerance_percent
-        ):
-            fully_above_upper_indices.append(
-                index
+            upper_outside = outside_percent(
+                high,
+                upper_value,
+                "upper"
             )
+
+            lower_outside = outside_percent(
+                low,
+                lower_value,
+                "lower"
+            )
+
+            if (
+                upper_outside is not None
+                and upper_outside
+                > tolerance_percent
+            ):
+                upper_outside_indices.append(
+                    index
+                )
+
+                upper_outside_values.append(
+                    upper_outside
+                )
+
+            if (
+                lower_outside is not None
+                and lower_outside
+                > tolerance_percent
+            ):
+                lower_outside_indices.append(
+                    index
+                )
+
+                lower_outside_values.append(
+                    lower_outside
+                )
+
+            high_below_lower = outside_percent(
+                high,
+                lower_value,
+                "lower"
+            )
+
+            if (
+                high_below_lower is not None
+                and high_below_lower
+                > tolerance_percent
+            ):
+                fully_below_lower_indices.append(
+                    index
+                )
+
+            low_above_upper = outside_percent(
+                low,
+                upper_value,
+                "upper"
+            )
+
+            if (
+                low_above_upper is not None
+                and low_above_upper
+                > tolerance_percent
+            ):
+                fully_above_upper_indices.append(
+                    index
+                )
 
     evaluated_count = len(
         evaluated_indices
@@ -1084,6 +1123,40 @@ def evaluate_body_zone_breaches(
     lower_body_breach_early_indices = []
     lower_body_breach_late_indices = []
 
+    # Batch ordinary float64 arrays and native numeric rays.
+    # Preserve the original scalar path for all other inputs.
+    coeff = (upper_line.get("slope"), upper_line.get("intercept"),
+             lower_line.get("slope"), lower_line.get("intercept")) if (
+                 type(upper_line) is dict and type(lower_line) is dict) else ()
+    if (len(coeff) == 4 and all((type(v) in (float, np.float64)
+                 or (type(v) is int and v.bit_length() <= 53))
+                and math.isfinite(v) for v in coeff)
+            and type(atr_multiplier) is float
+            and abs(midpoint) <= 2**53
+            and all(type(v) is np.ndarray and v.dtype == np.dtype("float64")
+                    and v.ndim == 1 and len(v) > end
+                    for v in (open_values, close_values, atr_values))):
+        o, c = open_values[start:end + 1], close_values[start:end + 1]
+        if np.isfinite(o).all() and np.isfinite(c).all():
+            ix = np.arange(start, end + 1, dtype=np.float64)
+            us, ui, ls, li = map(float, coeff)
+            with np.errstate(all="ignore"):
+                u = us * ix + ui
+                l = ls * ix + li
+                tolerance = atr_multiplier * atr_values[start:end + 1]
+                upper = (np.maximum(o, c) - u) > tolerance
+                lower = (l - np.minimum(o, c)) > tolerance
+            upper_body_breach_indices = (np.flatnonzero(upper) + start).tolist()
+            lower_body_breach_early_indices = (np.flatnonzero(lower & (ix <= midpoint)) + start).tolist()
+            lower_body_breach_late_indices = (np.flatnonzero(lower & (ix > midpoint)) + start).tolist()
+            return {
+                "start_index": start, "end_index": end, "midpoint_index": midpoint,
+                "atr_multiplier": atr_multiplier, "strict_zone_ratio": strict_zone_ratio,
+                "upper_body_breach_indices": upper_body_breach_indices,
+                "lower_body_breach_early_indices": lower_body_breach_early_indices,
+                "lower_body_breach_late_indices": lower_body_breach_late_indices,
+            }
+
     for index in range(start, end + 1):
 
         try:
@@ -1157,17 +1230,22 @@ def evaluate_strict_wedge_wicks(line, candles, side, end_index, current_index):
         slope = float(line["slope"])
         intercept = float(line["intercept"])
         values = candles["high" if side == "upper" else "low"].to_numpy(copy=False)
+        if not math.isfinite(intercept):
+            return None
+        intercept_ulp = math.ulp(intercept)
         breaches = []
         for i in range(start, end_index + 1):
             actual = float(values[i])
-            projected = line_value(line, i)
-            product = slope * i
-            if not all(math.isfinite(v) for v in (actual, projected, product, intercept)):
+            # Same multiply/add as line_value; coefficients are already floats.
+            product = slope * float(i)
+            projected = product + intercept
+            if not (math.isfinite(actual) and math.isfinite(projected)
+                    and math.isfinite(product)):
                 return None
             if actual <= 0 or projected <= 0:
                 return None
-            # Account for the multiply/add and line-coefficient roundoff only.
-            epsilon = 4 * (math.ulp(product) + math.ulp(intercept)
+            # Preserve the exact operation order of the roundoff bound.
+            epsilon = 4 * (math.ulp(product) + intercept_ulp
                            + math.ulp(actual) + math.ulp(projected))
             delta = actual - projected if side == "upper" else projected - actual
             if delta > epsilon:

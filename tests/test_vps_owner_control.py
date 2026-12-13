@@ -486,7 +486,8 @@ class StartReceiptOwnerTests(unittest.TestCase):
         import sys
 
         readiness = Mock(return_value="READY: canonical full PAPER")
-        fake = SimpleNamespace(_paper_full_readiness=readiness)
+        fake = SimpleNamespace(_paper_full_readiness=readiness,
+                               _sealed_degraded_core=Mock(return_value=False))
         with (patch("tools.vps_release_identity.verify_release", return_value=SHA) as identity,
               patch.dict(sys.modules, {"tools.paper_maintenance": fake})):
             with redirect_stdout(StringIO()) as receipt:
@@ -499,6 +500,24 @@ class StartReceiptOwnerTests(unittest.TestCase):
             with redirect_stdout(StringIO()) as receipt:
                 assert control.verify_start(SHA) == 2
             assert "POSTCHECK=BLOCKED_PAPER_READINESS" in receipt.getvalue()
+            def core_only(**kwargs):
+                kwargs["component_report"].update(
+                    paper_core="READY", telegram="NOT_READY")
+                return "BLOCKED: Gitless_PAPER_Telegram_or_database_identity_unproven"
+
+            readiness.side_effect = core_only
+            with redirect_stdout(StringIO()) as receipt:
+                assert control.verify_start(SHA) == 2
+            assert "PAPER_CORE_READINESS=READY" in receipt.getvalue()
+            assert "TELEGRAM_READINESS=NOT_READY" in receipt.getvalue()
+            assert "POSTCHECK=BLOCKED_PAPER_READINESS" in receipt.getvalue()
+            assert "POSTCHECK=VERIFIED_PAPER_READY" not in receipt.getvalue()
+            fake._sealed_degraded_core.return_value = True
+            with redirect_stdout(StringIO()) as receipt:
+                assert control.verify_start(SHA) == 0
+            assert "POSTCHECK=VERIFIED_PAPER_CORE_ONLY" in receipt.getvalue()
+            assert "POSTCHECK=VERIFIED_PAPER_READY" not in receipt.getvalue()
+            readiness.side_effect = None
             readiness.reset_mock()
             identity.return_value = "c" * 40
             assert control.verify_start(SHA) == 2

@@ -208,6 +208,7 @@ class _FlowOnlyContext:
     # Private diagnostics only; never consulted by execution readiness.
     receipt_socket: object | None = field(default=None, repr=False)
     pending_acks: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    pending_ack_sent_ms: dict[str, int] = field(default_factory=dict)
     subscription_acks: dict[str, dict] = field(default_factory=dict)
 
     liquidation_lease: LiquidationLease | None = None
@@ -220,6 +221,7 @@ class _FlowOnlyContext:
             self.liquidation_subscription.invalidate("RECEIPTS_RESET")
         self.receipt_socket = None
         self.pending_acks.clear()
+        self.pending_ack_sent_ms.clear()
         self.subscription_acks.clear()
 
     @property
@@ -353,14 +355,20 @@ class MarketDataHub:
         *,
         connection_factory: Callable[..., object] = websocket.create_connection,
         reconnect_delay: float = 1.5,
+        flow_only_capacity: int = 1,
     ) -> None:
+        if type(flow_only_capacity) is not int or flow_only_capacity < 1:
+            raise ValueError("passive flow capacity must be a positive integer")
+        self._flow_only_capacity = flow_only_capacity
+        self._native_flow_wakeup: threading.Event | None = None
         self._instruments = instruments
         self._context_factory = context_factory
         self._connection_factory = connection_factory
         self._reconnect_delay = reconnect_delay
         self._contexts: dict[str, SymbolContext] = {}
-        # At most ONE opt-in, trade-only watch on the EXISTING WebSocket.
-        # It never enters list_contexts(), Workspace or protection coverage.
+        # Explicitly bounded passive watches on the EXISTING WebSocket.
+        # The default single research slot is unchanged. No passive watch
+        # enters list_contexts(), Workspace or protection coverage.
         self._flow_only: dict[str, _FlowOnlyContext] = {}
         # One explicit short Box handoff; never renewed or resubscribed.
         self._box_handoff: tuple[_FlowOnlyContext, int] | None = None
@@ -490,10 +498,15 @@ class MarketDataHub:
                 self._send_subscribe(ws, context)
         return context
 
+    @property
+    def flow_only_capacity(self) -> int:
+        """Bounded passive source slots; never capital or order capacity."""
+        return self._flow_only_capacity
+
     def subscribe_flow_only(
         self, symbol: str, *, capture_book: bool = False,
     ) -> _FlowOnlyContext | SymbolContext | None:
-        """Owner-approved flow observer only: one bounded passive symbol.
+        """Owner-approved flow observer only: bounded passive symbols.
 
         Never call the full context_factory: it starts several REST/kline
         workers and creates the protected book buffer.
@@ -523,7 +536,8 @@ class MarketDataHub:
                     passive.capture_book = True
                 return passive
             self._expire_box_handoff()
-            if self._stop.is_set() or self._flow_only or self._box_handoff is not None:
+            if (self._stop.is_set() or len(self._flow_only) >= self._flow_only_capacity
+                    or self._box_handoff is not None):
                 return None
             passive = _FlowOnlyContext(normalized, capture_book=capture_book)
             self._flow_only[normalized] = passive
@@ -535,6 +549,20 @@ class MarketDataHub:
                 if self._flow_only.get(normalized) is passive and self._ws is ws:
                     self._send_flow_only(ws, passive)
         return passive
+
+    def bind_native_flow_wakeup(self, event: threading.Event) -> None:
+        """One optional coalesced wake signal, never a market-data consumer."""
+        if not isinstance(event, threading.Event):
+            raise TypeError("expected native flow wake event")
+        with self._lock:
+            if self._stop.is_set() or self._native_flow_wakeup is not None:
+                raise RuntimeError("native flow wakeup cannot be bound")
+            self._native_flow_wakeup = event
+
+    def unbind_native_flow_wakeup(self, event: threading.Event) -> None:
+        with self._lock:
+            if self._native_flow_wakeup is event:
+                self._native_flow_wakeup = None
 
     def promote_flow_research_book(self, context: object, *, rolling: bool = False) -> bool:
         """Add only L200 to an existing passive lease, never acquire a symbol."""
@@ -750,6 +778,17 @@ class MarketDataHub:
             return {"book_frames": tuple(context.book_frames), "tape": tape,
                     "subscription_acks": acks, "book_epoch": context.book_epoch}
 
+    def retire_unproven_flow_only(self, context: object) -> bool:
+        """Retire only the exact stalled passive lease, never a pinned/full owner."""
+        with self._lock:
+            if (not isinstance(context, _FlowOnlyContext)
+                    or self._flow_only.get(context.symbol) is not context
+                    or context.symbol in self._contexts
+                    or self._box_handoff is not None
+                    or self._stop.is_set()):
+                return False
+            return self.release_flow_only(context.symbol)
+
     def release_flow_only(self, symbol: str) -> bool:
         """Release ONLY a passive topic; never unsubscribe protected books."""
         with self._lock:
@@ -911,11 +950,13 @@ class MarketDataHub:
         context.pending_acks[request_id] = topics
         try:
             with self._send_lock:
+                context.pending_ack_sent_ms[request_id] = int(time.time() * 1000)
                 ws.send(json.dumps({
                     "op": "subscribe", "req_id": request_id, "args": list(topics),
                 }))
         except Exception:
             context.pending_acks.pop(request_id, None)
+            context.pending_ack_sent_ms.pop(request_id, None)
             raise
 
     def _send_flow_only(self, ws, context: _FlowOnlyContext) -> None:
@@ -1120,6 +1161,12 @@ class MarketDataHub:
                     if result:
                         flow.trades_subscription_state = "SUBSCRIBED"
                         flow.trade_bootstrap_complete = True
+                        # Only native rolling passive sources may wake the
+                        # existing off-ingress observer. No payload, queue,
+                        # REST, owner call or new market-data listener here.
+                        if (flow.rolling_book and self._native_flow_wakeup is not None
+                                and flow.receipt_socket is self._ws and self._ws is not None):
+                            self._native_flow_wakeup.set()
             return
         if topic == f"orderbook.{context.public_orderbook.depth}.{symbol}":
             # Stamp the ORIGINAL frame at ingress, never invent a vendor
@@ -1199,12 +1246,14 @@ class MarketDataHub:
                 if flow is None or flow.receipt_socket is not self._ws:
                     return
                 topics = flow.pending_acks.pop(request_id)
+                sent = flow.pending_ack_sent_ms.pop(request_id, None)
                 trade_topic = f"publicTrade.{flow.symbol}"
                 if message.get("success") is True:
                     generation = flow.impulse_observation.snapshot()["generation"]
                     for topic in topics:
                         flow.subscription_acks[topic] = {
                             "request_id": request_id,
+                            "sent_at_ms": sent,
                             "received_at_ms": int(time.time() * 1000),
                             "generation": generation,
                         }

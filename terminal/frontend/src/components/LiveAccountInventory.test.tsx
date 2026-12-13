@@ -36,6 +36,21 @@ describe("LiveAccountInventory", () => {
     expect(screen.queryByRole("button", { name: /Wallet|Equity|РО|Mark Price/ })).not.toBeInTheDocument();
   });
 
+  it("shows current account snapshot status and never retains it after projection loss", () => {
+    const { rerender } = render(<LiveAccountInventory projection={projection} {...props} />);
+    const state = () => screen.getByLabelText("Состояние счёта");
+    expect(state()).toHaveTextContent(/^MAIN · READY$/);
+    rerender(<LiveAccountInventory projection={{ ...projection, read_only: true }} {...props} />);
+    expect(state()).toHaveTextContent(/^MAIN · READ ONLY$/);
+    rerender(<LiveAccountInventory projection={{ ...projection, status: "READ_ONLY", read_only: true }} {...props} />);
+    expect(state()).toHaveTextContent(/^MAIN · READ ONLY$/);
+    rerender(<LiveAccountInventory projection={{ ...projection, status: "DISCONNECTED", read_only: true }} {...props} />);
+    expect(state()).toHaveTextContent(/^MAIN · DISCONNECTED$/);
+    rerender(<LiveAccountInventory projection={null} {...props} />);
+    expect(screen.queryByLabelText("Состояние счёта")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Позиции временно недоступны");
+  });
+
   it("does not display absent PnL as zero, while preserving a proven zero", () => {
     const { rerender } = render(<LiveAccountInventory projection={projection} {...props} />);
     const row = () => screen.getByRole("button", { name: /^Открыть HOMEUSDT/ }).closest("article")!;

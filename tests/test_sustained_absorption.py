@@ -80,6 +80,17 @@ class SustainedAbsorptionTests(unittest.TestCase):
         self.assertEqual(result.windows[0].opposing_notional, D(400))
         self.assertEqual(result.windows[0].compatible_recovery_notional, D(0))
 
+    def test_sparse_opt_in_does_not_credit_stale_recovery(self):
+        books, prints = fixture()
+        result = observe(books, prints, max_quote_age_ms=2, allow_sparse_updates=True)
+        self.assertIsNotNone(result)
+        self.assertFalse(result.repeated_recovery_observed)
+        # A real skipped update still fails closed.
+        self.assertIsNone(observe(books[:2]+books[3:], prints,
+                                  max_quote_age_ms=2, allow_sparse_updates=True))
+        self.assertIsNone(observe(books, prints, max_quote_age_ms=0,
+                                  allow_sparse_updates=True))
+
     def test_reject_gap_future_mixed_generation_or_duplicate(self):
         books, prints = fixture()
         for bad in (
@@ -133,6 +144,46 @@ class L200WindowTests(unittest.TestCase):
         return dict(symbol=symbol, direction="LONG", start=1000, end=21000,
                     decision=22000, known=100, receipt=receipt,
                     frames=tuple(frames), raw_prints=tuple(prints))
+
+    def test_native_cursor_accepts_quiet_contiguous_updates_not_loss_or_delay(self):
+        frames = self.fixture()["frames"]
+        snapshot = frames[0]
+        received, delta = frames[1]
+        late = received + 2932
+        quiet = (late, {**delta, "cts": late, "ts": late})
+        cursor = L200BookCursor("BTCUSDT", 1, 100, epoch=1)
+        self.assertTrue(cursor.advance((snapshot, quiet), decision=late))
+        self.assertEqual(cursor.previous[0], delta["data"]["u"])
+        self.assertFalse(cursor.advance((snapshot, quiet, (
+            late + 1, {**delta, "cts": late + 1, "ts": late + 1,
+                       "data": {**delta["data"], "u": delta["data"]["u"] + 2,
+                                "seq": delta["data"]["seq"] + 2}},
+        )), decision=late + 1))
+        self.assertEqual(cursor.status, "BOOK_CONTINUITY_UNPROVEN")
+        self.assertFalse(cursor.advance((snapshot, (late + 2001, quiet[1])),
+                                        decision=late + 2001))
+        self.assertEqual(cursor.status, "INVALID_RECEIPT")
+
+    def test_sparse_native_window_keeps_boundary_freshness_and_no_stale_credit(self):
+        args = self.fixture()
+        frames = args["frames"]
+        # Delay the first delta in the recovery sequence and remove the
+        # intervening unchanged updates, preserving consecutive native IDs.
+        sparse = []
+        for i, (received, frame) in enumerate(frames):
+            if i in (3, 4, 5):
+                continue
+            sparse.append((received, {
+                **frame, "data": {**frame["data"], "u": 100 + len(sparse)},
+            }))
+        result = observe_l200_window(**(args | {"frames": tuple(sparse)}))
+        self.assertEqual(result.status, "OBSERVED_UNATTESTED")
+        self.assertFalse(result.observation.trading_authorized)
+        # A stale starting quote remains insufficient.
+        self.assertNotEqual(observe_l200_window(**(args | {
+            "frames": tuple(sparse), "start": 4000, "end": 24000,
+            "decision": 25000,
+        })).status, "OBSERVED_UNATTESTED")
 
     def test_in_memory_and_archived_window_use_identical_reconstruction(self):
         args = self.fixture()
@@ -359,6 +410,123 @@ class L200WindowTests(unittest.TestCase):
         self.assertTrue(result.print_transition.buy_wave_accelerating)
         self.assertFalse(result.source_complete)
         self.assertFalse(result.trading_authorized)
+
+    def test_native_recent_window_reports_first_rejection_without_changing_result(self):
+        record, snapshot, cursor, _, window, now = self.recent_fixture()
+        reasons = []
+        def check(source, decision, expected, reason=None):
+            reasons.clear()
+            self.assertEqual(recent_box_window(record, source, cursor, decision_ms=decision,
+                                               on_failure=reasons.append), expected)
+            self.assertEqual(recent_box_window(record, source, cursor, decision_ms=decision),
+                             expected)
+            self.assertEqual(reasons, [] if reason is None else [reason])
+        check(snapshot, now, window)
+        tape = snapshot["tape"]
+        def with_prints(prints):
+            return {**snapshot, "tape": {**tape, "prints": prints}}
+        prints = tape["prints"]
+        check(with_prints(()), now, None, "window_empty_tape")
+        check(with_prints(prints[1:]), now, None, "window_print_bracket")
+        check(with_prints((prints[0], prints[1], prints[-1])), now, None,
+              "window_print_halves")
+        check(snapshot, now + 6000, None, "window_stale")
+        cursor.states.clear()
+        check(snapshot, now, None, "window_book_end_missing")
+
+    def late_baseline_fixture(self, *, preceding=True):
+        record, snapshot, _, recent, window, now = self.recent_fixture()
+        received, first = snapshot["book_frames"][0]
+        delayed = received + 2
+        if preceding:
+            # One genuine earlier snapshot, then a late (but valid) unchanged
+            # update immediately before the nominal start. Native IDs stay
+            # contiguous and neither price nor print facts are modified.
+            initial = (received - 199, {
+                **first, "cts": first["cts"] - 199, "ts": first["ts"] - 199,
+                "data": {**first["data"], "u": first["data"]["u"] - 1,
+                         "seq": first["data"]["seq"] - 1},
+            })
+            late = (delayed, {**first, "type": "delta",
+                              "data": {**first["data"], "b": [], "a": []}})
+            frames = (initial, late, *snapshot["book_frames"][1:])
+        else:
+            frames = ((delayed, first), *snapshot["book_frames"][1:])
+        snapshot = {**snapshot, "book_frames": frames}
+        cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+        self.assertTrue(cursor.advance(frames, decision=now))
+        return record, snapshot, cursor, recent, window, now
+
+    def test_recent_window_recovers_late_baseline_with_one_earlier_native_cut(self):
+        record, snapshot, cursor, recent, nominal, now = self.late_baseline_fixture()
+        start, end = nominal
+        self.assertEqual(cursor.window(start=start, end=end, decision=now)[0],
+                         "BASELINE_NOT_AVAILABLE")
+        expected = (start - 1, end - 1)
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now),
+                         expected)
+        joined = join_box_recent_prints(record, snapshot, cursor, recent,
+                                        window=expected, decision_ms=now)
+        self.assertIsNotNone(joined)
+        self.assertEqual(joined.matched_prints, 3)
+        self.assertEqual((joined.start_ms, joined.end_ms), expected)
+        self.assertTrue(joined.absorption.observation.repeated_recovery_observed)
+        self.assertTrue(joined.print_transition.buy_wave_accelerating)
+        self.assertFalse(joined.trading_authorized)
+        # No retry of a different window after independent evidence fails.
+        self.assertIsNone(join_box_recent_prints(
+            record, snapshot, cursor, recent, window=nominal, decision_ms=now))
+
+    def test_recent_window_cannot_recover_absent_baseline_or_expired_earlier_cut(self):
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture(preceding=False)
+        self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
+        self.assertIsNone(recent_box_window(
+            record, snapshot, cursor, decision_ms=nominal[1] + 5000))
+        # The earlier cut still requires strict print bracketing.
+        tape = snapshot["tape"]
+        pre, *rest = tape["prints"]
+        stamp = nominal[0] - 1
+        shifted = replace(pre, timestamp_ms=stamp, received_at_ms=stamp)
+        unbracketed = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
+        self.assertIsNone(recent_box_window(record, unbracketed, cursor, decision_ms=now))
+
+    def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+
+        record, snapshot, cursor, recent, window, now = self.recent_fixture()
+        topic = "orderbook.200." + record.symbol.value
+        anchor = cursor.anchor[0]
+        ack = snapshot["subscription_acks"][topic]
+        ack.update(request_id="f:actual", sent_at_ms=anchor - 100,
+                   received_at_ms=anchor + 1)
+        selected = record, 2, object()
+        checkpoint = PatternFlowObserver._native_cursor_checkpoint(
+            selected, snapshot, None, decision=now)
+        self.assertIsNotNone(checkpoint)
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now), window)
+        self.assertIsNotNone(join_box_recent_prints(
+            record, snapshot, cursor, recent, window=window, decision_ms=now))
+
+        original = dict(ack)
+        for changes in (
+            {"sent_at_ms": anchor + 1},
+            {"generation": 2},
+            {"received_at_ms": now + 1},
+            {"request_id": "foreign"},
+        ):
+            ack.update(original | changes)
+            self.assertIsNone(PatternFlowObserver._native_cursor_checkpoint(
+                selected, snapshot, None, decision=now))
+            self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        ack.update(original | {"received_at_ms": window[0] + 1})
+        self.assertIsNotNone(PatternFlowObserver._native_cursor_checkpoint(
+            selected, snapshot, None, decision=now))
+        self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        ack.update(original)
+        del ack["sent_at_ms"]
+        self.assertIsNone(PatternFlowObserver._native_cursor_checkpoint(
+            selected, snapshot, None, decision=now))
 
     def test_triangle_recent_join_uses_same_source_before_m1_breakout(self):
         from robot_state_machine import STATE_VERSION
@@ -640,7 +808,9 @@ class L200WindowTests(unittest.TestCase):
 
     def test_triangle_boundary_crossing_needs_directional_print_and_later_book(self):
         from robot_state_machine import STATE_VERSION
-        from terminal.market_data.passive_box_replay import join_triangle_recent_prints
+        from terminal.market_data.passive_box_replay import (
+            join_triangle_recent_prints, native_boundary_window_actionable,
+        )
         from copy import deepcopy
         record, snapshot, _, recent, window, now = self.recent_fixture()
         record.signal_snapshot = {"pattern": "Triangle Compression",
@@ -648,6 +818,13 @@ class L200WindowTests(unittest.TestCase):
         record.robot_state = {"pattern": "Triangle Compression",
                               "phase": "WAITING_BREAKOUT", "direction": None,
                               "state_version": STATE_VERSION}
+
+        def precheck(source, direction, bounds):
+            cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
+            self.assertTrue(cursor.advance(source["book_frames"], decision=now))
+            return native_boundary_window_actionable(
+                record, source, cursor, directions=(direction,), window=window,
+                decision_ms=now, bounds_at_ms=bounds)
 
         def join(source, response, direction, bounds):
             cursor = L200BookCursor(record.symbol.value, 1, record.updated_at_ms, epoch=1)
@@ -661,11 +838,15 @@ class L200WindowTests(unittest.TestCase):
 
         bounds = lambda _: (D("99"), D("101"))
         self.assertIsNone(join(snapshot, recent, "LONG", bounds))
+        self.assertFalse(precheck(snapshot, "LONG", bounds))
         frames = deepcopy(snapshot["book_frames"])
         # First new bid above 101 follows the directional buy print at 18.5s.
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         source = {**snapshot, "book_frames": frames}
         crossing = join(source, recent, "LONG", bounds)
+        self.assertTrue(precheck(source, "LONG", bounds))
+        self.assertFalse(precheck(source, "SHORT", bounds))
+        self.assertFalse(precheck(source, "LONG", lambda _: None))
         self.assertIsNotNone(crossing)
         self.assertEqual(crossing.boundary_at_end, D("101"))
         self.assertEqual(crossing.best_bid, D("101.5"))
@@ -704,6 +885,8 @@ class L200WindowTests(unittest.TestCase):
         short = join(mirrored, mirrored_response, "SHORT",
                      lambda _: (D("101"), D("103")))
         self.assertIsNotNone(short)
+        self.assertTrue(precheck(mirrored, "SHORT", lambda _: (D("101"), D("103"))))
+        self.assertFalse(precheck(mirrored, "LONG", lambda _: (D("101"), D("103"))))
         self.assertEqual(short.best_ask, D("100.5"))
         self.assertEqual(short.outside_print_at_ms, crossing.outside_print_at_ms)
         self.assertTrue(short.wave_accelerating)
@@ -979,6 +1162,16 @@ class L200WindowTests(unittest.TestCase):
         self.assertIsNone(plan(candidate=replace(record, robot_state={
             **record.robot_state, "execution": {"entry_mode": "BOX_CATCHUP"},
         })))
+        rejection = []
+        self.assertIsNone(plan(quote=replace(book, health=BookHealth.STALE), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_BOOK_UNREADY"])
+        rejection.clear()
+        self.assertIsNone(plan(quote=replace(book, asks=(
+            replace(book.asks[0], price=Price(D("94.01"))),)), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_PRICE_OUTSIDE_GRID"])
+        rejection.clear()
+        self.assertIsNotNone(plan(rejection=rejection))
+        self.assertEqual(rejection, [])
         self.assertIsNone(plan(evidence=replace(receipt, print_transition=replace(
             receipt.print_transition, buy_wave_accelerating=False))))
         self.assertIsNone(plan(evidence=replace(receipt, absorption=replace(
@@ -1112,15 +1305,19 @@ class L200WindowTests(unittest.TestCase):
         from terminal.persistence.sqlite_store import PersistenceError
         store, record, source, facts, args = self.atomic_impulse_fixture()
         with patch("mirror_retest_sidecar.read_account_facts", return_value=facts):
+            rejection = []
             self.assertIsNone(commit_box_impulse_entry(
-                store, **(args | {"coverage_ready": lambda _: False})))
+                store, **(args | {"coverage_ready": lambda _: False}), rejection=rejection))
+            self.assertEqual(rejection, ["COMMIT_COVERAGE_UNREADY"])
+            rejection.clear()
             self.assertIsNone(commit_box_impulse_entry(
                 store, **(args | {"expected_ready_version": args["expected_ready_version"] + 1})))
             facts.committed_worst_case_usdt = (D("49"),)
             self.assertIsNone(commit_box_impulse_entry(store, **args))
             facts.committed_worst_case_usdt = ()
             self.assertIsNone(commit_box_impulse_entry(
-                store, **(args | {"get_receipt": lambda _: None})))
+                store, **(args | {"get_receipt": lambda _: None}), rejection=rejection))
+            self.assertEqual(rejection, ["INTENT_RECEIPT_MISSING"])
             with patch.object(store, "save_robot_candidate_state",
                               side_effect=PersistenceError("injected final state failure")):
                 with self.assertRaises(PersistenceError):
@@ -1202,8 +1399,8 @@ class L200WindowTests(unittest.TestCase):
             _shadow_protection_health=lambda: True, _instrument_provider=lambda _: instrument,
             _streamed_book=lambda _: book,
         )
-        owner._robot_commit_box_impulse_entry = lambda *a: (
-            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a))
+        owner._robot_commit_box_impulse_entry = lambda *a, **kw: (
+            effects.append("owner") or PaperRuntime._robot_commit_box_impulse_entry(owner, *a, **kw))
         off_owner = SimpleNamespace(
             store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
             _box_impulse_paper_enabled=True, _robot_command_dispatcher=lambda _: None,
@@ -1214,6 +1411,8 @@ class L200WindowTests(unittest.TestCase):
             _streamed_book=lambda _: book,
             _dispatch_robot_command=lambda call: call(owner),
         )
+        off_owner._dispatch_box_impulse_entry_once = lambda *a: (
+            PaperRuntime._dispatch_box_impulse_entry_once(off_owner, *a))
         step = lambda candidate, epoch: PaperRuntime._dispatch_box_impulse_entry(
             off_owner, candidate, epoch)
         monitor = SimpleNamespace(
@@ -1230,8 +1429,30 @@ class L200WindowTests(unittest.TestCase):
             with monitor._tick_lock:
                 self.assertFalse(notify())
             self.assertEqual(effects, [])
+            for adverse, recovered, accelerating, reason in (
+                (True, False, False, "DISPATCH_ADVERSE_QUOTE_BREAK"),
+                (False, False, True, "DISPATCH_NO_REPEATED_RECOVERY"),
+                (False, True, False, "DISPATCH_NO_DIRECTIONAL_ACCELERATION"),
+            ):
+                metric = SimpleNamespace(direction="LONG", adverse_quote_break=adverse,
+                                         repeated_recovery_observed=recovered)
+                bad = SimpleNamespace(absorption=SimpleNamespace(observation=metric),
+                                      print_transition=SimpleNamespace(buy_wave_accelerating=accelerating))
+                observer.get_box_recent = lambda _: bad
+                with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                    self.assertFalse(notify())
+                self.assertEqual(logs.output, [
+                    "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=" + reason,
+                ])
+                self.assertEqual(effects, [])
+                self.assertFalse(pin[0])
+            observer.get_box_recent = lambda _: receipt
             owner._box_impulse_paper_enabled = False
-            self.assertFalse(notify())
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertFalse(notify())
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOX_ENTRY_REJECT reason=OWNER_GATE_OR_PROTECTION",
+            ])
             self.assertEqual(effects, ["arm", "owner", "release"])
             self.assertFalse(pin[0])
             self.assertEqual(store.load_box_order_ownership(source.candidate_id), ())

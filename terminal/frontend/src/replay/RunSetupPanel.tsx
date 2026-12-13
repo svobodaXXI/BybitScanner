@@ -20,7 +20,7 @@ const STEPS: Array<{ id: PeriodIncrement; name: string }> = [
   { id: "WEEK", name: "1 неделя" },
 ];
 
-/** Local-only Wedge execution via loopback: never production /api or PAPER. */
+/** Native Wedge/BOX SIMULATION through the same local-only loopback adapter. */
 export function RunSetupPanel({
   symbol, onPasteSymbol, onSimulationStart, onSimulationReady,
   onSimulationAppend, onSimulationComplete, onSimulationFailed, onSimulationBusy, showReport, cancelNativeId,
@@ -70,7 +70,7 @@ export function RunSetupPanel({
     }
   }, [start, end]);
   const active = ALL_SELECTABLE.filter(id => selection.selected.includes(id));
-  const wedgesOnly = runnableWedgeSelection(selection);
+  const runnableNative = runnableWedgeSelection(selection);
 
   // The chart is another VIEW of the same checked selection. Never
   // let public MARKET_ONLY geometry disregard the owner's strategy choices.
@@ -219,6 +219,7 @@ export function RunSetupPanel({
       // original backend still validates all M1 SHA, source and risk gates.
       const archive = status?.archive_hint;
       const nativeReady = request !== null && status?.can_attempt === true &&
+        (!request.selected_strategies.includes("IKIGAI_BOX") || status.supported_strategies?.includes("IKIGAI_BOX")) &&
         archive?.symbol === ticker &&
         archive.start_utc === coords.start_utc &&
         archive.end_utc_inclusive === coords.end_utc_inclusive;
@@ -370,9 +371,9 @@ export function RunSetupPanel({
         <span data-selected-strategies={active.join(",")} aria-hidden="true" />
         {loading && <span>Проверка M1 и расчёт виртуального прогона…</span>}
       </div>
-      {!wedgesOnly && active.length > 0 &&
+      {!runnableNative && active.length > 0 &&
         <p className="replay-run-error" role="status">
-          Отмеченные стратегии сохранены как выбор, но торговый запуск пока поддерживает только два клина.
+          Отмеченные стратегии сохранены как выбор, но торговый запуск пока поддерживает только два клина или отдельно Коробку Икигай.
         </p>}
       {statusError && <p role="status" className="replay-run-error">{statusError}</p>}
       {status && !status.can_attempt &&
@@ -391,10 +392,20 @@ export function RunSetupPanel({
           нереализованный: {report.unrealized_pnl} USDT</span>
         <span>Суммарный PnL: {report.total_net_pnl} USDT ·
           доходность: {report.return_percent}% · просадка: {report.max_drawdown_percent}%</span>
-        <span>Обнаружено клиньев: {report.scanner_wedge_observations} ·
+        {report.scenario_type === "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION" ? <>
+          <span>Коробки Икигай: найдено {report.scanner_box_observations} ·
+            допущено {report.admitted_box_candidates} · входов {report.box_entry_fills} ·
+            исполнений {report.virtual_fills} · STOP: {report.stop_exits} · TAKE: {report.take_exits}</span>
+          {report.campaign_reports.map((row, i) => <span key={row.source_candidate_id} title={row.source_candidate_id}>
+            Кампания {i + 1}: Net PnL {row.total_net_pnl} USDT · комиссия {row.fees} USDT ·
+            исполнений {row.virtual_fills} · {row.position_status === "NO_EXECUTIONS" ? "без исполнений" :
+              row.position_status === "FLAT" ? "остаток 0" :
+              `остаток ${row.final_position_quantity}, нереализованный PnL ${row.unrealized_pnl} USDT`}
+          </span>)}
+        </> : <span>Обнаружено клиньев: {report.scanner_wedge_observations} ·
           ретестов: {report.robot_retests_in_period} ·
           LIMIT: {report.submitted_protected_limits} ·
-          исполнений: {report.virtual_fills} · STOP: {report.stop_exits} · TAKE: {report.take_exits}</span>
+          исполнений: {report.virtual_fills} · STOP: {report.stop_exits} · TAKE: {report.take_exits}</span>}
         <small>Модель OHLC, не фактические биржевые исполнения. Параметры риска — локальные исследовательские допущения.</small>
       </section>}
     </section>

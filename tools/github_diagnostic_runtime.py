@@ -29,7 +29,8 @@ SOURCES = ("tools/github_diagnostic_runtime.py", "tools/github_diagnostic_journa
 PINNED = SOURCES + tuple("deploy/systemd/" + name for name in NAMES)
 OWNER_SOURCES = ("tools/vps_owner_control.py", "tools/paper_maintenance.py",
                  "tools/runtime_intent.py", "tools/stop_robot_runtime.py")
-START_SOURCES = ("tools/flat_paper_recovery_transition.py", "tools/vps_check.py")
+START_SOURCES = ("tools/flat_paper_recovery_transition.py", "tools/vps_check.py",
+                 "tools/vps_release_resume.py", "tools/vps_systemd_unit_prepare.py")
 
 
 def _config(directory=CONFIG_DIR, *, uid=0):

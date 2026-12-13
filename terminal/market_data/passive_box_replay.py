@@ -59,6 +59,10 @@ class _BookFault(ValueError):
     pass
 
 
+class _LateBookReceipt(_BookFault):
+    """A fixed ingress timestamp exceeded the existing source delay bound."""
+
+
 class L200BookCursor:
     """Bounded off-ingress reconstruction using native IDs, not synthetic snapshots.
 
@@ -79,6 +83,7 @@ class L200BookCursor:
         self.bids = self.asks = None
         self.states = deque(maxlen=1024)
         self.status = "NO_BASELINE"
+        self.late_receipt = False
 
     def advance(self, frames, *, decision: int) -> bool:
         if not isinstance(frames, (list, tuple)) or not 1 <= len(frames) <= 1024:
@@ -102,6 +107,7 @@ class L200BookCursor:
         except _BookFault as error:
             self.reset()
             self.status = str(error)
+            self.late_receipt = isinstance(error, _LateBookReceipt)
             return False
         except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError, IndexError):
             self.reset()
@@ -120,13 +126,18 @@ class L200BookCursor:
         uid, seq, event, stamp = identity
         data = frame["data"]
         if (type(received) is not int or not known <= event <= stamp <= received <= decision
-                or received-stamp > 2000 or frame["topic"] != topic
+                or frame["topic"] != topic
                 or data["s"] != symbol
                 or frame["type"] != ("snapshot" if previous is None else "delta")):
             raise _BookFault("INVALID_RECEIPT")
+        if received - stamp > 2000:
+            raise _LateBookReceipt("INVALID_RECEIPT")
+        # A quiet delta stream is not a missing update. Native live samples
+        # have consecutive u across 2-4s of silence. Preserve strict update,
+        # sequence and clock order; freshness belongs to the actual quote use.
         if previous is not None and (uid != previous[0]+1 or seq <= previous[1]
-                or not 0 <= event-previous[2] <= 2000
-                or stamp < previous[3] or not 0 <= received-previous[4] <= 2000):
+                or event < previous[2]
+                or stamp < previous[3] or received < previous[4]):
             raise _BookFault("BOOK_CONTINUITY_UNPROVEN")
         previous = (uid, seq, event, stamp, received)
         if bids is None:
@@ -162,6 +173,25 @@ class L200BookCursor:
             symbol, self.generation, uid, event, received,
             tuple(sorted(bids.items(), reverse=True)), tuple(sorted(asks.items())),
         ))
+
+    def previous_causal_start(self, *, start: int, earliest: int) -> int | None:
+        """Latest earlier native boundary if the nominal baseline arrived late.
+
+        Select on clocks alone, not book levels, print side or entry outcome.
+        A missing baseline cannot be recovered by moving further into the past.
+        The normal window and absorption proofs still own all acceptance.
+        """
+        states = tuple(item for item in self.states if item.event_ms < start)
+        if not states or states[-1].available_at_ms <= start:
+            return None
+        for i in range(len(states) - 1, 0, -1):
+            cut = states[i].event_ms
+            if cut < earliest:
+                break
+            prior = states[i - 1]
+            if prior.event_ms < cut and prior.available_at_ms <= cut:
+                return cut
+        return None
 
     def window(self, *, start: int, end: int, decision: int):
         """A last pre-window baseline and actual end witness are mandatory."""
@@ -254,6 +284,7 @@ def _measure_l200_window(cursor: L200BookCursor, *, direction: str,
             states, tuple(prints), symbol=symbol, direction=direction,
             generation=generation, start_ms=start, end_ms=end, decision_ms=decision,
             window_ms=10_000, max_quote_age_ms=2000, level_count=5,
+            allow_sparse_updates=True,
         )
         if observation is None:
             return PassiveBoxReplay("CAUSAL_REPLAY_UNPROVEN")
@@ -457,11 +488,35 @@ class PatternRecentPrintJoin:
     trading_authorized: bool = field(default=False, init=False)
 
 
-def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
-    """Select the latest bracketed past interval, without price selection or IO."""
+def native_ack_bound(ack, *, generation, anchor_ms, cutoff_ms):
+    """Same-lease confirmation before use; pre-ACK snapshot needs send proof.
+
+    The hub binds request ID to its current socket/lease. Older archive and
+    test receipts without send evidence retain their original ACK-first rule.
+    Never backdate the ACK or claim that a pre-ACK trading window was known.
+    """
+    received = ack["received_at_ms"]
+    if (ack["generation"] != generation or type(received) is not int
+            or not 0 <= received <= cutoff_ms):
+        return False
+    if "sent_at_ms" not in ack:
+        return received <= anchor_ms
+    sent = ack["sent_at_ms"]
+    request = ack.get("request_id")
+    return (isinstance(request, str) and request.startswith("f:")
+            and type(sent) is int and 0 <= sent <= min(anchor_ms, received))
+
+
+def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_failure=None):
+    """Select a fresh causal past interval, without price selection or IO."""
+    def reject(reason):
+        if on_failure is not None:
+            on_failure(reason)
+        return None
+
     try:
         if not isinstance(cursor, L200BookCursor):
-            return None
+            return reject("window_cursor_type")
         tape, frames = snapshot["tape"], snapshot["book_frames"]
         if (cursor.symbol != symbol or cursor.known != record.updated_at_ms
                 or tape["symbol"] != symbol or tape["generation"] != cursor.generation
@@ -469,33 +524,143 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms):
                 or tape["continuity"] != "UNPROVEN"
                 or type(cursor.epoch) is not int or cursor.epoch != snapshot["book_epoch"]
                 or cursor.anchor is None or not frames or cursor.last is not frames[-1]
-                or not isinstance(tape["prints"], tuple) or not tape["prints"]):
-            return None
+                or not isinstance(tape["prints"], tuple)):
+            return reject("window_source_binding")
+        if not tape["prints"]:
+            return reject("window_empty_tape")
         for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}"):
             ack = snapshot["subscription_acks"][topic]
-            if (ack["generation"] != cursor.generation
-                    or type(ack["received_at_ms"]) is not int
-                    or not 0 <= ack["received_at_ms"] <= cursor.anchor[0]):
-                return None
+            if not native_ack_bound(ack, generation=cursor.generation,
+                                    anchor_ms=cursor.anchor[0], cutoff_ms=decision_ms):
+                return reject("window_ack_binding")
         prints = tape["prints"]
         if any(not isinstance(p, ObservedPrint) or type(p.received_at_ms) is not int
                or not p.timestamp_ms <= p.received_at_ms <= decision_ms for p in prints):
-            return None
+            return reject("window_print_clock")
         end = min(prints[-1].timestamp_ms, cursor.previous[2])
         start = end - RECENT_BOX_WINDOW_MS
-        if not record.updated_at_ms < start < end <= decision_ms <= end + RECENT_BOX_MAX_AGE_MS:
+        def interval_rejection(left, right):
+            if not record.updated_at_ms < left < right <= decision_ms <= right + RECENT_BOX_MAX_AGE_MS:
+                return ("window_stale" if decision_ms > right + RECENT_BOX_MAX_AGE_MS
+                        else "window_interval_clock")
+            if any(snapshot["subscription_acks"][topic]["received_at_ms"] > left
+                   for topic in (f"orderbook.200.{symbol}", f"publicTrade.{symbol}")):
+                return "window_ack_warmup"
+            if prints[0].timestamp_ms >= left or prints[-1].timestamp_ms < right:
+                return "window_print_bracket"
+            midpoint = left + RECENT_BOX_WINDOW_MS // 2
+            if not any(left <= p.timestamp_ms < midpoint for p in prints) or not any(
+                    midpoint <= p.timestamp_ms < right for p in prints):
+                return "window_print_halves"
             return None
-        if prints[0].timestamp_ms >= start or prints[-1].timestamp_ms < end:
-            return None
-        midpoint = start + RECENT_BOX_WINDOW_MS // 2
-        if not any(start <= p.timestamp_ms < midpoint for p in prints) or not any(
-                midpoint <= p.timestamp_ms < end for p in prints):
-            return None
-        if not cursor.window(start=start, end=end, decision=decision_ms)[1]:
-            return None
+
+        reason = interval_rejection(start, end)
+        if reason is not None:
+            return reject(reason)
+        book_status, book_states = cursor.window(start=start, end=end, decision=decision_ms)
+        if not book_states and book_status == "BASELINE_NOT_AVAILABLE":
+            # The newest nominal cut may straddle a book update that had not
+            # arrived at its start. Select exactly one earlier native boundary
+            # using clocks only, then require the original complete proofs.
+            # Do not search on print direction, absorption or price outcomes.
+            earlier = cursor.previous_causal_start(
+                start=start, earliest=decision_ms - RECENT_BOX_MAX_AGE_MS - RECENT_BOX_WINDOW_MS,
+            )
+            if earlier is not None:
+                earlier_end = earlier + RECENT_BOX_WINDOW_MS
+                if interval_rejection(earlier, earlier_end) is None:
+                    _, earlier_books = cursor.window(
+                        start=earlier, end=earlier_end, decision=decision_ms,
+                    )
+                    if earlier_books:
+                        return earlier, earlier_end
+        if not book_states:
+            return reject({
+                "WINDOW_INCOMPLETE": "window_book_end_missing",
+                "BASELINE_NOT_AVAILABLE": "window_book_baseline_missing",
+                "INVALID_RECEIPT": "window_book_clock",
+            }.get(book_status, "window_book_witness"))
         return start, end
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return reject("window_malformed")
+
+
+def _recent_print_transition(selected, *, symbol, start, end, decision_ms, on_windows=None):
+    """Same local taker-window calculation before and after independent REST proof."""
+    midpoint = start + RECENT_BOX_WINDOW_MS // 2
+    windows = tuple(aggregate_taker_prints(
+        tuple(TakerPrint(symbol, p.trade_id, p.timestamp_ms,
+                         p.side, p.price, p.quantity)
+              for p in selected if left <= p.timestamp_ms < right),
+        symbol=symbol, start_ms=left, end_ms=right,
+    ) for left, right in ((start, midpoint), (midpoint, end)))
+    if any(w is None for w in windows):
         return None
+    transition = compare_flow_windows(*windows, decision_ms=decision_ms)
+    if on_windows is not None:
+        on_windows(windows)
+    return transition
+
+
+def _native_acceleration_diagnostic(record, direction, windows, selected, transition,
+                                    on_stage, *, crossing_probe=None):
+    """Bounded descriptive counters, never a substitute acceleration predicate.
+
+    Mask bits: 1=sign, 2=fraction growth, 4=notional growth, 8=price move.
+    Each evaluated direction has one mask (or unknown); only failed masks
+    are refined. The optional local fraction-only crossing is unattested.
+    """
+    if on_stage is None:
+        return
+    try:
+        pattern = {
+            "Triangle Compression": "triangle", "Falling Wedge": "falling_wedge",
+            "Rising Wedge": "rising_wedge", "IKIGAI_BOX": "box",
+            "L-shape": "l_shape", "MIRROR": "mirror",
+        }.get(record.signal_snapshot.get("pattern"), "unknown")
+        direction_label = {"LONG": "long", "SHORT": "short"}.get(direction, "unknown")
+        prefix = f"accel_{pattern}_{direction_label}_"
+        if len(windows) != 1 or direction_label == "unknown" or transition is None:
+            on_stage(prefix + "unknown")
+            return
+        previous, current = windows[0]
+        before, now = previous.delta_fraction, current.delta_fraction
+        if before is None or now is None:
+            on_stage(prefix + "unknown")
+            return
+        long = direction == "LONG"
+        sign = now > 0 if long else now < 0
+        growth = now > before if long else now < before
+        notional = (current.buy_notional_usdt > previous.buy_notional_usdt if long
+                    else current.sell_notional_usdt > previous.sell_notional_usdt)
+        price = current.price_change_bps
+        move = price > 0 if long else price < 0
+        mask = (int(not sign) + 2 * int(not growth) + 4 * int(not notional)
+                + 8 * int(not move))
+        canonical = transition.buy_wave_accelerating if long else transition.sell_wave_accelerating
+        if (mask == 0) != (canonical is True):
+            on_stage(prefix + "unknown")
+            return
+        on_stage(prefix + f"mask_{mask}")
+        if mask == 0:
+            return
+        if price == 0:
+            on_stage(prefix + "flat_price")
+            if sum(current.start_ms <= p.timestamp_ms < current.end_ms
+                   for p in selected) == 1:
+                on_stage(prefix + "single_print")
+        if mask == 2:
+            if before == now == (1 if long else -1):
+                on_stage(prefix + "saturated_only")
+            if crossing_probe is not None:
+                # The shared helper is read-only. Its result has no receipt
+                # authority and is deliberately never returned to the caller.
+                on_stage(prefix + ("fraction_only_local_crossing_book"
+                                   if crossing_probe() is not None
+                                   else "fraction_only_local_crossing_unproven"))
+    except Exception:
+        # Diagnostic failure must not change the canonical gate or result.
+        return
 
 
 def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
@@ -528,14 +693,9 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
         if audit.status != "EXACT_OVERLAP_MATCH":
             return None
         selected = tuple(p for p in tape["prints"] if start <= p.timestamp_ms < end)
-        midpoint = start + RECENT_BOX_WINDOW_MS // 2
-        windows = tuple(aggregate_taker_prints(
-            tuple(TakerPrint(symbol, p.trade_id, p.timestamp_ms,
-                             p.side, p.price, p.quantity)
-                  for p in selected if left <= p.timestamp_ms < right),
-            symbol=symbol, start_ms=left, end_ms=right,
-        ) for left, right in ((start, midpoint), (midpoint, end)))
-        if any(w is None for w in windows):
+        transition = _recent_print_transition(selected, symbol=symbol, start=start,
+                                              end=end, decision_ms=decision_ms)
+        if transition is None:
             return None
         result = _measure_l200_window(
             cursor, direction=direction, start=start, end=end,
@@ -553,7 +713,7 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
             pattern=record.signal_snapshot["pattern"], generation=cursor.generation,
             book_epoch=cursor.epoch, available_at_ms=decision_ms,
             absorption=result.observation,
-            print_transition=compare_flow_windows(*windows, decision_ms=decision_ms),
+            print_transition=transition,
             print_facts_sha256=digest, start_ms=start, end_ms=end,
             matched_prints=audit.matched_count,
         )
@@ -562,12 +722,14 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
 
 
 
-def recent_box_window(record, snapshot, cursor, *, decision_ms):
+def recent_box_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _box_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope.symbol, decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope.symbol, decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -598,14 +760,15 @@ def _triangle_recent_symbol(record, direction, decision_ms):
     the same detached source. An already bound opposite direction is rejected.
     """
     try:
-        from robot_state_machine import STATE_VERSION
+        from robot_state_machine import STATE_VERSION, TRIANGLE_PATTERN, TRIANGLE_PATTERNS, triangle_pattern_directions, triangle_flow_bounds
         snapshot, state = record.signal_snapshot, record.robot_state
         symbol = record.symbol.value
         phase = state["phase"]
         if (type(decision_ms) is not int or direction not in ("LONG", "SHORT")
                 or record.status != "APPROVED"
                 or record.trading_account_id.value != "paper"
-                or snapshot["pattern"] != "Triangle Compression"
+                or snapshot["pattern"] not in TRIANGLE_PATTERNS
+                or direction not in triangle_pattern_directions(snapshot["pattern"])
                 or snapshot.get("symbol", symbol) != symbol
                 or state["pattern"] != snapshot["pattern"]
                 or state["state_version"] != STATE_VERSION
@@ -624,6 +787,9 @@ def _triangle_recent_symbol(record, direction, decision_ms):
                 or type(record.updated_at_ms) is not int
                 or not 0 <= record.approved_at_ms <= record.updated_at_ms <= decision_ms):
             return None
+        if (snapshot["pattern"] != TRIANGLE_PATTERN
+                and triangle_flow_bounds(record, decision_ms) is None):
+            return None
         return symbol
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
@@ -635,13 +801,15 @@ def triangle_recent_directions(record, *, decision_ms):
                  if _triangle_recent_symbol(record, direction, decision_ms) is not None)
 
 
-def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms):
+def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms, on_failure=None):
     """Select an exact short past interval without requiring an M1 close."""
     symbol = _triangle_recent_symbol(record, direction, decision_ms)
     if symbol is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=symbol, decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=symbol, decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -672,12 +840,14 @@ def wedge_recent_directions(record, *, decision_ms):
     return (scope[1],) if scope is not None else ()
 
 
-def recent_wedge_window(record, snapshot, cursor, *, decision_ms):
+def recent_wedge_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _wedge_recent_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -755,12 +925,14 @@ def l_shape_recent_directions(record, *, decision_ms):
     return (scope[1],) if scope is not None else ()
 
 
-def recent_l_shape_window(record, snapshot, cursor, *, decision_ms):
+def recent_l_shape_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _l_shape_recent_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -785,12 +957,14 @@ def mirror_recent_directions(record, *, decision_ms):
     return (scope[1],) if scope is not None else ()
 
 
-def recent_mirror_window(record, snapshot, cursor, *, decision_ms):
+def recent_mirror_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
     scope = _mirror_recent_scope(record, decision_ms)
     if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
         return None
     return _recent_pattern_window(
-        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms,
+        record, snapshot, cursor, symbol=scope[0], decision_ms=decision_ms, on_failure=on_failure,
     )
 
 
@@ -807,16 +981,25 @@ def join_mirror_recent_prints(record, snapshot, cursor, recent_response, *,
 
 
 def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
-    """Use only the already joined exact source; never infer a candle breakout.
+    """Exact source crossing from an independently matched receipt."""
+    return _boundary_crossing_facts(
+        snapshot, cursor, direction=joined.absorption.direction,
+        start=joined.start_ms, end=joined.end_ms, decision_ms=joined.available_at_ms,
+        transition=joined.print_transition, bounds_at_ms=bounds_at_ms,
+    )
 
-    bounds_at_ms is the owning adapter's frozen geometry query: (lower, upper)
-    as Decimals, or None outside the valid pre-apex geometry. This helper is
-    deliberately descriptive until that adapter and the canonical owner recheck
-    geometry identity, live lease, READY executable book and risk.
-    """
+
+def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
+                             decision_ms, transition, bounds_at_ms, on_failure=None):
+    """Shared local crossing facts, without independently attested receipt authority."""
+    def reject(reason):
+        if on_failure is not None:
+            on_failure(reason)
+        return None
+
     try:
         if not callable(bounds_at_ms):
-            return None
+            return reject("boundary_trigger_input_unproven")
 
         def bounds(stamp):
             lower, upper = bounds_at_ms(stamp)
@@ -826,13 +1009,12 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
                 raise ValueError("unproven frozen bounds")
             return lower, upper
 
-        direction = joined.absorption.direction
         long = direction == "LONG"
         side = "Buy" if long else "Sell"
         inside_at = first_outside = last_outside = None
         directional_count = 0
         for p in snapshot["tape"]["prints"]:
-            if not joined.start_ms <= p.timestamp_ms < joined.end_ms:
+            if not start <= p.timestamp_ms < end:
                 continue
             lower, upper = bounds(p.timestamp_ms)
             if lower <= p.price <= upper:
@@ -857,24 +1039,23 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
             directional_count += int(p.side == side)
 
         if first_outside is None or last_outside is None:
-            return None
-        _, states = cursor.window(start=joined.start_ms, end=joined.end_ms,
-                                  decision=joined.available_at_ms)
+            return reject("boundary_trigger_crossing_absent")
+        _, states = cursor.window(start=start, end=end,
+                                  decision=decision_ms)
         if not states:
-            return None
+            return reject("boundary_trigger_book_unproven")
         book = states[-1]
         # An outside print alone is not enough: a strictly later complete
         # two-sided book must also have cleared the same frozen boundary.
         if (book.event_ms <= last_outside
-                or joined.end_ms - book.event_ms > 2000):
-            return None
+                or end - book.event_ms > 2000):
+            return reject("boundary_trigger_book_unproven")
         bid, ask = book.bids[0][0], book.asks[0][0]
         lower_book, upper_book = bounds(book.event_ms)
-        lower_end, upper_end = bounds(joined.end_ms)
+        lower_end, upper_end = bounds(end)
         if not (bid > max(upper_book, upper_end) if long
                 else ask < min(lower_book, lower_end)):
-            return None
-        transition = joined.print_transition
+            return reject("boundary_trigger_book_unproven")
         return BoundaryCrossingObservation(
             inside_at, first_outside, last_outside, directional_count,
             book.event_ms, book.available_at_ms, upper_end if long else lower_end,
@@ -882,7 +1063,105 @@ def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
             else transition.sell_wave_accelerating,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
-        return None
+        return reject("boundary_trigger_input_unproven")
+
+
+def native_fixed_window_actionable(record, snapshot, *, window, decision_ms, on_acceleration=None):
+    """Cheap necessary acceleration check for selected fixed-direction hosts.
+
+    Use the original scope and taker transition. No proof of absorption,
+    REST parity, price envelope or execution is implied. The canonical
+    intent still checks all of them.
+    """
+    try:
+        pattern = record.signal_snapshot.get("pattern")
+        if pattern == "IKIGAI_BOX":
+            box = _box_scope(record, decision_ms)
+            scope = (box.symbol, box.direction) if box is not None else None
+        elif pattern == "L-shape":
+            scope = _l_shape_recent_scope(record, decision_ms)
+        elif pattern == "MIRROR":
+            scope = _mirror_recent_scope(record, decision_ms)
+        else:
+            return False
+        if scope is None or window is None:
+            return False
+        symbol, direction = scope
+        start, end = window
+        selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
+        windows = []
+        transition = _recent_print_transition(selected, symbol=symbol,
+            start=start, end=end, decision_ms=decision_ms,
+            on_windows=windows.append if on_acceleration is not None else None)
+        _native_acceleration_diagnostic(record, direction, windows, selected, transition,
+                                        on_acceleration)
+        if transition is None:
+            return False
+        return (transition.buy_wave_accelerating if direction == "LONG"
+                else transition.sell_wave_accelerating if direction == "SHORT" else False) is True
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return False
+
+
+def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
+                                      window, decision_ms, bounds_at_ms, on_failure=None, on_acceleration=None):
+    """Scheduling precheck ONLY: no certificate, no REST, no entry authorization.
+
+    A boundary entry already requires both the local acceleration and
+    crossing. Do not spend the shared REST pass on a window that cannot
+    satisfy those same necessary conditions. Final join still requires
+    independent exact overlap and all owner gates.
+
+    On a rejected window report one fixed diagnostic label. For multiple
+    directions prefer unproven inputs, then the deepest reached predicate.
+    A successful direction suppresses all failure labels.
+    """
+    failures = []
+
+    def reject(reason):
+        if on_failure is not None:
+            on_failure(reason)
+        return False
+
+    try:
+        if window is None:
+            return reject("boundary_trigger_input_unproven")
+        start, end = window
+        selected = tuple(p for p in snapshot["tape"]["prints"] if start <= p.timestamp_ms < end)
+        windows = []
+        transition = _recent_print_transition(selected, symbol=record.symbol.value,
+            start=start, end=end, decision_ms=decision_ms,
+            on_windows=windows.append if on_acceleration is not None else None)
+        if transition is None:
+            for direction in directions:
+                _native_acceleration_diagnostic(record, direction, windows, selected, transition,
+                                                on_acceleration)
+            return reject("boundary_trigger_input_unproven")
+        for direction in directions:
+            accelerating = (transition.buy_wave_accelerating if direction == "LONG"
+                            else transition.sell_wave_accelerating if direction == "SHORT" else False)
+            _native_acceleration_diagnostic(
+                record, direction, windows, selected, transition, on_acceleration,
+                crossing_probe=lambda: _boundary_crossing_facts(
+                    snapshot, cursor, direction=direction, start=start, end=end,
+                    decision_ms=decision_ms, transition=transition, bounds_at_ms=bounds_at_ms))
+            if accelerating is not True:
+                failures.append("boundary_trigger_acceleration_absent")
+                continue
+            crossing = _boundary_crossing_facts(snapshot, cursor, direction=direction,
+                start=start, end=end, decision_ms=decision_ms, transition=transition,
+                bounds_at_ms=bounds_at_ms, on_failure=failures.append)
+            if crossing is not None and crossing.wave_accelerating is True:
+                return True
+        for reason in ("boundary_trigger_input_unproven",
+                       "boundary_trigger_book_unproven",
+                       "boundary_trigger_crossing_absent",
+                       "boundary_trigger_acceleration_absent"):
+            if reason in failures:
+                return reject(reason)
+        return reject("boundary_trigger_input_unproven")
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return reject("boundary_trigger_input_unproven")
 
 
 def join_triangle_recent_prints(record, snapshot, cursor, recent_response, *,

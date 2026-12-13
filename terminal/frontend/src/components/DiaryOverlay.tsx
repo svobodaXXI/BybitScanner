@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { marketApiRoutes } from "../marketData/apiRoutes";
 import { AccountMenu } from "./AccountMenu";
-import { OriginalEpisodeSignalChart, type TradeExecutionPoint } from "./OriginalEpisodeSignalChart";
+import { OriginalEpisodeSignalChart, parseExactMirrorTradeOriginal, type TradeExecutionPoint } from "./OriginalEpisodeSignalChart";
 import "./DiaryOverlay.css";
 
 export type DiarySection = "FINREZ" | "PATTERNS" | "DEALS" | "TRADES" | "SETUPS" | "STATISTICS" | "MIRROR";
@@ -1164,8 +1164,14 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
   const [showExportText, setShowExportText] = useState(false);
   const [filmNotice, setFilmNotice] = useState("");
 
-  const [executionRecord, setExecutionRecord] = useState<{ id: string; points: TradeExecutionPoint[] }>({ id: "", points: [] });
-  const executionPoints = executionRecord.id === selectedId ? executionRecord.points : [];
+  const [executionRecord, setExecutionRecord] = useState<{
+    id: string; revision?: number; points: TradeExecutionPoint[];
+    mirrorOriginal?: ReturnType<typeof parseExactMirrorTradeOriginal>;
+  }>({ id: "", points: [] });
+  const currentExecutionRecord = executionRecord.id === selectedId &&
+    executionRecord.revision === report.source_revision ? executionRecord : null;
+  const executionPoints = currentExecutionRecord?.points ?? [];
+  const mirrorOriginal = currentExecutionRecord?.mirrorOriginal ?? null;
   const [verifiedSetups, setVerifiedSetups] = useState<Record<string, VerifiedEpisodeSetup | null>>({});
   const indexedVerifiedSetups = useMemo(() => {
     const proven: Record<string, VerifiedEpisodeSetup> = {};
@@ -1256,14 +1262,23 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
           // A marker must come from the recorded order side, never its index.
           // Keep separately verified setup evidence even if markers are unproven.
           if (orderSide !== "Buy" && orderSide !== "Sell")
-            return { points: [], setup: exactD2Setup(facts, deal) };
+            return { points: [], setup: exactD2Setup(facts, deal), mirrorOriginal: null };
           points.push({ price, at, orderSide });
         }
-        return { points, setup: exactD2Setup(facts, deal) };
+        const signal = verifiedRobotSignal(deal, report);
+        const mirrorOriginal = signal?.pattern === "MIRROR" ? parseExactMirrorTradeOriginal(facts, {
+          candidateId: signal.candidateId, symbol: deal.symbol, timeframe: signal.timeframe,
+          pattern: signal.pattern, side: deal.side, openedAtMs: deal.opened_at_ms,
+          closedAtMs: deal.closed_at_ms, executions: points,
+          marketScope: { episodeId: deal.trade_episode_id, accountId: report.account_id,
+            owner: report.owner, revision: report.source_revision },
+        }) : null;
+        return { points, setup: exactD2Setup(facts, deal), mirrorOriginal };
       })
       .then((result) => {
         if (!active || !result) return;
-        setExecutionRecord({ id: deal.trade_episode_id, points: result.points });
+        setExecutionRecord({ id: deal.trade_episode_id, revision: report.source_revision,
+          points: result.points, mirrorOriginal: result.mirrorOriginal });
         setVerifiedSetups((prior) => ({
           ...prior, [deal.trade_episode_id]: result.setup,
         }));
@@ -1381,7 +1396,9 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
             </dl>
           ) : <p className="diary-finrez-basis">Связь с паттерном по точному ID не подтверждена.</p>}
           <small>{selectedPattern?.source === "WEDGE" || selectedPattern?.source === "ROBOT_ENTRY"
-            ? "Источник: точная цепочка Robot candidate → entry order → execution → episode. Не D2, без исходной геометрии и журнала решений."
+            ? (mirrorOriginal
+              ? "Источник: точная цепочка Robot candidate → entry order → execution → episode и проверенный архив пробоя MIRROR. Не D2, без журнала решений."
+              : "Источник: точная цепочка Robot candidate → entry order → execution → episode. Не D2, без исходной геометрии и журнала решений.")
             : "Источник при наличии D2-связи: отдельные наблюдения Trading Diary D2, не полный журнал решений Робота."}</small>
         </section>
         <OriginalEpisodeSignalChart key={selected.trade_episode_id + ':' + report.source_revision}
@@ -1392,7 +1409,7 @@ function ClosedDealsView({ report, symbolFilter, patternFilter, pnlFilter, sideF
           timeframe={verifiedRobotSignal(selected, report)?.timeframe ?? null}
           pattern={verifiedRobotSignal(selected, report)?.pattern ?? null}
           side={selected.side} openedAtMs={selected.opened_at_ms}
-          closedAtMs={selected.closed_at_ms} executions={executionPoints} />
+          closedAtMs={selected.closed_at_ms} executions={executionPoints} mirrorOriginal={mirrorOriginal} />
         <SimulatorLaunchAction episodeId={selected.trade_episode_id}
           allowLocalLaunch={report.account_id === "paper"}
           owner={report.owner} sourceRevision={report.source_revision} />

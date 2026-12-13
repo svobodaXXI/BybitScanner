@@ -9,8 +9,7 @@ from urllib.error import HTTPError
 
 from Crypto.Signature import eddsa
 from tools import github_diagnostic_protocol as protocol
-from tools.github_diagnostic_transport import REQUEST_MARKER
-from tools.github_status_reporter import ISSUE_URL
+from tools.github_diagnostic_transport import ISSUE_URL, REQUEST_MARKER
 
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 PUBLIC = Path(".github/diagnostic-public.json")

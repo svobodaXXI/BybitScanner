@@ -26,8 +26,8 @@ def _derived_context_boundary(agents: str) -> bool:
 
 
 def _current_backlog_priority(backlog: str) -> dict[str, str]:
-    """Expose only the first P0 heading as a pointer, never as task authority."""
-    match = re.search(r"^##[ \t]+(P0\b[^\r\n]*)$", backlog, re.MULTILINE)
+    """Use the first current-priority heading in document order, not an older P0."""
+    match = re.search(r"^##[ \t]+((?:NOW|P0)\b[^\r\n]*)$", backlog, re.MULTILINE)
     return {
         "source": "DOCUMENTS/BACKLOG.md",
         "heading": match.group(1).strip() if match else "UNRESOLVED",
@@ -69,13 +69,13 @@ def _version(document: str) -> str:
 
 def _scope_kind(paths: Sequence[str]) -> str:
     lowered = tuple(path.lower() for path in paths)
-    if all(path == "agents.md" or path.startswith("documents/") for path in lowered):
+    if all(path in {"agents.md", "claude.md"} or path.startswith("documents/") for path in lowered):
         return "documentation"
     if any(path.startswith("terminal/frontend/") for path in lowered):
         return "frontend"
     if any(path.startswith(("terminal/", "trading/", "paper_trader/")) for path in lowered):
         return "backend_trading"
-    if any(path.startswith(("tools/project_sync/", "tools/dev/")) for path in lowered):
+    if any(path.startswith((".claude/", "tools/project_sync/", "tools/dev/")) for path in lowered):
         return "developer_workflow"
     return "project_code"
 
@@ -91,6 +91,10 @@ def _authority_refs(kind: str) -> list[str]:
         "DOCUMENTS/ASSISTANT_RULES/00-core.md#1. ROLE AND AUTHORITY",
         "DOCUMENTS/ASSISTANT_RULES/11-result-first.md#RESULT-FIRST NEXT-ACTION GATE — OWNER RULE 2026-10-17",
     ]
+    return common + _scope_authority_refs(kind)
+
+
+def _scope_authority_refs(kind: str) -> list[str]:
     routed = {
         "frontend": [
             "DOCUMENTS/PROJECT_STATE.md#TRADING_WORKSPACE_MANUAL_LIVE_TRADING_STATE",
@@ -113,7 +117,7 @@ def _authority_refs(kind: str) -> list[str]:
         ],
         "project_code": ["DOCUMENTS/PROJECT_RULES.md", "DOCUMENTS/ARCHITECTURE.md"],
     }
-    return common + routed[kind]
+    return routed[kind]
 
 
 def _active_state(state: str, kind: str) -> tuple[dict[str, str] | None, list[str]]:

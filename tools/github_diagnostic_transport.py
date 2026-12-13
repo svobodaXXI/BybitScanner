@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 import json
 
 from tools import github_diagnostic_protocol as protocol
-from tools.github_status_reporter import ISSUE_URL
+# Separate the authenticated request/response channel from status traffic.
+# Owner-reviewed fixed successor to the full historical issue #1212.
+ISSUE_URL = "https://api.github.com/repos/svobodaXXI/BybitScanner/issues/1653/comments"
 
 REQUEST_MARKER = "BYBITSCANNER_DIAGNOSTIC_REQUEST_V1\n"
 RESPONSE_MARKER = "BYBITSCANNER_DIAGNOSTIC_RESPONSE_V1\n"

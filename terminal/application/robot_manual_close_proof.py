@@ -780,6 +780,106 @@ def load_historical_robot_catapult_close(store, trade_id: str):
         return None
 
 
+def historical_catapult_fence_released(store, candidate, intent) -> bool:
+    """Retire only an exactly settled PAPER close marker, not entry authority.
+
+    Native protection can win after an unapplied catapult. Its resolved
+    obligation and immutable fill must agree with the original lot and
+    economics; an unfinished competing Market command still fences it.
+    """
+    try:
+        if (not isinstance(intent, dict) or candidate.status != "CLOSED"
+                or candidate.trading_account_id.value != "paper"
+                or candidate.robot_state["execution"]["wedge_catapult_intent"] != intent):
+            return False
+        trade = store.get_robot_trade(intent["trade_id"])
+        if (trade is None or trade.candidate_id != candidate.candidate_id
+                or trade.trading_account_id != candidate.trading_account_id
+                or trade.symbol != candidate.symbol
+                or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+                or candidate.signal_snapshot.get("pattern") != trade.pattern
+                or trade.direction != ("LONG" if trade.pattern == "Falling Wedge" else "SHORT")
+                or trade.exit_time_ms is None or trade.exit_time_ms < trade.entry_time_ms
+                or trade.updated_at_ms < trade.exit_time_ms
+                or candidate.updated_at_ms < trade.updated_at_ms):
+            return False
+        if trade.exit_reason == "CATAPULT_FULL":
+            return load_historical_robot_catapult_close(store, trade.trade_id) is not None
+        if trade.exit_reason not in ("STOP", "TAKE"):
+            return False
+        # The serialized PAPER native close may settle the lot instead.
+        # Rebuild the original catapult identity, including partial facts.
+        qty = trade.entry_quantity
+        entry_fees = robot_owned_entry_fees(store, trade)
+        gross = Decimal(0)
+        fees = entry_fees
+        remainder = None
+        net = Decimal(intent["projected_net_usdt"])
+        vwap = Decimal(intent["executable_vwap"])
+        if intent["version"] in (2, 3):
+            prior, facts = attest_wedge_manual_close_partial(
+                store, trade, candidate, historical_closed=True,
+            )
+            net, remainder = _remainder_catapult_fields(
+                trade, candidate, prior, facts, closed_ms=intent["closed_at_ms"],
+                vwap=vwap, active_stop=Decimal(intent["active_stop"]),
+                exit_fee_rate=Decimal(intent["exit_fee_rate"]),
+            )
+            qty = facts.remaining_quantity
+            if entry_fees != facts.total_entry_fees:
+                return False
+            gross = facts.realized_gross_pnl
+            fees = facts.total_entry_fees + facts.realized_exit_fees
+        elif (intent["version"] != 1
+              or "wedge_be_partial_intent" in candidate.robot_state["execution"]):
+            return False
+        if (qty is None or qty <= 0 or fees is None
+                or "robot_close_all_manual_intent" in candidate.robot_state["execution"]
+                or candidate.state_revision < intent["source_revision"] + 1
+                or intent != _catapult_identity(
+                    trade, intent["source_revision"], intent["closed_at_ms"],
+                    intent["book_received_at_ms"], intent["source_sha256"],
+                    vwap, net, remainder=remainder,
+                )):
+            return False
+        command = store.get_command(CommandId(intent["command_id"]))
+        if (store.get_paper_command_by_order_link(trade.trading_account_id,
+                                                intent["order_link_id"]) != command
+                or (command is not None and (
+                    command.current_state not in (CommandState.CANCELLED, CommandState.REJECTED,
+                                                  CommandState.FAILED)
+                    or command.normalized_quantity is None
+                    or command.normalized_quantity.value != qty))
+                or load_proven_residual_market_fill(store, trade, intent, protective=True) is not None):
+            return False
+        obligation = store.get_paper_protection_obligation_for_trade(trade.trade_id)
+        if (obligation is None or obligation.status != "RESOLVED"
+                or obligation.trading_account_id != trade.trading_account_id
+                or obligation.symbol != trade.symbol or obligation.winning_leg != trade.exit_reason
+                or obligation.observed_quantity != qty):
+            return False
+        fill = store.get_execution(ExecutionDedupKey(
+            trade.trading_account_id, Category.LINEAR, obligation.exec_id,
+        ))
+        side = OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
+        if (fill is None or fill.order_id != obligation.order_id
+                or fill.symbol != trade.symbol or fill.side is not side
+                or fill.quantity.value != qty or fill.fee < 0
+                or fill.exchange_timestamp_ms != trade.exit_time_ms
+                or fill.exchange_timestamp_ms < intent["book_received_at_ms"]
+                or fill.price.value != trade.exit_price
+                or store.load_executions_for_order(trade.trading_account_id, obligation.order_id) != (fill,)):
+            return False
+        sign = Decimal(1) if trade.direction == "LONG" else Decimal(-1)
+        gross = sign * qty * (fill.price.value - trade.average_entry) + gross
+        fees += fill.fee
+        return (gross == trade.realized_pnl_usdt and fees == trade.fees_costs_usdt
+                and (gross - fees) / (trade.entry_quantity * trade.average_entry) * 100
+                    == trade.realized_pnl_pct)
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return False
+
+
 def load_historical_robot_wedge_exit_execution_keys(store, trade_id: str) -> tuple[ExecutionDedupKey, ...]:
     """Exact autonomous Market exit keys of one CLOSED PAPER Wedge.
 

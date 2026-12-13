@@ -221,16 +221,36 @@ test("frozen Editor geometry reviews source even when browser draft storage is b
 
 
 
-test("reused Editor never exposes signal A while B loads or an archive is unavailable", async ({ page }) => {
+test("reused Editor isolates source geometry and restores unsaved drawing after returning", async ({ page }) => {
   const a = "source:BTCUSDT:5:editor-a";
   const b = "source:BTCUSDT:5:editor-b";
   const missing = "source:BTCUSDT:5:editor-missing";
   let releaseB!: () => void;
   const pendingB = new Promise<void>(resolve => { releaseB = resolve; });
   const requested: string[] = [];
+  const writes: string[] = [];
+  await page.addInitScript(() => {
+    const clear = CanvasRenderingContext2D.prototype.clearRect;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.classList.contains("drawing-overlay")) {
+        (window as typeof window & { __editableRay?: { x: number; y: number } }).__editableRay = undefined;
+      }
+      return clear.apply(this, args);
+    };
+    const original = CanvasRenderingContext2D.prototype.moveTo;
+    CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+      if (this.canvas.classList.contains("drawing-overlay") && this.strokeStyle === "#e0b45b") {
+        const marker = window as typeof window & { __editableRay?: { x: number; y: number } };
+        // The upper Scanner boundary is rendered before the lower boundary.
+        if (marker.__editableRay === undefined) marker.__editableRay = { x, y };
+      }
+      return original.call(this, x, y);
+    };
+  });
   await page.route("**/api/**", async route => {
     const request = route.request();
     const url = new URL(request.url());
+    if (request.method() === "POST" && url.pathname !== "/api/workspace/symbol") writes.push(url.pathname);
     if (url.pathname === "/api/workspace/signal-geometry") {
       const id = url.searchParams.get("signal_id") ?? "";
       requested.push(id);
@@ -279,6 +299,31 @@ test("reused Editor never exposes signal A while B loads or an archive is unavai
   const save = page.getByRole("button", { name: "Передать исправление" });
   await page.goto(target(a));
   await expect(pattern).toHaveValue("Rising Wedge");
+  const cache = (id: string) => page.evaluate((sourceId) => {
+    const key = "bybitscanner:editor-drawings:v1:BTCUSDT:5m:" + sourceId;
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw).drawings : null;
+  }, id);
+  await expect.poll(() => cache(a)).not.toBeNull();
+  const originalA = await cache(a);
+  await expect.poll(() => page.evaluate(() => (
+    (window as typeof window & { __editableRay?: { x: number; y: number } }).__editableRay ?? null
+  ))).not.toBeNull();
+  const rayStart = await page.evaluate(() => (
+    (window as typeof window & { __editableRay: { x: number; y: number } }).__editableRay
+  ));
+  const canvas = page.getByRole("application", { name: "Interactive market chart" }).locator("canvas.drawing-overlay");
+  const rect = await canvas.boundingBox();
+  expect(rect).not.toBeNull();
+  const x = rect!.x + rayStart.x;
+  const y = rect!.y + rayStart.y;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 2, y + 50, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(() => cache(a)).not.toEqual(originalA);
+  const draftA = await cache(a);
+  expect(draftA).toHaveLength(2);
   try {
     await navigate(b);
     await expect.poll(() => requested).toContain(b);
@@ -289,10 +334,19 @@ test("reused Editor never exposes signal A while B loads or an archive is unavai
     releaseB();
   }
   await expect(pattern).toHaveValue("Falling Wedge");
+  await expect.poll(async () => (await cache(b))?.[0]?.anchors?.[0]?.price).toBe(115);
+  expect(await cache(a)).toEqual(draftA);
   await navigate(missing);
   await expect(page.getByText("Исходная геометрия недоступна. Текущие свечи не заменяют исходный сигнал.")).toBeVisible();
   await expect(pattern).toHaveCount(0);
   await expect(save).toHaveCount(0);
+  // A fresh mount of A must recover the edited anchors, not B or its own seed.
+  await navigate(a);
+  await expect(pattern).toHaveValue("Rising Wedge");
+  await expect(save).toBeEnabled();
+  await expect.poll(() => cache(a)).toEqual(draftA);
+  expect(await cache(a)).not.toEqual(originalA);
+  expect(writes).toEqual([]);
 });
 
 

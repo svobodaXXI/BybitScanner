@@ -157,14 +157,16 @@ def test_source_reconstruction_and_origins_share_snapshot(tmp_path: Path, monkey
     import terminal.diary.scoped_statistics_reporter as reporter
     resolver = reporter.load_order_origins_from_connection
 
-    def concurrent_write(conn, *, account_id, verified_exit_actions=None, verified_be_stops=None):
+    def concurrent_write(conn, *, account_id, verified_exit_actions=None, verified_be_stops=None,
+                         verified_partial_reasons=None):
         # First SELECT has already established a read snapshot; writer commits
         # another fill before the resolver SELECT, but the resolver must not see it.
         add_fill(paper, account="paper", exec_id="e2", order_id="o2",
                  side="Sell", price="110", occurred=2000,
                  origin="terminal_manual", controller="manual")
         return resolver(conn, account_id=account_id, verified_exit_actions=verified_exit_actions,
-                        verified_be_stops=verified_be_stops)
+                        verified_be_stops=verified_be_stops,
+                        verified_partial_reasons=verified_partial_reasons)
 
     monkeypatch.setattr(reporter, "load_order_origins_from_connection", concurrent_write)
     snapshot = load_paper_source_snapshot(paper)

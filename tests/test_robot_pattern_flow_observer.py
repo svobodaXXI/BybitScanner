@@ -68,6 +68,939 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_native_acceleration_mask_uses_actual_halves_without_changing_gate(self):
+        from terminal.market_data import passive_box_replay as replay
+
+        record = _candidate()
+        record.signal_snapshot = {"pattern": "Triangle Compression"}
+
+        def trade(stamp, side, price, qty):
+            return SimpleNamespace(timestamp_ms=stamp, trade_id=str(stamp),
+                                   side=side, price=Decimal(price), quantity=Decimal(qty))
+
+        cases = (
+            ("LONG", (trade(1000, "Buy", "10", "1"), trade(11000, "Buy", "10", "2"),
+                      trade(12000, "Buy", "12", "2")), 2, "saturated_only"),
+            ("SHORT", (trade(1000, "Sell", "12", "1"), trade(11000, "Sell", "12", "2"),
+                       trade(12000, "Sell", "10", "2")), 2, "saturated_only"),
+            ("LONG", (trade(1000, "Sell", "10", "1"), trade(11000, "Buy", "12", "2")),
+             8, "single_print"),
+            ("LONG", (trade(1000, "Buy", "10", "2"), trade(11000, "Sell", "12", "1")),
+             15, "flat_price"),
+            ("LONG", (trade(1000, "Sell", "10", "1"), trade(11000, "Buy", "10", "2"),
+                      trade(12000, "Buy", "12", "2")), 0, None),
+        )
+        for direction, prints, mask, detail in cases:
+            with self.subTest(direction=direction, mask=mask):
+                snapshot = {"tape": {"prints": prints}}
+                long = direction == "LONG"
+                book = SimpleNamespace(event_ms=19000, available_at_ms=19000,
+                                       bids=((Decimal("12" if long else "7"), Decimal("1")),),
+                                       asks=((Decimal("13" if long else "8"), Decimal("1")),))
+                cursor = SimpleNamespace(window=lambda **_: ("OBSERVED", (book,)))
+                kwargs = dict(directions=(direction,), window=(0, 20000), decision_ms=20000,
+                              bounds_at_ms=lambda _: (Decimal("11" if not long else "9"),
+                                                      Decimal("13" if not long else "11")))
+                observed = []
+                canonical = replay.native_boundary_window_actionable(record, snapshot, cursor, **kwargs)
+                self.assertIs(canonical, mask == 0)
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs, on_acceleration=observed.append), canonical)
+                prefix = "accel_triangle_" + direction.lower() + "_"
+                self.assertIn(prefix + f"mask_{mask}", observed)
+                if detail:
+                    self.assertIn(prefix + detail, observed)
+                if mask == 2:
+                    self.assertIn(prefix + "fraction_only_local_crossing_book", observed)
+                def broken_stage(_):
+                    raise RuntimeError("diagnostic unavailable")
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs, on_acceleration=broken_stage), canonical)
+
+    def test_native_fixed_acceleration_diagnostic_uses_same_window(self):
+        from terminal.market_data import passive_box_replay as replay
+        record = _candidate()
+        record.signal_snapshot = {"pattern": "L-shape"}
+        prints = tuple(SimpleNamespace(timestamp_ms=t, trade_id=str(t), side="Buy",
+                                       price=Decimal(price), quantity=Decimal(qty))
+                       for t, price, qty in ((1000, "10", "1"), (11000, "10", "2"),
+                                             (12000, "12", "2")))
+        snapshot = {"tape": {"prints": prints}}
+        with patch.object(replay, "_l_shape_recent_scope", return_value=("BTCUSDT", "LONG")):
+            stages = []
+            kwargs = dict(window=(0, 20000), decision_ms=20000)
+            self.assertFalse(replay.native_fixed_window_actionable(record, snapshot, **kwargs))
+            self.assertFalse(replay.native_fixed_window_actionable(
+                record, snapshot, **kwargs, on_acceleration=stages.append))
+            self.assertEqual(stages, ["accel_l_shape_long_mask_2", "accel_l_shape_long_saturated_only"])
+
+    def test_native_boundary_trigger_diagnostics_preserve_boolean(self):
+        from terminal.market_data import passive_box_replay as replay
+
+        record = _candidate()
+        inside = SimpleNamespace(timestamp_ms=1000, price=Decimal("10"), side="Buy")
+        outside = SimpleNamespace(timestamp_ms=2000, price=Decimal("12"), side="Buy")
+        book = SimpleNamespace(event_ms=2500, available_at_ms=2500,
+                               bids=((Decimal("12"), Decimal("1")),),
+                               asks=((Decimal("13"), Decimal("1")),))
+        fast = SimpleNamespace(buy_wave_accelerating=True, sell_wave_accelerating=False)
+        flat = SimpleNamespace(buy_wave_accelerating=False, sell_wave_accelerating=False)
+        bounds = lambda _: (Decimal("9"), Decimal("11"))
+        cases = (
+            (flat, (inside, outside), (book,), bounds, ("LONG",),
+             False, "boundary_trigger_acceleration_absent"),
+            (fast, (outside,), (book,), bounds, ("LONG",),
+             False, "boundary_trigger_crossing_absent"),
+            (fast, (inside, outside), (), bounds, ("LONG",),
+             False, "boundary_trigger_book_unproven"),
+            (fast, (inside, outside), (book,), lambda _: None, ("LONG",),
+             False, "boundary_trigger_input_unproven"),
+            (None, (inside, outside), (book,), bounds, ("LONG",),
+             False, "boundary_trigger_input_unproven"),
+            (fast, (inside, outside), (book,), bounds, ("SHORT", "LONG"),
+             True, None),
+        )
+        for transition, prints, states, geometry, directions, expected, reason in cases:
+            with self.subTest(reason=reason), patch.object(
+                    replay, "_recent_print_transition", return_value=transition):
+                snapshot = {"tape": {"prints": prints}}
+                cursor = SimpleNamespace(window=lambda **_: ("OBSERVED", states))
+                kwargs = dict(directions=directions, window=(0, 3000),
+                              decision_ms=3000, bounds_at_ms=geometry)
+                failures = []
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs), expected)
+                self.assertIs(replay.native_boundary_window_actionable(
+                    record, snapshot, cursor, **kwargs, on_failure=failures.append), expected)
+                self.assertEqual(failures, [] if reason is None else [reason])
+
+    def test_paper_native_flow_composition_preserves_capture_only_and_binds_capital_reader(self):
+        import terminal.runtime.paper_http_server as server
+        from terminal.application import robot_portfolio
+        calls = []
+        rest = _REST({}, {}, {})
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                server, "create_bybit_rest_session", return_value=rest), patch.object(
+                robot_portfolio, "read_native_monitor_selection",
+                side_effect=lambda path, records: calls.append((path, records)) or ("approved",)):
+            path = Path(directory) / "paper.sqlite3"
+            for enabled in (False, True):
+                hub = server._paper_flow_hub(SimpleNamespace(), enabled=enabled)
+                self.assertEqual(hub.flow_only_capacity, 8 if enabled else 1)
+                if not enabled:
+                    self.assertIsNone(server._paper_flow_observer(
+                        hub, path, enabled=False, wedge_capture=False, box_capture=False))
+                observer = server._paper_flow_observer(
+                    hub, path, enabled=enabled, wedge_capture=True, box_capture=False)
+                try:
+                    self.assertIs(observer._capture_only, not enabled)
+                    if enabled:
+                        records = (object(),)
+                        self.assertEqual(observer._native_monitor_selector(records), ("approved",))
+                        self.assertEqual(calls, [(path, records)])
+                    else:
+                        self.assertIsNone(observer._native_monitor_selector)
+                        self.assertEqual(calls, [])
+                finally:
+                    observer.close()
+
+    def test_native_pool_preserves_open_management_without_protected_context(self):
+        opened, entry = _candidate(phase="OPEN"), _candidate()
+        opened.status = "OPEN"
+        opened.candidate_id = "open"
+        opened.symbol = SimpleNamespace(value="ETHUSDT")
+        for record in (opened, entry):
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+        protected = []
+        subscribed = []
+        released = []
+        hub = SimpleNamespace(
+            flow_only_capacity=2,
+            list_contexts=lambda: tuple(protected),
+            subscribe_flow_only=lambda symbol: subscribed.append(symbol) or SimpleNamespace(symbol=symbol),
+            release_flow_only=lambda symbol: released.append(symbol),
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: 240_000,
+            get_candidates=lambda: (opened, entry),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: (entry.candidate_id,))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None) as native:
+                assert observer._sync_native_pool((opened, entry), 240_000) is None
+                assert subscribed == ["ETHUSDT", "BTCUSDT"]
+                assert native.call_count == 1
+                assert native.call_args.args[0] is entry
+                protected.append(SimpleNamespace(symbol="ETHUSDT"))
+                subscribed.clear()
+                assert observer._sync_native_pool((opened, entry), 240_000) is None
+                assert subscribed == ["BTCUSDT"]
+                assert released == ["ETHUSDT"]
+        finally:
+            observer.close()
+
+
+    def test_expired_box_pin_no_longer_blocks_boundary_handoff(self):
+        from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
+
+        clock = [240_000]
+        old_context, new_context = object(), object()
+        released, retained = [], []
+        hub = SimpleNamespace(
+            release_box_flow_handoff=released.append,
+            retain_box_flow_for_promotion=lambda ctx, expires_at_ms:
+                retained.append((ctx, expires_at_ms)) or True,
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused",
+            clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        old = SimpleNamespace(end_ms=clock[0] - RECENT_BOX_MAX_AGE_MS)
+        pin = (old, old_context)
+        record = _candidate(phase="WAITING_BREAKOUT")
+        try:
+            # Successful or uncertain BOX dispatch retains the original
+            # passive pin. At its exact deadline it must still be retained.
+            observer._box_entry_pin = pin
+            observer.once()
+            self.assertIs(observer._box_entry_pin, pin)
+            self.assertEqual(released, [])
+            self.assertFalse(observer.pin_wedge_recent_for_entry(record))
+            clock[0] += 1
+            observer.once()
+            self.assertIsNone(observer._box_entry_pin)
+            self.assertEqual(released, [old_context])
+            observer.once()
+            self.assertEqual(released, [old_context])
+
+            # A different host can now pin its own valid wave. No old
+            # certificate is renewed and no protected order is touched.
+            fresh = SimpleNamespace(
+                pattern="Falling Wedge", end_ms=clock[0],
+                boundary_crossing=SimpleNamespace(wave_accelerating=True),
+            )
+            observer._boundary_recent = ((fresh,), new_context)
+            with patch.object(observer, "_boundary_receipts_current", return_value=(fresh,)):
+                self.assertTrue(observer.pin_wedge_recent_for_entry(record))
+            self.assertEqual(retained, [(new_context, clock[0] + RECENT_BOX_MAX_AGE_MS)])
+            self.assertEqual(released, [old_context])
+            observer.release_wedge_entry_pin()
+            self.assertEqual(released, [old_context, new_context])
+        finally:
+            observer.close()
+
+    def test_native_stage_summary_is_bounded_and_reports_cursor_rejection(self):
+        clock = [240_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(), _REST({}, {}, {}), "unused",
+            clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        try:
+            self.assertIsNone(observer._native_cursor_checkpoint(
+                None, None, None, decision=clock[0], on_failure=observer._native_stage))
+            with patch("terminal.market_data.pattern_flow_observer.LOGGER.info") as log:
+                observer._log_native_stages(clock[0])
+                observer._native_stage("window_unproven")
+                observer._log_native_stages(clock[0] + 59_999)
+                log.assert_not_called()
+                observer._log_native_stages(clock[0] + 60_000)
+                log.assert_called_once()
+                self.assertEqual(json.loads(log.call_args.args[1]), {
+                    "cursor_snapshot_unavailable": 1, "window_unproven": 1})
+                self.assertEqual(observer._native_stage_counts, {})
+        finally:
+            observer.close()
+
+    def test_native_pool_recovers_unchanged_unproven_lease(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        first = _candidate()
+        first.snapshot_sha256 = "a" * 64
+        first.updated_at_ms = 180_000
+        clock = [240_000]
+        contexts = {}
+        retired = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def retire(context):
+            retired.append(context)
+            del contexts[context.symbol]
+            return True
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, retire_unproven_flow_only=retire,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: (first,),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: (first.candidate_id,))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool((first,), clock[0])
+                original = contexts["BTCUSDT"]
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool((first,), clock[0])
+                self.assertEqual(retired, [])
+                clock[0] += 1
+                observer._sync_native_pool((first,), clock[0])
+                self.assertEqual(retired, [original])
+                self.assertIsNot(contexts["BTCUSDT"], original)
+                self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_late_l200_snapshot_retires_only_bad_lease_and_bounds_retry(self):
+        from copy import deepcopy
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        host, source, _, _, _, now = fixture.recent_fixture()
+        _, fresh, _, _, _, next_now = fixture.recent_fixture(day_offset=8000)
+        first, peer = _candidate(), _candidate()
+        peer.candidate_id = "peer"
+        peer.symbol = SimpleNamespace(value="ETHUSDT")
+        for record in (first, peer):
+            record.updated_at_ms = host.updated_at_ms
+            record.snapshot_sha256 = "a" * 64
+        bad = deepcopy(source)
+        _, frame = bad["book_frames"][0]
+        bad["book_frames"] = ((frame["ts"] + 2001, frame), *bad["book_frames"][1:])
+        healthy = deepcopy(source)
+        healthy["tape"]["symbol"] = "ETHUSDT"
+        healthy["subscription_acks"] = {
+            key.replace("BTCUSDT", "ETHUSDT"): value
+            for key, value in healthy["subscription_acks"].items()
+        }
+        for _, frame in healthy["book_frames"]:
+            frame["topic"] = "orderbook.200.ETHUSDT"
+            frame["data"]["s"] = "ETHUSDT"
+        snapshots = {"BTCUSDT": bad, "ETHUSDT": healthy}
+        contexts = {}
+        retired = []
+        clock = [now]
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def retire(context):
+            self.assertIs(contexts[context.symbol], context)
+            retired.append(context)
+            del contexts[context.symbol]
+            return True
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, retire_unproven_flow_only=retire,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+            private_passive_wedge_snapshot=lambda context: snapshots[context.symbol],
+        )
+        records = (first, peer)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: records,
+        )
+        observer.bind_native_monitor_selection(lambda _: tuple(r.candidate_id for r in records))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, context: (r, 1, context)), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window",
+                    return_value=None):
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                self.assertEqual([c.symbol for c in retired], ["BTCUSDT"])
+                self.assertNotIn("BTCUSDT", observer._native_pool)
+                self.assertEqual(observer._native_stage_counts["cursor_late_receipt"], 1)
+                self.assertEqual(observer._native_stage_counts["retired_late_receipt"], 1)
+                peer_context = contexts["ETHUSDT"]
+                peer_cursor = observer._native_pool["ETHUSDT"][2][2]
+
+                clock[0] = next_now
+                # A second bad source cannot create a subscription retry storm.
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                replacement = contexts["BTCUSDT"]
+                self.assertIsNot(replacement, retired[0])
+                self.assertEqual(len(retired), 1)
+                self.assertIsNone(observer._native_pool["BTCUSDT"][2])
+
+                # A genuine new epoch/snapshot restores the unchanged host.
+                snapshots["BTCUSDT"] = {**fresh, "book_epoch": 2}
+                self.assertIsNone(observer._sync_native_pool(records, clock[0]))
+                self.assertIs(contexts["BTCUSDT"], replacement)
+                self.assertIsNotNone(observer._native_pool["BTCUSDT"][2])
+                self.assertIs(contexts["ETHUSDT"], peer_context)
+                self.assertIs(observer._native_pool["ETHUSDT"][2][2], peer_cursor)
+                self.assertEqual(len(retired), 1)
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_idle_hosts_yield_to_unserved_candidate(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe, release_flow_only=release,
+            retire_unproven_flow_only=lambda context: False,
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])
+                retained = contexts["BTCUSDT"]
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "XRPUSDT"})
+                self.assertIs(contexts["BTCUSDT"], retained)
+                self.assertEqual(released, ["ETHUSDT"])
+                self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_idle_activity_probe_prioritizes_active_peer_without_evicting_warm_host(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+        hub = SimpleNamespace(
+            flow_only_capacity=2, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+            retire_unproven_flow_only=lambda context: False,
+        )
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+
+        def response(symbol, offsets):
+            return {"retCode": 0, "time": clock[0], "result": {
+                "category": "linear", "list": [
+                    {"symbol": symbol, "time": str(clock[0] - age)} for age in offsets
+                ],
+            }}
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                first = contexts["BTCUSDT"]
+                rest.recent = response("XRPUSDT", (114532,))
+                observer._probe_native_activity()
+                self.assertEqual(observer._native_activity["XRPUSDT"], (clock[0], False))
+                observer._probe_native_activity()
+                self.assertEqual(len(rest.requests), 1)
+                clock[0] += 8000
+                rest.recent = response("ADAUSDT", (21000, 15000, 1590))
+                observer._probe_native_activity()
+                self.assertEqual(observer._native_activity["ADAUSDT"], (clock[0], True))
+                self.assertEqual(len(rest.requests), 2)
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ETHUSDT"})
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                clock[0] = 240_000 + NATIVE_PROBE_TURN_MS
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "ADAUSDT"})
+                self.assertIs(contexts["BTCUSDT"], first)
+                self.assertEqual(len(rest.requests), 2)
+        finally:
+            observer.close()
+
+    def test_native_live_activity_distinguishes_warm_sparse_and_unknown_prefix(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        now = 240_000
+        cursor = SimpleNamespace(symbol="BTCUSDT", generation=1)
+
+        def sample(offsets, *, ack=210_000, invalid=0):
+            return {
+                "tape": {"symbol": cursor.symbol, "generation": 1,
+                         "invalid_frames": invalid, "prints": tuple(
+                             ObservedPrint(str(i), now-age, i, "Buy",
+                                           Decimal("100"), Decimal("1"), now-age)
+                             for i, age in enumerate(offsets))},
+                "subscription_acks": {
+                    topic: {"received_at_ms": ack} for topic in
+                    ("orderbook.200.BTCUSDT", "publicTrade.BTCUSDT")},
+            }
+
+        hint = PatternFlowObserver._native_live_activity
+        self.assertIs(hint(sample((21000, 15000, 1500)), cursor, now), True)
+        self.assertIs(hint(sample((21000, 15000)), cursor, now), False)
+        self.assertIs(hint(sample(()), cursor, now), False)
+        self.assertIs(hint(sample((21000, 1500)), cursor, now), False)
+        self.assertIsNone(hint(sample((15000, 1500)), cursor, now))
+        self.assertIsNone(hint(sample((), ack=221000), cursor, now))
+        self.assertIsNone(hint(sample((21000, 15000, 1500), invalid=1), cursor, now))
+        self.assertIsNone(hint(sample((21000, 15000, -1)), cursor, now))
+
+    def test_native_pool_renews_activity_from_live_tape_and_preserves_warmed_source(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+
+        def detach(context):
+            s = context.symbol
+            offsets = (21000, 15000, 1500) if s == "BTCUSDT" else ()
+            return {"tape": {"symbol": s, "generation": 1, "invalid_frames": 0,
+                             "prints": tuple(ObservedPrint(
+                                 str(i), clock[0]-age, i, "Buy", Decimal("100"),
+                                 Decimal("1"), clock[0]-age)
+                                 for i, age in enumerate(offsets))},
+                    "subscription_acks": {topic: {"received_at_ms": 210_000}
+                                          for topic in ("orderbook.200."+s, "publicTrade."+s)}}
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            context = lease[2]
+            return None, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        hub = SimpleNamespace(flow_only_capacity=2, list_contexts=lambda: (),
+                              subscribe_flow_only=subscribe, release_flow_only=release,
+                              private_passive_wedge_snapshot=detach)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                first = contexts["BTCUSDT"]
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], True))
+                self.assertEqual(observer._native_activity["ETHUSDT"], (clock[0], False))
+                clock[0] += NATIVE_PROBE_TURN_MS - 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], True))
+                self.assertEqual(released, [])
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT", "XRPUSDT"})
+                self.assertIs(contexts["BTCUSDT"], first)
+                self.assertEqual(released, ["ETHUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_early_sparse_yield_requires_live_proof_and_fresh_peer(self):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        from terminal.market_data.pattern_flow_observer import RECENT_BOX_WINDOW_MS
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+        active = set()
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+            return True
+
+        def detach(context):
+            symbol = context.symbol
+            offsets = (21000, 15000, 1500) if symbol in active else ()
+            return {"tape": {"symbol": symbol, "generation": 1, "invalid_frames": 0,
+                             "prints": tuple(ObservedPrint(
+                                 str(i), clock[0]-age, i, "Buy", Decimal("100"),
+                                 Decimal("1"), clock[0]-age)
+                                 for i, age in enumerate(offsets))},
+                    "subscription_acks": {topic: {"received_at_ms": 240_000}
+                                          for topic in ("orderbook.200."+symbol,
+                                                        "publicTrade."+symbol)}}
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            context = lease[2]
+            return None, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        hub = SimpleNamespace(flow_only_capacity=2, list_contexts=lambda: (),
+                              subscribe_flow_only=subscribe, release_flow_only=release,
+                              private_passive_wedge_snapshot=detach)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary",
+                    side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint", side_effect=checkpoint), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window", return_value=None):
+                observer._sync_native_pool(tuple(records), clock[0])
+                original = contexts.copy()
+                clock[0] += RECENT_BOX_WINDOW_MS + 4000
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])  # Unknown peers cannot evict.
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], False))
+                self.assertEqual(observer._native_activity["ETHUSDT"], (clock[0], False))
+                observer._native_activity["XRPUSDT"] = (clock[0], True)
+                observer._native_pool_actionable = {observer._native_pool["BTCUSDT"][0]}
+                active.add("ETHUSDT")  # Recovered after the last sparse hint.
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(released, [])  # Actionable and recovered both stay.
+                active.clear()
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                # Exactly one positive peer gets one early slot. The other
+                # warm host stays instead of yielding to the unknown ADA.
+                self.assertEqual(set(contexts), {"ETHUSDT", "XRPUSDT"})
+                self.assertIs(contexts["ETHUSDT"], original["ETHUSDT"])
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
+        clock = [240_000]
+        rest = _REST({"retCode": 1}, {}, {})
+        observer = PatternFlowObserver(SimpleNamespace(), rest, "unused",
+                                       clock_ms=lambda: clock[0], get_candidates=lambda: ())
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        try:
+            observer._native_activity_candidates = ("ADAUSDT",)
+            observer._last_recent_request_ms = clock[0] - 7999
+            observer._probe_native_activity()
+            self.assertEqual(rest.requests, [])
+            clock[0] += 1
+            observer._probe_native_activity()
+            self.assertEqual(observer._native_activity["ADAUSDT"], (clock[0], None))
+            self.assertEqual(len(rest.requests), 1)
+            self.assertEqual(observer._last_recent_request_ms, clock[0])
+        finally:
+            observer.close()
+
+    def test_native_print_wakeup_coalesces_and_retains_rest_cadence(self):
+        # Virtual monotonic and wall clocks: same ingress burst, one pass
+        # at the first bounded idle/REST slot rather than the next 8s poll.
+        elapsed = [0.0]
+        observer = PatternFlowObserver(
+            SimpleNamespace(), _REST({}, {}, {}), "unused",
+            clock_ms=lambda: 240_000 + int(elapsed[0] * 1000),
+            get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        observer._native_wakeup_bound = True
+        observer._hub.unbind_native_flow_wakeup = lambda event: None
+        def wait(delay):
+            elapsed[0] += delay
+            return observer._stop.is_set()
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.time.monotonic",
+                       side_effect=lambda: elapsed[0]), patch.object(
+                    observer._stop, "wait", side_effect=wait):
+                for _ in range(100):
+                    observer._native_wakeup.set()
+                self.assertTrue(observer._wait_for_pass(8.0))
+                self.assertEqual(elapsed[0], 1.0)
+                self.assertFalse(observer._native_wakeup.is_set())
+                self.assertEqual(observer._native_stage_counts["event_wakeup"], 1)
+                observer._last_recent_request_ms = observer._clock()
+                observer._native_wakeup.set()
+                # A pending burst is not another REST budget. It cannot
+                # accelerate the following pass before the 8s shared slot.
+                self.assertTrue(observer._wait_for_pass(8.0))
+                self.assertEqual(elapsed[0], 9.0)
+                self.assertEqual(observer._native_stage_counts["event_wakeup"], 1)
+                observer._native_wakeup.set()
+                observer._stop.set()
+                self.assertFalse(observer._wait_for_pass(8.0))
+            self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_wakeup_no_events_keeps_original_poll(self):
+        observer = PatternFlowObserver(
+            SimpleNamespace(unbind_native_flow_wakeup=lambda event: None),
+            _REST({}, {}, {}), "unused", get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        observer._native_wakeup_bound = True
+        try:
+            with patch.object(observer._native_wakeup, "wait", return_value=False) as wait:
+                self.assertTrue(observer._wait_for_pass(8.0))
+                wait.assert_called_once_with(8.0)
+            self.assertNotIn("event_wakeup", observer._native_stage_counts)
+        finally:
+            observer.close()
+
+    def test_native_pool_cadence_excludes_work_without_catch_up_or_early_rest(self):
+        clock = [180_000]
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: ()), _REST({}, {}, {}),
+            "unused", clock_ms=lambda: clock[0], get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        delays = []
+        def wait(delay):
+            delays.append(delay)
+            return len(delays) == 3
+        def work(*, include_recent):
+            self.assertTrue(include_recent)
+            if len(delays) == 1:
+                observer._last_recent_request_ms = 181_000
+                clock[0] = 183_000
+            else:
+                observer._last_recent_request_ms = 189_000
+                clock[0] = 198_000
+        try:
+            with patch.object(observer._stop, "wait", side_effect=wait), patch.object(
+                    observer, "once", side_effect=work), patch(
+                    "terminal.market_data.pattern_flow_observer.time.monotonic",
+                    side_effect=(0, 3, 9, 18)):
+                observer._run()
+            self.assertEqual(delays, [8.0, 6.0, 8.0])
+            # An independently called legacy pass also obeys the shared
+            # request interval in pool mode, before even reading contexts.
+            clock[0] = 196_999
+            with patch.object(observer._hub, "list_contexts", side_effect=AssertionError):
+                self.assertEqual(observer._certify_closed_window((), 180_000, None), 0)
+            self.assertEqual(observer._attempted, set())
+            self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_selected_native_pool_warms_independently_and_serves_ready_peer(self):
+        self._selected_native_pool_ready_peer(competing_flat=False)
+
+    def test_selected_native_pool_skips_complete_nonaccelerating_box_window(self):
+        self._selected_native_pool_ready_peer(competing_flat=True)
+
+    def test_selected_native_pool_turn_advances_only_after_rest_attempt(self):
+        self._selected_native_pool_ready_peer(competing_flat=False, both_ready=True)
+
+    def test_selected_native_pool_accepts_receipts_arriving_during_detach(self):
+        self._selected_native_pool_ready_peer(
+            competing_flat=False, both_ready=True, clock_during_detach=True)
+
+    def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False,
+                                         clock_during_detach=False):
+        from copy import deepcopy
+        from dataclasses import replace
+        from terminal.market_data.passive_box_replay import (
+            recent_box_window, native_fixed_window_actionable,
+        )
+        from tests.test_sustained_absorption import L200WindowTests
+
+        fixture = L200WindowTests()
+        first, source1, _, recent1, _, now = fixture.recent_fixture()
+        later, raw2, _, recent2, window2, next_now = fixture.recent_fixture(
+            day_offset=0 if competing_flat or both_ready else 8000)
+        later.candidate_id = "box-robot-2"
+        later.symbol = SimpleNamespace(value="ETHUSDT")
+        later.signal_snapshot["identity"]["symbol"] = "ETHUSDT"
+        later.snapshot_sha256 = "b" * 64
+        source2 = deepcopy(raw2)
+        source2["tape"]["symbol"] = "ETHUSDT"
+        source2["subscription_acks"] = {key.replace("BTCUSDT", "ETHUSDT"): value
+                                        for key, value in source2["subscription_acks"].items()}
+        for _, frame in source2["book_frames"]:
+            frame["topic"] = frame["topic"].replace("BTCUSDT", "ETHUSDT")
+            frame["data"]["s"] = "ETHUSDT"
+        for row in recent2["result"]["list"]:
+            row["symbol"] = "ETHUSDT"
+        cold = {**source2, "book_frames": tuple(row for row in source2["book_frames"] if row[0] <= now),
+                "tape": {**source2["tape"], "prints": tuple(p for p in source2["tape"]["prints"]
+                                                         if p.received_at_ms <= now)}}
+        self.assertTrue(cold["book_frames"])
+        if competing_flat:
+            # Complete, fresh, independently bracketable window, but no
+            # price progression in the intended LONG direction.
+            source2["tape"]["prints"] = tuple(
+                replace(print_, price=Decimal("100")) for print_ in source2["tape"]["prints"])
+            for row in recent2["result"]["list"]:
+                row["price"] = "100"
+            cold = source2
+        elif both_ready:
+            cold = source2
+        else:
+            self.assertLess(len(cold["book_frames"]), len(source2["book_frames"]))
+        contexts = {symbol: SimpleNamespace(symbol=symbol) for symbol in ("BTCUSDT", "ETHUSDT")}
+        snapshots = {"BTCUSDT": source1, "ETHUSDT": cold}
+        leases, released, callbacks = set(), [], []
+        clock = [now]
+        if clock_during_detach:
+            clock[0] = max(received for received, _ in source2["book_frames"]) - 1
+            self.assertLess(clock[0], now)
+        def detach(ctx):
+            if clock_during_detach:
+                # The first snapshot contains a receipt that arrived during
+                # this pass, after the initial cohort decision timestamp.
+                clock[0] = now
+            return snapshots[ctx.symbol]
+        def subscribe(symbol):
+            leases.add(symbol)
+            return contexts[symbol]
+        def release(symbol):
+            released.append(symbol)
+            leases.discard(symbol)
+        hub = SimpleNamespace(flow_only_capacity=2, subscribe_flow_only=subscribe,
+            release_flow_only=release, promote_flow_research_book=lambda ctx, rolling=False: True,
+            private_passive_wedge_snapshot=detach,
+            retain_box_flow_for_promotion=lambda ctx, expires_at_ms: True,
+            release_box_flow_handoff=lambda ctx: None,
+            list_contexts=lambda: ())
+        records = [later, first]  # colder source has first policy priority
+        rest = _REST(recent2 if both_ready else recent1, None, None)
+        observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records), box_capture_path=Path("unused-box.json"))
+        observer.bind_box_entry_callback(lambda host, epoch: callbacks.append((host.candidate_id, epoch)))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        def hosts(_db, _now, *, candidate_id=None):
+            return tuple((record, 2) for record in records if record.candidate_id == candidate_id)
+        archive_turns = []
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
+                    observer, "_save_box_capture", side_effect=lambda *args: archive_turns.append(
+                        (len(rest.requests), len(callbacks)))):
+                if both_ready:
+                    # Warming or a deferred native turn must not count as a
+                    # REST attempt (for example when OPEN management wins).
+                    for _ in range(2):
+                        chosen = observer._sync_flow_probe(tuple(records))
+                        self.assertEqual(chosen[0].candidate_id, later.candidate_id)
+                    self.assertIsNone(observer._native_pool_last)
+                    self.assertEqual(rest.requests, [])
+                    self.assertEqual(archive_turns, [])
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    self.assertEqual(callbacks, [(later.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(archive_turns, [(1, 1)],
+                                     "archive must follow REST and owner notification")
+                    self.assertEqual(rest.requests[0][1]["symbol"], "ETHUSDT")
+                    self.assertEqual(observer._native_pool_last, later.candidate_id)
+                    self.assertTrue(observer.pin_box_recent_for_entry(later))
+                    pin = observer._box_entry_pin
+                    # The pinned host may change revision or leave the selected
+                    # cohort during promotion. Do not release its original source.
+                    records[:] = [first]
+                    identity, context, _ = observer._native_pool["BTCUSDT"]
+                    observer._native_pool["BTCUSDT"] = identity, context, None
+                    self.assertIsNone(observer._sync_flow_probe(tuple(records)))
+                    self.assertIsNotNone(observer._native_pool["BTCUSDT"][2])
+                    self.assertIs(observer._box_entry_pin, pin)
+                    self.assertIsNotNone(observer.get_pinned_box_recent(later))
+                    self.assertEqual(released, [])
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(callbacks, [(later.candidate_id, 2)])
+                    observer.release_box_entry_pin()
+                    records[:] = [later, first]
+                    chosen = observer._sync_flow_probe(tuple(records))
+                    self.assertEqual(chosen[0].candidate_id, first.candidate_id)
+                    self.assertEqual(len(rest.requests), 1)
+                    self.assertEqual(released, [])
+                    return
+                self.assertEqual(observer.once(include_recent=True), 0)
+                self.assertEqual(callbacks, [(first.candidate_id, 2)])
+                self.assertEqual(leases, {"BTCUSDT", "ETHUSDT"})
+                self.assertEqual(released, [])
+                self.assertEqual(len(rest.requests), 1)
+                self.assertIsNotNone(observer.get_box_recent(first))
+                self.assertIsNone(observer.get_box_recent(later))
+                cursor = observer._native_pool["ETHUSDT"][2][2]
+                if competing_flat:
+                    # Prove the peer was skipped by the existing necessary
+                    # impulse predicate, NOT because it lacked source data.
+                    self.assertEqual(recent_box_window(later, source2, cursor, decision_ms=now), window2)
+                    self.assertFalse(native_fixed_window_actionable(
+                        later, source2, window=window2, decision_ms=now))
+                    self.assertEqual(rest.requests[0][1]["symbol"], "BTCUSDT")
+                else:
+                    snapshots["ETHUSDT"] = source2
+                    clock[0] = next_now
+                    rest.recent = recent2
+                    self.assertEqual(observer.once(include_recent=True), 0)
+                    self.assertEqual(callbacks, [(first.candidate_id, 2), (later.candidate_id, 2)])
+                    self.assertEqual(len(rest.requests), 2)
+                    self.assertEqual(rest.requests[-1][1]["symbol"], "ETHUSDT")
+                    self.assertIs(observer._native_pool["ETHUSDT"][2][2], cursor)
+                    self.assertEqual(released, [])
+                    self.assertIsNotNone(observer.get_box_recent(later))
+                    self.assertIsNone(observer.get_box_recent(first))
+                records[:] = [later]
+                observer.once()
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(leases, {"ETHUSDT"})
+        finally:
+            observer.close()
+        self.assertEqual(leases, set())
+
     def test_capture_only_wedge_subscribes_without_robot_or_rest_evidence(self):
         """Independent Wedge diagnostic never certifies or changes admission."""
         requests = []
@@ -350,6 +1283,64 @@ class ObserverTests(unittest.TestCase):
             )
             self.assertEqual(rest.requests, [])
         finally:
+            observer.close()
+
+    def test_open_wedge_management_progress_across_minutes_with_native_ready(self):
+        # Seven stable OPEN hosts exceed the six existing closed-M1 turns.
+        # Test scheduling in isolation; exact source certification is covered
+        # separately by the real fading-source and native entry regressions.
+        clock = [PatternFlowSourceTests.CLOSE + 5_000]
+        hosts, contexts = [], []
+        for i in range(7):
+            host = _candidate(phase="OPEN")
+            host.status = "OPEN"
+            host.candidate_id = f"open-{i}"
+            host.symbol = SimpleNamespace(value=f"COIN{i}USDT")
+            context = _Context({})
+            context.symbol = host.symbol.value
+            def snapshot():
+                closed = clock[0] // 60_000 * 60_000
+                return {"generation": 0, "invalid_frames": 0, "prints": (
+                    SimpleNamespace(trade_id="previous", timestamp_ms=closed - 90_000),
+                    SimpleNamespace(trade_id="current", timestamp_ms=closed - 30_000),
+                )}
+            context.impulse_observation = SimpleNamespace(snapshot=snapshot)
+            hosts.append(host)
+            contexts.append(context)
+        native = _candidate()
+        native.candidate_id = "native-ready"
+        observer = PatternFlowObserver(
+            SimpleNamespace(list_contexts=lambda: tuple(contexts)),
+            _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(hosts) + (native,),
+        )
+        observer._boundary_selected = (native,)
+        def native_turn():
+            observer._last_recent_request_ms = clock[0]
+            return 0
+        try:
+            with patch.object(observer, "_sync_flow_probe", return_value=None), patch.object(
+                    observer, "recent_once", side_effect=native_turn) as native_pass, patch(
+                    "terminal.market_data.pattern_flow_observer.certified_snapshot",
+                    return_value=None):
+                start = PatternFlowSourceTests.CLOSE
+                for offset in (5_000, 13_000, 21_000, 29_000, 37_000, 45_000):
+                    clock[0] = start + offset
+                    observer.once(include_recent=True)
+                first = [params["symbol"] for url, params in observer._rest.requests
+                         if url.endswith("/recent-trade")]
+                self.assertEqual(first, [host.symbol.value for host in hosts[:6]])
+                self.assertEqual(len(observer._rest.requests), 18)
+                clock[0] = start + 53_000
+                observer.once(include_recent=True)
+                native_pass.assert_called_once()
+                clock[0] = start + 65_000
+                observer.once(include_recent=True)
+                self.assertEqual(observer._rest.requests[-3][1]["symbol"],
+                                 hosts[6].symbol.value)
+                self.assertEqual(len(observer._rest.requests), 21)
+        finally:
+            observer._boundary_selected = None
             observer.close()
 
     def test_open_wedge_certifies_source_only_fade_on_same_candidate(self):
@@ -968,7 +1959,11 @@ class ObserverTests(unittest.TestCase):
         record = SimpleNamespace(symbol=Symbol("BTCUSDT"), trading_account_id=runtime._paper_account_id)
         with patch("terminal.runtime.paper_runtime.time.time", return_value=2):
             runtime._robot_command_dispatcher.return_value = None
-            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT reason=OWNER_RESULT_NONE",
+            ])
             observer.release_triangle_entry_pin.assert_called_once_with()
             runtime._release_robot_entry_coverage.assert_called_once_with("BTCUSDT")
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 1)
@@ -988,7 +1983,11 @@ class ObserverTests(unittest.TestCase):
             runtime._release_robot_entry_coverage.assert_not_called()
             runtime._robot_command_dispatcher.side_effect = None
             observer.pin_triangle_recent_for_entry.return_value = False
-            self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            with self.assertLogs("terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT reason=DISPATCH_PIN_REFUSED",
+            ])
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 3)
             observer.pin_wedge_recent_for_entry.return_value = True
             observer.get_pinned_wedge_recent.return_value = SimpleNamespace(end_ms=1000)
@@ -1001,6 +2000,27 @@ class ObserverTests(unittest.TestCase):
             self.assertIs(runtime._dispatch_wedge_impulse_entry(record, 7), committed)
             observer.release_wedge_entry_pin.assert_called_once_with()
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 5)
+
+    def test_boundary_commit_refusal_collects_reason_without_order_or_io(self):
+        from contextlib import nullcontext
+        from terminal.application.triangle_impulse_entry import commit_triangle_impulse_entry
+        store = SimpleNamespace(
+            in_robot_admission_transaction=lambda: False,
+            robot_admission_transaction=nullcontext,
+            get_robot_candidate=lambda _: None,
+        )
+        def forbidden(*_args, **_kwargs):
+            self.fail("missing candidate must refuse before any other operation")
+        rejection = []
+        result = commit_triangle_impulse_entry(
+            store, candidate_id="missing", expected_revision=1,
+            expected_ready_version=1, get_pinned_receipt=forbidden,
+            get_book=forbidden, coverage_ready=forbidden, tick_size=None,
+            daily_marks=forbidden, clock_ms=forbidden, create_entry=forbidden,
+            rejection=rejection,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(rejection, ["COMMIT_CANDIDATE_OR_REVISION"])
 
     def test_wedge_uses_same_selected_recent_lease_without_triangle_authority(self):
         from copy import deepcopy
@@ -1186,6 +2206,15 @@ class ObserverTests(unittest.TestCase):
             observer.close()
 
     def test_triangle_uses_selected_recent_lease_and_rejects_late_return(self):
+        self._triangle_selected_recent_lease(ascending=False)
+
+    def test_ascending_native_uses_same_lease_and_long_only_receipt(self):
+        self._triangle_selected_recent_lease(ascending=True)
+
+    def test_descending_native_uses_same_lease_and_short_only_receipt(self):
+        self._triangle_selected_recent_lease(ascending=False, descending=True)
+
+    def _triangle_selected_recent_lease(self, *, ascending, descending=False):
         from copy import deepcopy
         from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
@@ -1212,9 +2241,44 @@ class ObserverTests(unittest.TestCase):
                 "upper_touch_points": [{"index": 99, "price": "101", "counted": True}],
             },
         }
+        if ascending:
+            geometry.update(
+                geometry_family="ascending_triangle",
+                upper_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "ascending_triangle", "valid": True,
+                "first_wave_single": True, "resistance": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 91.0},
+                                       {"index": 92, "price": 101.0}],
+            }
+        if descending:
+            geometry.update(
+                geometry_family="descending_triangle",
+                upper_line={"slope": -1.0, "intercept": 204.0},
+                lower_line={"slope": 0.0, "intercept": 101.0},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "descending_triangle", "valid": True,
+                "first_wave_single": True, "support": 101.0,
+                "first_wave_height": 10.0,
+                "first_wave_anchors": [{"index": 90, "price": 111.0},
+                                       {"index": 92, "price": 101.0}],
+            }
+            geometry["touches"] = {
+                "lower_touch_points": [{"index": 99, "price": "101", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+            }
+        pattern = ("Descending Triangle" if descending else
+                   "Ascending Triangle" if ascending else "Triangle Compression")
+        direction = "SHORT" if descending else "LONG"
         source_ms = 1_500_000
         record.signal_snapshot = {
-            "pattern": "Triangle Compression", "symbol": record.symbol.value,
+            "pattern": pattern,
+            "symbol": record.symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
             "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
@@ -1226,10 +2290,32 @@ class ObserverTests(unittest.TestCase):
         })
         self.assertIsNone(record.robot_state["direction"])
         self.assertEqual(triangle_flow_bounds(record, window[0]),
+                         (Decimal("101"), Decimal("103")) if descending else
                          (Decimal("99"), Decimal("101")))
         frames = deepcopy(original["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**original, "book_frames": frames}
+        if descending:
+            # Reflect every source fact, including the independent REST overlap.
+            # The production short-side join and observer remain unmodified.
+            def reflected_price(price):
+                return str(Decimal("202") - Decimal(price))
+            mirrored_frames = []
+            for stamp, frame in frames:
+                data = frame["data"]
+                mirrored_frames.append((stamp, {**frame, "data": {**data,
+                    "b": [[reflected_price(price), qty] for price, qty in data["a"]],
+                    "a": [[reflected_price(price), qty] for price, qty in data["b"]],
+                }}))
+            prints = tuple(replace(p, price=Decimal(reflected_price(p.price)),
+                                   side="Sell" if p.side == "Buy" else "Buy")
+                           for p in detached["tape"]["prints"])
+            detached = {**detached, "book_frames": tuple(mirrored_frames),
+                        "tape": {**detached["tape"], "prints": prints}}
+            recent = deepcopy(recent)
+            for row in recent["result"]["list"]:
+                row["price"] = reflected_price(row["price"])
+                row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
         snapshots = [detached]
         ctx = _Context(detached["tape"])
         calls, notifications, pins = [], [], []
@@ -1260,7 +2346,7 @@ class ObserverTests(unittest.TestCase):
                 self.assertTrue(observer.recent_once())
                 results = observer.get_triangle_recent(record)
                 self.assertEqual(len(results), 1)
-                self.assertEqual(results[0].absorption.direction, "LONG")
+                self.assertEqual(results[0].absorption.direction, direction)
                 self.assertFalse(results[0].trading_authorized)
                 self.assertEqual(notifications, [(record.candidate_id, 2)])
                 self.assertEqual(len(rest.requests), 1)
@@ -1278,6 +2364,25 @@ class ObserverTests(unittest.TestCase):
                     detached["book_frames"] + ((received, gap),)}
                 self.assertIsNone(observer.get_pinned_triangle_recent(record))
                 snapshots[0] = detached
+                if ascending or descending:
+                    self.assertEqual(results[0].pattern, pattern)
+                    self.assertEqual(record.robot_state["pattern"], pattern)
+                    self.assertEqual(observer._boundary_scope(record, now), (direction,))
+                    invalid = deepcopy(record)
+                    invalid.robot_state["direction"] = "LONG" if descending else "SHORT"
+                    self.assertEqual(observer.get_triangle_recent(invalid), ())
+                    self.assertEqual(observer._boundary_scope(record, now+45*60_000), ())
+                    self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
+                    late = replace(detached["tape"]["prints"][-1], trade_id="flat-triangle-return",
+                                   timestamp_ms=window[1]+1, received_at_ms=window[1]+1,
+                                   price=Decimal("102" if descending else "100"))
+                    snapshots[0] = {**detached, "tape": {**detached["tape"],
+                        "prints": detached["tape"]["prints"] + (late,)}}
+                    self.assertEqual(observer.get_triangle_recent(record), ())
+                    self.assertIsNone(observer.get_pinned_triangle_recent(record))
+                    observer.release_triangle_entry_pin()
+                    self.assertEqual(pins, [])
+                    return  # Shared Admission/owned execution integration is a separate gate.
                 # Same real geometry + exact observed flow + independent
                 # executable READY book, no candle-derived direction.
                 from robot_entry_limit import (
@@ -1499,6 +2604,25 @@ class ObserverTests(unittest.TestCase):
     def test_triangle_native_paper_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False)
 
+    def test_ascending_native_m5_admission_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, ascending=True)
+
+    def test_descending_native_m5_admission_entry_fill_protection_and_take(self):
+        # A distinct synthetic instrument: ordinary lot normalization alone
+        # fits the existing reservation; no risk-budget or sizing override.
+        self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True)
+
+    def test_ascending_scanner_produced_m5_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, ascending=True, scanner_produced=True)
+
+    def test_descending_scanner_produced_m5_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True,
+                                    scanner_produced=True)
+
+    def test_descending_native_m5_refuses_normalized_loss_above_reservation(self):
+        # Preserve the original 0.001-step fixture and its exact refusal.
+        self._native_boundary_entry(wedge=False, descending=True)
+
     def test_wedge_native_paper_entry_reuses_first_reservation(self):
         self._native_boundary_entry(wedge=True)
 
@@ -1532,9 +2656,11 @@ class ObserverTests(unittest.TestCase):
 
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
-                               retry_over_budget=False):
+                               retry_over_budget=False, ascending=False, descending=False,
+                               descending_safe_lot=False, scanner_produced=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
+        from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds, initialize_state, wedge_flow_bounds
         from scanner_geometry_cursor import (
             build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
@@ -1548,6 +2674,9 @@ class ObserverTests(unittest.TestCase):
         from tests.test_sustained_absorption import L200WindowTests
 
         triangle = not (wedge or l_shape or mirror)
+        compression = ascending or descending
+        direction = "SHORT" if descending else "LONG"
+        pattern = "Descending Triangle" if descending else "Ascending Triangle"
         # Account predates Moscow midnight; the real daily-loss gate stays on.
         offset = 20_000 * 86_400_000
         raw, detached, _, recent, window, now = L200WindowTests().recent_fixture(day_offset=offset)
@@ -1568,15 +2697,114 @@ class ObserverTests(unittest.TestCase):
                 upper_line={"slope": -2, "intercept": 303},
                 lower_line={"slope": -1, "intercept": 200},
                 apex={"index": 103, "price": 97, "valid_intersection": True})
+        if ascending:
+            geometry.update(
+                geometry_family="ascending_triangle",
+                upper_line={"slope": 0.0, "intercept": 101.0, "anchor_index": 92},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "ascending_triangle", "valid": True,
+                "first_wave_single": True, "resistance": 101.0,
+                "first_wave_height": 10.0,
+                "primary_anchor": 90, "secondary_anchor": 92,
+                "first_wave_anchors": [{"index": 90, "price": 91.0, "type": "low"},
+                                       {"index": 92, "price": 101.0, "type": "high"}],
+            }
+        if descending:
+            geometry.update(
+                geometry_family="descending_triangle",
+                upper_line={"slope": -1.0, "intercept": 204.0},
+                lower_line={"slope": 0.0, "intercept": 101.0, "anchor_index": 92},
+                apex={"index": 103, "price": 101.0, "valid_intersection": True},
+            )
+            geometry["pair_metrics"]["anchor_sequence"] = {
+                "family": "descending_triangle", "valid": True,
+                "first_wave_single": True, "support": 101.0,
+                "first_wave_height": 10.0,
+                "primary_anchor": 90, "secondary_anchor": 92,
+                "first_wave_anchors": [{"index": 90, "price": 111.0, "type": "high"},
+                                       {"index": 92, "price": 101.0, "type": "low"}],
+            }
+            geometry["touches"] = {
+                "lower_touch_points": [{"index": 99, "price": "101", "counted": True}],
+                "upper_touch_points": [{"index": 99, "price": "103", "counted": True}],
+            }
         source_ms = offset + 1_500_000
         snapshot = {
-            "pattern": "Falling Wedge" if wedge else "Triangle Compression", "symbol": symbol.value,
+            "pattern": (pattern if compression else
+                        "Falling Wedge" if wedge else "Triangle Compression"),
+            "symbol": symbol.value,
             "geometry": geometry, "scanner_source_timeframe": "5",
             "scanner_source_candle_time_ms": source_ms, "robot_handoff_ready": True,
             "robot_geometry": project_frozen_geometry_to_robot_1m(geometry, source_timeframe="5"),
             "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
                 geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
         }
+        expected_terms = (Decimal("101"), Decimal("91" if descending else "111"))
+        if scanner_produced:
+            # Use the same causal candle shape already tested by the geometry
+            # suite. Translate the INPUT candles to the existing L2 fixture's
+            # flat level; never modify the resulting geometry or handoff.
+            import importlib.util
+            import sys
+            from types import ModuleType
+            from tests.test_geometry_ascending_triangle import _candles
+
+            # This PAPER-only suite deliberately has no local config.py.
+            # Load the real Scanner module in an isolated namespace with
+            # only its unused external I/O imports replaced. All detector,
+            # scoring, confirmation and handoff functions remain real.
+            def forbidden_io(*args, **kwargs):
+                raise AssertionError("offline Scanner test attempted external I/O")
+
+            config = ModuleType("config")
+            config.TIMEFRAME, config.CANDLE_LIMIT = "5", 200
+            config.MODE, config.MIN_SCORE = "hunter", 60
+            candles = ModuleType("analyzer.candles")
+            candles.load_candles = forbidden_io
+            charts = ModuleType("analyzer.charts")
+            charts.create_chart = forbidden_io
+            reports = ModuleType("analyzer.reports")
+            reports.create_report = forbidden_io
+            spec = importlib.util.spec_from_file_location(
+                "analyzer._offline_compression_core",
+                Path(__file__).resolve().parents[1] / "analyzer" / "core.py",
+            )
+            core = importlib.util.module_from_spec(spec)
+            with patch.dict(sys.modules, {"config": config, "analyzer.candles": candles,
+                                           "analyzer.charts": charts, "analyzer.reports": reports}):
+                spec.loader.exec_module(core)
+            self.assertTrue(compression)
+            frame = _candles().iloc[:206].copy()
+            for column in ("open", "high", "low", "close"):
+                frame[column] = (frame[column] - 9.1).round(8)
+            if descending:
+                old_high, old_low = frame.high.copy(), frame.low.copy()
+                frame["open"] = 202 - frame.open
+                frame["close"] = 202 - frame.close
+                frame["high"] = 202 - old_low
+                frame["low"] = 202 - old_high
+            frame["time"] = [source_ms - (len(frame)-1-i)*300_000
+                             for i in range(len(frame))]
+            frame["volume"] = float("nan")
+            with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+                result = core._ascending_result(symbol.value, "5", frame, direction=direction)
+            self.assertIsNotNone(result, "Scanner detector/confirmation refused closed M5 fixture")
+            self.assertEqual(result["pattern"], pattern)
+            self.assertTrue(result["signal"]["approved"], result["signal"])
+            self.assertEqual(result["confirmation"]["direction"], "WAIT")
+            self.assertTrue(result["robot_handoff_ready"])
+            self.assertEqual(result["scanner_source_candle_time_ms"], source_ms)
+            snapshot = {key: value for key, value in result.items()
+                        if key != "_frozen_geometry_candles"}
+            snapshot["symbol"] = symbol.value
+            sequence = snapshot["geometry"]["pair_metrics"]["anchor_sequence"]
+            first, second = sequence["first_wave_anchors"]
+            height = abs(Decimal(str(first["price"])) - Decimal(str(second["price"])))
+            level = Decimal(str(sequence["support" if descending else "resistance"]))
+            self.assertEqual(level, Decimal("101"))
+            expected_terms = (level, level - height if descending else level + height)
         state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
                                       "signal_snapshot": snapshot}) if wedge else
                     initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot}))
@@ -1608,6 +2836,29 @@ class ObserverTests(unittest.TestCase):
         frames = deepcopy(detached["book_frames"])
         frames[-3][1]["data"]["b"] = [["101.5", "10"]]
         detached = {**detached, "book_frames": frames}
+
+        def reflected_price(price):
+            return str(Decimal("202") - Decimal(price))
+
+        if descending:
+            # Mirror the synthetic L2 and publicTrade evidence, including REST
+            # overlap; production receipt, Admission and execution stay real.
+            mirrored_frames = []
+            for stamp, frame in frames:
+                data = frame["data"]
+                mirrored_frames.append((stamp, {**frame, "data": {**data,
+                    "b": [[reflected_price(price), qty] for price, qty in data["a"]],
+                    "a": [[reflected_price(price), qty] for price, qty in data["b"]],
+                }}))
+            prints = tuple(replace(p, price=Decimal(reflected_price(p.price)),
+                                   side="Sell" if p.side == "Buy" else "Buy")
+                           for p in detached["tape"]["prints"])
+            detached = {**detached, "book_frames": tuple(mirrored_frames),
+                        "tape": {**detached["tape"], "prints": prints}}
+            recent = deepcopy(recent)
+            for row in recent["result"]["list"]:
+                row["price"] = reflected_price(row["price"])
+                row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
         ctx = _Context(detached["tape"])
         hub = SimpleNamespace(
             list_contexts=lambda: (ctx,),
@@ -1620,6 +2871,8 @@ class ObserverTests(unittest.TestCase):
         )
         clock = [offset - 4 * 3_600_000]
         def book(bid, ask):
+            if descending:
+                bid, ask = reflected_price(ask), reflected_price(bid)
             return NormalizedOrderBook(
                 symbol=symbol, health=BookHealth.READY, received_at_ms=clock[0],
                 bids=(PriceLevel(Price(Decimal(bid)), Quantity(Decimal("1000"))),),
@@ -1632,6 +2885,10 @@ class ObserverTests(unittest.TestCase):
         provider = SimpleNamespace(get_book=lambda _: current_book[0],
                                    get_current_book_update=lambda _: None)
         instrument = _instrument(symbol.value)
+        if descending_safe_lot:
+            self.assertTrue(descending)
+            instrument = replace(instrument, quantity_step=Decimal("0.03"),
+                                 min_order_quantity=Decimal("0.03"))
         with tempfile.TemporaryDirectory() as temp, patch("time.time", side_effect=lambda: clock[0] / 1000 + 0.0001), patch.dict(
                 os.environ, {"BYBITSCANNER_PAPER_DAILY_LOSS_GATE": "ENABLED",
                              "ROBOT_MIN_ENTRY_RR": "1.5",
@@ -1641,7 +2898,8 @@ class ObserverTests(unittest.TestCase):
                 db, book_provider=provider, instrument_snapshot=instrument,
                 instrument_provider=lambda _: instrument,
                 robot_closed_candle_provider=lambda _: None,
-                robot_latest_geometry_index_provider=lambda *_: 105,
+                robot_latest_geometry_index_provider=lambda *_: (
+                    snapshot["geometry"]["current_index"] + 5 if scanner_produced else 105),
             ))
             observer = None
             try:
@@ -1661,7 +2919,29 @@ class ObserverTests(unittest.TestCase):
                     return owner.store.save_robot_candidate_state(
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
-                record = runtime.call(stage)
+                if compression:
+                    from robot_candidate_store import create_signal_snapshot
+                    from terminal.application.robot_admission import admit_robot_candidate, RobotAdmissionRejected
+                    from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
+                    candidates = Path(temp) / "scanner-candidates"
+                    identity = "descending-native-e2e" if descending else "ascending-native-e2e"
+                    create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id=identity)
+                    create_signal_snapshot(snapshot, timeframe="5", store_dir=candidates, candidate_id="ascending-duplicate")
+                    def admit(owner, candidate_id):
+                        with owner.store.robot_admission_transaction():
+                            return admit_robot_candidate(candidate_id, store_dir=candidates,
+                                transaction_store=owner.store, mark_legacy_approved=False,
+                                clock_ms=lambda: clock[0])
+                    record, created = runtime.call(lambda owner: admit(owner, identity))
+                    self.assertTrue(created)
+                    self.assertEqual(record.signal_snapshot["pattern"], pattern)
+                    self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)
+                    self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)))
+                    with self.assertRaises(RobotAdmissionRejected):
+                        runtime.call(lambda owner: admit(owner, "ascending-duplicate"))
+                else:
+                    record = runtime.call(stage)
                 from terminal.application.robot_portfolio import collect_portfolio_facts
                 def occupied(owner):
                     facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
@@ -1833,8 +3113,17 @@ class ObserverTests(unittest.TestCase):
                 else:
                     self.assertEqual(len(observer.get_triangle_recent(record)), 1)
                     self.assertTrue(observer.pin_triangle_recent_for_entry(record))
-                    self.assertEqual(triangle_flow_bounds(record, window[0]),
-                                     (Decimal("99"), Decimal("101")))
+                    flow_bounds = triangle_flow_bounds(record, window[0])
+                    if scanner_produced:
+                        self.assertIsNotNone(flow_bounds)
+                        lower, upper = flow_bounds
+                        self.assertEqual(lower if descending else upper, expected_terms[0])
+                        self.assertLess(lower, Decimal("102" if descending else "100"))
+                        self.assertGreater(upper, Decimal("102" if descending else "100"))
+                    else:
+                        self.assertEqual(flow_bounds,
+                                         (Decimal("101"), Decimal("103")) if descending else
+                                         (Decimal("99"), Decimal("101")))
                     pin = observer.pin_triangle_recent_for_entry
                     source_current = observer.triangle_impulse_source_current
                     intent_key = "triangle_impulse_intent"
@@ -1845,9 +3134,141 @@ class ObserverTests(unittest.TestCase):
                         with patch.object(owner._robot_breakout_monitor, "_get_closed_candle",
                                           side_effect=AssertionError("Triangle candle entry forbidden")):
                             self.assertFalse(owner._robot_breakout_monitor._advance_one(record))
-                    committed = runtime.call(commit)
-                    self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                    if compression:
+                        receipt, = observer.get_triangle_recent(record)
+                        self.assertEqual(receipt.pattern, pattern)
+                        self.assertEqual(receipt.absorption.direction, direction)
+                        from robot_protection import (
+                            RobotProtectionError, triangle_frozen_reference_target,
+                            triangle_latest_opposite_extreme,
+                        )
+                        self.assertEqual(triangle_frozen_reference_target(record.signal_snapshot, direction),
+                                         expected_terms)
+                        with self.assertRaises(RobotProtectionError):
+                            triangle_latest_opposite_extreme(record.signal_snapshot, "LONG" if descending else "SHORT")
+                        invalid = deepcopy(record.signal_snapshot)
+                        del invalid["geometry"]["pair_metrics"]["anchor_sequence"]["first_wave_anchors"]
+                        with self.assertRaises(RobotProtectionError):
+                            triangle_frozen_reference_target(invalid, direction)
+                        runtime.call(verify_no_candle_entry)
+                        self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)))
+                    if compression:
+                        from robot_entry_limit import freeze_triangle_impulse_intent, RobotEntryLimitError
+
+                        freeze_trace = []
+
+                        def trace_freeze(*args, **kwargs):
+                            try:
+                                result = freeze_triangle_impulse_intent(*args, **kwargs)
+                            except RobotEntryLimitError as exc:
+                                cause = exc
+                                while cause is not None:
+                                    freeze_trace.append(f"{type(cause).__name__}: {cause}")
+                                    cause = cause.__cause__
+                                raise
+                            freeze_trace.append("protected quote frozen")
+                            return result
+
+                        from terminal.application import triangle_impulse_entry, robot_reentry_adapter, robot_portfolio
+                        reserve = triangle_impulse_entry.reserve_triangle_first_impulse
+                        propose = robot_reentry_adapter.triangle_first_impulse_campaign_proposal
+                        capital_available = robot_portfolio.entry_capital_available
+
+                        def trace_reserve(*args, **kwargs):
+                            result = reserve(*args, **kwargs)
+                            freeze_trace.append(f"reservation returned {result is not None}")
+                            return result
+
+                        def trace_propose(*args, **kwargs):
+                            result = propose(*args, **kwargs)
+                            freeze_trace.append(f"campaign proposal: {result is not None}")
+                            return result
+
+                        def trace_capital(*args, **kwargs):
+                            result = capital_available(*args, **kwargs)
+                            freeze_trace.append(f"capital available: {result}")
+                            return result
+
+                        class TracedRollback(triangle_impulse_entry._RollbackEntry):
+                            def __init__(self, message):
+                                freeze_trace.append(f"rollback: {message}")
+                                super().__init__(message)
+
+                        # Observe actual owner decisions; no extra quote,
+                        # clock, reserve, order or risk evaluation.
+                        with patch("robot_entry_limit.freeze_triangle_impulse_intent", side_effect=trace_freeze), \
+                             patch.object(triangle_impulse_entry, "reserve_triangle_first_impulse", side_effect=trace_reserve), \
+                             patch.object(robot_reentry_adapter, "triangle_first_impulse_campaign_proposal", side_effect=trace_propose), \
+                             patch.object(robot_portfolio, "entry_capital_available", side_effect=trace_capital), \
+                             patch.object(triangle_impulse_entry, "_RollbackEntry", TracedRollback):
+                            committed = runtime.call(commit)
+                        if descending and not descending_safe_lot:
+                            self.assertIsNone(committed, freeze_trace)
+                            self.assertEqual(freeze_trace, [
+                                "protected quote frozen", "campaign proposal: True",
+                                "capital available: True", "reservation returned True",
+                                "rollback: Triangle normalized risk or source no longer admissible",
+                            ])
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                                record.candidate_id)), record)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                                account, symbol)), ())
+                            self.assertFalse(runtime.call(lambda owner: owner.store.load_active_robot_entry_orders(
+                                account, symbol)))
+                            self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                                account, record.candidate_id)))
+                            self.assertIsNone(runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(
+                                account, symbol)))
+                            self.assertEqual(runtime.call(occupied), 0)
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_runtime_state(
+                                account)).recovery_status, "READY")
+                            return
+                        self.assertIsNotNone(
+                            committed, f"native {pattern} entry refused; freeze trace={freeze_trace!r}")
+                        if descending_safe_lot:
+                            intent = committed.robot_state["execution"][intent_key]
+                            self.assertEqual(Decimal(intent["price"]), Decimal("100"))
+                            self.assertEqual(Decimal(intent["stop_price"]), Decimal("101.5"))
+                            self.assertEqual(Decimal(intent["quantity"]), Decimal("2.49"))
+                            self.assertEqual(Decimal(intent["maximum_allowed_loss"]), Decimal("4.55"))
+                            self.assertEqual(Decimal(intent["reserved_loss"]), Decimal("4.534041"))
+                            self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
+                                account, record.candidate_id)), Decimal("4.55"))
+                    else:
+                        committed = runtime.call(commit)
+                        self.assertIsNotNone(committed, "native Triangle admission/entry refused")
+                    if compression:
+                        self.assertEqual(committed.signal_snapshot, record.signal_snapshot)
+                        self.assertEqual(committed.robot_state["pattern"], pattern)
+                        self.assertEqual(committed.robot_state["direction"], direction)
+                        self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                            account, record.candidate_id)), 1)
+                        self.assertIsNone(runtime.call(commit))
                 order_id = committed.robot_state["execution"]["limit_order_id"]
+                if not mirror:
+                    # An actual durable standalone LIMIT must be a bounded
+                    # account obligation, not a global ban on other symbols.
+                    from mirror_retest_sidecar import read_account_facts
+                    from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
+                    from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+
+                    def prove_pending(owner):
+                        store = owner.store
+                        with store.read_snapshot():
+                            order = store.get_paper_limit(order_id, account)
+                            loss = Decimal(committed.robot_state["execution"][intent_key]["reserved_loss"])
+                            self.assertEqual(native_pending_entry_loss(store, committed, order), loss)
+                            tampered = deepcopy(committed)
+                            tampered.robot_state["execution"][intent_key]["reserved_loss"] = "0.01"
+                            self.assertIsNone(native_pending_entry_loss(store, tampered, order))
+                            marks = lambda: ({}, 5000)
+                            facts = read_account_facts(store, account, now_ms=clock[0], daily_marks=marks)
+                            self.assertIn(loss, facts.committed_worst_case_usdt)
+                            self.assertGreater(_box_impulse_account_limit(
+                                store, account, now_ms=clock[0], daily_marks=marks), 0)
+
+                    runtime.call(prove_pending)
                 self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
                                  "MIRROR_IMPULSE_ENTRY" if mirror else "L_SHAPE_IMPULSE_ENTRY" if l_shape else
@@ -1883,7 +3304,7 @@ class ObserverTests(unittest.TestCase):
                 trade = runtime.call(lambda owner: owner.store.get_open_robot_trade_for_symbol(account, symbol))
                 self.assertIsNotNone(trade, "native ordered event did not finalize the Triangle fill")
                 self.assertEqual(trade.candidate_id, record.candidate_id)
-                self.assertEqual(trade.direction, "LONG")
+                self.assertEqual(trade.direction, direction)
                 self.assertEqual(trade.entry_path, "LIMIT")
                 self.assertGreater(trade.entry_quantity, 0)
                 key = PositionKey(account, Category.LINEAR, symbol, 0)
@@ -1895,12 +3316,23 @@ class ObserverTests(unittest.TestCase):
                 from terminal.domain.models import OrderSide
                 self.assertEqual(protection.status, "confirmed_active")
                 self.assertIsNone(protection.pending_command_id)
+                exit_side = OrderSide.BUY if descending else OrderSide.SELL
                 self.assertEqual(protection.stop_loss, normalize_limit_price(
-                    trade.stop_price, instrument.tick_size, OrderSide.SELL))
+                    trade.stop_price, instrument.tick_size, exit_side))
                 self.assertEqual(protection.take_profit, normalize_limit_price(
-                    trade.take_price, instrument.tick_size, OrderSide.SELL))
-                self.assertLess(protection.stop_loss, trade.average_entry)
-                self.assertGreater(protection.take_profit, trade.average_entry)
+                    trade.take_price, instrument.tick_size, exit_side))
+                if descending:
+                    self.assertGreater(protection.stop_loss, trade.average_entry)
+                    self.assertLess(protection.take_profit, trade.average_entry)
+                else:
+                    self.assertLess(protection.stop_loss, trade.average_entry)
+                    self.assertGreater(protection.take_profit, trade.average_entry)
+                if compression:
+                    frozen_intent = committed.robot_state["execution"][intent_key]
+                    reference, geometric_target = expected_terms
+                    self.assertEqual(Decimal(frozen_intent["take_price"]),
+                                     reference + (geometric_target-reference)*Decimal("0.90"))
+                    self.assertEqual(trade.take_price, Decimal(frozen_intent["take_price"]))
                 if mirror:
                     self.assertEqual(trade.stop_price, Decimal("100.6") - instrument.tick_size)
                     self.assertEqual(trade.take_price, Decimal(snapshot["mirror_entry"]["target"]))
@@ -2090,7 +3522,10 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(len(runtime.call(lambda owner: owner.store.load_robot_reentry_campaign_trades(
                         account, record.candidate_id))), 2)
                 # The same ordered production protection path executes the TAKE.
-                take = protection.take_profit
+                # event() takes the original LONG-coordinate prices; mirror
+                # the actual SHORT TAKE back before constructing the book.
+                take = (Decimal(reflected_price(protection.take_profit))
+                        if descending else protection.take_profit)
                 event("triangle-take", str(take + instrument.tick_size),
                       str(take + 2 * instrument.tick_size))
                 closed = runtime.call(lambda owner: owner.store.get_robot_trade(trade.trade_id))
@@ -2883,6 +4318,7 @@ class ObserverTests(unittest.TestCase):
         clock_time[0] = PatternFlowSourceTests.CLOSE + 120_001
         self.assertIsNone(observer.get(_candidate()))
         observer.close()
+
 
 
 if __name__ == "__main__":

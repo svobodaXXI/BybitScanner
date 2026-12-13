@@ -31,6 +31,7 @@ export function DomPanel({
   onFastLimitPriceSelect,
   onOwnOrderCancel = () => {},
   ownOrdersReadOnly = false,
+  ownOrdersAccountLabel = "PAPER",
   positionSummary = null,
   onViewportGeometryChange,
 }: {
@@ -44,6 +45,7 @@ export function DomPanel({
   onFastLimitPriceSelect?: (price: string) => void;
   onOwnOrderCancel?: (orderId: string) => void;
   ownOrdersReadOnly?: boolean;
+  ownOrdersAccountLabel?: "PAPER" | "MAIN";
   /** Only a proven Robot-linked PAPER position; display-only. */
   positionSummary?: PaperOpenPosition | null;
   onViewportGeometryChange?: (geometry: DomViewportGeometry) => void;
@@ -240,7 +242,7 @@ export function DomPanel({
               <span className="order-dots">
                 {orders.map((order) => ownOrdersReadOnly ? (
                   <span
-                    aria-label={`PAPER Limit ${order.id}`}
+                    aria-label={`${ownOrdersAccountLabel} Limit ${order.id}`}
                     className={`order-dot ${order.side.toLowerCase()}`}
                     key={order.id}
                     title={`${order.notionalUsdt} USDT · только просмотр`}

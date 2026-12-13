@@ -48,7 +48,7 @@ from mirror_retest_observer import (
 )
 from retest_account_risk import position_worst_case_loss_usdt
 from robot_candidate_store import load_candidate
-from terminal.application.paper_daily_equity import paper_daily_equity_facts_in_transaction
+from terminal.application.paper_daily_equity import msk_day_start_ms
 from terminal.application.robot_autopilot import daily_loss_gate_enabled, daily_loss_gate_facts
 from terminal.domain.models import Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
@@ -157,8 +157,11 @@ def read_account_facts(
 
     from terminal.application.robot_autopilot_shadow import _daily_loss_gate
 
-    business_date = paper_daily_equity_facts_in_transaction(
-        reader, account, as_of_ms=now_ms, marks={}, max_mark_age_ms=0).business_date_msk
+    # The audit partition depends only on the explicit clock, not on account equity.
+    # The authoritative daily-loss gate below still replays the full journal once.
+    if type(now_ms) is not int:
+        raise ValueError("explicit integer as_of_ms and non-negative max_mark_age_ms are required")
+    business_date, _ = msk_day_start_ms(now_ms)
     decisions = reader.load_robot_auto_decisions_for_admission(
         account, candidate_ref="", source_identity="", policy_version="",
         business_date_msk=str(business_date))
@@ -176,14 +179,31 @@ def read_account_facts(
         committed.append(position_worst_case_loss_usdt(
             direction=trade.direction, quantity=trade.entry_quantity, entry_price=trade.average_entry,
             stop_price=trade.stop_price, fee_rate=PAPER_FEE_RATE))
-    for candidate in reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN")):
-        if reader.load_active_paper_limits(account, Symbol(candidate.symbol.value)):
-            # Pending entry: a Box grid's frozen whole-grid net STOP loss bounds it (counted on top of any
-            # filled part: conservative); any other pending entry is unproven (-> WAIT).
+    candidates = reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+    # Within the existing owner Admission snapshot, one authoritative
+    # account-wide read replaces N symbol reads. No caller-supplied rows or
+    # cached risk inputs; off-owner observation retains its original path.
+    limits_by_symbol = None
+    if candidates and reader.in_robot_admission_transaction():
+        limits_by_symbol = {}
+        for order in reader.load_active_paper_limits_for_account(account):
+            limits_by_symbol.setdefault(order.symbol.value, []).append(order)
+    for candidate in candidates:
+        orders = (reader.load_active_paper_limits(account, Symbol(candidate.symbol.value))
+                  if limits_by_symbol is None else limits_by_symbol.get(candidate.symbol.value, ()))
+        if orders:
+            # Box retains the existing conservative whole-grid bound.
+            # Standalone native entry risk uses the same durable proof as
+            # the entry account guard; any other obligation stays unknown.
             snapshot = candidate.signal_snapshot or {}
-            plan = snapshot.get("plan") if snapshot.get("pattern") == "IKIGAI_BOX" else None
-            loss = ((plan or {}).get("full_position") or {}).get("net_stop_loss")
-            committed.append(Decimal(str(loss)) if loss is not None else None)
+            if snapshot.get("pattern") == "IKIGAI_BOX":
+                plan = snapshot.get("plan")
+                loss = ((plan or {}).get("full_position") or {}).get("net_stop_loss")
+                committed.append(Decimal(str(loss)) if loss is not None else None)
+            else:
+                from terminal.application.triangle_impulse_entry import native_pending_entry_loss
+                committed.append(native_pending_entry_loss(reader, candidate, orders[0])
+                                 if len(orders) == 1 else None)
     return AccountFacts(daily_gate=gate, committed_worst_case_usdt=committed)
 
 

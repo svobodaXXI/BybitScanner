@@ -32,6 +32,15 @@ const fmtDuration = (seconds: number) =>
     ? `${Math.floor(seconds / 3600)}h${Math.floor((seconds % 3600) / 60)}m`
     : `${Math.floor(seconds / 60)}m`;
 
+// Owner-signal archives require A/F0 before B/F1. Apply that order to a
+// new draft's preview and commit, not to existing drawings or stored evidence.
+function ownerSignalFibonacciDraft(drawing: DrawingObject, chronological: boolean): DrawingObject {
+  return chronological && drawing.type === "fibonacci" && drawing.anchors.length === 2 &&
+    drawing.anchors[0].logical > drawing.anchors[1].logical
+    ? { ...drawing, anchors: [drawing.anchors[1], drawing.anchors[0]] }
+    : drawing;
+}
+
 export function DrawingOverlay({
   drawings,
   referenceDrawings = [],
@@ -40,6 +49,7 @@ export function DrawingOverlay({
   magnet,
   candles,
   candleAligned = false,
+  chronologicalOwnerFibonacci = false,
   priceScaleWidth = 64,
   coordinates,
   onCommit,
@@ -57,6 +67,8 @@ export function DrawingOverlay({
   candles: readonly Candle[];
   /** Review-only: submitted pivot times must refer to exact frozen candles. */
   candleAligned?: boolean;
+  /** Independent owner signal only: preview and commit new F0/F1 in A→B order. */
+  chronologicalOwnerFibonacci?: boolean;
   /** Reserve the right price axis for scaling rather than drawing gestures. */
   priceScaleWidth?: number;
   coordinates: DrawingCoordinates;
@@ -143,7 +155,7 @@ export function DrawingOverlay({
       ...referenceDrawings,
       ...drawings,
       ...(draftRef.current && !drawings.some((item) => item.id === draftRef.current?.id)
-        ? [draftRef.current]
+        ? [ownerSignalFibonacciDraft(draftRef.current, chronologicalOwnerFibonacci)]
         : []),
     ]) {
       if (drawing.hidden) continue;
@@ -242,7 +254,7 @@ export function DrawingOverlay({
       ctx.restore();
     }
     ctx.restore();
-  }, [drawings, referenceDrawings, pointOf, selectedId, coordinates, priceFormatter, priceScaleWidth]);
+  }, [drawings, referenceDrawings, pointOf, selectedId, coordinates, priceFormatter, priceScaleWidth, chronologicalOwnerFibonacci]);
   useEffect(() => {
     redraw();
     const id = requestAnimationFrame(redraw);
@@ -573,7 +585,7 @@ export function DrawingOverlay({
       (draftRef.current?.type === "fibonacci" || draftRef.current?.type === "ruler") &&
       draftRef.current.anchors.length === 2
     ) {
-      const completed = draftRef.current;
+      const completed = ownerSignalFibonacciDraft(draftRef.current, chronologicalOwnerFibonacci);
       onCommit([...drawings, completed]);
       onSelect(completed.id);
       draftRef.current = null;

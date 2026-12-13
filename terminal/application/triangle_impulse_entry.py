@@ -17,8 +17,9 @@ from robot_entry_limit import (
     L_SHAPE_IMPULSE_LIMIT_MODE, freeze_l_shape_impulse_intent,
     MIRROR_IMPULSE_LIMIT_MODE, freeze_mirror_impulse_intent,
 )
+from robot_state_machine import TRIANGLE_PATTERN, TRIANGLE_PATTERNS, triangle_pattern_directions
 from terminal.api.models import CommandResultStatus
-from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit
+from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit, _box_reject
 from terminal.application.robot_admission import (
     PAPER_ACCOUNT_ID, reserve_triangle_first_impulse, read_wedge_impulse_reservation,
     read_l_shape_impulse_reservation, read_mirror_impulse_reservation,
@@ -118,7 +119,7 @@ class _RollbackEntry(PersistenceError):
 def commit_triangle_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size,
-    daily_marks, clock_ms, create_entry, max_book_age_ms=1000,
+    daily_marks, clock_ms, create_entry, max_book_age_ms=1000, rejection=None,
 ):
     """Commit first risk reservation, real ENTRY and exact candidate link together.
 
@@ -132,13 +133,13 @@ def commit_triangle_impulse_entry(
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
-        max_book_age_ms=max_book_age_ms, wedge=False)
+        max_book_age_ms=max_book_age_ms, wedge=False, rejection=rejection)
 
 
 def commit_wedge_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size,
-    daily_marks, clock_ms, create_entry, max_book_age_ms=1000,
+    daily_marks, clock_ms, create_entry, max_book_age_ms=1000, rejection=None,
 ):
     """Reuse the atomic native owner transaction and existing first-attempt risk.
 
@@ -150,13 +151,13 @@ def commit_wedge_impulse_entry(
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
-        max_book_age_ms=max_book_age_ms, wedge=True)
+        max_book_age_ms=max_book_age_ms, wedge=True, rejection=rejection)
 
 
 def commit_l_shape_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size,
-    daily_marks, clock_ms, create_entry, max_book_age_ms=1000,
+    daily_marks, clock_ms, create_entry, max_book_age_ms=1000, rejection=None,
 ):
     """Atomic native first L-shape entry; runtime binding is a separate caller."""
     return _commit_boundary_impulse_entry(
@@ -164,13 +165,13 @@ def commit_l_shape_impulse_entry(
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
-        max_book_age_ms=max_book_age_ms, wedge=False, l_shape=True)
+        max_book_age_ms=max_book_age_ms, wedge=False, l_shape=True, rejection=rejection)
 
 
 def commit_mirror_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size,
-    daily_marks, clock_ms, create_entry, prepared_campaign, max_book_age_ms=1000,
+    daily_marks, clock_ms, create_entry, prepared_campaign, max_book_age_ms=1000, rejection=None,
 ):
     """Atomic first MIRROR order with both existing risk contracts."""
     return _commit_boundary_impulse_entry(
@@ -179,17 +180,17 @@ def commit_mirror_impulse_entry(
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         daily_marks=daily_marks, clock_ms=clock_ms, create_entry=create_entry,
         max_book_age_ms=max_book_age_ms, wedge=False, mirror=True,
-        prepared_campaign=prepared_campaign)
+        prepared_campaign=prepared_campaign, rejection=rejection)
 
 
 def _commit_boundary_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, daily_marks,
     clock_ms, create_entry, max_book_age_ms, wedge, l_shape=False, mirror=False,
-    prepared_campaign=None,
+    prepared_campaign=None, rejection=None,
 ):
     patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
     mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
         WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
     phase = MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
@@ -205,14 +206,14 @@ def _commit_boundary_impulse_entry(
             if (record is None or record.trading_account_id != account
                     or record.status != "APPROVED" or record.state_revision != expected_revision
                     or record.signal_snapshot.get("pattern") not in patterns):
-                return None
+                return _box_reject(rejection, "COMMIT_CANDIDATE_OR_REVISION")
             # Reuse the current conservative account-risk collector. It
             # refuses unknown/unbounded pending obligations (including
             # non-Box working LIMITs) rather than inventing spare capacity.
             maximum = _box_impulse_account_limit(
                 store, account, now_ms=clock_ms(), daily_marks=daily_marks)
             if maximum is None or not maximum.is_finite() or maximum <= 0:
-                return None
+                return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
             book = get_book(record.symbol.value)
             reserve = (read_mirror_impulse_reservation if mirror else read_l_shape_impulse_reservation if l_shape else
                        read_wedge_impulse_reservation if wedge else reserve_triangle_first_impulse)
@@ -222,7 +223,7 @@ def _commit_boundary_impulse_entry(
                     expected_ready_version=expected_ready_version,
                     get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
                     coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
-                    max_book_age_ms=max_book_age_ms,
+                    max_book_age_ms=max_book_age_ms, rejection=rejection,
                 )
             except PersistenceError as error:
                 if wedge or l_shape or mirror:
@@ -230,9 +231,10 @@ def _commit_boundary_impulse_entry(
                 # A canonical Triangle reservation can refuse a STOP retry.
                 # Roll back the complete owner transaction, never leave an
                 # attempted reservation or uncertain order behind.
+                _box_reject(rejection, "COMMIT_TRIANGLE_RESERVATION_ROLLBACK")
                 raise _RollbackEntry("Triangle campaign reservation refused") from error
             if reserved is None:
-                return None
+                return _box_reject(rejection, "COMMIT_RESERVATION_REFUSED")
             quote, intent, proposal = reserved
             attempt_index = store.get_robot_reentry_attempt_index(account, candidate_id)
             receipt = get_pinned_receipt(record)
@@ -270,6 +272,7 @@ def _commit_boundary_impulse_entry(
             if (not source_current()
                     or store.get_robot_paper_limit_by_create_action(
                         account, record.symbol, intent["client_action_id"]) is not None):
+                _box_reject(rejection, "COMMIT_SOURCE_OR_ACTION_CHANGED")
                 raise _RollbackEntry("Triangle source/action no longer pristine")
             # This creates the actual normalized quantity and native Robot
             # ENTRY origin marker in the SAME uncommitted transaction.
@@ -277,6 +280,7 @@ def _commit_boundary_impulse_entry(
             if (getattr(result, "status", None) is not CommandResultStatus.COMPLETED
                     or getattr(result, "reason_code", None) == "duplicate_action"
                     or not getattr(result, "order_id", None)):
+                _box_reject(rejection, "COMMIT_LIMIT_GUARD_REFUSED")
                 raise _RollbackEntry("Triangle native LIMIT guard rejected")
             order = store.get_robot_paper_limit_by_create_action(
                 account, record.symbol, intent["client_action_id"])
@@ -289,6 +293,7 @@ def _commit_boundary_impulse_entry(
                        <= intent["expires_at_ms"]
                     or store.load_active_robot_entry_orders(account, record.symbol).get(
                         order.order_id.value) != (record.symbol, expected_ready_version)):
+                _box_reject(rejection, "COMMIT_NORMALIZED_LIMIT_UNPROVEN")
                 raise _RollbackEntry("Triangle owned normalized LIMIT not proven")
             risk = order.quantity * (
                 quote.worst_loss_per_base_usdt
@@ -301,12 +306,14 @@ def _commit_boundary_impulse_entry(
                 from mirror_retest_robot import STOP_SLIPPAGE_FRACTION
                 attachment = prepared_campaign.attachment
                 if order.quantity * quote.quoted_price > Decimal(attachment["one_wv_usdt"]):
+                    _box_reject(rejection, "COMMIT_MIRROR_VOLUME")
                     raise _RollbackEntry("MIRROR normalized order exceeds campaign volume")
                 mirror_loss = order.quantity * (
                     quote.worst_loss_per_base_usdt + quote.stop_price * STOP_SLIPPAGE_FRACTION)
                 risk = max(risk, mirror_loss)
                 maximum = min(maximum, Decimal(attachment["worst_case_usdt"]))
             if not risk.is_finite() or not 0 < risk <= maximum or not source_current():
+                _box_reject(rejection, "COMMIT_NORMALIZED_RISK_OR_SOURCE")
                 raise _RollbackEntry("Triangle normalized risk or source no longer admissible")
             intent.update(order_id=order.order_id.value, quantity=str(order.quantity),
                           reserved_loss=str(risk), maximum_allowed_loss=str(maximum))
@@ -329,7 +336,7 @@ def _commit_boundary_impulse_entry(
                 },
             )
     except _RollbackEntry:
-        return None
+        return _box_reject(rejection, "COMMIT_ROLLBACK")
 
 
 def wedge_owned_order_identity_valid(record, order) -> bool:
@@ -377,7 +384,10 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
             and record.signal_snapshot["pattern"] in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-                ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
+                ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
+            and (record.signal_snapshot["pattern"] not in TRIANGLE_PATTERNS - {TRIANGLE_PATTERN}
+                 or (record.robot_state["pattern"] == record.signal_snapshot["pattern"]
+                     and record.robot_state["direction"] in triangle_pattern_directions(record.signal_snapshot["pattern"])))
             and (not wedge or record.robot_state["direction"] ==
                  {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
             and record.robot_state["phase"] == (MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
@@ -400,6 +410,59 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
         )
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
         return False
+
+
+def native_pending_entry_loss(store, record, order) -> Decimal | None:
+    """Conservative full-order risk for an exactly owned standalone native LIMIT.
+
+    Pending risk survives source expiry: only actual cancellation/fill removes
+    the obligation. No manual order, ambiguous owner, or unknown risk is adopted.
+    """
+    from retest_account_risk import position_worst_case_loss_usdt
+
+    try:
+        pattern = record.signal_snapshot["pattern"]
+        policy = (
+            (triangle_owned_order_identity_valid, "triangle_impulse_intent")
+            if pattern in TRIANGLE_PATTERNS
+            else {
+                "Falling Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
+                "Rising Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
+                "L-shape": (l_shape_owned_order_identity_valid, "l_shape_impulse_intent"),
+            }.get(pattern)
+        )
+        if (policy is None or record.status != "APPROVED" or order.status != "open"
+                or order.filled_quantity != 0 or not policy[0](record, order)):
+            return None
+        execution = record.robot_state["execution"]
+        intent = execution[policy[1]]
+        epoch = intent["entry_admission_version"]
+        if (type(epoch) is not int or epoch < 0
+                or execution["entry_admission_version"] != epoch
+                or store.load_active_robot_entry_orders(PAPER_ACCOUNT_ID, record.symbol).get(
+                    order.order_id.value) != (record.symbol, epoch)
+                or store.get_robot_paper_limit_by_create_action(
+                    PAPER_ACCOUNT_ID, record.symbol, intent["client_action_id"]) != order
+                or store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, record.candidate_id)
+                    not in (1, 2, 3)):
+            return None
+        loss = position_worst_case_loss_usdt(
+            direction=intent["direction"], quantity=Decimal(1),
+            entry_price=order.price, stop_price=intent["stop_price"],
+            fee_rate=Decimal("0.0006"))
+        reserved = Decimal(intent["reserved_loss"])
+        maximum = Decimal(intent["maximum_allowed_loss"])
+        campaign = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, record.candidate_id)
+        if (loss is None or loss != Decimal(intent["worst_loss_per_base_usdt"])
+                or not reserved.is_finite() or not maximum.is_finite()
+                or not isinstance(campaign, Decimal) or not campaign.is_finite()
+                or reserved != order.quantity * (
+                    loss + order.price * REENTRY_ADVERSE_SLIPPAGE_FRACTION)
+                or not 0 < reserved <= maximum <= campaign):
+            return None
+        return reserved
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, PersistenceError):
+        return None
 
 
 def wedge_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):

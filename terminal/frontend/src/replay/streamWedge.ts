@@ -1,4 +1,4 @@
-/** Bounded same-origin incremental transport for ONE original Wedge SIMULATION.
+/** Bounded same-origin incremental transport for ONE original Wedge or BOX SIMULATION.
  * Every displayed closed M5 and virtual order is validated with replayModel.
  * No early PnL, no synthetic fallback, no producer-side browser calculations.
  */
@@ -45,6 +45,9 @@ export async function streamWedge(
   let lastCandleEnd = -1;
   let firstCandle = false;
   let fillCount = 0;
+  const isBox = request.selected_strategies.length === 1 && request.selected_strategies[0] === "IKIGAI_BOX";
+  const boxCampaigns = new Map<string, "LONG" | "SHORT">();
+  const boxEvidence = new Map<string, { admittedAt: number; fills: number }>();
   let finalReport: LocalWedgeResult | null = null;
   try {
     const handle = (value: unknown) => {
@@ -80,13 +83,21 @@ export async function streamWedge(
         });
         // Reuse the authoritative read-only validation, with local sequence
         // numbering for each bounded packet; restore global numbers afterward.
-        const parsed = parseReplayDocument({ ...identity, events: verified });
+        const parsed = parseReplayDocument({ ...identity, events: verified }, boxCampaigns);
         const chunk = parsed.events.map((event, i) => ({
           ...event, sequence: count + i + 1,
         }));
         for (const event of chunk) {
           if (event.time_ms < lastTime)
             throw new Error("Потоковые события идут назад во времени");
+          if (event.kind === "BOX_ACCEPTED") {
+            if (!isBox || !event.trade_id || !event.side)
+              throw new Error("Чужая стратегия в потоке SIMULATION");
+            boxCampaigns.set(event.trade_id, event.side);
+            boxEvidence.set(event.trade_id, { admittedAt: event.time_ms, fills: 0 });
+          } else if (isBox && event.kind.startsWith("WEDGE_")) {
+            throw new Error("Чужая стратегия в потоке BOX");
+          }
           if (event.kind === "CANDLE_CLOSED" && event.candle) {
             if (event.candle.start_ms < lastCandleEnd ||
                 event.candle.start_ms < window.startMs ||
@@ -94,8 +105,15 @@ export async function streamWedge(
               throw new Error("Чужая или незавершённая свеча в потоке");
             firstCandle = true;
             lastCandleEnd = event.candle.end_ms;
-          } else if (event.kind === "ENTRY_FILLED" || event.kind === "EXIT_FILLED") {
-            fillCount++;
+          } else if (event.kind === "ENTRY_SIGNAL" || event.kind === "ENTRY_FILLED" || event.kind === "EXIT_FILLED") {
+            const isFill = event.kind !== "ENTRY_SIGNAL";
+            if (isBox) {
+              const evidence = event.trade_id && boxEvidence.get(event.trade_id);
+              if (!evidence || event.side !== boxCampaigns.get(event.trade_id!))
+                throw new Error("Действие BOX без подтверждённой кампании");
+              if (isFill) evidence.fills++;
+            }
+            if (isFill) fillCount++;
           }
           lastTime = event.time_ms;
         }
@@ -120,6 +138,17 @@ export async function streamWedge(
             report.requested_minutes !== window.minutes ||
             report.virtual_fills !== fillCount)
           throw new Error("PnL не совпадает с подтверждёнными событиями");
+        if (report.scenario_type === "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION") {
+          if (!isBox || report.requested_start_ms !== window.startMs ||
+              report.requested_end_inclusive_ms !== window.endExclusiveMs - 60_000 ||
+              report.campaign_reports.length !== boxEvidence.size ||
+              report.campaign_reports.some(row => {
+                const evidence = boxEvidence.get(
+                  "SIMULATION:" + identity!.simulation_run_id + ":IKIGAI_BOX:" + row.source_candidate_id,
+                );
+                return !evidence || row.admitted_at_ms !== evidence.admittedAt || row.virtual_fills !== evidence.fills;
+              })) throw new Error("Отчёт BOX не совпадает с подтверждёнными кампаниями");
+        } else if (isBox) throw new Error("Отчёт другой стратегии вместо BOX");
         finalReport = report;
         return;
       }

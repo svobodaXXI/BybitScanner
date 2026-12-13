@@ -11,8 +11,10 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
+from pathlib import Path
 from typing import Iterable
 
+from robot_state_machine import TRIANGLE_PATTERNS
 from terminal.domain.models import Category, PositionKey, TradingAccountId
 from terminal.persistence.sqlite_store import (
     PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord, SQLiteStore,
@@ -44,7 +46,7 @@ def _targeting_pristine(store, account, candidate):
     """Only exact native unsubmitted targeting; never a STOP retry."""
     state = candidate.robot_state or {}
     pattern = candidate.signal_snapshot.get("pattern")
-    direction = {"Triangle Compression": None, "Falling Wedge": "LONG",
+    direction = {**dict.fromkeys(TRIANGLE_PATTERNS), "Falling Wedge": "LONG",
                  "Rising Wedge": "SHORT"}
     if (account.value != "paper" or candidate.status != "APPROVED"
             or candidate.trading_account_id != account
@@ -83,7 +85,7 @@ def _targeting_pristine(store, account, candidate):
             or state.get("direction") != direction[pattern]
             or state.get("phase") != "WAITING_BREAKOUT"):
         return False
-    elif pattern == "Triangle Compression":
+    elif pattern in TRIANGLE_PATTERNS:
         if attempt is not None:
             return False
     else:
@@ -96,13 +98,18 @@ def _targeting_pristine(store, account, candidate):
                 account, Category.LINEAR, candidate.symbol, 0)) is None)
 
 
-def _unreserved_targeting(store, account, candidate):
+def _unreserved_targeting(store, account, candidate, *, verified_candidate=None):
     """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
     state = candidate.robot_state or {}
     if state.get("entry_capital_stage") != {
             "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": candidate.snapshot_sha256}:
         return False
-    full = store.get_robot_candidate(candidate.candidate_id)
+    # The native monitor has already loaded the complete APPROVED row inside
+    # this exact WAL snapshot. Reuse it instead of reading and decoding the
+    # same multi-KB candidate again. Other callers retain the original
+    # authoritative lookup.
+    full = (verified_candidate if verified_candidate is not None
+            else store.get_robot_candidate(candidate.candidate_id))
     return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
             and full.state_revision == candidate.state_revision
             and full.robot_state == candidate.robot_state
@@ -163,8 +170,14 @@ def entry_capital_available(store, account, *, candidate_id, expected_revision):
     facts = collect_portfolio_facts(store, account, auto_decisions=(),
         robot_candidates=store.load_robot_candidates_for_portfolio(
             account, plan_only_status="BOX_PLAN_ONLY"))
+    return _entry_capital_from_facts(record, facts)
+
+
+def _entry_capital_from_facts(record, facts):
+    """Same monetary/ownership predicate for execution and source selection."""
     if not paper_open_exposure_ready(facts):
         return False
+    candidate_id = record.candidate_id
     reservations = facts["reservations"]
     own = [r for r in reservations if r["identity"] == "robot:" + candidate_id]
     if own:
@@ -197,10 +210,123 @@ def paper_open_exposure_ready(facts):
         return False
 
 
+
+def select_native_monitor_candidates(
+    records: Iterable[RobotCandidateRecord], facts: dict, *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """Order currently eligible source hosts, not orders or capital reservations.
+
+    The caller supplies one consistent authoritative PAPER portfolio snapshot
+    (not stored audit facts or a cross-transaction cache). Near-entry identities
+    are independently proven by the native source owner for this exact
+    candidate/revision/digest; stale or absent evidence cannot change priority.
+    Return the ordered cohort, not a transport quota: the observer applies its
+    own existing native scope and measured subscription capacity. At the exact
+    exposure cap staging is still permitted by the canonical contract; the
+    atomic fill gate alone decides the post-fill ceiling.
+    """
+    if not paper_open_exposure_ready(facts):
+        return ()
+    views = {}
+    for view in (*facts.get("robot_ideas", ()), *facts.get("targeting_ideas", ())):
+        key = view["candidate_id"]
+        if key in views:
+            return ()  # inconsistent snapshot
+        views[key] = view
+    priority = set(near_entry)
+    eligible = []
+    for record in records:
+        if record.trading_account_id.value != "paper" or record.status != "APPROVED":
+            continue
+        view = views.get(record.candidate_id)
+        if (view is None or view["symbol"] != record.symbol.value
+                or view["status"] != record.status
+                or view["revision"] != record.state_revision):
+            continue
+        if not _entry_capital_from_facts(record, facts):
+            continue
+        identity = (record.candidate_id, record.state_revision, record.snapshot_sha256)
+        eligible.append((identity not in priority, record.approved_at_ms,
+                         record.candidate_id))
+    # No raw pattern score or speculative time-to-entry is comparable yet.
+    return tuple(candidate_id for _, _, candidate_id in sorted(eligible))
+
+
+
+def read_native_monitor_selection(
+    database_path: Path, records: Iterable[RobotCandidateRecord], *,
+    near_entry: Iterable[tuple[str, int, str]] = (),
+) -> tuple[str, ...]:
+    """One off-owner query-only snapshot per cohort, never one per lease.
+
+    Match the observer's records against the durable snapshot before applying
+    the existing physical-capital proof. The result is a scheduling hint;
+    execution still rechecks the owner transaction and fresh native receipt.
+    No cache, schema initialization, write lock or runtime mutation.
+    """
+    requested = tuple(record for record in records
+                      if record.trading_account_id.value == "paper"
+                      and record.status == "APPROVED")
+    if not requested:
+        return ()
+    account = TradingAccountId("paper")
+    path = Path(database_path)
+    try:
+        connection = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True,
+            timeout=1, isolation_level=None,
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            store = SQLiteStore(connection, path, 1000)
+            with store.read_snapshot():
+                runtime = store.get_robot_runtime_state(account)
+                if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+                        or runtime.recovery_status != "READY"):
+                    return ()
+                current = {record.candidate_id: record for record in
+                           store.load_robot_candidates_by_status(account, ("APPROVED",))}
+                matching = tuple(record for record in requested
+                                 if current.get(record.candidate_id) == record)
+                if not matching:
+                    return ()
+                approved = tuple(current.values())
+                # The legacy collector receives a projected snapshot, empty
+                # outside Box lineage. A malformed linked MIRROR child without
+                # source identity must not gain a canonical parent merely
+                # because the compact path has its full APPROVED snapshot.
+                # Preserve the original reader on this exceptional cohort.
+                if any(record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                       and record.signal_snapshot.get("source_box_candidate_id") is None
+                       and (record.robot_state or {}).get("mirror_parent_candidate_id")
+                       for record in approved):
+                    facts = collect_portfolio_facts(
+                        store, account, auto_decisions=(),
+                        robot_candidates=store.load_robot_candidates_for_portfolio(
+                            account, plan_only_status="BOX_PLAN_ONLY"))
+                    return select_native_monitor_candidates(
+                        matching, facts, near_entry=near_entry)
+                facts = collect_portfolio_facts(
+                    store, account, auto_decisions=(),
+                    robot_candidates=store.load_native_monitor_portfolio_candidates(
+                        account, approved_candidates=approved,
+                        plan_only_status="BOX_PLAN_ONLY"),
+                    _verified_robot_candidates=approved)
+                return select_native_monitor_candidates(
+                    matching, facts, near_entry=near_entry)
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, PersistenceError, ValueError, TypeError, KeyError):
+        return ()
+
+
 def collect_portfolio_facts(
     store: SQLiteStore, account: TradingAccountId, *,
     robot_candidates: Iterable[RobotCandidateRecord] | None = None,
     auto_decisions: Iterable[RobotAutoDecisionRecord] | None = None,
+    _verified_robot_candidates: Iterable[RobotCandidateRecord] = (),
 ) -> dict:
     """Caller serializes this read with audit append. No PAPER writes or services.
 
@@ -229,6 +355,12 @@ def collect_portfolio_facts(
         rows = store.load_paper_portfolio_rows(account)
         candidates = {c.candidate_id: c for c in (
             store.load_robot_candidates(account) if robot_candidates is None else robot_candidates)}
+        verified_rows = tuple(_verified_robot_candidates)
+        verified = {c.candidate_id: c for c in verified_rows}
+        if (len(verified) != len(verified_rows)
+                or any(candidates.get(candidate_id) != candidate
+                       for candidate_id, candidate in verified.items())):
+            raise Unavailable("verified candidate snapshot is inconsistent")
         trades = store.load_open_robot_trades(account)
         orders = {o["order_id"]: o for o in rows["paper_limit_orders"]}
         commands = {c["command_id"]: c for c in rows["trading_commands"]}
@@ -372,7 +504,8 @@ def collect_portfolio_facts(
         targeting_ideas = []
         for c in candidates.values():
             if c.status in {"APPROVED", "OPEN"}:
-                if _unreserved_targeting(store, account, c):
+                if _unreserved_targeting(
+                        store, account, c, verified_candidate=verified.get(c.candidate_id)):
                     # Symbol ownership survives; only the monetary RO is deferred.
                     symbols.add(c.symbol.value)
                     targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,

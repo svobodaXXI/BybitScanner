@@ -97,6 +97,40 @@ def load_confirmed_historical_wedge_breakeven_stop(connection, store, trade_id):
         return None
 
 
+def load_confirmed_historical_wedge_sufficient_stop(store, trade_id):
+    """Prove an unchanged sufficient STOP; never invent an amendment or net PnL."""
+    from terminal.application.robot_trade_ledger import attest_wedge_sufficient_stop
+
+    try:
+        trade = store.get_robot_trade(trade_id)
+        if (trade is None or trade.trading_account_id.value != "paper"
+                or trade.pattern not in ("Falling Wedge", "Rising Wedge")
+                or trade.exit_time_ms is None or not trade.exit_reason):
+            return None
+        candidate = store.get_robot_candidate(trade.candidate_id)
+        if (candidate is None or candidate.status != "CLOSED"
+                or candidate.trading_account_id != trade.trading_account_id
+                or candidate.symbol != trade.symbol
+                or candidate.signal_snapshot.get("pattern") != trade.pattern):
+            return None
+        receipt = candidate.robot_state["execution"]["wedge_be_stop_sufficient"]
+        fill, facts = attest_wedge_manual_close_partial(
+            store, trade, candidate, historical_closed=True,
+        )
+        proof = attest_wedge_sufficient_stop(
+            trade, candidate, facts, active_stop=Decimal(receipt["stop_price"]),
+            exit_fee_rate=Decimal(receipt["exit_fee_rate"]), not_after_ms=trade.exit_time_ms,
+        )
+        return {
+            "kind": "NO_CHANGE",
+            "partial_execution_id": fill.dedup_key.exec_id.value,
+            "occurred_at_ms": proof["observed_at_ms"],
+            "stop_price": str(Decimal(proof["stop_price"])),
+        }
+    except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError, ArithmeticError, RuntimeError):
+        return None
+
+
 def read_wedge_breakeven_evidence(database_path: Path) -> str:
     """Return only NONE/UNKNOWN/CONFIRMED; no writes or current-position reads."""
     try:

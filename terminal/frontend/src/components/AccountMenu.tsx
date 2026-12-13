@@ -502,7 +502,7 @@ export function AccountMenu({
         </div>
       ) : null}
       {mainInventory ? <LiveAccountInventory
-        activeAccountName={mainInventory.name + (mainInventory.projection.read_only ? " · MAIN · READ ONLY" : " · MAIN · MANUAL TRADING")}
+        activeAccountName={mainInventory.name}
         activeSymbol=""
         projection={mainInventory.projection}
         onClose={() => { ++mainInventoryRequest.current; setMainInventory(null); }}

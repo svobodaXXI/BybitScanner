@@ -84,15 +84,24 @@ class BoxOrderOwnershipTests(unittest.TestCase):
         self.fill("emergency-exit", "stop", OrderSide.SELL,
                   "2", "90", "0", None, 6000)
         # Exact EXIT-0 and reconciled FLAT release only this proven marker.
-        with self.store.autopilot_decision_transaction():
-            self.assertEqual(self.store.robot_account_quarantines(self.account), {})
-            self.assertTrue(self.store._connection.in_transaction)
+        # The same-snapshot terminal proof reads the successor just once;
+        # every new snapshot still re-proves it from durable evidence.
+        with patch.object(self.store, "_box_latched_stop_shadow_owner",
+                          wraps=self.store._box_latched_stop_shadow_owner) as lookup:
+            with self.store.autopilot_decision_transaction():
+                self.assertEqual(self.store.robot_account_quarantines(self.account), {})
+                self.assertTrue(self.store._connection.in_transaction)
+            lookup.assert_called_once_with(self.plan.candidate_id)
         with SQLiteStore.open_reader(self.path) as reader:
-            with reader.read_snapshot():
+            with patch.object(reader, "_box_latched_stop_shadow_owner",
+                              wraps=reader._box_latched_stop_shadow_owner) as lookup:
+                with reader.read_snapshot():
+                    self.assertEqual(reader.robot_account_quarantines(self.account), {})
+                    self.assertTrue(reader._connection.in_transaction)
+                lookup.assert_called_once_with(self.plan.candidate_id)
                 self.assertEqual(reader.robot_account_quarantines(self.account), {})
-                self.assertTrue(reader._connection.in_transaction)
-            self.assertEqual(reader.robot_account_quarantines(self.account), {})
-            self.assertFalse(reader._connection.in_transaction)
+                self.assertEqual(lookup.call_count, 2)
+                self.assertFalse(reader._connection.in_transaction)
 
         # Same symbol later trades, including a new open position, cannot
         # resurrect the settled historical emergency marker.

@@ -160,9 +160,14 @@ def read_diagnostic_outcome(request: str, action: str, target: str, *, run=subpr
                 try:
                     with redirect_stdout(StringIO()) as proof:
                         rc = verify_start(target)
-                    if (rc == 0 and
-                            "POSTCHECK=VERIFIED_PAPER_READY" in proof.getvalue().splitlines()):
+                    markers = [line for line in proof.getvalue().splitlines()
+                               if line.startswith("POSTCHECK=")]
+                    if rc == 0 and markers == ["POSTCHECK=VERIFIED_PAPER_READY"]:
                         postcheck = "VERIFIED_PAPER_READY"
+                    elif (rc == 0 and markers == ["POSTCHECK=VERIFIED_PAPER_CORE_ONLY"]
+                          and "PAPER_CORE_READINESS=READY" in proof.getvalue().splitlines()
+                          and "TELEGRAM_READINESS=NOT_READY" in proof.getvalue().splitlines()):
+                        postcheck = "VERIFIED_PAPER_CORE_ONLY"
                 except Exception:
                     pass
             else:
@@ -583,14 +588,29 @@ def verify_start(target: str) -> int:
         if verify_release(root) != target:
             print("POSTCHECK=BLOCKED_SHA_MISMATCH")
             return 2
+        components = {}
         proof = _paper_full_readiness(
             root=root, env_file=Path("/etc/bybitscanner/paper.env"),
             target=target, require_gitless_telegram=True,
+            component_report=components,
         )
         print("INSTALLED_SHA=" + target)
+        # Separate observations; the legacy full acceptance gate is unchanged.
+        print("PAPER_CORE_READINESS=" + (
+            "READY" if components.get("paper_core") == "READY" else "UNPROVEN"))
+        print("TELEGRAM_READINESS=" + (
+            components["telegram"] if components.get("telegram") in ("READY", "NOT_READY")
+            else "UNPROVEN"))
         if proof.startswith("READY:"):
             print("POSTCHECK=VERIFIED_PAPER_READY")
             return 0
+        if components == {"paper_core": "READY", "telegram": "NOT_READY"}:
+            from tools.paper_maintenance import _sealed_degraded_core
+            if _sealed_degraded_core(
+                    root=root, env_file=Path("/etc/bybitscanner/paper.env"),
+                    target=target, report=components):
+                print("POSTCHECK=VERIFIED_PAPER_CORE_ONLY")
+                return 0
         # Do not expose exception text or raw journal data.
         print("POSTCHECK=BLOCKED_PAPER_READINESS")
         return 2

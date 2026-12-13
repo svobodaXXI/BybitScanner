@@ -514,10 +514,13 @@ def project_paper_closed_episode_facts(
                 and execution.quantity.value == item.quantity and execution.fee == item.fee
                 and ((action == "WEDGE_PARTIAL" and item.role is AllocationRole.REDUCE)
                      or (action in {"CATAPULT_FULL", "CATAPULT_REMAINDER"} and item.role is AllocationRole.CLOSE))):
+            reason = (snapshot.robot_partial_reasons or {}).get(item.execution_key)
             exit_actions.append({
                 "execution_id": item.execution_key.exec_id.value,
                 "order_id": execution.order_id.value,
                 "action": action,
+                **({"partial_reason": reason} if action == "WEDGE_PARTIAL"
+                   and reason in {"PLUS_TWO_R", "IMPULSE_FADE"} else {}),
             })
             if action == "WEDGE_PARTIAL" and cohort == "ROBOT":
                 stop = (snapshot.robot_be_stops or {}).get(item.execution_key)
@@ -547,7 +550,10 @@ def project_paper_closed_episode_facts(
         "replay_evidence": "EXECUTION_FACTS_ONLY_NO_DECISIONS_OR_CANDLES",
         "execution_allocations": allocations,
         **({"robot_exit_actions": exit_actions} if exit_actions else {}),
-        **({"robot_breakeven_stop": be_stops[0]} if len(be_stops) == 1 else {}),
+        **({
+            ("robot_breakeven_stop_unchanged" if be_stops[0].get("kind") == "NO_CHANGE"
+             else "robot_breakeven_stop"): be_stops[0],
+        } if len(be_stops) == 1 else {}),
     }
 
 

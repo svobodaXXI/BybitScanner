@@ -215,3 +215,44 @@ def test_paper_test_never_ignores_unknown_or_exhausted_obligations():
             paper_test=True, paper_test_budget_usdt="100",
         )
         assert (result.decision, result.reason) == (decision, reason)
+
+
+@pytest.mark.parametrize("now_ms", [1791925199999, 1791925200000])
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_entry_account_facts_replays_daily_equity_once(tmp_path, monkeypatch, now_ms, read_fails):
+    from mirror_retest_sidecar import read_account_facts
+    from terminal.application.paper_daily_equity import paper_daily_equity_facts_in_transaction
+    from terminal.application.robot_autopilot import daily_loss_gate_enabled, daily_loss_gate_facts
+    from tests.test_robot_autopilot_shadow import ACCOUNT, _Db
+
+    store = _Db(tmp_path).store
+    original = store.load_paper_portfolio_rows
+    reads = []
+
+    def load(account):
+        reads.append(account)
+        if read_fails:
+            raise RuntimeError("unavailable ledger")
+        return original(account)
+
+    try:
+        with store.robot_admission_transaction():
+            monkeypatch.setattr(store, "load_paper_portfolio_rows", load)
+            # Reference: the old date came from a full equity calculation.
+            equity = paper_daily_equity_facts_in_transaction(
+                store, ACCOUNT, as_of_ms=now_ms, marks={}, max_mark_age_ms=0)
+            decisions = store.load_robot_auto_decisions_for_admission(
+                ACCOUNT, candidate_ref="", source_identity="", policy_version="",
+                business_date_msk=equity.business_date_msk)
+            expected = daily_loss_gate_facts(equity, decisions, enabled=daily_loss_gate_enabled({}))
+            reads.clear()
+            facts = read_account_facts(store, ACCOUNT, now_ms=now_ms, environ={})
+            assert reads == [ACCOUNT]
+            assert facts.daily_gate == expected
+            assert facts.committed_worst_case_usdt == []
+            assert facts.daily_gate["data_available"] is (not read_fails)
+            if read_fails:
+                assert account_risk_limit(daily_gate=facts.daily_gate,
+                                          committed_worst_case_usdt=[]).decision == DECISION_WAIT
+    finally:
+        store.close()

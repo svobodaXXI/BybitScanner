@@ -8,10 +8,11 @@ import {
   visibleH017BlueRiskPreviews, studyH017BlueCandidates, visibleH017CandidateStudy,
   type ReplayDocument, type ReplayEvent, type PublicScannerObservation,
 } from "./replayModel";
+import { visibleSimulationBoxFibonacci, simulationBoxActionLabel } from "./replayModel";
 import { visibleExecutionMarkers } from "./executionMarkers";
 import { paintFilledTradeTriangle } from "../chart/robotTradeMarkers";
 import {
-  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor,
+  matchPaperFactsToMarket, parsePaperEpisodeFacts, revealedPaperMarkers, visibleGeometryRevisions, visiblePaperExecutionCounts, visibleBoxPlan, visibleBoxPlanTimeline, visiblePaperFibonacci, visiblePaperBoundaryDrawings, visiblePaperCampaignContext, paperEvidenceCursor, orderPaperTimeline,
   type PaperEpisodeFacts, type PaperOverlay,
 } from "./paperEpisodeFacts";
 import { appendBoundaryPath, frozenLinePriceAt } from "../chart/drawingGeometry";
@@ -84,8 +85,10 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
   const paperBoundaries = useMemo(() => visiblePaperBoundaryDrawings(
     paperFacts, paperOverlay, shown.lastTimeMs, displayCandles,
   ), [paperFacts, paperOverlay, shown.lastTimeMs, displayCandles]);
-  const paperReferenceDrawings = useMemo(() => [...paperBoundaries, ...paperFibonacci],
-    [paperBoundaries, paperFibonacci]);
+  const simulationBoxFibonacci = useMemo(() => visibleSimulationBoxFibonacci(document, cursor),
+    [document, cursor]);
+  const paperReferenceDrawings = useMemo(() => [...paperBoundaries, ...paperFibonacci, ...simulationBoxFibonacci],
+    [paperBoundaries, paperFibonacci, simulationBoxFibonacci]);
   // Build a frozen visual-only record once per archive. Each already
   // revealed provisional line persists as drawn; rewinding masks its future.
   const earlyTimeline = useMemo(() => earlyGeometryTimeline(document), [document]);
@@ -506,7 +509,8 @@ function ReplayChart({ document, cursor, paperOverlay, paperFacts, showTrendGeom
           aria-hidden="true" data-visible-fills="0" data-visible-scanner-observations="0" data-visible-paper-fills="0" data-projected-original-geometry={paperBoundaries.length} data-visible-observations="0" data-visible-blue-risk="0" />
         {pricePaneHeight > 0 && displayCandles.length > 0 &&
           <div className={`replay-drawing-layer tool-${drawingTool}`} style={{ height: pricePaneHeight }}
-            data-drawing-count={drawings.length} data-paper-fibonacci-count={paperFibonacci.length}>
+            data-drawing-count={drawings.length} data-paper-fibonacci-count={paperFibonacci.length}
+            data-simulation-box-fibonacci-count={simulationBoxFibonacci.length}>
             <DrawingOverlay drawings={drawings} referenceDrawings={paperReferenceDrawings}
               priceFormatter={price => price.toFixed(pricePrecision)} selectedId={selectedId} tool={drawingTool}
               magnet={false} candles={[]} coordinates={drawingCoordinates}
@@ -633,8 +637,17 @@ export function ReplayPage() {
         const number = Number(value);
         return number > 0 ? "+" + number.toFixed(4) : number.toFixed(4);
       };
+      const boxLabel = simulationBoxActionLabel(event);
+      if (boxLabel !== undefined) {
+        const result = event.kind === "EXIT_FILLED" && event.net_usdt !== undefined &&
+          event.pnl_percent !== undefined
+          ? ": " + fmt(event.net_usdt) + " USDT · " + fmt(event.pnl_percent) + "%"
+          : event.kind === "EXIT_FILLED" ? " · результат недоступен" : "";
+        return { sequence: event.sequence, time: event.time_ms, message: boxLabel + result };
+      }
       let message: string;
       switch (event.kind) {
+        case "BOX_ACCEPTED": message = "Принята кампания Ikigai Box · исходные анкеры A/B"; break;
         case "WEDGE_ACCEPTED":
           message = "Обнаружен паттерн: " + (event.pattern === "Rising Wedge"
             ? "восходящий клин" : "нисходящий клин") +
@@ -695,7 +708,11 @@ export function ReplayPage() {
         executionId: item.execution_id,
         timeMs: item.occurred_at_ms,
         category: "PAPER · фактическое исполнение",
-        summary: (item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
+        summary: (item.robot_exit_action === "WEDGE_PARTIAL"
+          ? item.robot_partial_reason === "PLUS_TWO_R" ? "Частичная фиксация по +2R"
+            : item.robot_partial_reason === "IMPULSE_FADE" ? "Частичная фиксация при затухании импульса"
+              : "Автоматическая частичная фиксация · причина неизвестна"
+          : item.robot_exit_action ? actionName[item.robot_exit_action] : roleName[item.allocation_role]) + " · " + item.order_side +
           (item.allocation_role === "OPEN" && paperCampaignVisible.attemptIndex !== undefined
             ? " · попытка №" + paperCampaignVisible.attemptIndex : "") +
           (item.allocation_role === "CLOSE" && !item.robot_exit_action
@@ -747,8 +764,17 @@ export function ReplayPage() {
         details: "Уровень " + stop.previous_stop + " → " + stop.stop_price,
         provenance: "action_id " + stop.action_id + " · partial execution_id " + stop.partial_execution_id,
       }] : [];
-    return [...signalEvents, ...executions, ...stopEvents, ...observations, ...revisions].sort((a, b) =>
-      a.timeMs - b.timeMs || a.id.localeCompare(b.id));
+    const sufficient = paperFacts.robot_breakeven_stop_unchanged;
+    const sufficientEvents = sufficient && sufficient.occurred_at_ms <= shown.lastTimeMs &&
+      visibleExecutionIds.has(sufficient.partial_execution_id) ? [{
+        id: "stop:unchanged:" + sufficient.partial_execution_id,
+        timeMs: sufficient.occurred_at_ms,
+        category: "PAPER · подтверждённое решение по защите",
+        summary: "STOP уже достаточен для безубытка — перенос не потребовался",
+        details: "Уровень " + sufficient.stop_price + " · не факт итогового безубыточного выхода",
+        provenance: "NO_CHANGE · partial execution_id " + sufficient.partial_execution_id,
+      }] : [];
+    return orderPaperTimeline([...visibleBoxPlanTimeline(paperFacts, paperOverlay, shown.lastTimeMs), ...signalEvents, ...executions, ...stopEvents, ...sufficientEvents, ...observations, ...revisions], paperFacts);
   }, [paperFacts, paperOverlay, shown.candles, shown.lastTimeMs, paperDecisionObservations, paperCampaignVisible]);
 
   const paperCounts = useMemo(() => visiblePaperExecutionCounts(paperFacts, paperOverlay, shown.candles),

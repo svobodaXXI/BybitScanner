@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import runpy
+import tempfile
 import unittest
 from pathlib import Path
 
 from tools.dev.task_context import (
-    _authority_refs, _current_backlog_priority, _derived_context_boundary, build_task_context,
+    _authority_refs, _current_backlog_priority, _derived_context_boundary,
+    _scope_authority_refs, _scope_kind, build_task_context,
 )
 from tools.dev.assistant_protocol import PACKAGES, PACKAGE_DIR, PROJECTION, assemble
 from tools.dev.workflow import CommandResult
@@ -52,6 +55,61 @@ class TaskContextRoutingTests(unittest.TestCase):
         self.assertEqual("DOCUMENTS/BACKLOG.md", priority["source"])
         self.assertEqual("P0 CURRENT — Robot", priority["heading"])
         self.assertEqual("UNRESOLVED", _current_backlog_priority("## P1 Later\n")["heading"])
+
+    def test_now_priority_precedes_older_p0_and_historical_headings(self):
+        priority = _current_backlog_priority(
+            "## NOW — 2026-12-08 — OWNER P0 CRITICAL\n"
+            "## P0 Earlier\n## NOW — 2026-09-29 — historical\n"
+        )
+        self.assertEqual("NOW — 2026-12-08 — OWNER P0 CRITICAL", priority["heading"])
+        self.assertEqual("P0 Earlier", _current_backlog_priority(
+            "## P0 Earlier\n## NOW — historical\n"
+        )["heading"])
+        self.assertEqual("UNRESOLVED", _current_backlog_priority(
+            "## HISTORICAL OWNER P0\n"
+        )["heading"])
+
+    def test_actual_backlog_priority_matches_top_current_heading(self):
+        root = Path(__file__).resolve().parents[1]
+        backlog = (root / "DOCUMENTS/BACKLOG.md").read_text(encoding="utf-8")
+        first = next(line[3:] for line in backlog.splitlines()
+                     if line.startswith("## NOW ") or line.startswith("## P0 "))
+        self.assertEqual(first, _current_backlog_priority(backlog)["heading"])
+
+    def test_claude_bootstrap_uses_same_current_backlog_not_project_state(self):
+        root = Path(__file__).resolve().parents[1]
+        hook = runpy.run_path(str(root / ".claude/hooks/session_bootstrap.py"))
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = Path(temp)
+            (fixture / "DOCUMENTS").mkdir()
+            (fixture / "DOCUMENTS/PROJECT_STATE.md").write_text(
+                "Current work priority:\n\nSTALE\n", encoding="utf-8")
+            (fixture / "DOCUMENTS/BACKLOG.md").write_text(
+                "## NOW — OWNER P0 Current\n## P0 Old\n", encoding="utf-8")
+            self.assertEqual("NOW — OWNER P0 Current", hook["_priority"](fixture))
+            (fixture / "DOCUMENTS/BACKLOG.md").unlink()
+            self.assertIn("UNRESOLVED", hook["_priority"](fixture))
+
+    def test_all_task_scopes_share_core_and_result_first_authority(self):
+        for path in ("AGENTS.md", "CLAUDE.md", "terminal/frontend/App.tsx",
+                     "terminal/runtime/x.py", ".claude/hooks/x.py",
+                     "tools/dev/task.py", "geometry/x.py"):
+            with self.subTest(path=path):
+                refs = _authority_refs(_scope_kind([path]))
+                self.assertIn("DOCUMENTS/ASSISTANT_RULES/00-core.md#1. ROLE AND AUTHORITY", refs)
+                self.assertIn("DOCUMENTS/ASSISTANT_RULES/11-result-first.md#RESULT-FIRST NEXT-ACTION GATE — OWNER RULE 2026-10-17", refs)
+
+    def test_claude_edit_hook_uses_shared_scope_authority(self):
+        root = Path(__file__).resolve().parents[1]
+        hook = runpy.run_path(str(root / ".claude/hooks/pretool_scope_context.py"))
+        for path in ("CLAUDE.md", ".claude/hooks/x.py", "terminal/frontend/App.tsx",
+                     "terminal/runtime/x.py", "geometry/x.py"):
+            with self.subTest(path=path):
+                kind = _scope_kind([path])
+                self.assertEqual(
+                    f"[scope] {path} -> {kind}; authority: " + ", ".join(_scope_authority_refs(kind)),
+                    hook["build_context"]({"tool_input": {"file_path": path}}),
+                )
 
     def test_actual_checkout_builds_compact_context_with_current_priority(self):
         root = Path(__file__).resolve().parents[1]

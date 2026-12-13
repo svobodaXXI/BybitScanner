@@ -48,6 +48,57 @@ from terminal.persistence.sqlite_store import DuplicateIdentity
 from tests.test_box_plan_persistence import snapshot as box_snapshot
 
 
+@pytest.mark.parametrize("symbol_ready,health_ready,reason,expected_operand", [
+    (False, True, "COMMIT_RESERVATION_COVERAGE", "SYMBOL_COVERAGE_NOT_TRUE"),
+    (None, True, "COMMIT_RESERVATION_COVERAGE", "SYMBOL_COVERAGE_NOT_TRUE"),
+    (1, True, "COMMIT_RESERVATION_COVERAGE", "SYMBOL_COVERAGE_NOT_TRUE"),
+    (True, False, "COMMIT_RESERVATION_COVERAGE", "PROTECTION_HEALTH_NOT_TRUE"),
+    (True, None, "COMMIT_RESERVATION_COVERAGE_CHANGED", "PROTECTION_HEALTH_NOT_TRUE"),
+    (False, True, "COMMIT_SOURCE_OR_ACTION_CHANGED", None),
+    (True, True, None, None),
+])
+def test_boundary_reservation_coverage_reports_actual_short_circuit(
+        symbol_ready, health_ready, reason, expected_operand):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from terminal.application.ikigai_box_first_grid import _box_reject
+
+    account = TradingAccountId("paper")
+    record = SimpleNamespace(symbol=Symbol("AAVEUSDT"), candidate_id="candidate",
+                             state_revision=1)
+    instrument = SimpleNamespace(symbol="AAVEUSDT", category=Category.LINEAR,
+                                 status="Trading", tick_size=Decimal("0.01"))
+    coverage = Mock(return_value=symbol_ready)
+    health = Mock(side_effect=[True, health_ready])
+    runtime = SimpleNamespace(
+        _account_id=account, _paper_account_id=account,
+        _triangle_impulse_observer=SimpleNamespace(get_pinned_triangle_recent=Mock()),
+        _box_impulse_coverage_ready=coverage, _shadow_protection_health=health,
+        store=object(),
+    )
+    rejection = []
+    accepted = object()
+
+    def commit(*args, **kwargs):
+        ready = kwargs["coverage_ready"]("AAVEUSDT")
+        assert ready is (symbol_ready is True and health_ready is True)
+        if reason is not None:
+            return _box_reject(kwargs["rejection"], reason)
+        return accepted
+
+    with patch("terminal.runtime.paper_runtime.PaperCommandContextProvider"), patch(
+        "terminal.application.triangle_impulse_entry.commit_triangle_impulse_entry",
+        side_effect=commit,
+    ):
+        result = PaperRuntime._robot_commit_boundary_impulse_entry(
+            runtime, record, 1, None, instrument, wedge=False, rejection=rejection)
+    assert result is (accepted if reason is None else None)
+    assert rejection == ([] if reason is None else [reason] +
+                         ([expected_operand] if expected_operand else []))
+    coverage.assert_called_once_with("AAVEUSDT")
+    assert health.call_count == (2 if symbol_ready is True else 1)
+
+
 class StaticBookProvider:
     def get_book(self, symbol: Symbol) -> NormalizedOrderBook:
         return NormalizedOrderBook(

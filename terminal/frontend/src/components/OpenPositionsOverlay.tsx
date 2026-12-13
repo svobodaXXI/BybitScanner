@@ -322,10 +322,13 @@ export function OpenPositionsOverlay({
 
         {!robotOnly ? <p className={workingVolumeTotalClass(totalEngagedWv)} aria-label="Всего рабочих объёмов">⚔ {formatWorkingVolume(totalEngagedWv)}</p> : null}
         {loading ? <p className="paper-open-positions-state">Загрузка...</p> : null}
-        {!loading && loadError && positions.length === 0 ? (
+        {!loading && loadError && (!robotOnly || positions.length === 0) ? (
           <div className="paper-open-positions-state">
-            <p>Не удалось получить позиции</p>
-            <button onClick={() => void refresh()} type="button">Повторить</button>
+            <p role="status">{!robotOnly && positions.length > 0
+              ? "Не удалось обновить позиции — показаны последние полученные данные"
+              : "Не удалось получить позиции"}</p>
+            <button disabled={pendingSymbol !== null || bulkPending}
+              onClick={() => void refresh()} type="button">Повторить</button>
           </div>
         ) : null}
         {!loading && !loadError && robotOnly && !attributionAvailable ? (

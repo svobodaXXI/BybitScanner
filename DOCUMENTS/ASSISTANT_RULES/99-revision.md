@@ -1,5 +1,13 @@
 # 9. CURRENT REVISION RECORD
 
+`4.64` integrates the owner's «Кредо Кузницы прибыли» into the existing Result-first entry as its semantic core, applied through the existing universal self-check. No new procedure, safety, runtime, approval or trading authority.
+
+`4.63` extends the existing strategic-integrity self-check across all agents, tasks, decisions, actions and owner replies; uses existing guards and outcome-based #766 feedback for any applicable principle; makes the optimal minimum an explicit Lean decision criterion and exposes the current priority and protocol version at task entry. No new workflow, approval, safety or trading authority.
+
+`4.62` closes the owner-time → execution routing → communication gap: preflight checks direct execution before delegation and functional exact-payload copying for necessary agent prompts; existing bounded approval buttons, code-block fallback, safety and trading authority remain unchanged.
+
+`4.61` makes strategic integrity observable at material Result-First transitions: connect the next action to the owner outcome and evidenced product edge/blocker in the existing summary; use #766 and the existing audit for significant drift. No new gate, safety or trading authority, or routine reporting obligation.
+
 `4.60` resolves the owner-reported short-iteration failure: concise prompts and focused checks are not execution-time limits; remove the ambiguous ten-minute stop wording and the legacy guide's stop-after-one-check wording. Continue to the complete authorized outcome or genuine blocker, preserve anti-loop safeguards, required verification and all merge/runtime/trading/acceptance gates.
 
 `4.59` reconciles clickable replies with explicit owner approval (historical PR #1142): a functional button may submit the exact new owner message for one bounded operation, never bypass a gate or grant additional authority. Text fallback and all safety restrictions remain binding.

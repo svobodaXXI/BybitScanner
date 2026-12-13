@@ -18,7 +18,7 @@ function response(body: unknown, ok = true) {
 }
 
 function mockServer(initial: string | null) {
-  const server = { selected: initial, connected: true, preferenceAvailable: true, writeAllowed: true, tradingEnabled: false, snapshotExpired: false, generation: 2 };
+  const server = { selected: initial, connected: true, preferenceAvailable: true, paperPreferenceAvailable: true, writeAllowed: true, tradingEnabled: false, snapshotExpired: false, generation: 2 };
   const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
     if (url === PREF) {
       if (!server.preferenceAvailable) return response({ ok: false }, false);
@@ -29,7 +29,9 @@ function mockServer(initial: string | null) {
       return response({ ok: true, account_id: server.selected });
     }
     if (url === "/api/accounts/mode-preferences")
-      return response({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } });
+      return server.paperPreferenceAvailable
+        ? response({ ok: true, preferences: { TERMINAL: "paper", AUTOPILOT: "paper" } })
+        : response({ ok: false }, false);
     if (url === "/api/manual-main/accounts")
       return response({ ok: true, accounts: [main] });
     if (url === "/api/manual-main/accounts/bybit-a/refresh" && options?.method === "POST") {
@@ -70,6 +72,27 @@ describe("restored per-mode account selection", () => {
     expect(second.result.current.preferences.TERMINAL).toBe("bybit-a");
     expect(fetchMock.mock.calls.some(([url, opts]) =>
       String(url).includes("/activate") || (url === PREF && opts?.method === "POST"))).toBe(false);
+  });
+
+  it("keeps authenticated read-only MAIN available when PAPER preferences fail and recover", async () => {
+    vi.useFakeTimers();
+    const { server, fetchMock } = mockServer("bybit-a");
+    server.paperPreferenceAvailable = false;
+    const { result } = renderHook(() => useModeAccountSelection());
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(result.current.ready).toBe(true);
+    expect(result.current.preferences.TERMINAL).toBe("bybit-a");
+    expect(result.current.preferences.AUTOPILOT).toBeNull();
+    expect(result.current.mainProjection?.account_id).toBe("bybit-a");
+    expect(result.current.mainProjection?.read_only).toBe(true);
+    server.paperPreferenceAvailable = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(result.current.preferences.AUTOPILOT).toBe("paper");
+    expect(result.current.preferences.TERMINAL).toBe("bybit-a");
+    expect(result.current.mainProjection?.account_id).toBe("bybit-a");
+    expect(fetchMock.mock.calls.filter(([, opts]) => opts?.method === "POST")
+      .map(([url]) => url)).toEqual(["/api/manual-main/accounts/bybit-a/refresh"]);
   });
 
   it("persists explicit MAIN and PAPER choices without changing Autopilot", async () => {

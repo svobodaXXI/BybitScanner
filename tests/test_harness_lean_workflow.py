@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.dev.checkpoint import checkpoint
-from tools.dev.task import _require_lightweight_governance, _sync_preflight
+from tools.dev.task import _require_lightweight_governance, _sync_preflight, start
 from tools.dev.task_transaction import begin
 from tools.dev.verify import tree_fast_path_eligible, verify
 from tools.dev.workflow import Git
@@ -65,6 +65,35 @@ class HarnessLeanWorkflowTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "no origin mirror"):
             _sync_preflight(Git(root))
+
+    def test_start_exposes_current_priority_and_protocol_as_advisory_context(self):
+        temporary, root, _ = self.make_repo()
+        self.addCleanup(temporary.cleanup)
+        heading = "NOW — 2026-12-08 — OWNER P0 CRITICAL: аварийное положение проекта"
+        authority = {
+            "AGENTS.md": "Generated ContextDumps are derived context.\n",
+            "DOCUMENTS/PROJECT_STATE.md": "# CURRENT_DEVELOPMENT_PRIORITY\n\nPriority:\n\nHISTORICAL\n",
+            "DOCUMENTS/BACKLOG.md": f"## {heading}\n## P0 HISTORICAL — old\n",
+            "DOCUMENTS/ASSISTANT_RULES/00-core.md": "Version:\n\n4.63\n",
+        }
+        for relative, content in authority.items():
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        subprocess.run(("git", "add", *authority), cwd=root, check=True)
+        subprocess.run(("git", "commit", "-qm", "authority"), cwd=root, check=True)
+        subprocess.run(("git", "push", "origin", "main"), cwd=root, check=True, capture_output=True)
+        decision = WorkflowDecision("LIGHTWEIGHT", "PASS", "DIRECT_SCOPED_RECOVERY")
+        with patch("tools.dev.task.prepare_lightweight", return_value=decision):
+            passed, output = start("bounded owner task", ["task.txt"], git=Git(root), task_id="authority")
+        self.assertTrue(passed, output)
+        self.assertIn("PROTOCOL_VERSION 4.63", output)
+        self.assertIn(f"PRIORITY_HINT DOCUMENTS/BACKLOG.md: {heading} (non-authoritative)", output)
+        self.assertNotIn("P0 HISTORICAL", output)
+        manifest = json.loads((root / ".git/bybitscanner/tasks/authority/harness.json").read_text(encoding="utf-8"))
+        self.assertEqual(heading, manifest["context"]["project_priority"]["heading"])
+        self.assertEqual("bounded owner task", manifest["intent"])
+        self.assertEqual("NON_AUTHORITATIVE_DERIVED", manifest["context"]["authority"])
 
     def test_integrated_lightweight_governance_allows_pass(self):
         decision = WorkflowDecision("LIGHTWEIGHT", "PASS", "DIRECT_SCOPED_RECOVERY")

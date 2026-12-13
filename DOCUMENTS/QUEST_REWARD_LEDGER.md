@@ -219,3 +219,45 @@ test count and documentation do not earn XP by themselves.
 - Achievement changes: none
 - Loot: independent new-signal geometry view and existing chart pan/price-axis zoom interactions.
 - Note: future ray anchor recapture and returning to previous correction drafts were not independently confirmed by this acceptance; no reward for CI, commits or deployment alone.
+
+### REWARD-MACHINE-TIME-LYTE-20261210
+
+- Date: 2026-12-10
+- Type: quest stage
+- Outcome: «Хроника Робота» — owner accepted штатное обновление «Машины времени», повторный запуск с ярлыка и воспроизведение реальной закрытой LYTEUSDT PAPER-сделки с корректной перемоткой.
+- Evidence: [owner acceptance #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571481719), [visual evidence](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571423480), [rewind](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7571457851), [desktop release](https://github.com/svobodaXXI/BybitScanner/releases/tag/desktop-86b785d35ace890fd8ff49d79d28d82709c7ecc0); #1673/#1677.
+- XP before: 360
+- XP delta: +25
+- XP after: 385
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: verified local update/reopen and causal replay of a closed real PAPER episode with frozen plan provenance, exact fills and future-event masking.
+- Note: one bounded accepted stage; original Admission and post-STOP history remain unknown; #1575 sequential virtual Box replay is not accepted. No reward for CI, commits, publication or repeated checks; no VPS or trading change.
+
+### REWARD-BOX-SEPARATE-CAMPAIGNS-20261211
+
+- Date: 2026-12-11
+- Type: quest stage
+- Outcome: «Раздельные кампании BOX» — owner accepted visual replay of separate virtual Box campaigns and correct restoration of frozen geometry during rewind on Windows v86b785d3.
+- Evidence: [owner acceptance #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605590751), [forward](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605552963), [rewind](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7605579046), [historical run](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7589336913); #1575.
+- XP before: 385
+- XP delta: +25
+- XP after: 410
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: verified historical three-campaign replay with independent immutable Fibonacci geometry and causal masking of future executions.
+- Note: accepted visual import/rewind only; #1698/#1700 adapter fixes verified in separate historical process, not yet published in desktop package. Shortcut persistence, real PAPER execution, original Admission/post-STOP history and full #796 remain unproven. No duplicate reward for fixes, tests or release; no VPS or trading changes.
+
+### REWARD-BOX-CAMPAIGN-ECONOMICS-20261211
+
+- Date: 2026-12-11
+- Type: quest stage
+- Outcome: «Экономика кампаний BOX» — owner accepted separate net PnL and fees per native SIMULATION Box campaign with exact reconciliation to the existing virtual account.
+- Evidence: [owner acceptance #796](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7626609184), [historical run](https://github.com/svobodaXXI/BybitScanner/issues/796#issuecomment-7626503315), [PR #1716](https://github.com/svobodaXXI/BybitScanner/pull/1716), merged b78f529d229e78309e8dd0a729809168c9e93f56.
+- XP before: 410
+- XP delta: +25
+- XP after: 435
+- Level: **3 — Следопыт клиньев**
+- Achievement changes: none
+- Loot: exact native-account campaign financial projection (including no-execution/open-at-end cases); accepted historical XRPUSDT three-campaign reconciliation, 16 virtual fills, net +1.9940285 USDT, fees 0.35847150 USDT, zero residual.
+- Note: distinct accepted financial-report outcome, not duplicate visual replay reward. Historical OHLC SIMULATION with explicit research risk assumptions; separate process with pinned module blobs, not installed desktop or PAPER acceptance. No claim of strategy profitability or full #796 closure. No reward for CI/merge or further publication; no VPS/runtime/trading changes.
