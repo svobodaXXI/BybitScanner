@@ -247,6 +247,89 @@ class LShapeFreshnessTests(unittest.TestCase):
             pf.pattern_candidate_fresh(unaligned, ())
 
 
+class HeadShouldersFreshnessTests(unittest.TestCase):
+    def source(self, direction, slope=0):
+        from geometry.head_shoulders import find_head_shoulders, build_head_shoulders_source
+        from tests.test_geometry_head_shoulders import synthetic
+
+        raw, _ = synthetic(direction, slope)
+        # Keep the five-swing span inside the existing 60% locality ceiling.
+        bars = pd.concat([raw.iloc[[0]]] * 24 + [raw.iloc[:54]], ignore_index=True)
+        bars["time"] = [DECISION - (len(bars)-1-i)*STEP for i in range(len(bars))]
+        geometry = find_head_shoulders(bars, len(bars)-1, max_span=round(len(bars)*.6))
+        self.assertIsNotNone(geometry)
+        source = build_head_shoulders_source(
+            "hs-freshness", "ABCUSDT", "5", geometry, bars, now_ms=FIRST)
+        self.assertIsNotNone(source)
+        return source
+
+    def test_owner_eligibility_and_exact_closed_lifetime(self):
+        from geometry.head_shoulders import head_shoulders_source_eligible
+        from copy import deepcopy
+
+        for direction in ("LONG", "SHORT"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    source = self.source(direction, slope)
+                    self.assertTrue(head_shoulders_source_eligible(source))
+                    self.assertEqual(pf.freshness_kind(source), pf.KIND_HEAD_SHOULDERS)
+                    self.assertTrue(pf.pattern_candidate_fresh(source, (), now_ms=FIRST))
+                    from geometry.head_shoulders import head_shoulders_neckline_price
+                    neck = head_shoulders_neckline_price(source, FIRST+STEP)
+                    head = source["geometry"]["anchors"][2]["price"]
+                    # Forming candle price is deliberately beyond the neck.
+                    mid = neck + (1 if direction == "SHORT" else -1)
+                    good = {"closed": True, "timeframe": "5", "time_ms": FIRST,
+                            "high": mid+.1, "low": mid-.1, "close": mid}
+                    self.assertTrue(pf.pattern_candidate_fresh(source, (good,), now_ms=FIRST+STEP))
+                    other = neck + (-1 if direction == "SHORT" else 1)
+                    crossed = {**good, "high": other+.1, "low": other-.1, "close": other}
+                    self.assertFalse(pf.pattern_candidate_fresh(source, (crossed,), now_ms=FIRST+STEP))
+                    breached = ({**good, "high": head+1} if direction == "SHORT"
+                                else {**good, "low": head-1})
+                    self.assertFalse(pf.pattern_candidate_fresh(source, (breached,), now_ms=FIRST+STEP))
+                    with self.assertRaises(pf.PatternFreshnessError):
+                        pf.pattern_candidate_fresh(source, (), now_ms=FIRST+STEP)
+                    with self.assertRaises(pf.PatternFreshnessError):
+                        pf.pattern_candidate_fresh(source, ({**good, "time_ms": FIRST+STEP},),
+                                                   now_ms=FIRST+STEP)
+                    with self.assertRaises(pf.PatternFreshnessError):
+                        pf.pattern_candidate_fresh(source, ({**good, "closed": False},),
+                                                   now_ms=FIRST+STEP)
+                    anchor = source["geometry_snapshot"]["bars"][-1]
+                    original = dict(anchor, time=anchor["open_time_ms"])
+                    closed = dict(time=FIRST, open=mid, high=mid+.1, low=mid-.1, close=mid)
+                    forming = dict(time=FIRST+STEP, open=other, high=other+.1, low=other-.1, close=other)
+                    rows = [original, closed, forming]
+                    def load(rows, now=FIRST+STEP):
+                        return pf.load_pattern_closed_candles(
+                            "ABCUSDT", source, candle_loader=lambda *a, **k: pd.DataFrame(rows),
+                            now_ms=now)
+                    self.assertTrue(pf.pattern_candidate_fresh(
+                        source, load(rows), now_ms=FIRST+STEP))
+                    with self.assertRaises(pf.PatternFreshnessError):
+                        load([original, {**closed, "time": FIRST-STEP}, forming])
+                    with self.assertRaises(pf.PatternFreshnessError):
+                        load([{**original, "open": original["open"]+1}, closed, forming])
+                    with self.assertRaises(pf.PatternFreshnessError):
+                        load(rows, now=FIRST+2*STEP)
+                    bad = deepcopy(source)
+                    bad["geometry"]["head_height"] += 1
+                    self.assertFalse(head_shoulders_source_eligible(bad))
+
+    def test_locality_gate_reuses_common_ceiling_not_new_shape_score(self):
+        from geometry.head_shoulders import (
+            find_head_shoulders, build_head_shoulders_source, head_shoulders_source_eligible,
+        )
+        from tests.test_geometry_head_shoulders import synthetic
+        raw, _ = synthetic("SHORT", 0)
+        raw["time"] = [DECISION+(i-53)*STEP for i in range(len(raw))]
+        geom = find_head_shoulders(raw, 53, max_span=40)
+        source = build_head_shoulders_source("hs-wide", "ABCUSDT", "5", geom, raw, now_ms=FIRST)
+        self.assertIsNotNone(source)
+        self.assertFalse(head_shoulders_source_eligible(source))
+
+
 class BoundaryTests(unittest.TestCase):
     def test_wedge_is_not_handled_here(self):
         wedge = {"pattern": "Falling Wedge", "scanner_geometry_cursor": {}, "geometry": {"apex": {}}}

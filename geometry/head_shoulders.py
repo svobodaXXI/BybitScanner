@@ -335,6 +335,32 @@ def validate_head_shoulders_source(source):
         return False
 
 
+def head_shoulders_source_eligible(source):
+    """Owner-approved M5 geometry/availability gate, not entry authority.
+
+    Reuse the common locality ceiling on the actual frozen source prefix.
+    Shoulder mismatch, slope and preceding trend are descriptive; no score
+    or unapproved similarity threshold is introduced.
+    """
+    from geometry.engine import GEOMETRY_MAX_STRUCTURE_SPAN_RATIO
+
+    if not validate_head_shoulders_source(source):
+        return False
+    geometry = source["geometry"]
+    anchors = geometry["anchors"]
+    bars = source["geometry_snapshot"]["bars"]
+    max_span = round(len(bars) * GEOMETRY_MAX_STRUCTURE_SPAN_RATIO)
+    if anchors[-1]["index"] - anchors[0]["index"] > max_span:
+        return False
+    available = bars[-1]["open_time_ms"] + 300000
+    projection = head_shoulders_exact_measured_projection(source, available)
+    if projection is None:
+        return False
+    close = Fraction(str(bars[-1]["close"]))
+    neck = projection["neckline_price"]
+    return close <= neck if geometry["direction"] == "LONG" else close >= neck
+
+
 def _neckline_fraction(source, at_ms):
     """Exact immutable E2/E4 ray in source timestamp coordinates."""
     if type(at_ms) is not int:
