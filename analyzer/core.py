@@ -43,7 +43,7 @@ from config import (
     MIN_SCORE
 )
 
-from .candles import load_candles
+from .candles import load_candles, load_scanner_candles
 from .scoring import calculate_final_score
 from .charts import create_chart
 from .reports import create_report
@@ -68,10 +68,9 @@ def analyze_symbol(symbol, *, timeframe=None):
         # Capture the decision cutoff BEFORE requesting OHLC, so a bar that
         # closes during the HTTP request cannot retroactively become evidence.
         decision_as_of_ms = time.time_ns() // 1_000_000
-        df = load_candles(
-            symbol,
-            timeframe,
-            CANDLE_LIMIT
+        df = load_scanner_candles(
+            symbol, timeframe, CANDLE_LIMIT, decision_as_of_ms,
+            fallback=load_candles,
         )
 
         if df is None:
