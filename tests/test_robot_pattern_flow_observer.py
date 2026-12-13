@@ -163,7 +163,7 @@ class ObserverTests(unittest.TestCase):
         from robot_state_machine import STATE_VERSION
         from terminal.application.robot_admission import candidate_snapshot_sha256
         from terminal.market_data import passive_box_replay as replay
-        from terminal.domain.models import Symbol, Price, Quantity, OrderSide
+        from terminal.domain.models import Symbol, Price, Quantity, OrderSide, TradingAccountId
         from terminal.market_data.models import NormalizedOrderBook, BookHealth, PriceLevel
         from robot_entry_limit import (
             freeze_head_shoulders_impulse_intent, head_shoulders_impulse_intent_matches_source,
@@ -175,6 +175,10 @@ class ObserverTests(unittest.TestCase):
             with self.subTest(direction=direction, slope=slope):
                 record, snapshot, _, recent, window, now = L200WindowTests().recent_fixture(
                     day_offset=20000*86400000)
+                # The shared low-level tape fixture uses SimpleNamespace
+                # identities. The actual owner event compares domain Symbols.
+                record.symbol = Symbol(record.symbol.value)
+                record.trading_account_id = TradingAccountId("paper")
                 frames = deepcopy(snapshot["book_frames"])
                 frames[-3][1]["data"]["b"] = [["101.5", "10"]]
                 snapshot["book_frames"] = frames
@@ -306,10 +310,15 @@ class ObserverTests(unittest.TestCase):
                         staged.robot_state["execution"] = {
                             "entry_mode": intent["version"], "entry_admission_version": 7,
                             "head_shoulders_impulse_intent": intent}
+                        self.assertTrue(observer.head_shoulders_impulse_source_current(
+                            staged, ready_version=7))
+                        self.assertEqual(staged.symbol, book.symbol)
                         self.assertTrue(observer.head_shoulders_impulse_event_valid(
                             staged, book, ready_version=7, now_ms=now))
                         self.assertFalse(observer.head_shoulders_impulse_event_valid(
                             staged, book, ready_version=8, now_ms=now))
+                        self.assertFalse(observer.head_shoulders_impulse_event_valid(
+                            staged, replace(book, symbol=Symbol("ETHUSDT")), ready_version=7, now_ms=now))
                         late = replace(snapshot["tape"]["prints"][-1], trade_id="hs-return",
                                        timestamp_ms=window[1]+1, received_at_ms=window[1]+1,
                                        price=Decimal("100") if long else Decimal("102"))
