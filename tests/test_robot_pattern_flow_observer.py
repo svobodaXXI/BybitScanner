@@ -3751,7 +3751,6 @@ class ObserverTests(unittest.TestCase):
                         from terminal.application import triangle_impulse_entry, robot_reentry_adapter, robot_portfolio
                         reserve = triangle_impulse_entry.reserve_triangle_first_impulse
                         propose = robot_reentry_adapter.triangle_first_impulse_campaign_proposal
-                        capital_available = robot_portfolio.entry_capital_available
 
                         def trace_reserve(*args, **kwargs):
                             result = reserve(*args, **kwargs)
@@ -3761,11 +3760,6 @@ class ObserverTests(unittest.TestCase):
                         def trace_propose(*args, **kwargs):
                             result = propose(*args, **kwargs)
                             freeze_trace.append(f"campaign proposal: {result is not None}")
-                            return result
-
-                        def trace_capital(*args, **kwargs):
-                            result = capital_available(*args, **kwargs)
-                            freeze_trace.append(f"capital available: {result}")
                             return result
 
                         class TracedRollback(triangle_impulse_entry._RollbackEntry):
@@ -3778,14 +3772,15 @@ class ObserverTests(unittest.TestCase):
                         with patch("robot_entry_limit.freeze_triangle_impulse_intent", side_effect=trace_freeze), \
                              patch.object(triangle_impulse_entry, "reserve_triangle_first_impulse", side_effect=trace_reserve), \
                              patch.object(robot_reentry_adapter, "triangle_first_impulse_campaign_proposal", side_effect=trace_propose), \
-                             patch.object(robot_portfolio, "entry_capital_available", side_effect=trace_capital), \
+                             patch.object(robot_portfolio, "entry_capital_available",
+                                          side_effect=AssertionError("repeated portfolio collector")), \
                              patch.object(triangle_impulse_entry, "_RollbackEntry", TracedRollback):
                             committed = runtime.call(commit)
                         if descending and not descending_safe_lot:
                             self.assertIsNone(committed, freeze_trace)
                             self.assertEqual(freeze_trace, [
                                 "protected quote frozen", "campaign proposal: True",
-                                "capital available: True", "reservation returned True",
+                                "reservation returned True",
                                 "rollback: Triangle normalized risk or source no longer admissible",
                             ])
                             self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
