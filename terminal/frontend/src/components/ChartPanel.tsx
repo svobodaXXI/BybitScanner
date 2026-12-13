@@ -56,7 +56,7 @@ import type { Candle } from "../contracts/marketData";
 import {
   visibleRobotTradeMarkers, tradeTrianglePoints, tradeMarkerPaint, type RobotTradeMarker,
 } from "../chart/robotTradeMarkers";
-import { serializeReviewDrawings, EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, isValidCachedEditorDraft, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
+import { serializeReviewDrawings, EDITOR_REVIEW_PATTERNS, buildEditorGeometryReview, buildGeometryReviewDraft, isEditorReviewPattern, recoverCachedEditorDraft, geometryReviewErrorMessage, type GeometryReviewDraft } from "../geometryFeedback/geometryReviewDraft";
 import { initialSourceGeometryRange } from "../geometryFeedback/signalChartBridge";
 import { OWNER_CHART_PATTERNS_V3, buildOwnerChartDraftV3, buildOwnerSignalDraft, type OwnerChartDraftV3, type OwnerChartPatternV3, type OwnerChartMovement, type OwnerWedgeSubtype, type OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import type { MarketSide, PaperLimitOrder } from "../contracts/trading";
@@ -303,7 +303,9 @@ export function ChartPanel({
         snapshotRevision, barsSha256, retrospectiveContext?.asOfMs ?? null,
         retrospectiveContext?.barsSha256 ?? null])
     : null;
-  const storageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}${newSignalMode && preceding ? `:preceding-${preceding.fromMs}-${preceding.barsSha256}` : ""}`;
+  const legacyStorageKey = `bybitscanner:${newSignalMode ? "new-signal-drawings" : editorMode ? "editor-drawings" : "drawings"}:v1:${symbol}:${timeframe}${editorMode && signalIdentity ? `:${signalIdentity}${savedReviewId && !newSignalMode ? `:review-${savedReviewId}` : ""}` : ""}${editorMode && retrospectiveContext ? `:review-asof-${retrospectiveContext.asOfMs}` : ""}${newSignalMode && preceding ? `:preceding-${preceding.fromMs}-${preceding.barsSha256}` : ""}`;
+  const storageKey = editorMode && !newSignalMode && referenceDrawings.some((line) => line.reviewOnlySecondAnchor)
+    ? `${legacyStorageKey}:two-anchor-review` : legacyStorageKey;
   const historyRef = useRef(
     new DrawingHistory(
       (() => {
@@ -317,14 +319,15 @@ export function ChartPanel({
           // (private mode, managed devices, storage disabled). Optional local
           // drafts cannot prevent an authenticated frozen Editor opening.
           try {
-            const stored = globalThis.localStorage?.getItem(storageKey);
+            const stored = globalThis.localStorage?.getItem(storageKey) ??
+              (storageKey !== legacyStorageKey ? globalThis.localStorage?.getItem(legacyStorageKey) : null);
             if (stored !== null && stored !== undefined) {
               const recovered = deserializeDrawings(stored);
-              // Only Editor requires exact original topology and valid frozen
-              // anchors; preserve regular trading drawing recovery as before.
-              if (!editorMode || !signalIdentity ||
-                  isValidCachedEditorDraft(recovered, referenceDrawings, candles))
-                return recovered;
+              // Keep legacy drafts in their original key; only migrate a
+              // verified equivalent horizontal ray into the new review key.
+              if (!editorMode || !signalIdentity) return recovered;
+              const valid = recoverCachedEditorDraft(recovered, referenceDrawings, candles);
+              if (valid) return valid;
             }
           } catch {
             // Fall back to immutable Scanner/review seed; never refit live bars.
@@ -440,7 +443,7 @@ export function ChartPanel({
         setReviewStatus("");
       }
     } catch (error) {
-      setReviewStatus(`Не удалось сохранить: ${error instanceof Error ? error.message : "неизвестная ошибка"}`);
+      setReviewStatus(`Не удалось сохранить: ${geometryReviewErrorMessage(error)}`);
     } finally {
       setReviewPending(false);
     }

@@ -28,7 +28,7 @@ import {
 } from "../marketData/workspaceSwitch";
 import { TelegramMiniAppBridge } from "../telegram/TelegramMiniAppBridge";
 import { parseSignalWorkspaceLink, type SignalWorkspaceLink } from "../geometryFeedback/signalDeepLink";
-import { appendRetrospectiveCandles, verifiedPrecedingCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
+import { appendRetrospectiveCandles, verifiedPrecedingCandles, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, projectReviewSignalGeometry, restoreSavedSignalCorrection, type RetrospectiveOhlc } from "../geometryFeedback/signalChartBridge";
 import type { OwnerChartDraftV3, OwnerSignalDraft } from "../geometryFeedback/ownerSignalDraft";
 import { isEditorReviewPattern, matchesStoredGeometryReview, type GeometryReviewDraft, type TimestampDrawing } from "../geometryFeedback/geometryReviewDraft";
 import type { Candle } from "../contracts/marketData";
@@ -207,7 +207,6 @@ export function App() {
           boundary_id: string; kind: "ray" | "segment" | "horizontal" | "horizontal-ray";
           anchors: { bar_open_time_ms: number; price: number }[];
         }) => ({ id: line.boundary_id, type: line.kind, anchors: line.anchors }));
-        const projected = projectSignalGeometry(boundaries, candles);
         if (typeof payload.snapshot_revision !== "string" || !/^[0-9a-f]{64}$/i.test(payload.snapshot_revision)
             || typeof payload.bars_sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(payload.bars_sha256))
           throw new Error("Frozen snapshot provenance is unavailable");
@@ -257,6 +256,12 @@ export function App() {
               snapshot.timeframe, savedContext.asOfMs,
             )
           : candles;
+        const legacyIds = savedReviewLabel === "GEOMETRY_CORRECTED" &&
+          Array.isArray(savedReview?.submission?.corrected_boundaries)
+          ? savedReview.submission.corrected_boundaries.filter((line) => line.kind === "horizontal-ray")
+            .map((line) => line.boundary_id)
+          : [];
+        const projected = projectReviewSignalGeometry(boundaries, candles, legacyIds);
         let editableDrawings = projected.editableDrawings;
         if (savedReviewLabel === "GEOMETRY_CORRECTED") {
           if (!Array.isArray(savedReview?.submission?.corrected_boundaries))
@@ -450,7 +455,7 @@ export function App() {
     try {
       return projectVerifiedSignalOverlay(
         frozenSignal.sourceBoundaries, frozenSignal.candles,
-        frozenSignal.editableDrawings, market.candles,
+        frozenSignal.editableDrawings, market.candles, frozenSignal.sourceCandles,
       );
     } catch {
       return null; // The current feed may not contain the archived pivot candles.
@@ -464,7 +469,7 @@ export function App() {
     try {
       return projectVerifiedSignalOverlay(
         frozenSignal.sourceBoundaries, frozenSignal.candles,
-        frozenSignal.editableDrawings, ownerChartCandles,
+        frozenSignal.editableDrawings, ownerChartCandles, frozenSignal.sourceCandles,
       );
     } catch {
       return null;

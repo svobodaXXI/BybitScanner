@@ -34,6 +34,8 @@ export interface DrawingObject {
   referenceStroke?: "solid" | "dashed";
   /** Price-only historical Fibonacci grid in a current-candle reference layer. */
   referenceExtendRight?: true;
+  /** Editor baseline only: second handle represents a level, not a Scanner pivot. */
+  reviewOnlySecondAnchor?: true;
 }
 export interface DrawingDocument {
   version: 1;

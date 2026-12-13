@@ -74,6 +74,32 @@ def _valid_price(raw) -> float:
     return price
 
 
+def review_boundary_baseline(snapshot: dict, original: dict, corrected_kind: str) -> dict:
+    """Review-only equivalent ray for a native directional triangle level.
+
+    The archive remains a one-anchor horizontal-ray. Its last source candle
+    supplies a virtual editing handle, not a second detected pivot.
+    Same-kind legacy reviews retain their exact historical representation.
+    """
+    if corrected_kind == original["kind"]:
+        return original
+    boundary_id = original["boundary_id"]
+    others = [line for line in snapshot["boundaries"] if line["boundary_id"] != boundary_id]
+    opposite = {"upper": "lower", "lower": "upper"}.get(boundary_id)
+    if (original["kind"] != "horizontal-ray" or corrected_kind != "ray"
+            or opposite is None or len(original["anchors"]) != 1
+            or len(others) != 1 or others[0]["boundary_id"] != opposite
+            or others[0]["kind"] != "ray" or len(others[0]["anchors"]) != 2):
+        raise GeometryFeedbackError("boundary_topology_changed")
+    anchor = original["anchors"][0]
+    last = snapshot["bars"][-1]["open_time_ms"]
+    if last <= anchor["bar_open_time_ms"]:
+        raise GeometryFeedbackError("boundary_topology_changed")
+    return {**original, "kind": "ray", "anchors": [
+        anchor, {"bar_open_time_ms": last, "price": anchor["price"]},
+    ]}
+
+
 def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
     optional_context = {"context_as_of_ms", "context_bars_sha256"}
     optional_fields = optional_context | {"corrected_pattern"}
@@ -140,10 +166,13 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
                 raise GeometryFeedbackError("unexpected_boundary_identity")
             supplied[boundary_id] = boundary
         normalized = []
+        baselines = []
         for original in snapshot["boundaries"]:
             item = supplied[original["boundary_id"]]
             anchors = item["anchors"]
-            if item["type"] != original["kind"] or not isinstance(anchors, list) or len(anchors) != len(original["anchors"]):
+            baseline = review_boundary_baseline(snapshot, original, item["type"])
+            baselines.append(baseline)
+            if not isinstance(anchors, list) or len(anchors) != len(baseline["anchors"]):
                 raise GeometryFeedbackError("boundary_topology_changed")
             previous = -1
             converted = []
@@ -155,9 +184,9 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
                     raise GeometryFeedbackError("anchor_not_in_frozen_window")
                 previous = at
                 converted.append({"bar_open_time_ms": at, "price": _valid_price(anchor["price"])})
-            normalized.append({"boundary_id": original["boundary_id"], "kind": original["kind"], "anchors": converted})
-        # A correction must differ from the actual immutable Scanner geometry.
-        if normalized == snapshot["boundaries"]:
+            normalized.append({"boundary_id": original["boundary_id"], "kind": baseline["kind"], "anchors": converted})
+        # Equivalent review representation alone is not an owner correction.
+        if normalized == baselines:
             raise GeometryFeedbackError("unchanged_corrected_geometry")
     else:
         normalized = []

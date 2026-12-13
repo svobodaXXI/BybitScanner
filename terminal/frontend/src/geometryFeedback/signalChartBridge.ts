@@ -60,6 +60,35 @@ export function projectSignalGeometry(
   return { referenceDrawings, editableDrawings };
 }
 
+/** Review-only representation of a native directional triangle level.
+ * The source snapshot, actual first anchor and candle cutoff remain immutable.
+ * Legacy stored one-anchor corrections keep their original representation.
+ */
+export function projectReviewSignalGeometry(
+  source: readonly TimestampDrawing[],
+  sourceCandles: readonly Candle[],
+  legacyIds: readonly string[] = [],
+): { referenceDrawings: DrawingObject[]; editableDrawings: DrawingObject[] } {
+  const raw = projectSignalGeometry(source, sourceCandles);
+  const last = sourceCandles.length - 1;
+  const converted = new Set<string>();
+  const referenceDrawings = raw.referenceDrawings.map((line) => {
+    const opposite = line.id === "upper" ? "lower" : line.id === "lower" ? "upper" : null;
+    if (line.type !== "horizontal-ray" || legacyIds.includes(line.id) ||
+        opposite === null || raw.referenceDrawings.length !== 2 ||
+        !raw.referenceDrawings.some((other) => other.id === opposite && other.type === "ray") ||
+        line.anchors[0].logical >= last) return line;
+    converted.add(line.id);
+    return { ...line, type: "ray" as const, reviewOnlySecondAnchor: true as const,
+      anchors: [line.anchors[0], { logical: last, price: line.anchors[0].price }] };
+  });
+  const editableDrawings = raw.editableDrawings.map((line) => converted.has(line.id.slice("editable:".length))
+    ? { ...line, type: "ray" as const,
+      anchors: [line.anchors[0], { logical: last, price: line.anchors[0].price }] }
+    : line);
+  return { referenceDrawings, editableDrawings };
+}
+
 
 /**
  * Carry original Scanner rays and the owner's verified correction onto a chart
@@ -77,8 +106,11 @@ export function projectVerifiedSignalOverlay(
   signalCandles: readonly Candle[],
   reviewedDrawings: readonly DrawingObject[],
   chartCandles: readonly Candle[],
+  sourceCandles: readonly Candle[] = signalCandles,
 ): DrawingObject[] {
-  const frozenReference = projectSignalGeometry(source, signalCandles).referenceDrawings;
+  const legacyIds = reviewedDrawings.filter((line) => line.type === "horizontal-ray")
+    .map((line) => line.id.slice("editable:".length));
+  const frozenReference = projectReviewSignalGeometry(source, sourceCandles, legacyIds).referenceDrawings;
   if (!isValidCachedEditorDraft(reviewedDrawings, frozenReference, signalCandles))
     throw new Error("Unverified source/correction geometry");
   if (chartCandles.length < 2)

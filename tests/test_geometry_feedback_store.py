@@ -278,3 +278,62 @@ def test_editor_reopen_fails_closed_on_corrupted_review_evidence(tmp_path, mutat
         record_review(_payload(source), source, directory=tmp_path)
     assert len(list(tmp_path.rglob("*.json"))) == 1
     assert recorded["review_id"] == path.stem
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_directional_level_review_ray_roundtrip_and_unchanged_rejection(tmp_path, side):
+    source = _source()
+    line = source["boundaries"][side]
+    line["kind"] = "horizontal-ray"
+    line["anchors"] = [line["anchors"][0]]
+    frozen = deepcopy(source)
+    payload = _payload(source)
+    # No actual edit: expanding the horizontal level is only a UI handle.
+    payload["corrected_boundaries"] = [
+        {"id": row["boundary_id"], "type": row["kind"], "anchors": deepcopy(row["anchors"])}
+        for row in source["boundaries"]
+    ]
+    edited = payload["corrected_boundaries"][side]
+    edited["type"] = "ray"
+    edited["anchors"].append({"bar_open_time_ms": 601000, "price": edited["anchors"][0]["price"]})
+    with pytest.raises(GeometryFeedbackError, match="unchanged_corrected_geometry"):
+        record_review(payload, source, directory=tmp_path)
+    edited["anchors"][1]["price"] += 0.5
+    payload["corrected_pattern"] = "Triangle"
+    review = record_review(payload, source, directory=tmp_path)
+    assert source == frozen
+    assert review["source_boundaries"] == frozen["boundaries"]
+    assert review["submission"]["corrected_boundaries"][side]["kind"] == "ray"
+    assert review["submission"]["corrected_boundaries"][side]["anchors"] == edited["anchors"]
+    assert review["submission"]["corrected_pattern"] == "Triangle"
+    assert latest_review(source["signal_id"], snapshot=source, directory=tmp_path) == review
+    assert record_review(payload, source, directory=tmp_path) == review
+
+
+def test_legacy_directional_level_and_unrelated_horizontal_ray(tmp_path):
+    source = _source()
+    source["boundaries"][0]["kind"] = "horizontal-ray"
+    source["boundaries"][0]["anchors"] = source["boundaries"][0]["anchors"][:1]
+    legacy = _payload(source)
+    saved = record_review(legacy, source, directory=tmp_path)
+    assert saved["submission"]["corrected_boundaries"][0]["kind"] == "horizontal-ray"
+    assert latest_review(source["signal_id"], snapshot=source, directory=tmp_path) == saved
+    unrelated = deepcopy(source)
+    unrelated["boundaries"][0]["boundary_id"] = "mirror"
+    attempted = _payload(unrelated, token="test-unrelated-horizontal")
+    attempted["corrected_boundaries"][0]["type"] = "ray"
+    attempted["corrected_boundaries"][0]["anchors"].append({"bar_open_time_ms": 601000, "price": 14})
+    with pytest.raises(GeometryFeedbackError, match="boundary_topology_changed"):
+        record_review(attempted, unrelated, directory=tmp_path)
+
+
+def test_directional_level_conversion_rejects_reversed_anchors(tmp_path):
+    source = _source()
+    source["boundaries"][0]["kind"] = "horizontal-ray"
+    source["boundaries"][0]["anchors"] = source["boundaries"][0]["anchors"][:1]
+    payload = _payload(source)
+    line = payload["corrected_boundaries"][0]
+    line["type"] = "ray"
+    line["anchors"] = [{"bar_open_time_ms": 601000, "price": 14}, {"bar_open_time_ms": 1000, "price": 13}]
+    with pytest.raises(GeometryFeedbackError, match="anchor_not_in_frozen_window"):
+        record_review(payload, source, directory=tmp_path)

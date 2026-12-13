@@ -222,3 +222,37 @@ def test_retrospective_pivot_reports_cannot_leak_future_3x3_confirmation(monkeyp
     assert case["source_time_pivot_provenance"] == [source]
     assert report["detector_training"] == "NOT_RUN"
     assert report["detector_acceptance"] == "NOT_EVALUATED"
+
+
+def test_directional_review_handle_is_not_a_scanner_pivot():
+    from copy import deepcopy
+    from geometry_feedback_learning_report import _pivot_provenance
+    from tests.test_geometry_feedback_store import _source
+
+    source = _source()
+    source["boundaries"][0]["kind"] = "horizontal-ray"
+    source["boundaries"][0]["anchors"] = source["boundaries"][0]["anchors"][:1]
+    example = {
+        "signal_id": source["signal_id"], "review_id": "review-only",
+        "symbol": source["symbol"], "timeframe": source["timeframe"],
+        "pattern": "Ascending Triangle", "label": "GEOMETRY_CORRECTED",
+        "source_revision_sha256": "revision", "bars_sha256": "bars",
+        "frozen_bars": source["bars"], "original_boundaries": source["boundaries"],
+        "corrected_boundaries": deepcopy(source["boundaries"]),
+    }
+    upper = example["corrected_boundaries"][0]
+    upper["kind"] = "ray"
+    upper["anchors"].append({"bar_open_time_ms": 601000, "price": 13})
+    with pytest.raises(GeometryLearningReportError, match="unchanged_corrected_geometry"):
+        _analyze_case(example)
+    upper["anchors"][1]["price"] = 14
+    moves = _analyze_case(example)["anchor_changes"]
+    assert len(moves) == 1
+    assert moves[0]["anchor_number"] == 2
+    assert moves[0]["baseline_anchor"] == "REVIEW_ONLY"
+    assert moves[0]["bar_shift"] == 0
+    assert moves[0]["price_changed"] is True
+    assert _pivot_provenance(example) == [{
+        "boundary_id": "upper", "diagnosis": "REVIEW_ONLY_HORIZONTAL_RAY_REPRESENTATION",
+    }]
+    assert _pivot_provenance(example, source_time_only=True) == _pivot_provenance(example)
