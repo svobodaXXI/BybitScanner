@@ -1465,7 +1465,9 @@ def deploy_staged_editor_only(
                         if preset is not None:
                             return preset + "; no deployment"
                         incident.seal(journal_root, target, stage=stage, root=root,
-                                      env_file=env_file, uid=trusted_uid)
+                                      env_file=env_file, uid=trusted_uid,
+                                      **({"allow_interrupted": True}
+                                         if sealed_backend_editor_only and incident is sealed_stop else {}))
                     except (OSError, ValueError, RuntimeError, TypeError, KeyError,
                             sqlite3.Error, subprocess.SubprocessError) as exc:
                         label = ("sealed_backend_stop_recovery_unproven:" if incident is sealed_stop
