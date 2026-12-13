@@ -3170,6 +3170,10 @@ class ObserverTests(unittest.TestCase):
     def test_ascending_scanner_produced_m5_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False, ascending=True, scanner_produced=True)
 
+    def test_scanner_produced_m5_native_pool_dispatch_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, ascending=True, scanner_produced=True,
+                                    pool_dispatch=True)
+
     def test_descending_scanner_produced_m5_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True,
                                     scanner_produced=True)
@@ -3224,7 +3228,7 @@ class ObserverTests(unittest.TestCase):
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
-                               hs_retire=False):
+                               hs_retire=False, pool_dispatch=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -3449,6 +3453,7 @@ class ObserverTests(unittest.TestCase):
                 row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
         ctx = _Context(detached["tape"])
         hub = SimpleNamespace(
+            flow_only_capacity=8,
             list_contexts=lambda: (ctx,),
             subscribe_flow_only=lambda _: ctx,
             release_flow_only=lambda _: None,
@@ -3486,6 +3491,7 @@ class ObserverTests(unittest.TestCase):
                 db, book_provider=provider, instrument_snapshot=instrument,
                 instrument_provider=lambda _: instrument,
                 robot_closed_candle_provider=lambda _: None,
+                **({"robot_tick_interval_s": 3600} if pool_dispatch else {}),
                 robot_latest_geometry_index_provider=lambda *_: (
                     snapshot["geometry"]["current_index"] + 5 if scanner_produced else 105),
             ))
@@ -3586,7 +3592,11 @@ class ObserverTests(unittest.TestCase):
                     clock[0] = now
                     current_book[0] = book("101.5", "102")
                 observer = PatternFlowObserver(hub, _REST(recent, None, None), db,
-                    clock_ms=lambda: clock[0], get_candidates=lambda: (record,))
+                    clock_ms=lambda: clock[0], get_candidates=None if pool_dispatch else lambda: (record,))
+                if pool_dispatch:
+                    from terminal.application.robot_portfolio import read_native_monitor_selection
+                    observer.bind_native_monitor_selection(
+                        lambda candidates: read_native_monitor_selection(db, candidates))
                 def bind(owner):
                     owner.bind_robot_pattern_flow_observer(
                         observer.get, box_impulse_source_current=observer.box_impulse_source_current,
@@ -3617,9 +3627,29 @@ class ObserverTests(unittest.TestCase):
                     self.assertLess(record.updated_at_ms, window[0])
                     clock[0] = now
                     current_book[0] = book("101.5", "102")
-                self.assertEqual(observer.once(), 0)
-                self.assertTrue(observer.recent_once())
-                if head_shoulders:
+                if pool_dispatch:
+                    # Start the real cross-thread dispatcher/monitor; keep periodic ticks
+                    # out of this single causal source pass. The existing market and
+                    # coverage adapters are synthetic, never production IO.
+                    runtime.start_robot_monitor()
+                    observer.once(include_recent=True)
+                    stages = dict(observer._native_stage_counts)
+                    for stage in ("selector_ids", "selected", "cursor_ready", "window_ready",
+                                  "actionable", "boundary_rest_attempt", "boundary_owner_notified",
+                                  "boundary_owner_committed"):
+                        self.assertGreater(stages.get(stage, 0), 0, (stage, stages))
+                    committed = runtime.call(lambda owner: owner.store.get_robot_candidate(record.candidate_id))
+                    self.assertIsNotNone(committed)
+                    self.assertEqual(committed.robot_state["phase"], "TRIANGLE_IMPULSE_ENTRY")
+                    intent_key = "triangle_impulse_intent"
+                else:
+                    self.assertEqual(observer.once(), 0)
+                    self.assertTrue(observer.recent_once())
+                if pool_dispatch:
+                    # No manual pin, reserve, or commit: continue to the same
+                    # durable order, actual matcher, STOP/TAKE assertions below.
+                    pass
+                elif head_shoulders:
                     receipt, = observer.get_head_shoulders_recent(record)
                     self.assertEqual(receipt.absorption.direction, direction)
                     self.assertTrue(observer.pin_head_shoulders_recent_for_entry(record))
