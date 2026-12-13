@@ -2649,7 +2649,13 @@ class ObserverTests(unittest.TestCase):
     def test_descending_native_uses_same_lease_and_short_only_receipt(self):
         self._triangle_selected_recent_lease(ascending=False, descending=True)
 
-    def _triangle_selected_recent_lease(self, *, ascending, descending=False):
+    def test_native_pool_routes_all_triangle_families_to_boundary_window(self):
+        for ascending, descending in ((False, False), (True, False), (False, True)):
+            with self.subTest(ascending=ascending, descending=descending):
+                self._triangle_selected_recent_lease(
+                    ascending=ascending, descending=descending, native_pool=True)
+
+    def _triangle_selected_recent_lease(self, *, ascending, descending=False, native_pool=False):
         from copy import deepcopy
         from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
@@ -2756,6 +2762,7 @@ class ObserverTests(unittest.TestCase):
         calls, notifications, pins = [], [], []
         rest = _REST(recent, None, None)
         hub = SimpleNamespace(
+            flow_only_capacity=1,
             list_contexts=lambda: (ctx,),
             subscribe_flow_only=lambda symbol: calls.append(("subscribe", symbol)) or ctx,
             release_flow_only=lambda symbol: calls.append(("release", symbol)),
@@ -2776,15 +2783,48 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(rest.requests, [])
                 observer.bind_triangle_flow(triangle_flow_bounds,
                                             lambda host, epoch: notifications.append((host.candidate_id, epoch)))
-                self.assertEqual(observer.once(), 0)
-                self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
-                self.assertTrue(observer.recent_once())
+                if native_pool:
+                    from terminal.market_data import pattern_flow_observer as flow
+                    observer.bind_native_monitor_selection(lambda candidates: (record.candidate_id,))
+                    # Real complete frozen L200/tape fixture. First remove price
+                    # progression, preserving timestamps and ACK continuity.
+                    tape = detached["tape"]
+                    snapshots[0] = {**detached, "tape": {**tape, "prints": tuple(
+                        replace(p, price=Decimal("101")) for p in tape["prints"])}}
+                    with patch.object(flow, "native_fixed_window_actionable",
+                                      side_effect=AssertionError("Triangle is not fixed-trigger")), patch.object(
+                            flow, "recent_wedge_window",
+                            side_effect=AssertionError("Triangle is not Wedge")), patch.object(
+                            flow, "native_boundary_window_actionable",
+                            wraps=flow.native_boundary_window_actionable) as boundary:
+                        self.assertIsNone(observer._sync_flow_probe((record,)))
+                        self.assertEqual(observer._native_stage_counts.get("window_ready"), 1)
+                        self.assertEqual(observer._native_stage_counts.get("boundary_trigger_absent"), 1)
+                        self.assertEqual(rest.requests, [])
+                        self.assertEqual(notifications, [])
+                        snapshots[0] = detached
+                        selected = observer._sync_flow_probe((record,))
+                        self.assertIsNotNone(selected)
+                        self.assertEqual(selected[0], record)
+                        self.assertEqual(observer._native_stage_counts.get("actionable"), 1)
+                        self.assertEqual(boundary.call_count, 2)
+                        self.assertEqual(boundary.call_args.kwargs["directions"],
+                                         observer._boundary_scope(record, now))
+                        self.assertTrue(observer.recent_once())
+                    self.assertEqual(observer._native_stage_counts.get("fixed_trigger_absent", 0), 0)
+                    self.assertEqual(observer._native_stage_counts.get("pool_exception", 0), 0)
+                else:
+                    self.assertEqual(observer.once(), 0)
+                    self.assertEqual(calls, [("subscribe", record.symbol.value), ("promote", ctx, True)])
+                    self.assertTrue(observer.recent_once())
                 results = observer.get_triangle_recent(record)
                 self.assertEqual(len(results), 1)
                 self.assertEqual(results[0].absorption.direction, direction)
                 self.assertFalse(results[0].trading_authorized)
                 self.assertEqual(notifications, [(record.candidate_id, 2)])
                 self.assertEqual(len(rest.requests), 1)
+                if native_pool:
+                    return  # The existing tests below cover pin/owner execution.
                 self.assertTrue(observer.pin_triangle_recent_for_entry(record))
                 self.assertIs(observer.get_pinned_triangle_recent(record), results[0])
                 self.assertFalse(observer.pin_triangle_recent_for_entry(record))
