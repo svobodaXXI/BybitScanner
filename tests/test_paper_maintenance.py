@@ -6484,6 +6484,136 @@ def test_sealed_backend_exact_handoff_is_one_shot(monkeypatch, tmp_path, defect)
     assert not (directory / (".stop-confirmed-" + s.PRIOR)).exists()
 
 
+def test_sealed_handoff_waits_for_systemd_without_repeating_signal(monkeypatch):
+    from tools import paper_sealed_backend_recovery as s
+    from tools.vps_release_resume import ResumeBlocked
+
+    attempts = []
+    def state(unit, **_kw):
+        attempts.append(unit)
+        if len(attempts) == 1:
+            raise ResumeBlocked("PAPER_unit_not_stopped")
+        return {"ActiveState": "inactive", "MainPID": "0"}
+    monkeypatch.setattr(s, "_systemd_state", state)
+    monkeypatch.setattr(s, "_fields", lambda *_a: {"ActiveState": "deactivating", "MainPID": "0"})
+    monkeypatch.setattr(s, "_assert_no_ports", lambda ports: assert_port(ports))
+    def assert_port(ports):
+        assert ports == (8765,)
+    monkeypatch.setattr(s, "_send_exact_sigint", lambda *_a: pytest.fail("signal replay"))
+    elapsed = [0.]
+    s._wait_exact_exit(s.BACKEND, s.PID, 8765, 0,
+                       clock=lambda: elapsed[0],
+                       sleep=lambda delay: elapsed.__setitem__(0, elapsed[0] + delay),
+                       pid_exists=lambda _pid: False)
+    assert attempts == [s.BACKEND, s.BACKEND]
+    assert elapsed[0] == 0.25
+
+
+@pytest.mark.parametrize("defect", (
+    None, "wrong_request", "wrong_boot", "missing_exit", "later_start",
+    "wrong_epoch", "foreign_attempt", "target_transaction",
+))
+def test_consumed_sealed_handoff_continues_only_after_exact_exit_proof(
+    monkeypatch, tmp_path, defect,
+):
+    import json
+    from tools import paper_sealed_backend_recovery as s
+    from tools import vps_release_identity as release
+    from tools import vps_owner_control as control
+
+    directory, root, stage = (tmp_path / n for n in ("transactions", "root", "stage"))
+    directory.mkdir(mode=0o700)
+    root.mkdir()
+    stage.mkdir()
+    db = root / "paper.sqlite3"
+    db.touch()
+    marker = directory / (".stop-invoked-" + s.PRIOR)
+    marker.write_bytes(s.MARKER)
+    marker.chmod(0o600)
+    target = "a" * 40
+    uid = os.geteuid()
+    attempt_sha = "b" * 40 if defect == "foreign_attempt" else s.INTERRUPTED_TARGET
+    s._record(directory, "attempt", attempt_sha)
+    attempt = s._path(directory, "attempt")
+    attempted = s.INTERRUPTED_EXITS[0][2] - 3
+    os.utime(attempt, (attempted, attempted))
+    attempt_bytes = attempt.read_bytes()
+    if defect == "target_transaction":
+        (directory / s.INTERRUPTED_TARGET).mkdir()
+    intent = {
+        "schema": 1, "request_id": s.INTERRUPTED_REQUEST, "action": "update",
+        "target_sha": s.INTERRUPTED_TARGET, "origin": "windows-pc",
+        "expected_installed_sha": s.OLD, "staged_coordinator": True,
+    }
+    if defect == "wrong_request":
+        intent["origin"] = "foreign"
+    path = control._owner_request_path(s.INTERRUPTED_REQUEST, root=directory, trusted_uid=uid)
+    path.write_bytes((json.dumps(intent, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"))
+    path.chmod(0o600)
+    invocation = "a" * 32
+    boot = "b" * 32
+    fields = {"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed",
+              "Result": "exit-code", "ExecMainStatus": "2", "InvocationID": invocation,
+              "Description": "BybitScanner update " + s.INTERRUPTED_TARGET + " origin=windows-pc"}
+    refusal = {"MESSAGE": s.INTERRUPTED_REFUSAL, "_UID": "0",
+               "_SYSTEMD_UNIT": s.INTERRUPTED_UNIT, "_SYSTEMD_INVOCATION_ID": invocation,
+               "_BOOT_ID": "foreign" if defect == "wrong_boot" else boot,
+               "__REALTIME_TIMESTAMP": str(s.INTERRUPTED_EXITS[0][2] * 1000000)}
+    def journal(*args):
+        if args[0] == "--unit="+s.INTERRUPTED_UNIT:
+            return [refusal]
+        for unit, pid, second in s.INTERRUPTED_EXITS:
+            if args[0] == "--unit="+unit:
+                if defect == "missing_exit" and unit == s.TELEGRAM_UNIT:
+                    return []
+                row = {"MESSAGE": unit + ": Deactivated successfully.",
+                       "_PID": "1", "_UID": "0", "_BOOT_ID": boot,
+                       "__REALTIME_TIMESTAMP": str(second * 1000000)}
+                if defect == "later_start":
+                    return [row, {**row, "MESSAGE": "Started " + unit,
+                                  "__REALTIME_TIMESTAMP": str((second+1)*1000000)}]
+                return [row]
+        pytest.fail("unexpected journal query")
+    monkeypatch.setattr(s, "__file__", str(stage / "tools/paper_sealed_backend_recovery.py"))
+    monkeypatch.setattr(s.os, "geteuid", lambda: 0)
+    # Preserve real receipt bytes and canonical path contracts; test uid may differ from root.
+    monkeypatch.setattr(s, "_trusted_journal", lambda *_a: None)
+    monkeypatch.setattr(s, "_trusted_file", lambda p, _uid: p.read_bytes())
+    monkeypatch.setattr(control, "_owner_request_path", lambda *_a, **_kw: path)
+    monkeypatch.setattr(release, "verify_release", lambda *_a: s.OLD)
+    monkeypatch.setattr(release, "create_manifest", lambda *_a: {"build_sha": target})
+    monkeypatch.setattr(s, "_run", lambda *_a: "")
+    monkeypatch.setattr(s, "_environment", lambda *_a: {})
+    monkeypatch.setattr(s, "_database_path", lambda *_a: db)
+    monkeypatch.setattr(s, "_prove_failure", lambda *_a: (boot, attempted-1))
+    monkeypatch.setattr(s, "_fields", lambda *_a: fields)
+    monkeypatch.setattr(s, "_journal", journal)
+    monkeypatch.setattr(s, "_unit", lambda *_a: {"ActiveState": "inactive", "MainPID": "0"})
+    monkeypatch.setattr(s, "INTERRUPTED_EXITS", tuple(
+        (unit, 99999990+i, second) for i, (unit, pid, second) in enumerate(s.INTERRUPTED_EXITS)))
+    def stopped(*_a):
+        if defect == "wrong_epoch":
+            raise ValueError("epoch changed")
+    monkeypatch.setattr(s, "_prove_stopped", stopped)
+    monkeypatch.setattr(s, "RuntimeShutdown", lambda **_kw: pytest.fail("new runtime shutdown"))
+    monkeypatch.setattr(s, "_send_exact_sigint", lambda *_a: pytest.fail("signal replay"))
+    kwargs = dict(stage=stage, root=root, env_file=None, uid=0)
+    if defect:
+        with pytest.raises(ValueError):
+            s.seal(directory, target, **kwargs)
+        assert not s._path(directory, "proven").exists()
+    else:
+        s.seal(directory, target, **kwargs)
+        assert s._receipt(directory, "proven", target, 0)
+        # Re-observation may resume only the same proved target, never retarget again.
+        s.seal(directory, target, **kwargs)
+        with pytest.raises(ValueError):
+            s.seal(directory, "c" * 40, **kwargs)
+    assert attempt.read_bytes() == attempt_bytes
+    assert marker.read_bytes() == s.MARKER
+    assert not (directory / (".stop-confirmed-" + s.PRIOR)).exists()
+
+
 @pytest.mark.parametrize("defect", (None, "missing_seal", "foreign_boot", "wrong_pid"))
 def test_sealed_backend_continuation_requires_exact_seal_journal(monkeypatch, tmp_path, defect):
     from tools import paper_sealed_backend_recovery as s
