@@ -336,6 +336,42 @@ describe("original signal on a closed deal", () => {
     expect(screen.getByText(/Исполнения: 2\/2/)).toBeInTheDocument();
   });
 
+  it("keeps all six timeframe buttons immediately above the chart and in fullscreen across loading", async () => {
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper",
+      owner: "ROBOT" as const, revision: 8 };
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(JSON.stringify(historyPage(url, scope)), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...props} candidateId={null} timeframe={null}
+      pattern={null} marketScope={scope} />);
+    await screen.findByText("Свечи Bybit · M5");
+    const controls = screen.getByRole("group", { name: "Таймфрейм сделки" });
+    expect(within(controls).getAllByRole("button").map(button => button.textContent))
+      .toEqual(["D1", "H4", "H1", "M15", "M5", "M1"]);
+    expect(controls.previousElementSibling).toBe(screen.getByRole("group", { name: "История свечей" }));
+    expect(controls.nextElementSibling).toBe(screen.getByRole("application").parentElement);
+    fireEvent.click(screen.getByRole("button", { name: "Весь график" }));
+    const full = screen.getByRole("dialog", { name: "Полноэкранный график сделки" });
+    const fullControls = within(full).getByRole("group", { name: "Таймфрейм сделки" });
+    expect(fullControls.nextElementSibling).toBe(within(full).getByRole("application").parentElement);
+    let resolve!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(r => { resolve = r; }));
+    fireEvent.click(within(fullControls).getByRole("button", { name: "M1" }));
+    expect(within(full).queryByRole("application")).not.toBeInTheDocument();
+    expect(within(fullControls).getByRole("button", { name: "M1" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(full).getByText("Загружаю свечи сделки…")).toBeInTheDocument();
+    const url = fetchMock.mock.calls.at(-1)![0];
+    await act(async () => resolve(new Response(JSON.stringify(historyPage(url, scope)), { status: 200 })));
+    expect(within(full).getByRole("application")).toBeInTheDocument();
+    expect(fullControls.nextElementSibling).toBe(within(full).getByRole("application").parentElement);
+    expect(document.querySelectorAll(".diary-interactive-trade-chart")).toHaveLength(1);
+    fireEvent.click(within(full).getByRole("button", { name: "Закрыть полноэкранный график" }));
+    expect(screen.queryByRole("dialog", { name: "Полноэкранный график сделки" })).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Таймфрейм сделки" }).nextElementSibling)
+      .toBe(screen.getByRole("application").parentElement);
+    expect(screen.getByText("Свечи Bybit · M1")).toBeInTheDocument();
+  });
+
   it("bounds broad absolute history and rounds native candle times only", () => {
     const range = { fromMs: t - 2 * 60 * 60_000, toMs: t + 2 * 60 * 60_000 };
     const now = t + 100 * historyPeriods.D;
