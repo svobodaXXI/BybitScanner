@@ -386,12 +386,14 @@ def seal(directory, target, *, stage, root, env_file, uid, allow_interrupted=Fal
     _require(db.is_file() and not db.is_symlink(), "database_unproven")
     boot, observed = _prove_failure(marker)
     attempt = _attempt_for_successor(directory, target, uid)
+    interrupted = attempt == INTERRUPTED_TARGET and target != INTERRUPTED_TARGET
+    if interrupted:
+        _require(allow_interrupted, "interrupted_handoff_requires_pinned_EDITOR_ONLY")
     if _receipt(directory, "proven", target, uid):
         _require(attempt is not None, "missing_attempt_receipt")
         _prove_stopped(root, db, uid)
         return
-    if attempt == INTERRUPTED_TARGET and target != INTERRUPTED_TARGET:
-        _require(allow_interrupted, "interrupted_handoff_requires_pinned_EDITOR_ONLY")
+    if interrupted:
         # The new exact release must contain the entire attempted package.
         # This branch can only prove the already completed physical transition;
         # it cannot reach any signal, HTTP shutdown, or canonical STOP.
