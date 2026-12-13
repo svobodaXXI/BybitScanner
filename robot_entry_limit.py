@@ -652,9 +652,19 @@ def build_mirror_impulse_limit_research(
         max_book_age_ms=max_book_age_ms, wedge=False, mirror=True)
 
 
+def build_head_shoulders_impulse_limit_research(
+    record, flow_receipt, book, *, tick_size: Decimal,
+    now_ms: int, max_book_age_ms: int = 1000,
+) -> PostBreakoutImpulseLimitResearch:
+    """Quote a native one-neck impulse using the common PAPER entry economics."""
+    return _build_boundary_impulse_limit_research(
+        record, flow_receipt, book, tick_size=tick_size, now_ms=now_ms,
+        max_book_age_ms=max_book_age_ms, wedge=False, head_shoulders=True)
+
+
 def _build_boundary_impulse_limit_research(
     record, flow_receipt, book, *, tick_size, now_ms, max_book_age_ms, wedge,
-    l_shape=False, mirror=False,
+    l_shape=False, mirror=False, head_shoulders=False,
 ):
     import robot_l_shape
     import robot_protection
@@ -664,12 +674,14 @@ def _build_boundary_impulse_limit_research(
     from terminal.market_data.passive_box_replay import (
         BoundaryCrossingObservation, PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS,
         RECENT_BOX_WINDOW_MS, triangle_recent_directions, wedge_recent_directions,
-        l_shape_recent_directions, mirror_recent_directions,
+        l_shape_recent_directions, mirror_recent_directions, head_shoulders_recent_scope,
     )
     fixed = l_shape or mirror
-    family = "MIRROR" if mirror else "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
-    patterns = (family,) if fixed else (
-        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
+    family = ("Head and Shoulders" if head_shoulders else "MIRROR" if mirror
+              else "L-shape" if l_shape else "Wedge" if wedge else "Triangle")
+    patterns = ("Head and Shoulders", "Inverse Head and Shoulders") if head_shoulders else (
+        (family,) if fixed else (
+            ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
     directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                   wedge_recent_directions if wedge else triangle_recent_directions)
     bounds = wedge_flow_bounds if wedge else triangle_flow_bounds
@@ -684,7 +696,12 @@ def _build_boundary_impulse_limit_research(
         receipt = flow_receipt
         direction = receipt.absorption.direction
         crossing = receipt.boundary_crossing
-        if (direction not in directions(record, decision_ms=now_ms)
+        if head_shoulders:
+            scope = head_shoulders_recent_scope(record, decision_ms=now_ms)
+            allowed = (scope[1],) if scope is not None else ()
+        else:
+            allowed = directions(record, decision_ms=now_ms)
+        if (direction not in allowed
                 or receipt.pattern != record.signal_snapshot.get("pattern")
                 or receipt.pattern not in patterns
                 or receipt.candidate_id != record.candidate_id
@@ -729,11 +746,22 @@ def _build_boundary_impulse_limit_research(
                            <= crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
                     or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms):
                 raise RobotEntryLimitError(f"{family} directional impulse not confirmed")
-            at_end = bounds(record, receipt.end_ms)
-            current = bounds(record, now_ms)
-            if at_end is None or current is None:
-                raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
-            boundary_end = at_end[1] if long else at_end[0]
+            if head_shoulders:
+                query = scope[2]
+                at_end = query(receipt.end_ms)
+                current = query(now_ms)
+                at_book = query(crossing.book_event_at_ms)
+                if (at_end is None or current is None or at_book is None
+                        or not (crossing.best_bid > at_book.price if long
+                                else crossing.best_ask < at_book.price)):
+                    raise RobotEntryLimitError("H&S frozen neckline or crossing book unavailable")
+                boundary_end = at_end.price
+            else:
+                at_end = bounds(record, receipt.end_ms)
+                current = bounds(record, now_ms)
+                if at_end is None or current is None:
+                    raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
+                boundary_end = at_end[1] if long else at_end[0]
             if (crossing.boundary_at_end != boundary_end
                     or not 0 < crossing.best_bid < crossing.best_ask
                     or not (crossing.best_bid > boundary_end if long
@@ -756,6 +784,8 @@ def _build_boundary_impulse_limit_research(
         if fixed:
             valid_price = (terms.reference < bid < ask < terms.target if long
                            else terms.target < bid < ask < terms.reference)
+        elif head_shoulders:
+            valid_price = bid > current.price if long else ask < current.price
         else:
             valid_price = bid > current[1] if long else ask < current[0]
         if not (0 < bid < ask and valid_price):
@@ -768,7 +798,8 @@ def _build_boundary_impulse_limit_research(
         args = dict(proposed_entry=price, quantity=Decimal(1),
                     tick_size=tick_size, estimated_entry_fee=price*fee)
         protection, net_rr, min_rr = _boundary_impulse_protection(
-            record, direction, price, tick_size, wedge=wedge, l_shape=l_shape, mirror=mirror)
+            record, direction, price, tick_size, wedge=wedge, l_shape=l_shape, mirror=mirror,
+            head_shoulders=head_shoulders, receipt=receipt)
         if net_rr < min_rr:
             raise RobotEntryLimitError(f"{family} after-fee RR below native floor")
         risk = position_worst_case_loss_usdt(
@@ -778,7 +809,8 @@ def _build_boundary_impulse_limit_research(
         if risk is None or risk <= 0:
             raise RobotEntryLimitError(f"{family} protective loss unavailable")
         # One initial attempt identity, even if a later quote changes direction.
-        tag = "mirror" if mirror else "lshape" if l_shape else "wedge" if wedge else "triangle"
+        tag = ("headshoulders" if head_shoulders else "mirror" if mirror else
+               "lshape" if l_shape else "wedge" if wedge else "triangle")
         digest = hashlib.sha256(
             f"{record.candidate_id}\0{tag}-impulse-limit".encode("utf-8")
         ).hexdigest()[:32]
@@ -805,6 +837,7 @@ TRIANGLE_IMPULSE_LIMIT_MODE = "TRIANGLE_IMPULSE_LIMIT_V1"
 WEDGE_IMPULSE_LIMIT_MODE = "WEDGE_IMPULSE_LIMIT_V1"
 L_SHAPE_IMPULSE_LIMIT_MODE = "L_SHAPE_IMPULSE_LIMIT_V1"
 MIRROR_IMPULSE_LIMIT_MODE = "MIRROR_IMPULSE_LIMIT_V1"
+HEAD_SHOULDERS_IMPULSE_LIMIT_MODE = "HEAD_SHOULDERS_IMPULSE_LIMIT_V1"
 
 
 def freeze_triangle_impulse_intent(record, receipt, book, *, ready_version,
@@ -844,21 +877,31 @@ def freeze_mirror_impulse_intent(record, receipt, book, *, ready_version,
         now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=False, mirror=True)
 
 
+def freeze_head_shoulders_impulse_intent(record, receipt, book, *, ready_version,
+                                         tick_size, now_ms, max_book_age_ms=1000):
+    """Freeze first H&S crossing economics; no persistence or order authority."""
+    return _freeze_boundary_impulse_intent(
+        record, receipt, book, ready_version=ready_version, tick_size=tick_size,
+        now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=False, head_shoulders=True)
+
+
 def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
                                     tick_size, now_ms, max_book_age_ms, wedge,
-                                    l_shape=False, mirror=False):
+                                    l_shape=False, mirror=False, head_shoulders=False):
     from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
 
     if type(ready_version) is not int or ready_version < 0:
         raise RobotEntryLimitError("Boundary READY epoch unavailable")
-    builder = (build_mirror_impulse_limit_research if mirror else
+    builder = (build_head_shoulders_impulse_limit_research if head_shoulders else
+               build_mirror_impulse_limit_research if mirror else
                build_l_shape_impulse_limit_research if l_shape else
                build_wedge_impulse_limit_research if wedge else build_triangle_impulse_limit_research)
     quote = builder(record, receipt, book, tick_size=tick_size, now_ms=now_ms,
                     max_book_age_ms=max_book_age_ms)
     intent = {
-        "version": MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
-            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE),
+        "version": (HEAD_SHOULDERS_IMPULSE_LIMIT_MODE if head_shoulders else
+                    MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else
+                    WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE),
         "candidate_id": quote.candidate_id,
         "candidate_revision": quote.state_revision,
         "candidate_updated_at_ms": record.updated_at_ms,
@@ -885,16 +928,29 @@ def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
         "net_rr": str(quote.planned_net_rr),
         "worst_loss_per_base_usdt": str(quote.worst_loss_per_base_usdt),
     }
+    if head_shoulders:
+        import robot_protection
+        stamp = receipt.boundary_crossing.outside_print_at_ms
+        extreme, reference, target = robot_protection.head_shoulders_frozen_protection_terms(
+            record.signal_snapshot, quote.direction, crossing_at_ms=stamp)
+        intent.update(crossing_at_ms=stamp, structural_extreme=str(extreme),
+                      frozen_reference=str(reference), frozen_target=str(target))
     return quote, intent
 
 
-def _boundary_impulse_protection(original, direction, price, tick, *, wedge, l_shape=False, mirror=False):
+def _boundary_impulse_protection(original, direction, price, tick, *, wedge, l_shape=False,
+                                 mirror=False, head_shoulders=False, receipt=None):
     import robot_l_shape
     import robot_protection
     fee = Decimal("0.0006")
     args = dict(proposed_entry=price, quantity=Decimal(1),
                 tick_size=tick, estimated_entry_fee=price*fee)
-    if l_shape or mirror:
+    if head_shoulders:
+        protection = robot_protection.preview_head_shoulders_impulse_protection(
+            original.signal_snapshot, direction,
+            crossing_at_ms=receipt.boundary_crossing.outside_print_at_ms, **args)
+        net_rr, min_rr = protection.net_rr, protection.min_net_rr
+    elif l_shape or mirror:
         slippage = Decimal("0")
         if mirror:
             from mirror_retest_robot import STOP_SLIPPAGE_FRACTION
@@ -964,7 +1020,13 @@ def mirror_impulse_intent_matches_source(intent, original, receipt, *, ready_ver
         intent, original, receipt, ready_version=ready_version, wedge=False, mirror=True)
 
 
-def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_version, wedge, l_shape=False, mirror=False):
+def head_shoulders_impulse_intent_matches_source(intent, original, receipt, *, ready_version):
+    return _boundary_impulse_intent_matches_source(
+        intent, original, receipt, ready_version=ready_version, wedge=False, head_shoulders=True)
+
+
+def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_version, wedge,
+                                            l_shape=False, mirror=False, head_shoulders=False):
     """Verify persisted identity and economics against the original live pin.
 
     Reconstruct the approved native protection at the original executable
@@ -978,21 +1040,29 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
     from terminal.market_data.passive_box_replay import (
         PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS, triangle_recent_directions, wedge_recent_directions,
         l_shape_recent_directions, mirror_recent_directions, RECENT_BOX_WINDOW_MS,
+        head_shoulders_recent_scope,
     )
     import robot_l_shape
     fixed = l_shape or mirror
-    mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
-        WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
+    mode = (HEAD_SHOULDERS_IMPULSE_LIMIT_MODE if head_shoulders else
+            MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else
+            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
     directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                   wedge_recent_directions if wedge else triangle_recent_directions)
-    patterns = (("MIRROR" if mirror else "L-shape"),) if fixed else (
-        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
+    patterns = ("Head and Shoulders", "Inverse Head and Shoulders") if head_shoulders else (
+        (("MIRROR" if mirror else "L-shape"),) if fixed else (
+            ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
 
     try:
         if not isinstance(intent, Mapping) or not isinstance(receipt, PatternRecentPrintJoin):
             return False
         direction = receipt.absorption.direction
         decision = intent["decision_ms"]
+        if head_shoulders:
+            scope = head_shoulders_recent_scope(original, decision_ms=decision)
+            allowed = (scope[1],) if scope is not None else ()
+        else:
+            allowed = directions(original, decision_ms=decision)
         if (intent["version"] != mode
                 or intent["candidate_id"] != original.candidate_id
                 or intent["candidate_revision"] != original.state_revision
@@ -1000,7 +1070,7 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
                 or intent["snapshot_sha256"] != original.snapshot_sha256
                 or intent["symbol"] != original.symbol.value
                 or intent["direction"] != direction
-                or direction not in directions(original, decision_ms=decision)
+                or direction not in allowed
                 or intent["source_phase"] != original.robot_state["phase"]
                 or receipt.candidate_id != original.candidate_id
                 or receipt.state_revision != original.state_revision
@@ -1049,6 +1119,41 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
             price_valid = (terms.direction == direction and (
                 terms.reference < price < terms.target if direction == DIRECTION_LONG
                 else terms.target < price < terms.reference))
+        elif head_shoulders:
+            crossing = receipt.boundary_crossing
+            query = scope[2]
+            at_end, current, at_book = (
+                query(stamp) for stamp in (receipt.end_ms, decision, crossing.book_event_at_ms))
+            long = direction == DIRECTION_LONG
+            if (at_end is None or current is None or at_book is None
+                    or receipt.absorption.symbol != receipt.symbol
+                    or receipt.absorption.generation != receipt.generation
+                    or receipt.source_complete is not False or receipt.trading_authorized is not False
+                    or receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS
+                    or not original.updated_at_ms < receipt.start_ms < receipt.end_ms <= receipt.available_at_ms
+                    or receipt.print_transition.known_at_ms != receipt.available_at_ms
+                    or receipt.absorption.decision_ms != receipt.available_at_ms
+                    or (receipt.print_transition.buy_wave_accelerating if long
+                        else receipt.print_transition.sell_wave_accelerating) is not True
+                    or type(crossing.directional_outside_prints) is not int
+                    or not 1 <= crossing.directional_outside_prints <= receipt.matched_prints
+                    or not receipt.start_ms <= crossing.inside_print_at_ms < crossing.outside_print_at_ms
+                           <= crossing.last_outside_print_at_ms < crossing.book_event_at_ms < receipt.end_ms
+                    or not crossing.book_event_at_ms <= crossing.book_available_at_ms <= receipt.available_at_ms
+                    or crossing.boundary_at_end != at_end.price
+                    or not 0 < crossing.best_bid < crossing.best_ask
+                    or not (crossing.best_bid > max(at_end.price, at_book.price) if long
+                            else crossing.best_ask < min(at_end.price, at_book.price))):
+                return False
+            extreme, reference, target = robot_protection.head_shoulders_frozen_protection_terms(
+                original.signal_snapshot, direction, crossing_at_ms=crossing.outside_print_at_ms)
+            if (type(intent["crossing_at_ms"]) is not int
+                    or intent["crossing_at_ms"] != crossing.outside_print_at_ms
+                    or _positive_decimal(intent["structural_extreme"], "H&S shoulder") != extreme
+                    or _positive_decimal(intent["frozen_reference"], "H&S reference") != reference
+                    or _positive_decimal(intent["frozen_target"], "H&S target") != target):
+                return False
+            price_valid = price > current.price if long else price < current.price
         else:
             bounds = (wedge_flow_bounds if wedge else triangle_flow_bounds)(original, decision)
             price_valid = bounds is not None and (
@@ -1058,11 +1163,13 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
             return False
         fee = Decimal("0.0006")
         protection, net_rr, min_rr = _boundary_impulse_protection(
-            original, direction, price, tick, wedge=wedge, l_shape=l_shape, mirror=mirror)
+            original, direction, price, tick, wedge=wedge, l_shape=l_shape, mirror=mirror,
+            head_shoulders=head_shoulders, receipt=receipt)
         risk = position_worst_case_loss_usdt(
             direction=direction, quantity=Decimal(1), entry_price=price,
             stop_price=protection.stop_price, fee_rate=fee)
-        tag = "mirror" if mirror else "lshape" if l_shape else "wedge" if wedge else "triangle"
+        tag = ("headshoulders" if head_shoulders else "mirror" if mirror else
+               "lshape" if l_shape else "wedge" if wedge else "triangle")
         digest = hashlib.sha256(
             f"{original.candidate_id}\0{tag}-impulse-limit".encode("utf-8")
         ).hexdigest()[:32]

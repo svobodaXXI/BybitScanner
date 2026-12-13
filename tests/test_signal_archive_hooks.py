@@ -238,5 +238,74 @@ class IkigaiBoxSenderArchiveTests(_ArchiveDir):
         self.assertIsNone(signal_archive.load_original_signal([SOURCE_ID]))
 
 
+class HeadShouldersSenderArchiveTests(_ArchiveDir):
+    def test_native_scanner_source_reaches_shared_sender_and_exact_editor_on_retry(self):
+        import pandas as pd
+        import robot_candidate_store
+        from head_shoulders_scanner import advance_head_shoulders, render_head_shoulders_chart
+        from tests.test_geometry_head_shoulders import synthetic
+        from pattern_robot_integration import robot_candidate_observer
+
+        for direction in ("LONG", "SHORT"):
+            with self.subTest(direction=direction), ExitStack() as stack:
+                frame, _ = synthetic(direction, 0)
+                frame = pd.concat([frame.iloc[[0]]] * 24 + [frame], ignore_index=True)
+                frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+                state, _, _ = advance_head_shoulders(
+                    "TESTUSDT", frame.iloc[:78], {}, now_ms=int(frame.iloc[77].time))
+                _, ready, count = advance_head_shoulders(
+                    "TESTUSDT", frame.iloc[:80], state, now_ms=int(frame.iloc[79].time))
+                self.assertEqual(count, 1)
+                source, = ready
+                source_id = source["geometry_snapshot"]["signal_id"]
+                chart = Path(self._tmp.name) / f"{direction}.png"
+                render_head_shoulders_chart(source, chart)
+                self.assertEqual(chart.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                store = Path(self._tmp.name) / direction / "candidates"
+                stack.enter_context(patch.object(robot_candidate_store, "DEFAULT_STORE_DIR", store))
+                stack.enter_context(patch.object(notification.config, "TELEGRAM_ENABLED", True))
+                stack.enter_context(patch.object(notification.config, "TELEGRAM_TOKEN", "test-token"))
+                stack.enter_context(patch.object(notification, "get_telegram_chat_ids",
+                                                 return_value=("owner", "friend")))
+                stack.enter_context(patch.object(notification, "get_telegram_owner_chat_id",
+                                                 return_value="owner"))
+                messages = stack.enter_context(patch.object(notification, "send_message",
+                                                            return_value={"ok": True}))
+                photos = stack.enter_context(patch.object(notification, "send_photo",
+                    side_effect=[{"ok": False}, PHOTO_OK, PHOTO_OK, PHOTO_OK]))
+                observed = []
+                stack.enter_context(robot_candidate_observer(observed.append))
+                self.assertFalse(notification.send_signal(source, chart_path=str(chart)))
+                frozen = robot_candidate_store.load_candidate(source_id)
+                self.assertEqual(frozen["signal_snapshot"], source)
+                self.assertEqual(frozen["status"], "AVAILABLE")
+                self.assertTrue(notification.send_signal(source, chart_path=str(chart)))
+                self.assertEqual(robot_candidate_store.load_candidate(source_id), frozen)
+                self.assertEqual(list(store.glob("*.json")), [store / f"{source_id}.json"])
+                self.assertEqual(observed, [source_id, source_id])
+                self.assertEqual(len(messages.call_args_list), 4)
+                caption = messages.call_args_list[-1].args[2]
+                self.assertIn("Голова и плечи" if direction == "SHORT"
+                              else "Перевёрнутая голова и плечи", caption)
+                self.assertNotIn("Баллы:", caption)
+                owner, guest = photos.call_args_list[-2:]
+                owner_buttons = [button for row in owner.kwargs["reply_markup"]["inline_keyboard"]
+                                 for button in row]
+                guest_buttons = [button for row in guest.kwargs["reply_markup"]["inline_keyboard"]
+                                 for button in row]
+                editor, = [b for b in owner_buttons if b["text"] == "✏️ Редактор"]
+                token = editor["callback_data"].removeprefix("workspace:EDITOR:S:")
+                self.assertEqual(len(token), 24)
+                self.assertFalse(any(b["text"] == "✏️ Редактор" for b in guest_buttons))
+                self.assertTrue(any(b["text"] == "🤖 Робот" for b in owner_buttons))
+                original = signal_archive.load_frozen_signal_geometry(f"source-original:{token}")
+                self.assertEqual(original, {**source["geometry_snapshot"],
+                                            "signal_id": f"source-original:{token}"})
+                self.assertEqual(signal_archive.load_frozen_signal_geometry(source_id),
+                                 source["geometry_snapshot"])
+                self.assertEqual(Path(signal_archive.load_original_signal([source_id])["image_path"]).read_bytes(),
+                                 chart.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

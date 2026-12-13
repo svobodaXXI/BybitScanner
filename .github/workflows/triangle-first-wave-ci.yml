@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - "pivots.py"
+      - "geometry/head_shoulders.py"
+      - "geometry/swing_segments.py"
+      - "tests/test_geometry_head_shoulders.py"
       - "tests/test_geometry_universal_wedge_anchor.py"
       - "geometry/pair_metrics.py"
       - "geometry/triangle_boundaries.py"
@@ -46,6 +49,8 @@ jobs:
         run: python -m py_compile geometry/pair_metrics.py tests/test_geometry_triangle_local_anchors.py
       - name: Verify single first wave, owner Gold and HORN independence
         run: python -m unittest -v tests.test_geometry_triangle_local_anchors tests.test_broadening_detector
+      - name: Verify five-anchor head and shoulders geometry
+        run: python -m unittest -v tests.test_geometry_head_shoulders
       - name: Verify strict wedge owner case
         run: python -m unittest -v tests.test_geometry_strict_wedge_owner
       - name: Verify owner geometry and historical selection together

@@ -30,6 +30,8 @@ from scanner_geometry_cursor import load_scanner_catchup_closed_candles
 KIND_BOX = "IKIGAI_BOX"
 KIND_L_SHAPE = "L-shape"
 KIND_MIRROR = "MIRROR"
+KIND_HEAD_SHOULDERS = "HEAD_SHOULDERS"
+_HEAD_SHOULDERS_PATTERNS = ("Head and Shoulders", "Inverse Head and Shoulders")
 
 # A kline request is bounded; a signal older than this cannot be proven fresh.
 MAX_LOOKBACK_CANDLES = 600
@@ -46,6 +48,8 @@ def freshness_kind(signal_snapshot: Any) -> str | None:
         return None
     if str(signal_snapshot.get("pattern", "")).strip() == KIND_BOX:
         return KIND_BOX
+    if signal_snapshot.get("pattern") in _HEAD_SHOULDERS_PATTERNS:
+        return KIND_HEAD_SHOULDERS
     if robot_l_shape.is_mirror_snapshot(signal_snapshot):
         return KIND_MIRROR
     if robot_l_shape.is_l_shape_snapshot(signal_snapshot):
@@ -130,8 +134,22 @@ def _l_shape_terms(snapshot: Mapping[str, Any]) -> _Terms:
     )
 
 
+def _head_shoulders_terms(snapshot: Mapping[str, Any]) -> _Terms:
+    from geometry.head_shoulders import head_shoulders_source_eligible
+
+    if not head_shoulders_source_eligible(snapshot):
+        raise PatternFreshnessError("H&S frozen source eligibility is unproven")
+    geometry = snapshot["geometry"]
+    source_open = _timestamp(snapshot["scanner_source_candle_time_ms"], "H&S source open")
+    head = _decimal(geometry["anchors"][2]["price"], "H&S head")
+    return _Terms(KIND_HEAD_SHOULDERS, "5", 300000, source_open + 300000,
+                  geometry["direction"], (head,))
+
+
 def _terms(snapshot: Mapping[str, Any]) -> _Terms:
     kind = freshness_kind(snapshot)
+    if kind == KIND_HEAD_SHOULDERS:
+        return _head_shoulders_terms(snapshot)
     if kind == KIND_BOX:
         return _box_terms(snapshot)
     if kind in (KIND_L_SHAPE, KIND_MIRROR):
@@ -174,6 +192,8 @@ def load_pattern_closed_candles(
         raise PatternFreshnessError("symbol is required")
     terms = _terms(signal_snapshot)
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if terms.kind == KIND_HEAD_SHOULDERS and symbol_value != signal_snapshot.get("symbol"):
+        raise PatternFreshnessError("H&S source symbol mismatch")
     if now < terms.first_open_ms:
         raise PatternFreshnessError("signal is in the future")
     wanted = (now - terms.first_open_ms) // terms.interval_ms + 3
@@ -188,6 +208,29 @@ def load_pattern_closed_candles(
     if frame is None or len(frame) < 2 or not {"time", "high", "low", "close"}.issubset(frame.columns):
         raise PatternFreshnessError("closed candle evidence is unavailable")
 
+    if terms.kind == KIND_HEAD_SHOULDERS:
+        # Exact source parity and current closed frontier. A stale cached
+        # response, missing source bar or correction cannot renew targeting.
+        source = signal_snapshot["geometry_snapshot"]["bars"][-1]
+        columns = ("open", "high", "low", "close")
+        try:
+            if "open" not in frame.columns:
+                raise PatternFreshnessError("H&S source OHLC unavailable")
+            raw_times = list(frame["time"])
+            times = [int(value) for value in raw_times]
+            if (any(isinstance(raw, bool) or raw != stamp or stamp % terms.interval_ms
+                    for raw, stamp in zip(raw_times, times))
+                    or times != sorted(set(times))):
+                raise PatternFreshnessError("H&S source clock invalid")
+            source_index = times.index(source["open_time_ms"])
+            if any(_decimal(frame.iloc[source_index][key], key) != _decimal(source[key], key)
+                   for key in columns):
+                raise PatternFreshnessError("H&S source candle changed")
+            frontier = now // terms.interval_ms * terms.interval_ms
+            if times[-1] != frontier:
+                raise PatternFreshnessError("H&S latest candle is unavailable")
+        except (ValueError, KeyError, TypeError, ArithmeticError, IndexError) as exc:
+            raise PatternFreshnessError("H&S source continuity is unproven") from exc
     closed = [_closed_row(frame.iloc[position], terms) for position in range(len(frame) - 1)]
     times = [candle["time_ms"] for candle in closed]
     if times != sorted(set(times)):
@@ -205,6 +248,7 @@ def load_pattern_closed_candles(
 
 def pattern_candidate_fresh(
     signal_snapshot: Mapping[str, Any], candles: tuple[Mapping[str, Any], ...],
+    *, now_ms: int | None = None,
 ) -> bool:
     """False once the frozen end condition was reached, True if it provably was not.
 
@@ -213,6 +257,27 @@ def pattern_candidate_fresh(
     """
     terms = _terms(signal_snapshot)
     expected_time = terms.first_open_ms
+    hs = terms.kind == KIND_HEAD_SHOULDERS
+    if hs:
+        from geometry.head_shoulders import frozen_head_shoulders_neckline_query
+
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        if type(now) is not int or now < expected_time:
+            raise PatternFreshnessError("H&S freshness clock invalid")
+        frontier = now // terms.interval_ms * terms.interval_ms
+        if len(candles) != (frontier - expected_time) // terms.interval_ms:
+            raise PatternFreshnessError("H&S closed evidence does not reach current frontier")
+        query = frozen_head_shoulders_neckline_query(signal_snapshot)
+        if query is None:
+            raise PatternFreshnessError("H&S frozen neckline unavailable")
+        _, neck_at = query
+        bars = signal_snapshot["geometry_snapshot"]["bars"]
+        first_anchor = bars[signal_snapshot["geometry"]["anchors"][0]["index"]]["open_time_ms"]
+        # The original analysed closed-window length is the context, not a
+        # newly assigned timer. Once E1 rolls out, the frozen idea is no longer
+        # local to that context. Never refit or refresh the formation.
+        context_lost = first_anchor < frontier - len(bars) * terms.interval_ms
+        terminal = context_lost
     for candle in candles:
         if (not isinstance(candle, Mapping) or candle.get("closed") is not True
                 or str(candle.get("timeframe", "")).strip() != terms.timeframe
@@ -227,9 +292,23 @@ def pattern_candidate_fresh(
             (take,) = terms.levels
             if (high >= take) if terms.direction == "LONG" else (low <= take):
                 return False
+        elif hs:
+            from fractions import Fraction
+
+            close = _decimal(candle.get("close"), "candle.close")
+            if not low <= close <= high:
+                raise PatternFreshnessError("H&S candle close outside range")
+            neck = neck_at(expected_time)
+            (head,) = terms.levels
+            if neck is None:
+                terminal = True
+            elif terms.direction == "LONG":
+                terminal = terminal or low < head or Fraction(close) > neck
+            else:
+                terminal = terminal or high > head or Fraction(close) < neck
         elif robot_l_shape.invalidation_event(signal_snapshot, candle) is not None:
             return False
-    return True
+    return not terminal if hs else True
 
 
 def freshness_fetch(

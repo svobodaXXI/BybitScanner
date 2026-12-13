@@ -21,7 +21,7 @@ import time
 from robot_candidate_store import approve_candidate, load_candidate
 import robot_l_shape
 from robot_state_machine import (
-    TRIANGLE_PATTERNS, is_supported_pattern, triangle_pattern_directions,
+    TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS, is_supported_pattern, triangle_pattern_directions,
 )
 from terminal.application.ikigai_box_first_grid import _box_reject
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
@@ -142,8 +142,42 @@ def reserve_triangle_first_impulse(
     durable intent and existing order ownership atomically, or roll back.
     No candidate creation, risk override, order dispatch or activation here.
     """
-    from robot_entry_limit import freeze_triangle_impulse_intent, RobotEntryLimitError
-    from terminal.application.robot_reentry_adapter import triangle_first_impulse_campaign_proposal
+    return _reserve_direction_bound_first_impulse(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection,
+        head_shoulders=False)
+
+
+def reserve_head_shoulders_first_impulse(
+    store: SQLiteStore, *, candidate_id: str, expected_revision: int,
+    expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
+    tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000, rejection=None,
+):
+    """Participate in the existing owner transaction; not an entry executor."""
+    return _reserve_direction_bound_first_impulse(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection,
+        head_shoulders=True)
+
+
+def _reserve_direction_bound_first_impulse(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
+    max_book_age_ms, rejection, head_shoulders,
+):
+    from robot_entry_limit import (
+        freeze_triangle_impulse_intent, freeze_head_shoulders_impulse_intent, RobotEntryLimitError,
+    )
+    from terminal.application.robot_reentry_adapter import (
+        triangle_first_impulse_campaign_proposal, head_shoulders_first_impulse_campaign_proposal,
+    )
+    patterns = ("Head and Shoulders", "Inverse Head and Shoulders") if head_shoulders else TRIANGLE_PATTERNS
+    freeze = freeze_head_shoulders_impulse_intent if head_shoulders else freeze_triangle_impulse_intent
+    campaign = head_shoulders_first_impulse_campaign_proposal if head_shoulders else triangle_first_impulse_campaign_proposal
 
     if not store.in_robot_admission_transaction():
         raise RobotAdmissionRejected("Triangle entry requires existing Admission transaction")
@@ -156,7 +190,7 @@ def reserve_triangle_first_impulse(
         return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
     if (record is None or record.trading_account_id != PAPER_ACCOUNT_ID
             or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS):
+            or record.signal_snapshot.get("pattern") not in patterns):
         return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
     if (not isinstance(record.robot_state, Mapping)
             or record.robot_state.get("execution") not in (None, {})):
@@ -184,13 +218,16 @@ def reserve_triangle_first_impulse(
         if coverage_ready(record.symbol.value) is not True:
             return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE")
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
-        quote, intent = freeze_triangle_impulse_intent(
+        quote, intent = freeze(
             record, receipt, book, ready_version=runtime.version,
             tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
-        if receipt.absorption.direction not in triangle_pattern_directions(
-                record.signal_snapshot.get("pattern")):
+        allowed = ({"Head and Shoulders": ("SHORT",),
+                    "Inverse Head and Shoulders": ("LONG",)}.get(
+                        record.signal_snapshot.get("pattern"), ()) if head_shoulders else
+                   triangle_pattern_directions(record.signal_snapshot.get("pattern")))
+        if receipt.absorption.direction not in allowed:
             return _box_reject(rejection, "COMMIT_RESERVATION_DIRECTION")
-        proposal = triangle_first_impulse_campaign_proposal(
+        proposal = campaign(
             store, PAPER_ACCOUNT_ID, record=record, receipt=receipt, intent=intent,
             ready_version=runtime.version, now_ms=clock_ms())
         if proposal is None:
@@ -205,6 +242,8 @@ def reserve_triangle_first_impulse(
         return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
+    if head_shoulders and proposal.previous_stop_exec_id is not None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_UNPROVEN")
     if proposal.previous_stop_exec_id is not None and (
             position is None or position.sync_state != "synced"
             or not store.prove_approved_candidate_never_traded(record)):
@@ -610,6 +649,12 @@ def scanner_candidate_admission_error(candidate: Mapping[str, Any]) -> str | Non
     # admit a *new* standalone double-extremum trade from that source.
     if str(snapshot.get("pattern", "")).strip() in robot_l_shape.DOUBLE_PATTERNS:
         return "Double Top/Bottom is auxiliary-only, not a Robot entry strategy"
+    if snapshot.get("pattern") in HEAD_SHOULDERS_PATTERNS:
+        from pattern_robot_integration import is_robot_executable_signal
+        if (snapshot.get("symbol") != candidate.get("symbol")
+                or not is_robot_executable_signal(snapshot, timeframe=str(candidate.get("timeframe", "")))):
+            return "Scanner H&S requires proven M5 Robot targeting handoff"
+        return None
     if snapshot.get("pattern") in TRIANGLE_PATTERNS:
         if str(candidate.get("timeframe", "")).strip() != "5":
             return "Scanner candidate pattern is not supported by Robot"
@@ -724,6 +769,9 @@ def admit_robot_candidate(
         raise RobotAdmissionRejected("Robot candidate immutable snapshot changed")
     is_l_shape = robot_l_shape.is_l_shape_snapshot(snapshot)
     is_triangle = snapshot.get("pattern") in TRIANGLE_PATTERNS
+    is_head_shoulders = snapshot.get("pattern") in HEAD_SHOULDERS_PATTERNS
+    if is_head_shoulders and reentry is not None:
+        raise RobotAdmissionRejected("H&S direction and campaign require actual impulse")
     if is_triangle and reentry is not None:
         raise RobotAdmissionRejected("Triangle direction and campaign require actual impulse")
 
@@ -782,6 +830,18 @@ def admit_robot_candidate(
                     )
 
                 triangle_state = None
+                if is_head_shoulders:
+                    from robot_state_machine import initialize_head_shoulders_targeting, RobotStateMachineError
+                    try:
+                        triangle_state = initialize_head_shoulders_targeting({
+                            "status": "APPROVED", "signal_snapshot": snapshot,
+                        })
+                        if now < snapshot["scanner_source_candle_time_ms"] + 300000:
+                            raise RobotAdmissionRejected("H&S source is not closed")
+                    except RobotStateMachineError as error:
+                        raise RobotAdmissionRejected("H&S targeting is unproven") from error
+                    if store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, symbol):
+                        raise RobotAdmissionRejected("H&S symbol already has active candidate")
                 if is_triangle:
                     from robot_state_machine import initialize_triangle_from_m5, triangle_snapshot_live_at, RobotStateMachineError
                     try:

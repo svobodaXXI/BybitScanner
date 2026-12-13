@@ -422,6 +422,50 @@ def triangle_first_impulse_campaign_proposal(
         return None
 
 
+def head_shoulders_first_impulse_campaign_proposal(
+    store: SQLiteStore, account: TradingAccountId, *, record, receipt, intent,
+    ready_version: int, now_ms: int,
+) -> RobotReentryAdmissionRequest | None:
+    """Same first-attempt budget and lineage checks, no unproven STOP retry."""
+    from robot_entry_limit import head_shoulders_impulse_intent_matches_source
+
+    if not store.in_robot_admission_transaction():
+        raise PersistenceError("H&S impulse requires Robot admission transaction")
+    if account.value != "paper":
+        return None
+    try:
+        pattern = record.signal_snapshot["pattern"]
+        direction = {"Head and Shoulders": "SHORT",
+                     "Inverse Head and Shoulders": "LONG"}.get(pattern)
+        if (record.trading_account_id != account or record.status != "APPROVED"
+                or direction is None or receipt.absorption.direction != direction
+                or type(now_ms) is not int
+                or not intent["decision_ms"] <= now_ms <= intent["expires_at_ms"]
+                or not head_shoulders_impulse_intent_matches_source(
+                    intent, record, receipt, ready_version=ready_version)):
+            return None
+        source_close = record.signal_snapshot["scanner_source_candle_time_ms"] + 300_000
+        if not (source_close <= record.approved_at_ms <= record.updated_at_ms
+                < receipt.start_ms < receipt.end_ms <= receipt.available_at_ms <= now_ms):
+            return None
+        evidence = ProvenPatternEntry(
+            pattern=pattern, direction=direction, confirmed_at_ms=receipt.available_at_ms,
+            risk_reservation_usdt=Decimal(RO_USDT) * (
+                Decimal("0.015") + Decimal("2") * robot_l_shape.PAPER_ROBOT_FEE_RATE
+                + REENTRY_ADVERSE_SLIPPAGE_FRACTION),
+        )
+        proposal = _campaign_proposal_from_proven_entry(
+            store, account, candidate_id=record.candidate_id, symbol=record.symbol,
+            snapshot=record.signal_snapshot, evidence=evidence, now_ms=now_ms,
+            post_stop_confirmed_at_ms=source_close,
+        )
+        # H&S reentry lineage is not established yet. Never mint a new
+        # campaign after STOP or consume a retry through this first-entry path.
+        return proposal if proposal is not None and proposal.previous_stop_exec_id is None else None
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
 def _campaign_proposal_from_proven_entry(
     store: SQLiteStore, account: TradingAccountId, *, candidate_id: str,
     symbol: Symbol, snapshot: Mapping[str, Any], evidence: ProvenPatternEntry,

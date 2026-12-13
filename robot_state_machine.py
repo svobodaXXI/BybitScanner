@@ -48,6 +48,7 @@ TRIANGLE_PATTERN = "Triangle Compression"
 ASCENDING_TRIANGLE_PATTERN = "Ascending Triangle"
 DESCENDING_TRIANGLE_PATTERN = "Descending Triangle"
 TRIANGLE_PATTERNS = frozenset((TRIANGLE_PATTERN, ASCENDING_TRIANGLE_PATTERN, DESCENDING_TRIANGLE_PATTERN))
+HEAD_SHOULDERS_PATTERNS = frozenset(("Head and Shoulders", "Inverse Head and Shoulders"))
 
 
 def triangle_pattern_directions(pattern: Any) -> tuple[str, ...]:
@@ -424,6 +425,22 @@ def wedge_flow_bounds(record, event_ms: int):
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError,
             RobotStateMachineError, ScannerGeometryCursorError):
         return None
+
+
+def initialize_head_shoulders_targeting(candidate: Mapping[str, Any]) -> dict[str, Any]:
+    """Inert M5 aiming state, never a candle-derived execution permission."""
+    from geometry.head_shoulders import head_shoulders_source_eligible
+
+    if not isinstance(candidate, Mapping) or candidate.get("status") != "APPROVED":
+        raise RobotStateMachineError("H&S candidate is not approved")
+    snapshot = candidate.get("signal_snapshot")
+    if (not isinstance(snapshot, dict)
+            or snapshot.get("pattern") not in HEAD_SHOULDERS_PATTERNS
+            or snapshot.get("robot_handoff_ready") is not True
+            or not head_shoulders_source_eligible(snapshot)):
+        raise RobotStateMachineError("H&S targeting source is unproven")
+    return {"pattern": snapshot["pattern"], "phase": PHASE_WAITING_BREAKOUT,
+            "direction": None, "state_version": STATE_VERSION, "breakout_index": None}
 
 
 def initialize_triangle_from_m5(candidate: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
