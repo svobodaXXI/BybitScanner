@@ -6659,6 +6659,11 @@ def test_consumed_sealed_handoff_continues_only_after_exact_exit_proof(
         monkeypatch.setattr(activation, "activate_staged_release", install)
         monkeypatch.setattr(m, "resume_installed_release", resume)
         monkeypatch.setattr(frontend, "publish_frontend", publish)
+        # Exercise the production root-only seal with simulated root identity,
+        # while installer journals retain the real CI user's ownership.
+        real_seal = s.seal
+        monkeypatch.setattr(s, "seal", lambda *args, **kw: real_seal(
+            *args, **{**kw, "uid": 0}))
         result = m.deploy_staged_editor_only(
             target, stage=stage, root=root, transactions=directory, trusted_uid=uid,
             preflight=lambda *_a, **_kw: steps.append("INSTALL_PREFLIGHT"),
