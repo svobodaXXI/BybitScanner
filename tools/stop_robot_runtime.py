@@ -506,6 +506,58 @@ class RuntimeShutdown:
         if not self._protection_quiescent():
             raise SafeStopError("known drain: protection/exposure still active or unproven")
 
+    def require_known_unsealed_shutdown_ready(
+        self, expected_build_sha: str, expected_instance: str,
+    ) -> None:
+        """Read-only final-phase gate for a separately proved unsealed refusal."""
+        self._require_known_drain_owner_identity(expected_build_sha)
+        status, health = self._get(self._backend + "/api/health", PROBE_TIMEOUT_S)
+        if (status != 200 or not isinstance(health, dict)
+                or not expected_instance
+                or health.get("process_instance_id") != expected_instance
+                or health.get("build_sha") != expected_build_sha
+                or health.get("database_identity") != self._expected
+                or health.get("paper_live_safe") is not True):
+            raise SafeStopError("unsealed shutdown: exact owner changed")
+        self._require_scanner_stopped()
+        self._require_autopilot_off()
+        if self._robot_state() != ROBOT_STOPPED_PAIR:
+            raise SafeStopError("unsealed shutdown: Robot no longer STOPPED")
+        if self._open_robot_ownership() or not self._protection_quiescent():
+            raise SafeStopError("unsealed shutdown: ownership or protection not quiescent")
+        self._legacy_paper_quiescence()
+
+    def continue_known_unsealed_shutdown(
+        self, expected_build_sha: str, expected_instance: str,
+    ) -> ShutdownResult:
+        """Complete only Backend/Telegram after the coordinator seals one attempt.
+
+        No OFF, Scanner STOP, Robot STOP, reconciliation, arm retirement, or
+        legacy process handoff. The canonical Backend endpoint still proves
+        durable and in-process quiescence atomically before sealing.
+        """
+        steps: list[str] = []
+        try:
+            self.require_known_unsealed_shutdown_ready(expected_build_sha, expected_instance)
+            telegram = self._probe_telegram()
+            self.require_known_unsealed_shutdown_ready(expected_build_sha, expected_instance)
+            if self._legacy_supported:
+                raise SafeStopError("unsealed shutdown: requires canonical VPS endpoint")
+            steps.append(self._shutdown(
+                self._backend + "/api/runtime/shutdown", self._backend + "/api/health",
+                "PAPER backend", BACKEND, "backend",
+            ))
+            if telegram == PRESENT:
+                steps.append(self._shutdown(
+                    self._telegram + "/shutdown", self._telegram + "/health",
+                    "Telegram monitoring", TELEGRAM, "telegram",
+                ))
+            return ShutdownResult(SCOPE_ALL, True, "Runtime STOPPED.", tuple(steps),
+                                  runtime_stopped=True)
+        except (SafeStopError, RobotControlRejected) as exc:
+            return ShutdownResult(SCOPE_ALL, False, f"STOP CONTINUATION BLOCKED: {exc}",
+                                  tuple(steps))
+
     def pause_frozen_ready_for_drain(self, expected_build_sha: str) -> None:
         """Canonical PAUSE of the exact READY owner after admission freeze.
 

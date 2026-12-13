@@ -958,6 +958,45 @@ class FullShutdownTests(unittest.TestCase):
         ])
         self.assertEqual(runtime.robot, STOPPED)
 
+    def test_unsealed_stopped_continuation_only_final_endpoints(self):
+        for drift in (None, "instance", "robot", "scanner", "auto", "coverage",
+                      "durable", "refused", "missing_endpoint"):
+            with self.subTest(drift=drift):
+                runtime = FakeRuntime(robot=STOPPED)
+                runtime.scanner_mode = "SCANNER_STOPPED"
+                runtime.robot_ownership_open = False
+                runtime.legacy_paper_blocker = None
+                runtime.backend_health.update({"build_sha": "b" * 40, "paper_live_safe": True})
+                if drift == "instance":
+                    runtime.backend_health["process_instance_id"] = "replacement"
+                elif drift == "robot":
+                    runtime.robot = PAUSED
+                elif drift == "scanner":
+                    runtime.scanner_mode = "SCANNER_RUNNING"
+                elif drift == "auto":
+                    runtime.autopilot_mode = "PAPER_AUTO"
+                elif drift == "coverage":
+                    runtime.protection["armed_symbols"] = ["XUSDT"]
+                elif drift == "durable":
+                    runtime.legacy_paper_blocker = "unresolved durable obligation"
+                elif drift == "refused":
+                    runtime.shutdown_replies["backend"] = (503, {"ok": False, "error": "runtime_shutdown_unavailable"})
+                elif drift == "missing_endpoint":
+                    runtime.shutdown_replies["backend"] = (404, {})
+                owner = runtime.orchestrator()
+                owner._legacy_supported = False
+                result = owner.continue_known_unsealed_shutdown("b" * 40, "fake-paper-process")
+                if drift is None:
+                    self.assertTrue(result.ok, result.message)
+                    self.assertTrue(result.runtime_stopped)
+                    self.assertEqual(runtime.calls, ["backend:shutdown", "telegram:shutdown"])
+                else:
+                    self.assertFalse(result.ok)
+                    self.assertFalse(result.runtime_stopped)
+                    self.assertTrue(runtime.backend_alive and runtime.telegram_alive)
+                    self.assertEqual(runtime.calls, ["backend:shutdown"]
+                                     if drift in ("refused", "missing_endpoint") else [])
+
     def test_known_drain_continuation_refuses_open_or_changed_ownership(self):
         for state, ownership_open, protected in (
             (PAUSED, True, False),

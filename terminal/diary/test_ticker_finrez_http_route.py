@@ -316,7 +316,32 @@ def test_episode_market_window_respects_explicit_interval_and_never_substitutes(
         assert result["complete_through_close"]
         assert result["bars"][0]["open_time_ms"] == (opened // period - 8) * period
         assert len(result["bars"]) <= 500
+    # The explicit range is the same absolute interval for every timeframe,
+    # rounded only to native candle opens; pages may precede the entire trade.
+    start, end = opened - 4 * periods["60"], opened + 2 * periods["60"]
+    for interval, period in periods.items():
+        first, last = start // period * period, end // period * period
+        result = source.fetch_closed_episode_market_window(
+            **args, interval=interval, from_ms=first, to_ms=last)
+        assert result["range_from_ms"] == first and result["range_to_ms"] == last
+        assert result["bars"][0]["open_time_ms"] == first
+        assert result["bars"][-1]["open_time_ms"] == last
+        assert calls[-1] == (interval, first - period, (last - first) // period + 1)
+    earlier = source.fetch_closed_episode_market_window(
+        **args, interval="1", from_ms=opened - 120_000, to_ms=opened - 60_000)
+    assert not earlier["complete_through_close"]
     before = len(calls)
+    for extra in (
+        {"interval": "1", "from_ms": opened},
+        {"from_ms": opened, "to_ms": opened},
+        {"interval": "1", "from_ms": opened + 1, "to_ms": opened + 60_000},
+        {"interval": "1", "from_ms": opened, "to_ms": opened - 60_000},
+        {"interval": "1", "from_ms": opened, "to_ms": opened + 500 * periods["1"]},
+        {"interval": "1", "from_ms": args["now_ms"], "to_ms": args["now_ms"]},
+    ):
+        with pytest.raises(source.RetrospectiveBarsError):
+            source.fetch_closed_episode_market_window(**args, **extra)
+    assert len(calls) == before
     with pytest.raises(source.RetrospectiveBarsError, match="unsupported_trade_timeframe"):
         source.fetch_closed_episode_market_window(**args, interval="2")
     long_trade = {**args, "closed_at_ms": opened + 600 * periods["1"]}
@@ -377,6 +402,16 @@ def test_episode_candles_route_proves_exact_scope_before_public_read(tmp_path: P
         assert _get(root + query.replace("source_revision=9", "source_revision=8") + "&interval=5")[0] == 409
         assert _get(root + query.replace("owner=ROBOT", "owner=MANUAL"))[0] == 404
         assert _get(root + query.replace("account_id=paper", "account_id=bybit-main"))[0] == 404
+        for invalid in ("&from_ms=0", "&interval=1&from_ms=0",
+                        "&interval=1&to_ms=600000",
+                        "&interval=1&from_ms=-1&to_ms=600000",
+                        "&interval=1&from_ms=0&from_ms=1&to_ms=600000",
+                        "&interval=1&from_ms=00000000000000000&to_ms=600000"):
+            assert _get(root + query + invalid)[0] == 400
+        assert _get(root.replace("episode-candles", "episode-facts") + query
+                    + "&interval=1&from_ms=0&to_ms=600000")[0] == 400
+        assert _get(root + query.replace("source_revision=9", "source_revision=8")
+                    + "&interval=1&from_ms=0&to_ms=600000")[0] == 409
         assert calls == []
         status, payload = _get(root + query)
         assert status == 200
@@ -395,6 +430,10 @@ def test_episode_candles_route_proves_exact_scope_before_public_read(tmp_path: P
         assert status == 422 and payload["error"] == "episode_market_window_too_large"
         assert calls[-1]["interval"] == "D"
         assert len(calls) == 3
+        status, payload = _get(root + query + "&interval=1&from_ms=0&to_ms=600000")
+        assert status == 200
+        assert calls[-1]["interval"] == "1"
+        assert calls[-1]["from_ms"] == 0 and calls[-1]["to_ms"] == 600_000
         assert not server.diary_source_db_path.exists()
     finally:
         server.shutdown()
