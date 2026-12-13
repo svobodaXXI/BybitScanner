@@ -232,8 +232,10 @@ def _commit_boundary_impulse_entry(
             # Reuse the current conservative account-risk collector. It
             # refuses unknown/unbounded pending obligations (including
             # non-Box working LIMITs) rather than inventing spare capacity.
+            portfolio_facts = []
             maximum = _box_impulse_account_limit(
-                store, account, now_ms=clock_ms(), daily_marks=daily_marks)
+                store, account, now_ms=clock_ms(), daily_marks=daily_marks,
+                portfolio_out=portfolio_facts)
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
             book = get_book(record.symbol.value)
@@ -247,6 +249,7 @@ def _commit_boundary_impulse_entry(
                     get_pinned_receipt=get_pinned_receipt, get_book=lambda _: book,
                     coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
                     max_book_age_ms=max_book_age_ms, rejection=rejection,
+                    portfolio_facts=(portfolio_facts[0] if portfolio_facts else None),
                 )
             except PersistenceError as error:
                 if wedge or l_shape or mirror:

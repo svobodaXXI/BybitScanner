@@ -281,9 +281,13 @@ def build_box_impulse_limit_intent(
         return _box_reject(rejection, "INTENT_INVALID_FACTS")
 
 
-def _box_impulse_account_limit(store, account, *, now_ms, daily_marks):
-    limit, _ = _box_impulse_account_limit_and_portfolio(
+def _box_impulse_account_limit(
+    store, account, *, now_ms, daily_marks, portfolio_out: list[dict] | None = None,
+):
+    limit, portfolio = _box_impulse_account_limit_and_portfolio(
         store, account, now_ms=now_ms, daily_marks=daily_marks)
+    if portfolio_out is not None:
+        portfolio_out.append(portfolio)
     return limit
 
 
@@ -299,15 +303,24 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     from retest_account_risk import DECISION_OK, account_risk_limit
     from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
+    # Admission already owns BEGIN IMMEDIATE. Reuse the exact native-monitor
+    # closure under that same transaction instead of rebuilding every inert
+    # historical candidate on the serialized PAPER owner. The complete
+    # APPROVED cohort is both the closure seed and the collector's verified
+    # snapshot; OPEN/stateful/lineage/order/trade participants remain loaded
+    # by the canonical fail-closed closure.
+    approved = store.load_robot_candidates_by_status(account, ("APPROVED",))
     portfolio = collect_portfolio_facts(
         store, account, auto_decisions=(),
-        robot_candidates=store.load_robot_candidates_for_portfolio(
-            account, plan_only_status="BOX_PLAN_ONLY"))
+        robot_candidates=store.load_native_monitor_portfolio_candidates(
+            account, approved_candidates=approved,
+            plan_only_status="BOX_PLAN_ONLY"),
+        _verified_robot_candidates=approved)
     if not paper_open_exposure_ready(portfolio):
         return None, portfolio
     active = store.load_active_paper_limits_for_account(account)
     if active:
-        candidates = store.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+        candidates = approved + store.load_robot_candidates_by_status(account, ("OPEN",))
         owners = set()
         for candidate in candidates:
             if candidate.signal_snapshot.get("pattern") != "IKIGAI_BOX":

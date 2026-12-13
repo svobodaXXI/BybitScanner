@@ -134,6 +134,7 @@ def reserve_triangle_first_impulse(
     store: SQLiteStore, *, candidate_id: str, expected_revision: int,
     expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
     tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000, rejection=None,
+    portfolio_facts=None,
 ):
     """Reserve direction and freeze protected quote in the owner transaction.
 
@@ -147,13 +148,14 @@ def reserve_triangle_first_impulse(
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection,
-        head_shoulders=False)
+        head_shoulders=False, portfolio_facts=portfolio_facts)
 
 
 def reserve_head_shoulders_first_impulse(
     store: SQLiteStore, *, candidate_id: str, expected_revision: int,
     expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
     tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000, rejection=None,
+    portfolio_facts=None,
 ):
     """Participate in the existing owner transaction; not an entry executor."""
     return _reserve_direction_bound_first_impulse(
@@ -161,13 +163,13 @@ def reserve_head_shoulders_first_impulse(
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
         clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection,
-        head_shoulders=True)
+        head_shoulders=True, portfolio_facts=portfolio_facts)
 
 
 def _reserve_direction_bound_first_impulse(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms, rejection, head_shoulders,
+    max_book_age_ms, rejection, head_shoulders, portfolio_facts,
 ):
     from robot_entry_limit import (
         freeze_triangle_impulse_intent, freeze_head_shoulders_impulse_intent, RobotEntryLimitError,
@@ -251,9 +253,7 @@ def _reserve_direction_bound_first_impulse(
     # Explicitly deferred Triangle capital is checked in this same owner
     # transaction, after fresh source proof and before the campaign write.
     if "entry_capital_stage" in record.robot_state:
-        from terminal.application.robot_portfolio import entry_capital_available
-        if not entry_capital_available(store, PAPER_ACCOUNT_ID,
-                candidate_id=record.candidate_id, expected_revision=record.state_revision):
+        if not _deferred_entry_capital_available(store, record, portfolio_facts):
             return _box_reject(rejection, "COMMIT_RESERVATION_ENTRY_CAPITAL")
     # Mutations begin only here. Errors MUST propagate to the caller's
     # transaction so the reservation and order intent cannot diverge.
@@ -265,46 +265,49 @@ def _reserve_direction_bound_first_impulse(
 def read_wedge_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000, rejection=None,
+    max_book_age_ms=1000, rejection=None, portfolio_facts=None,
 ):
     """Use the exact existing Wedge reservation, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
-        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False)
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False,
+        portfolio_facts=portfolio_facts)
 
 
 def read_l_shape_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000, rejection=None,
+    max_book_age_ms=1000, rejection=None, portfolio_facts=None,
 ):
     """Reuse the exact admitted L-shape attempt, including proven STOP retries."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
-        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=True)
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=True,
+        portfolio_facts=portfolio_facts)
 
 
 def read_mirror_impulse_reservation(
     store: SQLiteStore, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms=1000, rejection=None,
+    max_book_age_ms=1000, rejection=None, portfolio_facts=None,
 ):
     """Reuse the already admitted first attempt; MIRROR campaign gate is separate."""
     return _read_fixed_direction_impulse_reservation(
         store, candidate_id=candidate_id, expected_revision=expected_revision,
         expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
         get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
-        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False, mirror=True)
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection, l_shape=False,
+        mirror=True, portfolio_facts=portfolio_facts)
 
 
 def _read_fixed_direction_impulse_reservation(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
-    max_book_age_ms, l_shape, mirror=False, rejection=None,
+    max_book_age_ms, l_shape, mirror=False, rejection=None, portfolio_facts=None,
 ):
     from robot_entry_limit import (
         freeze_wedge_impulse_intent, freeze_l_shape_impulse_intent, RobotEntryLimitError,
@@ -386,15 +389,24 @@ def _read_fixed_direction_impulse_reservation(
                     flow_end_ms=intent["flow_end_ms"], now_ms=clock_ms()) != risk:
                 return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_UNPROVEN")
         if "entry_capital_stage" in record.robot_state:
-            from terminal.application.robot_portfolio import entry_capital_available
-            if not entry_capital_available(store, PAPER_ACCOUNT_ID,
-                    candidate_id=record.candidate_id, expected_revision=record.state_revision):
+            if not _deferred_entry_capital_available(store, record, portfolio_facts):
                 return _box_reject(rejection, "COMMIT_RESERVATION_ENTRY_CAPITAL")
         return quote, intent, risk
     except RobotEntryLimitError:
         return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
+
+
+def _deferred_entry_capital_available(store, record, portfolio_facts):
+    """Reuse facts collected earlier in this exact Admission transaction."""
+    if portfolio_facts is None:
+        from terminal.application.robot_portfolio import entry_capital_available
+        return entry_capital_available(
+            store, PAPER_ACCOUNT_ID, candidate_id=record.candidate_id,
+            expected_revision=record.state_revision)
+    from terminal.application.robot_portfolio import _entry_capital_from_facts
+    return _entry_capital_from_facts(record, portfolio_facts)
 
 
 def _admit_box_plan_candidate(

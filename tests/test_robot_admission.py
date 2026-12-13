@@ -130,6 +130,26 @@ class RobotAdmissionGateTests(unittest.TestCase):
                     self.assertFalse(store.in_robot_admission_transaction())
                 finally:
                     store.close()
+
+    def test_deferred_entry_capital_reuses_same_transaction_portfolio_facts(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from terminal.application.robot_admission import _deferred_entry_capital_available
+
+        record = SimpleNamespace(
+            candidate_id="candidate", state_revision=7, symbol=Symbol("ONGUSDT"),
+            robot_state={"entry_capital_stage": {"stage": "TARGETING_ONLY_V1"}},
+        )
+        facts = {
+            "available": True, "open_exposure_usdt": "0", "reservations": [],
+            "targeting_ideas": [{"candidate_id": record.candidate_id,
+                                 "symbol": record.symbol.value}],
+        }
+        with patch(
+                "terminal.application.robot_portfolio.entry_capital_available",
+                side_effect=AssertionError("repeated portfolio collector")):
+            self.assertTrue(_deferred_entry_capital_available(object(), record, facts))
+
     def test_archived_cake_short_scanner_handoff_to_durable_targeting(self):
         import json
         from unittest.mock import patch
