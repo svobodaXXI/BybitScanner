@@ -396,7 +396,7 @@ def head_shoulders_neckline_price(source, at_ms):
         return None
 
 
-def head_shoulders_measured_projection(source, at_ms):
+def head_shoulders_exact_measured_projection(source, at_ms):
     """Geometric measured move from the frozen neck at a given timestamp.
 
     Input is the already validated frozen source, not a live receipt. Measure
@@ -448,7 +448,16 @@ def head_shoulders_measured_projection(source, at_ms):
         values = [float(x) for x in (neck, height, target)]
         if not all(isfinite(x) and x > 0 for x in values):
             return None
-        return dict(direction=direction, at_ms=at_ms, neckline_price=values[0],
-                    head_height=values[1], geometric_target=values[2])
+        return dict(direction=direction, at_ms=at_ms, neckline_price=neck,
+                    head_height=height, geometric_target=target)
     except (KeyError, TypeError, ValueError, ArithmeticError, IndexError, AttributeError):
         return None
+
+
+def head_shoulders_measured_projection(source, at_ms):
+    """Preserve the existing descriptive float projection for geometry consumers."""
+    result = head_shoulders_exact_measured_projection(source, at_ms)
+    if result is None:
+        return None
+    return {**result, **{key: float(result[key]) for key in
+            ("neckline_price", "head_height", "geometric_target")}}

@@ -10,7 +10,7 @@ from __future__ import annotations
 import robot_l_shape
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, Context, localcontext, ROUND_HALF_EVEN
 import hashlib
 import os
 import uuid
@@ -1235,6 +1235,14 @@ def _triangle_protection_preview(
     tick_size, estimated_entry_fee,
 ) -> TriangleProtectionPreview:
     reference, target = triangle_frozen_reference_target(signal_snapshot, direction)
+    return _boundary_protection_preview(
+        direction, extreme, reference, target, proposed_entry=proposed_entry,
+        quantity=quantity, tick_size=tick_size, estimated_entry_fee=estimated_entry_fee,
+    )
+
+
+def _boundary_protection_preview(direction, extreme, reference, target, *,
+                                 proposed_entry, quantity, tick_size, estimated_entry_fee):
     take = frozen_take_90(
         direction, frozen_signal_reference_price=reference,
         frozen_scanner_target_price=target,
@@ -1248,6 +1256,50 @@ def _triangle_protection_preview(
         entry_fee=estimated_entry_fee, stop_price=stop, take_price=take,
     )
     return TriangleProtectionPreview(stop, take, rr, max(MIN_ENTRY_RR, min_entry_rr()))
+
+
+def head_shoulders_frozen_protection_terms(signal_snapshot, direction, *, crossing_at_ms):
+    """Owner-approved E5 STOP extreme and measured move frozen at the crossing.
+
+    This is pure source economics, not receipt, freshness or entry authority.
+    Keep the same decimal terms in intent and actual-fill protection.
+    """
+    from geometry.head_shoulders import (
+        validate_head_shoulders_source, head_shoulders_exact_measured_projection,
+    )
+    try:
+        if not validate_head_shoulders_source(signal_snapshot):
+            raise RobotProtectionError("H&S frozen source invalid")
+        projection = head_shoulders_exact_measured_projection(signal_snapshot, crossing_at_ms)
+        if projection is None or projection["direction"] != direction:
+            raise RobotProtectionError("H&S frozen crossing projection unavailable")
+        shoulder = signal_snapshot["geometry"]["anchors"][-1]
+        if shoulder["type"] != ("low" if direction == DIRECTION_LONG else "high"):
+            raise RobotProtectionError("H&S right shoulder direction invalid")
+        extreme = _decimal(shoulder["price"], "H&S right shoulder")
+        # A sloped ray can be a repeating rational. Convert once using the
+        # standard 28-digit decimal arithmetic, not binary floats or ticks.
+        # Explicit context makes the frozen terms reproducible after restart.
+        with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+            reference, target = (
+                Decimal(projection[key].numerator) / Decimal(projection[key].denominator)
+                for key in ("neckline_price", "geometric_target")
+            )
+        return extreme, reference, target
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError) as exc:
+        raise RobotProtectionError("H&S protection terms unproven") from exc
+
+
+def preview_head_shoulders_impulse_protection(signal_snapshot, direction, *,
+                                             crossing_at_ms, proposed_entry, quantity,
+                                             tick_size, estimated_entry_fee):
+    """Reuse the existing non-wedge boundary RR floor and protection rules."""
+    extreme, reference, target = head_shoulders_frozen_protection_terms(
+        signal_snapshot, direction, crossing_at_ms=crossing_at_ms)
+    return _boundary_protection_preview(
+        direction, extreme, reference, target, proposed_entry=proposed_entry,
+        quantity=quantity, tick_size=tick_size, estimated_entry_fee=estimated_entry_fee,
+    )
 
 
 def preview_triangle_impulse_protection(

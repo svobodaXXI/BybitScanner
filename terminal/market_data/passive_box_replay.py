@@ -1215,13 +1215,8 @@ def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
         return reject("boundary_trigger_input_unproven")
 
 
-def join_head_shoulders_recent_prints(record, snapshot, cursor, recent_response, *,
-                                      window, decision_ms):
-    """Read-only exact candidate/neckline join; never an entry or expiry permit.
-
-    The pending H&S adapter uses the existing inert WAITING_BREAKOUT state
-    contract. Do not select or admit these records in the runtime here.
-    """
+def head_shoulders_recent_scope(record, *, decision_ms):
+    """Exact inert H&S source scope; not a runtime selection or entry permit."""
     from robot_state_machine import STATE_VERSION
     from terminal.application.robot_admission import candidate_snapshot_sha256
 
@@ -1254,6 +1249,19 @@ def join_head_shoulders_recent_prints(record, snapshot, cursor, recent_response,
         at_decision = bounds(decision_ms)
         if at_decision is None or at_decision.direction != direction:
             return None
+        return symbol, direction, bounds
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        return None
+
+
+def join_head_shoulders_recent_prints(record, snapshot, cursor, recent_response, *,
+                                      window, decision_ms):
+    """Read-only exact candidate/neckline join; never an entry or expiry permit."""
+    try:
+        scope = head_shoulders_recent_scope(record, decision_ms=decision_ms)
+        if scope is None:
+            return None
+        symbol, direction, bounds = scope
         joined = _join_pattern_recent_prints(
             record, snapshot, cursor, recent_response, symbol=symbol,
             direction=direction, window=window, decision_ms=decision_ms)

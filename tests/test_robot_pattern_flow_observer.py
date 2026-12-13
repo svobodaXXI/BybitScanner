@@ -163,9 +163,16 @@ class ObserverTests(unittest.TestCase):
         from robot_state_machine import STATE_VERSION
         from terminal.application.robot_admission import candidate_snapshot_sha256
         from terminal.market_data import passive_box_replay as replay
+        from terminal.domain.models import Symbol, Price, Quantity, OrderSide
+        from terminal.market_data.models import NormalizedOrderBook, BookHealth, PriceLevel
+        from robot_entry_limit import (
+            freeze_head_shoulders_impulse_intent, head_shoulders_impulse_intent_matches_source,
+            RobotEntryLimitError,
+        )
+        import robot_protection
 
-        for direction in ("LONG", "SHORT"):
-            with self.subTest(direction=direction):
+        for direction, slope in ((d, s) for d in ("LONG", "SHORT") for s in (-.3, 0, .3)):
+            with self.subTest(direction=direction, slope=slope):
                 record, snapshot, _, recent, window, now = L200WindowTests().recent_fixture(
                     day_offset=20000*86400000)
                 frames = deepcopy(snapshot["book_frames"])
@@ -187,8 +194,9 @@ class ObserverTests(unittest.TestCase):
                         row["side"] = "Sell" if row["side"] == "Buy" else "Buy"
                         row["price"] = mirror(row["price"])
 
-                frame, _ = synthetic(direction, 0)
-                frame[["open", "high", "low", "close"]] -= 49
+                frame, _ = synthetic(direction, slope)
+                columns = ["open", "high", "low", "close"]
+                frame[columns] = (frame[columns] - (49 + 34*slope)).round(8)
                 last_source = record.approved_at_ms//300000*300000-300000
                 frame["time"] = [last_source+(i-53)*300000 for i in range(len(frame))]
                 geometry = find_head_shoulders(frame, 53, max_span=40)
@@ -216,10 +224,66 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(result.book_epoch, 1)
                 self.assertEqual(result.matched_prints, 3)
                 self.assertEqual(result.absorption.direction, direction)
-                self.assertEqual(result.boundary_crossing.boundary_at_end, Fraction(101))
+                a, b = record.signal_snapshot["geometry_snapshot"]["boundaries"][0]["anchors"]
+                def exact(stamp):
+                    return Fraction(str(a["price"])) + (
+                        Fraction(str(b["price"]))-Fraction(str(a["price"]))) * Fraction(
+                        stamp-a["bar_open_time_ms"], b["bar_open_time_ms"]-a["bar_open_time_ms"])
+                self.assertEqual(result.boundary_crossing.boundary_at_end, exact(window[1]))
                 self.assertTrue(result.boundary_crossing.wave_accelerating)
                 self.assertFalse(result.source_complete)
                 self.assertFalse(result.trading_authorized)
+
+                long = direction == "LONG"
+                book = NormalizedOrderBook(
+                    symbol=Symbol(record.symbol.value),
+                    bids=(PriceLevel(Price(Decimal("101.5") if long else Decimal("100")), Quantity(Decimal("10"))),),
+                    asks=(PriceLevel(Price(Decimal("102") if long else Decimal("100.5")), Quantity(Decimal("10"))),),
+                    health=BookHealth.READY, received_at_ms=now, available_depth=1)
+                quote, intent = freeze_head_shoulders_impulse_intent(
+                    record, result, book, ready_version=7, tick_size=Decimal(".01"), now_ms=now)
+                stamp = result.boundary_crossing.outside_print_at_ms
+                reference = exact(stamp)
+                target = reference + (24 if long else -24)
+                ref_decimal = Decimal(reference.numerator)/Decimal(reference.denominator)
+                target_decimal = Decimal(target.numerator)/Decimal(target.denominator)
+                self.assertEqual(intent["crossing_at_ms"], stamp)
+                self.assertEqual(Decimal(intent["frozen_reference"]), ref_decimal)
+                self.assertEqual(Decimal(intent["frozen_target"]), target_decimal)
+                self.assertEqual(Decimal(intent["structural_extreme"]),
+                                 Decimal(str(geometry["anchors"][-1]["price"])))
+                self.assertEqual(quote.request.side, OrderSide.BUY if long else OrderSide.SELL)
+                self.assertEqual(quote.stop_price, Decimal("100.47") if long else Decimal("101.5"))
+                self.assertEqual(quote.take_price, robot_protection.frozen_take_90(
+                    direction, frozen_signal_reference_price=ref_decimal,
+                    frozen_scanner_target_price=target_decimal))
+                self.assertGreaterEqual(quote.planned_net_rr, Decimal("1.5"))
+                self.assertFalse(quote.trading_authorized)
+                frozen = json.loads(json.dumps(intent))
+                self.assertTrue(head_shoulders_impulse_intent_matches_source(
+                    frozen, record, result, ready_version=7))
+                for key, wrong in (("crossing_at_ms", stamp+1),
+                                   ("frozen_reference", "1"), ("frozen_target", "1"),
+                                   ("structural_extreme", "1"), ("take_price", "1")):
+                    self.assertFalse(head_shoulders_impulse_intent_matches_source(
+                        {**frozen, key: wrong}, record, result, ready_version=7))
+                self.assertFalse(head_shoulders_impulse_intent_matches_source(
+                    frozen, record, result, ready_version=8))
+                actual = quote.quoted_price + (Decimal(".10") if long else Decimal("-.10"))
+                plan = robot_protection.build_protection_plan(
+                    {"candidate_id": record.candidate_id, "status": "APPROVED",
+                     "signal_snapshot": record.signal_snapshot}, {"direction": direction},
+                    average_entry=actual, structural_extreme=Decimal(frozen["structural_extreme"]),
+                    tick_size=Decimal(".01"), frozen_signal_reference_price=Decimal(frozen["frozen_reference"]),
+                    frozen_scanner_target_price=Decimal(frozen["frozen_target"]))
+                self.assertEqual(plan.take_price, quote.take_price)
+                self.assertNotEqual(plan.stop_price, quote.stop_price)
+                late = replace(book,
+                    bids=(PriceLevel(Price(Decimal("125") if long else Decimal("76")), Quantity(Decimal("10"))),),
+                    asks=(PriceLevel(Price(Decimal("126") if long else Decimal("77")), Quantity(Decimal("10"))),))
+                with self.assertRaises(RobotEntryLimitError):
+                    freeze_head_shoulders_impulse_intent(
+                        record, result, late, ready_version=7, tick_size=Decimal(".01"), now_ms=now)
 
                 corrupted = deepcopy(record)
                 corrupted.signal_snapshot["geometry"]["head_height"] += 1
