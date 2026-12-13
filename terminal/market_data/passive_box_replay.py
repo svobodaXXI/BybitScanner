@@ -8,6 +8,7 @@ import hashlib
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
+from fractions import Fraction
 
 from robot_entry_flow_evidence import (
     FlowTransition, TakerPrint, aggregate_taker_prints, compare_flow_windows,
@@ -441,6 +442,29 @@ class BoxRecentPrintJoin:
 
 
 @dataclass(frozen=True, slots=True)
+class OneSidedBoundary:
+    """Exact directional neckline, not a synthetic opposite ray."""
+    direction: str
+    price: Fraction
+
+
+def head_shoulders_boundary_query(source):
+    """Prepare a read-only event-time query from one validated frozen source."""
+    from geometry.head_shoulders import frozen_head_shoulders_neckline_query
+
+    prepared = frozen_head_shoulders_neckline_query(source)
+    if prepared is None:
+        return None
+    direction, neckline = prepared
+
+    def bounds(at_ms):
+        price = neckline(at_ms)
+        return OneSidedBoundary(direction, price) if price is not None else None
+
+    return bounds
+
+
+@dataclass(frozen=True, slots=True)
 class BoundaryCrossingObservation:
     """Observed directional print crossing followed by a two-sided L200 quote.
 
@@ -454,7 +478,9 @@ class BoundaryCrossingObservation:
     directional_outside_prints: int
     book_event_at_ms: int
     book_available_at_ms: int
-    boundary_at_end: Decimal
+    # One-neck observations retain the exact rational price; no owner intent
+    # or persistence adapter consumes that variant yet.
+    boundary_at_end: Decimal | Fraction
     best_bid: Decimal
     best_ask: Decimal
     wave_accelerating: bool
@@ -998,32 +1024,57 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
         return None
 
     try:
-        if not callable(bounds_at_ms):
+        if not callable(bounds_at_ms) or direction not in ("LONG", "SHORT"):
             return reject("boundary_trigger_input_unproven")
 
+        # Keep the existing two-ray validation strict. Only an explicitly
+        # typed, same-direction neckline can select the one-sided contract.
+        long = direction == "LONG"
+        one_sided = None
+
         def bounds(stamp):
-            lower, upper = bounds_at_ms(stamp)
+            nonlocal one_sided
+            value = bounds_at_ms(stamp)
+            single = isinstance(value, OneSidedBoundary)
+            if one_sided is not None and single != one_sided:
+                raise ValueError("changed frozen boundary kind")
+            one_sided = single
+            if single:
+                if (value.direction != direction or not isinstance(value.price, Fraction)
+                        or value.price <= 0):
+                    raise ValueError("unproven frozen neckline")
+                return value
+            lower, upper = value
             if (not isinstance(lower, Decimal) or not isinstance(upper, Decimal)
                     or not lower.is_finite() or not upper.is_finite()
                     or not 0 < lower < upper):
                 raise ValueError("unproven frozen bounds")
             return lower, upper
 
-        long = direction == "LONG"
+        def trigger(value):
+            if isinstance(value, OneSidedBoundary):
+                return value.price
+            return value[1] if long else value[0]
         side = "Buy" if long else "Sell"
         inside_at = first_outside = last_outside = None
         directional_count = 0
         for p in snapshot["tape"]["prints"]:
             if not start <= p.timestamp_ms < end:
                 continue
-            lower, upper = bounds(p.timestamp_ms)
-            if lower <= p.price <= upper:
+            value = bounds(p.timestamp_ms)
+            if isinstance(value, OneSidedBoundary):
+                inside = p.price <= value.price if long else p.price >= value.price
+            else:
+                lower, upper = value
+                inside = lower <= p.price <= upper
+            if inside:
                 # A return into the pattern invalidates the earlier crossing.
                 inside_at = p.timestamp_ms
                 first_outside = last_outside = None
                 directional_count = 0
                 continue
-            if not (p.price > upper if long else p.price < lower):
+            boundary = trigger(value)
+            if not (p.price > boundary if long else p.price < boundary):
                 inside_at = first_outside = last_outside = None
                 directional_count = 0
                 continue
@@ -1051,14 +1102,14 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
                 or end - book.event_ms > 2000):
             return reject("boundary_trigger_book_unproven")
         bid, ask = book.bids[0][0], book.asks[0][0]
-        lower_book, upper_book = bounds(book.event_ms)
-        lower_end, upper_end = bounds(end)
-        if not (bid > max(upper_book, upper_end) if long
-                else ask < min(lower_book, lower_end)):
+        book_boundary = trigger(bounds(book.event_ms))
+        end_boundary = trigger(bounds(end))
+        if not (bid > max(book_boundary, end_boundary) if long
+                else ask < min(book_boundary, end_boundary)):
             return reject("boundary_trigger_book_unproven")
         return BoundaryCrossingObservation(
             inside_at, first_outside, last_outside, directional_count,
-            book.event_ms, book.available_at_ms, upper_end if long else lower_end,
+            book.event_ms, book.available_at_ms, end_boundary,
             bid, ask, transition.buy_wave_accelerating if long
             else transition.sell_wave_accelerating,
         )

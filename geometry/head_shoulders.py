@@ -354,6 +354,32 @@ def _neckline_fraction(source, at_ms):
     return p + (q-p) * Fraction(at_ms-start, end-start)
 
 
+def frozen_head_shoulders_neckline_query(source):
+    """Validate once and detach the exact one-neck ray from its source.
+
+    Return (direction, query) for observations no earlier than source
+    availability. Expiry, admission and current market authority are not
+    established by this geometry helper.
+    """
+    from copy import deepcopy
+
+    if not validate_head_shoulders_source(source):
+        return None
+    direction = source["geometry"]["direction"]
+    cutoff = source["scanner_source_candle_time_ms"] + 300000
+    frozen = {"geometry_snapshot": {"boundaries": [
+        deepcopy(source["geometry_snapshot"]["boundaries"][0])
+    ]}}
+
+    def query(at_ms):
+        if type(at_ms) is not int or at_ms < cutoff:
+            return None
+        price = _neckline_fraction(frozen, at_ms)
+        return price if price is not None and price > 0 else None
+
+    return direction, query
+
+
 def head_shoulders_neckline_price(source, at_ms):
     """Exact source-ray price in timestamp coordinates, never a refit.
 

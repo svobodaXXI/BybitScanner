@@ -68,6 +68,89 @@ def _candidate(direction="LONG", phase="RETEST_DETECTED"):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_head_shoulders_native_one_neck_crossing(self):
+        from fractions import Fraction
+        from copy import deepcopy
+        from geometry.head_shoulders import (
+            build_head_shoulders_source, find_head_shoulders,
+        )
+        from tests.test_geometry_head_shoulders import synthetic
+        from terminal.market_data import passive_box_replay as replay
+
+        for direction in ("LONG", "SHORT"):
+            for slope in (-.3, 0, .3):
+                with self.subTest(direction=direction, slope=slope):
+                    frame, _ = synthetic(direction, slope)
+                    frame["time"] = [(1000+i)*300000 for i in range(len(frame))]
+                    start = int(frame.iloc[53]["time"]) + 300000
+                    end = start + 20000
+                    geometry = find_head_shoulders(frame, 53, max_span=40)
+                    source = build_head_shoulders_source(
+                        "source-test", "TESTUSDT", "5", geometry, frame, now_ms=start)
+                    query = replay.head_shoulders_boundary_query(source)
+                    self.assertIsNotNone(query)
+                    self.assertIsNone(query(start-1))
+                    a, b = deepcopy(source["geometry_snapshot"]["boundaries"][0]["anchors"])
+                    def exact(stamp):
+                        return Fraction(str(a["price"])) + (
+                            Fraction(str(b["price"]))-Fraction(str(a["price"]))) * Fraction(
+                            stamp-a["bar_open_time_ms"],
+                            b["bar_open_time_ms"]-a["bar_open_time_ms"])
+                    self.assertEqual(query(end).price, exact(end))
+                    self.assertEqual(query(end).direction, direction)
+                    corrupted = deepcopy(source)
+                    corrupted["geometry"]["head_height"] += 1
+                    self.assertIsNone(replay.head_shoulders_boundary_query(corrupted))
+                    # The prepared query owns an immutable detached ray.
+                    source["geometry_snapshot"]["boundaries"][0]["anchors"][0]["price"] += 1
+                    self.assertEqual(query(end).price, exact(end))
+                    long = direction == "LONG"
+                    side = "Buy" if long else "Sell"
+                    opposite = "Sell" if long else "Buy"
+                    sign = 1 if long else -1
+                    mid = Decimal(int(query(start).price))
+                    def trade(delta, price, side, qty):
+                        stamp = start + delta
+                        return SimpleNamespace(timestamp_ms=stamp, trade_id=str(stamp),
+                                               side=side, price=price, quantity=Decimal(qty))
+                    inside = trade(1000, mid-Decimal(2*sign), opposite, "1")
+                    first = trade(11000, mid+Decimal(2*sign), side, "2")
+                    last = trade(12000, mid+Decimal(3*sign), side, "3")
+                    book = SimpleNamespace(
+                        event_ms=start+19000, available_at_ms=start+19000,
+                        bids=((mid+Decimal(4 if long else -5), Decimal(1)),),
+                        asks=((mid+Decimal(5 if long else -4), Decimal(1)),))
+                    record = _candidate(direction)
+                    record.signal_snapshot = {"pattern": "Inverse Head and Shoulders" if long
+                                              else "Head and Shoulders"}
+                    def check(prints, states=(book,), bounds=query, side=direction):
+                        snapshot = {"tape": {"prints": prints}}
+                        cursor = SimpleNamespace(window=lambda **_: ("OBSERVED", states))
+                        return replay.native_boundary_window_actionable(
+                            record, snapshot, cursor, directions=(side,),
+                            window=(start, end), decision_ms=end, bounds_at_ms=bounds)
+                    self.assertTrue(check((inside, first, last)))
+                    cursor = SimpleNamespace(window=lambda **_: ("OBSERVED", (book,)))
+                    transition = SimpleNamespace(buy_wave_accelerating=long,
+                                                 sell_wave_accelerating=not long)
+                    result = replay._boundary_crossing_facts(
+                        {"tape": {"prints": (inside, first, last)}}, cursor,
+                        direction=direction, start=start, end=end, decision_ms=end,
+                        transition=transition, bounds_at_ms=query)
+                    self.assertEqual(result.boundary_at_end, exact(end))
+                    self.assertEqual(result.directional_outside_prints, 2)
+                    self.assertFalse(check((first, last)))
+                    self.assertFalse(check((inside, first, last), states=()))
+                    self.assertFalse(check((inside, first, last), side="SHORT" if long else "LONG"))
+                    self.assertFalse(check((inside, first, last),
+                                           bounds=lambda stamp: (None, Decimal(150))))
+                    # Reclaim resets earlier crossing; no subsequent outside print.
+                    reclaim = trade(15000, inside.price, opposite, "1")
+                    self.assertFalse(check((inside, first, last, reclaim)))
+                    # Wrong-side first outside print cannot be repaired by a later trade.
+                    wrong = trade(11000, first.price, opposite, "2")
+                    self.assertFalse(check((inside, wrong, last)))
+
     def test_native_acceleration_mask_uses_actual_halves_without_changing_gate(self):
         from terminal.market_data import passive_box_replay as replay
 
