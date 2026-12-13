@@ -817,7 +817,9 @@ class PortfolioTests(unittest.TestCase):
                 # transaction-local portfolio supplies both risk and capital.
                 with patch.object(store, "prove_approved_candidate_never_traded", return_value=False), \
                         patch.object(store, "load_robot_candidates_for_portfolio",
-                                     wraps=store.load_robot_candidates_for_portfolio) as reads:
+                                     side_effect=AssertionError("owner read inert history")), \
+                        patch.object(store, "load_native_monitor_portfolio_candidates",
+                                     wraps=store.load_native_monitor_portfolio_candidates) as reads:
                     rejection = []
                     self.assertIsNone(runtime._robot_commit_box_impulse_entry(
                         staged, epoch, ({}, 5000), rejection=rejection))
@@ -828,7 +830,9 @@ class PortfolioTests(unittest.TestCase):
                 with patch.object(store, "load_robot_candidates",
                                   side_effect=AssertionError("native commit read full history")), \
                         patch.object(store, "load_robot_candidates_for_portfolio",
-                                     wraps=store.load_robot_candidates_for_portfolio) as reads:
+                                     side_effect=AssertionError("owner read inert history")), \
+                        patch.object(store, "load_native_monitor_portfolio_candidates",
+                                     wraps=store.load_native_monitor_portfolio_candidates) as reads:
                     committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
                     self.assertEqual(reads.call_count, 1)
                 self.assertIsNotNone(committed)
@@ -842,6 +846,62 @@ class PortfolioTests(unittest.TestCase):
                 self.assertNotIn(staged.candidate_id, {r["candidate_id"] for r in portfolio.get("targeting_ideas", ())})
             finally:
                 runtime.close()
+
+    def test_owner_exact_candidate_closure_is_atomic_against_concurrent_change(self):
+        from types import SimpleNamespace
+        from terminal.application.ikigai_box_first_grid import (
+            _box_impulse_account_limit_and_portfolio,
+        )
+
+        record, _ = self.store.create_robot_candidate(
+            candidate_id="active", trading_account_id=ACCOUNT,
+            symbol=Symbol("ACTIVEUSDT"), status="APPROVED",
+            signal_snapshot={"pattern": "Triangle Compression"},
+            approved_at_ms=10, updated_at_ms=10,
+        )
+        facts = SimpleNamespace(
+            daily_gate={"enabled": True, "latched": False, "data_available": True,
+                        "baseline_equity_usdt": "5000",
+                        "current_adjusted_equity_usdt": "5000", "block_pct": "-1"},
+            committed_worst_case_usdt=(),
+        )
+        attempted = threading.Event()
+
+        def close_candidate():
+            with SQLiteStore.open(self.store.path) as writer:
+                attempted.set()
+                return writer.save_robot_candidate_state(
+                    record.candidate_id, status="INVALIDATED", robot_state={},
+                    expected_revision=record.state_revision, updated_at_ms=20,
+                )
+
+        original = self.store.load_native_monitor_portfolio_candidates
+        with ThreadPoolExecutor(max_workers=1) as pool, patch(
+                "mirror_retest_sidecar.read_account_facts", return_value=facts):
+            future = None
+
+            def overlap(*args, **kwargs):
+                nonlocal future
+                future = pool.submit(close_candidate)
+                self.assertTrue(attempted.wait(5))
+                self.assertFalse(future.done())
+                return original(*args, **kwargs)
+
+            with patch.object(
+                    self.store, "load_native_monitor_portfolio_candidates",
+                    side_effect=overlap), self.store.robot_admission_transaction():
+                limit, portfolio = _box_impulse_account_limit_and_portfolio(
+                    self.store, ACCOUNT, now_ms=100, daily_marks=lambda: ({}, 100))
+                self.assertIsNotNone(limit)
+                self.assertEqual(portfolio["occupied_ro"], 1)
+                self.assertFalse(future.done())
+
+            changed = future.result(timeout=5)
+            self.assertEqual(changed.status, "INVALIDATED")
+            with self.store.robot_admission_transaction():
+                _, current = _box_impulse_account_limit_and_portfolio(
+                    self.store, ACCOUNT, now_ms=101, daily_marks=lambda: ({}, 101))
+            self.assertEqual(current["occupied_ro"], 0)
 
     @patch.dict("os.environ", {"BYBITSCANNER_MIRROR_RETEST_ROBOT": "1"})
     def test_linked_box_shares_only_a_funded_wedge_reservation(self):
