@@ -3471,7 +3471,7 @@ class RobotBreakoutMonitor:
                 else:
                     extreme = robot_protection.triangle_latest_opposite_extreme(
                         record.signal_snapshot, direction)
-                reference, target = robot_protection.wedge_frozen_reference_target(
+                reference, target = robot_protection.triangle_frozen_reference_target(
                     record.signal_snapshot, direction)
                 plan = robot_protection.build_protection_plan(
                     payload, record.robot_state, average_entry=average_entry,
