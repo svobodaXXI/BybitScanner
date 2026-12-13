@@ -3089,10 +3089,15 @@ class ObserverTests(unittest.TestCase):
     def test_triangle_native_stop_retry_fills_and_protects_existing_campaign(self):
         self._native_boundary_entry(wedge=False, stop_retry=True)
 
+    def test_head_shoulders_native_paper_entry_fill_protection_and_take(self):
+        for short in (False, True):
+            with self.subTest(short=short):
+                self._native_boundary_entry(wedge=False, head_shoulders=True, descending=short)
+
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
-                               descending_safe_lot=False, scanner_produced=False):
+                               descending_safe_lot=False, scanner_produced=False, head_shoulders=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -3108,8 +3113,8 @@ class ObserverTests(unittest.TestCase):
         from tests.test_robot_paper_acceptance import _instrument
         from tests.test_sustained_absorption import L200WindowTests
 
-        triangle = not (wedge or l_shape or mirror)
-        compression = ascending or descending
+        triangle = not (wedge or l_shape or mirror or head_shoulders)
+        compression = (ascending or descending) and not head_shoulders
         direction = "SHORT" if descending else "LONG"
         pattern = "Descending Triangle" if descending else "Ascending Triangle"
         # Account predates Moscow midnight; the real daily-loss gate stays on.
@@ -3240,9 +3245,25 @@ class ObserverTests(unittest.TestCase):
             level = Decimal(str(sequence["support" if descending else "resistance"]))
             self.assertEqual(level, Decimal("101"))
             expected_terms = (level, level - height if descending else level + height)
-        state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
-                                      "signal_snapshot": snapshot}) if wedge else
-                    initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot}))
+        if head_shoulders:
+            from geometry.head_shoulders import build_head_shoulders_source, find_head_shoulders
+            from tests.test_geometry_head_shoulders import synthetic
+            from robot_state_machine import STATE_VERSION
+            frame, _ = synthetic(direction, 0)
+            columns = ["open", "high", "low", "close"]
+            frame[columns] = (frame[columns] - 49).round(8)
+            source_ms = raw.approved_at_ms//300000*300000-300000
+            frame["time"] = [source_ms+(i-53)*300000 for i in range(len(frame))]
+            geometry = find_head_shoulders(frame, 53, max_span=40)
+            snapshot = build_head_shoulders_source(
+                "native-hs-test", symbol.value, "5", geometry, frame, now_ms=raw.approved_at_ms)
+            self.assertIsNotNone(snapshot)
+            state = {"pattern": snapshot["pattern"], "phase": "WAITING_BREAKOUT",
+                     "direction": None, "state_version": STATE_VERSION, "breakout_index": None}
+        else:
+            state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
+                                          "signal_snapshot": snapshot}) if wedge else
+                        initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot}))
         if l_shape or mirror:
             from robot_l_shape import initialize_state as initialize_l_shape
             snapshot = {
@@ -3320,8 +3341,8 @@ class ObserverTests(unittest.TestCase):
         provider = SimpleNamespace(get_book=lambda _: current_book[0],
                                    get_current_book_update=lambda _: None)
         instrument = _instrument(symbol.value)
-        if descending_safe_lot:
-            self.assertTrue(descending)
+        if descending_safe_lot or head_shoulders:
+            self.assertTrue(descending or head_shoulders)
             instrument = replace(instrument, quantity_step=Decimal("0.03"),
                                  min_order_quantity=Decimal("0.03"))
         with tempfile.TemporaryDirectory() as temp, patch("time.time", side_effect=lambda: clock[0] / 1000 + 0.0001), patch.dict(
@@ -3347,7 +3368,7 @@ class ObserverTests(unittest.TestCase):
                         symbol=symbol, status="APPROVED", signal_snapshot=snapshot,
                         approved_at_ms=clock[0], updated_at_ms=clock[0])
                     self.assertTrue(created)
-                    if not wedge and not l_shape and not mirror:
+                    if not wedge and not l_shape and not mirror and not head_shoulders:
                         from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
                         state["entry_capital_stage"] = {
                             "stage": TARGETING_CAPITAL_STAGE, "snapshot_sha256": row.snapshot_sha256}
@@ -3382,7 +3403,7 @@ class ObserverTests(unittest.TestCase):
                     facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
                     self.assertTrue(facts["available"])
                     return facts["occupied_ro"]
-                self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror else 0)
+                self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror or head_shoulders else 0)
                 self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape or mirror else None)
                 if not defer_wedge:
                     clock[0] = now
@@ -3421,7 +3442,22 @@ class ObserverTests(unittest.TestCase):
                     current_book[0] = book("101.5", "102")
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
-                if wedge or l_shape or mirror:
+                if head_shoulders:
+                    receipt, = observer.get_head_shoulders_recent(record)
+                    self.assertEqual(receipt.absorption.direction, direction)
+                    self.assertTrue(observer.pin_head_shoulders_recent_for_entry(record))
+                    intent_key = "head_shoulders_impulse_intent"
+                    def commit(owner):
+                        return owner._robot_commit_head_shoulders_impulse_entry(
+                            record, started.version, ({}, 5000), instrument)
+                    committed = runtime.call(commit)
+                    self.assertIsNotNone(committed, "H&S real owner entry refused")
+                    self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
+                        account, record.candidate_id)), 1)
+                    self.assertTrue(observer.head_shoulders_impulse_source_current(
+                        committed, ready_version=started.version))
+                    self.assertIsNone(runtime.call(commit))
+                elif wedge or l_shape or mirror:
                     from terminal.application.robot_admission import candidate_snapshot_sha256
                     pin = (observer.pin_mirror_recent_for_entry if mirror else
                            observer.pin_l_shape_recent_for_entry if l_shape else observer.pin_wedge_recent_for_entry)
@@ -3707,7 +3743,8 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(runtime.call(occupied), 1)
                 self.assertEqual(committed.robot_state["phase"],
                                  "MIRROR_IMPULSE_ENTRY" if mirror else "L_SHAPE_IMPULSE_ENTRY" if l_shape else
-                                 "WEDGE_IMPULSE_ENTRY" if wedge else "TRIANGLE_IMPULSE_ENTRY")
+                                 "WEDGE_IMPULSE_ENTRY" if wedge else
+                                 "HEAD_SHOULDERS_IMPULSE_ENTRY" if head_shoulders else "TRIANGLE_IMPULSE_ENTRY")
                 if not mirror:
                     self.assertIsNone(committed.robot_state["retest_time_ms" if l_shape else "breakout_index"])
                 self.assertEqual(runtime.call(lambda owner: owner.robot_protection_coverage_roles()),
@@ -3762,6 +3799,10 @@ class ObserverTests(unittest.TestCase):
                 else:
                     self.assertLess(protection.stop_loss, trade.average_entry)
                     self.assertGreater(protection.take_profit, trade.average_entry)
+                if head_shoulders:
+                    frozen_intent = committed.robot_state["execution"][intent_key]
+                    self.assertEqual(trade.take_price, Decimal(frozen_intent["take_price"]))
+                    self.assertLessEqual(Decimal(frozen_intent["reserved_loss"]), Decimal("4.55"))
                 if compression:
                     frozen_intent = committed.robot_state["execution"][intent_key]
                     reference, geometric_target = expected_terms

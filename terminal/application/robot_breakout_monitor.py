@@ -1759,12 +1759,19 @@ class RobotBreakoutMonitor:
     def on_mirror_impulse_observation(self, record, ready_epoch) -> bool:
         return self._on_boundary_impulse_observation(record, ready_epoch, wedge=False, mirror=True)
 
-    def _on_boundary_impulse_observation(self, record, ready_epoch, *, wedge, l_shape=False, mirror=False) -> bool:
+    def on_head_shoulders_impulse_observation(self, record, ready_epoch) -> bool:
+        return self._on_boundary_impulse_observation(
+            record, ready_epoch, wedge=False, head_shoulders=True)
+
+    def _on_boundary_impulse_observation(self, record, ready_epoch, *, wedge, l_shape=False,
+                                         mirror=False, head_shoulders=False) -> bool:
         """One intrabar owner attempt, under the same idle guard as Box."""
         from terminal.market_data.passive_box_replay import (
             triangle_recent_directions, wedge_recent_directions, l_shape_recent_directions, mirror_recent_directions,
+            head_shoulders_recent_directions,
         )
-        directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
+        directions = (head_shoulders_recent_directions if head_shoulders else
+                      mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                       wedge_recent_directions if wedge else triangle_recent_directions)
         if (self._account_id.value != "paper" or not self._started or self._stop.is_set()
                 or record.trading_account_id != self._account_id
@@ -1773,6 +1780,7 @@ class RobotBreakoutMonitor:
             logging.getLogger(__name__).info("ROBOT_BOUNDARY_ENTRY_REJECT reason=MONITOR_SCOPE_OR_STOPPED")
             return False
         step = getattr(self._action_executor,
+                       "head_shoulders_impulse_entry" if head_shoulders else
                        "mirror_impulse_entry" if mirror else "l_shape_impulse_entry" if l_shape else
                        "wedge_impulse_entry" if wedge else "triangle_impulse_entry", None)
         if not callable(step) or not self._tick_lock.acquire(blocking=False):
