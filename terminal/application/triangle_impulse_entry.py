@@ -17,6 +17,7 @@ from robot_entry_limit import (
     L_SHAPE_IMPULSE_LIMIT_MODE, freeze_l_shape_impulse_intent,
     MIRROR_IMPULSE_LIMIT_MODE, freeze_mirror_impulse_intent,
 )
+from robot_state_machine import TRIANGLE_PATTERN, TRIANGLE_PATTERNS, triangle_pattern_directions
 from terminal.api.models import CommandResultStatus
 from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit, _box_reject
 from terminal.application.robot_admission import (
@@ -189,7 +190,7 @@ def _commit_boundary_impulse_entry(
     prepared_campaign=None, rejection=None,
 ):
     patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
     mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
         WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
     phase = MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else (
@@ -383,7 +384,10 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
         return (
             record.trading_account_id == PAPER_ACCOUNT_ID
             and record.signal_snapshot["pattern"] in (("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-                ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",)))
+                ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
+            and (record.signal_snapshot["pattern"] not in TRIANGLE_PATTERNS - {TRIANGLE_PATTERN}
+                 or (record.robot_state["pattern"] == record.signal_snapshot["pattern"]
+                     and record.robot_state["direction"] in triangle_pattern_directions(record.signal_snapshot["pattern"])))
             and (not wedge or record.robot_state["direction"] ==
                  {"Falling Wedge": "LONG", "Rising Wedge": "SHORT"}[record.signal_snapshot["pattern"]])
             and record.robot_state["phase"] == (MIRROR_IMPULSE_ENTRY_PHASE if mirror else L_SHAPE_IMPULSE_ENTRY_PHASE if l_shape else
@@ -418,12 +422,15 @@ def native_pending_entry_loss(store, record, order) -> Decimal | None:
 
     try:
         pattern = record.signal_snapshot["pattern"]
-        policy = {
-            "Triangle Compression": (triangle_owned_order_identity_valid, "triangle_impulse_intent"),
-            "Falling Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
-            "Rising Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
-            "L-shape": (l_shape_owned_order_identity_valid, "l_shape_impulse_intent"),
-        }.get(pattern)
+        policy = (
+            (triangle_owned_order_identity_valid, "triangle_impulse_intent")
+            if pattern in TRIANGLE_PATTERNS
+            else {
+                "Falling Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
+                "Rising Wedge": (wedge_owned_order_identity_valid, "wedge_impulse_intent"),
+                "L-shape": (l_shape_owned_order_identity_valid, "l_shape_impulse_intent"),
+            }.get(pattern)
+        )
         if (policy is None or record.status != "APPROVED" or order.status != "open"
                 or order.filled_quantity != 0 or not policy[0](record, order)):
             return None

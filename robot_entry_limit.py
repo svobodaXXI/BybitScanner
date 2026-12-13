@@ -658,7 +658,7 @@ def _build_boundary_impulse_limit_research(
 ):
     import robot_l_shape
     import robot_protection
-    from robot_state_machine import triangle_flow_bounds, wedge_flow_bounds
+    from robot_state_machine import TRIANGLE_PATTERNS, triangle_flow_bounds, wedge_flow_bounds
     from retest_account_risk import position_worst_case_loss_usdt
     from terminal.market_data.models import BookHealth, NormalizedOrderBook
     from terminal.market_data.passive_box_replay import (
@@ -669,7 +669,7 @@ def _build_boundary_impulse_limit_research(
     fixed = l_shape or mirror
     family = "MIRROR" if mirror else "L-shape" if l_shape else "Wedge" if wedge else "Triangle"
     patterns = (family,) if fixed else (
-        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
     directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                   wedge_recent_directions if wedge else triangle_recent_directions)
     bounds = wedge_flow_bounds if wedge else triangle_flow_bounds
@@ -973,7 +973,7 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
     actual order ownership are separate mandatory fences.
     """
     import robot_protection
-    from robot_state_machine import triangle_flow_bounds, wedge_flow_bounds
+    from robot_state_machine import TRIANGLE_PATTERNS, triangle_flow_bounds, wedge_flow_bounds
     from retest_account_risk import position_worst_case_loss_usdt
     from terminal.market_data.passive_box_replay import (
         PatternRecentPrintJoin, RECENT_BOX_MAX_AGE_MS, triangle_recent_directions, wedge_recent_directions,
@@ -986,7 +986,7 @@ def _boundary_impulse_intent_matches_source(intent, original, receipt, *, ready_
     directions = (mirror_recent_directions if mirror else l_shape_recent_directions if l_shape else
                   wedge_recent_directions if wedge else triangle_recent_directions)
     patterns = (("MIRROR" if mirror else "L-shape"),) if fixed else (
-        ("Falling Wedge", "Rising Wedge") if wedge else ("Triangle Compression",))
+        ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
 
     try:
         if not isinstance(intent, Mapping) or not isinstance(receipt, PatternRecentPrintJoin):
