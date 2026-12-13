@@ -6803,10 +6803,22 @@ class SQLiteStore:
         The caller holds the admission transaction; this is not a cached view.
         """
         self._assert_owner()
+        # Reuse the portfolio lineage index. It includes malformed non-plan
+        # snapshots so the exact JSON lookup still fails closed, rather than
+        # silently omitting ambiguous history. Old readers keep the same query.
+        source = "robot_candidates"
+        predicate = ""
+        if self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                ("robot_candidates_portfolio_linked",),
+        ).fetchone() is not None:
+            source += " INDEXED BY robot_candidates_portfolio_linked"
+            predicate = " AND " + self._PORTFOLIO_LINEAGE_INDEX_PREDICATE
         rows = self._connection.execute(
-            """SELECT * FROM robot_candidates
+            f"""SELECT * FROM {source}
                WHERE trading_account_id=? AND (status < ? OR status > ?)
-                 AND json_extract(signal_snapshot_json, '$.source_box_candidate_id')=?
+                 {predicate}
+                 AND {self._PORTFOLIO_LINEAGE_EXPRESSION}=?
                ORDER BY approved_at_ms, candidate_id""",
             (trading_account_id.value, "BOX_PLAN_ONLY", "BOX_PLAN_ONLY", source_candidate_id),
         )
