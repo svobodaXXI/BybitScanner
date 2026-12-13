@@ -37,7 +37,7 @@ export type OriginalSignalChartProps = {
   closedAtMs: number;
   executions: readonly TradeExecutionPoint[];
   marketScope?: EpisodeMarketScope;
-  mirrorOriginal?: OriginalEvidence | null;
+  episodeOriginal?: OriginalEvidence | null;
 };
 
 function frameMs(frame: string): number | null {
@@ -124,31 +124,37 @@ export function parseOriginalTradeSignal(
   };
 }
 
-/** Consume the same exact episode-to-breakout proof as Machine Time, not a
- * symbol/time search or a substitution of the entry candidate ID. */
-export function parseExactMirrorTradeOriginal(
+/** Consume the exact episode-to-archive proof already validated by Machine Time.
+ * MIRROR retains its separate breakout lineage; never search by ticker/time. */
+export function parseExactTradeOriginal(
   input: unknown, identity: OriginalSignalChartProps,
 ): OriginalEvidence | null {
-  if (identity.pattern !== "MIRROR" || !identity.candidateId || !identity.marketScope) return null;
+  if (!identity.pattern || !identity.candidateId || !identity.marketScope) return null;
   try {
     const facts = parsePaperEpisodeFacts(input);
     const proof = facts.candidate_geometry;
     const scope = identity.marketScope;
-    if (!proof?.original_timeframe || proof.pattern !== "MIRROR" ||
+    if (!proof || proof.pattern !== identity.pattern ||
         frameMs(proof.timeframe) !== frameMs(identity.timeframe ?? "") ||
         facts.account_id !== scope.accountId || facts.owner !== scope.owner ||
         facts.source_revision !== scope.revision || facts.trade_episode_id !== scope.episodeId ||
         facts.symbol !== identity.symbol || facts.side !== identity.side ||
         facts.opened_at_ms !== identity.openedAtMs || facts.closed_at_ms !== identity.closedAtMs)
       return null;
-    const raw = (input as { mirror_original_geometry?: {
+    const mirror = identity.pattern === "MIRROR";
+    type ArchiveProof = {
       verified_signal?: { candidate_id?: string }; geometry?: { snapshot?: unknown };
-    } }).mirror_original_geometry;
-    if (raw?.verified_signal?.candidate_id !== identity.candidateId) return null;
+    };
+    const source = input as { mirror_original_geometry?: ArchiveProof; candidate_geometry?: ArchiveProof };
+    const raw = mirror ? source.mirror_original_geometry : source.candidate_geometry;
+    if (raw?.verified_signal?.candidate_id !== identity.candidateId
+        || (mirror ? !proof.original_timeframe : proof.original_timeframe !== undefined
+          || proof.geometry.signal_id !== identity.candidateId)) return null;
     return parseOriginalTradeSignal({
       ok: true, snapshot_revision: proof.geometry.sha256, snapshot: raw.geometry?.snapshot,
     }, { candidateId: proof.geometry.signal_id, symbol: identity.symbol,
-      timeframe: proof.original_timeframe, pattern: "MIRROR", openedAtMs: identity.openedAtMs });
+      timeframe: mirror ? proof.original_timeframe! : proof.timeframe,
+      pattern: identity.pattern, openedAtMs: identity.openedAtMs });
   } catch {
     return null; // Optional archive proof must not hide factual executions.
   }
@@ -560,7 +566,7 @@ function EpisodeMarketFallback(props: OriginalSignalChartProps) {
 }
 
 export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
-  const { candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, executions, side, mirrorOriginal } = props;
+  const { candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, executions, side, episodeOriginal } = props;
   const [original, setOriginal] = useState<OriginalEvidence | null>(null);
   const [archiveUnavailable, setArchiveUnavailable] = useState(false);
   const [barsByFrame, setBarsByFrame] = useState<Record<string, Bar[]>>({});
@@ -587,7 +593,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
     setMessage("Проверяю архив первоначального сигнала…");
     void (async () => {
       try {
-        let evidence = mirrorOriginal ?? null;
+        let evidence = episodeOriginal ?? null;
         if (!evidence) {
           const response = await fetch("/api/workspace/signal-geometry?signal_id="
             + encodeURIComponent(candidateId), { cache: "no-store", signal: controller.signal });
@@ -620,7 +626,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
       }
     })();
     return () => { active = false; activeRequest.current?.abort(); controller.abort(); };
-  }, [candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, mirrorOriginal]);
+  }, [candidateId, symbol, timeframe, pattern, openedAtMs, closedAtMs, episodeOriginal]);
 
   async function fetchTradeBars(
     evidence: OriginalEvidence, selected: string, afterMs: number,

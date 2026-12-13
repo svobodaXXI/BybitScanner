@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   OriginalEpisodeSignalChart, parseOriginalTradeSignal, parseOriginalTradeContinuation,
-  parseOriginalTradeTimeframe, visibleOriginalBoundaryDrawings, parseEpisodeMarketContext, parseExactMirrorTradeOriginal,
+  parseOriginalTradeTimeframe, visibleOriginalBoundaryDrawings, parseEpisodeMarketContext, parseExactTradeOriginal,
 } from "./OriginalEpisodeSignalChart";
 
 
@@ -123,12 +123,34 @@ describe("original signal on a closed deal", () => {
           sent_at_ms: t + 350_000, sha256: "a".repeat(64), snapshot: mirrorSnapshot },
       },
     };
-    const original = parseExactMirrorTradeOriginal(facts, mirrorProps);
-    expect(original?.snapshot.signal_id).toBe(archiveId);
-    expect(parseExactMirrorTradeOriginal(facts, { ...mirrorProps, candidateId: "foreign" })).toBeNull();
-    expect(parseExactMirrorTradeOriginal(facts, { ...mirrorProps,
+    // The generic exact candidate proof is independently validated by the same
+    // episode parser. A valid archive is sufficient without a workspace lookup.
+    const { mirror_original_geometry: mirrorProof, ...episodeFacts } = facts;
+    const candidateProof = {
+      verified_signal: { ...mirrorProof.verified_signal, candidate_id: identity.candidateId,
+        pattern: identity.pattern, source_timeframe: identity.timeframe,
+        evidence_scope: "EXACT_WEDGE_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE" },
+      signal_time_ms: t + 2 * interval,
+      geometry: { ...mirrorProof.geometry, signal_id: identity.candidateId,
+        linkage_basis: "EXACT_ROBOT_CANDIDATE_ENTRY_ORDER_EXECUTION_EPISODE",
+        sent_at_ms: t + 2 * interval, snapshot: { schema_version: 1, ...snapshot } },
+    };
+    const candidateFacts = { ...episodeFacts, candidate_geometry: candidateProof };
+    const candidateProps = { ...props, marketScope: scope };
+    expect(parseExactTradeOriginal(candidateFacts, candidateProps)?.snapshot).toEqual(snapshot);
+    expect(parseExactTradeOriginal(candidateFacts, { ...candidateProps, candidateId: "foreign" })).toBeNull();
+    expect(parseExactTradeOriginal(candidateFacts, { ...candidateProps, pattern: "Triangle Compression" })).toBeNull();
+    expect(parseExactTradeOriginal(candidateFacts, { ...candidateProps,
       marketScope: { ...scope, revision: 4 } })).toBeNull();
-    expect(parseExactMirrorTradeOriginal({ ...facts, mirror_original_geometry: {
+    expect(parseExactTradeOriginal({ ...candidateFacts, candidate_geometry: {
+      ...candidateProof, geometry: { ...candidateProof.geometry, sent_at_ms: props.openedAtMs + 1 },
+    } }, candidateProps)).toBeNull();
+    const original = parseExactTradeOriginal(facts, mirrorProps);
+    expect(original?.snapshot.signal_id).toBe(archiveId);
+    expect(parseExactTradeOriginal(facts, { ...mirrorProps, candidateId: "foreign" })).toBeNull();
+    expect(parseExactTradeOriginal(facts, { ...mirrorProps,
+      marketScope: { ...scope, revision: 4 } })).toBeNull();
+    expect(parseExactTradeOriginal({ ...facts, mirror_original_geometry: {
       ...facts.mirror_original_geometry, mirror_lineage: { ...facts.mirror_original_geometry.mirror_lineage,
         level_id: "lvl-" + "d".repeat(24) },
     } }, mirrorProps)).toBeNull();
@@ -144,7 +166,7 @@ describe("original signal on a closed deal", () => {
         as_of_ms: bars[bars.length - 1].open_time_ms, bars }), { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);
-    render(<OriginalEpisodeSignalChart {...mirrorProps} mirrorOriginal={original} />);
+    render(<OriginalEpisodeSignalChart {...mirrorProps} episodeOriginal={original} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "M5" })).not.toBeDisabled());
     expect(fetchMock.mock.calls[0][0]).toContain("signal_id=" + encodeURIComponent(archiveId));
     fireEvent.click(screen.getByRole("button", { name: "M1" }));
