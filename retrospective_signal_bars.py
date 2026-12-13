@@ -285,12 +285,13 @@ def fetch_closed_trade_timeframe(
 def fetch_closed_episode_market_window(
     *, symbol: str, opened_at_ms: int, closed_at_ms: int,
     now_ms: int, session=None, interval: str | None = None,
+    from_ms: int | None = None, to_ms: int | None = None,
 ) -> dict:
     """Read-only public market context for an already proven closed episode.
 
-    Default to the smallest real interval fitting one bounded REST request.
-    An explicit display interval is exact: never substitute a coarser one.
-    No archived signal, strategy geometry or interpolated prices are needed.
+    The legacy default retains its original +/-8 native bars. Explicit pages
+    request an inclusive, native-aligned absolute-time range of closed OHLC.
+    Never substitute a coarser interval or synthesize missing prices.
     """
     import re
     if (not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9]{3,30}", symbol)
@@ -300,6 +301,28 @@ def fetch_closed_episode_market_window(
     intervals = {**TF_MS, "240": 14_400_000}
     if interval is not None and (not isinstance(interval, str) or interval not in intervals):
         raise RetrospectiveBarsError("unsupported_trade_timeframe")
+    if from_ms is not None or to_ms is not None:
+        if (interval is None or type(from_ms) is not int or type(to_ms) is not int
+                or not 0 <= from_ms <= to_ms <= now_ms):
+            raise RetrospectiveBarsError("invalid_episode_market_range")
+        period = intervals[interval]
+        if from_ms % period or to_ms % period:
+            raise RetrospectiveBarsError("invalid_episode_market_range")
+        count = (to_ms - from_ms) // period + 1
+        if count > 500:
+            raise RetrospectiveBarsError("episode_market_window_too_large")
+        if to_ms + period > now_ms:
+            raise RetrospectiveBarsError("no_closed_episode_market_bars")
+        cutoff, bars = _fetch_verified_market_bars(
+            symbol=symbol, interval=interval, after_ms=from_ms - period,
+            count=count, session=session, require_identity=True,
+        )
+        return {
+            "market_source": "BYBIT_PUBLIC_LINEAR_CLOSED_OHLC",
+            "interval": interval, "bars": bars, "last_open_ms": cutoff,
+            "range_from_ms": from_ms, "range_to_ms": to_ms,
+            "complete_through_close": from_ms <= closed_at_ms // period * period <= cutoff,
+        }
     selected = ([(interval, intervals[interval])] if interval is not None
                 else sorted(intervals.items(), key=lambda item: item[1]))
     for interval, period in selected:

@@ -3584,7 +3584,7 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             # never dispatch to Scanner/Robot or query a private exchange API.
             params = parse_qs(parsed.query, keep_blank_values=True)
             required = {"account_id", "owner", "trade_episode_id", "source_revision"}
-            allowed = required | ({"interval"} if market_context else set())
+            allowed = required | ({"interval", "from_ms", "to_ms"} if market_context else set())
             if (not required <= set(params) <= allowed
                     or any(len(v) != 1 for v in params.values())
                     or params["owner"][0] not in {"ROBOT", "MANUAL"}):
@@ -3594,6 +3594,16 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             if interval is not None and interval not in {"1", "5", "15", "60", "240", "D"}:
                 self._json_response(400, {"ok": False, "error": "unsupported_trade_timeframe"})
                 return
+            market_range = {}
+            if market_context and ("from_ms" in params or "to_ms" in params):
+                if (interval is None or not {"from_ms", "to_ms"} <= set(params)
+                        or any(not 1 <= len(params[key][0]) <= 16
+                               or not params[key][0].isascii()
+                               or not params[key][0].isdecimal()
+                               for key in ("from_ms", "to_ms"))):
+                    self._json_response(400, {"ok": False, "error": "invalid_episode_market_range"})
+                    return
+                market_range = {key: int(params[key][0]) for key in ("from_ms", "to_ms")}
             if params["account_id"][0] != "paper":
                 self._json_response(404, {"ok": False, "error": "episode_facts_scope_unavailable"})
                 return
@@ -3628,11 +3638,12 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
                             opened_at_ms=projection["opened_at_ms"],
                             closed_at_ms=projection["closed_at_ms"],
                             now_ms=int(time.time() * 1000),
-                            interval=interval,
+                            interval=interval, **market_range,
                         )
                     except RetrospectiveBarsError as exc:
                         if interval is not None and str(exc) in {
                             "episode_market_window_too_large", "no_closed_episode_market_bars",
+                            "invalid_episode_market_range",
                         }:
                             self._json_response(422, {"ok": False, "error": str(exc)})
                             return
