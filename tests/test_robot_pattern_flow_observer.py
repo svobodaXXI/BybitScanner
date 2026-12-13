@@ -303,6 +303,64 @@ class ObserverTests(unittest.TestCase):
                 unavailable["result"]["list"][1]["size"] = "999"
                 self.assertIsNone(join(response=unavailable))
 
+                # Real SQLite first reservation; the isolated test creates
+                # targeting state only, not a production Scanner admission.
+                from terminal.application.robot_admission import (
+                    reserve_head_shoulders_first_impulse, RobotAdmissionRejected,
+                )
+                from terminal.persistence.sqlite_store import SQLiteStore
+                from terminal.domain.models import TradingAccountId
+                account = TradingAccountId("paper")
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = SQLiteStore.open(Path(tmp) / "paper.sqlite3")
+                    try:
+                        runtime = store.initialize_robot_runtime_state(account, updated_at_ms=1)
+                        runtime = store.update_robot_runtime_state(
+                            account, mode="ROBOT_RUNNING", recovery_status="READY",
+                            reason=None, expected_version=runtime.version, updated_at_ms=2)
+                        stored, _ = store.create_robot_candidate(
+                            candidate_id=record.candidate_id, trading_account_id=account,
+                            symbol=Symbol(record.symbol.value), status="APPROVED",
+                            signal_snapshot=record.signal_snapshot,
+                            approved_at_ms=record.approved_at_ms, updated_at_ms=record.updated_at_ms)
+                        stored = store.save_robot_candidate_state(
+                            stored.candidate_id, status="APPROVED", robot_state=record.robot_state,
+                            expected_revision=stored.state_revision, updated_at_ms=record.updated_at_ms)
+                        proof = join(stored)
+                        self.assertIsNotNone(proof)
+                        def reserve(epoch=runtime.version, source=proof, coverage=True):
+                            return reserve_head_shoulders_first_impulse(
+                                store, candidate_id=stored.candidate_id,
+                                expected_revision=stored.state_revision, expected_ready_version=epoch,
+                                get_pinned_receipt=lambda _: source, get_book=lambda _: book,
+                                coverage_ready=lambda _: coverage, tick_size=Decimal(".01"),
+                                clock_ms=lambda: now)
+                        def attempt():
+                            return store.get_robot_reentry_attempt_index(account, stored.candidate_id)
+                        with self.assertRaises(RobotAdmissionRejected):
+                            reserve()
+                        with store.robot_admission_transaction():
+                            self.assertIsNone(reserve(epoch=runtime.version+1))
+                            self.assertIsNone(reserve(source=None))
+                            self.assertIsNone(reserve(coverage=False))
+                            self.assertIsNone(attempt())
+                        with self.assertRaisesRegex(RuntimeError, "abort H&S owner commit"):
+                            with store.robot_admission_transaction():
+                                selected = reserve()
+                                self.assertIsNotNone(selected)
+                                self.assertEqual(selected[2].direction, direction)
+                                self.assertIsNone(selected[2].previous_stop_exec_id)
+                                self.assertEqual(attempt(), 1)
+                                self.assertEqual(store.get_robot_reentry_attempt_risk(
+                                    account, stored.candidate_id), Decimal("4.55"))
+                                self.assertIsNone(reserve())
+                                raise RuntimeError("abort H&S owner commit")
+                        self.assertIsNone(attempt())
+                        self.assertEqual(store.get_robot_candidate(stored.candidate_id), stored)
+                        self.assertFalse(store.load_active_paper_limits(account, stored.symbol))
+                    finally:
+                        store.close()
+
     def test_native_acceleration_mask_uses_actual_halves_without_changing_gate(self):
         from terminal.market_data import passive_box_replay as replay
 

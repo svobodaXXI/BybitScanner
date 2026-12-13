@@ -142,8 +142,42 @@ def reserve_triangle_first_impulse(
     durable intent and existing order ownership atomically, or roll back.
     No candidate creation, risk override, order dispatch or activation here.
     """
-    from robot_entry_limit import freeze_triangle_impulse_intent, RobotEntryLimitError
-    from terminal.application.robot_reentry_adapter import triangle_first_impulse_campaign_proposal
+    return _reserve_direction_bound_first_impulse(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection,
+        head_shoulders=False)
+
+
+def reserve_head_shoulders_first_impulse(
+    store: SQLiteStore, *, candidate_id: str, expected_revision: int,
+    expected_ready_version: int, get_pinned_receipt, get_book, coverage_ready,
+    tick_size: Decimal, clock_ms, max_book_age_ms: int = 1000, rejection=None,
+):
+    """Participate in the existing owner transaction; not an entry executor."""
+    return _reserve_direction_bound_first_impulse(
+        store, candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version, get_pinned_receipt=get_pinned_receipt,
+        get_book=get_book, coverage_ready=coverage_ready, tick_size=tick_size,
+        clock_ms=clock_ms, max_book_age_ms=max_book_age_ms, rejection=rejection,
+        head_shoulders=True)
+
+
+def _reserve_direction_bound_first_impulse(
+    store, *, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size, clock_ms,
+    max_book_age_ms, rejection, head_shoulders,
+):
+    from robot_entry_limit import (
+        freeze_triangle_impulse_intent, freeze_head_shoulders_impulse_intent, RobotEntryLimitError,
+    )
+    from terminal.application.robot_reentry_adapter import (
+        triangle_first_impulse_campaign_proposal, head_shoulders_first_impulse_campaign_proposal,
+    )
+    patterns = ("Head and Shoulders", "Inverse Head and Shoulders") if head_shoulders else TRIANGLE_PATTERNS
+    freeze = freeze_head_shoulders_impulse_intent if head_shoulders else freeze_triangle_impulse_intent
+    campaign = head_shoulders_first_impulse_campaign_proposal if head_shoulders else triangle_first_impulse_campaign_proposal
 
     if not store.in_robot_admission_transaction():
         raise RobotAdmissionRejected("Triangle entry requires existing Admission transaction")
@@ -156,7 +190,7 @@ def reserve_triangle_first_impulse(
         return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
     if (record is None or record.trading_account_id != PAPER_ACCOUNT_ID
             or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") not in TRIANGLE_PATTERNS):
+            or record.signal_snapshot.get("pattern") not in patterns):
         return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
     if (not isinstance(record.robot_state, Mapping)
             or record.robot_state.get("execution") not in (None, {})):
@@ -184,13 +218,16 @@ def reserve_triangle_first_impulse(
         if coverage_ready(record.symbol.value) is not True:
             return _box_reject(rejection, "COMMIT_RESERVATION_COVERAGE")
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
-        quote, intent = freeze_triangle_impulse_intent(
+        quote, intent = freeze(
             record, receipt, book, ready_version=runtime.version,
             tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
-        if receipt.absorption.direction not in triangle_pattern_directions(
-                record.signal_snapshot.get("pattern")):
+        allowed = ({"Head and Shoulders": ("SHORT",),
+                    "Inverse Head and Shoulders": ("LONG",)}.get(
+                        record.signal_snapshot.get("pattern"), ()) if head_shoulders else
+                   triangle_pattern_directions(record.signal_snapshot.get("pattern")))
+        if receipt.absorption.direction not in allowed:
             return _box_reject(rejection, "COMMIT_RESERVATION_DIRECTION")
-        proposal = triangle_first_impulse_campaign_proposal(
+        proposal = campaign(
             store, PAPER_ACCOUNT_ID, record=record, receipt=receipt, intent=intent,
             ready_version=runtime.version, now_ms=clock_ms())
         if proposal is None:
@@ -205,6 +242,8 @@ def reserve_triangle_first_impulse(
         return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
+    if head_shoulders and proposal.previous_stop_exec_id is not None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_UNPROVEN")
     if proposal.previous_stop_exec_id is not None and (
             position is None or position.sync_state != "synced"
             or not store.prove_approved_candidate_never_traded(record)):
