@@ -282,6 +282,60 @@ describe("original signal on a closed deal", () => {
     expect(screen.queryByRole("application", { name: "Рыночный свечной график сделки" })).not.toBeInTheDocument();
   });
 
+  it("prefetches before a clamped mobile history edge and retains controls in fullscreen", async () => {
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper",
+      owner: "ROBOT" as const, revision: 8 };
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(JSON.stringify(historyPage(url, scope)), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...props} candidateId={null} timeframe={null}
+      pattern={null} marketScope={scope} />);
+    fireEvent.click(await screen.findByRole("button", { name: "M15" }));
+    await screen.findByText("Свечи Bybit · M15");
+    const initialCall = fetchMock.mock.calls.at(-1)![0];
+    const page = historyPage(initialCall, scope);
+    expect(page.bars.length).toBeGreaterThanOrEqual(64);
+    expect(screen.getByText(/Загружено: 64 свечей/)).toBeInTheDocument();
+    const before = fetchMock.mock.calls.length;
+    const mockChart = vi.mocked(createChart).mock.results.at(-1)!.value;
+    const scale = mockChart.timeScale();
+    const callback = vi.mocked(scale.subscribeVisibleLogicalRangeChange).mock.calls[0][0];
+    const edge = { from: 2 as never, to: 14 as never };
+    // A layout notification alone must not issue a request.
+    act(() => callback(edge));
+    expect(fetchMock.mock.calls).toHaveLength(before);
+    fireEvent.touchMove(screen.getByRole("application", { name: "Рыночный свечной график сделки" }));
+    act(() => callback(edge));
+    await waitFor(() => expect(fetchMock.mock.calls).toHaveLength(before + 1));
+    const earlier = historyPage(fetchMock.mock.calls.at(-1)![0], scope);
+    expect(earlier.range_to_ms + historyPeriods["15"]).toBe(page.range_from_ms);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Показать предыдущие свечи" })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "Весь график" }));
+    const full = screen.getByRole("dialog", { name: "Полноэкранный график сделки" });
+    fireEvent.click(within(full).getByRole("button", { name: "Показать предыдущие свечи" }));
+    await waitFor(() => expect(within(full).getByRole("button", { name: "Показать предыдущие свечи" })).not.toBeDisabled());
+    const loaded = historyPage(fetchMock.mock.calls.at(-1)![0], scope);
+    const fullScale = vi.mocked(createChart).mock.results.at(-1)!.value.timeScale();
+    expect(vi.mocked(fullScale.setVisibleRange).mock.calls.at(-1)?.[0].to).toBe(loaded.range_to_ms / 1000);
+  });
+
+  it("retries the unbuffered verified viewport once when the full market range is unavailable", async () => {
+    const scope = { episodeId: "te_" + "a".repeat(24), accountId: "paper",
+      owner: "ROBOT" as const, revision: 8 };
+    const fetchMock = vi.fn(async (url: string) =>
+      new Response(JSON.stringify(historyPage(url, scope)), { status: 200 }));
+    fetchMock.mockResolvedValueOnce(new Response("", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<OriginalEpisodeSignalChart {...props} candidateId={null} timeframe={null}
+      pattern={null} marketScope={scope} />);
+    await screen.findByText("Свечи Bybit · M5");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const wide = historyPage(fetchMock.mock.calls[0][0], scope);
+    const narrow = historyPage(fetchMock.mock.calls[1][0], scope);
+    expect(narrow.bars.length).toBeLessThan(wide.bars.length);
+    expect(screen.getByText(/Исполнения: 2\/2/)).toBeInTheDocument();
+  });
+
   it("bounds broad absolute history and rounds native candle times only", () => {
     const range = { fromMs: t - 2 * 60 * 60_000, toMs: t + 2 * 60 * 60_000 };
     const now = t + 100 * historyPeriods.D;

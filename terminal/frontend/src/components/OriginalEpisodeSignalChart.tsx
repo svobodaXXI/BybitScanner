@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   CandlestickSeries, ColorType, CrosshairMode, createChart,
-  type IChartApi, type ISeriesApi, type Time, type UTCTimestamp,
+  type IChartApi, type ISeriesApi, type Time, type UTCTimestamp, type LogicalRange,
 } from "lightweight-charts";
 import { editorMoscowCrosshairTime, editorMoscowTickMark } from "../chart/editorMoscowTime";
 import { DrawingOverlay } from "../chart/DrawingOverlay";
@@ -246,12 +246,17 @@ const noDrawingAction = () => {};
 /** Read-only overlay never receives editable objects or commits. */
 /** Same lightweight-charts engine / Moscow axis as Terminal, but without orders or drawing tools. */
 function InteractiveTradeChart({ original, bars, frame, executions, side, showGeometry = true,
-  chartLabel, marketScope, historyViewport, onHistoryEdge }: {
+  chartLabel, marketScope, historyViewport, onHistoryEdge, historyNavigation }: {
   original: OriginalEvidence | null; bars: readonly Bar[]; frame: string;
   executions: readonly TradeExecutionPoint[]; side: OriginalSignalChartProps["side"];
   showGeometry?: boolean; chartLabel?: string; marketScope?: EpisodeMarketScope;
   historyViewport?: { current: HistoryRange };
   onHistoryEdge?: (direction: HistoryDirection) => void;
+  historyNavigation?: {
+    canEarlier: boolean; canLater: boolean;
+    navigate: (direction: HistoryDirection) => void;
+    message: string;
+  };
 }) {
   const host = useRef<HTMLDivElement>(null);
   const api = useRef<IChartApi | null>(null);
@@ -327,7 +332,7 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
       wickUpColor: "#5ac7aa", wickDownColor: "#f0747d",
       borderVisible: false,
     });
-    const onViewportChange = () => {
+    const onViewportChange = (range: LogicalRange | null) => {
       refreshTriangles();
       const state = historyView.current;
       if (!state.historyViewport || updatingHistory.current || !state.count
@@ -339,11 +344,16 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
           fromMs: visible.from * 1000, toMs: visible.to * 1000,
         };
       }
-      const logical = chart.timeScale().getVisibleLogicalRange();
-      // Only a viewport moved beyond the loaded edge requests another page;
-      // normal chart setup/rightOffset must not start a fetch loop.
-      if (logical && logical.from < -1) state.onHistoryEdge?.("earlier");
-      else if (logical && logical.to > state.count + 5) state.onHistoryEdge?.("later");
+      const logical = range ?? chart.timeScale().getVisibleLogicalRange();
+      // Load before the library clamps a drag to the loaded edge. A fresh
+      // gesture is required for each request (including after a failed page).
+      if (!logical) return;
+      const edge = logical.from <= 4 ? "earlier"
+        : logical.to >= state.count - 5 ? "later" : null;
+      if (edge) {
+        historyGestureUntil.current = 0;
+        state.onHistoryEdge?.(edge);
+      }
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(onViewportChange);
     chart.subscribeCrosshairMove(refreshTriangles);
@@ -438,10 +448,21 @@ function InteractiveTradeChart({ original, bars, frame, executions, side, showGe
     ? proposedEditorHref : null;
   const chartBody = (
     <div className="diary-original-signal-plot">
+      {historyNavigation && <div className="diary-trade-chart-controls" role="group" aria-label="История свечей">
+        <button type="button" disabled={!historyNavigation.canEarlier}
+          onClick={() => historyNavigation.navigate("earlier")}>Показать предыдущие свечи</button>
+        <button type="button" disabled={!historyNavigation.canLater}
+          onClick={() => historyNavigation.navigate("later")}>Показать следующие свечи</button>
+        <small>Загружено: {bars.length} свечей · {editorMoscowCrosshairTime(utc(bars[0].open_time_ms))}
+          {" — "}{editorMoscowCrosshairTime(utc(bars[bars.length - 1].open_time_ms))}</small>
+        {historyNavigation.message && <small role="status">{historyNavigation.message}</small>}
+      </div>}
       <div className="diary-trade-chart-host">
         <div ref={host} className="diary-interactive-trade-chart" role="application"
           onWheelCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
           onPointerDownCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
+          onTouchStartCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
+          onTouchMoveCapture={() => { historyGestureUntil.current = Date.now() + 1000; }}
           onPointerMoveCapture={event => {
             if (event.buttons || event.pointerType === "touch")
               historyGestureUntil.current = Date.now() + 1000;
@@ -509,7 +530,7 @@ const HISTORY_MARGIN_MS = 2 * 60 * 60_000;
  * A broad zoom cannot cause an unbounded M1 request: load a centered page
  * and keep the remaining history navigable in either direction. */
 export function planEpisodeHistoryPage(
-  range: HistoryRange, frame: string, nowMs: number,
+  range: HistoryRange, frame: string, nowMs: number, buffer = true,
 ): HistoryRange | null {
   const period = frameMs(frame);
   if (!period || !Number.isSafeInteger(range.fromMs) || !Number.isSafeInteger(range.toMs)
@@ -523,12 +544,14 @@ export function planEpisodeHistoryPage(
     // Stay around the selected absolute viewport center when zooming to M1.
     first += Math.floor((count - MARKET_PAGE_LIMIT) / 2) * period;
     last = first + (MARKET_PAGE_LIMIT - 1) * period;
-  } else if (count < 8) {
-    // A small native cushion makes a coarse chart navigable. It is loaded
-    // outside the common absolute viewport, not a new time-based zoom.
-    first = Math.max(0, first - Math.floor((8 - count) / 2) * period);
-    last = Math.min(lastClosed, Math.max(last, first + 7 * period));
-    first = Math.max(0, Math.min(first, last - 7 * period));
+  } else {
+    // Visible time and loaded history are different. A native buffer lets
+    // the owner pan immediately without changing the common absolute zoom.
+    const target = buffer ? Math.min(MARKET_PAGE_LIMIT, Math.max(64, count + 32))
+      : Math.max(8, count);
+    first = Math.max(0, first - Math.floor((target - count) / 2) * period);
+    last = Math.min(lastClosed, Math.max(last, first + (target - 1) * period));
+    first = Math.max(0, Math.min(first, last - (target - 1) * period));
   }
   return { fromMs: first, toMs: last };
 }
@@ -609,7 +632,8 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
   const request = useRef<AbortController | null>(null);
   const generation = useRef(0);
 
-  async function load(range: HistoryRange, selected: string, direction?: HistoryDirection) {
+  async function load(range: HistoryRange, selected: string, direction?: HistoryDirection,
+    navigate = false, fallback?: HistoryRange) {
     if (!marketScope) return;
     if (direction && request.current) return;
     request.current?.abort();
@@ -620,8 +644,16 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
     setLoading(true);
     setMessage("Загружаю свечи сделки…");
     try {
-      const response = await fetch(episodeMarketUrl(marketScope, selected, range),
+      let response = await fetch(episodeMarketUrl(marketScope, selected, range),
         { cache: "no-store", signal: controller.signal });
+      // Some newly listed or discontinued symbols have no entire buffered
+      // interval. Retry only the original bounded viewport, not invalid proof.
+      if (active() && fallback && (response.status === 422 || response.status === 503)
+          && (fallback.fromMs !== range.fromMs || fallback.toMs !== range.toMs)) {
+        range = fallback;
+        response = await fetch(episodeMarketUrl(marketScope, selected, range),
+          { cache: "no-store", signal: controller.signal });
+      }
       if (response.status === 409) {
         if (active()) setMessage("История обновилась — откройте Статистику заново.");
         return;
@@ -632,20 +664,28 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
       if (!active()) return;
       if (direction) {
         // A page must join the currently displayed edge without any gap.
-        setResult(prior => {
-          if (!prior || prior.frame !== selected || !prior.bars.length) return prior;
-          const step = frameMs(selected)!;
-          const earlier = direction === "earlier";
-          if (earlier
-            ? evidence.bars[evidence.bars.length - 1].open_time_ms + step !== prior.bars[0].open_time_ms
-            : prior.bars[prior.bars.length - 1].open_time_ms + step !== evidence.bars[0].open_time_ms)
-            return prior;
-          const combined = earlier ? [...evidence.bars, ...prior.bars] : [...prior.bars, ...evidence.bars];
-          const bars = earlier ? combined.slice(0, MARKET_DISPLAY_LIMIT) : combined.slice(-MARKET_DISPLAY_LIMIT);
-          const exit = Math.floor(closedAtMs / step) * step;
-          return { frame: selected, bars, complete: bars[0].open_time_ms <= exit
-            && bars[bars.length - 1].open_time_ms >= exit };
-        });
+        const prior = result;
+        if (!prior || prior.frame !== selected || !prior.bars.length)
+          throw new Error("market_history_missing_prior");
+        const step = frameMs(selected)!;
+        const earlier = direction === "earlier";
+        if (earlier
+          ? evidence.bars[evidence.bars.length - 1].open_time_ms + step !== prior.bars[0].open_time_ms
+          : prior.bars[prior.bars.length - 1].open_time_ms + step !== evidence.bars[0].open_time_ms)
+          throw new Error("market_history_gap");
+        const combined = earlier ? [...evidence.bars, ...prior.bars] : [...prior.bars, ...evidence.bars];
+        const bars = earlier ? combined.slice(0, MARKET_DISPLAY_LIMIT) : combined.slice(-MARKET_DISPLAY_LIMIT);
+        const exit = Math.floor(closedAtMs / step) * step;
+        // An explicit history button must visibly move the viewport;
+        // automatic prefetch keeps the user's current absolute view.
+        if (navigate) {
+          const width = Math.max(step, viewport.current.toMs - viewport.current.fromMs);
+          viewport.current = earlier
+            ? { fromMs: Math.max(range.fromMs, range.toMs - width), toMs: range.toMs }
+            : { fromMs: range.fromMs, toMs: Math.min(range.toMs, range.fromMs + width) };
+        }
+        setResult({ frame: selected, bars, complete: bars[0].open_time_ms <= exit
+          && bars[bars.length - 1].open_time_ms >= exit });
       } else setResult(evidence);
       setMessage("");
     } catch {
@@ -661,9 +701,11 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
   }
 
   useEffect(() => {
-    const range = planEpisodeHistoryPage(viewport.current, frame, Date.now());
+    const now = Date.now();
+    const range = planEpisodeHistoryPage(viewport.current, frame, now);
+    const fallback = planEpisodeHistoryPage(viewport.current, frame, now, false);
     setResult(null);
-    if (range) void load(range, frame);
+    if (range) void load(range, frame, undefined, false, fallback ?? undefined);
     else {
       setLoading(false);
       setMessage("Подтверждённые закрытые свечи выбранного таймфрейма пока недоступны.");
@@ -689,7 +731,7 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
   const lastClosed = (Math.floor(Date.now() / period) - 1) * period;
   const canEarlier = !!result && candles[0]?.open_time_ms > 0 && !loading;
   const canLater = !!result && candles[candles.length - 1]?.open_time_ms < lastClosed && !loading;
-  function extend(direction: HistoryDirection) {
+  function extend(direction: HistoryDirection, navigate = false) {
     if (direction === "earlier" ? !canEarlier : !canLater) return;
     const count = Math.max(40, Math.min(MARKET_PAGE_LIMIT,
       Math.ceil((viewport.current.toMs - viewport.current.fromMs) / period) + 1));
@@ -697,7 +739,7 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
     const range = direction === "earlier"
       ? { fromMs: Math.max(0, first - count * period), toMs: first - period }
       : { fromMs: last + period, toMs: Math.min(lastClosed, last + count * period) };
-    if (range.fromMs <= range.toMs) void load(range, frame, direction);
+    if (range.fromMs <= range.toMs) void load(range, frame, direction, navigate);
   }
 
   const alternate = !!original && original.intervalMs !== period;
@@ -714,22 +756,17 @@ function EpisodeMarketHistory(props: OriginalSignalChartProps & { original: Orig
         <InteractiveTradeChart original={original} bars={candles} frame={frame}
           executions={executions} side={side} marketScope={marketScope}
           historyViewport={viewport} onHistoryEdge={extend} showGeometry={!!original}
+          historyNavigation={result ? {
+            canEarlier, canLater, navigate: direction => extend(direction, true), message,
+          } : undefined}
           chartLabel={original ? (alternate ? "Рыночный контекст " + timeframeLabel(frame) : undefined)
             : "Рыночный свечной график сделки"} />
-        {result && <div className="diary-trade-chart-controls">
-          <button type="button" disabled={!canEarlier} onClick={() => extend("earlier")}>
-            Показать предыдущие свечи
-          </button>
-          <button type="button" disabled={!canLater} onClick={() => extend("later")}>
-            Показать следующие свечи
-          </button>
-        </div>}
         {result && !result.complete && <small role="status">Свеча закрытия сделки вне загруженного диапазона.</small>}
         {result && (Math.floor(viewport.current.fromMs / period) * period < candles[0].open_time_ms
           || Math.floor(viewport.current.toMs / period) * period > candles[candles.length - 1].open_time_ms)
           && <small role="status">Загружена часть выбранного периода; продолжение доступно страницами.</small>}
       </>}
-      {message && <p className="diary-finrez-basis" role="status">{message}</p>}
+      {message && !result && <p className="diary-finrez-basis" role="status">{message}</p>}
     </div>
   );
 }
