@@ -23,7 +23,8 @@ from tools.stop_robot_runtime import (
     _database_path, _environment,
 )
 from tools.vps_gitless_release_activate import _manifest, _sync_directory, _trusted_file
-from tools.vps_release_resume import _assert_no_ports, _systemd_state, _verify_reviewed_dropins
+from tools.vps_release_resume import (ResumeBlocked, _assert_no_ports, _systemd_state,
+                                      _verify_reviewed_dropins)
 
 OLD = "858785e5c97a36d57db9eaa4eaa2eeb5cafb4c32"
 PRIOR = "21c040358576339f3d67dd0fba63e459d610eb5f"
@@ -46,6 +47,15 @@ MARKER = br"STOP_INVOKED; not install authorization\n"
 REFUSAL = ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
            "PAPER backend refused shutdown: runtime_shutdown_unavailable; no retry, no deployment")
 SEAL_MESSAGE = "RuntimeError: PAPER shutdown sealed; book update refused"
+
+# Exact consumed handoff: the owner request failed at the stopped-unit
+# observation, then both original units exited. Never replay that signal.
+INTERRUPTED_TARGET = "07f866861909befd53a3add09ddc4be10523f107"
+INTERRUPTED_REQUEST = "a75c3e9b18f24d60b2e84719c65a03fd"
+INTERRUPTED_UNIT = "bybitscanner-owner-" + INTERRUPTED_REQUEST + ".service"
+INTERRUPTED_REFUSAL = ("BLOCKED: sealed_backend_stop_recovery_unproven:"
+                       "ResumeBlocked:PAPER_unit_not_stopped; no STOP replay")
+INTERRUPTED_EXITS = ((BACKEND, PID, 1797121651), (TELEGRAM_UNIT, TG_PID, 1797121652))
 
 
 def _require(value, reason):
@@ -112,6 +122,19 @@ def _receipt(directory, phase, target, uid):
     return True
 
 
+def _attempt_for_successor(directory, target, uid):
+    """The original attempt is immutable; only the named incident can retarget it."""
+    path = _path(directory, "attempt")
+    if not path.exists() and not path.is_symlink():
+        return None
+    if target != INTERRUPTED_TARGET and _trusted_file(path, uid) == _payload(INTERRUPTED_TARGET):
+        _require(_receipt(directory, "attempt", INTERRUPTED_TARGET, uid),
+                 "interrupted_attempt_unproven")
+        return INTERRUPTED_TARGET
+    _require(_receipt(directory, "attempt", target, uid), "attempt_unproven")
+    return target
+
+
 def _record(directory, phase, target):
     fd = os.open(_path(directory, phase),
                  os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -147,6 +170,74 @@ def _prove_failure(marker):
              and marker_seconds <= observed <= marker_seconds + 300,
              "failed_owner_refusal_unproven")
     return boot, observed
+
+
+def _prove_interrupted_handoff(directory, root, db, boot, uid):
+    """Independently attest the consumed exact attempt, never infer exit from it."""
+    from tools.vps_owner_control import _owner_request_path, _read_request_intent
+
+    _require(_receipt(directory, "attempt", INTERRUPTED_TARGET, uid),
+             "interrupted_attempt_missing")
+    for path in (directory / INTERRUPTED_TARGET,
+                 directory / (".stop-confirmed-" + INTERRUPTED_TARGET),
+                 directory / (".stop-invoked-" + INTERRUPTED_TARGET)):
+        _require(not path.exists() and not path.is_symlink(),
+                 "interrupted_target_transaction_or_STOP_exists")
+    payload = (json.dumps({
+        "schema": 1, "request_id": INTERRUPTED_REQUEST, "action": "update",
+        "target_sha": INTERRUPTED_TARGET, "origin": "windows-pc",
+        "expected_installed_sha": OLD, "staged_coordinator": True,
+    }, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    request_path = _owner_request_path(INTERRUPTED_REQUEST, root=directory,
+                                       trusted_uid=uid)
+    _require(_read_request_intent(request_path) == payload,
+             "interrupted_owner_intent_unproven")
+    fields = _fields(INTERRUPTED_UNIT, "LoadState,ActiveState,SubState,Result,ExecMainStatus,Description,InvocationID")
+    expected = {"LoadState": "loaded", "ActiveState": "failed", "SubState": "failed",
+                "Result": "exit-code", "ExecMainStatus": "2",
+                "Description": "BybitScanner update " + INTERRUPTED_TARGET + " origin=windows-pc"}
+    _require(all(fields.get(key) == value for key, value in expected.items()),
+             "interrupted_owner_identity_unproven")
+    invocation = fields.get("InvocationID", "")
+    _require(re.fullmatch(r"[0-9a-f]{32}", invocation) and invocation != "0"*32,
+             "interrupted_owner_invocation_unproven")
+    rows = _journal("--unit="+INTERRUPTED_UNIT, "_SYSTEMD_INVOCATION_ID="+invocation)
+    refusals = [row for row in rows if isinstance(row.get("MESSAGE"), str)
+                and row["MESSAGE"].startswith("BLOCKED:")]
+    _require(len(refusals) == 1, "interrupted_owner_refusal_not_unique")
+    row = refusals[0]
+    refused = int(row["__REALTIME_TIMESTAMP"]) // 1000000
+    attempted = _path(directory, "attempt").stat().st_mtime_ns // 1000000000
+    _require(row["MESSAGE"] == INTERRUPTED_REFUSAL and row.get("_UID") == "0"
+             and row.get("_SYSTEMD_UNIT") == INTERRUPTED_UNIT
+             and row.get("_SYSTEMD_INVOCATION_ID") == invocation
+             and row.get("_BOOT_ID") == boot
+             and attempted <= refused <= attempted + 300
+             and abs(refused - INTERRUPTED_EXITS[0][2]) <= 30,
+             "interrupted_owner_refusal_unproven")
+    for unit, pid, exited in INTERRUPTED_EXITS:
+        state = _unit(root, unit, uid)
+        _require(state.get("ActiveState") == "inactive" and state.get("MainPID") == "0"
+                 and not Path(f"/proc/{pid}").exists()
+                 and attempted <= exited <= attempted + 300,
+                 "interrupted_unit_exit_unproven:"+unit)
+        rows = _journal("--unit="+unit, "_PID=1", "_BOOT_ID="+boot,
+                        "--since=@"+str(attempted))
+        success = unit + ": Deactivated successfully."
+        matching = [row for row in rows if row.get("MESSAGE") == success
+                    and row.get("_PID") == "1" and row.get("_UID") == "0"
+                    and row.get("_BOOT_ID") == boot
+                    and int(row["__REALTIME_TIMESTAMP"]) // 1000000 == exited]
+        _require(len(matching) == 1, "interrupted_unit_exit_journal_unproven:"+unit)
+        # Any further lifecycle record after the matched exit except its
+        # resource-accounting line is unknown: never retire a restarted owner.
+        exit_stamp = int(matching[0]["__REALTIME_TIMESTAMP"])
+        _require(all(row is matching[0] or int(row["__REALTIME_TIMESTAMP"]) < exit_stamp
+                     or (row.get("_PID") == "1" and row.get("_UID") == "0"
+                         and row.get("_BOOT_ID") == boot
+                         and str(row.get("MESSAGE", "")).startswith(unit + ": Consumed "))
+                     for row in rows), "interrupted_unit_later_lifecycle:"+unit)
+    _prove_stopped(root, db, uid)
 
 
 def _unit(root, unit, uid):
@@ -227,15 +318,31 @@ def _telegram_state(root, owner, uid):
     return PRESENT
 
 
+def _wait_exact_exit(unit, pid, port, uid, *, clock=time.monotonic,
+                     sleep=time.sleep, pid_exists=lambda pid: Path(f"/proc/{pid}").exists()):
+    """PID exit can precede systemd's terminal state; poll read-only, never signal."""
+    deadline = clock() + 30
+    while True:
+        if not pid_exists(pid):
+            try:
+                _systemd_state(unit, trusted_uid=uid)
+            except ResumeBlocked as exc:
+                if str(exc) != "PAPER_unit_not_stopped":
+                    raise
+                fields = _fields(unit, "ActiveState,MainPID")
+                _require(fields.get("MainPID") in ("0", str(pid))
+                         and fields.get("ActiveState") in ("active", "deactivating", "inactive", "failed"),
+                         "replacement_or_unknown_unit:"+unit)
+            else:
+                _assert_no_ports((port,))
+                return
+        remaining = deadline - clock()
+        _require(remaining > 0, "unit_exit_unproven_no_retry:"+unit)
+        sleep(min(0.25, remaining))
+
+
 def _wait_backend_exit(uid):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if not Path(f"/proc/{PID}").exists():
-            _systemd_state(BACKEND, trusted_uid=uid)
-            _assert_no_ports((8765,))
-            return
-        time.sleep(0.25)
-    raise ValueError("sealed_backend_exit_unproven_no_retry")
+    _wait_exact_exit(BACKEND, PID, 8765, uid)
 
 
 def _finish_telegram(root, owner, uid):
@@ -248,8 +355,7 @@ def _finish_telegram(root, owner, uid):
     if _telegram_state(root, owner, uid) == PRESENT:
         owner._shutdown(owner._telegram + "/shutdown", owner._telegram + "/health",
                         "Telegram monitoring", TELEGRAM, "telegram")
-    _systemd_state(TELEGRAM_UNIT, trusted_uid=uid)
-    _assert_no_ports((8766,))
+    _wait_exact_exit(TELEGRAM_UNIT, TG_PID, 8766, uid)
 
 
 def _prove_stopped(root, db, uid):
@@ -279,12 +385,21 @@ def seal(directory, target, *, stage, root, env_file, uid):
     db = _database_path(root, env)
     _require(db.is_file() and not db.is_symlink(), "database_unproven")
     boot, observed = _prove_failure(marker)
+    attempt = _attempt_for_successor(directory, target, uid)
     if _receipt(directory, "proven", target, uid):
-        _require(_receipt(directory, "attempt", target, uid), "missing_attempt_receipt")
+        _require(attempt is not None, "missing_attempt_receipt")
         _prove_stopped(root, db, uid)
         return
-    _require(not _receipt(directory, "attempt", target, uid),
-             "prior_handoff_attempt_no_replay")
+    if attempt == INTERRUPTED_TARGET and target != INTERRUPTED_TARGET:
+        # The new exact release must contain the entire attempted package.
+        # This branch can only prove the already completed physical transition;
+        # it cannot reach any signal, HTTP shutdown, or canonical STOP.
+        _run("git", "-C", str(stage), "merge-base", "--is-ancestor", INTERRUPTED_TARGET, target)
+        _prove_interrupted_handoff(directory, root, db, boot, uid)
+        _original(directory, uid)
+        _record(directory, "proven", target)
+        return
+    _require(attempt is None, "prior_handoff_attempt_no_replay")
     owner = RuntimeShutdown(root=root, env=env)
     _require(owner._backend == "http://127.0.0.1:8765"
              and owner._telegram == "http://127.0.0.1:8766", "runtime_endpoint_changed")
@@ -312,7 +427,7 @@ def successor_entitled(directory, target, old, *, uid):
         return False
     try:
         _original(directory, uid)
-        if not (_receipt(directory, "attempt", target, uid)
+        if not (_attempt_for_successor(directory, target, uid) is not None
                 and _receipt(directory, "proven", target, uid)):
             return False
         journal = directory / target
