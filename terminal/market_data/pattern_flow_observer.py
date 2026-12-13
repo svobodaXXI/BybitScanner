@@ -985,7 +985,7 @@ class PatternFlowObserver:
                     window = recent_box_window(
                         host, detached, cursor, decision_ms=decision,
                         on_failure=self._native_stage)
-                elif pattern == "Triangle Compression":
+                elif pattern in TRIANGLE_PATTERNS:
                     directions = self._boundary_scope(host, decision)
                     if directions:
                         window = recent_triangle_window(
@@ -1022,7 +1022,7 @@ class PatternFlowObserver:
                             on_failure=self._native_stage, on_acceleration=self._native_stage):
                         self._native_stage("boundary_trigger_absent")
                         continue
-                elif pattern in ("Triangle Compression", "Falling Wedge", "Rising Wedge"):
+                elif pattern in TRIANGLE_PATTERNS or pattern in ("Falling Wedge", "Rising Wedge"):
                     if not native_boundary_window_actionable(
                             host, detached, cursor, directions=self._boundary_scope(host, decision),
                             window=window, decision_ms=decision,
