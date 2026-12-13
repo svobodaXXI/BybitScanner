@@ -133,6 +133,15 @@ def build_ascending_triangle_pairs(candles, current_index, max_span, *, directio
             ]
             if not diagonal_lines:
                 continue
+            # Proximity to the frozen shelf is not directional contact.
+            # The last flat-side extremum must reach the original level;
+            # at most two intermediate extrema may fall short.
+            # Retire this episode rather than rescue it via a nested START.
+            owned_until = episode[-1]["index"]
+            if (sign*(float(flat[-1]["price"])-level) < 0
+                    or sum(sign*(float(p["price"])-level) < 0
+                           for p in flat[1:-1]) > 2):
+                continue
             first, second = episode[:2]
             height = abs(float(first["price"])-float(second["price"]))
             sequence = dict(
@@ -150,9 +159,6 @@ def build_ascending_triangle_pairs(candles, current_index, max_span, *, directio
                     yield horizontal, sloped, flat, diagonal, sequence
                 else:
                     yield sloped, horizontal, diagonal, flat, sequence
-            # Suppress only the nested starts of this episode, not a
-            # later independent shelf in the same alternating swing series.
-            owned_until = episode[-1]["index"]
 
 def compression_frozen_reference_target(geometry, direction):
     """Return exact native flat level and first-wave target, or None.
