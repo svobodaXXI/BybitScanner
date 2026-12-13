@@ -42,6 +42,20 @@ class AscendingTriangleTest(unittest.TestCase):
                 self.assertAlmostEqual(seq["first_wave_height"], 20.2)
                 np.testing.assert_allclose(seq["low_to_resistance_widths"], [20.2, 13.2, 6.2])
 
+    def test_last_flat_extremum_must_reach_frozen_level(self):
+        # The final confirmed extremum misses the original horizontal level
+        # by less than the generic proximity tolerance. It must not be
+        # rescued by a nested start or by treating proximity as contact.
+        long = _candles(highs=(110, 110, 109.9))
+        short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                  high=220-long.low, low=220-long.high))
+        for direction, frame in (("LONG", long), ("SHORT", short)):
+            with self.subTest(direction=direction):
+                self.assertFalse(list(build_ascending_triangle_pairs(
+                    frame, 205, 124, direction=direction)))
+                self.assertIsNone(analyze_ascending_triangle(
+                    frame, 205, _fresh, direction=direction))
+
     def test_common_engine_returns_only_valid_fresh_family(self):
         result = analyze_ascending_triangle(_candles(), 205, _fresh)
         self.assertIsNotNone(result)
