@@ -1440,11 +1440,17 @@ class RobotBreakoutMonitor:
         return True
 
     def _head_shoulders_targeting(self, record: RobotCandidateRecord) -> bool:
+        # Filter the family first: the pre-lock evidence pass must never
+        # inspect unrelated candidates' H&S-specific eligibility or abort
+        # the ordinary fresh-read/peer-isolation boundary.
+        snapshot = record.signal_snapshot
+        if (not isinstance(snapshot, Mapping)
+                or snapshot.get("pattern") not in robot_state_machine.HEAD_SHOULDERS_PATTERNS):
+            return False
         state = record.robot_state
         return (self._account_id.value == "paper"
-                and record.trading_account_id == self._account_id
+                and getattr(record, "trading_account_id", None) == self._account_id
                 and record.status == "APPROVED"
-                and record.signal_snapshot.get("pattern") in robot_state_machine.HEAD_SHOULDERS_PATTERNS
                 and isinstance(state, Mapping) and state.get("phase") == "WAITING_BREAKOUT"
                 and state.get("direction") is None and state.get("execution") in (None, {}))
 
