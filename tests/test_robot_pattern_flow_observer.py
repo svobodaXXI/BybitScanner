@@ -3261,8 +3261,10 @@ class ObserverTests(unittest.TestCase):
             snapshot = build_head_shoulders_source(
                 "native-hs-test", symbol.value, "5", geometry, frame, now_ms=raw.approved_at_ms)
             self.assertIsNotNone(snapshot)
-            state = {"pattern": snapshot["pattern"], "phase": "WAITING_BREAKOUT",
-                     "direction": None, "state_version": STATE_VERSION, "breakout_index": None}
+            snapshot["robot_handoff_ready"] = True
+            from robot_state_machine import initialize_head_shoulders_targeting
+            state = initialize_head_shoulders_targeting(
+                {"status": "APPROVED", "signal_snapshot": snapshot})
         else:
             state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
                                           "signal_snapshot": snapshot}) if wedge else
@@ -3378,7 +3380,7 @@ class ObserverTests(unittest.TestCase):
                     return owner.store.save_robot_candidate_state(
                         row.candidate_id, status="APPROVED", robot_state=state,
                         expected_revision=row.state_revision, updated_at_ms=clock[0])
-                if compression:
+                if compression or head_shoulders:
                     from robot_candidate_store import create_signal_snapshot
                     from terminal.application.robot_admission import admit_robot_candidate, RobotAdmissionRejected
                     from terminal.application.robot_portfolio import TARGETING_CAPITAL_STAGE
@@ -3393,7 +3395,7 @@ class ObserverTests(unittest.TestCase):
                                 clock_ms=lambda: clock[0])
                     record, created = runtime.call(lambda owner: admit(owner, identity))
                     self.assertTrue(created)
-                    self.assertEqual(record.signal_snapshot["pattern"], pattern)
+                    self.assertEqual(record.signal_snapshot["pattern"], snapshot["pattern"])
                     self.assertEqual(record.robot_state["entry_capital_stage"]["stage"], TARGETING_CAPITAL_STAGE)
                     self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                         account, record.candidate_id)))
@@ -3406,7 +3408,7 @@ class ObserverTests(unittest.TestCase):
                     facts = collect_portfolio_facts(owner.store, account, auto_decisions=())
                     self.assertTrue(facts["available"])
                     return facts["occupied_ro"]
-                self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror or head_shoulders else 0)
+                self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror else 0)
                 self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape or mirror else None)
                 if not defer_wedge:
                     clock[0] = now
@@ -3456,6 +3458,13 @@ class ObserverTests(unittest.TestCase):
                     self.assertIsNone(runtime.call(lambda owner: commit(owner, None)))
                     self.assertIsNone(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(
                         account, record.candidate_id)))
+                    def verify_no_candle_entry(owner):
+                        monitor = owner._robot_breakout_monitor
+                        with patch.object(monitor, "_get_closed_candle",
+                                          side_effect=AssertionError("H&S candle entry forbidden")):
+                            self.assertFalse(monitor._advance_one(record))
+                        self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
+                    runtime.call(verify_no_candle_entry)
                     committed = runtime.call(commit)
                     self.assertIsNotNone(committed, "H&S real owner entry refused")
                     self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_index(

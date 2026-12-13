@@ -21,7 +21,7 @@ import time
 from robot_candidate_store import approve_candidate, load_candidate
 import robot_l_shape
 from robot_state_machine import (
-    TRIANGLE_PATTERNS, is_supported_pattern, triangle_pattern_directions,
+    TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS, is_supported_pattern, triangle_pattern_directions,
 )
 from terminal.application.ikigai_box_first_grid import _box_reject
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
@@ -649,6 +649,12 @@ def scanner_candidate_admission_error(candidate: Mapping[str, Any]) -> str | Non
     # admit a *new* standalone double-extremum trade from that source.
     if str(snapshot.get("pattern", "")).strip() in robot_l_shape.DOUBLE_PATTERNS:
         return "Double Top/Bottom is auxiliary-only, not a Robot entry strategy"
+    if snapshot.get("pattern") in HEAD_SHOULDERS_PATTERNS:
+        from pattern_robot_integration import is_robot_executable_signal
+        if (snapshot.get("symbol") != candidate.get("symbol")
+                or not is_robot_executable_signal(snapshot, timeframe=str(candidate.get("timeframe", "")))):
+            return "Scanner H&S requires proven M5 Robot targeting handoff"
+        return None
     if snapshot.get("pattern") in TRIANGLE_PATTERNS:
         if str(candidate.get("timeframe", "")).strip() != "5":
             return "Scanner candidate pattern is not supported by Robot"
@@ -763,6 +769,9 @@ def admit_robot_candidate(
         raise RobotAdmissionRejected("Robot candidate immutable snapshot changed")
     is_l_shape = robot_l_shape.is_l_shape_snapshot(snapshot)
     is_triangle = snapshot.get("pattern") in TRIANGLE_PATTERNS
+    is_head_shoulders = snapshot.get("pattern") in HEAD_SHOULDERS_PATTERNS
+    if is_head_shoulders and reentry is not None:
+        raise RobotAdmissionRejected("H&S direction and campaign require actual impulse")
     if is_triangle and reentry is not None:
         raise RobotAdmissionRejected("Triangle direction and campaign require actual impulse")
 
@@ -821,6 +830,18 @@ def admit_robot_candidate(
                     )
 
                 triangle_state = None
+                if is_head_shoulders:
+                    from robot_state_machine import initialize_head_shoulders_targeting, RobotStateMachineError
+                    try:
+                        triangle_state = initialize_head_shoulders_targeting({
+                            "status": "APPROVED", "signal_snapshot": snapshot,
+                        })
+                        if now < snapshot["scanner_source_candle_time_ms"] + 300000:
+                            raise RobotAdmissionRejected("H&S source is not closed")
+                    except RobotStateMachineError as error:
+                        raise RobotAdmissionRejected("H&S targeting is unproven") from error
+                    if store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, symbol):
+                        raise RobotAdmissionRejected("H&S symbol already has active candidate")
                 if is_triangle:
                     from robot_state_machine import initialize_triangle_from_m5, triangle_snapshot_live_at, RobotStateMachineError
                     try:

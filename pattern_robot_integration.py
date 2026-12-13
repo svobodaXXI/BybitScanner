@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from robot_candidate_store import create_signal_snapshot
 from robot_failure_diagnostics import record_robot_incident
-from robot_state_machine import TRIANGLE_PATTERNS, is_supported_pattern
+from robot_state_machine import TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS, is_supported_pattern
 
 
 # Optional observer of persisted Robot candidates (Autopilot SHADOW, issue #446).
@@ -104,6 +104,18 @@ def is_robot_executable_signal(
             and normalized_timeframe in L_SHAPE_SOURCE_TIMEFRAMES
             and signal_snapshot.get("robot_handoff_ready") is True
         )
+
+    if pattern in HEAD_SHOULDERS_PATTERNS:
+        from robot_state_machine import initialize_head_shoulders_targeting, RobotStateMachineError
+        if normalized_timeframe != "5":
+            return False
+        try:
+            initialize_head_shoulders_targeting({
+                "status": "APPROVED", "signal_snapshot": signal_snapshot,
+            })
+            return True
+        except (RobotStateMachineError, TypeError, KeyError, ValueError, ArithmeticError):
+            return False
 
     if pattern in TRIANGLE_PATTERNS:
         # M5 Scanner provenance is targeting only; the PAPER owner later

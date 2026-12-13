@@ -1419,6 +1419,21 @@ class RobotBreakoutMonitor:
     def _advance_one(self, record: RobotCandidateRecord) -> bool:
         if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
             return self._advance_owned_triangle_impulse(record)
+        if record.signal_snapshot.get("pattern") in robot_state_machine.HEAD_SHOULDERS_PATTERNS:
+            # Inert targeting never falls back to the candle entry machine.
+            state = record.robot_state
+            if (isinstance(state, Mapping) and state.get("phase") == "WAITING_BREAKOUT"
+                    and state.get("direction") is None and state.get("execution") in (None, {})):
+                runtime = self._store().get_robot_runtime_state(self._account_id)
+                if runtime is not None and runtime.mode == "ROBOT_STOPPED":
+                    self._invalidate_pre_entry_candidate(record, reason="ROBOT_STOPPED before H&S impulse")
+                    return True
+                return False
+            if state is None:
+                self._invalidate_unsupported_pattern(
+                    record, robot_state_machine.RobotStateMachineError("H&S targeting state unavailable"))
+                return True
+            return False
         if record.signal_snapshot.get("pattern") in robot_state_machine.TRIANGLE_PATTERNS:
             if (record.robot_state or {}).get("phase") == "TRIANGLE_IMPULSE_ENTRY":
                 return self._advance_owned_triangle_impulse(record)
