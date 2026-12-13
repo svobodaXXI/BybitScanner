@@ -586,6 +586,60 @@ def _open_robot_position_with_confirmed_protection(
     )
 
 
+@pytest.mark.parametrize("open_position,valid_marks", [
+    (False, True), (True, True), (True, False),
+])
+def test_daily_marks_off_owner_uses_committed_position_reader(
+        tmp_path, open_position, valid_marks):
+    from concurrent.futures import ThreadPoolExecutor
+    from terminal.application.paper_daily_equity import MarkPrice
+
+    provider = MutableBookProvider("BTCUSDT", _entry_book())
+    runtime = _runtime_with_provider(tmp_path / "paper.sqlite3", provider)
+    try:
+        if open_position:
+            _open_robot_position_with_confirmed_protection(
+                runtime, symbol="BTCUSDT", entry_price=Decimal("64250.5"),
+                stop_price=Decimal("64000"), take_price=Decimal("64600"),
+                trade_id="trade-daily-marks", candidate_id="candidate-daily-marks",
+            )
+        marks = {"BTCUSDT": MarkPrice(Decimal("64250"), 1000)} if valid_marks else {}
+        with patch.object(
+            runtime, "_dispatch_robot_command",
+            side_effect=AssertionError("mark acquisition must not queue an owner read"),
+        ) as dispatch, patch.object(
+            provider, "get_mark_prices", return_value=marks, create=True,
+        ) as fetch, ThreadPoolExecutor(max_workers=1) as worker:
+            result = worker.submit(runtime._prepare_autopilot_daily_marks).result(timeout=5)
+        dispatch.assert_not_called()
+        if not open_position:
+            assert result == ({}, 5000)
+            fetch.assert_not_called()
+        else:
+            assert result == ((marks, 5000) if valid_marks else ({}, 0))
+            fetch.assert_called_once_with(("BTCUSDT",))
+    finally:
+        runtime.close()
+
+
+def test_daily_marks_off_owner_reader_failure_does_not_fall_back_to_owner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from terminal.persistence.sqlite_store import SQLiteStore
+
+    runtime = _runtime(tmp_path / "paper.sqlite3")
+    try:
+        with patch.object(
+            SQLiteStore, "open_reader", side_effect=sqlite3.OperationalError("busy"),
+        ), patch.object(
+            runtime, "_dispatch_robot_command",
+            side_effect=AssertionError("no fallback to owner"),
+        ) as dispatch, ThreadPoolExecutor(max_workers=1) as worker:
+            assert worker.submit(runtime._prepare_autopilot_daily_marks).result(timeout=5) == ({}, 0)
+        dispatch.assert_not_called()
+    finally:
+        runtime.close()
+
+
 def test_continuity_recovery_from_ready_self_recovers_to_ready():
     """A transient protection-continuity fence raised from READY may reopen
     admission only after the emergency close and the global evidence-based
