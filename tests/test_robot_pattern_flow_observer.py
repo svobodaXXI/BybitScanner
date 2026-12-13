@@ -625,8 +625,11 @@ class ObserverTests(unittest.TestCase):
                 if not enabled:
                     self.assertIsNone(server._paper_flow_observer(
                         hub, path, enabled=False, wedge_capture=False, box_capture=False))
-                observer = server._paper_flow_observer(
-                    hub, path, enabled=enabled, wedge_capture=True, box_capture=False)
+                with patch.dict(os.environ, {"BYBITSCANNER_NATIVE_REFUSAL_CAPTURE_PAPER": "1"}):
+                    observer = server._paper_flow_observer(
+                        hub, path, enabled=enabled, wedge_capture=True, box_capture=False)
+                self.assertEqual(observer._native_refusal_path,
+                                 path.with_suffix(".native-refusal.json") if enabled else None)
                 try:
                     self.assertIs(observer._capture_only, not enabled)
                     if enabled:
@@ -638,6 +641,20 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(calls, [])
                 finally:
                     observer.close()
+
+    def test_native_refusal_capture_preserves_explicit_off(self):
+        import terminal.runtime.paper_http_server as server
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                server, "create_bybit_rest_session", return_value=_REST({}, {}, {})), patch.dict(
+                os.environ, {"BYBITSCANNER_NATIVE_REFUSAL_CAPTURE_PAPER": "0"}):
+            observer = server._paper_flow_observer(
+                SimpleNamespace(), Path(directory) / "paper.sqlite3", enabled=True,
+                wedge_capture=False, box_capture=True)
+            try:
+                self.assertIsNone(observer._native_refusal_path)
+                self.assertIsNotNone(observer._box_capture_path)
+            finally:
+                observer.close()
 
     def test_native_pool_preserves_open_management_without_protected_context(self):
         opened, entry = _candidate(phase="OPEN"), _candidate()
@@ -1284,8 +1301,16 @@ class ObserverTests(unittest.TestCase):
         self._selected_native_pool_ready_peer(
             competing_flat=False, both_ready=True, clock_during_detach=True)
 
+    def test_native_refusal_writer_failure_does_not_change_ready_peer(self):
+        self._selected_native_pool_ready_peer(competing_flat=True, witness_io_failure=True)
+
+    def test_native_refusal_omits_raw_book_without_losing_decision(self):
+        with patch("terminal.market_data.pattern_flow_observer.NATIVE_REFUSAL_MAX_BOOK_FRAMES", 0):
+            self._selected_native_pool_ready_peer(competing_flat=True, expect_raw_omitted=True)
+
     def _selected_native_pool_ready_peer(self, *, competing_flat, both_ready=False,
-                                         clock_during_detach=False):
+                                         clock_during_detach=False, witness_io_failure=False,
+                                         expect_raw_omitted=False):
         from copy import deepcopy
         from dataclasses import replace
         from terminal.market_data.passive_box_replay import (
@@ -1353,17 +1378,31 @@ class ObserverTests(unittest.TestCase):
             list_contexts=lambda: ())
         records = [later, first]  # colder source has first policy priority
         rest = _REST(recent2 if both_ready else recent1, None, None)
+        capture_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(capture_dir.cleanup)
+        witness = Path(capture_dir.name) / "native-refusal.json"
+        legacy = Path(capture_dir.name) / "box.json"
+        legacy_slots = [legacy] + [legacy.with_name(f"box.{i:02d}.json") for i in range(1, 16)]
+        for slot in legacy_slots:
+            slot.write_bytes(b"existing private evidence")
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: clock[0],
-            get_candidates=lambda: tuple(records), box_capture_path=Path("unused-box.json"))
+            get_candidates=lambda: tuple(records), box_capture_path=legacy,
+            native_refusal_capture_path=witness if competing_flat else None)
         observer.bind_box_entry_callback(lambda host, epoch: callbacks.append((host.candidate_id, epoch)))
         observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
         def hosts(_db, _now, *, candidate_id=None):
             return tuple((record, 2) for record in records if record.candidate_id == candidate_id)
         archive_turns = []
+        def legacy_archive(*args):
+            archive_turns.append((len(rest.requests), len(callbacks)))
+            self.assertFalse(witness.exists(), "witness publication must follow the trade pass")
+        from contextlib import nullcontext
+        failure = (patch("terminal.market_data.pattern_flow_observer.os.replace",
+                         side_effect=OSError("diagnostic disk failure"))
+                   if witness_io_failure else nullcontext())
         try:
             with patch("terminal.market_data.pattern_flow_observer.read_box_capture_hosts", side_effect=hosts), patch.object(
-                    observer, "_save_box_capture", side_effect=lambda *args: archive_turns.append(
-                        (len(rest.requests), len(callbacks)))):
+                    observer, "_save_box_capture", side_effect=legacy_archive), failure:
                 if both_ready:
                     # Warming or a deferred native turn must not count as a
                     # REST attempt (for example when OPEN management wins).
@@ -1415,6 +1454,32 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(recent_box_window(later, source2, cursor, decision_ms=now), window2)
                     self.assertFalse(native_fixed_window_actionable(
                         later, source2, window=window2, decision_ms=now))
+                    self.assertFalse(observer._native_refusal_due(now))
+                    self.assertTrue(observer._native_refusal_due(now + 60_000))
+                    self.assertIsNone(observer._native_refusal_pending)
+                    self.assertEqual(archive_turns, [(1, 1)])
+                    if witness_io_failure:
+                        self.assertFalse(witness.exists())
+                        self.assertEqual(set(Path(capture_dir.name).iterdir()), set(legacy_slots))
+                    else:
+                        receipt = json.loads(witness.read_text())
+                        self.assertEqual(receipt["candidate_id"], later.candidate_id)
+                        self.assertEqual(receipt["state_revision"], later.state_revision)
+                        self.assertEqual(receipt["snapshot_sha256"], later.snapshot_sha256)
+                        self.assertEqual(receipt["decision_ms"], now)
+                        self.assertEqual((receipt["start_ms"], receipt["end_ms"]), window2)
+                        self.assertEqual(receipt["reason"], "fixed_trigger_absent")
+                        self.assertTrue(any("mask_" in label for label in receipt["diagnostic_labels"]))
+                        self.assertEqual(receipt["authority"], "OBSERVATION_ONLY")
+                        self.assertFalse(receipt["source_complete"])
+                        self.assertFalse(receipt["trading_authorized"])
+                        expected_prints = [p.trade_id for p in source2["tape"]["prints"]
+                                           if window2[0] <= p.timestamp_ms < window2[1]]
+                        self.assertEqual([p["trade_id"] for p in receipt["prints"]], expected_prints)
+                        if expect_raw_omitted:
+                            self.assertIsNone(receipt["raw_book_frames"])
+                    for slot in legacy_slots:
+                        self.assertEqual(slot.read_bytes(), b"existing private evidence")
                     self.assertEqual(rest.requests[0][1]["symbol"], "BTCUSDT")
                 else:
                     snapshots["ETHUSDT"] = source2
@@ -2773,8 +2838,12 @@ class ObserverTests(unittest.TestCase):
                 pins.append((context, expires_at_ms)) or True,
             release_box_flow_handoff=lambda context: pins.clear(),
         )
+        capture_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(capture_dir.cleanup)
+        witness = Path(capture_dir.name) / "native-refusal.json"
         observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
-                                       get_candidates=lambda: (record,))
+                                       get_candidates=lambda: (record,),
+                                       native_refusal_capture_path=witness if native_pool else None)
         try:
             with patch("terminal.market_data.pattern_flow_observer.read_triangle_flow_hosts",
                        return_value=((record, 2),)) as hosts:
@@ -2802,6 +2871,7 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(observer._native_stage_counts.get("boundary_trigger_absent"), 1)
                         self.assertEqual(rest.requests, [])
                         self.assertEqual(notifications, [])
+                        self.assertFalse(witness.exists())
                         snapshots[0] = detached
                         selected = observer._sync_flow_probe((record,))
                         self.assertIsNotNone(selected)
@@ -2811,6 +2881,16 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(boundary.call_args.kwargs["directions"],
                                          observer._boundary_scope(record, now))
                         self.assertTrue(observer.recent_once())
+                    observer._flush_native_refusal()
+                    receipt = json.loads(witness.read_text())
+                    self.assertEqual(receipt["candidate_id"], record.candidate_id)
+                    self.assertEqual(receipt["pattern"], record.signal_snapshot["pattern"])
+                    self.assertEqual(receipt["decision_ms"], now)
+                    self.assertEqual(receipt["reason"], "boundary_trigger_absent")
+                    self.assertIn("boundary_trigger_acceleration_absent", receipt["diagnostic_labels"])
+                    self.assertEqual(receipt["directions"], list(observer._boundary_scope(record, now)))
+                    self.assertTrue(all(p["price"] == "101" for p in receipt["prints"]))
+                    self.assertTrue(receipt["prints"])
                     self.assertEqual(observer._native_stage_counts.get("fixed_trigger_absent", 0), 0)
                     self.assertEqual(observer._native_stage_counts.get("pool_exception", 0), 0)
                 else:

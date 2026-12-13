@@ -63,6 +63,10 @@ NATIVE_PROBE_TURN_MS = RECENT_BOX_WINDOW_MS + 2 * 8_000
 NATIVE_EVENT_MIN_IDLE_S = 1.0
 BOX_ARCHIVE_SLOTS = 16
 BOX_SAMPLE_MAX_BYTES = 8 * 1024 * 1024
+NATIVE_REFUSAL_INTERVAL_MS = 60_000
+NATIVE_REFUSAL_MAX_BYTES = 1024 * 1024
+NATIVE_REFUSAL_MAX_BOOK_FRAMES = 256
+NATIVE_REFUSAL_MAX_BOOK_LEVELS = 8192
 PATTERN_FLOW_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_PATTERN_FLOW_PAPER_AUTO"
 IMPULSE_EARLY_PAPER_OPT_IN = "BYBITSCANNER_ROBOT_IMPULSE_EARLY_PAPER_AUTO"
 BOX_LIQUIDATION_PAPER_OPT_IN = "BYBITSCANNER_BOX_LIQUIDATION_CAPTURE_PAPER"
@@ -383,6 +387,7 @@ class PatternFlowObserver:
         get_candidates: Callable[[], tuple] | None = None,
         wedge_capture_path: Path | None = None,
         box_capture_path: Path | None = None,
+        native_refusal_capture_path: Path | None = None,
         capture_only: bool = False,
     ) -> None:
         self._hub = hub
@@ -427,6 +432,10 @@ class PatternFlowObserver:
         self._native_activity_candidates: tuple[str, ...] = ()
         self._native_stage_counts: dict[str, int] = {}
         self._native_stage_log_ms: int | None = None
+        self._native_refusal_path = None if capture_only else native_refusal_capture_path
+        self._native_refusal_last_ms: int | None = None
+        self._native_refusal_pending: tuple | None = None
+        self._native_refusal_build = os.environ.get("BYBITSCANNER_BUILD_SHA", "UNKNOWN")
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
         self._box_capture_path = box_capture_path
@@ -769,6 +778,108 @@ class PatternFlowObserver:
         self._native_stage_counts.clear()
         self._native_stage_log_ms = now
 
+    def _native_refusal_due(self, decision: int) -> bool:
+        return (self._native_refusal_path is not None
+                and self._native_refusal_pending is None
+                and (self._native_refusal_last_ms is None
+                     or decision - self._native_refusal_last_ms >= NATIVE_REFUSAL_INTERVAL_MS))
+
+    def _remember_native_refusal(self, host, epoch, detached, cursor, *,
+                                 decision, window, reason, labels, directions) -> None:
+        """One detached observation, never admission evidence or a second probe."""
+        # Rate-limit attempts as well as successes; no retry on failed IO.
+        self._native_refusal_last_ms = decision
+        try:
+            start, end = window
+            tape = detached["tape"]
+            status, states = cursor.window(start=start, end=end, decision=decision)
+            book = states[-1] if states else None
+            frames = detached["book_frames"]
+            raw_anchor_retained = bool(
+                frames and frames[0] is cursor.anchor and frames[-1] is cursor.last)
+            meta = {
+                "schema": "PAPER_NATIVE_REFUSAL_WITNESS_V1",
+                "authority": "OBSERVATION_ONLY",
+                "source_complete": False, "trading_authorized": False,
+                "build_sha": self._native_refusal_build,
+                "candidate_id": host.candidate_id, "state_revision": host.state_revision,
+                "candidate_updated_at_ms": host.updated_at_ms,
+                "snapshot_sha256": host.snapshot_sha256,
+                "symbol": host.symbol.value, "pattern": host.signal_snapshot.get("pattern"),
+                "ready_epoch": epoch, "decision_ms": decision,
+                "start_ms": start, "end_ms": end,
+                "directions": tuple(directions), "reason": reason,
+                "diagnostic_labels": tuple(labels),
+                "diagnostic_labels_may_be_truncated": len(labels) >= 32,
+                "trade_generation": tape["generation"], "book_epoch": detached["book_epoch"],
+                "gap_or_truncation": tape.get("gap_or_truncation"),
+                "invalid_frames": tape.get("invalid_frames"),
+                "subscription_acks": detached["subscription_acks"],
+                "cursor_window_status": status,
+                "cursor_last_book": None if book is None else {
+                    "event_ms": book.event_ms, "available_at_ms": book.available_at_ms,
+                    "best_bid": str(book.bids[0][0]), "best_ask": str(book.asks[0][0]),
+                },
+                "raw_book_anchor_retained": raw_anchor_retained,
+                "raw_book_frame_count": len(frames),
+            }
+            # Keep the already detached references, not the live context or cursor.
+            # Serialization and IO happen after the ordinary trading pass.
+            self._native_refusal_pending = (meta, detached, host.signal_snapshot,
+                                            host.robot_state)
+        except Exception:
+            pass  # Observation cannot influence the scheduling result.
+
+    def _flush_native_refusal(self) -> None:
+        pending, self._native_refusal_pending = self._native_refusal_pending, None
+        if pending is None or self._stop.is_set():
+            return
+        path = self._native_refusal_path
+        temporary = None
+        try:
+            if path is None or path.is_symlink() or (path.exists() and not path.is_file()):
+                return
+            meta, detached, signal, robot = pending
+            prints = tuple(p for p in detached["tape"]["prints"]
+                           if meta["start_ms"] <= p.timestamp_ms < meta["end_ms"])
+            meta["window_print_count"] = len(prints)
+            frames = detached["book_frames"]
+            # The cursor may have retained an older baseline than the raw ring.
+            # Never synthesize one, silently crop it, or claim replay completeness.
+            retain_book = (meta["raw_book_anchor_retained"]
+                           and len(frames) <= NATIVE_REFUSAL_MAX_BOOK_FRAMES
+                           and sum(len(f["data"]["b"]) + len(f["data"]["a"])
+                                   for _, f in frames) <= NATIVE_REFUSAL_MAX_BOOK_LEVELS)
+            payload = {**meta, "raw_book_frames": frames if retain_book else None,
+                       "prints": [asdict(p) for p in prints],
+                       "signal_snapshot": signal, "robot_state": robot,
+                       "raw_book_status": "RETAINED_UNATTESTED" if retain_book else "OMITTED"}
+            raw = json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8")
+            if len(raw) > NATIVE_REFUSAL_MAX_BYTES:
+                payload["raw_book_frames"] = None
+                payload["raw_book_status"] = "OMITTED_BYTE_CAP"
+                raw = json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8")
+            if len(raw) > NATIVE_REFUSAL_MAX_BYTES:
+                raw = json.dumps({**meta, "raw_book_status": "OMITTED_BYTE_CAP",
+                                  "prints": None, "payload_status": "METADATA_ONLY"},
+                                 default=str, separators=(",", ":")).encode("utf-8")
+            if len(raw) > NATIVE_REFUSAL_MAX_BYTES:
+                return
+            # One private latest-witness file. All legacy immutable slots stay intact.
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                output.write(raw)
+            if not self._stop.is_set():
+                os.replace(temporary, path)
+        except Exception:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def _sync_native_pool(self, candidates: tuple, now: int, *, pinned_context=None) -> tuple | None:
         """Warm selected sources independently; use one existing REST/owner pass.
 
@@ -1014,26 +1125,43 @@ class PatternFlowObserver:
                     self._native_stage("window_unproven")
                     continue
                 self._native_stage("window_ready")
+                labels = [] if self._native_refusal_due(decision) else None
+
+                def observe_stage(stage):
+                    self._native_stage(stage)
+                    if len(labels) < 32:
+                        labels.append(stage)
+
+                on_stage = self._native_stage if labels is None else observe_stage
+                reason = None
+                directions = ()
                 if pattern in _HEAD_SHOULDERS_PATTERNS:
                     scope = head_shoulders_recent_scope(host, decision_ms=decision)
+                    if scope is not None:
+                        directions = (scope[1],)
                     if scope is None or not native_boundary_window_actionable(
-                            host, detached, cursor, directions=(scope[1],),
+                            host, detached, cursor, directions=directions,
                             window=window, decision_ms=decision, bounds_at_ms=scope[2],
-                            on_failure=self._native_stage, on_acceleration=self._native_stage):
-                        self._native_stage("boundary_trigger_absent")
-                        continue
+                            on_failure=on_stage, on_acceleration=on_stage):
+                        reason = "boundary_trigger_absent"
                 elif pattern in TRIANGLE_PATTERNS or pattern in ("Falling Wedge", "Rising Wedge"):
+                    directions = self._boundary_scope(host, decision)
                     if not native_boundary_window_actionable(
-                            host, detached, cursor, directions=self._boundary_scope(host, decision),
+                            host, detached, cursor, directions=directions,
                             window=window, decision_ms=decision,
                             bounds_at_ms=lambda stamp: self._boundary_bounds(host, stamp),
-                            on_failure=self._native_stage, on_acceleration=self._native_stage):
-                        self._native_stage("boundary_trigger_absent")
-                        continue
+                            on_failure=on_stage, on_acceleration=on_stage):
+                        reason = "boundary_trigger_absent"
                 elif not native_fixed_window_actionable(
                         host, detached, window=window, decision_ms=decision,
-                        on_acceleration=self._native_stage):
-                    self._native_stage("fixed_trigger_absent")
+                        on_acceleration=on_stage):
+                    reason = "fixed_trigger_absent"
+                if reason is not None:
+                    self._native_stage(reason)
+                    if labels is not None:
+                        self._remember_native_refusal(
+                            host, lease[1], detached, cursor, decision=decision,
+                            window=window, reason=reason, labels=labels, directions=directions)
                     continue
                 self._native_stage("actionable")
                 ready.append((lease, checkpoint, box))
@@ -3031,6 +3159,7 @@ class PatternFlowObserver:
                     self._save_box_capture(host, epoch, context)
                 elif host.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge"):
                     self._save_wedge_capture(host, context)
+            self._flush_native_refusal()
 
 
     def _certify_closed_window(self, candidates, closed, selected_box) -> int:
