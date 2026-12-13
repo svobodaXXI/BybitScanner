@@ -1592,6 +1592,13 @@ class ObserverTests(unittest.TestCase):
         # fits the existing reservation; no risk-budget or sizing override.
         self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True)
 
+    def test_ascending_scanner_produced_m5_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, ascending=True, scanner_produced=True)
+
+    def test_descending_scanner_produced_m5_entry_fill_protection_and_take(self):
+        self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True,
+                                    scanner_produced=True)
+
     def test_descending_native_m5_refuses_normalized_loss_above_reservation(self):
         # Preserve the original 0.001-step fixture and its exact refusal.
         self._native_boundary_entry(wedge=False, descending=True)
@@ -1630,7 +1637,7 @@ class ObserverTests(unittest.TestCase):
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
-                               descending_safe_lot=False):
+                               descending_safe_lot=False, scanner_produced=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -1714,6 +1721,43 @@ class ObserverTests(unittest.TestCase):
             "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
                 geometry_index=100, source_candle_time_ms=source_ms, timeframe="1"),
         }
+        expected_terms = (Decimal("101"), Decimal("91" if descending else "111"))
+        if scanner_produced:
+            # Use the same causal candle shape already tested by the geometry
+            # suite. Translate the INPUT candles to the existing L2 fixture's
+            # flat level; never modify the resulting geometry or handoff.
+            from analyzer import core
+            from tests.test_geometry_ascending_triangle import _candles
+            self.assertTrue(compression)
+            frame = _candles().iloc[:206].copy()
+            for column in ("open", "high", "low", "close"):
+                frame[column] = (frame[column] - 9.1).round(8)
+            if descending:
+                old_high, old_low = frame.high.copy(), frame.low.copy()
+                frame["open"] = 202 - frame.open
+                frame["close"] = 202 - frame.close
+                frame["high"] = 202 - old_low
+                frame["low"] = 202 - old_high
+            frame["time"] = [source_ms - (len(frame)-1-i)*300_000
+                             for i in range(len(frame))]
+            frame["volume"] = float("nan")
+            with patch.object(core, "MODE", "hunter"), patch.object(core, "MIN_SCORE", 60):
+                result = core._ascending_result(symbol.value, "5", frame, direction=direction)
+            self.assertIsNotNone(result, "Scanner detector/confirmation refused closed M5 fixture")
+            self.assertEqual(result["pattern"], pattern)
+            self.assertTrue(result["signal"]["approved"], result["signal"])
+            self.assertEqual(result["confirmation"]["direction"], "WAIT")
+            self.assertTrue(result["robot_handoff_ready"])
+            self.assertEqual(result["scanner_source_candle_time_ms"], source_ms)
+            snapshot = {key: value for key, value in result.items()
+                        if key != "_frozen_geometry_candles"}
+            snapshot["symbol"] = symbol.value
+            sequence = snapshot["geometry"]["pair_metrics"]["anchor_sequence"]
+            first, second = sequence["first_wave_anchors"]
+            height = abs(Decimal(str(first["price"])) - Decimal(str(second["price"])))
+            level = Decimal(str(sequence["support" if descending else "resistance"]))
+            self.assertEqual(level, Decimal("101"))
+            expected_terms = (level, level - height if descending else level + height)
         state, _ = (initialize_state({"status": "APPROVED", "timeframe": "1",
                                       "signal_snapshot": snapshot}) if wedge else
                     initialize_triangle_from_m5({"status": "APPROVED", "signal_snapshot": snapshot}))
@@ -1807,7 +1851,8 @@ class ObserverTests(unittest.TestCase):
                 db, book_provider=provider, instrument_snapshot=instrument,
                 instrument_provider=lambda _: instrument,
                 robot_closed_candle_provider=lambda _: None,
-                robot_latest_geometry_index_provider=lambda *_: 105,
+                robot_latest_geometry_index_provider=lambda *_: (
+                    snapshot["geometry"]["current_index"] + 5 if scanner_produced else 105),
             ))
             observer = None
             try:
@@ -2021,9 +2066,17 @@ class ObserverTests(unittest.TestCase):
                 else:
                     self.assertEqual(len(observer.get_triangle_recent(record)), 1)
                     self.assertTrue(observer.pin_triangle_recent_for_entry(record))
-                    self.assertEqual(triangle_flow_bounds(record, window[0]),
-                                     (Decimal("101"), Decimal("103")) if descending else
-                                     (Decimal("99"), Decimal("101")))
+                    flow_bounds = triangle_flow_bounds(record, window[0])
+                    if scanner_produced:
+                        self.assertIsNotNone(flow_bounds)
+                        lower, upper = flow_bounds
+                        self.assertEqual(lower if descending else upper, expected_terms[0])
+                        self.assertLess(lower, Decimal("102" if descending else "100"))
+                        self.assertGreater(upper, Decimal("102" if descending else "100"))
+                    else:
+                        self.assertEqual(flow_bounds,
+                                         (Decimal("101"), Decimal("103")) if descending else
+                                         (Decimal("99"), Decimal("101")))
                     pin = observer.pin_triangle_recent_for_entry
                     source_current = observer.triangle_impulse_source_current
                     intent_key = "triangle_impulse_intent"
@@ -2043,7 +2096,7 @@ class ObserverTests(unittest.TestCase):
                             triangle_latest_opposite_extreme,
                         )
                         self.assertEqual(triangle_frozen_reference_target(record.signal_snapshot, direction),
-                                         (Decimal("101"), Decimal("91" if descending else "111")))
+                                         expected_terms)
                         with self.assertRaises(RobotProtectionError):
                             triangle_latest_opposite_extreme(record.signal_snapshot, "LONG" if descending else "SHORT")
                         invalid = deepcopy(record.signal_snapshot)
@@ -2206,7 +2259,9 @@ class ObserverTests(unittest.TestCase):
                     self.assertGreater(protection.take_profit, trade.average_entry)
                 if compression:
                     frozen_intent = committed.robot_state["execution"][intent_key]
-                    self.assertEqual(Decimal(frozen_intent["take_price"]), Decimal("92" if descending else "110"))
+                    reference, geometric_target = expected_terms
+                    self.assertEqual(Decimal(frozen_intent["take_price"]),
+                                     reference + (geometric_target-reference)*Decimal("0.90"))
                     self.assertEqual(trade.take_price, Decimal(frozen_intent["take_price"]))
                 if mirror:
                     self.assertEqual(trade.stop_price, Decimal("100.6") - instrument.tick_size)
