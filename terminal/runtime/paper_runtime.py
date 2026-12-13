@@ -1452,11 +1452,12 @@ class PaperRuntime:
                 f"source={source} candidate_ref={candidate_ref}"
             )
 
-    def _autopilot_open_position_symbols(self) -> tuple[str, ...]:
-        """Owner-only read of the complete PAPER position set."""
+    def _autopilot_open_position_symbols(self, *, reader=None) -> tuple[str, ...]:
+        """Complete PAPER position set for mark-price acquisition, not admission."""
+        store = self.store if reader is None else reader
         return tuple(sorted({
             item.position_key.symbol.value
-            for item in self.store.load_open_position_projections(self._paper_account_id)
+            for item in store.load_open_position_projections(self._paper_account_id)
         }))
 
     def _prepare_autopilot_daily_marks(self):
@@ -1466,9 +1467,24 @@ class PaperRuntime:
         The daily-loss gate receives only a captured, time-bounded price map.
         """
         try:
-            symbols = self._dispatch_robot_command(
-                lambda runtime: runtime._autopilot_open_position_symbols()
-            )
+            if self.store.is_owned_by_current_thread():
+                # Preserve the existing same-thread dispatcher semantics.
+                symbols = self._dispatch_robot_command(
+                    lambda runtime: runtime._autopilot_open_position_symbols()
+                )
+            else:
+                # The symbol list only selects public marks. The canonical
+                # owner transaction re-reads current positions and rejects
+                # missing/stale marks, including positions opened meanwhile.
+                # Never queue this read behind a multi-second admission task.
+                path = self.store.path
+                if not path.is_file():
+                    return ({}, 0)
+                reader = SQLiteStore.open_reader(path, busy_timeout_ms=100)
+                try:
+                    symbols = self._autopilot_open_position_symbols(reader=reader)
+                finally:
+                    reader.close()
             if not symbols:
                 return ({}, 5000)
             provider = getattr(self._book_provider, "get_mark_prices", None)
