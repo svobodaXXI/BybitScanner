@@ -1,5 +1,7 @@
 # 9. CURRENT REVISION RECORD
 
+`4.66` strengthens the existing Result-first anti-drift decision with causal discrimination, economic cost and outcome-effect feedback after the owner directive 2026-12-14 (#766). No new process, mandatory report, metric, safety exception, approval, runtime or trading authority.
+
 `4.65` connects Monolith, end-to-end automation and «Шоу должно продолжаться» to the existing «Кузница прибыли» Result-first policy, ownership and measurable feedback, per owner directive 2026-12-13. No new process, priority, gate, safety, runtime, approval or trading authority.
 
 `4.64` integrates the owner's «Кредо Кузницы прибыли» into the existing Result-first entry as its semantic core, applied through the existing universal self-check. No new procedure, safety, runtime, approval or trading authority.

@@ -192,9 +192,21 @@ introduced; all existing safety, scope and release gates remain binding.
 **Anti-drift test, performed internally before responding:** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
-step and choose again. If consecutive proposed tasks move no edge, do not
-expand the plan: state the actual obstacle or missing owner decision.
-This guard must not suppress required safety investigation.
+step and choose again. For a discretionary diagnosis or improvement, identify
+the causal hypothesis, the observation that could distinguish it from the
+alternatives, and which subsequent decision would change. Skip a repeated
+check when its result is already known or every plausible result leads to the
+same next action. Prefer the shortest safe discriminator or direct remedy
+for an evidenced blocker; weigh expected outcome impact against owner time,
+paid downtime, rework and agent resources, without inventing costs.
+After a change, compare its expected effect at the same product edge on
+comparable evidence. Distinguish an untested hypothesis, lack of opportunity,
+and a disproven mechanism. If the expected effect is not established, do not
+repeat the same class of repair, benchmark or owner probe without new
+decision-changing evidence: revise the hypothesis, choose another authorized
+route, or state the exact obstacle and missing evidence/decision. Local
+optimization is not proof of progress toward the owner outcome. This guard
+must not suppress required safety, integrity or acceptance verification.
 
 **Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
 Every workstream owns its contribution to the whole pipeline, not the perfection
