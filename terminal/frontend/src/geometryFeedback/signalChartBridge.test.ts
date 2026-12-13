@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { initialSourceGeometryRange, projectSignalGeometry, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, restoreSavedSignalCorrection } from "./signalChartBridge";
-import { serializeReviewDrawings } from "./geometryReviewDraft";
+import { initialSourceGeometryRange, projectSignalGeometry, projectReviewSignalGeometry, projectVerifiedSignalOverlay, selectSignalOverlayForAccount, linkedSignalOverlayEligible, restoreSavedSignalCorrection } from "./signalChartBridge";
+import { serializeReviewDrawings, buildEditorGeometryReview, recoverCachedEditorDraft, geometryReviewErrorMessage } from "./geometryReviewDraft";
 
 const candles = [
   { time: "2026-10-19T00:00:00.000Z", open: 9, high: 12, low: 8, close: 11 },
@@ -298,5 +298,51 @@ describe("immutable Box Fibonacci on the current Terminal chart", () => {
     const frozen = projectSignalGeometry(source, candles);
     const overlay = projectVerifiedSignalOverlay(source, candles, frozen.editableDrawings, current);
     expect(selectSignalOverlayForAccount(overlay, false, true)).toBeNull();
+  });
+});
+
+
+describe("directional triangle review-only two-anchor level", () => {
+  const horizontal = [{ ...source[0], type: "horizontal-ray" as const, anchors: [at(0, 12)] }, source[1]];
+  it("uses the last source candle, preserves the immutable level, and saves a tilted correction", () => {
+    const original = JSON.stringify(horizontal);
+    const projected = projectReviewSignalGeometry(horizontal, candles);
+    const upper = projected.editableDrawings[0];
+    expect(upper.type).toBe("ray");
+    expect(upper.anchors).toEqual([{ logical: 0, price: 12 }, { logical: 2, price: 12 }]);
+    const input = {
+      signalId: "source:DRV", snapshotRevision: "revision", barsSha256: "a".repeat(64),
+      frozenCandles: candles, referenceDrawings: projected.referenceDrawings,
+      editableDrawings: projected.editableDrawings,
+    };
+    expect(() => buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED" })).toThrow(/No geometry changes/);
+    expect(buildEditorGeometryReview({ ...input, label: "CONFIRMED" }).corrected_boundaries).toEqual([]);
+    upper.anchors[1].price = 11;
+    const draft = buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED", correctedPattern: "Triangle" });
+    expect(draft.corrected_boundaries[0]).toEqual({ id: "upper", type: "ray", anchors: [at(0, 12), at(2, 11)] });
+    const reopened = restoreSavedSignalCorrection(projected.referenceDrawings, draft.corrected_boundaries, candles);
+    expect(reopened).toEqual(projected.editableDrawings);
+    const overlay = projectVerifiedSignalOverlay(horizontal, candles, reopened, candles, candles);
+    expect(overlay[0].type).toBe("horizontal-ray");
+    expect(overlay[2].type).toBe("ray");
+    expect(JSON.stringify(horizontal)).toBe(original);
+    expect(() => buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED", editableDrawings: [
+      { ...upper, id: "replacement" }, projected.editableDrawings[1],
+    ] })).toThrow(/Original editable line/);
+  });
+  it("leaves other levels and old saved correction topology intact", () => {
+    const legacy = projectReviewSignalGeometry(horizontal, candles, ["upper"]);
+    expect(legacy.editableDrawings[0].type).toBe("horizontal-ray");
+    const mirror = [{ ...horizontal[0], id: "mirror" }];
+    expect(projectReviewSignalGeometry(mirror, candles).editableDrawings[0].type).toBe("horizontal-ray");
+    const last = [{ ...horizontal[0], anchors: [at(2, 12)] }, horizontal[1]];
+    expect(projectReviewSignalGeometry(last, candles).editableDrawings[0].type).toBe("horizontal-ray");
+    const next = [...candles, { ...candles[2], time: "2026-10-19T00:15:00.000Z" }];
+    const normalized = projectReviewSignalGeometry(horizontal, candles);
+    const migrated = recoverCachedEditorDraft(legacy.editableDrawings, normalized.referenceDrawings, next);
+    expect(migrated?.[0].anchors).toEqual([{ logical: 0, price: 12 }, { logical: 2, price: 12 }]);
+    expect(projectVerifiedSignalOverlay(horizontal, next, normalized.editableDrawings, next, candles)).toHaveLength(4);
+    expect(geometryReviewErrorMessage(new Error("Original editable line is missing or changed type")))
+      .toBe("Исходная редактируемая линия удалена или изменён её тип");
   });
 });
