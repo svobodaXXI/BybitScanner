@@ -1,5 +1,7 @@
 # 9. CURRENT REVISION RECORD
 
+`4.65` connects Monolith, end-to-end automation and «Шоу должно продолжаться» to the existing «Кузница прибыли» Result-first policy, ownership and measurable feedback, per owner directive 2026-12-13. No new process, priority, gate, safety, runtime, approval or trading authority.
+
 `4.64` integrates the owner's «Кредо Кузницы прибыли» into the existing Result-first entry as its semantic core, applied through the existing universal self-check. No new procedure, safety, runtime, approval or trading authority.
 
 `4.63` extends the existing strategic-integrity self-check across all agents, tasks, decisions, actions and owner replies; uses existing guards and outcome-based #766 feedback for any applicable principle; makes the optimal minimum an explicit Lean decision criterion and exposes the current priority and protocol version at task entry. No new workflow, approval, safety or trading authority.
