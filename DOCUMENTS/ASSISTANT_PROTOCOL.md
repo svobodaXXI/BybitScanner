@@ -2,11 +2,11 @@
 
 Version:
 
-4.65
+4.66
 
 Date:
 
-2026-12-13
+2026-12-14
 
 Document Type:
 
@@ -393,9 +393,21 @@ introduced; all existing safety, scope and release gates remain binding.
 **Anti-drift test, performed internally before responding:** "Which
 observable edge will the proposed next step advance, or which evidenced
 mandatory blocker will it remove?" If neither has an answer, discard that
-step and choose again. If consecutive proposed tasks move no edge, do not
-expand the plan: state the actual obstacle or missing owner decision.
-This guard must not suppress required safety investigation.
+step and choose again. For a discretionary diagnosis or improvement, identify
+the causal hypothesis, the observation that could distinguish it from the
+alternatives, and which subsequent decision would change. Skip a repeated
+check when its result is already known or every plausible result leads to the
+same next action. Prefer the shortest safe discriminator or direct remedy
+for an evidenced blocker; weigh expected outcome impact against owner time,
+paid downtime, rework and agent resources, without inventing costs.
+After a change, compare its expected effect at the same product edge on
+comparable evidence. Distinguish an untested hypothesis, lack of opportunity,
+and a disproven mechanism. If the expected effect is not established, do not
+repeat the same class of repair, benchmark or owner probe without new
+decision-changing evidence: revise the hypothesis, choose another authorized
+route, or state the exact obstacle and missing evidence/decision. Local
+optimization is not proof of progress toward the owner outcome. This guard
+must not suppress required safety, integrity or acceptance verification.
 
 **Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
 Every workstream owns its contribution to the whole pipeline, not the perfection
@@ -1839,6 +1851,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.66` strengthens the existing Result-first anti-drift decision with causal discrimination, economic cost and outcome-effect feedback after the owner directive 2026-12-14 (#766). No new process, mandatory report, metric, safety exception, approval, runtime or trading authority.
 
 `4.65` connects Monolith, end-to-end automation and «Шоу должно продолжаться» to the existing «Кузница прибыли» Result-first policy, ownership and measurable feedback, per owner directive 2026-12-13. No new process, priority, gate, safety, runtime, approval or trading authority.
 
