@@ -261,6 +261,9 @@ class RobotBreakoutMonitor:
         get_admission_catchup_candles: Callable[
             [str, Mapping[str, object]], tuple[Mapping[str, object], ...]
         ] | None = None,
+        get_head_shoulders_candles: Callable[
+            [str, Mapping[str, object]], tuple[Mapping[str, object], ...] | None
+        ] | None = None,
         get_market_book: Callable[[str], NormalizedOrderBook | None] | None = None,
         market_preflight: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
         submit_market: Callable[[MarketCommandRequest, CommandIdentityCandidate], object] | None = None,
@@ -325,6 +328,9 @@ class RobotBreakoutMonitor:
         ):
             get_admission_catchup_candles = load_scanner_catchup_closed_candles
         self._get_admission_catchup_candles = get_admission_catchup_candles
+        # Bound only to the background monitor; owner one-shot monitors
+        # never fetch closed M5 over REST.
+        self._get_head_shoulders_candles = get_head_shoulders_candles
         self._action_executor = action_executor
         self._tick_size_provider = tick_size_provider
         self._clock_ms = clock_ms
@@ -716,6 +722,21 @@ class RobotBreakoutMonitor:
         for record in self._store().load_robot_candidates_by_status(
             self._account_id, ("APPROVED", "OPEN"),
         ):
+            hs_candles = None
+            if (self._head_shoulders_targeting(record)
+                    and self._get_head_shoulders_candles is not None):
+                # Prepare evidence before the native-entry lock. Slow REST
+                # must not block other symbols' impulse callbacks. The exact
+                # durable revision is re-read below after this fetch.
+                try:
+                    runtime = self._store().get_robot_runtime_state(self._account_id)
+                    if runtime is not None and runtime.mode != "ROBOT_STOPPED":
+                        evidence = self._get_head_shoulders_candles(
+                            record.symbol.value, record.signal_snapshot)
+                        if evidence is not None:
+                            hs_candles = tuple(evidence)
+                except Exception:
+                    pass  # unproven continuity is WAIT, not invalidation
             # Keep each complete action serialized with native handoff. A
             # callback may have changed a later record since enumeration.
             with self._tick_lock:
@@ -767,7 +788,9 @@ class RobotBreakoutMonitor:
                                 self._store(), self._account_id, record, now_ms=self._now_ms()) is not None:
                             advanced.append(record.candidate_id)
                             continue  # receipt must bind the new revision
-                    if self._advance_one(record):
+                    if (self._advance_one(record, hs_candles=hs_candles)
+                            if self._head_shoulders_targeting(record)
+                            else self._advance_one(record)):
                         advanced.append(record.candidate_id)
                 except Exception as error:
                     print(
@@ -1416,19 +1439,68 @@ class RobotBreakoutMonitor:
             pass
         return True
 
-    def _advance_one(self, record: RobotCandidateRecord) -> bool:
+    def _head_shoulders_targeting(self, record: RobotCandidateRecord) -> bool:
+        state = record.robot_state
+        return (self._account_id.value == "paper"
+                and record.trading_account_id == self._account_id
+                and record.status == "APPROVED"
+                and record.signal_snapshot.get("pattern") in robot_state_machine.HEAD_SHOULDERS_PATTERNS
+                and isinstance(state, Mapping) and state.get("phase") == "WAITING_BREAKOUT"
+                and state.get("direction") is None and state.get("execution") in (None, {}))
+
+    def _advance_head_shoulders_targeting(self, record, hs_candles) -> bool:
+        """Only terminal evidence may retire inert aiming; never authorize entry."""
+        import pattern_freshness
+        from terminal.application.robot_portfolio import _unreserved_targeting
+
+        store = self._store()
+        runtime = store.get_robot_runtime_state(self._account_id)
+        stopped = runtime is not None and runtime.mode == "ROBOT_STOPPED"
+        if not stopped:
+            if hs_candles is None:
+                return False
+            try:
+                fresh = pattern_freshness.pattern_candidate_fresh(
+                    record.signal_snapshot, hs_candles, now_ms=self._now_ms())
+            except pattern_freshness.PatternFreshnessError:
+                return False
+            if fresh is not False:
+                return False
+        # Serialize the exact revision and existing no-execution / no-protection
+        # proof with Admission and the first impulse reservation. A concurrent
+        # fill, ownership or revision change must preserve the real owner.
+        with store.robot_admission_transaction():
+            current = store.get_robot_candidate(record.candidate_id)
+            if (current != record or not _unreserved_targeting(
+                    store, self._account_id, record, verified_candidate=current)
+                    or store.robot_symbol_quarantine_candidate_ids(
+                        self._account_id, record.symbol)):
+                return False
+            if stopped:
+                runtime = store.get_robot_runtime_state(self._account_id)
+                if runtime is None or runtime.mode != "ROBOT_STOPPED":
+                    return False
+            now = self._now_ms()
+            store.save_robot_candidate_state(
+                record.candidate_id, status="INVALIDATED",
+                robot_state={**record.robot_state, "execution": {
+                    "stopped_without_entry_at_ms": now,
+                    "stopped_without_entry_reason": (
+                        "ROBOT_STOPPED before H&S impulse" if stopped
+                        else "HEAD_SHOULDERS_FORMATION_TERMINAL"),
+                }},
+                expected_revision=record.state_revision, updated_at_ms=now,
+            )
+        return True
+
+    def _advance_one(self, record: RobotCandidateRecord, *, hs_candles=None) -> bool:
         if (record.robot_state or {}).get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY", "HEAD_SHOULDERS_IMPULSE_ENTRY"):
             return self._advance_owned_triangle_impulse(record)
         if record.signal_snapshot.get("pattern") in robot_state_machine.HEAD_SHOULDERS_PATTERNS:
             # Inert targeting never falls back to the candle entry machine.
             state = record.robot_state
-            if (isinstance(state, Mapping) and state.get("phase") == "WAITING_BREAKOUT"
-                    and state.get("direction") is None and state.get("execution") in (None, {})):
-                runtime = self._store().get_robot_runtime_state(self._account_id)
-                if runtime is not None and runtime.mode == "ROBOT_STOPPED":
-                    self._invalidate_pre_entry_candidate(record, reason="ROBOT_STOPPED before H&S impulse")
-                    return True
-                return False
+            if self._head_shoulders_targeting(record):
+                return self._advance_head_shoulders_targeting(record, hs_candles)
             if state is None:
                 self._invalidate_unsupported_pattern(
                     record, robot_state_machine.RobotStateMachineError("H&S targeting state unavailable"))

@@ -3094,10 +3094,17 @@ class ObserverTests(unittest.TestCase):
             with self.subTest(short=short):
                 self._native_boundary_entry(wedge=False, head_shoulders=True, descending=short)
 
+    def test_head_shoulders_native_terminal_retires_only_inert_targeting(self):
+        for short in (False, True):
+            with self.subTest(short=short):
+                self._native_boundary_entry(wedge=False, head_shoulders=True,
+                                            descending=short, hs_retire=True)
+
     def _native_boundary_entry(self, *, wedge, l_shape=False, defer_wedge=False,
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
-                               descending_safe_lot=False, scanner_produced=False, head_shoulders=False):
+                               descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
+                               hs_retire=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -3410,6 +3417,51 @@ class ObserverTests(unittest.TestCase):
                     return facts["occupied_ro"]
                 self.assertEqual(runtime.call(occupied), 1 if wedge or l_shape or mirror else 0)
                 self.assertEqual(record.robot_state["direction"], "LONG" if wedge or l_shape or mirror else None)
+                if hs_retire:
+                    from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+                    from geometry.head_shoulders import head_shoulders_neckline_price
+                    clock[0] = snapshot["scanner_source_candle_time_ms"] + 600000
+                    neck = head_shoulders_neckline_price(snapshot, clock[0])
+                    def closed(price):
+                        return ({"closed": True, "timeframe": "5",
+                                 "time_ms": clock[0]-300000,
+                                 "high": price+0.1, "low": price-0.1, "close": price},)
+                    live = closed(neck + (1 if descending else -1))
+                    terminal = closed(neck + (-1 if descending else 1))
+                    def verify(owner):
+                        evidence = [None]
+                        def forbidden(*args):
+                            raise AssertionError("inert targeting must not execute or use M1")
+                        monitor = RobotBreakoutMonitor(
+                            lambda: owner.store, account, get_closed_candle=forbidden,
+                            get_head_shoulders_candles=lambda *_: evidence[0],
+                            action_executor=SimpleNamespace(),
+                            tick_size_provider=forbidden, clock_ms=lambda: clock[0],
+                        )
+                        for item in (None, (), live):
+                            evidence[0] = item
+                            self.assertEqual(monitor.tick(), ())
+                            self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
+                        # Changed revision and unproven lineage both preserve
+                        # the current candidate, even with terminal candles.
+                        self.assertFalse(monitor._advance_one(
+                            replace(record, state_revision=record.state_revision+1),
+                            hs_candles=terminal))
+                        evidence[0] = terminal
+                        with patch.object(owner.store, "prove_approved_candidate_never_traded",
+                                          return_value=False):
+                            self.assertEqual(monitor.tick(), ())
+                        self.assertEqual(owner.store.get_robot_candidate(record.candidate_id), record)
+                        self.assertEqual(monitor.tick(), (record.candidate_id,))
+                        retired = owner.store.get_robot_candidate(record.candidate_id)
+                        self.assertEqual(retired.status, "INVALIDATED")
+                        self.assertEqual(retired.robot_state["execution"]["stopped_without_entry_reason"],
+                                         "HEAD_SHOULDERS_FORMATION_TERMINAL")
+                        self.assertEqual(owner.store.load_active_robot_candidates_for_symbol(account, symbol), ())
+                        self.assertIsNone(owner.store.get_robot_reentry_attempt_index(account, record.candidate_id))
+                        self.assertEqual(monitor.tick(), ())
+                    runtime.call(verify)
+                    return
                 if not defer_wedge:
                     clock[0] = now
                     current_book[0] = book("101.5", "102")

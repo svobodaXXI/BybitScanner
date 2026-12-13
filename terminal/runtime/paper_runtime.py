@@ -1216,6 +1216,12 @@ class PaperRuntime:
             self._paper_account_id,
             get_closed_candle=self._robot_closed_candle_provider,
             get_admission_catchup_candles=self._robot_admission_catchup_candles,
+            get_head_shoulders_candles=(
+                lambda symbol, snapshot: (
+                    None if self.store.is_owned_by_current_thread()
+                    else self.robot_catchup_evidence.fetch(symbol, snapshot))
+                if self.robot_catchup_evidence is not None else None
+            ),
             action_executor=RobotPaperActionExecutor(self),
             tick_size_provider=lambda symbol: self._instrument_provider(symbol).tick_size,
             clock_ms=lambda: int(time.time() * 1000),
