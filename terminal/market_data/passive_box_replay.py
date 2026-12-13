@@ -1254,6 +1254,21 @@ def head_shoulders_recent_scope(record, *, decision_ms):
         return None
 
 
+def head_shoulders_recent_directions(record, *, decision_ms):
+    scope = head_shoulders_recent_scope(record, decision_ms=decision_ms)
+    return (scope[1],) if scope is not None else ()
+
+
+def recent_head_shoulders_window(record, snapshot, cursor, *, decision_ms, on_failure=None):
+    scope = head_shoulders_recent_scope(record, decision_ms=decision_ms)
+    if scope is None:
+        if on_failure is not None:
+            on_failure("window_scope_unproven")
+        return None
+    return _recent_pattern_window(record, snapshot, cursor, symbol=scope[0],
+                                  decision_ms=decision_ms, on_failure=on_failure)
+
+
 def join_head_shoulders_recent_prints(record, snapshot, cursor, recent_response, *,
                                       window, decision_ms):
     """Read-only exact candidate/neckline join; never an entry or expiry permit."""

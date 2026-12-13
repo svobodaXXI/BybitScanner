@@ -269,6 +269,58 @@ class ObserverTests(unittest.TestCase):
                         {**frozen, key: wrong}, record, result, ready_version=7))
                 self.assertFalse(head_shoulders_impulse_intent_matches_source(
                     frozen, record, result, ready_version=8))
+
+                # Exercise the existing native observer, one exact REST request
+                # and the original source pin; no new subscription worker.
+                snapshots = [snapshot]
+                ctx = _Context(snapshot["tape"])
+                rest = _REST(recent, None, None)
+                pins, notifications = [], []
+                hub = SimpleNamespace(
+                    list_contexts=lambda: (ctx,),
+                    subscribe_flow_only=lambda symbol: ctx,
+                    release_flow_only=lambda symbol: None,
+                    promote_flow_research_book=lambda context, rolling=False: True,
+                    private_passive_wedge_snapshot=lambda context: snapshots[0],
+                    retain_box_flow_for_promotion=lambda context, expires_at_ms:
+                        pins.append((context, expires_at_ms)) or True,
+                    release_box_flow_handoff=lambda context: pins.clear(),
+                )
+                observer = PatternFlowObserver(hub, rest, "unused", clock_ms=lambda: now,
+                                               get_candidates=lambda: (record,))
+                try:
+                    with patch("terminal.market_data.pattern_flow_observer.read_head_shoulders_flow_hosts",
+                               return_value=((record, 7),)):
+                        observer.bind_head_shoulders_flow(
+                            lambda host, epoch: notifications.append((host.candidate_id, epoch)))
+                        observer.once()
+                        self.assertTrue(observer.recent_once())
+                        self.assertEqual(len(rest.requests), 1)
+                        self.assertEqual(notifications, [(record.candidate_id, 7)])
+                        self.assertTrue(observer.pin_head_shoulders_recent_for_entry(record))
+                        self.assertIsNotNone(observer.get_pinned_head_shoulders_recent(record))
+                        self.assertFalse(observer.pin_head_shoulders_recent_for_entry(record))
+                        staged = deepcopy(record)
+                        staged.state_revision += 1
+                        staged.robot_state["direction"] = direction
+                        staged.robot_state["execution"] = {
+                            "entry_mode": intent["version"], "entry_admission_version": 7,
+                            "head_shoulders_impulse_intent": intent}
+                        self.assertTrue(observer.head_shoulders_impulse_event_valid(
+                            staged, book, ready_version=7, now_ms=now))
+                        self.assertFalse(observer.head_shoulders_impulse_event_valid(
+                            staged, book, ready_version=8, now_ms=now))
+                        late = replace(snapshot["tape"]["prints"][-1], trade_id="hs-return",
+                                       timestamp_ms=window[1]+1, received_at_ms=window[1]+1,
+                                       price=Decimal("100") if long else Decimal("102"))
+                        snapshots[0] = {**snapshot, "tape": {**snapshot["tape"],
+                            "prints": snapshot["tape"]["prints"] + (late,)}}
+                        self.assertFalse(observer.head_shoulders_impulse_source_current(
+                            staged, ready_version=7))
+                        observer.release_head_shoulders_entry_pin()
+                        self.assertEqual(pins, [])
+                finally:
+                    observer.close()
                 actual = quote.quoted_price + (Decimal(".10") if long else Decimal("-.10"))
                 plan = robot_protection.build_protection_plan(
                     {"candidate_id": record.candidate_id, "status": "APPROVED",

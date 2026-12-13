@@ -44,6 +44,8 @@ from terminal.market_data.passive_box_replay import (
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
     recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
     recent_mirror_window, join_mirror_recent_prints, mirror_recent_directions,
+    recent_head_shoulders_window, join_head_shoulders_recent_prints,
+    head_shoulders_recent_directions, head_shoulders_recent_scope,
 )
 from terminal.persistence.sqlite_store import SQLiteStore
 
@@ -52,6 +54,7 @@ LOGGER = logging.getLogger(__name__)
 BASE_URL = "https://api.bybit.com"
 _PAPER = TradingAccountId("paper")
 MAX_CANDIDATES_PER_PASS = 1
+_HEAD_SHOULDERS_PATTERNS = ("Head and Shoulders", "Inverse Head and Shoulders")
 # One complete 20s recent window plus two existing 8s observer passes.
 # Rotation is scheduling only, not a shorter market-evidence requirement.
 NATIVE_PROBE_TURN_MS = RECENT_BOX_WINDOW_MS + 2 * 8_000
@@ -248,6 +251,11 @@ def read_l_shape_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: s
 def read_mirror_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
     return _read_boundary_flow_hosts(
         database_path, now_ms, candidate_id=candidate_id, directions=mirror_recent_directions)
+
+
+def read_head_shoulders_flow_hosts(database_path: Path, now_ms: int, *, candidate_id: str) -> tuple:
+    return _read_boundary_flow_hosts(
+        database_path, now_ms, candidate_id=candidate_id, directions=head_shoulders_recent_directions)
 
 
 def _read_boundary_flow_hosts(database_path, now_ms, *, candidate_id, directions):
@@ -450,6 +458,7 @@ class PatternFlowObserver:
         self._wedge_callback = None
         self._l_shape_callback = None
         self._mirror_callback = None
+        self._head_shoulders_callback = None
         self._boundary_selected: tuple | None = None
         self._boundary_recent: tuple | None = None
         self._boundary_entry_pin: tuple | None = None
@@ -508,6 +517,14 @@ class PatternFlowObserver:
             raise TypeError("MIRROR owner callback required")
         self._mirror_callback = callback
 
+    def bind_head_shoulders_flow(self, callback) -> None:
+        """Bind the owner notification on the existing native lease."""
+        if self._started or self._capture_only or self._head_shoulders_callback is not None:
+            raise RuntimeError("H&S flow cannot be bound")
+        if not callable(callback):
+            raise TypeError("H&S owner callback required")
+        self._head_shoulders_callback = callback
+
     def _release_flow_probe(self, symbol: str) -> None:
         """Detach the optional witness, never a protected subscription."""
         self._boundary_selected = None
@@ -534,7 +551,7 @@ class PatternFlowObserver:
         self._boundary_selected = None
         native = not self._capture_only and any(callback is not None for callback in (
             self._box_entry_callback, self._triangle_callback, self._wedge_callback,
-            self._l_shape_callback, self._mirror_callback))
+            self._l_shape_callback, self._mirror_callback, self._head_shoulders_callback))
         now = self._clock()
         if native:
             # Never rotate the passive source during its original protected
@@ -562,6 +579,8 @@ class PatternFlowObserver:
         }
         if not self._capture_only and self._triangle_callback is not None:
             allowed.update(TRIANGLE_PATTERNS)
+        if not self._capture_only and self._head_shoulders_callback is not None:
+            allowed.update(_HEAD_SHOULDERS_PATTERNS)
         # Prefer the exact canonical entry phase over earlier warm-up.
         chosen = None
         priority = None
@@ -597,6 +616,7 @@ class PatternFlowObserver:
                 "IKIGAI_BOX": ("BOX_ENTRY_READY",),
                 **{family: ("WAITING_BREAKOUT", "WAITING_RETEST", "RETEST_DETECTED")
                    for family in TRIANGLE_PATTERNS},
+                **{family: ("WAITING_BREAKOUT",) for family in _HEAD_SHOULDERS_PATTERNS},
             }
             if phase not in warmable[pattern]:
                 continue
@@ -978,6 +998,10 @@ class PatternFlowObserver:
                     window = recent_l_shape_window(
                         host, detached, cursor, decision_ms=decision,
                         on_failure=self._native_stage)
+                elif pattern in _HEAD_SHOULDERS_PATTERNS:
+                    window = recent_head_shoulders_window(
+                        host, detached, cursor, decision_ms=decision,
+                        on_failure=self._native_stage)
                 elif pattern == "MIRROR":
                     window = recent_mirror_window(
                         host, detached, cursor, decision_ms=decision,
@@ -990,7 +1014,15 @@ class PatternFlowObserver:
                     self._native_stage("window_unproven")
                     continue
                 self._native_stage("window_ready")
-                if pattern in ("Triangle Compression", "Falling Wedge", "Rising Wedge"):
+                if pattern in _HEAD_SHOULDERS_PATTERNS:
+                    scope = head_shoulders_recent_scope(host, decision_ms=decision)
+                    if scope is None or not native_boundary_window_actionable(
+                            host, detached, cursor, directions=(scope[1],),
+                            window=window, decision_ms=decision, bounds_at_ms=scope[2],
+                            on_failure=self._native_stage, on_acceleration=self._native_stage):
+                        self._native_stage("boundary_trigger_absent")
+                        continue
+                elif pattern in ("Triangle Compression", "Falling Wedge", "Rising Wedge"):
                     if not native_boundary_window_actionable(
                             host, detached, cursor, directions=self._boundary_scope(host, decision),
                             window=window, decision_ms=decision,
@@ -1261,6 +1293,9 @@ class PatternFlowObserver:
                 record.updated_at_ms) == key[:4]
 
     def _boundary_scope(self, record, now):
+        if record.signal_snapshot.get("pattern") in _HEAD_SHOULDERS_PATTERNS:
+            return (head_shoulders_recent_directions(record, decision_ms=now)
+                    if self._head_shoulders_callback is not None else ())
         if record.signal_snapshot.get("pattern") in TRIANGLE_PATTERNS:
             return self._triangle_scope(record, now)
         if record.signal_snapshot.get("pattern") == "L-shape":
@@ -1282,6 +1317,8 @@ class PatternFlowObserver:
     @staticmethod
     def _boundary_reader(record):
         pattern = record.signal_snapshot.get("pattern")
+        if pattern in _HEAD_SHOULDERS_PATTERNS:
+            return read_head_shoulders_flow_hosts
         if pattern == "L-shape":
             return read_l_shape_flow_hosts
         if pattern == "MIRROR":
@@ -1515,7 +1552,9 @@ class PatternFlowObserver:
         triangle = pattern in TRIANGLE_PATTERNS
         l_shape = pattern == "L-shape"
         mirror = pattern == "MIRROR"
-        callback = (self._triangle_callback if triangle else self._l_shape_callback
+        head_shoulders = pattern in _HEAD_SHOULDERS_PATTERNS
+        callback = (self._head_shoulders_callback if head_shoulders else
+                    self._triangle_callback if triangle else self._l_shape_callback
                     if l_shape else self._mirror_callback if mirror else self._wedge_callback)
         if callback is None:
             self._native_stage("boundary_callback_unbound")
@@ -1545,7 +1584,9 @@ class PatternFlowObserver:
             window = (
                 recent_triangle_window(host, detached, cursor, direction=directions[0],
                                        decision_ms=self._clock())
-                if triangle else recent_l_shape_window(
+                if triangle else recent_head_shoulders_window(
+                    host, detached, cursor, decision_ms=self._clock())
+                if head_shoulders else recent_l_shape_window(
                     host, detached, cursor, decision_ms=self._clock())
                 if l_shape else recent_mirror_window(
                     host, detached, cursor, decision_ms=self._clock())
@@ -1572,6 +1613,9 @@ class PatternFlowObserver:
                     window=window, decision_ms=decision,
                     bounds_at_ms=lambda stamp: self._triangle_bounds(host, stamp),
                 ) for direction in directions)
+            elif head_shoulders:
+                joined = (join_head_shoulders_recent_prints(
+                    host, detached, cursor, recent, window=window, decision_ms=decision),)
             elif l_shape:
                 joined = (join_l_shape_recent_prints(
                     host, detached, cursor, recent, window=window, decision_ms=decision),)
@@ -1632,6 +1676,8 @@ class PatternFlowObserver:
                 return ()
             current = self._hub.private_passive_wedge_snapshot(context)
             valid = []
+            hs_scope = (head_shoulders_recent_scope(record, decision_ms=now)
+                        if record.signal_snapshot.get("pattern") in _HEAD_SHOULDERS_PATTERNS else None)
             for result in results:
                 direction = result.absorption.direction
                 if (result.candidate_id != record.candidate_id
@@ -1658,6 +1704,15 @@ class PatternFlowObserver:
                                 or not (terms.reference < p.price < terms.target
                                         if direction == "LONG"
                                         else terms.target < p.price < terms.reference)):
+                            returned = True
+                            break
+                        continue
+                    if result.pattern in _HEAD_SHOULDERS_PATTERNS:
+                        boundary = hs_scope[2](p.timestamp_ms) if hs_scope is not None else None
+                        if (boundary is None or boundary.direction != direction
+                                or not p.timestamp_ms <= p.received_at_ms <= now
+                                or (p.price <= boundary.price if direction == "LONG"
+                                    else p.price >= boundary.price)):
                             returned = True
                             break
                         continue
@@ -1691,6 +1746,11 @@ class PatternFlowObserver:
             return ()
         return self._get_boundary_recent(record)
 
+    def get_head_shoulders_recent(self, record) -> tuple:
+        if record.signal_snapshot.get("pattern") not in _HEAD_SHOULDERS_PATTERNS:
+            return ()
+        return self._get_boundary_recent(record)
+
     def get_mirror_recent(self, record) -> tuple:
         if record.signal_snapshot.get("pattern") != "MIRROR":
             return ()
@@ -1720,6 +1780,11 @@ class PatternFlowObserver:
 
     def pin_l_shape_recent_for_entry(self, record) -> bool:
         if record.signal_snapshot.get("pattern") != "L-shape":
+            return False
+        return self._pin_boundary_recent_for_entry(record)
+
+    def pin_head_shoulders_recent_for_entry(self, record) -> bool:
+        if record.signal_snapshot.get("pattern") not in _HEAD_SHOULDERS_PATTERNS:
             return False
         return self._pin_boundary_recent_for_entry(record)
 
@@ -1783,6 +1848,11 @@ class PatternFlowObserver:
             return None
         return self._get_pinned_boundary_recent(record)
 
+    def get_pinned_head_shoulders_recent(self, record):
+        if record.signal_snapshot.get("pattern") not in _HEAD_SHOULDERS_PATTERNS:
+            return None
+        return self._get_pinned_boundary_recent(record)
+
     def get_pinned_mirror_recent(self, record):
         if record.signal_snapshot.get("pattern") != "MIRROR":
             return None
@@ -1816,18 +1886,26 @@ class PatternFlowObserver:
         return self._boundary_impulse_source_current(
             record, ready_version=ready_version, wedge=False, mirror=True)
 
-    def _boundary_impulse_source_current(self, record, *, ready_version, wedge, l_shape=False, mirror=False) -> bool:
+    def head_shoulders_impulse_source_current(self, record, *, ready_version) -> bool:
+        return self._boundary_impulse_source_current(
+            record, ready_version=ready_version, wedge=False, head_shoulders=True)
+
+    def _boundary_impulse_source_current(self, record, *, ready_version, wedge, l_shape=False,
+                                         mirror=False, head_shoulders=False) -> bool:
         """Check committed entry against its ORIGINAL pin, never a new wave."""
         from robot_entry_limit import (
             TRIANGLE_IMPULSE_LIMIT_MODE, WEDGE_IMPULSE_LIMIT_MODE,
             triangle_impulse_intent_matches_source, wedge_impulse_intent_matches_source,
             L_SHAPE_IMPULSE_LIMIT_MODE, l_shape_impulse_intent_matches_source,
             MIRROR_IMPULSE_LIMIT_MODE, mirror_impulse_intent_matches_source,
+            HEAD_SHOULDERS_IMPULSE_LIMIT_MODE, head_shoulders_impulse_intent_matches_source,
         )
-        mode = MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
-            WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE)
-        patterns = ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
-            ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS)
+        mode = HEAD_SHOULDERS_IMPULSE_LIMIT_MODE if head_shoulders else (
+            MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else (
+                WEDGE_IMPULSE_LIMIT_MODE if wedge else TRIANGLE_IMPULSE_LIMIT_MODE))
+        patterns = _HEAD_SHOULDERS_PATTERNS if head_shoulders else (
+            ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
+                ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
         with self._lock:
             pin = self._boundary_entry_pin
         if pin is None:
@@ -1835,7 +1913,8 @@ class PatternFlowObserver:
         original, cached = pin
         try:
             execution = record.robot_state["execution"]
-            intent = execution["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+            intent = execution["head_shoulders_impulse_intent" if head_shoulders else
+                               "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                                "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             if (original.signal_snapshot.get("pattern") not in patterns
                     or record.status not in {"APPROVED", "OPEN"}
@@ -1852,7 +1931,8 @@ class PatternFlowObserver:
                     or self._clock() > intent["expires_at_ms"]):
                 return False
             results = self._boundary_receipts_current(original, cached)
-            validator = (mirror_impulse_intent_matches_source if mirror else l_shape_impulse_intent_matches_source if l_shape else
+            validator = (head_shoulders_impulse_intent_matches_source if head_shoulders else
+                         mirror_impulse_intent_matches_source if mirror else l_shape_impulse_intent_matches_source if l_shape else
                          wedge_impulse_intent_matches_source if wedge else triangle_impulse_intent_matches_source)
             return len(results) == 1 and validator(
                 intent, original, results[0], ready_version=ready_version)
@@ -1875,19 +1955,26 @@ class PatternFlowObserver:
         return self._boundary_impulse_event_valid(
             record, book, ready_version=ready_version, now_ms=now_ms, wedge=False, mirror=True)
 
-    def _boundary_impulse_event_valid(self, record, book, *, ready_version, now_ms, wedge, l_shape=False, mirror=False) -> bool:
+    def head_shoulders_impulse_event_valid(self, record, book, *, ready_version, now_ms) -> bool:
+        return self._boundary_impulse_event_valid(
+            record, book, ready_version=ready_version, now_ms=now_ms, wedge=False, head_shoulders=True)
+
+    def _boundary_impulse_event_valid(self, record, book, *, ready_version, now_ms, wedge,
+                                      l_shape=False, mirror=False, head_shoulders=False) -> bool:
         """Check original wave AND executable event against frozen live bounds."""
         from terminal.market_data.models import BookHealth, NormalizedOrderBook
         try:
             if not self._boundary_impulse_source_current(
-                    record, ready_version=ready_version, wedge=wedge, l_shape=l_shape, mirror=mirror):
+                    record, ready_version=ready_version, wedge=wedge, l_shape=l_shape,
+                    mirror=mirror, head_shoulders=head_shoulders):
                 return False
             with self._lock:
                 pin = self._boundary_entry_pin
             if pin is None:
                 return False
             original, _ = pin
-            intent = record.robot_state["execution"]["mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
+            intent = record.robot_state["execution"]["head_shoulders_impulse_intent" if head_shoulders else
+                "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
                 "wedge_impulse_intent" if wedge else "triangle_impulse_intent"]
             if (not isinstance(book, NormalizedOrderBook)
                     or book.symbol != record.symbol or book.health is not BookHealth.READY
@@ -1910,6 +1997,18 @@ class PatternFlowObserver:
                 return (max(terms.reference, stop) < bid < ask < take
                         if terms.direction == "LONG"
                         else take < bid < ask < min(terms.reference, stop))
+            if head_shoulders:
+                scope = head_shoulders_recent_scope(original, decision_ms=now_ms)
+                if scope is None:
+                    return False
+                at_event, current = scope[2](book.received_at_ms), scope[2](now_ms)
+                if at_event is None or current is None or scope[1] != intent["direction"]:
+                    return False
+                bid, ask = book.bids[0].price.value, book.asks[0].price.value
+                stop, take = Decimal(intent["stop_price"]), Decimal(intent["take_price"])
+                return (max(at_event.price, current.price, stop) < bid < ask < take
+                        if scope[1] == "LONG" else
+                        take < bid < ask < min(at_event.price, current.price, stop))
             at_event = self._boundary_bounds(original, book.received_at_ms)
             current = self._boundary_bounds(original, now_ms)
             if at_event is None or current is None:
@@ -1932,6 +2031,9 @@ class PatternFlowObserver:
 
     def release_l_shape_entry_pin(self) -> None:
         self._release_boundary_entry_pin(("L-shape",))
+
+    def release_head_shoulders_entry_pin(self) -> None:
+        self._release_boundary_entry_pin(_HEAD_SHOULDERS_PATTERNS)
 
     def release_mirror_entry_pin(self) -> None:
         self._release_boundary_entry_pin(("MIRROR",))
@@ -2863,7 +2965,7 @@ class PatternFlowObserver:
         legacy_window = 2_000 <= now - closed <= 45_000
         if (not legacy_window and not any(callback is not None for callback in (
                 self._box_entry_callback, self._triangle_callback, self._wedge_callback,
-                self._l_shape_callback, self._mirror_callback))):
+                self._l_shape_callback, self._mirror_callback, self._head_shoulders_callback))):
             if include_recent:
                 self.recent_once()
             return 0
