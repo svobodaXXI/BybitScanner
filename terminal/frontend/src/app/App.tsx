@@ -2181,8 +2181,12 @@ export function App() {
                     book={market.book}
                     centerPrice={ladderCenterPrice}
                     trades={market.trades}
-                    positionSide={mode === "AUTOPILOT" ? robotPosition?.position_side ?? "Flat" : positionSide}
-                    averageEntryPrice={mode === "AUTOPILOT" ? (robotPosition?.average_entry === null || !robotPosition ? null : Number(robotPosition.average_entry)) : positionAverageEntry}
+                    positionSide={mode === "AUTOPILOT" ? robotPosition?.position_side ?? "Flat"
+                      : mainChartAccountId !== null ? mainChartPosition?.side ?? "Flat"
+                      : mutationsAllowed ? positionSide : "Flat"}
+                    averageEntryPrice={mode === "AUTOPILOT" ? (robotPosition?.average_entry === null || !robotPosition ? null : Number(robotPosition.average_entry))
+                      : mainChartAccountId !== null ? (mainChartPosition?.averageEntry != null ? Number(mainChartPosition.averageEntry) : null)
+                      : mutationsAllowed ? positionAverageEntry : null}
                     currentPrice={liveMidPrice}
                     compression={domCompression}
                     viewportGeometry={domViewportGeometry}

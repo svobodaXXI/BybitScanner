@@ -31,9 +31,14 @@ vi.mock("../components/ModePanel", () => ({
     </div>
   ),
 }));
-vi.mock("../components/TapePanel", () => ({
-  TapePanel: () => <div data-testid="tape-panel" />,
-}));
+vi.mock("../components/TapePanel", async (importOriginal) => {
+  const { TapePanel } = await importOriginal<typeof import("../components/TapePanel")>();
+  return {
+    TapePanel: (props: Parameters<typeof TapePanel>[0]) => (
+      <div data-testid="tape-panel"><TapePanel {...props} /></div>
+    ),
+  };
+});
 vi.mock("../components/WorkspaceHeader", () => ({
   WorkspaceHeader: ({ onSymbolSelect }: { onSymbolSelect: (symbol: string) => void }) => (
     <div data-testid="chart-workspace-controls">
@@ -132,7 +137,12 @@ it("removes a fully filled PAPER Limit after authoritative refresh", async () =>
   }, { timeout: 3000 });
 });
 
-it.each([{ tradingEnabled: true, status: "READY" }, { tradingEnabled: false, status: "READY" }, { tradingEnabled: false, status: "READ_ONLY" }])("renders only selected writable MAIN limit orders in the manual chart; scoped observation remains visible (%o)", async ({ tradingEnabled, status }) => {
+it.each([
+  { tradingEnabled: true, status: "READY", side: "Long" },
+  { tradingEnabled: false, status: "READY", side: "Short" },
+  { tradingEnabled: false, status: "READ_ONLY", side: "Long" },
+  { tradingEnabled: false, status: "READ_ONLY", side: "Flat" },
+])("renders only selected MAIN orders and position on chart, DOM and tape; scoped observation remains visible (%o)", async ({ tradingEnabled, status, side }) => {
   const accountId = "bybit-chart";
   const order = (symbol: string, order_id: string, status = "open") => ({
     account_id: accountId, symbol, order_id, status, side: "Buy",
@@ -155,7 +165,12 @@ it.each([{ tradingEnabled: true, status: "READY" }, { tradingEnabled: false, sta
         refresh_generation: 1, trading_enabled: tradingEnabled, wallet_balance_usdt: "100",
         total_equity_usdt: "100", available_balance_usdt: "100", positions: [
           { account_id: accountId, symbol: "ETHUSDT", side: "Long", size: "1", average_entry: "200", stop_loss: "190", take_profit: "210" },
-          { account_id: accountId, symbol: "BTCUSDT", side: "Long", size: "1", average_entry: "100", stop_loss: "98", take_profit: "103" },
+          ...(side === "Flat" ? [] : [{
+            account_id: accountId, symbol: "BTCUSDT", side, size: "1",
+            average_entry: side === "Short" ? "101" : "99",
+            stop_loss: side === "Short" ? "103" : "98",
+            take_profit: side === "Short" ? "98" : "103",
+          }]),
         ],
         orders: [order("BTCUSDT", "active"), order("ETHUSDT", "other"),
           order("BTCUSDT", "closed", "cancelled")],
@@ -165,8 +180,16 @@ it.each([{ tradingEnabled: true, status: "READY" }, { tradingEnabled: false, sta
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
   const assertMainChart = () => {
-    expect(screen.getByTestId("chart-stop")).toHaveTextContent("98");
-    expect(screen.getByTestId("chart-take")).toHaveTextContent("103");
+    expect(screen.getByTestId("chart-stop")).toHaveTextContent(side === "Flat" ? "none" : side === "Short" ? "103" : "98");
+    expect(screen.getByTestId("chart-take")).toHaveTextContent(side === "Flat" ? "none" : side === "Short" ? "98" : "103");
+    if (side === "Flat") {
+      expect(screen.queryByLabelText("Open Long position")).toBeNull();
+      expect(screen.queryByLabelText("Open Short position")).toBeNull();
+    } else {
+      expect(screen.getByLabelText(`Open ${side} position`)).toHaveTextContent(
+        side === "Long" ? "↑+1.01%" : "↓+0.99%",
+      );
+    }
     expect(screen.getByTestId("protection-read-only")).toHaveTextContent(String(!tradingEnabled));
     expect(screen.getByTestId("active-limit-count")).toHaveTextContent("1");
     expect(screen.getByTestId("limit-read-only")).toHaveTextContent(String(!tradingEnabled));
@@ -180,6 +203,8 @@ it.each([{ tradingEnabled: true, status: "READY" }, { tradingEnabled: false, sta
   expect(screen.getByTestId("chart-stop")).toHaveTextContent("none");
   expect(screen.getByTestId("chart-take")).toHaveTextContent("none");
   expect(screen.getByTestId("dom-order-ids")).toHaveTextContent("none");
+  expect(screen.queryByLabelText("Open Long position")).toBeNull();
+  expect(screen.queryByLabelText("Open Short position")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
   await waitFor(assertMainChart);
   expect(fetchMock.mock.calls.some(([url]) => url.includes("/trade/"))).toBe(false);
