@@ -435,6 +435,8 @@ describe("original signal on a closed deal", () => {
     expect(screen.queryByRole("region", { name: "Исходная фигура сделки" }))
       .not.toBeInTheDocument();
     expect(screen.getByRole("application", { name: "Рыночный контекст M1" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Рыночный контекст M1" })
+      .querySelector(".diary-archive-drawing-layer")).toBeInTheDocument();
     expect(screen.queryByRole("application", { name: "Исходный график сигнала" }))
       .not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "M5" }));
@@ -479,6 +481,8 @@ describe("original signal on a closed deal", () => {
     expect(screen.queryByRole("region", { name: "Исходная фигура сделки" }))
       .not.toBeInTheDocument();
     expect(screen.queryByText(/Исходные линии не попадают минимум/)).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Рыночный контекст " + label })
+      .querySelector(".diary-archive-drawing-layer")).toBeInTheDocument();
   });
 
   it("loads successive verified M1 pages through exit without fabricated bars", async () => {

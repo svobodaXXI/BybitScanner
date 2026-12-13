@@ -221,7 +221,7 @@ function timeframeLabel(frame: string): string {
 const utc = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp;
 
 /** Shared locked primitives on genuine loaded native candle times.
- * Alternate timeframes remain market context; the caller controls this gate.
+ * Project the same frozen boundaries on genuine displayed candle times.
  */
 export function visibleOriginalBoundaryDrawings(
   boundaries: readonly Boundary[], bars: readonly Bar[],
@@ -774,7 +774,7 @@ export function OriginalEpisodeSignalChart(props: OriginalSignalChartProps) {
           {alternateFrame && <h4>Рыночный контекст · {timeframeLabel(frame)}</h4>}
           <InteractiveTradeChart original={original} bars={candles} frame={frame}
             executions={executions} side={side} marketScope={props.marketScope}
-            showGeometry={!alternateFrame || !!mirrorOriginal}
+            showGeometry={true}
             chartLabel={alternateFrame ? "Рыночный контекст " + timeframeLabel(frame) : undefined} />
         </div>
       )}
