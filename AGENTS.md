@@ -44,9 +44,11 @@ stopping decisions are owned by [Result-first](DOCUMENTS/ASSISTANT_RULES/11-resu
 At every new task or resumed workstream, load and apply the existing
 [«Кузница прибыли» decision gate](DOCUMENTS/ASSISTANT_RULES/11-result-first.md#result-first-next-action-gate--owner-rule-2026-10-17).
 
-**Before requesting any owner approval:** load and apply the mandatory
+**Before sending any required owner action (including download/attachment and
+other host-file handoffs, not just approvals):** load and apply the mandatory
 [user-action preflight](DOCUMENTS/ASSISTANT_RULES/30-user-actions.md#221-user-action-preflight--hard-gate)
-and [clickable reply standard](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12).
+to the actual outgoing payload; for host-file handoffs apply item 9. For approvals
+also load the [clickable reply standard](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12).
 
 ## VPS access priority — single canonical SSH authority
 
