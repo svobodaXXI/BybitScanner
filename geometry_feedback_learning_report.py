@@ -16,7 +16,7 @@ import re
 import secrets
 
 from geometry_feedback_export import GeometryExportError, reviewed_example
-from geometry_feedback_store import feedback_directory
+from geometry_feedback_store import GeometryFeedbackError, feedback_directory, review_boundary_baseline
 from signal_geometry_snapshot import canonical_bytes
 
 
@@ -64,9 +64,16 @@ def _analyze_case(example: dict) -> dict:
             raise GeometryLearningReportError("boundary_identity_mismatch")
         for boundary_id in sorted(originals):
             left, right = originals[boundary_id], corrected[boundary_id]
-            if left["kind"] != right["kind"] or len(left["anchors"]) != len(right["anchors"]):
+            try:
+                baseline = review_boundary_baseline(
+                    {"boundaries": example["original_boundaries"], "bars": example["frozen_bars"]},
+                    left, right["kind"],
+                )
+            except GeometryFeedbackError as exc:
+                raise GeometryLearningReportError("boundary_topology_mismatch") from exc
+            if len(baseline["anchors"]) != len(right["anchors"]):
                 raise GeometryLearningReportError("boundary_topology_mismatch")
-            for number, (old, new) in enumerate(zip(left["anchors"], right["anchors"]), start=1):
+            for number, (old, new) in enumerate(zip(baseline["anchors"], right["anchors"]), start=1):
                 if old == new:
                     continue
                 try:
@@ -82,6 +89,7 @@ def _analyze_case(example: dict) -> dict:
                     "bar_shift": delta_bars,
                     "price_shift_percent": round(price_shift_percent, 6),
                     "price_changed": new["price"] != old["price"],
+                    **({"baseline_anchor": "REVIEW_ONLY"} if left["kind"] != right["kind"] and number == 2 else {}),
                 })
         if not moves:
             raise GeometryLearningReportError("unchanged_corrected_geometry")
@@ -132,6 +140,14 @@ def _pivot_provenance(example: dict, *, source_time_only: bool = False) -> list[
     for line in example["corrected_boundaries"]:
         boundary_id = line["boundary_id"]
         original = originals[boundary_id]
+        if original["kind"] != line["kind"]:
+            # The virtual second handle was never a detected Scanner pivot.
+            # Do not attribute this review conversion to detector pivot failure.
+            reports.append({
+                "boundary_id": boundary_id,
+                "diagnosis": "REVIEW_ONLY_HORIZONTAL_RAY_REPRESENTATION",
+            })
+            continue
         if original["anchors"] == line["anchors"]:
             continue
         # A generic sidecar may contain segments or pattern-specific levels.
