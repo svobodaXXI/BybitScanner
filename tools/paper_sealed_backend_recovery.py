@@ -368,7 +368,7 @@ def _prove_stopped(root, db, uid):
     _assert_no_ports((8765, 8766))
 
 
-def seal(directory, target, *, stage, root, env_file, uid):
+def seal(directory, target, *, stage, root, env_file, uid, allow_interrupted=False):
     """Continue only from the verified target coordinator and exact prior STOP."""
     from tools.vps_release_identity import create_manifest, verify_release
 
@@ -391,6 +391,7 @@ def seal(directory, target, *, stage, root, env_file, uid):
         _prove_stopped(root, db, uid)
         return
     if attempt == INTERRUPTED_TARGET and target != INTERRUPTED_TARGET:
+        _require(allow_interrupted, "interrupted_handoff_requires_pinned_EDITOR_ONLY")
         # The new exact release must contain the entire attempted package.
         # This branch can only prove the already completed physical transition;
         # it cannot reach any signal, HTTP shutdown, or canonical STOP.
