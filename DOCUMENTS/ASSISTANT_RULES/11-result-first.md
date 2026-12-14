@@ -210,14 +210,27 @@ must not suppress required safety, integrity or acceptance verification.
 
 **Strategic integrity — observable transition proof (owner decision, 2026-12-11).**
 Every workstream owns its contribution to the whole pipeline, not the perfection
-of its subsystem. At a material task transition or proposed change of priority,
-use the existing owner-facing result/next-action summary to make the link
-observable: name the current owner outcome, the nearest unproven product edge
-or evidenced mandatory blocker, and how the proposed action advances it. A
-local metric, READY, CI, release or completed repair is intermediate evidence,
-not a substitute for the outcome. If a previous action removed the blocker,
-reassess the product edge before opening another improvement; defer nonblocking
-debt. For MONOLITH under the current emergency P0, a successful restart does
+of its subsystem. Before committing resources to a material discretionary
+investigation, implementation, delegation or release, make the causal choice
+observable in the existing next-action summary or owning record (no additional
+owner turn): name the owner outcome, nearest unproven product edge, evidence
+that the proposed boundary actually blocks that edge, and the expected
+observable change there. A proven contributing limitation is not necessarily
+the decisive constraint. For recovery of a missing product outcome, prefer
+a qualifying case stopped at that boundary under the unchanged contracts,
+or a comparable causal replay/counterfactual showing that removing it
+advances the edge. If that link is unproven, authorize only the shortest
+decision-changing discriminator within existing scope, not implementation
+or release of a speculative remedy. State what differing results would
+change the next action. Defer merely beneficial improvements; do not make
+their benchmarks or completion a dependency of the critical path. A local
+metric, READY, CI, release or completed repair is intermediate evidence,
+not a substitute for the outcome. After any material transition, including
+a successful release, reassess the missing product edge rather than continuing
+the previous proxy objective or repeating an unchanged HOLD. Mandatory safety,
+integrity, acceptance and explicit owner-directed independent work remain
+binding; this decision does not add a permission or require certainty about
+every cause before a bounded diagnosis. For MONOLITH under the current emergency P0, a successful restart does
 not justify a preventive release: establish the next missing evidence of a
 natural protected autonomous PAPER entry; repair only an evidenced blocker or
 mandatory safety failure. A legitimate absence of market opportunity is not a
