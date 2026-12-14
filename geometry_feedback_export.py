@@ -54,9 +54,16 @@ def reviewed_example(signal_id: str, *, archive_directory=None, feedback_directo
             ],
         }
         verified_continuation = review.get("retrospective_bars", [])
-        validated = _normalize(
-            ingress, snapshot, review_bars=verified_continuation,
-        )
+        try:
+            validated = _normalize(
+                ingress, snapshot, review_bars=verified_continuation,
+            )
+        except GeometryFeedbackError as exc:
+            # latest_review already verified the historical receipt using its
+            # original admissible representation. Do not invent a new label.
+            if str(exc) == "unchanged_corrected_geometry":
+                raise GeometryExportError("review_representation_only") from exc
+            raise
         if validated != submitted:
             raise GeometryExportError("review_source_mismatch")
         token = submitted["idempotency_key"]
