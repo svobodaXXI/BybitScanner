@@ -297,7 +297,16 @@ export function buildEditorGeometryReview(input: {
     // the source-positive examples used for offline detector evaluation.
     const original = serializeReviewDrawings(input.referenceDrawings, input.frozenCandles);
     const owner = serializeReviewDrawings(normalized, input.frozenCandles);
-    const unchanged = JSON.stringify(original) === JSON.stringify(owner);
+    const unchanged = original.every((line, i) => {
+      const edited = owner[i];
+      if (JSON.stringify(line) === JSON.stringify(edited)) return true;
+      if (!input.referenceDrawings[i].reviewOnlySecondAnchor ||
+          line.type !== "ray" || edited.type !== "ray") return false;
+      const [first, second] = edited.anchors;
+      return first.bar_open_time_ms === line.anchors[0].bar_open_time_ms &&
+        first.price === line.anchors[0].price && second.price === first.price &&
+        second.bar_open_time_ms > first.bar_open_time_ms;
+    });
     if (input.label === "GEOMETRY_CORRECTED" && unchanged)
       throw new Error("No geometry changes to submit");
     if ((input.label === "CONFIRMED" || input.label === "PATTERN_CORRECTED") && !unchanged)
