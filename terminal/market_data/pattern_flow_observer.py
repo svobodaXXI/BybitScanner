@@ -435,6 +435,9 @@ class PatternFlowObserver:
         self._native_refusal_path = None if capture_only else native_refusal_capture_path
         self._native_refusal_last_ms: int | None = None
         self._native_refusal_pending: tuple | None = None
+        self._native_refusal_crossing_last_ms: int | None = None
+        self._native_refusal_crossing_saved = False
+        self._native_refusal_existing_checked = False
         self._native_refusal_build = os.environ.get("BYBITSCANNER_BUILD_SHA", "UNKNOWN")
         self._wedge_capture_path = wedge_capture_path
         # In trading mode research may observe only the already chosen Box.
@@ -778,17 +781,35 @@ class PatternFlowObserver:
         self._native_stage_counts.clear()
         self._native_stage_log_ms = now
 
-    def _native_refusal_due(self, decision: int) -> bool:
-        return (self._native_refusal_path is not None
-                and self._native_refusal_pending is None
-                and (self._native_refusal_last_ms is None
-                     or decision - self._native_refusal_last_ms >= NATIVE_REFUSAL_INTERVAL_MS))
+    @staticmethod
+    def _native_crossing_witness(payload) -> bool:
+        return (isinstance(payload, dict)
+                and payload.get("schema") == "PAPER_NATIVE_REFUSAL_WITNESS_V1"
+                and payload.get("trading_authorized") is False
+                and payload.get("source_complete") is False
+                and isinstance(payload.get("diagnostic_labels"), (list, tuple))
+                and "boundary_trigger_crossing_absent" in payload["diagnostic_labels"]
+                and isinstance(payload.get("prints"), list) and bool(payload["prints"])
+                and isinstance(payload.get("signal_snapshot"), dict) and bool(payload["signal_snapshot"])
+                and isinstance(payload.get("robot_state"), dict))
+
+    def _native_refusal_due(self, decision: int, *, crossing: bool = False) -> bool:
+        if self._native_refusal_path is None or self._native_refusal_crossing_saved:
+            return False
+        pending = self._native_refusal_pending
+        if pending is not None:
+            if not crossing or "boundary_trigger_crossing_absent" in pending[0]["diagnostic_labels"]:
+                return False
+        last = self._native_refusal_crossing_last_ms if crossing else self._native_refusal_last_ms
+        return last is None or decision - last >= NATIVE_REFUSAL_INTERVAL_MS
 
     def _remember_native_refusal(self, host, epoch, detached, cursor, *,
                                  decision, window, reason, labels, directions) -> None:
         """One detached observation, never admission evidence or a second probe."""
         # Rate-limit attempts as well as successes; no retry on failed IO.
         self._native_refusal_last_ms = decision
+        if "boundary_trigger_crossing_absent" in labels:
+            self._native_refusal_crossing_last_ms = decision
         try:
             start, end = window
             tape = detached["tape"]
@@ -839,6 +860,23 @@ class PatternFlowObserver:
         try:
             if path is None or path.is_symlink() or (path.exists() and not path.is_file()):
                 return
+            # Preserve a usable first crossing refusal across restarts of the
+            # same build. Check the existing bounded slot only on the writer path.
+            if not self._native_refusal_existing_checked:
+                if path.exists():
+                    with path.open("rb") as source:
+                        existing = source.read(NATIVE_REFUSAL_MAX_BYTES + 1)
+                    if len(existing) <= NATIVE_REFUSAL_MAX_BYTES:
+                        try:
+                            previous = json.loads(existing)
+                        except (ValueError, UnicodeError):
+                            previous = None
+                        if (self._native_crossing_witness(previous)
+                                and previous.get("build_sha") == self._native_refusal_build):
+                            self._native_refusal_crossing_saved = True
+                self._native_refusal_existing_checked = True
+            if self._native_refusal_crossing_saved:
+                return
             meta, detached, signal, robot = pending
             prints = tuple(p for p in detached["tape"]["prints"]
                            if meta["start_ms"] <= p.timestamp_ms < meta["end_ms"])
@@ -860,17 +898,19 @@ class PatternFlowObserver:
                 payload["raw_book_status"] = "OMITTED_BYTE_CAP"
                 raw = json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8")
             if len(raw) > NATIVE_REFUSAL_MAX_BYTES:
-                raw = json.dumps({**meta, "raw_book_status": "OMITTED_BYTE_CAP",
-                                  "prints": None, "payload_status": "METADATA_ONLY"},
-                                 default=str, separators=(",", ":")).encode("utf-8")
+                payload = {**meta, "raw_book_status": "OMITTED_BYTE_CAP",
+                           "prints": None, "payload_status": "METADATA_ONLY"}
+                raw = json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8")
             if len(raw) > NATIVE_REFUSAL_MAX_BYTES:
                 return
-            # One private latest-witness file. All legacy immutable slots stay intact.
+            # One bounded private slot: ordinary latest refusal until the first
+            # usable crossing refusal. All legacy immutable slots stay intact.
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
                 temporary = Path(output.name)
                 output.write(raw)
             if not self._stop.is_set():
                 os.replace(temporary, path)
+                self._native_refusal_crossing_saved = self._native_crossing_witness(payload)
         except Exception:
             pass
         finally:
@@ -1125,7 +1165,9 @@ class PatternFlowObserver:
                     self._native_stage("window_unproven")
                     continue
                 self._native_stage("window_ready")
-                labels = [] if self._native_refusal_due(decision) else None
+                ordinary_due = self._native_refusal_due(decision)
+                crossing_due = self._native_refusal_due(decision, crossing=True)
+                labels = [] if ordinary_due or crossing_due else None
 
                 def observe_stage(stage):
                     self._native_stage(stage)
@@ -1159,9 +1201,11 @@ class PatternFlowObserver:
                 if reason is not None:
                     self._native_stage(reason)
                     if labels is not None:
-                        self._remember_native_refusal(
-                            host, lease[1], detached, cursor, decision=decision,
-                            window=window, reason=reason, labels=labels, directions=directions)
+                        crossing = "boundary_trigger_crossing_absent" in labels
+                        if (crossing_due if crossing else ordinary_due):
+                            self._remember_native_refusal(
+                                host, lease[1], detached, cursor, decision=decision,
+                                window=window, reason=reason, labels=labels, directions=directions)
                     continue
                 self._native_stage("actionable")
                 ready.append((lease, checkpoint, box))
