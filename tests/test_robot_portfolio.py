@@ -762,6 +762,9 @@ class PortfolioTests(unittest.TestCase):
 
     def test_native_box_deferred_capital_uses_atomic_owner_entry(self):
         from types import SimpleNamespace
+        from terminal.application.robot_autopilot_shadow import (
+            SOURCE_SCANNER, admit_arrived_auto_candidate,
+        )
         from terminal.application.robot_portfolio import stage_native_box_targeting
         from terminal.runtime.paper_runtime import PaperRuntime
         from tests.test_sustained_absorption import L200WindowTests
@@ -963,6 +966,25 @@ class PortfolioTests(unittest.TestCase):
                     self.assertIsNone(runtime._robot_commit_box_impulse_entry(
                         staged, epoch, ({}, 5000)))
                     optimized_elapsed_ms = (time.perf_counter() - started) * 1000
+                arrival_dir = Path(directory) / "mixed-arrival-candidates"
+                _wedge(arrival_dir, "mixed-owner-arrival", symbol="MIXEDUSDT",
+                       timeframe="invalid")
+                autopilot = store.get_robot_autopilot_state(ACCOUNT)
+                store.update_robot_autopilot_state(
+                    ACCOUNT, mode="PAPER_AUTO", expected_version=autopilot.version,
+                    updated_at_ms=clock[0])
+                started = time.perf_counter()
+                arrival = admit_arrived_auto_candidate(
+                    store, ACCOUNT, source=SOURCE_SCANNER,
+                    candidate_ref="mixed-owner-arrival",
+                    candidate_store_dir=arrival_dir, clock_ms=lambda: clock[0],
+                    protection_healthy=lambda: True,
+                    candidate_fresh=lambda *_: True,
+                    daily_marks=lambda: ({}, 5000),
+                )
+                arrival_elapsed_ms = (time.perf_counter() - started) * 1000
+                self.assertEqual((arrival.result.outcome, arrival.result.reason_code),
+                                 ("REJECT", "CANDIDATE_INVALID"))
                 with patch.object(store, "load_robot_candidates",
                                   side_effect=AssertionError("native commit read full history")), \
                         patch.object(store, "load_robot_candidates_for_portfolio",
@@ -976,10 +998,12 @@ class PortfolioTests(unittest.TestCase):
                     elapsed_ms = (time.perf_counter() - started) * 1000
                     self.assertEqual(reads.call_count, 1)
                 self.assertIsNotNone(committed, final_rejection)
+                self.assertLess(arrival_elapsed_ms + elapsed_ms, 5000)
                 print("P0 Box warm end-to-end: "
                       f"{len(store.load_robot_candidates_by_status(ACCOUNT, ('APPROVED',)))} "
                       f"APPROVED; legacy replay {legacy_elapsed_ms:.2f} ms -> "
                       f"batch replay {optimized_elapsed_ms:.2f} ms; "
+                      f"mixed arrival {arrival_elapsed_ms:.2f} ms + "
                       f"real commit {elapsed_ms:.2f} ms")
                 self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
                 self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)

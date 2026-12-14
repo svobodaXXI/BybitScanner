@@ -164,9 +164,11 @@ class PhysicalCapitalStillBlocksTests(_Case):
 
         self.assertOutcome(nineteenth, OUTCOME_ALLOW, REASON_ELIGIBLE)
         self.assertEqual(self.facts_of(nineteenth)["occupied_ro"], 18)
-        self.assertOutcome(twentieth, OUTCOME_WAIT, REASON_PORTFOLIO_AGGREGATE_CAP)
+        # Current stable Admission caps executed exposure; pending ideas retain
+        # ownership/accounting but do not consume the fill-time exposure cap.
+        self.assertOutcome(twentieth, OUTCOME_ALLOW, REASON_ELIGIBLE)
         self.assertEqual(self.facts_of(twentieth)["occupied_ro"], 19)
-        self.assertIsNone(self.db.store.get_robot_candidate("real-20"))
+        self.assertIsNotNone(self.db.store.get_robot_candidate("real-20"))
 
     def test_physical_symbol_ownership_still_blocks(self):
         self.shadow_allow(1)
@@ -189,7 +191,7 @@ class PhysicalCapitalStillBlocksTests(_Case):
 
         self.assertOutcome(by_limit, OUTCOME_WAIT, REASON_SYMBOL_OWNED)
         self.assertOutcome(by_position, OUTCOME_WAIT, REASON_SYMBOL_OWNED)
-        self.assertOutcome(by_cap, OUTCOME_WAIT, REASON_PORTFOLIO_AGGREGATE_CAP)
+        self.assertOutcome(by_cap, OUTCOME_ALLOW, REASON_ELIGIBLE)
         self.assertEqual(self.facts_of(by_cap)["occupied_ro"], 19)
         self.assertEqual(self.facts_of(by_cap)["isolated_shadow_ro"], 19)
 
@@ -240,9 +242,14 @@ class FreshFactsReadReuseTests(_Case):
                          mock.patch.object(store, "load_robot_candidates",
                                            side_effect=AssertionError("full candidate read")), \
                          mock.patch.object(store, "load_robot_candidates_for_portfolio",
-                                           wraps=store.load_robot_candidates_for_portfolio) as views:
+                                           side_effect=AssertionError("legacy portfolio read")), \
+                         mock.patch.object(store, "load_robot_candidates_by_status",
+                                           wraps=store.load_robot_candidates_by_status) as approved, \
+                         mock.patch.object(store, "load_native_monitor_portfolio_candidates",
+                                           wraps=store.load_native_monitor_portfolio_candidates) as compact:
                         after = robot_autopilot_shadow._fresh_facts(store, ACCOUNT, **kwargs)
-                    views.assert_called_once_with(ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+                    approved.assert_called_once_with(ACCOUNT, ("APPROVED",))
+                    self.assertEqual(compact.call_count, 1)
                     self.assertEqual(after, before)
                     self.assertEqual(after.portfolio_facts["audit_sequence"], len(decisions) + 1)
                     self.assertEqual(after.portfolio_facts["available"], not ambiguous)
@@ -262,11 +269,16 @@ class FreshFactsReadReuseTests(_Case):
              mock.patch.object(store, "load_robot_candidates",
                                side_effect=AssertionError("full candidate read")), \
              mock.patch.object(store, "load_robot_candidates_for_portfolio",
-                               wraps=store.load_robot_candidates_for_portfolio) as views:
+                               side_effect=AssertionError("legacy portfolio read")), \
+             mock.patch.object(store, "load_robot_candidates_by_status",
+                               wraps=store.load_robot_candidates_by_status) as approved, \
+             mock.patch.object(store, "load_native_monitor_portfolio_candidates",
+                               wraps=store.load_native_monitor_portfolio_candidates) as compact:
             admitted = self.arrive("fresh", "FREEUSDT")
         self.assertOutcome(admitted, OUTCOME_ALLOW, REASON_ELIGIBLE)
         self.assertEqual(decisions.call_count, 1)
-        views.assert_called_once_with(ACCOUNT, plan_only_status="BOX_PLAN_ONLY")
+        approved.assert_called_once_with(ACCOUNT, ("APPROVED",))
+        self.assertEqual(compact.call_count, 1)
         self.assertEqual(self.facts_of(admitted)["audit_sequence"], 3)
 
 

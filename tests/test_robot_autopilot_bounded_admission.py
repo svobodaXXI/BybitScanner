@@ -1,13 +1,16 @@
 """FIX-2: bounded PAPER_AUTO reads preserve full-history admission and latch semantics."""
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from terminal.application import robot_autopilot as ap
 from terminal.application import robot_autopilot_shadow as shadow
+from terminal.application.robot_portfolio import collect_portfolio_facts
 from terminal.domain.models import Symbol
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_robot_autopilot_shadow import ACCOUNT, _Db, _wedge
@@ -153,7 +156,14 @@ class BoundedAdmissionTests(unittest.TestCase):
         self.assertIsNone(ap._previous_latch(tomorrow, "2026-10-15"))
 
     def test_full_and_bounded_admissions_have_identical_audit_and_side_effects(self):
-        for scenario in ("allow", "wait", "reject", "ambiguous", "pending", "cap", "latch"):
+        def legacy_portfolio(store, account, decisions):
+            return (collect_portfolio_facts(
+                store, account, auto_decisions=decisions,
+                robot_candidates=store.load_robot_candidates_for_portfolio(
+                    account, plan_only_status="BOX_PLAN_ONLY")), None)
+
+        for scenario in ("allow", "wait", "reject", "ambiguous", "pending", "cap", "latch",
+                         "terminal_handoff"):
             outcomes = []
             for full in (True, False):
                 with self.subTest(scenario=scenario, full=full), tempfile.TemporaryDirectory() as tmp:
@@ -178,9 +188,22 @@ class BoundedAdmissionTests(unittest.TestCase):
                             db.store._connection.execute(
                                 "INSERT INTO position_projections VALUES ('paper','linear','LEGACYUSDT',0,"
                                 "'Long','4751','1','0','0','4751','synced',1,10)")
+                        if scenario == "terminal_handoff":
+                            db.store.create_robot_candidate(
+                                candidate_id="seed", trading_account_id=ACCOUNT,
+                                symbol=Symbol("SEEDUSDT"), status="APPROVED",
+                                signal_snapshot={"pattern": "Triangle Compression"},
+                                approved_at_ms=1, updated_at_ms=1)
+                            db.store._connection.execute(
+                                "UPDATE robot_candidates SET status='CLOSED' "
+                                "WHERE candidate_id='seed'")
                         loader = (lambda account, **kw: db.store.load_robot_auto_decisions(account)
                                   ) if full else db.store.load_robot_auto_decisions_for_admission
                         with patch.object(db.store, "load_robot_auto_decisions_for_admission", loader), \
+                             patch.object(
+                                 shadow, "_arrival_portfolio_facts",
+                                 side_effect=(legacy_portfolio if full
+                                              else shadow._arrival_portfolio_facts)), \
                              patch.object(shadow, "paper_daily_equity_facts_in_transaction",
                                           return_value=_equity("-8" if scenario == "latch" else "0")):
                             if scenario == "wait":
@@ -198,7 +221,8 @@ class BoundedAdmissionTests(unittest.TestCase):
                         self.assertEqual(snapshot, footprint(db.store))
                         self.assertEqual(json.loads(first.decision.facts_json)["portfolio_facts"]
                                          ["audit_sequence"], 302)
-                        expected = {"allow":"ALLOW", "pending":"ALLOW", "reject":"REJECT"}.get(scenario, "WAIT")
+                        expected = {"allow":"ALLOW", "pending":"ALLOW", "terminal_handoff":"ALLOW",
+                                    "reject":"REJECT"}.get(scenario, "WAIT")
                         self.assertEqual(first.result.outcome, expected)
                         outcomes.append((first.result, first.decision, snapshot))
                     finally:
@@ -226,6 +250,87 @@ class BoundedAdmissionTests(unittest.TestCase):
         for result in (first, second):
             self.assertEqual(json.loads(result.decision.facts_json)["portfolio_facts"]["open_exposure_usdt"], "0")
         self.assertEqual(self.db.store.count_robot_auto_decisions(ACCOUNT), 303)
+
+    def test_p0_mixed_arrival_profile_201_approved_and_terminal_history(self):
+        store = self.db.store
+        active = []
+        history = []
+        for index in range(201):
+            snapshot = {"pattern": "Triangle Compression", "symbol": f"ACTIVE{index}USDT"}
+            raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            state = json.dumps({
+                "pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                "entry_capital_stage": {
+                    "stage": "TARGETING_ONLY_V1", "snapshot_sha256": digest,
+                },
+            }, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            active.append((f"active-{index}", ACCOUNT.value, f"ACTIVE{index}USDT",
+                           "APPROVED", raw, digest, state, 1, index + 1, index + 1))
+        for index in range(600):
+            snapshot = {"pattern": "Triangle Compression", "symbol": f"OLD{index}USDT"}
+            raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            history.append((f"closed-{index}", ACCOUNT.value, f"OLD{index}USDT",
+                            "CLOSED", raw, digest, None, 0, 1, 1))
+        store._connection.executemany(
+            "INSERT INTO robot_candidates VALUES (?,?,?,?,?,?,?,?,?,?)", active + history)
+        _wedge(self.db.candidates, "mixed-arrival", symbol="FRESHUSDT")
+
+        def legacy_portfolio(store, account, decisions):
+            from terminal.application.robot_portfolio import collect_portfolio_facts
+            portfolio = collect_portfolio_facts(
+                store, account, auto_decisions=decisions,
+                robot_candidates=store.load_robot_candidates_for_portfolio(
+                    account, plan_only_status="BOX_PLAN_ONLY"))
+            return portfolio, None
+
+        def run(*, legacy=False):
+            with store.autopilot_decision_transaction():
+                candidate = shadow._resolve_candidate(
+                    store, ACCOUNT, source=shadow.SOURCE_SCANNER,
+                    candidate_ref="mixed-arrival", candidate_store_dir=self.db.candidates)
+                decisions = bounded(store, candidate.ref, candidate.source_identity)
+                traced = []
+                store._connection.set_trace_callback(traced.append)
+                started = time.perf_counter()
+                try:
+                    context = (patch.object(
+                        shadow, "_arrival_portfolio_facts",
+                        side_effect=legacy_portfolio) if legacy else patch.object(
+                            shadow, "_arrival_portfolio_facts",
+                            wraps=shadow._arrival_portfolio_facts))
+                    with context:
+                        facts = shadow._fresh_facts(
+                            store, ACCOUNT, mode=shadow.PAPER_AUTO_MODE,
+                            candidate=candidate, decisions=decisions,
+                            protection_healthy=lambda: True,
+                            candidate_fresh=lambda *_: True, now_ms=NOW,
+                            decision_count=store.count_robot_auto_decisions(ACCOUNT),
+                            daily_marks=lambda: ({}, 5000))
+                finally:
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    store._connection.set_trace_callback(None)
+            return facts, len(traced), elapsed_ms
+
+        run(legacy=True)
+        run()
+        legacy_samples = [run(legacy=True) for _ in range(3)]
+        optimized_samples = [run() for _ in range(3)]
+        legacy, legacy_statements, _ = legacy_samples[-1]
+        optimized, optimized_statements, _ = optimized_samples[-1]
+        legacy_ms = sorted(sample[2] for sample in legacy_samples)[1]
+        optimized_ms = sorted(sample[2] for sample in optimized_samples)[1]
+        self.assertEqual(optimized, legacy)
+        self.assertEqual(shadow.evaluate_auto_admission(optimized),
+                         shadow.evaluate_auto_admission(legacy))
+        self.assertEqual(shadow.evaluate_auto_admission(optimized).outcome, "ALLOW")
+        self.assertLess(optimized_statements * 4, legacy_statements)
+        print("P0 mixed arrival: 201 APPROVED + 600 terminal; "
+              f"SQL {legacy_statements} -> {optimized_statements}; warm median "
+              f"{legacy_ms:.2f} ms -> {optimized_ms:.2f} ms")
 
 
 if __name__ == "__main__":
