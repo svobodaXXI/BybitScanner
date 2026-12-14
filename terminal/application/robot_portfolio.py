@@ -18,7 +18,8 @@ from typing import Iterable
 from robot_state_machine import TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS
 from terminal.domain.models import Category, PositionKey, TradingAccountId
 from terminal.persistence.sqlite_store import (
-    PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord, SQLiteStore,
+    PersistenceError, RobotAutoDecisionRecord, RobotCandidateRecord,
+    RobotPristineTargetingProof, SQLiteStore,
 )
 from terminal.persistence.source_terminal_events import (
     SourceTerminalEventError, load_terminal_identities, source_terminal_events_path,
@@ -114,7 +115,43 @@ def _targeting_pristine(store, account, candidate):
                 account, Category.LINEAR, candidate.symbol, 0)) is None)
 
 
-def _unreserved_targeting(store, account, candidate, *, verified_candidate=None):
+def _batch_pristine_targeting(
+    account, candidate, proof: RobotPristineTargetingProof,
+) -> bool:
+    """Equivalent fast path for the strict never-mutated batch subset.
+
+    Box keeps its canonical per-candidate proof because its source ownership
+    also includes a latched-stop shadow outside the portfolio row bundle.
+    """
+    state = candidate.robot_state or {}
+    pattern = candidate.signal_snapshot.get("pattern")
+    direction = {**dict.fromkeys(TRIANGLE_PATTERNS | HEAD_SHOULDERS_PATTERNS),
+                 "Falling Wedge": "LONG", "Rising Wedge": "SHORT"}
+    if (account.value != "paper" or candidate.status != "APPROVED"
+            or candidate.trading_account_id != account
+            or state.get("pattern") != pattern
+            or state.get("execution") not in (None, {})
+            or pattern == "IKIGAI_BOX"):
+        return False
+    if (pattern not in direction
+            or state.get("direction") != direction[pattern]
+            or state.get("phase") != "WAITING_BREAKOUT"):
+        return False
+    if pattern in TRIANGLE_PATTERNS | HEAD_SHOULDERS_PATTERNS:
+        return proof.attempt_index is None
+    try:
+        risk = (None if proof.reserved_risk_usdt is None
+                else Decimal(proof.reserved_risk_usdt))
+    except (ArithmeticError, ValueError, TypeError):
+        return False
+    return (proof.attempt_index == 1 and risk is not None
+            and risk.is_finite() and risk > 0)
+
+
+def _unreserved_targeting(
+    store, account, candidate, *, verified_candidate=None,
+    batch_proof: RobotPristineTargetingProof | None = None,
+):
     """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
     state = candidate.robot_state or {}
     if state.get("entry_capital_stage") != {
@@ -129,7 +166,9 @@ def _unreserved_targeting(store, account, candidate, *, verified_candidate=None)
     return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
             and full.state_revision == candidate.state_revision
             and full.robot_state == candidate.robot_state
-            and _targeting_pristine(store, account, full))
+            and ((batch_proof is not None
+                  and _batch_pristine_targeting(account, full, batch_proof))
+                 or _targeting_pristine(store, account, full)))
 
 
 def stage_native_wedge_targeting(store, account, record, *, now_ms):
@@ -457,6 +496,16 @@ def collect_portfolio_facts(
         owners = {}
         reservations = {}
         symbols = set()
+        marked_targeting = any(
+            (candidate.robot_state or {}).get("entry_capital_stage") == {
+                "stage": TARGETING_CAPITAL_STAGE,
+                "snapshot_sha256": candidate.snapshot_sha256,
+            }
+            for candidate in candidates.values()
+        )
+        batch_proofs = ({proof.candidate_id: proof for proof in
+                         store.load_pristine_targeting_proofs(account)}
+                        if marked_targeting else {})
 
         # A Box plan and its handed-off Robot candidate are one physical idea
         # only when both immutable snapshot lineage and Robot state agree.
@@ -529,7 +578,8 @@ def collect_portfolio_facts(
         for c in candidates.values():
             if c.status in {"APPROVED", "OPEN"}:
                 if _unreserved_targeting(
-                        store, account, c, verified_candidate=verified.get(c.candidate_id)):
+                        store, account, c, verified_candidate=verified.get(c.candidate_id),
+                        batch_proof=batch_proofs.get(c.candidate_id)):
                     # Symbol ownership survives; only the monetary RO is deferred.
                     symbols.add(c.symbol.value)
                     targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,

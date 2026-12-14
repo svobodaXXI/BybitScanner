@@ -709,6 +709,15 @@ class RobotTradeRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class RobotPristineTargetingProof:
+    """Strict account-snapshot proof for the common never-mutated target."""
+
+    candidate_id: str
+    attempt_index: int | None
+    reserved_risk_usdt: object | None
+
+
+@dataclass(frozen=True, slots=True)
 class PaperProtectionObligationRecord:
     obligation_id: str
     trade_id: str
@@ -7434,6 +7443,72 @@ class SQLiteStore:
             ).fetchone() is not None:
                 return False
         return True
+
+    def load_pristine_targeting_proofs(
+        self, account: TradingAccountId,
+    ) -> tuple[RobotPristineTargetingProof, ...]:
+        """Batch the strict common subset of targeting/nonexecution proofs.
+
+        Returned candidates have no durable symbol mutation at all.  This is
+        deliberately narrower than ``prove_approved_candidate_never_traded``
+        (which can accept fully witnessed old cancelled orders); callers must
+        retain that canonical method as the fallback for every omitted row.
+        The caller owns the admission transaction, so this is not a cache.
+        """
+        self._assert_owner()
+        rows = self._connection.execute(
+            """SELECT c.candidate_id, a.attempt_index, a.reserved_risk_usdt
+               FROM robot_candidates c
+               LEFT JOIN robot_reentry_attempts a
+                 ON a.trading_account_id=c.trading_account_id
+                AND a.candidate_id=c.candidate_id
+               WHERE c.trading_account_id=?
+                 AND c.status='APPROVED'
+                 AND typeof(c.approved_at_ms)='integer' AND c.approved_at_ms>0
+                 AND (SELECT COUNT(*) FROM robot_candidates active
+                      WHERE active.trading_account_id=c.trading_account_id
+                        AND active.symbol=c.symbol
+                        AND (active.status IS NULL OR active.status IN ('APPROVED','OPEN'))) = 1
+                 AND NOT EXISTS (SELECT 1 FROM position_projections p
+                     WHERE p.trading_account_id=c.trading_account_id AND p.symbol=c.symbol)
+                 AND NOT EXISTS (SELECT 1 FROM paper_limit_orders l
+                     WHERE l.trading_account_id=c.trading_account_id AND l.symbol=c.symbol)
+                 AND NOT EXISTS (SELECT 1 FROM executions e
+                     WHERE e.trading_account_id=c.trading_account_id AND e.symbol=c.symbol)
+                 AND NOT EXISTS (SELECT 1 FROM trading_commands x
+                     WHERE x.trading_account_id=c.trading_account_id AND x.symbol=c.symbol)
+                 AND NOT EXISTS (SELECT 1 FROM paper_protection_obligations o
+                     WHERE o.trading_account_id=c.trading_account_id AND o.symbol=c.symbol)
+                 AND NOT EXISTS (SELECT 1 FROM reconciliation_checkpoints r
+                     WHERE r.trading_account_id=c.trading_account_id AND r.symbol=c.symbol)
+                 AND NOT EXISTS (SELECT 1 FROM protection_projections p
+                     WHERE p.trading_account_id=c.trading_account_id
+                       AND p.category='linear' AND p.symbol=c.symbol AND p.position_idx=0)
+                 AND NOT EXISTS (SELECT 1 FROM robot_trades t
+                     WHERE t.trading_account_id=c.trading_account_id
+                       AND t.candidate_id=c.candidate_id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM robot_trades t
+                     JOIN robot_reentry_attempts peer
+                       ON peer.trading_account_id=t.trading_account_id
+                      AND peer.candidate_id=t.candidate_id
+                     WHERE a.campaign_id IS NOT NULL
+                       AND peer.trading_account_id=a.trading_account_id
+                       AND peer.campaign_id=a.campaign_id)
+               ORDER BY c.approved_at_ms, c.candidate_id""",
+            (account.value,),
+        ).fetchall()
+        proofs = []
+        for row in rows:
+            proofs.append(RobotPristineTargetingProof(
+                candidate_id=row["candidate_id"],
+                attempt_index=(None if row["attempt_index"] is None
+                               else int(row["attempt_index"])),
+                # Parse only for Wedge below.  A malformed risk on another
+                # pattern must retain the canonical fallback's exact result.
+                reserved_risk_usdt=row["reserved_risk_usdt"],
+            ))
+        return tuple(proofs)
 
     def save_robot_candidate_state(
         self, candidate_id: str, *, status: str, robot_state: dict[str, object],
