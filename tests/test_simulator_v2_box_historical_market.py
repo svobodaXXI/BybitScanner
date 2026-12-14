@@ -334,7 +334,9 @@ class HistoricalBoxMarketTests(TestCase):
         offsets = (-1000, 2000, 8000, 9000, 12_000, 13_000, 19_000)
         books = tuple(ReconstructedBook(
             SYMBOL, 0, i+10, BEGIN+t, BEGIN+t,
-            ((D("100"), D(q)),), ((D("102"), D("10")),),
+            # The shared native measurement requires five fixed bid levels.
+            ((D("100"), D(q)),) + tuple((D(price), D("10")) for price in range(99, 95, -1)),
+            ((D("102"), D("10")),),
         ) for i, (t, q) in enumerate(zip(offsets, ("10","6","10","10","6","10","10"))))
         prints = tuple(TakerPrint(SYMBOL, str(i), BEGIN+t, "Sell", D("100"), D("4"))
                        for i, t in enumerate((1000, 11_000)))
