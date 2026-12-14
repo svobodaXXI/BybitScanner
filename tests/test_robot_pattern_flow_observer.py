@@ -2720,7 +2720,12 @@ class ObserverTests(unittest.TestCase):
                 self._triangle_selected_recent_lease(
                     ascending=ascending, descending=descending, native_pool=True)
 
-    def _triangle_selected_recent_lease(self, *, ascending, descending=False, native_pool=False):
+    def test_native_pool_retains_first_crossing_refusal(self):
+        self._triangle_selected_recent_lease(
+            ascending=True, native_pool=True, retain_crossing=True)
+
+    def _triangle_selected_recent_lease(self, *, ascending, descending=False, native_pool=False,
+                                        retain_crossing=False):
         from copy import deepcopy
         from dataclasses import replace
         from robot_state_machine import initialize_triangle_from_m5, triangle_flow_bounds
@@ -2872,12 +2877,31 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(rest.requests, [])
                         self.assertEqual(notifications, [])
                         self.assertFalse(witness.exists())
+                        if retain_crossing:
+                            ordinary_pending = observer._native_refusal_pending
+                            self.assertIsNotNone(ordinary_pending)
+                            # Same native fixture, directional acceleration but
+                            # all prints outside the frozen boundary. The first
+                            # ordinary refusal already consumed its minute budget.
+                            snapshots[0] = {**detached, "tape": {**tape, "prints": tuple(
+                                replace(p, price=p.price + Decimal("3")) for p in tape["prints"])}}
+                            self.assertIsNone(observer._sync_flow_probe((record,)))
+                            self.assertEqual(observer._native_stage_counts.get(
+                                "boundary_trigger_crossing_absent"), 1)
+                            self.assertEqual(rest.requests, [])
+                            self.assertEqual(notifications, [])
+                            self.assertFalse(witness.exists())
+                            observer._flush_native_refusal()
+                            first = witness.read_bytes()
+                            self.assertFalse(observer._native_refusal_due(now + 60_000))
+                            self.assertFalse(observer._native_refusal_due(now + 60_000, crossing=True))
+                            self.assertIsNone(observer._native_refusal_pending)
                         snapshots[0] = detached
                         selected = observer._sync_flow_probe((record,))
                         self.assertIsNotNone(selected)
                         self.assertEqual(selected[0], record)
                         self.assertEqual(observer._native_stage_counts.get("actionable"), 1)
-                        self.assertEqual(boundary.call_count, 2)
+                        self.assertEqual(boundary.call_count, 3 if retain_crossing else 2)
                         self.assertEqual(boundary.call_args.kwargs["directions"],
                                          observer._boundary_scope(record, now))
                         self.assertTrue(observer.recent_once())
@@ -2887,9 +2911,30 @@ class ObserverTests(unittest.TestCase):
                     self.assertEqual(receipt["pattern"], record.signal_snapshot["pattern"])
                     self.assertEqual(receipt["decision_ms"], now)
                     self.assertEqual(receipt["reason"], "boundary_trigger_absent")
-                    self.assertIn("boundary_trigger_acceleration_absent", receipt["diagnostic_labels"])
+                    self.assertIn("boundary_trigger_crossing_absent" if retain_crossing else
+                                  "boundary_trigger_acceleration_absent", receipt["diagnostic_labels"])
                     self.assertEqual(receipt["directions"], list(observer._boundary_scope(record, now)))
-                    self.assertTrue(all(p["price"] == "101" for p in receipt["prints"]))
+                    if retain_crossing:
+                        self.assertEqual(witness.read_bytes(), first)
+                        self.assertTrue(all(Decimal(p["price"]) > 101 for p in receipt["prints"]))
+                        self.assertFalse(receipt["trading_authorized"])
+                        self.assertFalse(receipt["source_complete"])
+                        # A restarted observer of the same installed build
+                        # must not overwrite the retained crossing with a new
+                        # ordinary pending observation.
+                        restarted = PatternFlowObserver(
+                            SimpleNamespace(), rest, "unused", clock_ms=lambda: now,
+                            native_refusal_capture_path=witness)
+                        try:
+                            restarted._native_refusal_pending = ordinary_pending
+                            restarted._flush_native_refusal()
+                            self.assertEqual(witness.read_bytes(), first)
+                            self.assertFalse(restarted._native_refusal_due(now + 60_000))
+                            self.assertFalse(restarted._native_refusal_due(now + 60_000, crossing=True))
+                        finally:
+                            restarted.close()
+                    else:
+                        self.assertTrue(all(p["price"] == "101" for p in receipt["prints"]))
                     self.assertTrue(receipt["prints"])
                     self.assertEqual(observer._native_stage_counts.get("fixed_trigger_absent", 0), 0)
                     self.assertEqual(observer._native_stage_counts.get("pool_exception", 0), 0)
