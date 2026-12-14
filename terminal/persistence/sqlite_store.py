@@ -6691,18 +6691,20 @@ class SQLiteStore:
     def load_native_monitor_portfolio_candidates(
         self, trading_account_id: TradingAccountId, *,
         approved_candidates: Iterable[RobotCandidateRecord], plan_only_status: str,
+        decision_candidate_refs: Iterable[str] = (),
     ) -> tuple[RobotCandidateRecord | RobotCandidatePortfolioView, ...]:
-        """Exact candidate closure for the native monitor's empty-audit snapshot.
+        """Exact candidate closure for the native monitor's bounded audit snapshot.
 
         ``approved_candidates`` must be the complete full-record APPROVED cohort
         read by the caller inside the same ``read_snapshot``. Reuse those rows;
-        read only the remaining candidates which can affect portfolio facts when
-        ``auto_decisions=()``: OPEN candidates, durable Robot state/ownership,
-        Box lineage, Box order owners and open Robot trades. Retain every named
-        source even if its status is invalid for a Box handoff, and keep the
-        original read set for referenced Box plans (including closed trades).
-        The lineage CTE still evaluates non-plan lineage and every non-null
-        historical state is retained so ambiguous ownership cannot disappear.
+        read only the remaining candidates which can affect portfolio facts:
+        OPEN candidates, durable Robot state/ownership, Box lineage, Box order
+        owners, open Robot trades, and candidates named by the supplied bounded
+        SHADOW decisions. Retain every named source even if its status is invalid
+        for a Box handoff, and keep the original read set for referenced Box plans
+        (including closed trades). The lineage CTE still evaluates non-plan
+        lineage and every non-null historical state is retained so ambiguous
+        ownership cannot disappear.
         """
         self._assert_owner()
         approved = tuple(approved_candidates)
@@ -6713,6 +6715,9 @@ class SQLiteStore:
             raise ValueError("invalid same-snapshot APPROVED candidate cohort")
         if plan_only_status != "BOX_PLAN_ONLY":
             raise ValueError("native monitor candidate closure requires BOX_PLAN_ONLY")
+        decision_refs = tuple(sorted(set(decision_candidate_refs)))
+        if any(not isinstance(ref, str) or not ref for ref in decision_refs):
+            raise ValueError("invalid bounded decision candidate reference")
 
         account = trading_account_id.value
         materialized = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
@@ -6747,12 +6752,15 @@ class SQLiteStore:
                      AND {lineage} IS NOT NULL),
                named_sources(candidate_id) AS {materialized}(
                    SELECT DISTINCT source_id FROM linked),
+               decision_roots(candidate_id) AS {materialized}(
+                   SELECT value FROM json_each(?)),
                roots(candidate_id) AS {materialized}(
                    SELECT candidate_id FROM linked
                    UNION SELECT candidate_id FROM box_order_ownership
                          WHERE trading_account_id=?
                    UNION SELECT candidate_id FROM robot_trades
-                         WHERE trading_account_id=? AND exit_time_ms IS NULL),
+                         WHERE trading_account_id=? AND exit_time_ms IS NULL
+                   UNION SELECT candidate_id FROM decision_roots),
                reachable AS (
                    SELECT {columns}, CASE
                        WHEN candidate_id IN (SELECT candidate_id FROM linked)
@@ -6776,7 +6784,8 @@ class SQLiteStore:
                        UNION SELECT candidate_id FROM box_order_ownership WHERE trading_account_id=?
                        UNION SELECT candidate_id FROM robot_trades WHERE trading_account_id=?))
                SELECT json_group_array(json_array({packed_columns})) FROM reachable""",
-            (account, account, account, account, plan_only_status, plan_only_status,
+            (account, json.dumps(decision_refs), account, account, account,
+             plan_only_status, plan_only_status,
              account, plan_only_status, account, account),
         ).fetchone()[0]
         rows = json.loads(packed)

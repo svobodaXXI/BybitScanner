@@ -463,7 +463,11 @@ def _arrival_portfolio_facts(
         if legacy else
         store.load_native_monitor_portfolio_candidates(
             account, approved_candidates=approved,
-            plan_only_status="BOX_PLAN_ONLY")
+            plan_only_status="BOX_PLAN_ONLY",
+            decision_candidate_refs=(
+                decision.candidate_ref for decision in decisions
+                if decision.mode == "SHADOW" and decision.outcome == "ALLOW"
+            ))
     )
     snapshots: list[PortfolioReadSnapshot] = []
     portfolio = collect_portfolio_facts(

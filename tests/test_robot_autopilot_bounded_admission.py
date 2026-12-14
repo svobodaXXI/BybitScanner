@@ -162,7 +162,8 @@ class BoundedAdmissionTests(unittest.TestCase):
                 robot_candidates=store.load_robot_candidates_for_portfolio(
                     account, plan_only_status="BOX_PLAN_ONLY")), None)
 
-        for scenario in ("allow", "wait", "reject", "ambiguous", "pending", "cap", "latch"):
+        for scenario in ("allow", "wait", "reject", "ambiguous", "pending", "cap", "latch",
+                         "terminal_handoff"):
             outcomes = []
             for full in (True, False):
                 with self.subTest(scenario=scenario, full=full), tempfile.TemporaryDirectory() as tmp:
@@ -187,6 +188,15 @@ class BoundedAdmissionTests(unittest.TestCase):
                             db.store._connection.execute(
                                 "INSERT INTO position_projections VALUES ('paper','linear','LEGACYUSDT',0,"
                                 "'Long','4751','1','0','0','4751','synced',1,10)")
+                        if scenario == "terminal_handoff":
+                            db.store.create_robot_candidate(
+                                candidate_id="seed", trading_account_id=ACCOUNT,
+                                symbol=Symbol("SEEDUSDT"), status="APPROVED",
+                                signal_snapshot={"pattern": "Triangle Compression"},
+                                approved_at_ms=1, updated_at_ms=1)
+                            db.store._connection.execute(
+                                "UPDATE robot_candidates SET status='CLOSED' "
+                                "WHERE candidate_id='seed'")
                         loader = (lambda account, **kw: db.store.load_robot_auto_decisions(account)
                                   ) if full else db.store.load_robot_auto_decisions_for_admission
                         with patch.object(db.store, "load_robot_auto_decisions_for_admission", loader), \
@@ -211,7 +221,8 @@ class BoundedAdmissionTests(unittest.TestCase):
                         self.assertEqual(snapshot, footprint(db.store))
                         self.assertEqual(json.loads(first.decision.facts_json)["portfolio_facts"]
                                          ["audit_sequence"], 302)
-                        expected = {"allow":"ALLOW", "pending":"ALLOW", "reject":"REJECT"}.get(scenario, "WAIT")
+                        expected = {"allow":"ALLOW", "pending":"ALLOW", "terminal_handoff":"ALLOW",
+                                    "reject":"REJECT"}.get(scenario, "WAIT")
                         self.assertEqual(first.result.outcome, expected)
                         outcomes.append((first.result, first.decision, snapshot))
                     finally:
