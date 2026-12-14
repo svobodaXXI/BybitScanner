@@ -110,7 +110,8 @@ def _daily_loss_gate(
             marks, max_age_ms = {}, 0  # no proven mark -> unavailable for open positions
     equity = paper_daily_equity_facts_in_transaction(
         store, account, as_of_ms=now_ms, marks=marks, max_mark_age_ms=max_age_ms,
-        _portfolio_snapshot=_portfolio_snapshot)
+        **({"_portfolio_snapshot": _portfolio_snapshot}
+           if _portfolio_snapshot is not None else {}))
     return daily_loss_gate_facts(equity, decisions, enabled=enabled)
 
 @dataclass(frozen=True, slots=True)

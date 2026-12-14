@@ -171,7 +171,9 @@ def read_account_facts(
     gate = _daily_loss_gate(
         reader, account, now_ms=now_ms, decisions=decisions,
         enabled=daily_loss_gate_enabled(os.environ if environ is None else environ),
-        daily_marks=daily_marks, _portfolio_snapshot=_portfolio_snapshot)
+        daily_marks=daily_marks,
+        **({"_portfolio_snapshot": _portfolio_snapshot}
+           if _portfolio_snapshot is not None else {}))
 
     committed: list[Any] = []
     if _portfolio_snapshot is not None and _portfolio_snapshot.account != account:
