@@ -267,7 +267,8 @@ export function buildEditorGeometryReview(input: {
   signalId: string;
   snapshotRevision: string;
   barsSha256: string;
-  label: GeometryReviewDraft["label"];
+  label: GeometryReviewDraft["label"] | "AUTO";
+  lastSavedReviewLabel?: GeometryReviewDraft["label"];
   correctedPattern?: GeometryReviewDraft["corrected_pattern"];
   referenceDrawings: readonly DrawingObject[];
   editableDrawings: readonly DrawingObject[];
@@ -289,21 +290,38 @@ export function buildEditorGeometryReview(input: {
   });
   if (input.editableDrawings.length !== normalized.length)
     throw new Error("Unexpected extra drawings in the correction");
-  const draft = buildGeometryReviewDraft({ ...input, drawings: normalized });
-  if (input.label === "GEOMETRY_CORRECTED" || input.label === "CONFIRMED" ||
-      input.label === "PATTERN_CORRECTED") {
+  let label = input.label;
+  if (label === "AUTO" || label === "GEOMETRY_CORRECTED" || label === "CONFIRMED" ||
+      label === "PATTERN_CORRECTED") {
     // A confirmed original must match the owner's visible editable geometry.
     // Otherwise the review would silently discard the correction and poison
     // the source-positive examples used for offline detector evaluation.
     const original = serializeReviewDrawings(input.referenceDrawings, input.frozenCandles);
     const owner = serializeReviewDrawings(normalized, input.frozenCandles);
-    const unchanged = JSON.stringify(original) === JSON.stringify(owner);
-    if (input.label === "GEOMETRY_CORRECTED" && unchanged)
+    const unchanged = original.every((line, i) => {
+      const edited = owner[i];
+      if (JSON.stringify(line) === JSON.stringify(edited)) return true;
+      if (!input.referenceDrawings[i].reviewOnlySecondAnchor ||
+          line.type !== "ray" || edited.type !== "ray") return false;
+      const [first, second] = edited.anchors;
+      return first.bar_open_time_ms === line.anchors[0].bar_open_time_ms &&
+        first.price === line.anchors[0].price && second.price === first.price &&
+        second.bar_open_time_ms > first.bar_open_time_ms;
+    });
+    // Resolve the save button's label from the same semantic comparison as
+    // the explicit-label guard. Never turn a virtual handle slide into an edit.
+    if (label === "AUTO") {
+      label = !unchanged ? "GEOMETRY_CORRECTED"
+        : input.correctedPattern !== undefined ? "PATTERN_CORRECTED"
+          : input.lastSavedReviewLabel === "FALSE_POSITIVE" || input.lastSavedReviewLabel === "UNCERTAIN"
+            ? input.lastSavedReviewLabel : "CONFIRMED";
+    }
+    if (label === "GEOMETRY_CORRECTED" && unchanged)
       throw new Error("No geometry changes to submit");
-    if ((input.label === "CONFIRMED" || input.label === "PATTERN_CORRECTED") && !unchanged)
+    if ((label === "CONFIRMED" || label === "PATTERN_CORRECTED") && !unchanged)
       throw new Error("Линии изменены: передайте исправление геометрии");
   }
-  return draft;
+  return buildGeometryReviewDraft({ ...input, label, drawings: normalized });
 }
 
 

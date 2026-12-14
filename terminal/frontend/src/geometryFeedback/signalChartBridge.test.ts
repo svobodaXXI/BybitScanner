@@ -317,8 +317,20 @@ describe("directional triangle review-only two-anchor level", () => {
     };
     expect(() => buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED" })).toThrow(/No geometry changes/);
     expect(buildEditorGeometryReview({ ...input, label: "CONFIRMED" }).corrected_boundaries).toEqual([]);
+    upper.anchors[1].logical = 1;
+    expect(() => buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED" })).toThrow(/No geometry changes/);
+    expect(buildEditorGeometryReview({ ...input, label: "PATTERN_CORRECTED", correctedPattern: "Triangle" })
+      .corrected_boundaries).toEqual([]);
+    // Exercise the same automatic label selection as the actual save button.
+    expect(buildEditorGeometryReview({ ...input, label: "AUTO", correctedPattern: "Triangle" }))
+      .toMatchObject({ label: "PATTERN_CORRECTED", corrected_pattern: "Triangle", corrected_boundaries: [] });
+    expect(buildEditorGeometryReview({ ...input, label: "AUTO" }).label).toBe("CONFIRMED");
+    expect(buildEditorGeometryReview({ ...input, label: "AUTO", lastSavedReviewLabel: "UNCERTAIN" }).label)
+      .toBe("UNCERTAIN");
+    upper.anchors[1].logical = 2;
     upper.anchors[1].price = 11;
-    const draft = buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED", correctedPattern: "Triangle" });
+    const draft = buildEditorGeometryReview({ ...input, label: "AUTO", correctedPattern: "Triangle" });
+    expect(draft.label).toBe("GEOMETRY_CORRECTED");
     expect(draft.corrected_boundaries[0]).toEqual({ id: "upper", type: "ray", anchors: [at(0, 12), at(2, 11)] });
     const reopened = restoreSavedSignalCorrection(projected.referenceDrawings, draft.corrected_boundaries, candles);
     expect(reopened).toEqual(projected.editableDrawings);

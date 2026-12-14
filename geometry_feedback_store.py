@@ -100,7 +100,20 @@ def review_boundary_baseline(snapshot: dict, original: dict, corrected_kind: str
     ]}
 
 
-def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
+def review_anchor_changes(original: dict, baseline: dict, corrected: dict) -> list[int]:
+    """Indices of actual edits, excluding a virtual handle slide along its level."""
+    before, after = baseline["anchors"], corrected["anchors"]
+    flat_review = (
+        original["kind"] == "horizontal-ray" and corrected["kind"] == "ray"
+        and before[0]["price"] == before[1]["price"]
+        and after[0]["price"] == after[1]["price"] == before[0]["price"]
+    )
+    return [i for i, (old, new) in enumerate(zip(before, after))
+            if old != new and not (flat_review and i == 1)]
+
+
+def _normalize(payload: dict, snapshot: dict, *, review_bars=None,
+               allow_stored_representation_only: bool = False) -> dict:
     optional_context = {"context_as_of_ms", "context_bars_sha256"}
     optional_fields = optional_context | {"corrected_pattern"}
     if not isinstance(payload, dict) or payload.get("schema_version") != 1 or set(payload) - {"note"} - optional_fields != {
@@ -167,6 +180,7 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
             supplied[boundary_id] = boundary
         normalized = []
         baselines = []
+        changed = False
         for original in snapshot["boundaries"]:
             item = supplied[original["boundary_id"]]
             anchors = item["anchors"]
@@ -184,9 +198,12 @@ def _normalize(payload: dict, snapshot: dict, *, review_bars=None) -> dict:
                     raise GeometryFeedbackError("anchor_not_in_frozen_window")
                 previous = at
                 converted.append({"bar_open_time_ms": at, "price": _valid_price(anchor["price"])})
-            normalized.append({"boundary_id": original["boundary_id"], "kind": baseline["kind"], "anchors": converted})
-        # Equivalent review representation alone is not an owner correction.
-        if normalized == baselines:
+            line = {"boundary_id": original["boundary_id"], "kind": baseline["kind"], "anchors": converted}
+            normalized.append(line)
+            changed = changed or bool(review_anchor_changes(original, baseline, line))
+        # Historical receipts accepted a timestamp-only virtual handle slide.
+        # Preserve their bytes/readability, but never accept it as a new edit.
+        if not changed and not (allow_stored_representation_only and normalized != baselines):
             raise GeometryFeedbackError("unchanged_corrected_geometry")
     else:
         normalized = []
@@ -245,7 +262,8 @@ def _verified_stored_review(record: dict, snapshot: dict, *, review_id: str) -> 
             ],
         }
         retrospective = record.get("retrospective_bars", [])
-        if _normalize(ingress, snapshot, review_bars=retrospective) != submission:
+        if _normalize(ingress, snapshot, review_bars=retrospective,
+                      allow_stored_representation_only=True) != submission:
             raise GeometryFeedbackError("invalid_stored_review")
         return record
     except (KeyError, TypeError, ValueError, AttributeError) as exc:

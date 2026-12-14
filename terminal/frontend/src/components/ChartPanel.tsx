@@ -408,16 +408,9 @@ export function ChartPanel({
         const patternChanged = correctPattern !== (originalPattern ?? "");
         if (patternChanged && !isEditorReviewPattern(correctPattern))
           throw new Error("Неподдерживаемый правильный паттерн");
-        const geometryChanged = referenceDrawings.some((reference) => {
-          const editable = drawings.find((line) => line.id === `editable:${reference.id}`);
-          return !editable || JSON.stringify(reference.anchors) !== JSON.stringify(editable.anchors);
-        });
-        const label: GeometryReviewDraft["label"] = geometryChanged ? "GEOMETRY_CORRECTED"
-          : patternChanged ? "PATTERN_CORRECTED"
-            : lastSavedReviewLabel === "FALSE_POSITIVE" || lastSavedReviewLabel === "UNCERTAIN"
-              ? lastSavedReviewLabel : "CONFIRMED";
         draft = buildEditorGeometryReview({
-          ...identity, label, correctedPattern: patternChanged
+          ...identity, label: "AUTO", lastSavedReviewLabel: lastSavedReviewLabel ?? undefined,
+          correctedPattern: patternChanged
             ? correctPattern as GeometryReviewDraft["corrected_pattern"] : undefined,
           referenceDrawings, editableDrawings: drawings,
         });

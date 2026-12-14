@@ -298,6 +298,9 @@ def test_directional_level_review_ray_roundtrip_and_unchanged_rejection(tmp_path
     edited["anchors"].append({"bar_open_time_ms": 601000, "price": edited["anchors"][0]["price"]})
     with pytest.raises(GeometryFeedbackError, match="unchanged_corrected_geometry"):
         record_review(payload, source, directory=tmp_path)
+    edited["anchors"][1]["bar_open_time_ms"] = 301000
+    with pytest.raises(GeometryFeedbackError, match="unchanged_corrected_geometry"):
+        record_review(payload, source, directory=tmp_path)
     edited["anchors"][1]["price"] += 0.5
     payload["corrected_pattern"] = "Triangle"
     review = record_review(payload, source, directory=tmp_path)

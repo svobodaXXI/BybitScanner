@@ -16,7 +16,9 @@ import re
 import secrets
 
 from geometry_feedback_export import GeometryExportError, reviewed_example
-from geometry_feedback_store import GeometryFeedbackError, feedback_directory, review_boundary_baseline
+from geometry_feedback_store import (
+    GeometryFeedbackError, feedback_directory, review_anchor_changes, review_boundary_baseline,
+)
 from signal_geometry_snapshot import canonical_bytes
 
 
@@ -73,9 +75,9 @@ def _analyze_case(example: dict) -> dict:
                 raise GeometryLearningReportError("boundary_topology_mismatch") from exc
             if len(baseline["anchors"]) != len(right["anchors"]):
                 raise GeometryLearningReportError("boundary_topology_mismatch")
-            for number, (old, new) in enumerate(zip(baseline["anchors"], right["anchors"]), start=1):
-                if old == new:
-                    continue
+            for i in review_anchor_changes(left, baseline, right):
+                number = i + 1
+                old, new = baseline["anchors"][i], right["anchors"][i]
                 try:
                     delta_bars = index[new["bar_open_time_ms"]] - index[old["bar_open_time_ms"]]
                     price_shift_percent = (new["price"] / old["price"] - 1) * 100
@@ -141,6 +143,12 @@ def _pivot_provenance(example: dict, *, source_time_only: bool = False) -> list[
         boundary_id = line["boundary_id"]
         original = originals[boundary_id]
         if original["kind"] != line["kind"]:
+            baseline = review_boundary_baseline(
+                {"boundaries": example["original_boundaries"], "bars": example["frozen_bars"]},
+                original, line["kind"],
+            )
+            if not review_anchor_changes(original, baseline, line):
+                continue
             # The virtual second handle was never a detected Scanner pivot.
             # Do not attribute this review conversion to detector pivot failure.
             reports.append({
@@ -310,12 +318,16 @@ def build_geometry_learning_report(
         raise GeometryLearningReportError("duplicate_or_invalid_signal_ids")
     cases = []
     skipped_uncertain = 0
+    skipped_representation_only = 0
     for signal_id in sorted(ids):
         try:
             example = reviewed_example(signal_id, archive_directory=archive_directory, feedback_directory=feedback_dir)
         except GeometryExportError as exc:
             if str(exc) == "review_not_training_eligible":
                 skipped_uncertain += 1
+                continue
+            if str(exc) == "review_representation_only":
+                skipped_representation_only += 1
                 continue
             raise GeometryLearningReportError("unverified_source_or_review") from exc
         if example.get("split") != "UNASSIGNED_REQUIRES_GROUPED_HOLDOUT":
@@ -350,6 +362,7 @@ def build_geometry_learning_report(
         "partition": "UNASSIGNED_REQUIRES_TEMPORAL_GROUPED_HOLDOUT",
         "discovered_reviews": len(ids),
         "skipped_uncertain": skipped_uncertain,
+        "skipped_representation_only": skipped_representation_only,
         "summary": {
             "eligible_signals": len(cases),
             "confirmed": labels["CONFIRMED"],

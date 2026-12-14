@@ -103,3 +103,51 @@ def test_export_does_not_trust_modified_original_rays_in_review(tmp_path):
     review_path.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(GeometryExportError, match="unverified_feedback_evidence"):
         reviewed_example(signal_id, archive_directory=signals, feedback_directory=reviews)
+
+
+def test_historical_virtual_handle_only_review_is_readable_but_not_exported(tmp_path, monkeypatch):
+    from copy import deepcopy
+    import geometry_feedback_store as store
+    from geometry_feedback_learning_report import build_geometry_learning_report
+
+    signal_id = "source-original:" + "e" * 24
+    snapshot = _snapshot(signal_id)
+    snapshot["bars"].append(
+        {"open_time_ms": 900000, "open": 12.0, "high": 14.0, "low": 11.0, "close": 13.0}
+    )
+    upper = snapshot["boundaries"][0]
+    upper["kind"] = "horizontal-ray"
+    upper["anchors"] = upper["anchors"][:1]
+    signals, reviews = tmp_path / "signals", tmp_path / "reviews"
+    assert record_original_signal(
+        signal_id, symbol="BTCUSDT", timeframe="5", pattern="Ascending Triangle",
+        text="Scanner original", image_bytes=b"png-test-bytes",
+        geometry_snapshot=snapshot, directory=signals,
+    )
+    corrections = [
+        {"id": item["boundary_id"], "type": item["kind"], "anchors": deepcopy(item["anchors"])}
+        for item in snapshot["boundaries"]
+    ]
+    corrections[0]["type"] = "ray"
+    corrections[0]["anchors"].append({"bar_open_time_ms": 600000, "price": 12.0})
+    payload = {
+        "schema_version": 1, "signal_id": signal_id,
+        "snapshot_revision": source_revision(snapshot), "bars_sha256": bars_digest(snapshot),
+        "label": "GEOMETRY_CORRECTED", "idempotency_key": "review-slide-fixture-00001",
+        "corrected_boundaries": corrections,
+    }
+    # Reproduce the old exact-array comparison at the old write boundary.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(store, "review_anchor_changes", lambda original, baseline, corrected: [
+            i for i, (old, new) in enumerate(zip(baseline["anchors"], corrected["anchors"])) if old != new
+        ])
+        receipt = record_review(payload, snapshot, directory=reviews)
+    path, = reviews.rglob("*.json")
+    old_bytes = path.read_bytes()
+    assert store.latest_review(signal_id, snapshot=snapshot, directory=reviews) == receipt
+    with pytest.raises(GeometryExportError, match="review_representation_only"):
+        reviewed_example(signal_id, archive_directory=signals, feedback_directory=reviews)
+    report = build_geometry_learning_report(archive_directory=signals, feedback_dir=reviews)
+    assert report["skipped_representation_only"] == 1
+    assert report["summary"]["eligible_signals"] == 0
+    assert path.read_bytes() == old_bytes
