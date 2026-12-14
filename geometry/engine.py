@@ -757,6 +757,7 @@ def analyze_geometry(
                 current_index=current_index,
                 candles=candles,
                 triangle_raw_pivots=triangle_raw_pivots,
+                admission_validation_only=True,
                 **atr_kwargs
             )
 

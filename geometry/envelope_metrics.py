@@ -30,12 +30,36 @@ Rising Wedge hypothesis:
 """
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 
 import numpy as np
 
 from .candidate import DEFAULT_TOLERANCE_PERCENT
 from confirmation import calculate_atr
+
+
+# Strict-wick evidence is requested repeatedly for the same immutable line and
+# CLOSED candle window while one geometry candidate grid is evaluated. Keep
+# reuse explicitly decision-local: standalone callers retain the original
+# behavior, concurrent scans cannot share values, and a later candle window
+# never observes stale evidence from an earlier decision.
+_strict_wick_cache = ContextVar("strict_wick_evaluation_cache", default=None)
+
+
+@contextmanager
+def strict_wick_evaluation_cache():
+    """Reuse exact strict-wick results only inside one pattern decision."""
+    current = _strict_wick_cache.get()
+    if current is not None:
+        yield
+        return
+    token = _strict_wick_cache.set({})
+    try:
+        yield
+    finally:
+        _strict_wick_cache.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -1232,6 +1256,16 @@ def evaluate_strict_wedge_wicks(line, candles, side, end_index, current_index):
         values = candles["high" if side == "upper" else "low"].to_numpy(copy=False)
         if not math.isfinite(intercept):
             return None
+        cache = _strict_wick_cache.get()
+        cache_key = None
+        if cache is not None and math.isfinite(slope):
+            cache_key = (
+                id(candles), side, start, end_index, current_index,
+                slope, intercept,
+            )
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] is candles:
+                return list(cached[1])
         intercept_ulp = math.ulp(intercept)
         breaches = []
         for i in range(start, end_index + 1):
@@ -1250,6 +1284,8 @@ def evaluate_strict_wedge_wicks(line, candles, side, end_index, current_index):
             delta = actual - projected if side == "upper" else projected - actual
             if delta > epsilon:
                 breaches.append(i)
+        if cache_key is not None:
+            cache[cache_key] = (candles, tuple(breaches))
         return breaches
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, IndexError):
         return None
