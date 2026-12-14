@@ -37,7 +37,6 @@ from pattern_robot_integration import is_robot_executable_signal
 from robot_state_machine import TRIANGLE_PATTERNS, HEAD_SHOULDERS_PATTERNS
 from robot_candidate_store import approve_candidate, load_candidate
 from terminal.application.robot_admission import (
-    active_robot_owner_candidate_ids,
     admit_robot_candidate,
     box_plan_source_admission_error,
     box_plan_admission_handle,
@@ -63,7 +62,9 @@ from terminal.application.robot_autopilot import (
 from terminal.application.paper_daily_equity import (
     MarkPrice, msk_day_start_ms, paper_daily_equity_facts_in_transaction,
 )
-from terminal.application.robot_portfolio import _source_terminal_identities, collect_portfolio_facts
+from terminal.application.robot_portfolio import (
+    PortfolioReadSnapshot, _source_terminal_identities, collect_portfolio_facts,
+)
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import (
     DuplicateIdentity,
@@ -246,12 +247,22 @@ def _box_plan_candidate(
 
 def _symbol_owned(store: SQLiteStore, account: TradingAccountId, candidate: _Candidate) -> bool:
     """One controller per symbol (v0.1 decisions): Robot owner, active idea or manual position."""
-    if active_robot_owner_candidate_ids(store, account, candidate.symbol):
-        return True
-    for record in store.load_active_robot_candidate_states(account):
-        if (record.symbol == candidate.symbol and record.status in _ACTIVE_STATUSES
-                and record.candidate_id not in candidate.own_ids):
+    # This decision is symbol-scoped.  Reading every active candidate twice
+    # held the shared PAPER owner for O(account ideas) even when the arriving
+    # symbol had no Robot state.  The indexed symbol read supplies the same
+    # APPROVED/OPEN records and exact execution state without a global scan.
+    for record in store.load_active_robot_candidates_for_symbol(account, candidate.symbol):
+        if record.candidate_id not in candidate.own_ids:
             return True
+        if record.status == "OPEN":
+            return True
+        state = record.robot_state
+        execution = state.get("execution") if isinstance(state, Mapping) else None
+        order_id = execution.get("limit_order_id") if isinstance(execution, Mapping) else None
+        if isinstance(order_id, str) and order_id.strip():
+            order = store.get_paper_limit(order_id, account)
+            if order is not None and order.filled_quantity > 0:
+                return True
     position = store.get_position_projection(PositionKey(account, Category.LINEAR, candidate.symbol, 0))
     return position is not None and position.side is not PositionSide.FLAT and position.quantity.value > 0
 
@@ -429,6 +440,40 @@ def _proven_source_terminal(store: SQLiteStore, account: TradingAccountId, candi
     return (candidate.ref, candidate.snapshot_sha256) in identities
 
 
+def _arrival_portfolio_facts(
+    store: SQLiteStore, account: TradingAccountId,
+    decisions: tuple[RobotAutoDecisionRecord, ...],
+) -> tuple[dict, PortfolioReadSnapshot | None]:
+    """One exact transaction-local portfolio/account snapshot for PAPER_AUTO.
+
+    Reuse the compact native closure already proven by the Box commit path.
+    The malformed linked-MIRROR cohort retains the canonical legacy reader;
+    neither branch keeps facts beyond the current admission transaction.
+    """
+    approved = store.load_robot_candidates_by_status(account, ("APPROVED",))
+    legacy = any(
+        record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+        and record.signal_snapshot.get("source_box_candidate_id") is None
+        and (record.robot_state or {}).get("mirror_parent_candidate_id")
+        for record in approved
+    )
+    candidates = (
+        store.load_robot_candidates_for_portfolio(
+            account, plan_only_status="BOX_PLAN_ONLY")
+        if legacy else
+        store.load_native_monitor_portfolio_candidates(
+            account, approved_candidates=approved,
+            plan_only_status="BOX_PLAN_ONLY")
+    )
+    snapshots: list[PortfolioReadSnapshot] = []
+    portfolio = collect_portfolio_facts(
+        store, account, auto_decisions=decisions, robot_candidates=candidates,
+        _verified_robot_candidates=(() if legacy else approved),
+        _read_snapshot_out=snapshots,
+    )
+    return portfolio, (snapshots[0] if snapshots else None)
+
+
 def _fresh_facts(
     store: SQLiteStore, account: TradingAccountId, *, mode: str, candidate: _Candidate,
     decisions: tuple[RobotAutoDecisionRecord, ...],
@@ -441,12 +486,12 @@ def _fresh_facts(
     daily_loss_gate_enabled: bool = True,
     daily_marks: DailyMarkProvider | None = None,
 ) -> RobotAutoAdmissionFacts:
-    portfolio = (collect_portfolio_facts(
-        store, account, auto_decisions=decisions,
-        robot_candidates=store.load_robot_candidates_for_portfolio(
-            account, plan_only_status="BOX_PLAN_ONLY"),
-    ) if batch is None
-                 else dict(batch.portfolio()))  # the batch copy is never mutated here
+    portfolio_snapshot = None
+    if batch is None:
+        portfolio, portfolio_snapshot = _arrival_portfolio_facts(
+            store, account, decisions)
+    else:
+        portfolio = dict(batch.portfolio())  # the batch copy is never mutated here
     # S3 conversion first: it keeps its fail-closed "exactly one matching reservation" proof.
     portfolio = _without_own_shadow_reservation(portfolio, candidate, prior_shadow_allow)
     if mode == PAPER_AUTO_MODE:
@@ -475,7 +520,8 @@ def _fresh_facts(
     if mode == PAPER_AUTO_MODE and now_ms is not None:
         daily_gate = _daily_loss_gate(
             store, account, now_ms=now_ms, decisions=decisions,
-            enabled=daily_loss_gate_enabled, daily_marks=daily_marks)
+            enabled=daily_loss_gate_enabled, daily_marks=daily_marks,
+            _portfolio_snapshot=portfolio_snapshot)
     linked_parent = None
     if mode == PAPER_AUTO_MODE and candidate.pattern == "IKIGAI_BOX":
         identity = candidate.snapshot.get("identity") or {}
