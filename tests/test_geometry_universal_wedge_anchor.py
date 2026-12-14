@@ -1061,6 +1061,102 @@ class StrictWickRoundoffTest(unittest.TestCase):
                     self.assertIsNone(evaluate_strict_wedge_wicks(
                         {**line, key: invalid}, frame, side, 1, 1))
 
+    def test_decision_cache_reuses_exact_result_without_leaking_or_aliasing(self):
+        from unittest.mock import patch
+        from geometry import envelope_metrics as em
+
+        line = {"anchor_index": 0, "slope": 0.0, "intercept": 1.0}
+        frame = pd.DataFrame({"high": [1.0, 1.0], "low": [1.0, 1.0]})
+        with patch.object(em.math, "ulp", wraps=em.math.ulp) as ulp:
+            with em.strict_wick_evaluation_cache():
+                first = em.evaluate_strict_wedge_wicks(line, frame, "upper", 1, 1)
+                first.append(99)
+                calls_after_first = ulp.call_count
+                second = em.evaluate_strict_wedge_wicks(line, frame, "upper", 1, 1)
+                self.assertEqual(second, [])
+                self.assertEqual(ulp.call_count, calls_after_first)
+
+            # A later decision must read its own current CLOSED window, not a
+            # value retained by the completed decision above.
+            frame.loc[1, "high"] = 1.01
+            with em.strict_wick_evaluation_cache():
+                self.assertEqual(
+                    em.evaluate_strict_wedge_wicks(line, frame, "upper", 1, 1),
+                    [1],
+                )
+            self.assertGreater(ulp.call_count, calls_after_first)
+
+
+class CandidatePairAdmissionFastRejectTest(unittest.TestCase):
+    def test_admission_skips_only_validation_failures_engine_cannot_recover(self):
+        from unittest.mock import patch
+        from geometry import evaluation
+
+        upper = {
+            "line": {"anchor_index": 0, "slope": 1.0, "intercept": 100.0},
+            "points": [{"index": 0, "price": 100.0}, {"index": 10, "price": 110.0}],
+        }
+        lower = {
+            "line": {"anchor_index": 0, "slope": 0.5, "intercept": 90.0},
+            "points": [{"index": 0, "price": 90.0}, {"index": 10, "price": 95.0}],
+        }
+        pair_metrics = {
+            "anchor_sequence": {"family": "rising", "valid": True},
+        }
+        envelope = {
+            "upper": {"support_count": 2},
+            "lower": {"support_count": 2},
+            "candle_containment": {},
+        }
+
+        with (
+            patch.object(evaluation, "calculate_apex", return_value={
+                "index": 20.0, "price": 120.0, "valid_intersection": True,
+            }),
+            patch.object(evaluation, "calculate_compression", return_value={
+                "is_compressing": True, "compression_percent": 10.0,
+            }),
+            patch.object(evaluation, "analyze_touches", return_value={"valid": True}) as touches,
+            patch.object(evaluation, "validate_geometry") as validation,
+            patch.object(evaluation, "calculate_pair_metrics", return_value=pair_metrics) as metrics,
+            patch.object(evaluation, "detect_pre_pattern_impulse", return_value={}),
+            patch.object(evaluation, "calculate_envelope_metrics", return_value=envelope) as envelopes,
+        ):
+            validation.return_value = {"valid": False, "failed_checks": ["slopes"]}
+            diagnostic = evaluation.evaluate_candidate_pair(
+                upper, lower, current_index=10,
+            )
+            self.assertIsNotNone(diagnostic)
+
+            metrics.reset_mock()
+            envelopes.reset_mock()
+            rejected = evaluation.evaluate_candidate_pair(
+                upper, lower, current_index=10, admission_validation_only=True,
+            )
+            self.assertIsNone(rejected)
+            metrics.assert_not_called()
+            envelopes.assert_not_called()
+
+            # A real cheap precheck failure must stop even before touches.
+            touches.reset_mock()
+            upper["line"]["slope"] = 0.5000001
+            evaluation.evaluate_candidate_pair(
+                upper, lower, current_index=10, admission_validation_only=True,
+            )
+            touches.assert_not_called()
+            upper["line"]["slope"] = 1.0
+
+            # The Engine owns an exact recovery route for this one failure;
+            # admission must keep its complete evidence available.
+            validation.return_value = {
+                "valid": False,
+                "failed_checks": ["apex_quality"],
+            }
+            retained = evaluation.evaluate_candidate_pair(
+                upper, lower, current_index=10, admission_validation_only=True,
+            )
+            self.assertIsNotNone(retained)
+
 
 
 class BodyZoneBatchParityTest(unittest.TestCase):
