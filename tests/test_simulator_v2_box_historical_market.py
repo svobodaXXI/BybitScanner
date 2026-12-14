@@ -171,7 +171,11 @@ class HistoricalBoxMarketTests(TestCase):
         for recovery in (False, True):
             with self.subTest(recovery=recovery):
                 frames = []
-                for i, offset in enumerate(range(-5000, 20_000, 1000)):
+                # Quiet interval after the first recovery: no update IDs
+                # were lost. Native measurement accepts this 6s pause.
+                offsets = [t for t in range(-5000, 20_000, 1000)
+                           if not 4000 <= t <= 8000]
+                for i, offset in enumerate(offsets):
                     asks = [[str(p), "10"] for p in range(101, 106)] if i == 0 else []
                     bids = [["99", "10"]] if i == 0 else []
                     if offset == 2000:
@@ -197,6 +201,7 @@ class HistoricalBoxMarketTests(TestCase):
                 result = self.historical_cut(prints, book_sha=hashlib.sha256(payload).hexdigest())
                 self.assertIs(result["directional_wave"], True)
                 self.assertIs(result["book_evaluated"], True)
+                self.assertEqual(result["book_gap_policy"], "NATIVE_SPARSE_CONSECUTIVE")
                 self.assertIs(result["repeated_recovery"], recovery)
                 self.assertEqual(result["status"], "ARCHIVE_FEATURES_MATCH" if recovery
                                  else "ARCHIVE_ABSORPTION_NOT_CONFIRMED")
@@ -216,6 +221,7 @@ class HistoricalBoxMarketTests(TestCase):
                     end_exclusive_ms=BEGIN + 21_000, p1=D("98"), p4=D("102"),
                 )
                 sweep = sweep_pinned_box_impulse(**args)
+                self.assertEqual(sweep["book_gap_policy"], "NATIVE_SPARSE_CONSECUTIVE")
                 self.assertEqual(sweep["print_count"], len(prints))
                 self.assertEqual(sweep["sampled_cuts"], sum(sweep["status_counts"].values()))
                 self.assertEqual(sweep["matching_cuts"] > 0, recovery)
@@ -317,6 +323,46 @@ class HistoricalBoxMarketTests(TestCase):
                                      "NO_SAMPLED_CONDITIONAL_TERMS_MATCH")
                     self.assertEqual(rejected_replay["virtual_fills"], [])
                     self.assertIsNone(rejected_replay["closed_net_pnl_usdt"])
+
+    def test_archive_sparse_policy_keeps_fences_and_clears_stale_credit(self):
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.box_historical_market import _archived_cut_absorption
+        from terminal.market_data.sustained_absorption import ReconstructedBook
+
+        # A first opposing print depletes the fixed level. The recovery
+        # arrives after a 6s pause; no recovery credit may cross that pause.
+        offsets = (-1000, 2000, 8000, 9000, 12_000, 13_000, 19_000)
+        books = tuple(ReconstructedBook(
+            SYMBOL, 0, i+10, BEGIN+t, BEGIN+t,
+            ((D("100"), D(q)),), ((D("102"), D("10")),),
+        ) for i, (t, q) in enumerate(zip(offsets, ("10","6","10","10","6","10","10"))))
+        prints = tuple(TakerPrint(SYMBOL, str(i), BEGIN+t, "Sell", D("100"), D("4"))
+                       for i, t in enumerate((1000, 11_000)))
+
+        def run(states, trades=prints):
+            return _archived_cut_absorption({
+                "symbol": SYMBOL, "direction": "LONG", "start_ms": BEGIN,
+                "end_exclusive_ms": BEGIN + 20_000,
+                "receive_time_proven": False, "capture_completeness_proven": False,
+                "live_entry_evidence": False, "trading_authorized": False,
+                "execution_effect": "NONE",
+            }, states, trades)
+
+        actual = run(books)
+        self.assertEqual(actual["status"], "ARCHIVE_ABSORPTION_NOT_CONFIRMED")
+        self.assertIs(actual["repeated_recovery"], False)
+        self.assertIs(actual["trading_authorized"], False)
+        self.assertIs(actual["capture_completeness_proven"], False)
+        for invalid in (
+            books[:2] + books[3:],  # skipped update ID, not quiet tape
+            (replace(books[0], event_ms=BEGIN-2001, available_at_ms=BEGIN-2001),) + books[1:],
+            books[:-1],  # stale closing quote
+            books[:-1] + (replace(books[-1], available_at_ms=BEGIN+20_001),),
+            books[:2] + (replace(books[2], event_ms=BEGIN+1000, available_at_ms=BEGIN+1000),) + books[3:],
+        ):
+            with self.subTest(states=invalid):
+                self.assertEqual(run(invalid)["status"], "ARCHIVE_BOOK_UNPROVEN")
+        self.assertEqual(run(books, (prints[0], prints[0]))["status"], "ARCHIVE_BOOK_UNPROVEN")
 
     def test_event_sweep_sparse_tape_keeps_unknown_and_validates_book(self):
         path = write_archive(self.raw, [{

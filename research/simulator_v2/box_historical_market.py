@@ -251,11 +251,16 @@ def _archived_cut_absorption(result, states, prints):
     start, cut_ms = result["start_ms"], result["end_exclusive_ms"]
     quote_age_ms = 2000
     result["book_evaluated"] = True
+    result["book_gap_policy"] = "NATIVE_SPARSE_CONSECUTIVE"
     obs = observe_sustained_absorption(
         tuple(states), tuple(AvailablePrint(p, 0, p.event_ms) for p in prints),
         symbol=symbol, direction=direction, generation=0, start_ms=start,
         end_ms=cut_ms, decision_ms=cut_ms, window_ms=RECENT_BOX_WINDOW_MS // 2,
         max_quote_age_ms=quote_age_ms, level_count=5,
+        # Native L200 accepts quiet consecutive updates, not missing IDs.
+        # The shared observer still checks boundary freshness and clears
+        # stale recovery credit. Archive timing is not live receipt proof.
+        allow_sparse_updates=True,
     )
     if obs is None:
         return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
@@ -434,6 +439,7 @@ def sweep_pinned_box_impulse(
             "execution_effect": "NONE",
         }} if screen else {}),
         "sampling": "EACH_DISTINCT_ARCHIVE_EVENT_TIMESTAMP_PLUS_ONE_MS",
+        "book_gap_policy": "NATIVE_SPARSE_CONSECUTIVE",
         "clock": "ARCHIVE_BOOK_PUBLICATION_PRINT_EVENT_TIME_ASSUMED_AVAILABLE",
         "receive_time_proven": False, "capture_completeness_proven": False,
         "live_entry_evidence": False, "trading_authorized": False,
