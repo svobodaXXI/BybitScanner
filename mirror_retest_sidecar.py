@@ -147,6 +147,9 @@ def read_account_facts(
     reader: SQLiteStore, account: TradingAccountId, *, now_ms: int,
     environ: Mapping[str, str] | None = None,
     daily_marks: Callable[[], tuple[Mapping[str, Any], int]] | None = None,
+    _portfolio_snapshot=None,
+    _risk_candidates=None,
+    _active_limits=None,
 ) -> AccountFacts:
     """Daily-loss gate facts and committed worst-case losses; unknown parts stay None (-> WAIT).
 
@@ -167,10 +170,15 @@ def read_account_facts(
         business_date_msk=str(business_date))
     gate = _daily_loss_gate(
         reader, account, now_ms=now_ms, decisions=decisions,
-        enabled=daily_loss_gate_enabled(os.environ if environ is None else environ), daily_marks=daily_marks)
+        enabled=daily_loss_gate_enabled(os.environ if environ is None else environ),
+        daily_marks=daily_marks, _portfolio_snapshot=_portfolio_snapshot)
 
     committed: list[Any] = []
-    trades = {trade.symbol.value: trade for trade in reader.load_open_robot_trades(account)}
+    if _portfolio_snapshot is not None and _portfolio_snapshot.account != account:
+        raise ValueError("portfolio snapshot account mismatch")
+    trade_rows = (reader.load_open_robot_trades(account) if _portfolio_snapshot is None
+                  else _portfolio_snapshot.open_robot_trades)
+    trades = {trade.symbol.value: trade for trade in trade_rows}
     for position in reader.load_open_position_projections(account):
         trade = trades.get(position.position_key.symbol.value)
         if trade is None:
@@ -179,12 +187,22 @@ def read_account_facts(
         committed.append(position_worst_case_loss_usdt(
             direction=trade.direction, quantity=trade.entry_quantity, entry_price=trade.average_entry,
             stop_price=trade.stop_price, fee_rate=PAPER_FEE_RATE))
-    candidates = reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+    candidates = (reader.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+                  if _risk_candidates is None else tuple(_risk_candidates))
+    if any(candidate.trading_account_id != account
+           or candidate.status not in {"APPROVED", "OPEN"} for candidate in candidates):
+        raise ValueError("risk candidate snapshot is invalid")
     # Within the existing owner Admission snapshot, one authoritative
     # account-wide read replaces N symbol reads. No caller-supplied rows or
     # cached risk inputs; off-owner observation retains its original path.
     limits_by_symbol = None
-    if candidates and reader.in_robot_admission_transaction():
+    if _active_limits is not None:
+        limits_by_symbol = {}
+        for order in _active_limits:
+            if order.trading_account_id != account:
+                raise ValueError("active LIMIT snapshot account mismatch")
+            limits_by_symbol.setdefault(order.symbol.value, []).append(order)
+    elif candidates and reader.in_robot_admission_transaction():
         limits_by_symbol = {}
         for order in reader.load_active_paper_limits_for_account(account):
             limits_by_symbol.setdefault(order.symbol.value, []).append(order)

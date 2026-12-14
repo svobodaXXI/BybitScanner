@@ -223,6 +223,46 @@ class PortfolioTests(unittest.TestCase):
                     self.assertEqual(actual, expected)
                     self.assertEqual(actual.committed_worst_case_usdt, [None] if has_order else [])
 
+    def test_box_owner_reuses_one_transaction_portfolio_snapshot_for_risk(self):
+        from mirror_retest_sidecar import read_account_facts
+        from terminal.application.ikigai_box_first_grid import (
+            _box_impulse_account_limit_and_portfolio,
+        )
+
+        self.candidate("same-snapshot", "SNAPUSDT")
+        with self.store.read_snapshot():
+            expected = read_account_facts(self.store, ACCOUNT, now_ms=2000)
+
+        methods = (
+            "get_paper_account", "load_paper_portfolio_rows",
+            "load_open_robot_trades", "load_robot_candidates_by_status",
+            "load_active_paper_limits_for_account",
+        )
+        wrapped = {name: patch.object(
+            self.store, name, wraps=getattr(self.store, name)) for name in methods}
+        mocks = []
+        with wrapped[methods[0]] as first, wrapped[methods[1]] as second, \
+                wrapped[methods[2]] as third, wrapped[methods[3]] as fourth, \
+                wrapped[methods[4]] as fifth, self.store.robot_admission_transaction():
+            mocks = [first, second, third, fourth, fifth]
+            limit, portfolio = _box_impulse_account_limit_and_portfolio(
+                self.store, ACCOUNT, now_ms=2000, daily_marks=lambda: ({}, 5000))
+
+        self.assertIsNone(limit)  # unavailable daily epoch remains fail-closed
+        self.assertTrue(portfolio["available"], portfolio.get("data_error"))
+        self.assertEqual([mock.call_count for mock in mocks], [1, 1, 1, 1, 1])
+        with self.store.robot_admission_transaction():
+            approved = self.store.load_robot_candidates_by_status(ACCOUNT, ("APPROVED",))
+            snapshots = []
+            collect_portfolio_facts(
+                self.store, ACCOUNT, auto_decisions=(), robot_candidates=approved,
+                _verified_robot_candidates=approved, _read_snapshot_out=snapshots)
+            actual = read_account_facts(
+                self.store, ACCOUNT, now_ms=2000,
+                _portfolio_snapshot=snapshots[0], _risk_candidates=approved,
+                _active_limits=())
+        self.assertEqual(actual, expected)
+
     def test_open_exposure_guard_serializes_limits_and_preserves_closes(self):
         from terminal.application.execution_engine import ExecutionEngine
         from terminal.domain.models import Quantity, Price, ExecutionId

@@ -9,6 +9,7 @@ proves it ended while no physical obligation remains on its symbol.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
 from pathlib import Path
@@ -33,6 +34,21 @@ TARGETING_CAPITAL_STAGE = "TARGETING_ONLY_V1"
 
 class Unavailable(ValueError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioReadSnapshot:
+    """Account rows already read by one authoritative portfolio collection.
+
+    This object is transaction-local evidence, never a cache.  The Box owner
+    passes it straight to the risk collector before leaving the same
+    ``BEGIN IMMEDIATE`` snapshot.
+    """
+
+    account: TradingAccountId
+    paper_account: object
+    rows: dict[str, tuple[dict, ...]]
+    open_robot_trades: tuple
 
 
 def _number(value):
@@ -327,6 +343,7 @@ def collect_portfolio_facts(
     robot_candidates: Iterable[RobotCandidateRecord] | None = None,
     auto_decisions: Iterable[RobotAutoDecisionRecord] | None = None,
     _verified_robot_candidates: Iterable[RobotCandidateRecord] = (),
+    _read_snapshot_out: list[PortfolioReadSnapshot] | None = None,
 ) -> dict:
     """Caller serializes this read with audit append. No PAPER writes or services.
 
@@ -362,6 +379,13 @@ def collect_portfolio_facts(
                        for candidate_id, candidate in verified.items())):
             raise Unavailable("verified candidate snapshot is inconsistent")
         trades = store.load_open_robot_trades(account)
+        if _read_snapshot_out is not None:
+            if _read_snapshot_out:
+                raise ValueError("portfolio read snapshot output must be empty")
+            _read_snapshot_out.append(PortfolioReadSnapshot(
+                account=account, paper_account=paper_account, rows=rows,
+                open_robot_trades=tuple(trades),
+            ))
         orders = {o["order_id"]: o for o in rows["paper_limit_orders"]}
         commands = {c["command_id"]: c for c in rows["trading_commands"]}
         projections = {p["symbol"]: p for p in rows["position_projections"]}

@@ -253,6 +253,7 @@ def collect_paper_daily_equity_facts(
 def paper_daily_equity_facts_in_transaction(
     store, account: TradingAccountId, *, as_of_ms: int,
     marks: Mapping[str, MarkPrice], max_mark_age_ms: int,
+    _portfolio_snapshot=None,
 ) -> PaperDailyEquityFacts:
     """Same facts from the caller's already open transaction (e.g. the admission one).
 
@@ -261,8 +262,14 @@ def paper_daily_equity_facts_in_transaction(
     """
     _require_inputs(as_of_ms, max_mark_age_ms)
     try:
-        record = store.get_paper_account(account)
-        rows = store.load_paper_portfolio_rows(account) if account.value == "paper" else None
+        if _portfolio_snapshot is None:
+            record = store.get_paper_account(account)
+            rows = store.load_paper_portfolio_rows(account) if account.value == "paper" else None
+        else:
+            if _portfolio_snapshot.account != account:
+                raise ValueError("portfolio snapshot account mismatch")
+            record = _portfolio_snapshot.paper_account
+            rows = _portfolio_snapshot.rows if account.value == "paper" else None
     except Exception:
         return _read_failed(account, as_of_ms)
     account_row = None if record is None else {
