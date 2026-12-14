@@ -42,6 +42,42 @@ class AscendingTriangleTest(unittest.TestCase):
                 self.assertAlmostEqual(seq["first_wave_height"], 20.2)
                 np.testing.assert_allclose(seq["low_to_resistance_widths"], [20.2, 13.2, 6.2])
 
+    def test_last_flat_extremum_must_reach_frozen_level(self):
+        # The final confirmed extremum misses the original horizontal level
+        # by less than the generic proximity tolerance. It must not be
+        # rescued by a nested start or by treating proximity as contact.
+        long = _candles(highs=(110, 110, 109.9))
+        short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                  high=220-long.low, low=220-long.high))
+        for direction, frame in (("LONG", long), ("SHORT", short)):
+            with self.subTest(direction=direction):
+                self.assertFalse(list(build_ascending_triangle_pairs(
+                    frame, 205, 124, direction=direction)))
+                self.assertIsNone(analyze_ascending_triangle(
+                    frame, 205, _fresh, direction=direction))
+
+    def test_intermediate_flat_shortfalls_are_bounded(self):
+        for missed in (0, 1, 2, 3):
+            highs = [110] + [109.9]*missed + [110]*(4-missed)
+            lows = [80, 85, 90, 95, 100]
+            prices = [60]
+            for high, low in zip(highs, lows):
+                prices.extend((high, low))
+            prices.append(108)
+            indices = [0] + list(range(160, 341, 20)) + [350]
+            close = np.interp(np.arange(351), indices, prices)
+            long = pd.DataFrame(dict(open=close, close=close, high=close+0.1,
+                                     low=close-0.1))
+            short = pd.DataFrame(dict(open=220-long.open, close=220-long.close,
+                                      high=220-long.low, low=220-long.high))
+            for direction, frame in (("LONG", long), ("SHORT", short)):
+                with self.subTest(direction=direction, missed=missed):
+                    pairs = list(build_ascending_triangle_pairs(
+                        frame, 345, 208, direction=direction))
+                    self.assertEqual(bool(pairs), missed <= 2)
+                    if pairs:
+                        self.assertEqual(pairs[0][4]["primary_anchor"], 160)
+
     def test_common_engine_returns_only_valid_fresh_family(self):
         result = analyze_ascending_triangle(_candles(), 205, _fresh)
         self.assertIsNotNone(result)
@@ -205,8 +241,6 @@ class AscendingTriangleTest(unittest.TestCase):
         """Retrospective earlier prefix, not the owner's rejected original cutoff."""
         import json
         from pathlib import Path
-        from geometry.evaluation import evaluate_candidate_pair
-        from signal_geometry_producer import build_wedge_geometry_snapshot
 
         path = Path(__file__).parent / "fixtures" / "geometry_gold" / (
             "JASMYUSDT_5m_triangle_no_geometry_20261012.json")
@@ -222,50 +256,17 @@ class AscendingTriangleTest(unittest.TestCase):
                         candles, cutoff, round(len(prefix)*0.60), direction="SHORT")]
 
         identity = (50, 99, 53, 96)
-        self.assertIn(identity, identities(prefix))
+        # Original support 0.004984 (bar 53); final confirmed low
+        # 0.005013 (bar 96) misses it. This formerly reached pair
+        # evaluation and failed slopes; the new shelf rule rejects earlier.
+        self.assertAlmostEqual(float(prefix.iloc[53]["low"]), 0.004984)
+        self.assertAlmostEqual(float(prefix.iloc[96]["low"]), 0.005013)
+        self.assertNotIn(identity, identities(prefix))
         self.assertEqual(identities(prefix), identities(frame))
-        pairs = list(build_ascending_triangle_pairs(
-            prefix, cutoff, round(len(prefix)*0.60), direction="SHORT"))
-        upper, lower, highs, lows, seq = next(
-            pair for pair in pairs
-            if (pair[0]["anchor_index"], pair[0]["second_index"],
-                pair[1]["anchor_index"], pair[1]["second_index"]) == identity)
-        self.assertEqual(seq["family"], "descending_triangle")
-        self.assertAlmostEqual(seq["support"], 0.004984)
-        self.assertAlmostEqual(seq["first_wave_height"], 0.000112)
-        self.assertEqual([p["index"] for p in seq["first_wave_anchors"]], [50, 53])
-        evaluated = evaluate_candidate_pair(
-            upper, lower, highs=highs, lows=lows,
-            current_index=cutoff, candles=prefix, ascending_sequence=seq)
-        winner = analyze_ascending_triangle(prefix, cutoff, _fresh, direction="SHORT")
-        repeated = analyze_ascending_triangle(frame, cutoff, _fresh, direction="SHORT")
-        # Freeze the actual archived rejection, not just candidate construction.
-        self.assertIsNotNone(evaluated)
-        self.assertEqual(evaluated.validation["failed_checks"], ["slopes"])
-        self.assertIsNone(winner)
-        self.assertIsNone(repeated)
-        self.assertEqual(winner is None, repeated is None)
-        if winner is not None:
-            self.assertEqual(winner.to_dict(), repeated.to_dict())
-            self.assertTrue(winner.validation["valid"])
-            self.assertEqual(winner.geometry_family, "descending_triangle")
-            result = analyze_ascending(prefix, cutoff, direction="SHORT")
-            self.assertEqual(result["pattern"], "Descending Triangle")
-            self.assertLess(result["potential"]["signed_percent"], 0)
-            snapshot = build_wedge_geometry_snapshot(
-                "short-real-m5", source["symbol"], "5", result["geometry"], frame,
-                now_ms=int(prefix.iloc[-1]["time"])+300_000)
-            self.assertIsNotNone(snapshot)
-            self.assertEqual(len(snapshot["bars"]), cutoff+1)
-            self.assertEqual(snapshot["boundaries"][1]["kind"], "horizontal-ray")
-        print("DESCENDING_REAL_M5", json.dumps({
-            "symbol": source["symbol"], "decision_index": cutoff,
-            "constructed_anchors": identity, "support": seq["support"],
-            "first_wave_height": seq["first_wave_height"],
-            "pair_validation": evaluated.validation if evaluated is not None else None,
-            "admitted_geometry": winner is not None,
-            "winner_start": winner.start_index if winner is not None else None,
-        }, default=lambda value: value.item(), sort_keys=True))
+        self.assertIsNone(analyze_ascending_triangle(
+            prefix, cutoff, _fresh, direction="SHORT"))
+        self.assertIsNone(analyze_ascending_triangle(
+            frame, cutoff, _fresh, direction="SHORT"))
 
     def test_short_archived_cake_closed_prefix(self):
         """Real archived OHLC at an earlier causal cutoff; not a trade receipt."""
@@ -371,12 +372,23 @@ class AscendingTriangleTest(unittest.TestCase):
                     return (upper["anchor_index"], upper["second_index"],
                             lower["anchor_index"], lower["second_index"])
 
-                self.assertIn(identity, [anchors(pair) for pair in pairs])
+                if admitted:
+                    self.assertIn(identity, [anchors(pair) for pair in pairs])
+                else:
+                    # KERNEL: original resistance 0.05060 (bar 84),
+                    # final high 0.05052 (bar 118) does not reach it.
+                    self.assertAlmostEqual(float(prefix.iloc[84]["high"]), 0.05060)
+                    self.assertAlmostEqual(float(prefix.iloc[118]["high"]), 0.05052)
+                    self.assertNotIn(identity, [anchors(pair) for pair in pairs])
                 # Feeding later candles to the constructor must give the
                 # same candidate identities at the historical closed cutoff.
                 self.assertEqual([anchors(pair) for pair in pairs],
                     [anchors(pair) for pair in build_ascending_triangle_pairs(
                         frame, cutoff, round(len(prefix)*0.60))])
+                if not admitted:
+                    self.assertIsNone(analyze_ascending_triangle(prefix, cutoff, _fresh))
+                    self.assertIsNone(analyze_ascending_triangle(frame, cutoff, _fresh))
+                    continue
                 upper, lower, highs, lows, seq = next(p for p in pairs if anchors(p) == identity)
                 first, second = seq["first_wave_anchors"]
                 self.assertEqual(seq["first_wave_height"], abs(float(first["price"])-float(second["price"])))
