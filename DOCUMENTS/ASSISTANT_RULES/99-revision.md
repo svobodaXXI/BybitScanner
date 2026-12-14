@@ -1,5 +1,7 @@
 # 9. CURRENT REVISION RECORD
 
+`4.67` strengthens the existing observable Result-first transition proof before material discretionary work: distinguish an evidenced blocking cause from a beneficial contributor, choose a decision-changing discriminator when causal evidence is missing, and reassess the product edge after delivery. Owner-directed recurrence in #766 on 2026-12-14. No new report, workflow stage, approval, runtime or trading authority.
+
 `4.66` strengthens the existing Result-first anti-drift decision with causal discrimination, economic cost and outcome-effect feedback after the owner directive 2026-12-14 (#766). No new process, mandatory report, metric, safety exception, approval, runtime or trading authority.
 
 `4.65` connects Monolith, end-to-end automation and «Шоу должно продолжаться» to the existing «Кузница прибыли» Result-first policy, ownership and measurable feedback, per owner directive 2026-12-13. No new process, priority, gate, safety, runtime, approval or trading authority.
