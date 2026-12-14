@@ -310,17 +310,20 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     # snapshot; OPEN/stateful/lineage/order/trade participants remain loaded
     # by the canonical fail-closed closure.
     approved = store.load_robot_candidates_by_status(account, ("APPROVED",))
+    read_snapshot = []
     portfolio = collect_portfolio_facts(
         store, account, auto_decisions=(),
         robot_candidates=store.load_native_monitor_portfolio_candidates(
             account, approved_candidates=approved,
             plan_only_status="BOX_PLAN_ONLY"),
-        _verified_robot_candidates=approved)
+        _verified_robot_candidates=approved,
+        _read_snapshot_out=read_snapshot)
     if not paper_open_exposure_ready(portfolio):
         return None, portfolio
     active = store.load_active_paper_limits_for_account(account)
+    candidates = approved
     if active:
-        candidates = approved + store.load_robot_candidates_by_status(account, ("OPEN",))
+        candidates += store.load_robot_candidates_by_status(account, ("OPEN",))
         owners = set()
         for candidate in candidates:
             if candidate.signal_snapshot.get("pattern") != "IKIGAI_BOX":
@@ -336,7 +339,10 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
             matches = [candidate for candidate in candidates if candidate.symbol == order.symbol]
             if len(matches) != 1 or native_pending_entry_loss(store, matches[0], order) is None:
                 return None, portfolio
-    facts = read_account_facts(store, account, now_ms=now_ms, daily_marks=daily_marks)
+    facts = read_account_facts(
+        store, account, now_ms=now_ms, daily_marks=daily_marks,
+        _portfolio_snapshot=read_snapshot[0], _risk_candidates=candidates,
+        _active_limits=active)
     risk = account_risk_limit(daily_gate=facts.daily_gate,
                               committed_worst_case_usdt=facts.committed_worst_case_usdt)
     return (risk.limit_usdt if risk.decision == DECISION_OK else None), portfolio

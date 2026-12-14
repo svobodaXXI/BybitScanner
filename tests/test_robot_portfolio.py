@@ -5,6 +5,7 @@ from dataclasses import replace
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -223,6 +224,46 @@ class PortfolioTests(unittest.TestCase):
                     self.assertEqual(actual, expected)
                     self.assertEqual(actual.committed_worst_case_usdt, [None] if has_order else [])
 
+    def test_box_owner_reuses_one_transaction_portfolio_snapshot_for_risk(self):
+        from mirror_retest_sidecar import read_account_facts
+        from terminal.application.ikigai_box_first_grid import (
+            _box_impulse_account_limit_and_portfolio,
+        )
+
+        self.candidate("same-snapshot", "SNAPUSDT")
+        with self.store.read_snapshot():
+            expected = read_account_facts(self.store, ACCOUNT, now_ms=2000)
+
+        methods = (
+            "get_paper_account", "load_paper_portfolio_rows",
+            "load_open_robot_trades", "load_robot_candidates_by_status",
+            "load_active_paper_limits_for_account",
+        )
+        wrapped = {name: patch.object(
+            self.store, name, wraps=getattr(self.store, name)) for name in methods}
+        mocks = []
+        with wrapped[methods[0]] as first, wrapped[methods[1]] as second, \
+                wrapped[methods[2]] as third, wrapped[methods[3]] as fourth, \
+                wrapped[methods[4]] as fifth, self.store.robot_admission_transaction():
+            mocks = [first, second, third, fourth, fifth]
+            limit, portfolio = _box_impulse_account_limit_and_portfolio(
+                self.store, ACCOUNT, now_ms=2000, daily_marks=lambda: ({}, 5000))
+
+        self.assertIsNone(limit)  # unavailable daily epoch remains fail-closed
+        self.assertTrue(portfolio["available"], portfolio.get("data_error"))
+        self.assertEqual([mock.call_count for mock in mocks], [1, 1, 1, 1, 1])
+        with self.store.robot_admission_transaction():
+            approved = self.store.load_robot_candidates_by_status(ACCOUNT, ("APPROVED",))
+            snapshots = []
+            collect_portfolio_facts(
+                self.store, ACCOUNT, auto_decisions=(), robot_candidates=approved,
+                _verified_robot_candidates=approved, _read_snapshot_out=snapshots)
+            actual = read_account_facts(
+                self.store, ACCOUNT, now_ms=2000,
+                _portfolio_snapshot=snapshots[0], _risk_candidates=approved,
+                _active_limits=())
+        self.assertEqual(actual, expected)
+
     def test_open_exposure_guard_serializes_limits_and_preserves_closes(self):
         from terminal.application.execution_engine import ExecutionEngine
         from terminal.domain.models import Quantity, Price, ExecutionId
@@ -413,6 +454,7 @@ class PortfolioTests(unittest.TestCase):
                 side=OrderSide.BUY, price=Decimal(1), quantity=Decimal(1),
                 created_at_ms=11, robot_entry=True, admission_transaction=True)
             self.assertTrue(created)
+
             self.store.save_robot_candidate_state(
                 first.candidate_id, status="APPROVED",
                 robot_state={**first.robot_state,
@@ -441,6 +483,66 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(facts["occupied_ro"], 21)
         with self.store.robot_admission_transaction():
             self.assertFalse(allows(second))
+
+    def test_201_targeting_candidates_batch_pristine_proof_is_exact_and_bounded(self):
+        approved = []
+        for index in range(201):
+            symbol = f"BATCH{index}USDT"
+            record, _ = self.store.create_robot_candidate(
+                candidate_id=f"batch-{index}", trading_account_id=ACCOUNT,
+                symbol=Symbol(symbol), status="APPROVED",
+                signal_snapshot={"pattern": "Triangle Compression", "symbol": symbol},
+                approved_at_ms=index + 1, updated_at_ms=index + 1,
+            )
+            approved.append(self.store.save_robot_candidate_state(
+                record.candidate_id, status="APPROVED",
+                expected_revision=record.state_revision, updated_at_ms=index + 1,
+                robot_state={
+                    "pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                    "entry_capital_stage": {
+                        "stage": TARGETING_CAPITAL_STAGE,
+                        "snapshot_sha256": record.snapshot_sha256,
+                    },
+                },
+            ))
+        approved = tuple(approved)
+        candidates = self.store.load_native_monitor_portfolio_candidates(
+            ACCOUNT, approved_candidates=approved, plan_only_status="BOX_PLAN_ONLY")
+
+        def collect(*, batch):
+            statements = []
+            self.store._connection.set_trace_callback(statements.append)
+            started = time.perf_counter()
+            try:
+                context = (patch.object(self.store, "load_pristine_targeting_proofs",
+                                        return_value=()) if not batch else
+                           patch.object(self.store, "prove_approved_candidate_never_traded",
+                                        side_effect=AssertionError(
+                                            "batch-proven candidate was probed again")))
+                with context:
+                    facts = collect_portfolio_facts(
+                        self.store, ACCOUNT, auto_decisions=(),
+                        robot_candidates=candidates,
+                        _verified_robot_candidates=approved)
+            finally:
+                self.store._connection.set_trace_callback(None)
+            return facts, len(statements), (time.perf_counter() - started) * 1000
+
+        collect(batch=True)  # warm SQLite pages, Python imports and both code paths
+        legacy_runs = [collect(batch=False) for _ in range(3)]
+        batched_runs = [collect(batch=True) for _ in range(3)]
+        legacy, legacy_statements, _ = legacy_runs[-1]
+        batched, batched_statements, _ = batched_runs[-1]
+        legacy_ms = sorted(run[2] for run in legacy_runs)[1]
+        batched_ms = sorted(run[2] for run in batched_runs)[1]
+        self.assertEqual(batched, legacy)
+        self.assertTrue(batched["available"], batched.get("data_error"))
+        self.assertEqual(len(batched["targeting_ideas"]), 201)
+        self.assertEqual(batched["occupied_ro"], 0)
+        self.assertLess(batched_statements * 4, legacy_statements)
+        print("P0 Box batch proof: 201 APPROVED; SQL statements "
+              f"{legacy_statements} -> {batched_statements}; warm median "
+              f"{legacy_ms:.2f} ms -> {batched_ms:.2f} ms")
 
 
     def test_native_monitor_selection_reuses_proven_capital_and_exact_near_entry(self):
@@ -827,15 +929,58 @@ class PortfolioTests(unittest.TestCase):
                     self.assertEqual(reads.call_count, 1)
                 self.assertEqual(store.load_box_order_ownership(saved.candidate_id), ())
                 self.assertEqual(store.load_active_paper_limits(ACCOUNT, record.symbol), ())
+                for index in range(201):
+                    symbol = f"WARMTARGET{index}USDT"
+                    target, _ = store.create_robot_candidate(
+                        candidate_id=f"warm-target-{index}", trading_account_id=ACCOUNT,
+                        symbol=Symbol(symbol), status="APPROVED",
+                        signal_snapshot={"pattern": "Triangle Compression", "symbol": symbol},
+                        approved_at_ms=index + 10, updated_at_ms=index + 10,
+                    )
+                    store.save_robot_candidate_state(
+                        target.candidate_id, status="APPROVED",
+                        expected_revision=target.state_revision, updated_at_ms=index + 10,
+                        robot_state={
+                            "pattern": "Triangle Compression", "phase": "WAITING_BREAKOUT",
+                            "entry_capital_stage": {
+                                "stage": TARGETING_CAPITAL_STAGE,
+                                "snapshot_sha256": target.snapshot_sha256,
+                            },
+                        },
+                    )
+                with patch.object(
+                        store, "load_pristine_targeting_proofs", return_value=()), patch(
+                            "terminal.application.ikigai_box_first_grid.build_box_impulse_limit_intent",
+                            return_value=None):
+                    started = time.perf_counter()
+                    self.assertIsNone(runtime._robot_commit_box_impulse_entry(
+                        staged, epoch, ({}, 5000)))
+                    legacy_elapsed_ms = (time.perf_counter() - started) * 1000
+                with patch(
+                        "terminal.application.ikigai_box_first_grid.build_box_impulse_limit_intent",
+                        return_value=None):
+                    started = time.perf_counter()
+                    self.assertIsNone(runtime._robot_commit_box_impulse_entry(
+                        staged, epoch, ({}, 5000)))
+                    optimized_elapsed_ms = (time.perf_counter() - started) * 1000
                 with patch.object(store, "load_robot_candidates",
                                   side_effect=AssertionError("native commit read full history")), \
                         patch.object(store, "load_robot_candidates_for_portfolio",
                                      side_effect=AssertionError("owner read inert history")), \
                         patch.object(store, "load_native_monitor_portfolio_candidates",
                                      wraps=store.load_native_monitor_portfolio_candidates) as reads:
-                    committed = runtime._robot_commit_box_impulse_entry(staged, epoch, ({}, 5000))
+                    started = time.perf_counter()
+                    final_rejection = []
+                    committed = runtime._robot_commit_box_impulse_entry(
+                        staged, epoch, ({}, 5000), rejection=final_rejection)
+                    elapsed_ms = (time.perf_counter() - started) * 1000
                     self.assertEqual(reads.call_count, 1)
-                self.assertIsNotNone(committed)
+                self.assertIsNotNone(committed, final_rejection)
+                print("P0 Box warm end-to-end: "
+                      f"{len(store.load_robot_candidates_by_status(ACCOUNT, ('APPROVED',)))} "
+                      f"APPROVED; legacy replay {legacy_elapsed_ms:.2f} ms -> "
+                      f"batch replay {optimized_elapsed_ms:.2f} ms; "
+                      f"real commit {elapsed_ms:.2f} ms")
                 self.assertEqual(len(store.load_box_order_ownership(saved.candidate_id)), 1)
                 self.assertEqual(len(store.load_active_paper_limits(ACCOUNT, record.symbol)), 1)
                 portfolio = collect_portfolio_facts(store, ACCOUNT, auto_decisions=())
