@@ -317,6 +317,11 @@ describe("directional triangle review-only two-anchor level", () => {
     };
     expect(() => buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED" })).toThrow(/No geometry changes/);
     expect(buildEditorGeometryReview({ ...input, label: "CONFIRMED" }).corrected_boundaries).toEqual([]);
+    upper.anchors[1].logical = 1;
+    expect(() => buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED" })).toThrow(/No geometry changes/);
+    expect(buildEditorGeometryReview({ ...input, label: "PATTERN_CORRECTED", correctedPattern: "Triangle" })
+      .corrected_boundaries).toEqual([]);
+    upper.anchors[1].logical = 2;
     upper.anchors[1].price = 11;
     const draft = buildEditorGeometryReview({ ...input, label: "GEOMETRY_CORRECTED", correctedPattern: "Triangle" });
     expect(draft.corrected_boundaries[0]).toEqual({ id: "upper", type: "ray", anchors: [at(0, 12), at(2, 11)] });
