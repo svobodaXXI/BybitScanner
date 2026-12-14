@@ -256,3 +256,32 @@ def test_directional_review_handle_is_not_a_scanner_pivot():
         "boundary_id": "upper", "diagnosis": "REVIEW_ONLY_HORIZONTAL_RAY_REPRESENTATION",
     }]
     assert _pivot_provenance(example, source_time_only=True) == _pivot_provenance(example)
+
+
+def test_virtual_handle_slide_does_not_inflate_mixed_review_report():
+    from copy import deepcopy
+    from tests.test_geometry_feedback_store import _source
+
+    source = _source()
+    upper = source["boundaries"][0]
+    upper["kind"] = "horizontal-ray"
+    upper["anchors"] = upper["anchors"][:1]
+    corrected = deepcopy(source["boundaries"])
+    corrected[0]["kind"] = "ray"
+    corrected[0]["anchors"].append({"bar_open_time_ms": 301000, "price": 13})
+    example = {
+        "signal_id": source["signal_id"], "review_id": "review-slide",
+        "symbol": source["symbol"], "timeframe": source["timeframe"],
+        "pattern": "Ascending Triangle", "label": "GEOMETRY_CORRECTED",
+        "source_revision_sha256": "revision", "bars_sha256": "bars",
+        "frozen_bars": source["bars"], "original_boundaries": source["boundaries"],
+        "corrected_boundaries": corrected,
+    }
+    with pytest.raises(GeometryLearningReportError, match="unchanged_corrected_geometry"):
+        _analyze_case(example)
+    corrected[1]["anchors"][0]["price"] = 9.5
+    moves = _analyze_case(example)["anchor_changes"]
+    assert len(moves) == 1
+    assert moves[0]["boundary_id"] == "lower"
+    assert moves[0]["bar_shift"] == 0
+    assert moves[0]["price_changed"] is True
