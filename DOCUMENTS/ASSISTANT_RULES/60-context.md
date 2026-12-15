@@ -125,6 +125,16 @@ and verify progression toward the actual product outcome. A short prompt
 may authorize substantial work; neither duration nor quota consumption is
 a deliverable.
 
+**Breadth of thinking, narrowness of execution.** Before delegation,
+briefly compare plausible causes across the whole product path by expected
+impact on the final outcome, strength of evidence and cost to verify.
+Delegate deep examination of the single highest-value hypothesis; this
+limits execution scope, not systemic reasoning. Do not turn the comparison
+into a separate investigation or bureaucratic gate. Preserve agent autonomy
+within the selected scope and budget. Evaluate the approach across subsequent
+real assignments by verified outcome, elapsed work and resource cost;
+one promising result does not establish methodological effectiveness.
+
 Before delegation, set a task-specific upper budget on active work and
 remaining quota (when observable), and bound the number of new investigative
 cases when relevant. For substantial assignments, default to at most 75
