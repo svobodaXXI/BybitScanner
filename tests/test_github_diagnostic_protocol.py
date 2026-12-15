@@ -883,6 +883,29 @@ def test_paper_activity_real_read_only_store_and_identity_fence(tmp_path, monkey
     assert runtime._read_paper_activity(
         **args, fetch=lambda _: next(responses)) == {"state": "UNKNOWN"}
 
+    # Only the temporary fixture database changes; the reader remains read-only.
+    with SQLiteStore.open(db) as store:
+        auto = store.get_robot_autopilot_state(account)
+        store.update_robot_autopilot_state(account, mode="PAPER_AUTO",
+                                           expected_version=auto.version,
+                                           updated_at_ms=NOW * 1000)
+    before = db.read_bytes()
+    fixture = dict(state="OBSERVED", since_ms=NOW * 1000 + 1000,
+                   until_ms=NOW * 1000 + 61_000, sample_count=1,
+                   counts=dict.fromkeys(protocol.NATIVE_STAGE_COUNTS, 0))
+    calls = []
+
+    def read_stages(since, until):
+        calls.append((since, until))
+        return fixture
+
+    monkeypatch.setattr(runtime, "_read_native_stages", read_stages)
+    raw = runtime._read_paper_activity(**dict(args, clock=lambda: NOW + 120),
+                                       fetch=lambda _: health)
+    assert raw["native_stages"] == fixture
+    assert calls == [(NOW * 1000, (NOW + 120) * 1000)]
+    assert db.read_bytes() == before
+
 
 def _native_fixture():
     counts = dict.fromkeys(protocol.NATIVE_STAGE_COUNTS, 0)
@@ -930,9 +953,9 @@ def test_native_stage_journal_discards_boundary_and_private_fields():
     start, end = NOW * 1000 - 180_000, NOW * 1000
     invocation = "a" * 32
     output = "\n".join((
-        row(start + 1_000, {"selected": 99}),
-        row(start + 61_000, {"selected": 3, "cursor_ready": 2, "PRIVATE": 7}),
         row(start + 121_000, {"selected": 2, "cursor_ready": 2, "window_ready": 2}),
+        row(start + 61_000, {"selected": 3, "cursor_ready": 2, "PRIVATE": 7}),
+        row(start + 1_000, {"selected": 99}),
     ))
     calls = []
 
@@ -948,7 +971,7 @@ def test_native_stage_journal_discards_boundary_and_private_fields():
     assert raw["counts"]["window_ready"] == 2 and "PRIVATE" not in json.dumps(raw)
     assert [args[0] for args in calls] == ["systemctl", "journalctl", "systemctl"]
     assert "_SYSTEMD_INVOCATION_ID=" + invocation in calls[1]
-    assert "--lines=122" in calls[1]
+    assert "--lines=122" in calls[1] and "--reverse" in calls[1]
     assert "--since=@" + str(start // 1000) in calls[1]
 
 
@@ -975,6 +998,6 @@ def test_native_stage_journal_unproven_is_unknown(failure):
     def run(args, **kw):
         calls.append(args)
         if args[0] == "journalctl":
-            return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in rows))
+            return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in reversed(rows)))
         return SimpleNamespace(stdout=("b" if failure == "invocation" and len(calls) > 1 else "a") * 32)
     assert _read_native_stages(start, end, run=run) == {"state": "UNKNOWN"}
