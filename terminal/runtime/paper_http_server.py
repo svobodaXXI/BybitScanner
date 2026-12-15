@@ -5868,16 +5868,28 @@ def _paper_flow_observer(hub, database_path, *, enabled: bool,
     if enabled:
         from terminal.application.robot_portfolio import read_native_monitor_selection
         def publish_prepared(snapshot):
-            previous = getattr(observer, "_prepared_native_portfolio", None)
-            observer._prepared_native_portfolio = snapshot
+            with observer._prepared_native_lock:
+                previous = getattr(observer, "_prepared_native_portfolio", None)
+                if observer._prepared_native_closed:
+                    if snapshot is not None:
+                        snapshot.close()
+                    return
+                observer._prepared_native_portfolio = snapshot
             if previous is not None:
                 previous.close()
+        observer._prepared_native_lock = threading.RLock()
+        observer._prepared_native_closed = False
         close_observer = observer.close
         def close_with_prepared():
             try:
                 close_observer()
             finally:
-                publish_prepared(None)
+                with observer._prepared_native_lock:
+                    observer._prepared_native_closed = True
+                    previous = getattr(observer, "_prepared_native_portfolio", None)
+                    observer._prepared_native_portfolio = None
+                if previous is not None:
+                    previous.close()
         observer.close = close_with_prepared
         # One fresh query-only capital snapshot per observer pass, not per
         # lease. No unproven ETA or score is passed as near-entry evidence.

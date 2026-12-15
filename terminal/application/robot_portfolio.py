@@ -398,10 +398,12 @@ def read_native_monitor_selection(
                        and record.signal_snapshot.get("source_box_candidate_id") is None
                        and (record.robot_state or {}).get("mirror_parent_candidate_id")
                        for record in approved):
+                    candidates = store.load_robot_candidates_for_portfolio(
+                        account, plan_only_status="BOX_PLAN_ONLY")
                     facts = collect_portfolio_facts(
                         store, account, auto_decisions=(),
-                        robot_candidates=store.load_robot_candidates_for_portfolio(
-                            account, plan_only_status="BOX_PLAN_ONLY"))
+                        robot_candidates=candidates)
+                    prepared_rows = approved, candidates
                     return select_native_monitor_candidates(
                         matching, facts, near_entry=near_entry)
                 candidates = store.load_native_monitor_portfolio_candidates(

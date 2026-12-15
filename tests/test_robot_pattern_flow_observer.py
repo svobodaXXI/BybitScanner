@@ -613,11 +613,18 @@ class ObserverTests(unittest.TestCase):
         import terminal.runtime.paper_http_server as server
         from terminal.application import robot_portfolio
         calls = []
+        published = []
         rest = _REST({}, {}, {})
+        def selection(path, records, **kwargs):
+            calls.append((path, records))
+            snapshot = SimpleNamespace(close=lambda: published.append("closed"))
+            kwargs["on_prepared"](snapshot)
+            published.append(snapshot)
+            return ("approved",)
         with tempfile.TemporaryDirectory() as directory, patch.object(
                 server, "create_bybit_rest_session", return_value=rest), patch.object(
                 robot_portfolio, "read_native_monitor_selection",
-                side_effect=lambda path, records: calls.append((path, records)) or ("approved",)):
+                side_effect=selection):
             path = Path(directory) / "paper.sqlite3"
             for enabled in (False, True):
                 hub = server._paper_flow_hub(SimpleNamespace(), enabled=enabled)
@@ -636,11 +643,18 @@ class ObserverTests(unittest.TestCase):
                         records = (object(),)
                         self.assertEqual(observer._native_monitor_selector(records), ("approved",))
                         self.assertEqual(calls, [(path, records)])
+                        snapshot = observer._prepared_native_portfolio
+                        self.assertIs(snapshot, published[0])
                     else:
                         self.assertIsNone(observer._native_monitor_selector)
                         self.assertEqual(calls, [])
                 finally:
                     observer.close()
+                    if enabled:
+                        self.assertEqual(published.count("closed"), 1)
+                        observer._native_monitor_selector(records)
+                        self.assertEqual(published.count("closed"), 2)
+                        self.assertIsNone(observer._prepared_native_portfolio)
 
     def test_native_refusal_capture_preserves_explicit_off(self):
         import terminal.runtime.paper_http_server as server
