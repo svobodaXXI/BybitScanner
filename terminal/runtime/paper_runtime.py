@@ -1940,7 +1940,8 @@ class PaperRuntime:
             while int(time.time() * 1000) <= deadline:
                 if get_receipt(record) is None:
                     return _box_reject(rejection, "DISPATCH_PIN_AFTER_ARM_LOST")
-                if self._box_impulse_coverage_ready(symbol) is True:
+                if (self._box_impulse_coverage_ready(symbol) is True
+                        and self._shadow_protection_health() is True):
                     book = self._streamed_book(record.symbol)
                     if book is not None and book.health is BookHealth.READY:
                         break
