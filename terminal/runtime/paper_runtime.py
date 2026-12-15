@@ -1458,10 +1458,14 @@ class PaperRuntime:
                 prepared = prepare_arrival_portfolio(
                     self.store.path, self._paper_account_id,
                     source=source, candidate_ref=candidate_ref)
-                if prepared is None or self._shadow_protection_health() is False:
+                if self._shadow_protection_health() is False:
                     return
+                # A non-PAPER_AUTO snapshot still reaches the cheap owner
+                # mode check (including SHADOW drop accounting). If PAPER_AUTO
+                # appeared meanwhile, it requests preparation, never a heavy fallback.
                 # Marks remain fresh: prepare them after the portfolio read.
-                prepared_marks = self._prepare_autopilot_daily_marks()
+                prepared_marks = (self._prepare_autopilot_daily_marks()
+                                  if prepared is not None else None)
                 self._dispatch_robot_command(
                     lambda runtime, portfolio=prepared, marks=prepared_marks:
                         runtime.observe_autopilot_candidate(
@@ -1584,7 +1588,8 @@ class PaperRuntime:
 
         ``handover``: the deferred SHADOW observer saw a non-SHADOW mode. If the
         mode became SHADOW meanwhile, the owner never runs the SHADOW evaluation;
-        the arrival is counted as dropped.
+        the arrival is counted as dropped. A PAPER_AUTO handover without a
+        prepared portfolio must reprepare off-owner, not use the direct-call path.
         """
         state = self.store.get_robot_autopilot_state(self._paper_account_id)
         mode = state.mode if state is not None else "OFF"
@@ -1594,6 +1599,8 @@ class PaperRuntime:
             return None
         try:
             if mode == "PAPER_AUTO":
+                if handover and prepared_arrival is None:
+                    raise PreparedArrivalStale("PAPER_AUTO handover needs prepared portfolio")
                 return admit_arrived_auto_candidate(
                     self.store, self._paper_account_id,
                     source=source, candidate_ref=str(candidate_ref),
