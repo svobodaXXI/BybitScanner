@@ -116,6 +116,66 @@ pass or owner visual preview outside the full-pass-only policy.
 Apply this rule to every delegated prompt. If more than minimum checks are
 required for safety, state the concrete mandatory exception.
 
+**Conceptual, outcome-bounded execution — OWNER RULE 2026-12-15.**
+These principles apply to every BybitScanner chat, workstream and agent,
+including independent work, delegated work and automated execution. MONOLITH
+is the first observed case, not a scope restriction. Codex-specific budget
+and delegation conditions below remain specific to authorized Codex tasks.
+For substantial work, batch one coherent end-to-end engineering outcome,
+not a sequence of isolated micro-fixes. Analyze the relevant product path
+as a whole, reuse existing evidence, identify the first proven systemic
+constraint, implement the minimum sufficient correction within authority,
+and verify progression toward the actual product outcome. A short prompt
+may authorize substantial work; neither duration nor quota consumption is
+a deliverable.
+
+**Breadth of thinking, narrowness of execution.** Before substantial
+investigation, implementation or delegation, briefly compare plausible causes
+across the whole product path by expected impact on the final outcome,
+strength of evidence and cost to verify. Examine the single highest-value
+hypothesis, directly or through an authorized executor; this limits execution
+scope, not systemic reasoning. Do not turn the comparison
+into a separate investigation or bureaucratic gate. Preserve agent autonomy
+within the selected scope and budget. Evaluate the approach across subsequent
+real assignments by verified outcome, elapsed work and resource cost;
+one promising result does not establish methodological effectiveness.
+
+Before substantial work or delegation, verify that decisive inputs are
+accessible on the selected execution surface or make obtaining them part of
+the bounded task. Do not require an exact historical input when a comparable
+authorized alternative can answer the same decision.
+For owner-requested Codex assignments only (see §7.0), set a task-specific
+upper budget on active work and
+remaining quota (when observable), and bound the number of new investigative
+cases when relevant. For substantial assignments, default to at most 75
+active minutes and 25% of remaining quota if observable; adjust to the task
+or explicit owner direction. Stop earlier at the scoped result or a proven
+blocker. If quota/time cannot be measured, use the bounded work scope and
+report that limitation; never deliberately exhaust the five-hour quota.
+For the current Robot resurrection assignment, at most three new real
+episodes; that case count is not a universal requirement.
+
+Do not pursue incidental infrastructure, diagnostics, documentation,
+refactoring, research or optimization unless directly necessary to remove
+the proven constraint on the assigned outcome. Do not patch speculation.
+Return the proved cause, correction, minimal outcome evidence, changed
+scope and one next necessary action, or the exact missing prerequisite.
+Every workstream remains accountable for its assigned outcome, including
+when any executor returns: consume its evidence and continue the same
+critical path, not incidental findings. For a failed or negligible optimization, apply Result-first's
+anti-drift test to the next decision: reassess the causal hypothesis and the
+achievable impact on the full product boundary before choosing another local
+optimization. Compare the remaining costs only on comparable measurements;
+identify the decision-changing observation if the causal link is still unknown.
+A local executor STOP does not prove an outcome blocker; exhaust authorized
+safe alternatives without starting a new unrequested Codex assignment.
+For P0 Robot resurrection this means actual autonomous protected PAPER entries, not merely RUNNING, passing tests or better telemetry;
+simulation is engineering evidence only. Existing safety, ownership,
+acceptance, merge and release authority remain unchanged. No new workflow,
+mandatory test loop or report format is required.
+
+Owner decisions: 2026-12-15, continuation of [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7735400144); scope explicitly extended to all project chats and agents.
+
 ### 3.2.2 Chat-independent task continuation
 
 A workstream, not a particular chat or chat title, owns its active task. For
