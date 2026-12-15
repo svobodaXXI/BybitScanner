@@ -116,6 +116,40 @@ pass or owner visual preview outside the full-pass-only policy.
 Apply this rule to every delegated prompt. If more than minimum checks are
 required for safety, state the concrete mandatory exception.
 
+**Conceptual, outcome-bounded Codex assignments — OWNER RULE 2026-12-15.**
+For substantial work, batch one coherent end-to-end engineering outcome,
+not a sequence of isolated micro-fixes. Analyze the relevant product path
+as a whole, reuse existing evidence, identify the first proven systemic
+constraint, implement the minimum sufficient correction within authority,
+and verify progression toward the actual product outcome. A short prompt
+may authorize substantial work; neither duration nor quota consumption is
+a deliverable.
+
+Before delegation, set a task-specific upper budget on active work and
+remaining quota (when observable), and bound the number of new investigative
+cases when relevant. For substantial assignments, default to at most 75
+active minutes and 25% of remaining quota if observable; adjust to the task
+or explicit owner direction. Stop earlier at the scoped result or a proven
+blocker. If quota/time cannot be measured, use the bounded work scope and
+report that limitation; never deliberately exhaust the five-hour quota.
+For the current Robot resurrection assignment, at most three new real
+episodes; that case count is not a universal requirement.
+
+Do not pursue incidental infrastructure, diagnostics, documentation,
+refactoring, research or optimization unless directly necessary to remove
+the proven constraint on the assigned outcome. Do not patch speculation.
+Return the proved cause, correction, minimal outcome evidence, changed
+scope and one next necessary action, or the exact missing prerequisite.
+ChatGPT remains accountable for the original outcome after Codex returns:
+consume its evidence and continue the same critical path, not incidental
+findings. For P0 Robot resurrection this means actual autonomous protected
+PAPER entries, not merely RUNNING, passing tests or better telemetry;
+simulation is engineering evidence only. Existing safety, ownership,
+acceptance, merge and release authority remain unchanged. No new workflow,
+mandatory test loop or report format is required.
+
+Owner decision: 2026-12-15, continuation of [#1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7735400144).
+
 ### 3.2.2 Chat-independent task continuation
 
 A workstream, not a particular chat or chat title, owns its active task. For
