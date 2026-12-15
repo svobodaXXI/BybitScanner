@@ -945,6 +945,63 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_pool_slow_pass_checks_proven_cursor_before_rotation(self):
+        # A 19s pass cadence can skip the entire 20s..36s warm-up range.
+        # The existing source may get one mature inspection, but cannot
+        # monopolize the slot if its activity and trigger stay unproven.
+        records = []
+        for index, symbol in enumerate(("BTCUSDT", "ETHUSDT")):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        inspections = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def window(record, *args, **kwargs):
+            inspections.append((record.symbol.value, kwargs["decision_ms"]))
+            return None
+
+        hub = SimpleNamespace(
+            flow_only_capacity=1, list_contexts=lambda: (),
+            subscribe_flow_only=subscribe,
+            release_flow_only=lambda symbol: contexts.pop(symbol, None),
+            retire_unproven_flow_only=lambda context: False,
+            private_passive_wedge_snapshot=lambda context: {},
+        )
+        observer = PatternFlowObserver(
+            hub, _REST({}, {}, {}), "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(lambda candidates: tuple(r.candidate_id for r in candidates))
+        try:
+            with patch.object(observer, "_boundary_scope", return_value=("LONG",)), patch.object(
+                    observer, "_observe_selected_boundary", side_effect=lambda r, c: (r, 0, c)), patch.object(
+                    observer, "_native_cursor_checkpoint",
+                    side_effect=lambda lease, *a, **k: (None, lease[2], object())), patch.object(
+                    observer, "_native_live_activity", return_value=None), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_wedge_window", side_effect=window):
+                observer._sync_native_pool(tuple(records), clock[0])
+                original = contexts["BTCUSDT"]
+                for _ in range(2):
+                    clock[0] += 19_000
+                    observer._sync_native_pool(tuple(records), clock[0])
+                self.assertIs(contexts["BTCUSDT"], original)
+                self.assertEqual(inspections, [
+                    ("BTCUSDT", 240_000), ("BTCUSDT", 259_000), ("BTCUSDT", 278_000)])
+                clock[0] += 19_000
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"ETHUSDT"})
+                self.assertEqual(inspections[-1], ("ETHUSDT", 297_000))
+                self.assertEqual(observer._rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_idle_activity_probe_prioritizes_active_peer_without_evicting_warm_host(self):
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         records = []
