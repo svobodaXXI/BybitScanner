@@ -459,27 +459,30 @@ def happ_tun_active() -> bool:
 
 
 def preferred_route() -> tuple[str, str]:
-    """Use the latest owner-verified direct route for each known Windows device.
+    """Prefer the configured, owner-verified PC alias; preserve explicit routes.
 
-    PC: owner-confirmed 212.193.14.116 via Happ "Основной 1" when TUN is up;
-    otherwise 83.217.213.181 (VPN off). Never rewrite SSH configuration.
+    PC: the existing bybitscanner-vps SSH alias takes precedence when configured,
+    regardless of Happ TUN state. Without that alias, retain the legacy device
+    route selection. No automatic route fallback after SSH failure.
     Laptop: independently confirmed route with its own laptop key.
     Unknown profiles retain their explicit, preconfigured target.
+    Never rewrite SSH configuration.
     """
     device = known_windows_device()
+    # Do not let the PC alias override the independently pinned laptop route.
+    if device != "laptop":
+        config = Path.home() / ".ssh" / "config"
+        try:
+            if any("bybitscanner-vps" in line.split()[1:]
+                   for line in config.read_text(encoding="utf-8").splitlines()
+                   if line.strip().lower().startswith("host ")):
+                return "bybitscanner-vps", ""
+        except (OSError, UnicodeError):
+            pass
     if device == "pc" and happ_tun_active():
         return PC_HAPP_ROUTE[:2]
     if device in KNOWN_ROUTES:
         return KNOWN_ROUTES[device][:2]
-    # Preserve unknown-profile explicit alias behavior; never pin a PC key.
-    config = Path.home() / ".ssh" / "config"
-    try:
-        if any("bybitscanner-vps" in line.split()[1:]
-               for line in config.read_text(encoding="utf-8").splitlines()
-               if line.strip().lower().startswith("host ")):
-            return "bybitscanner-vps", ""
-    except (OSError, UnicodeError):
-        pass
     remote = os.environ.get("BYBITSCANNER_VPS_SSH_TARGET", "")
     if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9-]*@[A-Za-z0-9._-]+", remote):
         user, host = remote.split("@", 1)
