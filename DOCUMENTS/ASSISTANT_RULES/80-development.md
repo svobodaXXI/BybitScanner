@@ -123,9 +123,10 @@ approvals, real-world acceptance, Scanner/Robot ownership and all PAPER/LIVE,
 Admission, STOP/TAKE, Git and fail-closed gates. A direct command is not an
 authorization. Never transfer control of the owner's desktop to an agent.
 
-**Codex only on owner request — owner decision 2026-12-15.** ChatGPT, including
-MONOLITH, executes independently with available authorized tools. Delegate to
-Codex only on the owner's explicit request for the particular assignment.
+**Codex only on owner request — owner decision 2026-12-15.** This rule applies
+across all project chats, workstreams, agents and automations. Execute
+independently with available authorized tools. Delegate to Codex only on the
+owner's explicit request for the particular assignment.
 Complexity, technical necessity or quota availability do not grant delegation
 authority. Do not initiate or promise another Codex assignment without a new
 explicit owner request unless it is part of the already authorized assignment.
