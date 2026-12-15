@@ -32,6 +32,7 @@ STOPPED = ("ROBOT_STOPPED", "ROBOT_STOPPED")
 READY = ("ROBOT_RUNNING", "READY")
 PAUSED = ("ROBOT_RUNNING", "PAUSED")
 RECON = ("ROBOT_RUNNING", "RECONCILIATION_REQUIRED")
+STOPPED_REQUIRED = ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED")
 
 
 class FakeRuntime:
@@ -182,7 +183,8 @@ class FakeRuntime:
         if self.legacy_paper_blocker is not None:
             raise shutdown.SafeStopError(self.legacy_paper_blocker)
 
-    def orchestrator(self, *, dual_orphan_handoff=None):
+    def orchestrator(self, *, dual_orphan_handoff=None,
+                     complete_interrupted_stop_fn=None, legacy_supported=True):
         return shutdown.RuntimeShutdown(
             root=ROOT, env={}, get=self.get, post=self.post,
             robot_state=lambda: self.robot,
@@ -193,12 +195,59 @@ class FakeRuntime:
             legacy_resolver=self.resolve_legacy, listener_probe=self.probe_listener,
             legacy_terminator=self.terminate_legacy,
             legacy_paper_quiescence=self.prove_legacy_paper_quiescence,
-            legacy_paper_guard=lambda: nullcontext(), legacy_supported=True,
+            legacy_paper_guard=lambda: nullcontext(), legacy_supported=legacy_supported,
+            complete_interrupted_stop_fn=complete_interrupted_stop_fn,
             dual_orphan_handoff=dual_orphan_handoff,
         )
 
 
 class FullShutdownTests(unittest.TestCase):
+    def test_interrupted_stop_continuation_never_replays_robot_or_sync_post(self):
+        runtime = FakeRuntime(robot=STOPPED_REQUIRED)
+        build_sha = "b" * 40
+        runtime.backend_health.update({"build_sha": build_sha, "paper_live_safe": True})
+        runtime.scanner_mode = "SCANNER_STOPPED"
+        runtime.robot_ownership_open = False
+        runtime.legacy_paper_blocker = None
+        epoch = (*STOPPED_REQUIRED,
+                 "stop_robot could not reach synchronize-pending-entries", 41, 1000)
+        finalized = []
+
+        def finish(actual):
+            self.assertEqual(actual, epoch)
+            finalized.append(actual)
+            runtime.robot = STOPPED
+
+        owner = runtime.orchestrator(
+            complete_interrupted_stop_fn=finish, legacy_supported=False,
+        )
+        instance = owner.require_interrupted_stop_resume_ready(build_sha, epoch)
+        result = owner.continue_interrupted_stop_after_sync_failure(
+            build_sha, instance, epoch,
+        )
+        self.assertTrue(result.ok, result.message)
+        self.assertTrue(result.runtime_stopped)
+        self.assertEqual(finalized, [epoch])
+        self.assertEqual(runtime.calls, ["backend:shutdown", "telegram:shutdown"])
+
+    def test_interrupted_stop_state_drift_blocks_before_completion(self):
+        runtime = FakeRuntime(robot=STOPPED)
+        build_sha = "b" * 40
+        runtime.backend_health.update({"build_sha": build_sha, "paper_live_safe": True})
+        runtime.scanner_mode = "SCANNER_STOPPED"
+        runtime.robot_ownership_open = False
+        runtime.legacy_paper_blocker = None
+        epoch = (*STOPPED_REQUIRED, "lost sync", 41, 1000)
+        finalizer = mock.Mock()
+        result = runtime.orchestrator(
+            complete_interrupted_stop_fn=finalizer, legacy_supported=False,
+        ).continue_interrupted_stop_after_sync_failure(
+            build_sha, "fake-paper-process", epoch,
+        )
+        self.assertFalse(result.ok)
+        finalizer.assert_not_called()
+        self.assertEqual(runtime.calls, [])
+
     def test_all_freezes_autopilot_before_scanner_and_robot(self):
         runtime = FakeRuntime(robot=READY)
         runtime.autopilot_mode = "PAPER_AUTO"

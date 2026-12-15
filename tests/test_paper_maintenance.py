@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import subprocess
@@ -5109,6 +5110,196 @@ def unsealed_paused_case(monkeypatch, tmp_path):
     marker.chmod(0o600)
     monkeypatch.setattr(identity, "verify_release", lambda *_a, **_kw: old)
     return installed, stage, journal, old, prior, target, marker
+
+
+@pytest.fixture
+def interrupted_stop_case(monkeypatch, tmp_path):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_owner_control as owner_control
+    from tools import vps_release_identity as identity
+
+    root = tmp_path / "installed"
+    stage = tmp_path / "stage"
+    journal = tmp_path / "transactions"
+    for directory in (root, stage, journal):
+        directory.mkdir(mode=0o700)
+    (journal / ".release.lock").write_bytes(b"")
+    (journal / ".release.lock").chmod(0o600)
+    old, interrupted, target, request = "b" * 40, "c" * 40, "a" * 40, "d" * 32
+    intent = {
+        "schema": 1, "request_id": request, "action": "update-and-start",
+        "target_sha": interrupted, "origin": "owner-test",
+        "expected_installed_sha": None,
+    }
+    request_path = journal / (".owner-request-" + request)
+    request_path.write_bytes(
+        (json.dumps(intent, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"))
+    request_path.chmod(0o600)
+    marker = journal / (".stop-invoked-" + interrupted)
+    marker.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+    marker.chmod(0o600)
+    monkeypatch.setattr(identity, "verify_release", lambda *_a, **_kw: old)
+    reason = "stop_robot could not confirm pending Robot entries were reconciled (PAPER backend rejected synchronize-pending-entries at http://127.0.0.1:8765/api/robot/synchronize-pending-entries): Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)"
+    epoch = ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED", reason, 641,
+             marker.stat().st_mtime_ns // 1000000 + 1000)
+    monkeypatch.setattr(maintenance, "_read_required_recovery_epoch", lambda _db: epoch)
+    invocation = "e" * 32
+    unit = owner_control.unit_name(request)
+    monkeypatch.setattr(owner_control, "_read_owner_fields", lambda rid: {
+        "LoadState": "loaded", "ActiveState": "failed", "SubState": "failed",
+        "Result": "exit-code", "ExecMainStatus": "2", "InvocationID": invocation,
+        "Description": "BybitScanner update-and-start " + interrupted + " origin=owner-test",
+    } if rid == request else {})
+    row = {
+        "MESSAGE": "BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0); no retry, no deployment",
+        "_UID": str(os.geteuid()), "_SYSTEMD_UNIT": unit,
+        "_SYSTEMD_INVOCATION_ID": invocation,
+        "_BOOT_ID": Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", ""),
+        "__REALTIME_TIMESTAMP": str((epoch[4] + 1000) * 1000),
+    }
+    def journal_read(argv, **kwargs):
+        assert argv[0] == "journalctl"
+        assert "_SYSTEMD_UNIT=" + unit in argv
+        assert "_SYSTEMD_INVOCATION_ID=" + invocation in argv
+        return subprocess.CompletedProcess(argv, 0, json.dumps(row) + "\n", "")
+    monkeypatch.setattr(maintenance.subprocess, "run", journal_read)
+    return root, stage, journal, old, interrupted, target, request, marker, epoch
+
+
+@pytest.mark.parametrize("outcome", (
+    "success", "lost_response", "state_drift", "active_ownership", "receipt_mismatch",
+))
+def test_interrupted_stop_resume_is_epoch_bound_and_never_replays_post(
+    monkeypatch, interrupted_stop_case, outcome,
+):
+    from tools import paper_maintenance as maintenance
+    from tools.stop_robot_runtime import ShutdownResult
+
+    root, stage, journal, old, interrupted, target, request, marker, epoch = interrupted_stop_case
+    calls = []
+    epoch_reads = 0
+
+    def read_epoch(_db):
+        nonlocal epoch_reads
+        epoch_reads += 1
+        if outcome == "active_ownership":
+            return None
+        if outcome == "state_drift" and epoch_reads > 1:
+            return None
+        return epoch
+
+    monkeypatch.setattr(maintenance, "_interrupted_stop_epoch", read_epoch)
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop",
+                        lambda actual: actual == marker)
+
+    class Owner:
+        def __init__(self, **_kwargs):
+            calls.append("owner")
+
+        def require_interrupted_stop_resume_ready(self, sha, actual_epoch):
+            assert (sha, actual_epoch) == (old, epoch)
+            calls.append("owner-proof")
+            return "process-instance"
+
+        def continue_interrupted_stop_after_sync_failure(self, sha, instance, actual_epoch):
+            assert (sha, instance, actual_epoch) == (old, "process-instance", epoch)
+            assert maintenance._interrupted_stop_receipt(
+                journal, interrupted, "invoked", uid=os.geteuid()) is not None
+            calls.append("remaining-phases")
+            if outcome == "lost_response":
+                raise TimeoutError("final shutdown response lost")
+            return ShutdownResult("all", True, "stopped", runtime_stopped=True)
+
+    monkeypatch.setattr(maintenance, "RuntimeShutdown", Owner)
+    if outcome == "receipt_mismatch":
+        bad = journal / (".interrupted-stop-invoked-" + interrupted)
+        bad.write_bytes(b"{}\n")
+        bad.chmod(0o600)
+
+    def preflight(*_a, **_kw):
+        calls.append("preflight")
+
+    def install(_sha, **kw):
+        assert kw["stopped_proof"].ok is True
+        assert maintenance._interrupted_stop_receipt(
+            journal, interrupted, "completed", uid=os.geteuid()) is not None
+        calls.append("install")
+        return "INSTALLED_STOPPED: exact"
+
+    options = dict(
+        stage=stage, root=root, transactions=journal, trusted_uid=os.geteuid(),
+        preflight=preflight, installer=install,
+        resume=lambda *_a, **_kw: "READY: EDITOR_ONLY",
+    )
+    first = maintenance.deploy_staged_editor_only(target, **options)
+    if outcome == "success":
+        assert first == "READY: EDITOR_ONLY"
+        assert calls == ["owner", "owner-proof", "preflight", "remaining-phases", "install"]
+        assert maintenance.deploy_staged_editor_only(target, **options) == "READY: EDITOR_ONLY"
+        assert calls.count("remaining-phases") == 1
+    else:
+        assert first.startswith("BLOCKED:")
+        assert "install" not in calls
+        if outcome in ("lost_response", "state_drift"):
+            assert maintenance._interrupted_stop_receipt(
+                journal, interrupted, "invoked", uid=os.geteuid()) is not None
+            previous = calls[:]
+            assert maintenance.deploy_staged_editor_only(target, **options) == (
+                "BLOCKED: interrupted_STOP_continuation_already_invoked; no retry"
+            )
+            assert calls == previous
+        else:
+            assert "remaining-phases" not in calls
+    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
+
+
+def test_interrupted_stop_request_rejects_wrong_invocation_and_epoch(interrupted_stop_case):
+    from tools import paper_maintenance as maintenance
+
+    root, stage, journal, old, interrupted, target, request, marker, epoch = interrupted_stop_case
+    assert maintenance._failed_interrupted_stop_request(
+        journal, old, interrupted, epoch, uid=os.geteuid(),
+    ) == request
+    for wrong in ((*epoch[:4], epoch[4] - 10000),
+                  (*epoch[:2], "unrelated HTTP rejection", *epoch[3:])):
+        with pytest.raises(ValueError, match="failed_owner_request_unproven"):
+            maintenance._failed_interrupted_stop_request(
+                journal, old, interrupted, wrong, uid=os.geteuid(),
+            )
+
+
+def test_interrupted_stop_successor_retires_original_intent_only_after_install(
+    monkeypatch, interrupted_stop_case,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_release_identity as identity
+
+    root, stage, journal, old, interrupted, target, request, marker, epoch = interrupted_stop_case
+    record = dict(old_sha=old, interrupted_target_sha=interrupted, target_sha=target,
+                  request_id=request, process_instance_id="process-instance", runtime_epoch=list(epoch))
+    for phase in ("invoked", "completed"):
+        maintenance._write_interrupted_stop_receipt(journal, record, phase, uid=os.geteuid())
+    assert not maintenance._proven_prior_exceptional_completion(
+        journal, interrupted, root=root, uid=os.geteuid(),
+    )
+    tx = journal / target
+    tx.mkdir(mode=0o700)
+    blobs = {"terminal/runtime/paper_http_server.py": "d" * 40,
+             "tools/vps_release_identity.py": "d" * 40}
+    for name, sha in (("old.json", old), ("target.json", target)):
+        (tx / name).write_text(json.dumps({"build_sha": sha, "blobs": blobs}))
+    (tx / "units.json").write_text("{}")
+    monkeypatch.setattr(maintenance, "REPO", root)
+    monkeypatch.setattr(identity, "verify_release", lambda *_a, **_kw: target)
+    assert not maintenance._proven_prior_exceptional_completion(
+        journal, interrupted, root=root, uid=os.geteuid(),
+    )
+    maintenance._complete_stop_intent(journal, target, uid=os.geteuid())
+    assert maintenance._proven_prior_exceptional_completion(
+        journal, interrupted, root=root, uid=os.geteuid(),
+    )
+    assert not (journal / (".stop-confirmed-" + interrupted)).exists()
+    assert marker.read_bytes() == b"STOP_INVOKED; not install authorization\\n"
 
 
 def test_legacy_unsealed_paused_rejects_nonhistorical_lf_marker(

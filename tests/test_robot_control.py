@@ -7,6 +7,7 @@ import unittest
 from terminal.application.robot_control import (
     RobotControlRejected,
     close_all_now,
+    complete_interrupted_stop_after_sync_failure,
     get_robot_runtime_status,
     pause_robot,
     reconcile_robot,
@@ -367,6 +368,89 @@ class RobotControlCommandTests(unittest.TestCase):
         state = self._read_state()
         self.assertEqual(state.mode, "ROBOT_STOPPED")
         self.assertEqual(state.recovery_status, "RECONCILIATION_REQUIRED")
+
+    def test_interrupted_stop_completion_uses_exact_epoch_and_no_http_replay(self):
+        store = SQLiteStore.open(self.db_path)
+        try:
+            store.initialize_robot_autopilot_state(ACCOUNT_ID, updated_at_ms=900)
+            store.initialize_scanner_runtime_state(ACCOUNT_ID, updated_at_ms=900)
+        finally:
+            store.close()
+        self._set_state(mode="ROBOT_RUNNING", recovery_status="READY")
+        posts = []
+
+        def timeout(url, payload):
+            posts.append((url, payload))
+            raise RobotControlRejected("Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)")
+
+        with self.assertRaises(RobotControlRejected):
+            stop_robot(database_path=self.db_path, clock_ms=lambda: 2000, http_post=timeout)
+        failed = self._read_state()
+        epoch = (failed.mode, failed.recovery_status, failed.reason,
+                 failed.version, failed.updated_at_ms)
+        self.assertEqual(failed.reason, "stop_robot could not confirm pending Robot entries were reconciled (PAPER backend rejected synchronize-pending-entries at http://127.0.0.1:8765/api/robot/synchronize-pending-entries): Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)")
+        completed = complete_interrupted_stop_after_sync_failure(
+            expected_epoch=epoch, database_path=self.db_path, clock_ms=lambda: 3000,
+        )
+        self.assertEqual((completed.mode, completed.recovery_status, completed.reason),
+                         ("ROBOT_STOPPED", "ROBOT_STOPPED", None))
+        self.assertEqual(len(posts), 1)
+
+    def test_interrupted_stop_completion_rejects_state_drift_and_active_owner(self):
+        for defect in ("state_drift", "active_owner"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "paper.sqlite3"
+                store = SQLiteStore.open(path)
+                try:
+                    store.initialize_robot_autopilot_state(ACCOUNT_ID, updated_at_ms=900)
+                    store.initialize_scanner_runtime_state(ACCOUNT_ID, updated_at_ms=900)
+                    runtime = store.initialize_robot_runtime_state(ACCOUNT_ID, updated_at_ms=1000)
+                    store.update_robot_runtime_state(
+                        ACCOUNT_ID, mode="ROBOT_RUNNING", recovery_status="READY", reason=None,
+                        expected_version=runtime.version, updated_at_ms=1001,
+                    )
+                finally:
+                    store.close()
+                with self.assertRaises(RobotControlRejected):
+                    stop_robot(
+                        database_path=path, clock_ms=lambda: 2000,
+                        http_post=lambda *_a: (_ for _ in ()).throw(RobotControlRejected(
+                            "Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)")),
+                    )
+                store = SQLiteStore.open(path)
+                try:
+                    failed = store.get_robot_runtime_state(ACCOUNT_ID)
+                    epoch = (failed.mode, failed.recovery_status, failed.reason,
+                             failed.version, failed.updated_at_ms)
+                    if defect == "state_drift":
+                        store.update_robot_runtime_state(
+                            ACCOUNT_ID, mode=failed.mode,
+                            recovery_status=failed.recovery_status, reason=failed.reason,
+                            expected_version=failed.version, updated_at_ms=failed.updated_at_ms + 1,
+                        )
+                    else:
+                        candidate, _ = store.create_robot_candidate(
+                            candidate_id="late-owner", trading_account_id=ACCOUNT_ID,
+                            symbol=Symbol("LATEUSDT"), status="APPROVED",
+                            signal_snapshot={**_snapshot(), "symbol": "LATEUSDT"},
+                            approved_at_ms=2100, updated_at_ms=2100,
+                        )
+                        store.create_robot_trade(
+                            trade_id="late-trade", trading_account_id=ACCOUNT_ID,
+                            candidate_id=candidate.candidate_id, symbol=Symbol("LATEUSDT"),
+                            direction="LONG", pattern="Falling Wedge", source_timeframe="1",
+                            signal_time_ms=2100, entry_time_ms=2100, entry_path="MARKET",
+                            actual_wv=Decimal("1"), average_entry=Decimal("1"),
+                            stop_price=Decimal("0.9"), take_price=Decimal("1.1"),
+                            entry_quantity=Decimal("1"), entry_position_version=1,
+                            created_at_ms=2100,
+                        )
+                finally:
+                    store.close()
+                with self.assertRaises(RobotControlRejected):
+                    complete_interrupted_stop_after_sync_failure(
+                        expected_epoch=epoch, database_path=path, clock_ms=lambda: 3000,
+                    )
 
     def test_stop_robot_escalates_and_rejects_when_protection_unproven(self):
         self._set_state(mode="ROBOT_RUNNING", recovery_status="READY")
