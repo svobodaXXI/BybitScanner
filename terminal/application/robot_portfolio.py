@@ -403,7 +403,13 @@ def read_native_monitor_selection(
                     facts = collect_portfolio_facts(
                         store, account, auto_decisions=(),
                         robot_candidates=candidates)
-                    prepared_rows = approved, candidates
+                    # Selection deliberately retains the legacy projection,
+                    # but Admission requires the canonical full APPROVED rows.
+                    # Never publish projected rows as that verified cohort.
+                    if on_prepared is not None:
+                        prepared_rows = approved, store.load_native_monitor_portfolio_candidates(
+                            account, approved_candidates=approved,
+                            plan_only_status="BOX_PLAN_ONLY")
                     return select_native_monitor_candidates(
                         matching, facts, near_entry=near_entry)
                 candidates = store.load_native_monitor_portfolio_candidates(

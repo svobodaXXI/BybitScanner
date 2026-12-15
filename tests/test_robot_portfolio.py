@@ -687,6 +687,31 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(expected, ("parent", "child"))
         self.assertEqual(read_native_monitor_selection(self.store.path, records), expected)
 
+        from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit_and_portfolio
+
+        published = []
+        self.assertEqual(read_native_monitor_selection(
+            self.store.path, records, on_prepared=published.append), expected)
+        prepared = published[-1]
+        self.assertIsNotNone(prepared)
+        try:
+            self.assertEqual(prepared.approved, records)
+            with self.store.robot_admission_transaction():
+                canonical = self.store.load_native_monitor_portfolio_candidates(
+                    ACCOUNT, approved_candidates=records, plan_only_status="BOX_PLAN_ONLY")
+                before = _box_impulse_account_limit_and_portfolio(
+                    self.store, ACCOUNT, now_ms=5000, daily_marks=lambda: ({}, 5000))
+            self.assertEqual(prepared.candidates, canonical)
+            self.assertTrue(before[1]["available"], before[1].get("data_error"))
+            with prepared.bind(self.store), self.store.robot_admission_transaction():
+                with patch.object(self.store, "load_native_monitor_portfolio_candidates",
+                                  side_effect=AssertionError("heavy owner fallback")):
+                    after = _box_impulse_account_limit_and_portfolio(
+                        self.store, ACCOUNT, now_ms=5000, daily_marks=lambda: ({}, 5000))
+            self.assertEqual(after, before)
+        finally:
+            prepared.close()
+
     def test_native_monitor_retains_invalid_status_named_source_for_integrity_check(self):
         self.candidate("named-source", "LABUSDT")
         source = self.store.get_robot_candidate("named-source")
