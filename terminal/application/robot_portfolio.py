@@ -311,12 +311,11 @@ def select_native_monitor_candidates(
 
 
 
-class PreparedNativePortfolio:
-    """One read-only connection owns the version witness until entry finishes."""
+class PreparedPortfolioVersion:
+    """Retain a read-only connection as an exact SQLite version witness."""
 
-    def __init__(self, connection, path, version, approved, candidates):
+    def __init__(self, connection, path, version):
         self.connection, self.path, self.version = connection, Path(path).resolve(), version
-        self.approved, self.candidates = approved, candidates
         self.lock = threading.RLock()
 
     def close(self):
@@ -324,6 +323,23 @@ class PreparedNativePortfolio:
             if self.connection is not None:
                 self.connection.close()
                 self.connection = None
+
+    def current(self, store, changes):
+        with self.lock:
+            return (self.connection is not None
+                    and store.path.resolve() == self.path
+                    and store.in_robot_admission_transaction()
+                    and store._connection.total_changes == changes
+                    and not self.connection.in_transaction
+                    and self.connection.execute("PRAGMA data_version").fetchone()[0] == self.version)
+
+
+class PreparedNativePortfolio(PreparedPortfolioVersion):
+    """One read-only connection owns the version witness until entry finishes."""
+
+    def __init__(self, connection, path, version, approved, candidates):
+        super().__init__(connection, path, version)
+        self.approved, self.candidates = approved, candidates
 
     @contextmanager
     def bind(self, store):
@@ -335,15 +351,6 @@ class PreparedNativePortfolio:
                 yield
             finally:
                 del store._prepared_native_portfolio
-
-    def current(self, store, changes):
-        with self.lock:
-            return (self.connection is not None
-                    and store.path.resolve() == self.path
-                    and store.in_robot_admission_transaction()
-                    and store._connection.total_changes == changes
-                    and not self.connection.in_transaction
-                    and self.connection.execute("PRAGMA data_version").fetchone()[0] == self.version)
 
 
 def read_native_monitor_selection(
@@ -438,6 +445,7 @@ def collect_portfolio_facts(
     auto_decisions: Iterable[RobotAutoDecisionRecord] | None = None,
     _verified_robot_candidates: Iterable[RobotCandidateRecord] = (),
     _read_snapshot_out: list[PortfolioReadSnapshot] | None = None,
+    _source_terminal_snapshot: tuple[frozenset, str] | None = None,
 ) -> dict:
     """Caller serializes this read with audit append. No PAPER writes or services.
 
@@ -783,7 +791,9 @@ def collect_portfolio_facts(
         targeting_ids = {row["candidate_id"] for row in targeting_ideas}
         physical = set(reservations)
         physical_symbols = set(symbols)
-        terminal_identities, facts["source_terminal_events"] = _source_terminal_identities(store, account)
+        terminal_identities, facts["source_terminal_events"] = (
+            _source_terminal_identities(store, account) if _source_terminal_snapshot is None
+            else _source_terminal_snapshot)
         released = []
         # A long-lived PAPER DB may contain thousands of SHADOW ALLOW rows.
         # Do not rescan every Robot candidate for each historical decision on
