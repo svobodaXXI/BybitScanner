@@ -117,8 +117,8 @@ the numbered packages. Maintain the owning package, not two copies of a rule.
 
 Use GitHub-native evidence and implementation first. Apply `80-development.md`
 §7.0 before delegation: direct commands for deterministic host work; Codex only
-when explicitly selected or a genuine authorized host/local dependency requires
-it and outweighs delegation overhead. After the mandatory core, load
+on the owner's explicit request for the particular assignment. A host/local
+technical dependency is not delegation authority. After the mandatory core, load
 only the applicable route above and the owning task references. A concrete
 local assignment with sufficient authority and evidence does not require a
 project-wide chat bootstrap or unrelated quest-history reads. Reuse current

@@ -135,7 +135,11 @@ within the selected scope and budget. Evaluate the approach across subsequent
 real assignments by verified outcome, elapsed work and resource cost;
 one promising result does not establish methodological effectiveness.
 
-Before delegation, set a task-specific upper budget on active work and
+For owner-requested Codex assignments only (see §7.0), before delegation
+verify the decisive inputs are actually accessible on the selected execution
+surface or make obtaining them part of the bounded assignment. Do not require
+an exact historical input when a comparable authorized alternative can answer
+the same decision. Set a task-specific upper budget on active work and
 remaining quota (when observable), and bound the number of new investigative
 cases when relevant. For substantial assignments, default to at most 75
 active minutes and 25% of remaining quota if observable; adjust to the task
@@ -152,7 +156,13 @@ Return the proved cause, correction, minimal outcome evidence, changed
 scope and one next necessary action, or the exact missing prerequisite.
 ChatGPT remains accountable for the original outcome after Codex returns:
 consume its evidence and continue the same critical path, not incidental
-findings. For P0 Robot resurrection this means actual autonomous protected
+findings. For a failed or negligible optimization, apply Result-first's
+anti-drift test to the next decision: reassess the causal hypothesis and the
+achievable impact on the full product boundary before choosing another local
+optimization. Compare the remaining costs only on comparable measurements;
+identify the decision-changing observation if the causal link is still unknown.
+A local executor STOP does not prove an outcome blocker; exhaust authorized
+safe alternatives without starting a new unrequested Codex assignment. For P0 Robot resurrection this means actual autonomous protected
 PAPER entries, not merely RUNNING, passing tests or better telemetry;
 simulation is engineering evidence only. Existing safety, ownership,
 acceptance, merge and release authority remain unchanged. No new workflow,
