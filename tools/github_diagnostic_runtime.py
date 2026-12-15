@@ -330,11 +330,12 @@ def _read_native_stages(since_ms, until_ms, *, run=subprocess.run):
             "--since=@" + str((since_ms + 999) // 1000),
             "--until=@" + str(until_ms // 1000), "--grep=" + marker,
             "--no-pager", "--output=json", "--output-fields=MESSAGE",
-            "--lines=" + str(limit),
+            "--reverse", "--lines=" + str(limit),
         ], capture_output=True, text=True, timeout=5, check=True).stdout
         if invocation() != before or len(output) > 2_000_000:
             return unknown
-        rows = output.splitlines()
+        # Explicit newest-first journal query; consume oldest first.
+        rows = output.splitlines()[::-1]
         # The extra row is a truncation sentinel; do not claim a partial set.
         if not 2 <= len(rows) < limit:
             return unknown
