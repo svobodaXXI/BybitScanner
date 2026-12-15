@@ -676,6 +676,147 @@ def _known_natural_drain_failure(result: object) -> bool:
     )
 
 
+def _interrupted_stop_receipt_path(journal: Path, interrupted: str, phase: str) -> Path:
+    return journal / (".interrupted-stop-" + phase + "-" + interrupted)
+
+
+def _interrupted_stop_receipt(
+    journal: Path, interrupted: str, phase: str, *, uid: int,
+) -> dict | None:
+    """Read one canonical resume receipt; malformed evidence never degrades to absent."""
+    from tools.vps_gitless_release_activate import _trusted_file
+    path = _interrupted_stop_receipt_path(journal, interrupted, phase)
+    if not path.exists() and not path.is_symlink():
+        return None
+    raw = _trusted_file(path, uid)
+    try:
+        record = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("interrupted_stop_receipt_invalid") from exc
+    fields = {
+        "schema", "phase", "old_sha", "interrupted_target_sha", "target_sha",
+        "request_id", "process_instance_id", "runtime_epoch",
+    }
+    epoch = record.get("runtime_epoch") if isinstance(record, dict) else None
+    if (not isinstance(record, dict) or set(record) != fields or record.get("schema") != 1
+            or record.get("phase") != phase
+            or record.get("interrupted_target_sha") != interrupted
+            or any(not isinstance(record.get(name), str) or not record[name]
+                   for name in ("old_sha", "interrupted_target_sha", "target_sha",
+                                "request_id", "process_instance_id"))
+            or re.fullmatch(r"[0-9a-f]{40}", record["old_sha"]) is None
+            or re.fullmatch(r"[0-9a-f]{40}", record["interrupted_target_sha"]) is None
+            or re.fullmatch(r"[0-9a-f]{40}", record["target_sha"]) is None
+            or re.fullmatch(r"[0-9a-f]{32}", record["request_id"]) is None
+            or not isinstance(epoch, list) or len(epoch) != 5
+            or epoch[:2] != ["ROBOT_STOPPED", "RECONCILIATION_REQUIRED"]
+            or not isinstance(epoch[2], str) or not epoch[2]
+            or type(epoch[3]) is not int or epoch[3] < 1
+            or type(epoch[4]) is not int or epoch[4] < 0
+            or raw != (json.dumps(record, sort_keys=True, separators=(",", ":"))
+                       + "\n").encode("ascii")):
+        raise ValueError("interrupted_stop_receipt_invalid")
+    return record
+
+
+def _write_interrupted_stop_receipt(
+    journal: Path, identity: dict, phase: str, *, uid: int,
+) -> None:
+    """Fsync one epoch-bound resume phase under the existing release lock."""
+    from tools.vps_gitless_release_activate import _sync_directory, _trusted_file
+    interrupted = identity.get("interrupted_target_sha")
+    if phase not in ("invoked", "completed") or not isinstance(interrupted, str):
+        raise ValueError("invalid_interrupted_stop_phase")
+    if (not journal.is_dir() or journal.is_symlink()
+            or journal.stat().st_uid != uid or journal.stat().st_mode & 0o077
+            or _trusted_file(journal / (".stop-invoked-" + interrupted), uid)
+            != b"STOP_INVOKED; not install authorization\\n"
+            or (journal / (".stop-confirmed-" + interrupted)).exists()
+            or (journal / interrupted).exists()):
+        raise ValueError("interrupted_stop_journal_untrusted")
+    record = dict(identity, schema=1, phase=phase)
+    payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    lock_fd = os.open(journal / ".release.lock", os.O_RDWR | os.O_NOFOLLOW)
+    with os.fdopen(lock_fd, "rb") as lock:
+        meta = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid
+                or meta.st_mode & 0o077):
+            raise ValueError("untrusted_release_lock")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if phase == "completed":
+            invoked = _interrupted_stop_receipt(journal, interrupted, "invoked", uid=uid)
+            if invoked is None or {k: v for k, v in invoked.items() if k != "phase"} != {
+                    k: v for k, v in record.items() if k != "phase"}:
+                raise ValueError("interrupted_stop_invocation_missing")
+        path = _interrupted_stop_receipt_path(journal, interrupted, phase)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _sync_directory(journal)
+
+
+def _failed_interrupted_stop_request(
+    journal: Path, old_sha: str, target: str, *, uid: int,
+) -> str:
+    """Find exactly one failed staged owner request that created this STOP epoch."""
+    from tools import vps_owner_control as owner_control
+    from tools.vps_gitless_release_activate import _trusted_file
+
+    marker = journal / (".stop-invoked-" + target)
+    if (_trusted_file(marker, uid) != b"STOP_INVOKED; not install authorization\\n"
+            or (journal / (".stop-confirmed-" + target)).exists()
+            or (journal / target).exists()):
+        raise ValueError("interrupted_stop_original_intent_unproven")
+    matches = []
+    for path in journal.glob(".owner-request-*"):
+        request = path.name.removeprefix(".owner-request-")
+        if re.fullmatch(r"[0-9a-f]{32}", request) is None:
+            raise ValueError("interrupted_stop_owner_request_untrusted")
+        raw = _trusted_file(path, uid)
+        try:
+            record = json.loads(raw)
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError("interrupted_stop_owner_request_untrusted") from exc
+        if (not isinstance(record, dict)
+                or raw != (json.dumps(record, sort_keys=True, separators=(",", ":"))
+                           + "\n").encode("ascii")):
+            raise ValueError("interrupted_stop_owner_request_untrusted")
+        if not (record.get("schema") == 1 and record.get("request_id") == request
+                and record.get("action") in ("update", "update-and-start")
+                and record.get("target_sha") == target
+                and record.get("expected_installed_sha") == old_sha
+                and record.get("staged_coordinator") is True
+                and isinstance(record.get("origin"), str)
+                and owner_control.ORIGIN.fullmatch(record["origin"])
+                and path.stat().st_mtime_ns <= marker.stat().st_mtime_ns):
+            continue
+        outcome = owner_control.read_diagnostic_outcome(
+            request, record["action"], target,
+        )
+        if (outcome.get("state") == "FAILED" and outcome.get("result") == "exit-code"
+                and outcome.get("exit_code") == 2):
+            matches.append(request)
+    if len(matches) != 1:
+        raise ValueError("interrupted_stop_failed_owner_request_unproven")
+    return matches[0]
+
+
+def _interrupted_stop_epoch(db: Path) -> tuple | None:
+    """Bind the exact timeout reason to the existing full FLAT proof."""
+    from terminal.application.robot_control import _INTERRUPTED_STOP_SYNC_REASON_PREFIX
+    epoch = _read_required_recovery_epoch(db)
+    state = _active_required_flat_proof(db)
+    if (epoch is None or state is None or epoch[:3] != state
+            or epoch[:2] != ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED")
+            or not isinstance(epoch[2], str)
+            or not epoch[2].startswith(_INTERRUPTED_STOP_SYNC_REASON_PREFIX)
+            or not epoch[2][len(_INTERRUPTED_STOP_SYNC_REASON_PREFIX):].strip()):
+        return None
+    return epoch
+
+
 def _record_one_shot_stop_intent(
     journal_root: Path, target: str, *, uid: int, root: Path = REPO,
 ) -> bool:
@@ -1550,6 +1691,121 @@ def deploy_staged_editor_only(
                         SCOPE_ALL, True, "Separate verified incident STOP continuation",
                         runtime_stopped=True,
                     )
+                elif (len(pending) == 1
+                        and re.fullmatch(r"\.stop-invoked-[0-9a-f]{40}", pending[0].name)
+                            is not None
+                        and isinstance(current, str)
+                        and not confirmed_stop_only and stop is None
+                        and not dual_orphan_handoff
+                        and not proven_one_flat_orphan_handoff
+                        and not take_closed_approved_handoff
+                        and not _known_drain_receipt(
+                            journal_root, pending[0].name.removeprefix(".stop-invoked-"),
+                            current,
+                            phase="deferred", uid=trusted_uid,
+                        )):
+                    # The canonical Robot STOP committed STOPPED before its
+                    # synchronize-pending-entries response was lost. Resume
+                    # only from exact failed-owner, epoch, Flat ownership and
+                    # old-process proofs. The ambiguous POST is never sent a
+                    # second time; one receipt fences the durable completion
+                    # plus existing Backend/Telegram final shutdown phases.
+                    from tools.stop_robot_runtime import _database_path
+                    env = _environment(env_file)
+                    db = _database_path(root, env)
+                    interrupted = pending[0].name.removeprefix(".stop-invoked-")
+                    try:
+                        request = _failed_interrupted_stop_request(
+                            journal_root, current, interrupted, uid=trusted_uid,
+                        )
+                        invoked = _interrupted_stop_receipt(
+                            journal_root, interrupted, "invoked", uid=trusted_uid,
+                        )
+                        completed = _interrupted_stop_receipt(
+                            journal_root, interrupted, "completed", uid=trusted_uid,
+                        )
+                    except (OSError, ValueError, TypeError) as exc:
+                        return ("BLOCKED: interrupted_STOP_evidence_unproven:"
+                                + type(exc).__name__ + ":" + str(exc)[:160]
+                                + "; no POST replay or deployment")
+                    if completed is not None:
+                        if (invoked is None
+                                or {k: v for k, v in invoked.items() if k != "phase"}
+                                != {k: v for k, v in completed.items() if k != "phase"}
+                                or completed["old_sha"] != current
+                                or completed["interrupted_target_sha"] != interrupted
+                                or completed["target_sha"] != target
+                                or completed["request_id"] != request):
+                            return "BLOCKED: interrupted_STOP_completion_receipt_mismatch"
+                        (preflight or inspect_staged_release)(
+                            target, stage=stage, root=root, manifest=manifest_path,
+                            unit_dir=installed_units, uid=trusted_uid,
+                        )
+                        result = ShutdownResult(
+                            SCOPE_ALL, True,
+                            "Previously proven interrupted STOP continuation",
+                            runtime_stopped=True,
+                        )
+                    else:
+                        if invoked is not None:
+                            return "BLOCKED: interrupted_STOP_continuation_already_invoked; no retry"
+                        epoch = _interrupted_stop_epoch(db)
+                        if epoch is None:
+                            return ("BLOCKED: interrupted_STOP_epoch_or_flat_ownership_unproven; "
+                                    "no POST replay or deployment")
+                        owner = RuntimeShutdown(root=root, env=env)
+                        try:
+                            instance = owner.require_interrupted_stop_resume_ready(
+                                current, epoch,
+                            )
+                            if not _legacy_paused_backend_predates_stop(pending[0]):
+                                raise ValueError("original_backend_continuity_missing")
+                        except Exception as exc:
+                            return ("BLOCKED: interrupted_STOP_owner_unproven:"
+                                    + type(exc).__name__ + ":" + str(exc)[:160]
+                                    + "; no POST replay")
+                        (preflight or inspect_staged_release)(
+                            target, stage=stage, root=root, manifest=manifest_path,
+                            unit_dir=installed_units, uid=trusted_uid,
+                        )
+                        identity = {
+                            "old_sha": current, "interrupted_target_sha": interrupted,
+                            "target_sha": target,
+                            "request_id": request,
+                            "process_instance_id": instance,
+                            "runtime_epoch": list(epoch),
+                        }
+                        try:
+                            _write_interrupted_stop_receipt(
+                                journal_root, identity, "invoked", uid=trusted_uid,
+                            )
+                            if (_failed_interrupted_stop_request(
+                                    journal_root, current, interrupted,
+                                    uid=trusted_uid) != request
+                                    or _interrupted_stop_epoch(db) != epoch
+                                    or not _legacy_paused_backend_predates_stop(pending[0])):
+                                raise ValueError("interrupted_STOP_identity_changed")
+                            result = owner.continue_interrupted_stop_after_sync_failure(
+                                current, instance, epoch,
+                            )
+                        except Exception as exc:
+                            return ("BLOCKED: interrupted_STOP_continuation_unknown:"
+                                    + type(exc).__name__
+                                    + "; no POST replay, retry or deployment")
+                        if not (isinstance(result, ShutdownResult)
+                                and result.ok is True and result.runtime_stopped is True
+                                and result.scope == SCOPE_ALL):
+                            return ("BLOCKED: interrupted_STOP_completion_unproven:"
+                                    + str(getattr(result, "message", "unknown"))[:180]
+                                    + "; no POST replay, retry or deployment")
+                        try:
+                            _write_interrupted_stop_receipt(
+                                journal_root, identity, "completed", uid=trusted_uid,
+                            )
+                        except (OSError, ValueError) as exc:
+                            return ("BLOCKED: interrupted_STOP_completion_receipt_unproven:"
+                                    + type(exc).__name__
+                                    + "; no POST replay, retry or deployment")
                 elif (len(pending) == 1
                         and pending[0].name == ".stop-invoked-" + target
                         and isinstance(current, str)

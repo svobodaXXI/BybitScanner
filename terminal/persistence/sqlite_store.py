@@ -8174,6 +8174,86 @@ class SQLiteStore:
         )
         return tuple(_checkpoint_from_row(row) for row in rows)
 
+    def _paper_shutdown_blocker_locked(self, account: TradingAccountId) -> str | None:
+        """Durable quiescence predicate while the caller owns a writer transaction."""
+        modes = self._connection.execute(
+                "SELECT mode FROM robot_autopilot_state WHERE trading_account_id=?",
+                (account.value,),
+            ).fetchall()
+        if len(modes) != 1 or modes[0][0] != "OFF":
+            return "autopilot_not_durably_off"
+
+        rows = self._connection.execute(
+                "SELECT side, quantity, sync_state FROM position_projections "
+                "WHERE trading_account_id=?",
+                (account.value,),
+            ).fetchall()
+        try:
+            if any(
+                side is None or side != "Flat" or not Decimal(str(quantity)).is_finite()
+                or Decimal(str(quantity)) != Decimal("0")
+                or sync_state not in {"synced", "synchronized"}
+                for side, quantity, sync_state in rows
+            ):
+                return "paper_position_not_flat_and_synced"
+        except (ArithmeticError, TypeError, ValueError):
+            return "paper_position_evidence_invalid"
+
+        # Every condition is account-scoped and fails closed for unknown
+        # statuses; no terminal-state inference from coverage alone.
+        checks = (
+            ("robot_trades", "exit_time_ms IS NULL", "open_robot_trade"),
+            ("paper_limit_orders", "status IS NULL OR status NOT IN ('filled','cancelled')", "active_or_unknown_paper_limit"),
+            ("trading_commands",
+             "current_state IS NULL OR current_state NOT IN ('filled','cancelled','amended','rejected','failed','owner_attested_closed')",
+             "unfinished_or_unknown_command"),
+            ("paper_protection_obligations", "status IS NULL OR status!='RESOLVED'", "unresolved_protection_obligation"),
+            ("reconciliation_checkpoints", "completed_at_ms IS NULL", "unfinished_reconciliation"),
+        )
+        for table, predicate, reason in checks:
+            # Names/predicates are fixed source literals, never user data.
+            row = self._connection.execute(
+                f"SELECT 1 FROM {table} WHERE trading_account_id=? "
+                f"AND ({predicate}) LIMIT 1",
+                (account.value,),
+            ).fetchone()
+            if row is not None:
+                return reason
+
+        # A frozen APPROVED candidate without any post-approval fill or
+        # Robot trade is not live exposure. Do not let historical inert
+        # approvals permanently block maintenance, but require the same
+        # strict identity and execution proof as the protected FLAT gate.
+        # The owner HTTP shutdown gate separately re-proves Robot STOPPED,
+        # Scanner STOPPED and empty in-process protection coverage.
+        candidates = self._connection.execute(
+            "SELECT candidate_id, symbol, status, approved_at_ms "
+            "FROM robot_candidates WHERE trading_account_id=? "
+            "AND (status IS NULL OR status NOT IN "
+            "('BOX_PLAN_ONLY','CLOSED','EXPIRED','INVALIDATED'))",
+            (account.value,),
+        ).fetchall()
+        for candidate_id, symbol, status, approved_at in candidates:
+            if (status != "APPROVED"
+                    or not isinstance(candidate_id, str) or not candidate_id.strip()
+                    or not isinstance(symbol, str) or not symbol.strip()
+                    or type(approved_at) is not int or approved_at <= 0):
+                return "active_robot_candidate"
+            if self._connection.execute(
+                "SELECT 1 FROM robot_trades "
+                "WHERE trading_account_id=? AND candidate_id=? LIMIT 1",
+                (account.value, candidate_id),
+            ).fetchone() is not None:
+                return "active_robot_candidate"
+            if self._connection.execute(
+                "SELECT 1 FROM executions WHERE trading_account_id=? "
+                "AND symbol=? AND (exchange_timestamp_ms IS NULL "
+                "OR exchange_timestamp_ms>=?) LIMIT 1",
+                (account.value, symbol, approved_at),
+            ).fetchone() is not None:
+                return "active_robot_candidate"
+        return None
+
     def paper_shutdown_blocker(self, account: TradingAccountId) -> str | None:
         """One owner-thread, read-only durable quiescence proof for full PAPER stop.
 
@@ -8185,83 +8265,56 @@ class SQLiteStore:
         """
         self._assert_owner()
         with self._transaction():
-            modes = self._connection.execute(
-                "SELECT mode FROM robot_autopilot_state WHERE trading_account_id=?",
-                (account.value,),
-            ).fetchall()
-            if len(modes) != 1 or modes[0][0] != "OFF":
-                return "autopilot_not_durably_off"
+            return self._paper_shutdown_blocker_locked(account)
 
+    def complete_interrupted_robot_stop(
+        self, account: TradingAccountId, *, expected_reason: str,
+        expected_version: int, expected_updated_at_ms: int, updated_at_ms: int,
+    ) -> RobotRuntimeStateRecord:
+        """Seal a lost pending-entry synchronization response from durable proof.
+
+        This is not a second synchronization attempt.  The exact STOPPED /
+        RECONCILIATION_REQUIRED epoch may become fully STOPPED only while one
+        BEGIN IMMEDIATE snapshot proves frozen ingress and no PAPER ownership.
+        """
+        self._assert_owner()
+        if (not expected_reason or expected_version < 1
+                or expected_updated_at_ms < 0 or updated_at_ms <= expected_updated_at_ms):
+            raise ValueError("invalid interrupted Robot STOP epoch")
+        with self._transaction():
             rows = self._connection.execute(
-                "SELECT side, quantity, sync_state FROM position_projections "
-                "WHERE trading_account_id=?",
+                "SELECT mode, recovery_status, reason, version, updated_at_ms "
+                "FROM robot_runtime_state WHERE trading_account_id=?",
                 (account.value,),
             ).fetchall()
-            try:
-                if any(
-                    side is None or side != "Flat" or not Decimal(str(quantity)).is_finite()
-                    or Decimal(str(quantity)) != Decimal("0")
-                    or sync_state not in {"synced", "synchronized"}
-                    for side, quantity, sync_state in rows
-                ):
-                    return "paper_position_not_flat_and_synced"
-            except (ArithmeticError, TypeError, ValueError):
-                return "paper_position_evidence_invalid"
-
-            # Every condition is account-scoped and fails closed for unknown
-            # statuses; no terminal-state inference from coverage alone.
-            checks = (
-                ("robot_trades", "exit_time_ms IS NULL", "open_robot_trade"),
-                ("paper_limit_orders", "status IS NULL OR status NOT IN ('filled','cancelled')", "active_or_unknown_paper_limit"),
-                ("trading_commands",
-                 "current_state IS NULL OR current_state NOT IN ('filled','cancelled','amended','rejected','failed','owner_attested_closed')",
-                 "unfinished_or_unknown_command"),
-                ("paper_protection_obligations", "status IS NULL OR status!='RESOLVED'", "unresolved_protection_obligation"),
-                ("reconciliation_checkpoints", "completed_at_ms IS NULL", "unfinished_reconciliation"),
+            expected = (
+                "ROBOT_STOPPED", "RECONCILIATION_REQUIRED", expected_reason,
+                expected_version, expected_updated_at_ms,
             )
-            for table, predicate, reason in checks:
-                # Names/predicates are fixed source literals, never user data.
-                row = self._connection.execute(
-                    f"SELECT 1 FROM {table} WHERE trading_account_id=? "
-                    f"AND ({predicate}) LIMIT 1",
-                    (account.value,),
-                ).fetchone()
-                if row is not None:
-                    return reason
-
-            # A frozen APPROVED candidate without any post-approval fill or
-            # Robot trade is not live exposure. Do not let historical inert
-            # approvals permanently block maintenance, but require the same
-            # strict identity and execution proof as the protected FLAT gate.
-            # The owner HTTP shutdown gate separately re-proves Robot STOPPED,
-            # Scanner STOPPED and empty in-process protection coverage.
-            candidates = self._connection.execute(
-                "SELECT candidate_id, symbol, status, approved_at_ms "
-                "FROM robot_candidates WHERE trading_account_id=? "
-                "AND (status IS NULL OR status NOT IN "
-                "('BOX_PLAN_ONLY','CLOSED','EXPIRED','INVALIDATED'))",
+            if len(rows) != 1 or tuple(rows[0]) != expected:
+                raise ConcurrentUpdate("interrupted Robot STOP epoch changed")
+            scanner = self._connection.execute(
+                "SELECT mode FROM scanner_runtime_state WHERE trading_account_id=?",
                 (account.value,),
             ).fetchall()
-            for candidate_id, symbol, status, approved_at in candidates:
-                if (status != "APPROVED"
-                        or not isinstance(candidate_id, str) or not candidate_id.strip()
-                        or not isinstance(symbol, str) or not symbol.strip()
-                        or type(approved_at) is not int or approved_at <= 0):
-                    return "active_robot_candidate"
-                if self._connection.execute(
-                    "SELECT 1 FROM robot_trades "
-                    "WHERE trading_account_id=? AND candidate_id=? LIMIT 1",
-                    (account.value, candidate_id),
-                ).fetchone() is not None:
-                    return "active_robot_candidate"
-                if self._connection.execute(
-                    "SELECT 1 FROM executions WHERE trading_account_id=? "
-                    "AND symbol=? AND (exchange_timestamp_ms IS NULL "
-                    "OR exchange_timestamp_ms>=?) LIMIT 1",
-                    (account.value, symbol, approved_at),
-                ).fetchone() is not None:
-                    return "active_robot_candidate"
-        return None
+            if len(scanner) != 1 or tuple(scanner[0]) != ("SCANNER_STOPPED",):
+                raise PersistenceError("interrupted Robot STOP scanner is not frozen")
+            blocker = self._paper_shutdown_blocker_locked(account)
+            if blocker is not None:
+                raise PersistenceError("interrupted Robot STOP blocked: " + blocker)
+            cursor = self._connection.execute(
+                """UPDATE robot_runtime_state
+                   SET recovery_status='ROBOT_STOPPED', reason=NULL,
+                       version=version+1, updated_at_ms=?
+                   WHERE trading_account_id=? AND mode='ROBOT_STOPPED'
+                     AND recovery_status='RECONCILIATION_REQUIRED'
+                     AND reason=? AND version=? AND updated_at_ms=?""",
+                (updated_at_ms, account.value, expected_reason,
+                 expected_version, expected_updated_at_ms),
+            )
+            if cursor.rowcount != 1:
+                raise ConcurrentUpdate("interrupted Robot STOP changed before completion")
+        return self.get_robot_runtime_state(account)  # type: ignore[return-value]
 
     def create_cleanup_run(self, record: CleanupRunRecord) -> CleanupRunRecord:
         key = record.position_key

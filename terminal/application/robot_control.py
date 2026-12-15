@@ -79,6 +79,10 @@ DEFAULT_DATABASE_PATH = Path(
 DEFAULT_PAPER_BACKEND_URL = os.environ.get(
     "BYBITSCANNER_PAPER_BACKEND_URL", "http://127.0.0.1:8765"
 )
+_INTERRUPTED_STOP_SYNC_REASON_PREFIX = (
+    "stop_robot could not reach the PAPER backend at "
+    "http://127.0.0.1:8765/api/robot/synchronize-pending-entries: "
+)
 
 
 class RobotControlRejected(PersistenceError):
@@ -272,6 +276,54 @@ def _synchronize_pending_entries_or_escalate(
             "to RECONCILIATION_REQUIRED"
         )
     return result
+
+
+def complete_interrupted_stop_after_sync_failure(
+    *, expected_epoch: tuple[str, str, str | None, int, int],
+    database_path: Path | str | None = None,
+    clock_ms: Callable[[], int] | None = None,
+) -> RobotRuntimeStateRecord:
+    """Complete only a proven STOP whose pending-entry response was lost.
+
+    The release coordinator owns the external one-shot receipt and exact old
+    process proof.  This canonical durable transition accepts only the exact
+    STOPPED/RECONCILIATION_REQUIRED epoch written by ``stop_robot`` after the
+    canonical localhost synchronize endpoint became unreachable.  It performs
+    no HTTP call and therefore cannot replay the ambiguous POST.
+    """
+    if (not isinstance(expected_epoch, tuple) or len(expected_epoch) != 5
+            or expected_epoch[:2] != (ROBOT_STOPPED, RECONCILIATION_REQUIRED)):
+        raise RobotControlRejected("interrupted stop epoch is not STOPPED/REQUIRED")
+    mode, recovery, reason, version, updated_at_ms = expected_epoch
+    if (not isinstance(reason, str)
+            or not reason.startswith(_INTERRUPTED_STOP_SYNC_REASON_PREFIX)
+            or not reason[len(_INTERRUPTED_STOP_SYNC_REASON_PREFIX):].strip()
+            or type(version) is not int or version < 1
+            or type(updated_at_ms) is not int or updated_at_ms < 0):
+        raise RobotControlRejected("interrupted stop synchronize failure is unproven")
+    store = _open_store(database_path)
+    try:
+        runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
+        if runtime is None or (
+            runtime.mode, runtime.recovery_status, runtime.reason,
+            runtime.version, runtime.updated_at_ms,
+        ) != (mode, recovery, reason, version, updated_at_ms):
+            raise RobotControlRejected("interrupted stop durable epoch changed")
+        now = max(_now_ms(clock_ms), updated_at_ms + 1)
+        try:
+            completed = store.complete_interrupted_robot_stop(
+                PAPER_ACCOUNT_ID, expected_reason=reason,
+                expected_version=version, expected_updated_at_ms=updated_at_ms,
+                updated_at_ms=now,
+            )
+        except (PersistenceError, ValueError) as exc:
+            raise RobotControlRejected(str(exc)) from exc
+        if (completed.mode, completed.recovery_status, completed.reason) != (
+                ROBOT_STOPPED, ROBOT_STOPPED, None):
+            raise RobotControlRejected("interrupted stop completion is unproven")
+        return completed
+    finally:
+        store.close()
 
 
 def pause_robot(

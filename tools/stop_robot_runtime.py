@@ -33,7 +33,10 @@ import requests
 
 from urllib.parse import urlsplit
 
-from terminal.application.robot_control import RobotControlRejected, pause_robot, stop_robot
+from terminal.application.robot_control import (
+    RobotControlRejected, complete_interrupted_stop_after_sync_failure,
+    pause_robot, stop_robot,
+)
 from tools.legacy_runtime_process import (
     BACKEND, TELEGRAM, LegacyOwnerUnproven, legacy_fallback_supported, probe_listener_pids,
     resolve_legacy_chain, terminate_exact_pids,
@@ -394,6 +397,7 @@ class RuntimeShutdown:
         legacy_terminator: Callable[[tuple[int, ...]], None] = terminate_exact_pids,
         legacy_paper_quiescence: Callable[[], None] | None = None,
         legacy_paper_guard: Callable[[], ContextManager[None]] | None = None,
+        complete_interrupted_stop_fn: Callable[[tuple], object] | None = None,
         progress: Callable[[str], None] | None = None,
         dual_orphan_handoff: Callable[[], str] | None = None,
         proven_one_flat_orphan_handoff: Callable[[], str] | None = None,
@@ -420,6 +424,12 @@ class RuntimeShutdown:
         self._legacy_paper_guard = (
             legacy_paper_guard
             or (lambda: hold_legacy_paper_quiescence(database_path))
+        )
+        self._complete_interrupted_stop = (
+            complete_interrupted_stop_fn
+            or (lambda epoch: complete_interrupted_stop_after_sync_failure(
+                expected_epoch=epoch, database_path=database_path,
+            ))
         )
         self._get = get
         self._post = post
@@ -557,6 +567,55 @@ class RuntimeShutdown:
         except (SafeStopError, RobotControlRejected) as exc:
             return ShutdownResult(SCOPE_ALL, False, f"STOP CONTINUATION BLOCKED: {exc}",
                                   tuple(steps))
+
+    def require_interrupted_stop_resume_ready(
+        self, expected_build_sha: str,
+        expected_epoch: tuple[str, str, str | None, int, int],
+    ) -> str:
+        """Prove the live owner and exact lost-sync STOP epoch without mutation."""
+        self._require_known_drain_owner_identity(expected_build_sha)
+        status, health = self._get(self._backend + "/api/health", PROBE_TIMEOUT_S)
+        process_instance = health.get("process_instance_id") if isinstance(health, dict) else None
+        if (status != 200 or not isinstance(process_instance, str)
+                or not process_instance.strip()
+                or not isinstance(expected_epoch, tuple) or len(expected_epoch) != 5
+                or expected_epoch[:2] != ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED")
+                or self._robot_state() != expected_epoch[:2]):
+            raise SafeStopError("interrupted stop: exact owner or durable epoch changed")
+        self._require_scanner_stopped()
+        self._require_autopilot_off()
+        if self._open_robot_ownership() or not self._protection_quiescent():
+            raise SafeStopError("interrupted stop: ownership or protection not quiescent")
+        self._legacy_paper_quiescence()
+        return process_instance
+
+    def continue_interrupted_stop_after_sync_failure(
+        self, expected_build_sha: str, expected_instance: str,
+        expected_epoch: tuple[str, str, str | None, int, int],
+    ) -> ShutdownResult:
+        """Seal the proven durable STOP, then run only final shutdown phases.
+
+        The earlier synchronize-pending-entries POST is never sent again.
+        The caller must fsync its one-shot continuation receipt before entry.
+        """
+        try:
+            instance = self.require_interrupted_stop_resume_ready(
+                expected_build_sha, expected_epoch,
+            )
+            if instance != expected_instance:
+                raise SafeStopError("interrupted stop: original process instance changed")
+            self._complete_interrupted_stop(expected_epoch)
+            if self._robot_state() != ROBOT_STOPPED_PAIR:
+                raise SafeStopError("interrupted stop: durable completion unproven")
+            # Reuse the canonical exact-owner Backend/Telegram finalizer. It
+            # contains no Robot STOP or pending-entry synchronization call.
+            return self.continue_known_unsealed_shutdown(
+                expected_build_sha, expected_instance,
+            )
+        except (SafeStopError, RobotControlRejected) as exc:
+            return ShutdownResult(
+                SCOPE_ALL, False, f"STOP CONTINUATION BLOCKED: {exc}",
+            )
 
     def pause_frozen_ready_for_drain(self, expected_build_sha: str) -> None:
         """Canonical PAUSE of the exact READY owner after admission freeze.
