@@ -3297,6 +3297,10 @@ class ObserverTests(unittest.TestCase):
     def test_triangle_native_paper_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False)
 
+    def test_triangle_prepared_dispatch_fill_and_stale_refusal(self):
+        self._native_boundary_entry(wedge=False, prepared_dispatch=True)
+        self._native_boundary_entry(wedge=False, prepared_dispatch=True, stale_portfolio=True)
+
     def test_ascending_native_m5_admission_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False, ascending=True)
 
@@ -3362,7 +3366,7 @@ class ObserverTests(unittest.TestCase):
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
-                               hs_retire=False):
+                               hs_retire=False, prepared_dispatch=False, stale_portfolio=False):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -3729,6 +3733,8 @@ class ObserverTests(unittest.TestCase):
                     owner.bind_robot_pattern_flow_observer(
                         observer.get, box_impulse_source_current=observer.box_impulse_source_current,
                         box_impulse_observer=observer)
+                    if prepared_dispatch:
+                        owner._robot_command_dispatcher = runtime.call
                     owner.bind_robot_entry_coverage(lambda _: True, lambda _: None,
                                                     box_impulse_ready=lambda _: True)
                     owner.bind_autopilot_protection_health(lambda: True)
@@ -3757,6 +3763,17 @@ class ObserverTests(unittest.TestCase):
                     current_book[0] = book("101.5", "102")
                 self.assertEqual(observer.once(), 0)
                 self.assertTrue(observer.recent_once())
+                if prepared_dispatch:
+                    from terminal.application.robot_portfolio import read_native_monitor_selection
+                    read_native_monitor_selection(
+                        db, (record,), on_prepared=lambda value: setattr(
+                            observer, "_prepared_native_portfolio", value))
+                    self.assertIsNotNone(observer._prepared_native_portfolio)
+                    if stale_portfolio:
+                        from contextlib import closing
+                        with closing(__import__("sqlite3").connect(db)) as external, external:
+                            external.execute("UPDATE robot_candidates SET updated_at_ms=updated_at_ms+1 "
+                                             "WHERE candidate_id=?", (record.candidate_id,))
                 if head_shoulders:
                     receipt, = observer.get_head_shoulders_recent(record)
                     self.assertEqual(receipt.absorption.direction, direction)
@@ -3908,7 +3925,8 @@ class ObserverTests(unittest.TestCase):
                     self.assertFalse(source_current(tampered, ready_version=started.version))
                 else:
                     self.assertEqual(len(observer.get_triangle_recent(record)), 1)
-                    self.assertTrue(observer.pin_triangle_recent_for_entry(record))
+                    if not prepared_dispatch:
+                        self.assertTrue(observer.pin_triangle_recent_for_entry(record))
                     flow_bounds = triangle_flow_bounds(record, window[0])
                     if scanner_produced:
                         self.assertIsNotNone(flow_bounds)
@@ -4027,7 +4045,23 @@ class ObserverTests(unittest.TestCase):
                             self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_reentry_attempt_risk(
                                 account, record.candidate_id)), Decimal("4.55"))
                     else:
-                        committed = runtime.call(commit)
+                        if prepared_dispatch:
+                            owner = runtime.call(lambda current: current)
+                            with patch.object(owner, "_prepare_autopilot_daily_marks",
+                                              return_value=({}, 5000)):
+                                committed = owner._dispatch_triangle_impulse_entry(record, started.version)
+                            if not stale_portfolio:
+                                self.assertIsNotNone(committed)
+                            if stale_portfolio:
+                                self.assertIsNone(committed)
+                                self.assertEqual(runtime.call(lambda current:
+                                    current.store.load_active_paper_limits(account, symbol)), ())
+                                self.assertIsNone(runtime.call(lambda current:
+                                    current.store.get_robot_reentry_attempt_index(
+                                        account, record.candidate_id)))
+                                return
+                        else:
+                            committed = runtime.call(commit)
                         self.assertIsNotNone(committed, "native Triangle admission/entry refused")
                     if compression:
                         self.assertEqual(committed.signal_snapshot, record.signal_snapshot)
@@ -4336,6 +4370,9 @@ class ObserverTests(unittest.TestCase):
                     account)).recovery_status, "READY")
             finally:
                 if observer is not None:
+                    prepared_snapshot = getattr(observer, "_prepared_native_portfolio", None)
+                    if prepared_snapshot is not None:
+                        prepared_snapshot.close()
                     observer.close()
                 runtime.close()
 
