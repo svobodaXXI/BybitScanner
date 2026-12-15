@@ -26,6 +26,36 @@ from tests.test_robot_autopilot_shadow import _Db, _wedge, _l_shape, ACCOUNT
 
 
 class PortfolioTests(unittest.TestCase):
+    def test_prepared_native_version_fence_across_threads(self):
+        from terminal.application.robot_portfolio import PreparedNativePortfolio
+        from terminal.application.ikigai_box_first_grid import _box_impulse_account_limit_and_portfolio
+        self.candidate("prepared", "BTCUSDT")
+        def prepare():
+            c = sqlite3.connect(self.store.path.resolve().as_uri() + "?mode=ro",
+                                uri=True, isolation_level=None, check_same_thread=False)
+            c.execute("PRAGMA query_only=ON")
+            version = c.execute("PRAGMA data_version").fetchone()[0]
+            return PreparedNativePortfolio(c, self.store.path, version, (), ())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            prepared = pool.submit(prepare).result()
+        try:
+            with prepared.bind(self.store):
+                self.assertFalse(prepared.current(self.store, self.store._connection.total_changes))
+                with self.store.robot_admission_transaction():
+                    self.assertTrue(prepared.current(self.store, self.store._connection.total_changes))
+            self.candidate("changed", "ETHUSDT")
+            with prepared.bind(self.store), self.store.robot_admission_transaction(), patch.object(
+                    self.store, "load_native_monitor_portfolio_candidates",
+                    side_effect=AssertionError("heavy fallback")):
+                self.assertEqual(_box_impulse_account_limit_and_portfolio(
+                    self.store, ACCOUNT, now_ms=1797343200000,
+                    daily_marks=lambda: ({}, 5000)), (None, {}))
+            prepared.close()
+            with prepared.bind(self.store), self.store.robot_admission_transaction():
+                self.assertFalse(prepared.current(self.store, self.store._connection.total_changes))
+        finally:
+            prepared.close()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

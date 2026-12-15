@@ -10,6 +10,8 @@ proves it ended while no physical obligation remains on its symbol.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import contextmanager
+import threading
 from decimal import Decimal, ROUND_CEILING
 import sqlite3
 from pathlib import Path
@@ -309,9 +311,44 @@ def select_native_monitor_candidates(
 
 
 
+class PreparedNativePortfolio:
+    """One read-only connection owns the version witness until entry finishes."""
+
+    def __init__(self, connection, path, version, approved, candidates):
+        self.connection, self.path, self.version = connection, Path(path).resolve(), version
+        self.approved, self.candidates = approved, candidates
+        self.lock = threading.RLock()
+
+    def close(self):
+        with self.lock:
+            if self.connection is not None:
+                self.connection.close()
+                self.connection = None
+
+    @contextmanager
+    def bind(self, store):
+        with self.lock:
+            if hasattr(store, "_prepared_native_portfolio"):
+                raise ValueError("nested native portfolio binding")
+            store._prepared_native_portfolio = (self, store._connection.total_changes)
+            try:
+                yield
+            finally:
+                del store._prepared_native_portfolio
+
+    def current(self, store, changes):
+        with self.lock:
+            return (self.connection is not None
+                    and store.path.resolve() == self.path
+                    and store.in_robot_admission_transaction()
+                    and store._connection.total_changes == changes
+                    and not self.connection.in_transaction
+                    and self.connection.execute("PRAGMA data_version").fetchone()[0] == self.version)
+
+
 def read_native_monitor_selection(
     database_path: Path, records: Iterable[RobotCandidateRecord], *,
-    near_entry: Iterable[tuple[str, int, str]] = (),
+    near_entry: Iterable[tuple[str, int, str]] = (), on_prepared=None,
 ) -> tuple[str, ...]:
     """One off-owner query-only snapshot per cohort, never one per lease.
 
@@ -320,6 +357,8 @@ def read_native_monitor_selection(
     execution still rechecks the owner transaction and fresh native receipt.
     No cache, schema initialization, write lock or runtime mutation.
     """
+    if on_prepared is not None:
+        on_prepared(None)
     requested = tuple(record for record in records
                       if record.trading_account_id.value == "paper"
                       and record.status == "APPROVED")
@@ -330,11 +369,13 @@ def read_native_monitor_selection(
     try:
         connection = sqlite3.connect(
             path.resolve().as_uri() + "?mode=ro", uri=True,
-            timeout=1, isolation_level=None,
+            timeout=1, isolation_level=None, check_same_thread=False,
         )
+        prepared_rows = None
         try:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA query_only=ON")
+            version = connection.execute("PRAGMA data_version").fetchone()[0]
             store = SQLiteStore(connection, path, 1000)
             with store.read_snapshot():
                 runtime = store.get_robot_runtime_state(account)
@@ -363,16 +404,22 @@ def read_native_monitor_selection(
                             account, plan_only_status="BOX_PLAN_ONLY"))
                     return select_native_monitor_candidates(
                         matching, facts, near_entry=near_entry)
+                candidates = store.load_native_monitor_portfolio_candidates(
+                    account, approved_candidates=approved, plan_only_status="BOX_PLAN_ONLY")
                 facts = collect_portfolio_facts(
                     store, account, auto_decisions=(),
-                    robot_candidates=store.load_native_monitor_portfolio_candidates(
-                        account, approved_candidates=approved,
-                        plan_only_status="BOX_PLAN_ONLY"),
+                    robot_candidates=candidates,
                     _verified_robot_candidates=approved)
+                prepared_rows = approved, candidates
                 return select_native_monitor_candidates(
                     matching, facts, near_entry=near_entry)
         finally:
-            connection.close()
+            if (on_prepared is not None and prepared_rows is not None
+                    and not connection.in_transaction
+                    and connection.execute("PRAGMA data_version").fetchone()[0] == version):
+                on_prepared(PreparedNativePortfolio(connection, path, version, *prepared_rows))
+            else:
+                connection.close()
     except (OSError, sqlite3.Error, PersistenceError, ValueError, TypeError, KeyError):
         return ()
 

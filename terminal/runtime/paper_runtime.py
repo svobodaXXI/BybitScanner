@@ -1977,19 +1977,29 @@ class PaperRuntime:
                     return _box_reject(rejection, "DISPATCH_MIRROR_QUOTE_REFUSED")
                 if prepared is None or get_receipt(record) != current_receipt or int(time.time() * 1000) > deadline:
                     return _box_reject(rejection, "DISPATCH_MIRROR_CAMPAIGN_OR_SOURCE")
+            prepared_portfolio = getattr(observer, "_prepared_native_portfolio", None)
+            if prepared_portfolio is None:
+                return _box_reject(rejection, "DISPATCH_PORTFOLIO_UNAVAILABLE")
+
+            def dispatch(operation):
+                def invoke(owner):
+                    with prepared_portfolio.bind(owner.store):
+                        return operation(owner)
+                return self._dispatch_robot_command(invoke)
+
             dispatch_started = True
             if head_shoulders:
-                result = self._dispatch_robot_command(
+                result = dispatch(
                     lambda owner: owner._robot_commit_head_shoulders_impulse_entry(
                         record, ready_epoch, marks, instrument, hs_candles=hs_candles,
                         rejection=rejection))
             elif mirror:
-                result = self._dispatch_robot_command(
+                result = dispatch(
                     lambda owner: owner._robot_commit_mirror_impulse_entry(
                         record, ready_epoch, marks, instrument, prepared_campaign=prepared,
                         rejection=rejection))
             else:
-                result = self._dispatch_robot_command(
+                result = dispatch(
                     lambda owner: (owner._robot_commit_l_shape_impulse_entry if l_shape else
                                    owner._robot_commit_wedge_impulse_entry if wedge
                                    else owner._robot_commit_triangle_impulse_entry)(

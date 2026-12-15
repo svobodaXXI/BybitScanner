@@ -309,13 +309,20 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     # APPROVED cohort is both the closure seed and the collector's verified
     # snapshot; OPEN/stateful/lineage/order/trade participants remain loaded
     # by the canonical fail-closed closure.
-    approved = store.load_robot_candidates_by_status(account, ("APPROVED",))
+    prepared = getattr(store, "_prepared_native_portfolio", None)
+    if prepared is not None:
+        snapshot, changes = prepared
+        if not snapshot.current(store, changes):
+            return None, {}
+        approved, candidates = snapshot.approved, snapshot.candidates
+    else:
+        approved = store.load_robot_candidates_by_status(account, ("APPROVED",))
+        candidates = store.load_native_monitor_portfolio_candidates(
+            account, approved_candidates=approved, plan_only_status="BOX_PLAN_ONLY")
     read_snapshot = []
     portfolio = collect_portfolio_facts(
         store, account, auto_decisions=(),
-        robot_candidates=store.load_native_monitor_portfolio_candidates(
-            account, approved_candidates=approved,
-            plan_only_status="BOX_PLAN_ONLY"),
+        robot_candidates=candidates,
         _verified_robot_candidates=approved,
         _read_snapshot_out=read_snapshot)
     if not paper_open_exposure_ready(portfolio):
