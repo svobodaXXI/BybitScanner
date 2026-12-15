@@ -767,9 +767,11 @@ class TestWindowsVpsManager(unittest.TestCase):
             self.assertNotIn(" submit ", cmd[-1])
 
     def test_happ_detection_failure_preserves_existing_pc_route(self):
-        with (patch("tools.windows_vps_manager.known_windows_device", return_value="pc"),
-              patch("tools.windows_vps_manager.happ_tun_active", return_value=False)):
-            self.assertEqual(preferred_route(), ("83.217.213.181", "root"))
+        with tempfile.TemporaryDirectory() as home:
+            with (patch("tools.windows_vps_manager.known_windows_device", return_value="pc"),
+                  patch("tools.windows_vps_manager.Path.home", return_value=Path(home)),
+                  patch("tools.windows_vps_manager.happ_tun_active", return_value=False)):
+                self.assertEqual(preferred_route(), ("83.217.213.181", "root"))
 
     def test_readonly_recovery_refuses_submit_before_any_ssh(self):
         command = ["ssh", "tools.vps_owner_control submit stop installed"]
@@ -1147,35 +1149,38 @@ class TestWindowsVpsManager(unittest.TestCase):
             self.assertEqual(cmd[-2], "root@83.217.213.181")
             self.assertNotIn(" submit ", cmd[-1])
 
-    def test_pc_uses_verified_direct_route_even_with_stale_alias(self):
+    def test_pc_prefers_verified_configured_alias_independent_of_tun(self):
         with tempfile.TemporaryDirectory() as home:
             root = Path(home)
             (root / ".ssh").mkdir()
-            (root / ".ssh" / "config").write_text(
-                "Host bybitscanner-vps\n  HostName 212.193.14.116\n",
-                encoding="ascii")
+            config = root / ".ssh" / "config"
+            original = "Host bybitscanner-vps\n  HostName 212.193.14.116\n"
+            config.write_text(original, encoding="ascii")
             key = root / ".ssh" / "bybitscanner_vdsina_gateway_20261030"
             key.write_text("test placeholder", encoding="ascii")
             with (patch.dict("tools.windows_vps_manager.os.environ",
                              {"USERPROFILE": r"C:\Users\svobo"}),
                   patch("tools.windows_vps_manager.Path.home", return_value=root)):
-                self.assertEqual(preferred_route(), ("83.217.213.181", "root"))
-                self.assertEqual(preferred_key("83.217.213.181", "root"),
-                                 str(key))
-                # Both owner-confirmed PC addresses use the same existing PC key;
-                # the active TUN selects which becomes the default.
+                for tun_active in (False, True):
+                    with (self.subTest(tun_active=tun_active),
+                          patch("tools.windows_vps_manager.happ_tun_active",
+                                return_value=tun_active) as tun_probe):
+                        self.assertEqual(preferred_route(), ("bybitscanner-vps", ""))
+                        self.assertEqual(preferred_key(*preferred_route()), "")
+                        for operation in ("preflight", "list"):
+                            cmd = control_ssh_command(
+                                *preferred_route(), "", operation)
+                            self.assertEqual(cmd[-2], "bybitscanner-vps")
+                            self.assertNotIn("-F", cmd)
+                            self.assertNotIn("-i", cmd)
+                            self.assertIn("StrictHostKeyChecking=yes", cmd)
+                            self.assertIn("BatchMode=yes", cmd)
+                            self.assertNotIn(" submit ", cmd[-1])
+                        tun_probe.assert_not_called()
+                # Explicit legacy addresses still use the existing PC key.
+                self.assertEqual(preferred_key("83.217.213.181", "root"), str(key))
                 self.assertEqual(preferred_key("212.193.14.116", "root"), str(key))
-                cmd = control_ssh_command(
-                    *preferred_route(), str(key), "list")
-                self.assertEqual(cmd[:3], ["ssh", "-F", "none"])
-                self.assertEqual(cmd[-2], "root@83.217.213.181")
-                self.assertEqual(cmd[cmd.index("-i") + 1], str(key))
-                self.assertIn("StrictHostKeyChecking=yes", cmd)
-                self.assertIn("BatchMode=yes", cmd)
-                self.assertNotIn("bybitscanner-vps", cmd)
-            # No edit/delete of existing user SSH config.
-            self.assertIn("HostName 212.193.14.116",
-                          (root / ".ssh" / "config").read_text())
+            self.assertEqual(config.read_text(encoding="ascii"), original)
 
     def test_preflight_is_single_read_only_command_not_runtime_acceptance(self):
         cmd = control_ssh_command("bybitscanner-vps", "", "", "preflight")
