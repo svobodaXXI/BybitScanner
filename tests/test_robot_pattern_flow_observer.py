@@ -2506,6 +2506,9 @@ class ObserverTests(unittest.TestCase):
         runtime.store = SimpleNamespace(is_owned_by_current_thread=lambda: False)
         runtime._robot_command_dispatcher = Mock()
         runtime._box_impulse_coverage_ready = Mock(return_value=True)
+        runtime._shadow_protection_health = Mock(
+            side_effect=lambda: runtime._shadow_protection_health.call_count > 1,
+        )
         runtime._prepare_autopilot_daily_marks = Mock(return_value={})
         runtime._instrument_provider = Mock(return_value=object())
         runtime._arm_robot_entry_coverage = Mock(return_value=True)
@@ -2524,6 +2527,7 @@ class ObserverTests(unittest.TestCase):
             observer.release_triangle_entry_pin.assert_called_once_with()
             runtime._release_robot_entry_coverage.assert_called_once_with("BTCUSDT")
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 1)
+            self.assertEqual(runtime._shadow_protection_health.call_count, 2)
             observer.release_triangle_entry_pin.reset_mock()
             runtime._release_robot_entry_coverage.reset_mock()
             committed = object()
@@ -2557,6 +2561,24 @@ class ObserverTests(unittest.TestCase):
             self.assertIs(runtime._dispatch_wedge_impulse_entry(record, 7), committed)
             observer.release_wedge_entry_pin.assert_called_once_with()
             self.assertEqual(runtime._robot_command_dispatcher.call_count, 5)
+
+            # A newly armed symbol is not owner-dispatched until the existing
+            # protection-ingress health proof becomes true. Expiry remains
+            # fail-closed instead of weakening that proof for a sparse feed.
+            observer.pin_triangle_recent_for_entry.return_value = True
+            runtime._shadow_protection_health.side_effect = lambda: False
+            dispatched = runtime._robot_command_dispatcher.call_count
+            deadline_clock = iter((2, 7))
+            with patch("terminal.runtime.paper_runtime.time.time",
+                       side_effect=lambda: next(deadline_clock, 7)), patch(
+                    "terminal.runtime.paper_runtime.time.sleep"), self.assertLogs(
+                        "terminal.runtime.paper_runtime", level="INFO") as logs:
+                self.assertIsNone(runtime._dispatch_triangle_impulse_entry(record, 7))
+            self.assertEqual(logs.output, [
+                "INFO:terminal.runtime.paper_runtime:ROBOT_BOUNDARY_ENTRY_REJECT "
+                "reason=DISPATCH_COVERAGE_DEADLINE",
+            ])
+            self.assertEqual(runtime._robot_command_dispatcher.call_count, dispatched)
 
     def test_boundary_commit_refusal_collects_reason_without_order_or_io(self):
         from contextlib import nullcontext
