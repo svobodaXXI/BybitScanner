@@ -997,10 +997,22 @@ class PatternFlowObserver:
                 hint = self._native_activity.get(symbol)
                 active = (hint[1] if hint is not None
                           and 0 <= now - hint[0] < NATIVE_PROBE_TURN_MS else None)
-                age = now - self._native_pool_started.get(symbol, now)
+                started = self._native_pool_started.get(symbol, now)
+                age = now - started
+                last_turn = self._native_pool_served.get(record.candidate_id, now)
+                # With a slow observer pass, a lease can reach its rotation
+                # deadline without a single inspection starting after the
+                # minimum warm-up. Allow one such inspection of an already
+                # proven cursor, not an extension of evidence freshness.
+                # Selection updates last_turn below, so this cannot repeat.
+                missed_warm_turn = (
+                    same and prior[2] is not None and active is None
+                    and age >= NATIVE_PROBE_TURN_MS
+                    and 0 <= last_turn - started < RECENT_BOX_WINDOW_MS
+                )
                 if same and prior[0] in self._native_pool_actionable:
                     tier = 0
-                elif same and 0 <= age < NATIVE_PROBE_TURN_MS:
+                elif same and (0 <= age < NATIVE_PROBE_TURN_MS or missed_warm_turn):
                     tier = 1
                     if (fresh_unwatched and active is False
                             and age >= RECENT_BOX_WINDOW_MS and prior[2] is not None):
