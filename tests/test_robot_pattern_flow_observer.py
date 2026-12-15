@@ -3174,6 +3174,12 @@ class ObserverTests(unittest.TestCase):
         self._native_boundary_entry(wedge=False, ascending=True, scanner_produced=True,
                                     pool_dispatch=True)
 
+    def test_native_pool_dispatch_with_production_coverage_health(self):
+        for warmed in (False, True):
+            with self.subTest(warmed=warmed):
+                self._native_boundary_entry(wedge=False, ascending=True, scanner_produced=True,
+                                            pool_dispatch=True, real_coverage=warmed)
+
     def test_descending_scanner_produced_m5_entry_fill_protection_and_take(self):
         self._native_boundary_entry(wedge=False, descending=True, descending_safe_lot=True,
                                     scanner_produced=True)
@@ -3228,7 +3234,7 @@ class ObserverTests(unittest.TestCase):
                                mirror=False, target_before_fill=False, stop_retry=False,
                                retry_over_budget=False, ascending=False, descending=False,
                                descending_safe_lot=False, scanner_produced=False, head_shoulders=False,
-                               hs_retire=False, pool_dispatch=False):
+                               hs_retire=False, pool_dispatch=False, real_coverage=None):
         """Actual owner, SQLite risk/guard, LIMIT matcher and protection; synthetic market only."""
         from copy import deepcopy
         from dataclasses import replace
@@ -3496,6 +3502,7 @@ class ObserverTests(unittest.TestCase):
                     snapshot["geometry"]["current_index"] + 5 if scanner_produced else 105),
             ))
             observer = None
+            coverage_manager = None
             try:
                 clock[0] = raw.approved_at_ms
                 started = start_robot(database_path=db, clock_ms=lambda: clock[0])
@@ -3597,13 +3604,60 @@ class ObserverTests(unittest.TestCase):
                     from terminal.application.robot_portfolio import read_native_monitor_selection
                     observer.bind_native_monitor_selection(
                         lambda candidates: read_native_monitor_selection(db, candidates))
+                health_observations = []
+                if real_coverage is not None:
+                    from terminal.runtime.paper_http_server import (
+                        RobotProtectionCoverageManager, make_autopilot_protection_health,
+                    )
+                    listeners = {}
+                    # Only the market transport is synthetic. The manager attaches
+                    # its actual listeners and submits real ordered owner work.
+                    coverage_context = SimpleNamespace(
+                        reconnect_count=1,
+                        add_update_listener=lambda name, callback: listeners.update({name: callback}),
+                        remove_update_listener=lambda name: listeners.pop(name, None),
+                        add_disconnect_listener=lambda *_: None,
+                        remove_disconnect_listener=lambda *_: None,
+                        public_orderbook=SimpleNamespace(snapshot=lambda: {
+                            "state": "READY", "symbol": symbol.value,
+                            "bids": [{"price": "101.5", "size": "1000"}],
+                            "asks": [{"price": "102", "size": "1000"}],
+                            "receivedAt": clock[0], "timestamp": clock[0],
+                            "sequence": clock[0], "updateId": clock[0],
+                            "messageType": "snapshot",
+                        }),
+                    )
+                    coverage_hub = SimpleNamespace(subscribe=lambda _: coverage_context,
+                                                   discard=lambda _: None)
+                    coverage_manager = RobotProtectionCoverageManager(
+                        coverage_hub, runtime, recovery_session=SimpleNamespace())
+                    # No periodic watchdog in this deterministic dispatch fixture.
+                    health = make_autopilot_protection_health(coverage_manager, runtime)
+                    def observe_health():
+                        value = health()
+                        health_observations.append(value)
+                        return value
+                    self.assertIs(health(), True)
+                    if real_coverage:
+                        self.assertTrue(coverage_manager.arm_entry_coverage(symbol.value))
+                        self.assertIsNone(health())
+                        listeners["robot-protection"](f"{symbol.value}:{clock[0]}:{clock[0]}")
+                        runtime.call(lambda owner: None)
+                        self.assertGreater(runtime.protection_ingress_recent(60)["recent_samples"], 0)
+                        self.assertIs(health(), True)
                 def bind(owner):
                     owner.bind_robot_pattern_flow_observer(
                         observer.get, box_impulse_source_current=observer.box_impulse_source_current,
                         box_impulse_observer=observer)
-                    owner.bind_robot_entry_coverage(lambda _: True, lambda _: None,
-                                                    box_impulse_ready=lambda _: True)
-                    owner.bind_autopilot_protection_health(lambda: True)
+                    if coverage_manager is None:
+                        owner.bind_robot_entry_coverage(lambda _: True, lambda _: None,
+                                                        box_impulse_ready=lambda _: True)
+                        owner.bind_autopilot_protection_health(lambda: True)
+                    else:
+                        owner.bind_robot_entry_coverage(
+                            coverage_manager.arm_entry_coverage, coverage_manager.release_entry_coverage,
+                            box_impulse_ready=coverage_manager.box_impulse_coverage_ready)
+                        owner.bind_autopilot_protection_health(observe_health)
                 runtime.call(bind)
                 if defer_wedge:
                     from terminal.application.robot_admission import candidate_snapshot_sha256
@@ -3635,9 +3689,18 @@ class ObserverTests(unittest.TestCase):
                     observer.once(include_recent=True)
                     stages = dict(observer._native_stage_counts)
                     for stage in ("selector_ids", "selected", "cursor_ready", "window_ready",
-                                  "actionable", "boundary_rest_attempt", "boundary_owner_notified",
-                                  "boundary_owner_committed"):
+                                  "actionable", "boundary_rest_attempt", "boundary_owner_notified"):
                         self.assertGreater(stages.get(stage, 0), 0, (stage, stages))
+                    if real_coverage is False:
+                        self.assertIn(None, health_observations)
+                        self.assertEqual(stages.get("boundary_owner_committed", 0), 0, stages)
+                        self.assertEqual(runtime.call(lambda owner: owner.store.load_active_paper_limits(
+                            account, symbol)), ())
+                        self.assertEqual(runtime.call(lambda owner: owner.store.get_robot_candidate(
+                            record.candidate_id)), record)
+                        return
+                    self.assertGreater(stages.get("boundary_owner_committed", 0), 0,
+                                       (stages, health_observations))
                     committed = runtime.call(lambda owner: owner.store.get_robot_candidate(record.candidate_id))
                     self.assertIsNotNone(committed)
                     self.assertEqual(committed.robot_state["phase"], "TRIANGLE_IMPULSE_ENTRY")
@@ -4229,6 +4292,8 @@ class ObserverTests(unittest.TestCase):
             finally:
                 if observer is not None:
                     observer.close()
+                if coverage_manager is not None:
+                    coverage_manager.close()
                 runtime.close()
 
     def test_box_native_stop_retry_preserves_original_campaign_and_new_source(self):
