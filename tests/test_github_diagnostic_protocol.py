@@ -875,9 +875,106 @@ def test_paper_activity_real_read_only_store_and_identity_fence(tmp_path, monkey
     raw = runtime._read_paper_activity(**args, fetch=lambda _: health)
     assert raw["state"] == "OBSERVED" and raw["sample_count"] == 0
     assert all(raw[k] == 0 for k in protocol._ACTIVITY_COUNTS)
+    assert raw["native_stages"] == {"state": "UNKNOWN"}
     assert db.read_bytes() == before
     assert runtime._read_paper_activity(
         **args, fetch=lambda _: dict(health, database_identity="wrong")) == {"state": "UNKNOWN"}
     responses = iter((health, dict(health, process_instance_id="new-host")))
     assert runtime._read_paper_activity(
         **args, fetch=lambda _: next(responses)) == {"state": "UNKNOWN"}
+
+
+def _native_fixture():
+    counts = dict.fromkeys(protocol.NATIVE_STAGE_COUNTS, 0)
+    counts.update(selected=5, cursor_ready=4, window_ready=2,
+                  boundary_trigger_absent=2, boundary_trigger_crossing_absent=2)
+    return dict(state="OBSERVED", since_ms=NOW * 1000 - 120_000,
+                until_ms=NOW * 1000 - 1000, sample_count=2, counts=counts)
+
+
+def test_native_stage_extension_signed_roundtrip(context):
+    payload, _, kw, _, issuer, responder, *_ = context
+    wire = protocol.sign_request(dict(payload, operation="paper_activity"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    expected = dict(_activity_fixture(), native_stages=_native_fixture())
+    reply = protocol.process_request(wire, **kw, paper_activity=lambda: expected)
+    assert len(reply) <= protocol.MAX_WIRE
+    assert protocol.verify_response(
+        reply, expected_request=wire, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW
+    ) == expected
+
+
+@pytest.mark.parametrize("changes", [
+    {"symbol": "PRIVATEUSDT"}, {"sample_count": 0}, {"sample_count": True},
+    {"since_ms": NOW * 1000 - protocol.ACTIVITY_WINDOW_MS - 1},
+    {"until_ms": NOW * 1000 + 1}, {"counts": {"PRIVATEUSDT": 1}},
+    {"state": "UNKNOWN"},
+])
+def test_native_stage_extension_rejects_unapproved_fields(context, changes):
+    payload, _, kw, _, issuer, *_ = context
+    wire = protocol.sign_request(dict(payload, operation="paper_activity"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    raw = dict(_activity_fixture(), native_stages=dict(_native_fixture(), **changes))
+    with pytest.raises(ValueError):
+        protocol.process_request(wire, **kw, paper_activity=lambda: raw)
+
+
+def test_native_stage_journal_discards_boundary_and_private_fields():
+    from types import SimpleNamespace
+    from tools.github_diagnostic_runtime import _read_native_stages
+
+    def row(stamp, values):
+        return json.dumps({"__REALTIME_TIMESTAMP": str(stamp * 1000),
+                           "MESSAGE": "Native PAPER entry stages: " + json.dumps(values)})
+    start, end = NOW * 1000 - 180_000, NOW * 1000
+    invocation = "a" * 32
+    output = "\n".join((
+        row(start + 1_000, {"selected": 99}),
+        row(start + 61_000, {"selected": 3, "cursor_ready": 2, "PRIVATE": 7}),
+        row(start + 121_000, {"selected": 2, "cursor_ready": 2, "window_ready": 2}),
+    ))
+    calls = []
+
+    def run(args, **kw):
+        calls.append(args)
+        assert kw["check"] is True and kw["timeout"] <= 5
+        return SimpleNamespace(stdout=invocation + "\n" if args[0] == "systemctl" else output)
+
+    raw = _read_native_stages(start, end, run=run)
+    assert raw["state"] == "OBSERVED" and raw["sample_count"] == 2
+    assert raw["since_ms"] == start + 1_000 and raw["until_ms"] == start + 121_000
+    assert raw["counts"]["selected"] == 5 and raw["counts"]["cursor_ready"] == 4
+    assert raw["counts"]["window_ready"] == 2 and "PRIVATE" not in json.dumps(raw)
+    assert [args[0] for args in calls] == ["systemctl", "journalctl", "systemctl"]
+    assert "_SYSTEMD_INVOCATION_ID=" + invocation in calls[1]
+    assert "--lines=122" in calls[1]
+    assert "--since=@" + str(start // 1000) in calls[1]
+
+
+@pytest.mark.parametrize("failure", ["invocation", "single", "oversize", "bad_count", "stale"])
+def test_native_stage_journal_unproven_is_unknown(failure):
+    from types import SimpleNamespace
+    from tools.github_diagnostic_runtime import _read_native_stages
+    start, end = NOW * 1000 - 180_000, NOW * 1000
+    rows = [
+        {"__REALTIME_TIMESTAMP": str((start + 1000) * 1000),
+         "MESSAGE": 'Native PAPER entry stages: {"selected": 1}'},
+        {"__REALTIME_TIMESTAMP": str((start + 61000) * 1000),
+         "MESSAGE": 'Native PAPER entry stages: {"selected": 2}'},
+    ]
+    if failure == "single":
+        rows.pop()
+    elif failure == "oversize":
+        rows *= 61
+    elif failure == "bad_count":
+        rows[1]["MESSAGE"] = 'Native PAPER entry stages: {"selected": true}'
+    elif failure == "stale":
+        rows[0]["__REALTIME_TIMESTAMP"] = str((start - 1) * 1000)
+    calls = []
+    def run(args, **kw):
+        calls.append(args)
+        if args[0] == "journalctl":
+            return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in rows))
+        return SimpleNamespace(stdout=("b" if failure == "invocation" and len(calls) > 1 else "a") * 32)
+    assert _read_native_stages(start, end, run=run) == {"state": "UNKNOWN"}
