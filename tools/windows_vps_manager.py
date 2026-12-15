@@ -320,7 +320,7 @@ def transient_ssh_failure(result: subprocess.CompletedProcess) -> bool:
 
 def watch_owner_request(
     status_command: list[str], request: str, *, initially_submitted: bool,
-    run=None, sleep=None, attempts: int = OWNER_POLL_LIMIT,
+    run=None, sleep=None, attempts: int = OWNER_POLL_LIMIT, progress=None,
 ) -> tuple[str, str]:
     if run is None:
         # Recovery belongs to the read-only status query, never to submit.
@@ -336,6 +336,8 @@ def watch_owner_request(
     for attempt in range(attempts):
         if attempt:
             sleep(OWNER_POLL_SECONDS)
+        if progress is not None:
+            progress("checking")
         try:
             reply = run(
                 status_command, capture_output=True, text=True, errors="replace",
@@ -360,6 +362,8 @@ def watch_owner_request(
                 state = "submitted"
                 latest = reply.stdout.strip()
                 unknown = 0
+                if progress is not None:
+                    progress("running")
             elif not transient:
                 if reply.returncode == 255:
                     # Auth/host-key/identity failure cannot be fixed by reconnect.
@@ -380,7 +384,11 @@ def watch_owner_request(
                 ):
                     latest = reply.stdout.strip()
                 unknown += 1
+                if progress is not None:
+                    progress("unknown")
         if transient:
+            if progress is not None:
+                progress("reconnect")
             transport_unknown += 1
             if transport_unknown >= OWNER_POLL_TRANSPORT_LIMIT:
                 return state, latest + "\nSTATUS_UNPROVEN; SSH reconnect limit; operation not resubmitted"
@@ -675,6 +683,35 @@ def precheck_laptop_owner_submit(
                   + ("\n" + agent if agent else ""))
 
 
+def _cli_owner_progress(*, clock=time.monotonic, emit=None):
+    """Report observation, never infer remote progress from the local timer."""
+    started = clock()
+    last_running = None
+    if emit is None:
+        def emit(line):
+            print(line, flush=True)
+
+    def report(event):
+        nonlocal last_running
+        now = clock()
+        if event == "running":
+            last_running = now
+        elapsed = max(0, int(now - started))
+        age = ("нет" if last_running is None else
+               str(max(0, int(now - last_running))) + " с назад")
+        messages = {
+            "submit": "Подготовка и отправка одной заявки; результат ещё неизвестен",
+            "checking": "Проверяем состояние исходной заявки на VPS",
+            "running": "VPS подтвердил: операция выполняется",
+            "unknown": "Состояние VPS не подтверждено; продолжаем наблюдение",
+            "reconnect": "Связь потеряна; повторяем только проверку статуса",
+        }
+        emit(f"[MONOLITH {elapsed // 60:02d}:{elapsed % 60:02d}] "
+             f"{messages[event]}. Последний RUNNING от VPS: {age}")
+
+    return report
+
+
 def run_cli(options: argparse.Namespace) -> int:
     host, user = (options.host, options.user) if options.host else preferred_route()
     if not host:
@@ -705,6 +742,8 @@ def run_cli(options: argparse.Namespace) -> int:
             print("BLOCKED: request ID cannot be preserved; no operation sent")
             return 2
         print("REQUEST_ID=" + req, flush=True)
+        progress = _cli_owner_progress()
+        progress("submit")
     if options.operation in CONTROL_ACTIONS.values():
         confirmed, proof = precheck_laptop_owner_submit(argv)
         if proof:
@@ -794,7 +833,7 @@ def run_cli(options: argparse.Namespace) -> int:
             sha=sha if options.operation == "update" else "",
             verify_start_sha=sha if options.operation in ("start", "update-and-start") else "")
         state, proof = watch_owner_request(
-            proof_cmd, req, initially_submitted=submitted)
+            proof_cmd, req, initially_submitted=submitted, progress=progress)
         print(proof)
         print("OWNER_RESULT=" + state.upper() + "; request_id=" + req)
         if state in ("success", "degraded", "failed"):

@@ -698,6 +698,42 @@ class TestWindowsVpsManager(unittest.TestCase):
         self.assertEqual(calls.call_count, 4)
         self.assertTrue(all(call.args[0] == command for call in calls.call_args_list))
 
+    def test_cli_watcher_reports_actual_running_and_transport_loss(self):
+        req = "d" * 32
+        command = ["ssh", "status-only"]
+        running = subprocess.CompletedProcess(
+            command, 3, "REQUEST_ID=" + req + "\nSTATUS=RUNNING\n", "")
+        failed = subprocess.CompletedProcess(
+            command, 2, "REQUEST_ID=" + req + "\nSTATUS=FAILED\n", "")
+        calls = Mock(side_effect=[
+            running, subprocess.TimeoutExpired(command, 20), failed])
+        events = []
+        state, details = watch_owner_request(
+            command, req, initially_submitted=True, run=calls,
+            sleep=lambda _: None, progress=events.append)
+        self.assertEqual(events, [
+            "checking", "running", "checking", "reconnect", "checking"])
+        self.assertEqual(state, "failed")
+        self.assertEqual(details, failed.stdout.strip())
+        self.assertEqual(calls.call_count, 3)
+        self.assertTrue(all(call.args[0] == command for call in calls.call_args_list))
+
+    def test_cli_progress_distinguishes_elapsed_time_from_last_running(self):
+        from tools.windows_vps_manager import _cli_owner_progress
+
+        lines = []
+        clock = Mock(side_effect=[0, 0, 5, 65])
+        report = _cli_owner_progress(clock=clock, emit=lines.append)
+        report("submit")
+        report("running")
+        report("reconnect")
+        self.assertIn("00:00", lines[0])
+        self.assertIn("Последний RUNNING от VPS: нет", lines[0])
+        self.assertIn("VPS подтвердил", lines[1])
+        self.assertIn("01:05", lines[2])
+        self.assertIn("60 с назад", lines[2])
+        self.assertIn("только проверку статуса", lines[2])
+
     def test_owner_watcher_stops_on_ssh_auth_error_without_retry(self):
         req = "d" * 32
         command = ["ssh", "status-only"]
