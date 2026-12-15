@@ -167,12 +167,46 @@ _ACTIVITY_FIELDS = _ACTIVITY_COUNTS | {
 }
 
 
+NATIVE_STAGE_SAMPLE_LIMIT = 120
+NATIVE_STAGE_COUNTS = frozenset((
+    "pool_pass", "selector_exception", "eligible", "selected",
+    "context_unavailable", "host_or_promotion_unproven", "cursor_ready",
+    "window_ready", "window_unproven", "window_ack_warmup", "window_stale",
+    "window_empty_tape", "boundary_trigger_absent", "fixed_trigger_absent",
+    "boundary_trigger_input_unproven", "boundary_trigger_book_unproven",
+    "boundary_trigger_crossing_absent", "boundary_trigger_acceleration_absent",
+    "actionable", "pool_exception", "boundary_rest_attempt",
+    "boundary_join_unproven", "boundary_owner_notified",
+    "boundary_owner_committed", "boundary_owner_refused",
+    "boundary_owner_outcome_unproven", "boundary_owner_exception",
+))
+
+
+def _safe_native_stages(raw, activity):
+    # Fixed counters only. UNKNOWN never means an observed zero.
+    if type(raw) is dict and raw == {"state": "UNKNOWN"}:
+        return raw
+    if (type(raw) is not dict
+            or set(raw) != {"state", "since_ms", "until_ms", "sample_count", "counts"}
+            or raw["state"] != "OBSERVED"
+            or type(raw["since_ms"]) is not int or type(raw["until_ms"]) is not int
+            or not activity["since_ms"] <= raw["since_ms"] < raw["until_ms"] <= activity["until_ms"]
+            or type(raw["sample_count"]) is not int
+            or not 1 <= raw["sample_count"] <= NATIVE_STAGE_SAMPLE_LIMIT
+            or type(raw["counts"]) is not dict or set(raw["counts"]) != NATIVE_STAGE_COUNTS
+            or any(type(v) is not int or not 0 <= v <= 100_000
+                   for v in raw["counts"].values())):
+        raise ValueError("unsafe native stage snapshot")
+    return raw
+
+
 def _safe_paper_activity(raw, request, observed_at):
     # No raw facts, amounts, identifiers, arbitrary query or partial unknown
     # counters may leave the public transport. UNKNOWN is deliberately not zero.
     if type(raw) is dict and raw == {"state": "UNKNOWN"}:
         return raw
-    if (type(raw) is not dict or set(raw) != _ACTIVITY_FIELDS
+    if (type(raw) is not dict
+            or set(raw) not in (_ACTIVITY_FIELDS, _ACTIVITY_FIELDS | {"native_stages"})
             or raw["state"] != "OBSERVED"
             or type(raw["build_sha"]) is not str
             or not _OWNER_SHA.fullmatch(raw["build_sha"])
@@ -193,6 +227,8 @@ def _safe_paper_activity(raw, request, observed_at):
             > raw["paper_auto_wait"]
             or raw["last_attempt_trade_unproven"] > raw["wait_reentry"]):
         raise ValueError("inconsistent PAPER activity counts")
+    if "native_stages" in raw:
+        _safe_native_stages(raw["native_stages"], raw)
     return raw
 
 

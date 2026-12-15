@@ -299,6 +299,81 @@ def _paper_activity_snapshot(store, until_ms, expected_sha):
     return result
 
 
+def _read_native_stages(since_ms, until_ms, *, run=subprocess.run):
+    """Fixed bounded journal observation; never return messages or identities.
+
+    The first flush is a boundary witness, not a counted sample: it can
+    contain pre-window activity. Observed counts describe retained flushes,
+    not proof of continuous journal coverage or a complete trading history.
+    """
+    unknown = {"state": "UNKNOWN"}
+    unit = "bybitscanner-paper-backend.service"
+    marker = "Native PAPER entry stages: "
+    try:
+        if (type(since_ms) is not int or type(until_ms) is not int
+                or not 0 <= since_ms < until_ms
+                or until_ms - since_ms > protocol.ACTIVITY_WINDOW_MS):
+            return unknown
+
+        def invocation():
+            value = run(["systemctl", "show", "--property=InvocationID", "--value", unit],
+                        capture_output=True, text=True, timeout=3, check=True).stdout.strip()
+            if not protocol._HEX32.fullmatch(value) or value == "0" * 32:
+                raise ValueError("unproven backend invocation")
+            return value
+
+        before = invocation()
+        # Round the lower bound up, never include a pre-start journal record.
+        limit = protocol.NATIVE_STAGE_SAMPLE_LIMIT + 2
+        output = run([
+            "journalctl", "--unit=" + unit, "_SYSTEMD_INVOCATION_ID=" + before,
+            "--since=@" + str((since_ms + 999) // 1000),
+            "--until=@" + str(until_ms // 1000), "--grep=" + marker,
+            "--no-pager", "--output=json", "--output-fields=MESSAGE",
+            "--reverse", "--lines=" + str(limit),
+        ], capture_output=True, text=True, timeout=5, check=True).stdout
+        if invocation() != before or len(output) > 2_000_000:
+            return unknown
+        # Explicit newest-first journal query; consume oldest first.
+        rows = output.splitlines()[::-1]
+        # The extra row is a truncation sentinel; do not claim a partial set.
+        if not 2 <= len(rows) < limit:
+            return unknown
+        counts = dict.fromkeys(protocol.NATIVE_STAGE_COUNTS, 0)
+        first = previous = None
+        for line in rows:
+            row = json.loads(line, object_pairs_hook=protocol._unique_pairs)
+            stamp = row["__REALTIME_TIMESTAMP"]
+            if type(stamp) is not str or not stamp.isascii() or not stamp.isdecimal():
+                return unknown
+            stamp = int(stamp) // 1000
+            if (not since_ms <= stamp <= until_ms
+                    or (previous is not None and stamp <= previous)):
+                return unknown
+            message = row["MESSAGE"]
+            if type(message) is not str or marker not in message:
+                return unknown
+            values = json.loads(message.split(marker, 1)[1],
+                                object_pairs_hook=protocol._unique_pairs)
+            if type(values) is not dict or len(values) > 512:
+                return unknown
+            if first is None:
+                first = stamp
+            else:
+                for key in counts:
+                    value = values.get(key, 0)
+                    if type(value) is not int or not 0 <= value <= 100_000 - counts[key]:
+                        return unknown
+                    counts[key] += value
+            previous = stamp
+        result = dict(state="OBSERVED", since_ms=first, until_ms=previous,
+                      sample_count=len(rows) - 1, counts=counts)
+        return protocol._safe_native_stages(
+            result, dict(since_ms=since_ms, until_ms=until_ms))
+    except Exception:
+        return unknown
+
+
 def _read_paper_activity(*, root, manifest_path, expected_sha, fetch, clock, uid,
                          env_file=Path("/etc/bybitscanner/paper.env")):
     """One bounded off-owner read-only snapshot, with no public raw fields."""
@@ -310,6 +385,7 @@ def _read_paper_activity(*, root, manifest_path, expected_sha, fetch, clock, uid
             return unknown
         from tools.stop_robot_runtime import _database_path, _environment
         from terminal.persistence.sqlite_store import SQLiteStore
+        from terminal.domain.models import TradingAccountId
         from tools.github_status_reporter import BACKEND
 
         path = _database_path(root, _environment(env_file))
@@ -334,9 +410,19 @@ def _read_paper_activity(*, root, manifest_path, expected_sha, fetch, clock, uid
             store = SQLiteStore(connection, path, 1000)
             if before.get("database_identity") != store.database_identity:
                 return unknown
+            account = TradingAccountId("paper")
+            auto_before = store.get_robot_autopilot_state(account)
             result = _paper_activity_snapshot(store, clock() * 1000, expected_sha)
+            auto_after = store.get_robot_autopilot_state(account)
         finally:
             connection.close()
+        result["native_stages"] = {"state": "UNKNOWN"}
+        if (auto_before is not None and auto_before == auto_after
+                and auto_before.mode == "PAPER_AUTO"
+                and type(auto_before.updated_at_ms) is int
+                and 0 <= auto_before.updated_at_ms < result["until_ms"]):
+            result["native_stages"] = _read_native_stages(
+                max(result["since_ms"], auto_before.updated_at_ms), result["until_ms"])
         after = fetch(BACKEND + "/api/health")
         identity_fields = ("ok", "component", "mode", "paper_live_safe", "build_sha",
                            "process_instance_id", "database_identity")
