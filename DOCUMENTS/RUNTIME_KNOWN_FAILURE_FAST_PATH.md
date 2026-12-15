@@ -382,6 +382,12 @@ Fast path if this symptom reappears:
 4. if it still fails, inspect the now-surfaced runtime error instead of
    re-investigating update ownership/offset or candidate persistence first.
 
+## MONOLITH — lost synchronize-pending-entries response after durable STOP (2026-12-15)
+
+**Signature:** owner update-and-start returns `canonical_safe_stop_unproven` with the exact 15-second Robot backend read timeout; the durable Robot is `ROBOT_STOPPED / RECONCILIATION_REQUIRED` with the exact `_INTERRUPTED_STOP_SYNC_REASON`. Do not replay STOP or synchronization.
+
+**Decisive read-only preflight:** use installed `tools.paper_maintenance._interrupted_stop_epoch`, `_failed_interrupted_stop_request`, `_legacy_paused_backend_predates_stop`, and `RuntimeShutdown.require_interrupted_stop_resume_ready`. Import `TRANSACTIONS` from `tools.vps_gitless_release_activate`, not from `paper_maintenance`. On 15 Dec these proved FLAT epoch, original failed request and Backend continuity for the interrupted #1779 release ([incident](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7729082228); owner preflight exit 0). The failed target cannot be resubmitted: the installed coordinator requires a distinct successor SHA. Use a separately approved exact stable successor through the same owner update-and-start entrypoint, preserving all one-shot and ownership checks. Unknown or changed evidence blocks. Actual continuation, installation, START and trading acceptance remain unproven until observed.
+
 ## Maintenance rule
 
 Whenever a new runtime failure is resolved and is reasonably repeatable:
