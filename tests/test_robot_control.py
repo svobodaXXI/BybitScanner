@@ -381,13 +381,14 @@ class RobotControlCommandTests(unittest.TestCase):
 
         def timeout(url, payload):
             posts.append((url, payload))
-            raise TimeoutError("read timeout=15")
+            raise RobotControlRejected("Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)")
 
         with self.assertRaises(RobotControlRejected):
             stop_robot(database_path=self.db_path, clock_ms=lambda: 2000, http_post=timeout)
         failed = self._read_state()
         epoch = (failed.mode, failed.recovery_status, failed.reason,
                  failed.version, failed.updated_at_ms)
+        self.assertEqual(failed.reason, "stop_robot could not confirm pending Robot entries were reconciled (PAPER backend rejected synchronize-pending-entries at http://127.0.0.1:8765/api/robot/synchronize-pending-entries): Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)")
         completed = complete_interrupted_stop_after_sync_failure(
             expected_epoch=epoch, database_path=self.db_path, clock_ms=lambda: 3000,
         )
@@ -413,7 +414,8 @@ class RobotControlCommandTests(unittest.TestCase):
                 with self.assertRaises(RobotControlRejected):
                     stop_robot(
                         database_path=path, clock_ms=lambda: 2000,
-                        http_post=lambda *_a: (_ for _ in ()).throw(TimeoutError("read timeout=15")),
+                        http_post=lambda *_a: (_ for _ in ()).throw(RobotControlRejected(
+                            "Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): Read timed out. (read timeout=15.0)")),
                     )
                 store = SQLiteStore.open(path)
                 try:

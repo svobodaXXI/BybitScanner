@@ -79,9 +79,18 @@ DEFAULT_DATABASE_PATH = Path(
 DEFAULT_PAPER_BACKEND_URL = os.environ.get(
     "BYBITSCANNER_PAPER_BACKEND_URL", "http://127.0.0.1:8765"
 )
-_INTERRUPTED_STOP_SYNC_REASON_PREFIX = (
-    "stop_robot could not reach the PAPER backend at "
-    "http://127.0.0.1:8765/api/robot/synchronize-pending-entries: "
+# Canonical tools.stop_robot_runtime._post_robot_json wraps requests' read
+# timeout in RobotControlRejected. An HTTP rejection or a different failed
+# operation is NOT a lost synchronize response.
+_INTERRUPTED_STOP_TIMEOUT_DETAIL = (
+    "Robot backend request failed: HTTPConnectionPool(host='127.0.0.1', port=8765): "
+    "Read timed out. (read timeout=15.0)"
+)
+_INTERRUPTED_STOP_SYNC_REASON = (
+    "stop_robot could not confirm pending Robot entries were reconciled "
+    "(PAPER backend rejected synchronize-pending-entries at "
+    "http://127.0.0.1:8765/api/robot/synchronize-pending-entries): "
+    + _INTERRUPTED_STOP_TIMEOUT_DETAIL
 )
 
 
@@ -295,9 +304,7 @@ def complete_interrupted_stop_after_sync_failure(
             or expected_epoch[:2] != (ROBOT_STOPPED, RECONCILIATION_REQUIRED)):
         raise RobotControlRejected("interrupted stop epoch is not STOPPED/REQUIRED")
     mode, recovery, reason, version, updated_at_ms = expected_epoch
-    if (not isinstance(reason, str)
-            or not reason.startswith(_INTERRUPTED_STOP_SYNC_REASON_PREFIX)
-            or not reason[len(_INTERRUPTED_STOP_SYNC_REASON_PREFIX):].strip()
+    if (reason != _INTERRUPTED_STOP_SYNC_REASON
             or type(version) is not int or version < 1
             or type(updated_at_ms) is not int or updated_at_ms < 0):
         raise RobotControlRejected("interrupted stop synchronize failure is unproven")
