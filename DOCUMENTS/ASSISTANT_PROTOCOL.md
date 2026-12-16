@@ -777,8 +777,13 @@ Immediately before sending any response that requires user action, verify that:
 3. it is the next dependent step, not a premature later step;
 4. required terminal, process, directory, and runtime state is known;
 5. every command, text, or payload intended for copying is alone in a dedicated code block;
-6. any exact requested user reply follows §2.2.5: mandatory approval is a functional bounded affirmative/decline
-   reply pair whenever available; otherwise provide the exact copy-ready reply under `Сейчас сделай:`.
+6. inspect the actual outgoing owner-action response, not the intended response: for each mandatory approval,
+   the affirmative and decline controls must both submit their respective explicit bounded replies as new user messages
+   under §2.2.5. Verify the affirmative payload identifies the exact operation, PR/HEAD or other binding identity,
+   and exclusions; the decline payload must decline that same operation. If functional reply controls are supported,
+   a text-only request, copy block, or decorative button fails this preflight: replace it before sending.
+   Only if functional reply controls are unavailable may the exact copy-ready reply under `Сейчас сделай:` be used;
+   state the specific capability limitation in that response. Do not silently downgrade to text.
    For a necessary delegated agent prompt, §2.2.5 also requires a functional exact-payload copy control when available;
 7. current communication authority has been loaded and, if this protocol changed during the session, its changed
    communication/workflow sections have been reloaded;
