@@ -7479,6 +7479,7 @@ def test_standalone_unsealed_stop_only_continues_final_phases(
     assert not (journal / (".stop-confirmed-" + prior)).exists()
     assert not (journal / prior).exists()
     count = calls.count("final-phases")
+    assert count == (1 if outcome in ("success", "lost") else 0)
     assert run().startswith("BLOCKED:")
     assert calls.count("final-phases") == count
 
