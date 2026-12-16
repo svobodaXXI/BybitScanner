@@ -5867,6 +5867,7 @@ def _paper_flow_observer(hub, database_path, *, enabled: bool,
     )
     if enabled:
         from terminal.application.robot_portfolio import read_native_monitor_selection
+        last_selection = None
         def publish_prepared(snapshot):
             with observer._prepared_native_lock:
                 previous = getattr(observer, "_prepared_native_portfolio", None)
@@ -5891,12 +5892,33 @@ def _paper_flow_observer(hub, database_path, *, enabled: bool,
                 if previous is not None:
                     previous.close()
         observer.close = close_with_prepared
-        # One fresh query-only capital snapshot per observer pass, not per
-        # lease. No unproven ETA or score is passed as near-entry evidence.
-        observer.bind_native_monitor_selection(
-            lambda candidates: read_native_monitor_selection(
-                database_path, candidates, on_prepared=publish_prepared),
-        )
+        def select_native(candidates):
+            nonlocal last_selection
+            records = tuple(candidates)
+            with observer._prepared_native_lock:
+                snapshot = getattr(observer, "_prepared_native_portfolio", None)
+                cached = last_selection
+                if (not observer._prepared_native_closed and snapshot is not None
+                        and cached is not None and cached[0] == records
+                        and cached[1] is snapshot):
+                    with snapshot.lock:
+                        try:
+                            if (snapshot.connection is not None
+                                    and not snapshot.connection.in_transaction
+                                    and snapshot.connection.execute(
+                                        "PRAGMA data_version").fetchone()[0] == snapshot.version):
+                                return cached[2]
+                        except Exception:
+                            pass  # Re-read off-owner; Admission remains fail-closed.
+            # The existing reader publishes one exact version witness for
+            # selection and subsequent atomic Admission.
+            selected = read_native_monitor_selection(
+                database_path, records, on_prepared=publish_prepared)
+            with observer._prepared_native_lock:
+                snapshot = getattr(observer, "_prepared_native_portfolio", None)
+                last_selection = (records, snapshot, selected) if snapshot is not None else None
+            return selected
+        observer.bind_native_monitor_selection(select_native)
     return observer
 
 

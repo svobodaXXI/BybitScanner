@@ -656,6 +656,55 @@ class ObserverTests(unittest.TestCase):
                         self.assertEqual(published.count("closed"), 2)
                         self.assertIsNone(observer._prepared_native_portfolio)
 
+    def test_native_selector_reuses_only_unchanged_portfolio_witness(self):
+        import sqlite3
+        import threading
+        import terminal.runtime.paper_http_server as server
+        from terminal.application import robot_portfolio
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "paper.sqlite3"
+            writer = sqlite3.connect(path)
+            writer.execute("CREATE TABLE witness (value INTEGER)")
+            writer.execute("INSERT INTO witness VALUES (1)")
+            writer.commit()
+            writer.close()
+            calls, closed = [], []
+
+            def selection(database_path, records, *, on_prepared):
+                calls.append(tuple(records))
+                connection = sqlite3.connect(path, isolation_level=None,
+                                             check_same_thread=False)
+                version = connection.execute("PRAGMA data_version").fetchone()[0]
+                def close():
+                    connection.close()
+                    closed.append(True)
+                on_prepared(SimpleNamespace(connection=connection,
+                    version=version, lock=threading.RLock(), close=close))
+                return ("approved",)
+
+            with patch.object(server, "create_bybit_rest_session",
+                              return_value=_REST({}, {}, {})), patch.object(
+                    robot_portfolio, "read_native_monitor_selection", side_effect=selection):
+                observer = server._paper_flow_observer(
+                    server._paper_flow_hub(SimpleNamespace(), enabled=True),
+                    path, enabled=True, wedge_capture=False, box_capture=False)
+                try:
+                    records = (object(),)
+                    self.assertEqual(observer._native_monitor_selector(records), ("approved",))
+                    self.assertEqual(observer._native_monitor_selector(records), ("approved",))
+                    self.assertEqual(len(calls), 1)
+                    writer = sqlite3.connect(path)
+                    writer.execute("UPDATE witness SET value=2")
+                    writer.commit()
+                    writer.close()
+                    self.assertEqual(observer._native_monitor_selector(records), ("approved",))
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(len(closed), 1)
+                finally:
+                    observer.close()
+                self.assertEqual(len(closed), 2)
+
     def test_native_refusal_capture_preserves_explicit_off(self):
         import terminal.runtime.paper_http_server as server
         with tempfile.TemporaryDirectory() as directory, patch.object(
