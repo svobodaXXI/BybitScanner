@@ -1219,7 +1219,7 @@ class PaperRuntime:
             get_head_shoulders_candles=(
                 lambda symbol, snapshot: (
                     None if self.store.is_owned_by_current_thread()
-                    else self.robot_catchup_evidence.fetch(symbol, snapshot))
+                    else self.robot_catchup_evidence.fetch_head_shoulders(symbol, snapshot))
                 if self.robot_catchup_evidence is not None else None
             ),
             action_executor=RobotPaperActionExecutor(self),
@@ -1985,14 +1985,17 @@ class PaperRuntime:
             prepared = None
             hs_candles = None
             if head_shoulders:
-                # Use the established off-owner closed-evidence loader.
-                # No REST inside Admission or the matcher.
-                fetch = getattr(self.robot_catchup_evidence, "fetch", None)
-                if not callable(fetch):
+                # The existing H&S lifecycle monitor already loads authoritative
+                # M5 evidence. Never start a second REST fetch inside the
+                # short native receipt lifetime. Missing proof stays fail-closed.
+                peek = getattr(self.robot_catchup_evidence, "peek_head_shoulders", None)
+                if not callable(peek):
                     return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
                 try:
-                    hs_candles = tuple(fetch(symbol, record.signal_snapshot))
+                    hs_candles = peek(symbol, record.signal_snapshot)
                 except Exception:
+                    return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
+                if hs_candles is None:
                     return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_UNAVAILABLE")
                 if get_receipt(record) is None or int(time.time() * 1000) > deadline:
                     return _box_reject(rejection, "DISPATCH_HS_FRESHNESS_DEADLINE")

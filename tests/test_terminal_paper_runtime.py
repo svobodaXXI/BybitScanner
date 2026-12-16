@@ -99,6 +99,120 @@ def test_boundary_reservation_coverage_reports_actual_short_circuit(
     assert health.call_count == (2 if symbol_ready is True else 1)
 
 
+
+def test_head_shoulders_prepared_evidence_exact_frontier_and_no_refetch():
+    from terminal.runtime.closed_candle_cache import PreparedCatchupEvidence
+
+    wall = [3001.0]
+    mono = [10.0]
+    calls = []
+    snapshot = {"pattern": "Head and Shoulders", "symbol": "AAVEUSDT", "revision": 1}
+    candle = {"time_ms": 2700000, "closed": True, "timeframe": "5",
+              "high": 12, "low": 10, "close": 11}
+
+    def fetch(symbol, source):
+        calls.append((symbol, source))
+        return (candle,)
+
+    cache = PreparedCatchupEvidence(fetch, clock=lambda: mono[0])
+    with patch("terminal.runtime.closed_candle_cache.time.time", side_effect=lambda: wall[0]):
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) is None
+        assert cache.fetch_head_shoulders("AAVEUSDT", snapshot) == (candle,)
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) == (candle,)
+        detached = cache.peek_head_shoulders("AAVEUSDT", snapshot)
+        detached[0]["close"] = 0
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) == (candle,)
+        assert cache.peek_head_shoulders("AAVEUSDT", {**snapshot, "revision": 2}) is None
+        assert cache.peek_head_shoulders("OTHERUSDT", snapshot) is None
+        assert len(calls) == 1
+        mono[0] += 91
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) is None
+        cache.fetch_head_shoulders("AAVEUSDT", snapshot)
+        wall[0] = 3300.0
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) is None
+        assert len(calls) == 2
+
+
+def test_head_shoulders_failed_or_cross_frontier_refresh_cannot_reuse_proof():
+    from terminal.runtime.closed_candle_cache import PreparedCatchupEvidence
+
+    wall = [3001.0]
+    outcome = ["success"]
+    snapshot = {"pattern": "Inverse Head and Shoulders", "symbol": "AAVEUSDT"}
+
+    def fetch(*args):
+        if outcome[0] == "failure":
+            raise RuntimeError("unavailable")
+        if outcome[0] == "cross":
+            wall[0] = 3300.0
+        return ()  # a successful zero-post-source-candle result is distinct from missing
+
+    cache = PreparedCatchupEvidence(fetch, clock=lambda: 10.0)
+    with patch("terminal.runtime.closed_candle_cache.time.time", side_effect=lambda: wall[0]):
+        assert cache.fetch_head_shoulders("AAVEUSDT", snapshot) == ()
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) == ()
+        outcome[0] = "failure"
+        with pytest.raises(RuntimeError):
+            cache.fetch_head_shoulders("AAVEUSDT", snapshot)
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) is None
+        outcome[0] = "cross"
+        cache.fetch_head_shoulders("AAVEUSDT", snapshot)
+        assert cache.peek_head_shoulders("AAVEUSDT", snapshot) is None
+
+
+@pytest.mark.parametrize("prepared", [None, ()])
+def test_head_shoulders_dispatch_never_fetches_closed_candles(prepared):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    account = TradingAccountId("paper")
+    record = SimpleNamespace(symbol=Symbol("AAVEUSDT"), trading_account_id=account,
+                             signal_snapshot={"pattern": "Head and Shoulders"})
+    receipt = SimpleNamespace(end_ms=3001000)
+    observer = SimpleNamespace(
+        pin_head_shoulders_recent_for_entry=Mock(return_value=True),
+        get_pinned_head_shoulders_recent=Mock(return_value=receipt),
+        release_head_shoulders_entry_pin=Mock(),
+        _prepared_native_portfolio=SimpleNamespace(bind=lambda store: nullcontext()),
+    )
+    accepted = object()
+    commit = Mock(return_value=accepted)
+    fetch = Mock(side_effect=AssertionError("REST forbidden in native dispatch"))
+    peek = Mock(return_value=prepared)
+    runtime = SimpleNamespace(
+        _triangle_impulse_observer=observer, _box_impulse_coverage_ready=lambda _: True,
+        store=SimpleNamespace(is_owned_by_current_thread=lambda: False),
+        _robot_command_dispatcher=object(), _paper_account_id=account,
+        robot_catchup_evidence=SimpleNamespace(fetch=fetch, peek_head_shoulders=peek),
+        _prepare_autopilot_daily_marks=lambda: None,
+        _instrument_provider=lambda _: object(),
+        _arm_robot_entry_coverage=lambda _: True,
+        _release_robot_entry_coverage=Mock(),
+        _shadow_protection_health=lambda: True,
+        _streamed_book=lambda _: SimpleNamespace(health=BookHealth.READY),
+        _robot_commit_head_shoulders_impulse_entry=commit,
+    )
+    runtime._dispatch_robot_command = lambda operation: operation(runtime)
+    rejection = []
+    with patch("terminal.runtime.paper_runtime.time.time", return_value=3001.0):
+        result = PaperRuntime._dispatch_boundary_impulse_entry_once(
+            runtime, record, 1, wedge=False, head_shoulders=True, rejection=rejection)
+    fetch.assert_not_called()
+    peek.assert_called_once_with("AAVEUSDT", record.signal_snapshot)
+    if prepared is None:
+        assert result is None
+        assert rejection == ["DISPATCH_HS_FRESHNESS_UNAVAILABLE"]
+        commit.assert_not_called()
+        observer.release_head_shoulders_entry_pin.assert_called_once()
+        runtime._release_robot_entry_coverage.assert_called_once_with("AAVEUSDT")
+    else:
+        assert result is accepted
+        assert commit.call_args.kwargs["hs_candles"] == ()
+        assert not rejection
+        observer.release_head_shoulders_entry_pin.assert_not_called()
+
+
 class StaticBookProvider:
     def get_book(self, symbol: Symbol) -> NormalizedOrderBook:
         return NormalizedOrderBook(
