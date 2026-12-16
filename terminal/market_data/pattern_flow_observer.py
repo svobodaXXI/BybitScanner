@@ -1716,14 +1716,27 @@ class PatternFlowObserver:
 
     @staticmethod
     def _recent_source_matches(snapshot, *, generation, epoch, acks, witness,
-                               start, end, prints) -> bool:
-        return (snapshot is not None
-                and snapshot["tape"]["generation"] == generation
-                and snapshot["tape"]["invalid_frames"] == 0
-                and snapshot["book_epoch"] == epoch
-                and snapshot["subscription_acks"] == acks
-                and any(row is witness for row in snapshot["book_frames"])
-                and PatternFlowObserver._window_prints(snapshot, start, end) == prints)
+                               start, end, prints, on_failure=None) -> bool:
+        def reject(reason):
+            if on_failure is not None:
+                on_failure({"reason": reason})
+            return False
+
+        if snapshot is None:
+            return reject("SOURCE_MISSING")
+        if snapshot["tape"]["generation"] != generation:
+            return reject("SOURCE_GENERATION")
+        if snapshot["tape"]["invalid_frames"] != 0:
+            return reject("SOURCE_INVALID_FRAMES")
+        if snapshot["book_epoch"] != epoch:
+            return reject("SOURCE_BOOK_EPOCH")
+        if snapshot["subscription_acks"] != acks:
+            return reject("SOURCE_ACKS")
+        if not any(row is witness for row in snapshot["book_frames"]):
+            return reject("SOURCE_WITNESS_MISSING")
+        if PatternFlowObserver._window_prints(snapshot, start, end) != prints:
+            return reject("SOURCE_WINDOW_PRINTS")
+        return True
 
     def _recent_boundary_once(self) -> bool:
         """One exact overlap request for the already selected boundary lease."""
@@ -1830,8 +1843,17 @@ class PatternFlowObserver:
                     return False
                 self._boundary_recent = (results, context, key[:5], epoch, acks, witness, prints)
             # Notify only while the same exact receipt is still usable.
-            if not self._get_boundary_recent(host):
+            failures = []
+            if not self._get_boundary_recent(host, on_failure=failures.append):
                 self._native_stage("boundary_tail_unproven")
+                # Only this pre-owner refusal is reported. Use the actual
+                # evaluated predicates, not a second snapshot or clock sample.
+                LOGGER.info(
+                    "ROBOT_BOUNDARY_TAIL_REJECT candidate_id=%s revision=%s snapshot_sha256=%s "
+                    "pattern=%s window_start_ms=%s window_end_ms=%s rest_join_ms=%s failures=%s",
+                    host.candidate_id, host.state_revision, host.snapshot_sha256,
+                    pattern, start, end, decision, json.dumps(failures, separators=(",", ":")),
+                )
                 return False
             try:
                 self._native_stage("boundary_owner_notified")
@@ -1848,15 +1870,21 @@ class PatternFlowObserver:
             LOGGER.debug("Boundary recent source unavailable: %s", type(error).__name__)
             return False
 
-    def _boundary_receipts_current(self, record, cached) -> tuple:
+    def _boundary_receipts_current(self, record, cached, *, on_failure=None) -> tuple:
         """Check original host and native live tail on one retained lease."""
+        def reject(reason, **facts):
+            if on_failure is not None:
+                on_failure({"reason": reason, **facts})
+
         if cached is None or self._stop.is_set():
+            reject("CACHE_OR_STOP")
             return ()
         results, context, key, epoch, acks, witness, prints = cached
         try:
             now = self._clock()
             directions = self._boundary_scope(record, now)
             if not directions or not self._same_recent_host(record, key):
+                reject("HOST_OR_SCOPE", now_ms=now)
                 return ()
             current = self._hub.private_passive_wedge_snapshot(context)
             valid = []
@@ -1867,13 +1895,21 @@ class PatternFlowObserver:
                 if (result.candidate_id != record.candidate_id
                         or result.symbol != record.symbol.value
                         or result.pattern != record.signal_snapshot.get("pattern")
-                        or direction not in directions
-                        or not result.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS
-                        or not self._recent_source_matches(
-                            current, generation=result.generation, epoch=epoch, acks=acks,
-                            witness=witness, start=result.start_ms, end=result.end_ms, prints=prints)
-                        or not self._recent_native_tail_current(
-                            current, witness=witness, symbol=result.symbol, now=now)):
+                        or direction not in directions):
+                    reject("RECEIPT_IDENTITY_OR_DIRECTION", now_ms=now)
+                    continue
+                if not result.available_at_ms <= now <= result.end_ms + RECENT_BOX_MAX_AGE_MS:
+                    reject("RECEIPT_CLOCK", now_ms=now, available_at_ms=result.available_at_ms,
+                           end_ms=result.end_ms)
+                    continue
+                if not self._recent_source_matches(
+                        current, generation=result.generation, epoch=epoch, acks=acks,
+                        witness=witness, start=result.start_ms, end=result.end_ms, prints=prints,
+                        on_failure=on_failure):
+                    continue
+                if not self._recent_native_tail_current(
+                        current, witness=witness, symbol=result.symbol, now=now,
+                        on_failure=on_failure):
                     continue
                 # A known later print back inside/opposite invalidates the
                 # crossing. Do not ignore a late source fact or invent a new one.
@@ -1910,14 +1946,19 @@ class PatternFlowObserver:
                         break
                 if not returned:
                     valid.append(result)
+                else:
+                    reject("LATER_PRINT_RETURN_OR_INVALID", now_ms=now,
+                           print_ms=p.timestamp_ms, received_ms=p.received_at_ms,
+                           end_ms=result.end_ms)
             return tuple(valid)
         except Exception:
+            reject("RECEIPT_CHECK_EXCEPTION")
             return ()
 
-    def _get_boundary_recent(self, record) -> tuple:
+    def _get_boundary_recent(self, record, *, on_failure=None) -> tuple:
         with self._lock:
             cached = self._boundary_recent
-        return self._boundary_receipts_current(record, cached)
+        return self._boundary_receipts_current(record, cached, on_failure=on_failure)
 
     def get_wedge_recent(self, record) -> tuple:
         """Live Wedge receipt; no REST, DB writes or order authority."""
@@ -2483,8 +2524,13 @@ class PatternFlowObserver:
             return False
 
     @staticmethod
-    def _recent_native_tail_current(current, *, witness, symbol, now) -> bool:
+    def _recent_native_tail_current(current, *, witness, symbol, now, on_failure=None) -> bool:
         """Shared native L200 tail check for the original pinned wave."""
+        def reject(reason, **facts):
+            if on_failure is not None:
+                on_failure({"reason": reason, "now_ms": now, **facts})
+            return False
+
         try:
             frames = current["book_frames"]
             first = next(i for i, row in enumerate(frames) if row is witness)
@@ -2494,20 +2540,26 @@ class PatternFlowObserver:
                 if (ids is None or frame.get("topic") != f"orderbook.200.{symbol}"
                         or frame["data"].get("s") != symbol
                         or type(received) is not int):
-                    return False
+                    return reject("L200_FRAME_IDENTITY")
                 u, seq, cts, stamp = ids
                 if not 0 <= cts <= stamp <= received <= now:
-                    return False
+                    return reject("L200_FRAME_CLOCK", cts_ms=cts, stamp_ms=stamp, received_ms=received)
                 if prior is not None and (
                     frame.get("type") != "delta" or u != prior[0] + 1
                     or seq <= prior[1] or cts < prior[2] or stamp < prior[3]
                     or received < prior[4]
                 ):
-                    return False
+                    return reject("L200_SEQUENCE_OR_ORDER", prior_u=prior[0], u=u,
+                                  prior_seq=prior[1], seq=seq, received_ms=received,
+                                  prior_received_ms=prior[4])
                 prior = u, seq, cts, stamp, received
-            return prior is not None and 0 <= now - prior[4] <= 2000
+            if prior is None:
+                return reject("L200_TAIL_EMPTY")
+            if not 0 <= now - prior[4] <= 2000:
+                return reject("L200_TAIL_CLOCK", received_ms=prior[4], age_ms=now-prior[4])
+            return True
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError, StopIteration):
-            return False
+            return reject("L200_TAIL_UNPROVEN")
 
     def pin_box_recent_for_entry(self, record) -> bool:
         """Off-owner preparation: retain the exact observation through coverage arm.

@@ -3055,6 +3055,10 @@ class ObserverTests(unittest.TestCase):
                                 "seq": last["data"]["seq"] + 2}}
                 snapshots[0] = {**detached, "book_frames":
                     detached["book_frames"] + ((received, gap),)}
+                failures = []
+                self.assertEqual(observer._get_boundary_recent(record, on_failure=failures.append), ())
+                self.assertEqual([item["reason"] for item in failures], ["L200_SEQUENCE_OR_ORDER"])
+                self.assertEqual(failures[0]["u"], failures[0]["prior_u"] + 2)
                 self.assertIsNone(observer.get_pinned_triangle_recent(record))
                 snapshots[0] = detached
                 if ascending or descending:
@@ -3071,6 +3075,10 @@ class ObserverTests(unittest.TestCase):
                                    price=Decimal("102" if descending else "100"))
                     snapshots[0] = {**detached, "tape": {**detached["tape"],
                         "prints": detached["tape"]["prints"] + (late,)}}
+                    failures = []
+                    self.assertEqual(observer._get_boundary_recent(record, on_failure=failures.append), ())
+                    self.assertEqual([item["reason"] for item in failures], ["LATER_PRINT_RETURN_OR_INVALID"])
+                    self.assertEqual(failures[0]["print_ms"], late.timestamp_ms)
                     self.assertEqual(observer.get_triangle_recent(record), ())
                     self.assertIsNone(observer.get_pinned_triangle_recent(record))
                     observer.release_triangle_entry_pin()
