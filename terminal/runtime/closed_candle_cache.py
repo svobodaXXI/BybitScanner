@@ -21,6 +21,7 @@ import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
@@ -33,6 +34,8 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_MAX_AGE_S = 90.0
 MISS_WARNING_INTERVAL_S = 60.0
 WARM_MAX_WORKERS = 8
+HS_CLOSED_FRONTIER_MS = 300_000
+HS_PREPARED_LIMIT = 128
 
 Candle = Mapping[str, object]
 
@@ -173,10 +176,49 @@ class PreparedCatchupEvidence:
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str], tuple[float, tuple]] = {}
+        # Separate from consumable admission catch-up: the existing H&S
+        # monitor fetch supplies the same closed frontier to native dispatch.
+        self._hs_prepared = OrderedDict()
 
     @property
     def fetch(self) -> Callable[[str, Mapping[str, object]], tuple]:
         return self._fetch
+
+    def fetch_head_shoulders(self, symbol: str, signal_snapshot: Mapping[str, object]) -> tuple:
+        """Existing background M5 fetch; retain only exact current-frontier evidence."""
+        key = _snapshot_key(symbol, signal_snapshot)
+        started_ms = int(time.time() * 1000)
+        started = self._clock()
+        with self._lock:
+            # A failed or in-flight refresh must not silently renew old proof.
+            self._hs_prepared.pop(key, None)
+        candles = tuple(self._fetch(symbol, signal_snapshot))
+        finished_ms = int(time.time() * 1000)
+        finished = self._clock()
+        if (started_ms <= finished_ms
+                and started_ms // HS_CLOSED_FRONTIER_MS == finished_ms // HS_CLOSED_FRONTIER_MS
+                and 0 <= finished - started <= self._max_age_s):
+            with self._lock:
+                self._hs_prepared[key] = (started, started_ms // HS_CLOSED_FRONTIER_MS,
+                                          tuple(dict(c) for c in candles))
+                self._hs_prepared.move_to_end(key)
+                while len(self._hs_prepared) > HS_PREPARED_LIMIT:
+                    self._hs_prepared.popitem(last=False)
+        return candles
+
+    def peek_head_shoulders(self, symbol: str, signal_snapshot: Mapping[str, object]) -> tuple | None:
+        """Read exact prepared M5 evidence only; never fetch on native dispatch."""
+        key = _snapshot_key(symbol, signal_snapshot)
+        with self._lock:
+            entry = self._hs_prepared.get(key)
+            if entry is None:
+                return None
+            started, frontier, candles = entry
+            if (not 0 <= self._clock() - started <= self._max_age_s
+                    or int(time.time() * 1000) // HS_CLOSED_FRONTIER_MS != frontier):
+                self._hs_prepared.pop(key, None)
+                return None
+            return tuple(dict(c) for c in candles)
 
     def prepare(self, targets: Iterable[tuple[str, Mapping[str, object]]]) -> None:
         """Fetch on the calling (non-owner) thread. Errors leave no evidence."""
