@@ -5268,6 +5268,190 @@ def test_interrupted_stop_request_rejects_wrong_invocation_and_epoch(interrupted
             )
 
 
+def test_generic_unsealed_shutdown_binds_exact_returned_refusal(
+    monkeypatch, interrupted_stop_case,
+):
+    from tools import paper_maintenance as maintenance
+
+    root, stage, journal, old, prior, target, request, marker, epoch = interrupted_stop_case
+    clean = ("ROBOT_STOPPED", "ROBOT_STOPPED", None, epoch[3], epoch[4])
+    original_run = maintenance.subprocess.run
+    detail = ["PAPER backend refused shutdown: runtime_shutdown_unavailable"]
+
+    def journal_read(argv, **kwargs):
+        response = original_run(argv, **kwargs)
+        row = json.loads(response.stdout)
+        row["MESSAGE"] = ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
+                          + detail[0] + "; no retry, no deployment")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(row) + "\n", "")
+
+    monkeypatch.setattr(maintenance.subprocess, "run", journal_read)
+    assert maintenance._failed_interrupted_stop_request(
+        journal, old, prior, clean, uid=os.geteuid(), final_shutdown=True,
+    ) == request
+    for wrong in (epoch, (*clean[:4], clean[4] - 10000)):
+        with pytest.raises(ValueError, match="failed_owner_request_unproven"):
+            maintenance._failed_interrupted_stop_request(
+                journal, old, prior, wrong, uid=os.geteuid(), final_shutdown=True,
+            )
+    detail[0] = "PAPER backend shutdown outcome is unknown; not retried"
+    with pytest.raises(ValueError, match="failed_owner_request_unproven"):
+        maintenance._failed_interrupted_stop_request(
+            journal, old, prior, clean, uid=os.geteuid(), final_shutdown=True,
+        )
+
+
+@pytest.mark.parametrize("defect", (None, "server", "epoch", "request", "continuity", "instance", "ledger", "epoch_drift", "pid_drift"))
+def test_generic_unsealed_shutdown_proves_source_and_exact_live_owner(
+    monkeypatch, interrupted_stop_case, defect,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import flat_paper_recovery_transition as transition
+    from tools import paper_interrupted_stop_recovery as recovery
+
+    root, stage, journal, old, prior, target, request, marker, old_epoch = interrupted_stop_case
+    epoch = ("ROBOT_STOPPED", "ROBOT_STOPPED", None, old_epoch[3], old_epoch[4])
+    manifest = root / "manifest.json"
+    blob = ("f" * 40 if defect == "server"
+            else next(iter(maintenance._UNSEALED_SHUTDOWN_SERVER_BLOBS)))
+    manifest.write_text(json.dumps({"build_sha": old, "blobs": {
+        "terminal/runtime/paper_http_server.py": blob,
+        "tools/vps_release_identity.py": "d" * 40,
+    }}))
+    manifest.chmod(0o600)
+    monkeypatch.setattr(recovery, "_trusted_journal", lambda *_a: None)
+    reads = []
+    pids = []
+    proofs = []
+
+    def read_epoch(_db):
+        reads.append(True)
+        if defect == "epoch":
+            return old_epoch
+        if defect == "epoch_drift" and len(reads) > 1:
+            return (*epoch[:3], epoch[3] + 1, epoch[4] + 1)
+        return epoch
+
+    def prove_request(directory, sha, target_sha, observed, **kwargs):
+        assert (directory, sha, target_sha, observed) == (journal, old, prior, epoch)
+        assert kwargs["final_shutdown"] is True
+        if defect == "request":
+            raise ValueError("unproven request")
+        return request
+
+    def pid():
+        pids.append(True)
+        return 124 if defect == "pid_drift" and len(pids) > 1 else 123
+
+    monkeypatch.setattr(maintenance, "_read_required_recovery_epoch", read_epoch)
+    monkeypatch.setattr(maintenance, "_failed_interrupted_stop_request", prove_request)
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop",
+                        lambda actual: actual == marker and defect != "continuity")
+    monkeypatch.setattr(transition, "_service_pid", pid)
+    monkeypatch.setattr(transition, "_process_start_token", lambda _pid: "456")
+
+    class Owner:
+        _backend = "http://127.0.0.1:8765"
+
+        def _get(self, url, timeout):
+            assert url == self._backend + "/api/health"
+            return 200, {"process_instance_id": "" if defect == "instance" else "exact-instance"}
+
+        def require_known_unsealed_shutdown_ready(self, sha, instance):
+            assert (sha, instance) == (old, "exact-instance")
+            proofs.append(True)
+            if defect == "ledger":
+                raise ValueError("ledger ownership unproven")
+
+    def prove():
+        return maintenance._prove_unsealed_shutdown_refusal(
+            journal, old, prior, root=root, manifest=manifest,
+            owner=Owner(), db=root / "paper.sqlite3", uid=os.geteuid(),
+        )
+
+    if defect is None:
+        assert prove() == (request, epoch, "exact-instance", 123, "456")
+        assert proofs == [True]
+    else:
+        with pytest.raises(ValueError):
+            prove()
+
+
+@pytest.mark.parametrize("outcome", ("success", "refusal_unproven", "owner_changed", "shutdown_unknown"))
+def test_generic_unsealed_shutdown_reuses_existing_one_shot_fence(
+    monkeypatch, unsealed_paused_case, outcome,
+):
+    from tools import paper_maintenance as maintenance
+    from tools.stop_robot_runtime import ShutdownResult
+
+    root, stage, journal, old, prior, target, marker = unsealed_paused_case
+    calls = []
+
+    def prove(directory, actual_old, actual_prior, **kwargs):
+        assert (directory, actual_old, actual_prior) == (journal, old, prior)
+        calls.append("refusal-proof")
+        if outcome == "refusal_unproven":
+            raise ValueError("unproven refusal")
+        instance = ("changed-instance" if outcome == "owner_changed"
+                    and calls.count("refusal-proof") > 1 else "original-instance")
+        return ("d" * 32, ("ROBOT_STOPPED", "ROBOT_STOPPED", None, 1, 2),
+                instance, 123, "456")
+
+    class Owner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def _robot_state(self):
+            return ("ROBOT_STOPPED", "ROBOT_STOPPED")
+
+        def continue_known_unsealed_shutdown(self, sha, instance):
+            assert (sha, instance) == (old, "original-instance")
+            assert maintenance._unsealed_paused_receipt(
+                journal, old, prior, target, "invoked", os.geteuid())
+            calls.append("final-phases")
+            if outcome == "shutdown_unknown":
+                raise TimeoutError("unknown final POST")
+            return ShutdownResult("all", True, "stopped", runtime_stopped=True)
+
+    monkeypatch.setattr(maintenance, "_prove_unsealed_shutdown_refusal", prove)
+    monkeypatch.setattr(maintenance, "RuntimeShutdown", Owner)
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop",
+                        lambda original: original == marker)
+
+    def install(_sha, **kwargs):
+        assert kwargs["stopped_proof"].ok is True
+        assert maintenance._unsealed_paused_receipt(
+            journal, old, prior, target, "completed", os.geteuid())
+        calls.append("install")
+        return "INSTALLED_STOPPED: exact"
+
+    options = dict(
+        stage=stage, root=root, transactions=journal, trusted_uid=os.geteuid(),
+        preflight=lambda *_a, **_kw: calls.append("preflight"),
+        installer=install, resume=lambda *_a, **_kw: "READY: EDITOR_ONLY",
+        require_paper_preset=True, auto_prepare_paused=True,
+    )
+    first = maintenance.deploy_staged_editor_only(target, **options)
+    if outcome == "success":
+        assert first == "READY: EDITOR_ONLY"
+        assert calls == ["refusal-proof", "preflight", "refusal-proof", "final-phases", "install"]
+        assert maintenance.deploy_staged_editor_only(target, **options) == "READY: EDITOR_ONLY"
+        assert calls.count("final-phases") == 1
+    else:
+        assert first.startswith("BLOCKED:")
+        assert "install" not in calls
+        assert not maintenance._unsealed_paused_receipt(
+            journal, old, prior, target, "completed", os.geteuid())
+        if outcome != "refusal_unproven":
+            assert maintenance._unsealed_paused_receipt(
+                journal, old, prior, target, "invoked", os.geteuid())
+            previous = calls[:]
+            assert maintenance.deploy_staged_editor_only(target, **options).startswith("BLOCKED:")
+            assert calls == previous
+        else:
+            assert calls == ["refusal-proof"]
+
+
 def test_interrupted_stop_successor_retires_original_intent_only_after_install(
     monkeypatch, interrupted_stop_case,
 ):

@@ -780,13 +780,36 @@ def _interrupted_stop_failure_invocation(
     epoch: tuple, *, uid: int,
 ) -> bool:
     """Bind the canonical returned timeout to one failed owner invocation."""
-    from tools import vps_owner_control as owner_control
     from terminal.application.robot_control import (
         _INTERRUPTED_STOP_SYNC_REASON, _INTERRUPTED_STOP_TIMEOUT_DETAIL,
     )
     if epoch[:3] != ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED",
                      _INTERRUPTED_STOP_SYNC_REASON):
         return False
+    return _returned_stop_failure_invocation(
+        request, action, target, origin, marker, epoch,
+        _INTERRUPTED_STOP_TIMEOUT_DETAIL, uid=uid,
+    )
+
+
+def _unsealed_shutdown_failure_invocation(
+    request: str, action: str, target: str, origin: str, marker: Path,
+    epoch: tuple, *, uid: int,
+) -> bool:
+    if epoch[:3] != ("ROBOT_STOPPED", "ROBOT_STOPPED", None):
+        return False
+    return _returned_stop_failure_invocation(
+        request, action, target, origin, marker, epoch,
+        "PAPER backend refused shutdown: runtime_shutdown_unavailable", uid=uid,
+    )
+
+
+def _returned_stop_failure_invocation(
+    request: str, action: str, target: str, origin: str, marker: Path,
+    epoch: tuple, detail: str, *, uid: int,
+) -> bool:
+    """Bind the exact returned refusal and durable epoch to one failed owner."""
+    from tools import vps_owner_control as owner_control
     fields = owner_control._read_owner_fields(request)
     unit = owner_control.unit_name(request)
     expected = {
@@ -819,7 +842,7 @@ def _interrupted_stop_failure_invocation(
         invoked_ms = marker.stat().st_mtime_ns // 1000000
         return (
             row["MESSAGE"] == ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
-                               + _INTERRUPTED_STOP_TIMEOUT_DETAIL + "; no retry, no deployment")
+                               + detail + "; no retry, no deployment")
             and row.get("_UID") == str(uid)
             and row.get("_SYSTEMD_UNIT") == unit
             and row.get("_SYSTEMD_INVOCATION_ID") == invocation
@@ -832,6 +855,7 @@ def _interrupted_stop_failure_invocation(
 
 def _failed_interrupted_stop_request(
     journal: Path, old_sha: str, target: str, epoch: tuple, *, uid: int,
+    final_shutdown: bool = False,
 ) -> str:
     """Prove the failed ordinary or staged owner request for this exact epoch."""
     from tools import vps_owner_control as owner_control
@@ -840,7 +864,9 @@ def _failed_interrupted_stop_request(
     marker = journal / (".stop-invoked-" + target)
     if (_trusted_file(marker, uid) != b"STOP_INVOKED; not install authorization\\n"
             or (journal / (".stop-confirmed-" + target)).exists()
-            or (journal / target).exists()):
+            or (journal / (".stop-confirmed-" + target)).is_symlink()
+            or (journal / target).exists() or (journal / target).is_symlink()
+            or marker.stat().st_mode & 0o077):
         raise ValueError("interrupted_stop_original_intent_unproven")
     matches = []
     for path in journal.glob(".owner-request-*"):
@@ -876,9 +902,9 @@ def _failed_interrupted_stop_request(
         # The ordinary request did not record its predecessor SHA. Never
         # synthesize that field: exact installed/running predecessor and
         # pre-STOP process continuity are independently re-proved by the caller.
-        if _interrupted_stop_failure_invocation(
-            request, record["action"], target, record["origin"], marker, epoch, uid=uid,
-        ):
+        proof = (_unsealed_shutdown_failure_invocation if final_shutdown
+                 else _interrupted_stop_failure_invocation)
+        if proof(request, record["action"], target, record["origin"], marker, epoch, uid=uid):
             matches.append(request)
     if len(matches) != 1:
         raise ValueError("interrupted_stop_failed_owner_request_unproven")
@@ -1277,6 +1303,60 @@ def _require_unsealed_stopped_refusal(directory: Path, old: str, prior: str, uid
     require(_service_pid() == 2550987 and _process_start_token(2550987) == "419965112"
             and _has_exact_local_listener(2550987)
             and _legacy_paused_backend_predates_stop(marker), "original_owner_changed")
+
+
+# Audited server sources contain the cancellation/commit gate: a returned
+# runtime_shutdown_unavailable cannot race into a later irreversible seal.
+# Scope by verified source, not a particular request, PID or release SHA.
+# Unknown server implementations remain blocked until their contract is reviewed.
+_UNSEALED_SHUTDOWN_SERVER_BLOBS = frozenset({
+    "5977b9e64471c2aad5834cbf18ffc3035648a9d2",  # installed #1789/#1790
+    "1d7aa8f1a5392add030c6b8e641748a67ac55bf2",  # #1791 selector reuse
+})
+
+
+def _prove_unsealed_shutdown_refusal(
+    directory: Path, old: str, prior: str, *, root: Path, manifest: Path,
+    owner: RuntimeShutdown, db: Path, uid: int,
+) -> tuple:
+    """Prove a clean STOP and an explicitly unsealed final-phase refusal."""
+    from tools.flat_paper_recovery_transition import _service_pid, _process_start_token
+    from tools.paper_interrupted_stop_recovery import _trusted_journal
+    from tools.stop_robot_runtime import PROBE_TIMEOUT_S
+    from tools.vps_gitless_release_activate import _manifest, _trusted_file
+    from tools.vps_release_identity import verify_release
+
+    _trusted_journal(directory, uid)
+    if old == prior or verify_release(root, manifest) != old:
+        raise ValueError("unsealed_shutdown_old_release_unproven")
+    installed = _manifest(_trusted_file(manifest, uid))
+    if (installed["build_sha"] != old or
+            installed["blobs"].get("terminal/runtime/paper_http_server.py")
+            not in _UNSEALED_SHUTDOWN_SERVER_BLOBS):
+        raise ValueError("unsealed_shutdown_server_contract_unproven")
+    epoch = _read_required_recovery_epoch(db)
+    if epoch is None or epoch[:3] != ("ROBOT_STOPPED", "ROBOT_STOPPED", None):
+        raise ValueError("unsealed_shutdown_clean_epoch_unproven")
+    request = _failed_interrupted_stop_request(
+        directory, old, prior, epoch, uid=uid, final_shutdown=True,
+    )
+    marker = directory / (".stop-invoked-" + prior)
+    if not _legacy_paused_backend_predates_stop(marker):
+        raise ValueError("unsealed_shutdown_original_owner_unproven")
+    pid = _service_pid()
+    token = _process_start_token(pid)
+    status, health = owner._get(owner._backend + "/api/health", PROBE_TIMEOUT_S)
+    instance = health.get("process_instance_id") if isinstance(health, dict) else None
+    if status != 200 or not isinstance(instance, str) or not instance:
+        raise ValueError("unsealed_shutdown_instance_unproven")
+    # Existing read-only complete ownership/protection/ledger proof. The final
+    # canonical endpoint still repeats the atomic seal proof under its guards.
+    owner.require_known_unsealed_shutdown_ready(old, instance)
+    if (_read_required_recovery_epoch(db) != epoch
+            or _service_pid() != pid or _process_start_token(pid) != token
+            or not _legacy_paused_backend_predates_stop(marker)):
+        raise ValueError("unsealed_shutdown_identity_changed")
+    return request, epoch, instance, pid, token
 
 
 def _unsealed_paused_successor_proven(
@@ -2083,12 +2163,21 @@ def deploy_staged_editor_only(
                         env = _environment(env_file)
                         owner = RuntimeShutdown(root=root, env=env)
                         stopped_refusal = prior == _UNSEALED_STOPPED_PRIOR
+                        returned_refusal = None
                         try:
-                            prepare_ready = (not stopped_refusal and auto_prepare_paused and require_paper_preset
-                                             and owner._robot_state() == ("ROBOT_RUNNING", "READY"))
+                            state = (owner._robot_state() if not stopped_refusal
+                                     and auto_prepare_paused and require_paper_preset else None)
+                            prepare_ready = state == ("ROBOT_RUNNING", "READY")
                             if stopped_refusal:
                                 _require_unsealed_stopped_refusal(journal_root, current, prior, trusted_uid)
                                 owner.require_known_unsealed_shutdown_ready(current, _UNSEALED_STOPPED_INSTANCE)
+                            elif state == ("ROBOT_STOPPED", "ROBOT_STOPPED"):
+                                from tools.stop_robot_runtime import _database_path
+                                db = _database_path(root, env)
+                                returned_refusal = _prove_unsealed_shutdown_refusal(
+                                    journal_root, current, prior, root=root, manifest=manifest_path,
+                                    owner=owner, db=db, uid=trusted_uid,
+                                )
                             elif not prepare_ready:
                                 owner.require_known_natural_drain_ready(current)
                             if not _legacy_paused_backend_predates_stop(pending[0]):
@@ -2167,6 +2256,15 @@ def deploy_staged_editor_only(
                                 _require_unsealed_stopped_refusal(journal_root, current, prior, trusted_uid)
                                 result = owner.continue_known_unsealed_shutdown(
                                     current, _UNSEALED_STOPPED_INSTANCE,
+                                )
+                            elif returned_refusal is not None:
+                                if _prove_unsealed_shutdown_refusal(
+                                    journal_root, current, prior, root=root, manifest=manifest_path,
+                                    owner=owner, db=db, uid=trusted_uid,
+                                ) != returned_refusal:
+                                    raise ValueError("unsealed_shutdown_identity_changed")
+                                result = owner.continue_known_unsealed_shutdown(
+                                    current, returned_refusal[2],
                                 )
                             else:
                                 result = owner.continue_known_natural_drain(current)
