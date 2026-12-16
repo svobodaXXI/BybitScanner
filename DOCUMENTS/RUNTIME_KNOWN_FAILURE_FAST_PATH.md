@@ -388,6 +388,8 @@ Fast path if this symptom reappears:
 
 **Decisive read-only preflight:** use installed `tools.paper_maintenance._interrupted_stop_epoch`, `_failed_interrupted_stop_request`, `_legacy_paused_backend_predates_stop`, and `RuntimeShutdown.require_interrupted_stop_resume_ready`. Import `TRANSACTIONS` from `tools.vps_gitless_release_activate`, not from `paper_maintenance`. On 15 Dec these proved FLAT epoch, original failed request and Backend continuity for the interrupted #1779 release ([incident](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7729082228); owner preflight exit 0). The failed target cannot be resubmitted: the installed coordinator requires a distinct successor SHA. Use a separately approved exact stable successor through the same owner update-and-start entrypoint, preserving all one-shot and ownership checks. Unknown or changed evidence blocks. Actual continuation, installation, START and trading acceptance remain unproven until observed.
 
+**Repeat incident (16 Dec):** [#1786 delivery preflight](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7755681271) confirmed the same recovery route. The full FLAT proof includes `PRAGMA quick_check` and ledger checks; a 30-second outer diagnostic deadline ended before the proof returned on the current database. A bounded 240-second read-only preflight completed with exit 0. Do not equate zero open trades/positions with full FLAT proof, and do not increase the canonical mutation timeout or replay STOP. Use a distinct approved stable successor containing #1786; do not introduce unrelated code into the recovery release.
+
 ## Maintenance rule
 
 Whenever a new runtime failure is resolved and is reasonably repeatable:
