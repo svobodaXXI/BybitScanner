@@ -878,3 +878,39 @@ def test_diagnostic_failed_release_exports_only_exact_invocation_blocker():
     before = len(calls)
     assert "blocker_code" not in read(line, invocation_id="0" * 32)
     assert len(calls) == before + 1
+
+
+def test_standalone_stop_continuation_is_pinned_detached_owner_request(monkeypatch, tmp_path, capsys):
+    import json
+    import pytest
+    from pathlib import Path
+    isolated_owner_request_journal(tmp_path, monkeypatch)
+    stage = Path("/var/lib/bybitscanner-stage-git-" + SHA)
+    monkeypatch.setattr(control, "_verified_take_closed_stage", lambda sha: stage)
+    action, old = "stop-after-unsealed-refusal", "c" * 40
+    calls = []
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return completed(cmd, out="LoadState=not-found\n" if cmd[0] == "systemctl" else "")
+    with pytest.raises(ValueError, match="pinned_stage_and_predecessor"):
+        control.submit(action, SHA, R, "win-pc", run=run, uid=0)
+    with pytest.raises(ValueError, match="pinned_stage_and_predecessor"):
+        control.submit(action, SHA, R, "win-pc", run=run, uid=0,
+                       expected_installed_sha=old)
+    assert not calls
+    assert control.submit(action, SHA, R, "win-pc", run=run, uid=0,
+                          expected_installed_sha=old, staged_coordinator=True) == 0
+    assert len(calls) == 2
+    assert "--working-directory=" + str(stage) in calls[1]
+    assert calls[1][-7:] == ["-m", "tools.paper_maintenance", SHA,
+                             "--action", action, "--expected-installed-sha", old]
+    recorded = control._owner_request_path(R).read_bytes()
+    record = json.loads(recorded)
+    assert record["action"] == action and record["expected_installed_sha"] == old
+    assert record["staged_coordinator"] is True
+    assert control.submit(action, SHA, R, "win-pc", run=run, uid=0,
+                          expected_installed_sha=old, staged_coordinator=True) == 2
+    assert sum(cmd[0] == "systemd-run" for cmd in calls) == 1
+    assert control._owner_request_path(R).read_bytes() == recorded
+    control._print_unknown_request_intent(R)
+    assert "REQUEST_INTENT=RECORDED" in capsys.readouterr().out

@@ -7406,7 +7406,9 @@ def test_standalone_unsealed_refusal_binds_original_owner_request(
             )
 
 
-@pytest.mark.parametrize("outcome", ("success", "unproven", "drift", "lost", "other_intent"))
+@pytest.mark.parametrize("outcome", (
+    "success", "unproven", "drift", "lost", "other_intent", "conflicting_ready",
+))
 def test_standalone_unsealed_stop_only_continues_final_phases(
     monkeypatch, unsealed_paused_case, outcome,
 ):
@@ -7423,6 +7425,10 @@ def test_standalone_unsealed_stop_only_continues_final_phases(
         extra.write_bytes(b"STOP_INVOKED; not install authorization\\n")
         extra.chmod(0o600)
         monkeypatch.setattr(maintenance, "_proven_prior_exceptional_completion", lambda *_a, **_kw: False)
+    if outcome == "conflicting_ready":
+        ready = journal / (".owner-stop-only-ready-" + prior)
+        ready.write_text(old + ":" + prior + "\n")
+        ready.chmod(0o600)
     monkeypatch.setattr(maintenance, "REPO", root)
     monkeypatch.setattr(activate, "TRANSACTIONS", journal)
     monkeypatch.setattr(stop_runtime, "_database_path", lambda *_a: root / "paper.sqlite3")
@@ -7475,3 +7481,37 @@ def test_standalone_unsealed_stop_only_continues_final_phases(
     count = calls.count("final-phases")
     assert run().startswith("BLOCKED:")
     assert calls.count("final-phases") == count
+
+
+@pytest.mark.parametrize("verified_stage, installed_matches", (
+    (True, True), (False, True), (True, False),
+))
+def test_standalone_stop_owner_action_requires_stage_and_exact_predecessor(
+    monkeypatch, tmp_path, verified_stage, installed_matches,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_release_identity as identity
+
+    old, stage_sha = "b" * 40, "a" * 40
+    monkeypatch.setattr(maintenance, "REPO", tmp_path)
+    monkeypatch.setattr(identity, "verify_release",
+                        lambda *_a, **_kw: old if installed_matches else "c" * 40)
+    monkeypatch.setattr(maintenance, "_verified_staged_module_bootstrap",
+                        lambda *_a, **_kw: verified_stage)
+    calls = []
+    def continue_stop(sha, **kwargs):
+        assert sha == old
+        calls.append("final-only")
+        return "READY: final phases"
+    def forbidden(*_a, **_kw):
+        pytest.fail("unapproved STOP, update or start")
+    monkeypatch.setattr(maintenance, "_continue_standalone_unsealed_stop", continue_stop)
+    monkeypatch.setattr(maintenance, "_stop_exact_installed_paper_once", forbidden)
+    monkeypatch.setattr(maintenance, "deploy_staged_editor_only", forbidden)
+    monkeypatch.setattr(maintenance, "start_installed_paper_from_editor", forbidden)
+    monkeypatch.setattr(maintenance, "run_maintenance", forbidden)
+    rc = maintenance.main([stage_sha, "--action", "stop-after-unsealed-refusal",
+                           "--expected-installed-sha", old])
+    allowed = verified_stage and installed_matches
+    assert rc == (0 if allowed else 2)
+    assert calls == (["final-only"] if allowed else [])

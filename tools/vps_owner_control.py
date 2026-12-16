@@ -329,6 +329,8 @@ def _print_unknown_request_intent(request: str) -> None:
                 or not isinstance(action, str) or action not in ACTIONS
                 or not isinstance(target, str) or SHA.fullmatch(target) is None
                 or not isinstance(origin, str) or ORIGIN.fullmatch(origin) is None
+                or (action == "stop-after-unsealed-refusal" and (
+                    old is None or record.get("staged_coordinator") is not True))
                 or (old is not None and (
                     action not in ("update", "update-and-start", "stop-after-unsealed-refusal")
                     or not isinstance(old, str) or SHA.fullmatch(old) is None
@@ -647,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--request-id", default=None)
     s.add_argument("--origin", default="vps-console")
     s.add_argument("--staged-coordinator-from", metavar="SHA",
-                   help="execute the same UPDATE from the verified exact target stage, "
+                   help="execute an authorized operation from the verified exact target stage, "
                         "with the installed predecessor pinned under the lifecycle lock")
     q = sub.add_parser("status")
     q.add_argument("request_id")

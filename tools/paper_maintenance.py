@@ -1415,8 +1415,10 @@ def _unsealed_paused_successor_proven(
 
 def _unsealed_standalone_stop_completed(journal: Path, prior: str, *, uid: int) -> bool:
     """A separate final-phase completion, never a forged original STOP receipt."""
+    from tools.paper_interrupted_stop_recovery import RecoveryBlocked, _trusted_journal
     from tools.vps_gitless_release_activate import ActivationBlocked, _trusted_file
     try:
+        _trusted_journal(journal, uid)
         if re.fullmatch(r"[0-9a-f]{40}", prior) is None:
             return False
         raw = _trusted_file(_unsealed_paused_receipt_path(journal, prior, "invoked"), uid)
@@ -1442,7 +1444,7 @@ def _unsealed_standalone_stop_completed(journal: Path, prior: str, *, uid: int) 
             == b"STOP_INVOKED; not install authorization\\n"
             and _unsealed_paused_receipt(journal, old, prior, old, "completed", uid)
         )
-    except (ActivationBlocked, OSError, ValueError, UnicodeError, TypeError):
+    except (ActivationBlocked, RecoveryBlocked, OSError, ValueError, UnicodeError, TypeError):
         return False
 
 
@@ -4716,6 +4718,11 @@ def _continue_standalone_unsealed_stop(
                         journal, previous, root=REPO, uid=trusted_uid)):
                 continue
             raise ValueError("standalone_stop_other_unresolved_intent")
+        # A conflicting ready receipt must block before any new final POST,
+        # even when the original canonical STOP receipt is missing.
+        ready = journal / (".owner-stop-only-ready-" + prior)
+        if ready.exists() or ready.is_symlink():
+            raise ValueError("standalone_stop_conflicting_ready_receipt")
         # No new STOP or release transaction is authorized. Equal old/target
         # distinguishes this final-phase receipt from an update handoff.
         for phase in ("invoked", "completed"):
@@ -4784,7 +4791,7 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
     parser.add_argument("--expected-old-backend", metavar="SHA",
                         help="exact installed Backend observed at the failed STOP")
     parser.add_argument("--expected-installed-sha", metavar="SHA",
-                        help="exact independently authorized predecessor for detached owner update")
+                        help="exact independently authorized installed release for staged owner operation")
     args = parser.parse_args(argv)
     if args.action == "stop-after-unsealed-refusal" and args.expected_installed_sha is None:
         parser.error("standalone STOP continuation requires an exact installed predecessor")
@@ -4792,7 +4799,7 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
             args.action not in ("update", "update-and-start", "stop-after-unsealed-refusal")
             or re.fullmatch(r"[0-9a-f]{40}", args.expected_installed_sha) is None
             or args.expected_installed_sha == args.sha):
-        parser.error("expected-installed-sha requires a distinct exact owner UPDATE predecessor")
+        parser.error("expected-installed-sha requires a distinct exact owner operation predecessor")
     if args.action is not None:
         try:
             with _owner_action_lifecycle_guard():
