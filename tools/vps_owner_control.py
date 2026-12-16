@@ -22,7 +22,7 @@ PYTHON = REPO + "/venv/bin/python"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 ORIGIN = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
-ACTIONS = ("update", "start", "stop", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal")
+ACTIONS = ("update", "start", "stop", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal", "stop-after-unsealed-refusal")
 UNIT_PREFIX = "bybitscanner-owner-"
 
 
@@ -330,7 +330,7 @@ def _print_unknown_request_intent(request: str) -> None:
                 or not isinstance(target, str) or SHA.fullmatch(target) is None
                 or not isinstance(origin, str) or ORIGIN.fullmatch(origin) is None
                 or (old is not None and (
-                    action not in ("update", "update-and-start")
+                    action not in ("update", "update-and-start", "stop-after-unsealed-refusal")
                     or not isinstance(old, str) or SHA.fullmatch(old) is None
                     or old == target))
                 or raw != (json.dumps(record, sort_keys=True, separators=(",", ":"))
@@ -374,14 +374,18 @@ def submit(action: str, sha: str, request: str, origin: str,
         sha = verify_release(Path(REPO))
     if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
         raise ValueError("invalid_exact_sha")
+    if action == "stop-after-unsealed-refusal" and (
+            not staged_coordinator or expected_installed_sha is None):
+        raise ValueError("standalone_stop_requires_pinned_stage_and_predecessor")
     if expected_installed_sha is not None and (
-            action not in ("update", "update-and-start")
+            action not in ("update", "update-and-start", "stop-after-unsealed-refusal")
             or not isinstance(expected_installed_sha, str)
             or SHA.fullmatch(expected_installed_sha) is None
             or expected_installed_sha == sha):
         raise ValueError("invalid_approved_predecessor")
     if type(staged_coordinator) is not bool or (staged_coordinator and (
-            action not in ("update", "update-and-start") or expected_installed_sha is None)):
+            action not in ("update", "update-and-start", "stop-after-unsealed-refusal")
+            or expected_installed_sha is None)):
         raise ValueError("staged_coordinator_requires_exact_update_predecessor")
     if ORIGIN.fullmatch(origin) is None:
         raise ValueError("invalid_origin")
