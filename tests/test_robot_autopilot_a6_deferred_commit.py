@@ -722,14 +722,20 @@ class HandoverOwnerTests(Fixture):
         self.assertEqual(runtime.autopilot_shadow_deferred_metrics()["dropped"], 0)
 
     def test_handover_in_paper_auto_keeps_the_unchanged_admission_path(self):
+        from unittest.mock import patch
         self.set_mode("PAPER_AUTO")
+        self.arrive("x")
         runtime = self.runtime(self.observer())
         runtime._robot_command_dispatcher = lambda operation: operation(runtime)
         heavy, auto = self.patched()
-        with heavy, auto as admit:
+        with heavy, auto as admit, patch("robot_candidate_store.DEFAULT_STORE_DIR", self.db.candidates):
             runtime._observe_autopilot_with_prepared_evidence(shadow.SOURCE_SCANNER, "x")
             self.assertEqual(runtime.observe_autopilot_candidate(shadow.SOURCE_SCANNER, "y"), "AUTO")
         self.assertEqual([c.kwargs["candidate_ref"] for c in admit.call_args_list], ["x", "y"])
+        prepared = admit.call_args_list[0].kwargs["prepared_arrival"]
+        self.assertIsInstance(prepared, shadow.PreparedArrivalPortfolio)
+        self.assertIsNone(prepared.witness.connection)
+        self.assertNotIn("prepared_arrival", admit.call_args_list[1].kwargs)
         self.assertEqual(runtime.autopilot_shadow_deferred_metrics()["dropped"], 0)
 
     def test_paper_auto_overload_skips_optional_work_before_owner_queue(self):
@@ -749,16 +755,67 @@ class HandoverOwnerTests(Fixture):
         self.assertEqual(runtime.autopilot_shadow_deferred_metrics()["dropped"], 0)
 
     def test_paper_auto_healthy_prepares_before_owner_admission(self):
+        from unittest.mock import patch
+        from terminal.runtime import paper_runtime
         self.set_mode("PAPER_AUTO")
+        self.arrive("x")
         runtime = self.runtime(self.observer())
         calls = []
         runtime._prepare_autopilot_evidence = lambda *_: calls.append("candles")
         runtime._prepare_autopilot_daily_marks = lambda: calls.append("marks") or ({}, 5000)
         runtime._robot_command_dispatcher = lambda operation: calls.append("owner")
 
-        runtime._observe_autopilot_with_prepared_evidence(shadow.SOURCE_SCANNER, "x")
+        def prepare(*args, **kwargs):
+            calls.append("portfolio")
+            return shadow.prepare_arrival_portfolio(*args, **kwargs)
 
-        self.assertEqual(calls, ["candles", "marks", "owner"])
+        with patch("robot_candidate_store.DEFAULT_STORE_DIR", self.db.candidates), patch.object(
+                paper_runtime, "prepare_arrival_portfolio", side_effect=prepare):
+            runtime._observe_autopilot_with_prepared_evidence(shadow.SOURCE_SCANNER, "x")
+
+        self.assertEqual(calls, ["candles", "portfolio", "marks", "owner"])
+
+    def test_off_to_paper_auto_handover_reprepares_without_heavy_owner_fallback(self):
+        from unittest.mock import patch
+        self.set_mode("OFF")
+        self.arrive("x")
+        runtime = self.runtime(self.observer(health=lambda: True))
+        dispatches = []
+        def dispatcher(operation):
+            dispatches.append(operation)
+            if len(dispatches) == 1:
+                self.set_mode("PAPER_AUTO")
+            return operation(runtime)
+        runtime._robot_command_dispatcher = dispatcher
+        runtime._prepare_autopilot_daily_marks = lambda: ({}, 5000)
+        heavy, auto = self.patched()
+        with heavy, auto as admit, patch("robot_candidate_store.DEFAULT_STORE_DIR", self.db.candidates):
+            runtime._observe_autopilot_with_prepared_evidence(shadow.SOURCE_SCANNER, "x")
+        self.assertEqual(len(dispatches), 2)
+        admit.assert_called_once()
+        self.assertIsInstance(admit.call_args.kwargs["prepared_arrival"], shadow.PreparedArrivalPortfolio)
+
+    def test_arrival_stale_retry_is_bounded_and_timeout_never_retries(self):
+        from unittest.mock import Mock, patch
+        from terminal.runtime import paper_runtime
+        self.set_mode("PAPER_AUTO")
+        for error, expected in ((shadow.PreparedArrivalStale("changed"), 2),
+                                (TimeoutError("uncertain"), 1)):
+            with self.subTest(error=type(error).__name__):
+                runtime = self.runtime(self.observer())
+                runtime._prepare_autopilot_daily_marks = lambda: ({}, 5000)
+                prepared = [Mock() for _ in range(2)]
+                dispatch = Mock(side_effect=error)
+                runtime._robot_command_dispatcher = dispatch
+                with patch.object(paper_runtime, "prepare_arrival_portfolio",
+                                  side_effect=prepared) as prepare:
+                    runtime._observe_autopilot_with_prepared_evidence(shadow.SOURCE_SCANNER, "x")
+                self.assertEqual(prepare.call_count, expected)
+                self.assertEqual(dispatch.call_count, expected)
+                for item in prepared[:expected]:
+                    item.close.assert_called_once_with()
+                for item in prepared[expected:]:
+                    item.close.assert_not_called()
 
     def test_protection_health_payload_carries_the_counters_off_the_owner(self):
         from terminal.runtime.paper_http_server import (

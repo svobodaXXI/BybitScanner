@@ -121,6 +121,93 @@ class ShadowObserverTests(unittest.TestCase):
         self.addCleanup(lambda: db.store.close())
         return db
 
+    def test_prepared_arrival_matches_canonical_admission_without_owner_portfolio_read(self):
+        from terminal.application.robot_autopilot_shadow import (
+            admit_arrived_auto_candidate, prepare_arrival_portfolio,
+        )
+        baseline = self._db(autopilot="PAPER_AUTO")
+        other = self.root / "prepared"
+        other.mkdir()
+        db = _Db(other, autopilot="PAPER_AUTO")
+        self.addCleanup(db.store.close)
+        for fixture in (baseline, db):
+            _wedge(fixture.candidates)
+        def arrive(fixture, **kwargs):
+            return admit_arrived_auto_candidate(
+                fixture.store, ACCOUNT, source=SOURCE_SCANNER, candidate_ref="wedge-1",
+                protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+                candidate_store_dir=fixture.candidates, clock_ms=lambda: 5000, **kwargs)
+        expected = arrive(baseline)
+        prepared = prepare_arrival_portfolio(
+            db.store.path, ACCOUNT, source=SOURCE_SCANNER, candidate_ref="wedge-1",
+            candidate_store_dir=db.candidates, clock_ms=lambda: 5000)
+        self.assertIsNotNone(prepared)
+        self.addCleanup(prepared.close)
+        with _daily_gate_mock.patch(
+            "terminal.application.robot_autopilot_shadow._arrival_portfolio_facts",
+            side_effect=AssertionError("heavy owner fallback")):
+            actual = arrive(db, prepared_arrival=prepared)
+        self.assertEqual(actual.facts, expected.facts)
+        self.assertEqual(actual.result, expected.result)
+        self.assertEqual(actual.result.outcome, OUTCOME_ALLOW)
+        self.assertTrue(actual.candidate_created)
+        self.assertEqual(actual.decision.facts_json, expected.decision.facts_json)
+        self.assertEqual(db.footprint(), baseline.footprint())
+
+    def test_prepared_arrival_refuses_main_db_or_sidecar_change_before_any_write(self):
+        from terminal.application.robot_autopilot_shadow import (
+            PreparedArrivalStale, admit_arrived_auto_candidate, prepare_arrival_portfolio,
+        )
+        for kind in ("main", "sidecar"):
+            with self.subTest(kind=kind):
+                root = self.root / kind
+                root.mkdir()
+                db = _Db(root, autopilot="PAPER_AUTO")
+                self.addCleanup(db.store.close)
+                envelope = _wedge(db.candidates)
+                prepared = prepare_arrival_portfolio(
+                    db.store.path, ACCOUNT, source=SOURCE_SCANNER, candidate_ref="wedge-1",
+                    candidate_store_dir=db.candidates, clock_ms=lambda: 5000)
+                self.assertIsNotNone(prepared)
+                self.addCleanup(prepared.close)
+                if kind == "main":
+                    db.store.create_robot_candidate(
+                        candidate_id="other", trading_account_id=ACCOUNT,
+                        symbol=Symbol("AAAUSDT"), status="APPROVED",
+                        signal_snapshot={"pattern": "Falling Wedge"},
+                        approved_at_ms=2000, updated_at_ms=2000)
+                else:
+                    append_source_terminal_event(
+                        source_terminal_events_path(db.store.path), SourceTerminalEvent(
+                            trading_account_id="paper", candidate_ref="wedge-1",
+                            snapshot_sha256=candidate_snapshot_sha256(envelope["signal_snapshot"]),
+                            source="SCANNER", terminal_status="EXPIRED", rule="TEST",
+                            rule_version="1", evidence_json="{}", observed_at_ms=4000))
+                before = db.footprint()
+                def arrive(portfolio):
+                    return admit_arrived_auto_candidate(
+                        db.store, ACCOUNT, source=SOURCE_SCANNER, candidate_ref="wedge-1",
+                        protection_healthy=lambda: True, candidate_fresh=lambda *_: True,
+                        candidate_store_dir=db.candidates, clock_ms=lambda: 5000,
+                        prepared_arrival=portfolio)
+                with self.assertRaises(PreparedArrivalStale):
+                    arrive(prepared)
+                self.assertEqual(db.footprint(), before)
+                self.assertEqual(db.decisions(), ())
+                refreshed = prepare_arrival_portfolio(
+                    db.store.path, ACCOUNT, source=SOURCE_SCANNER, candidate_ref="wedge-1",
+                    candidate_store_dir=db.candidates, clock_ms=lambda: 5000)
+                self.assertIsNotNone(refreshed)
+                self.addCleanup(refreshed.close)
+                result = arrive(refreshed)
+                if kind == "sidecar":
+                    self.assertEqual((result.result.outcome, result.result.reason_code),
+                                     (OUTCOME_REJECT, REASON_CANDIDATE_STALE))
+                    self.assertFalse(result.candidate_created)
+                else:
+                    self.assertEqual(result.result.outcome, OUTCOME_ALLOW)
+                    self.assertTrue(result.candidate_created)
+
     def test_off_writes_nothing_and_changes_nothing(self):
         db = self._db(autopilot="OFF")
         _wedge(db.candidates)

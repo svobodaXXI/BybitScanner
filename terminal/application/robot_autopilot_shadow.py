@@ -63,7 +63,7 @@ from terminal.application.paper_daily_equity import (
     MarkPrice, msk_day_start_ms, paper_daily_equity_facts_in_transaction,
 )
 from terminal.application.robot_portfolio import (
-    PortfolioReadSnapshot, _source_terminal_identities, collect_portfolio_facts,
+    PortfolioReadSnapshot, PreparedPortfolioVersion, _source_terminal_identities, collect_portfolio_facts,
 )
 from terminal.domain.models import Category, PositionKey, PositionSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import (
@@ -442,7 +442,8 @@ def _proven_source_terminal(store: SQLiteStore, account: TradingAccountId, candi
 
 def _arrival_portfolio_facts(
     store: SQLiteStore, account: TradingAccountId,
-    decisions: tuple[RobotAutoDecisionRecord, ...],
+    decisions: tuple[RobotAutoDecisionRecord, ...], *,
+    _source_terminal_snapshot: tuple[frozenset, str] | None = None,
 ) -> tuple[dict, PortfolioReadSnapshot | None]:
     """One exact transaction-local portfolio/account snapshot for PAPER_AUTO.
 
@@ -474,8 +475,87 @@ def _arrival_portfolio_facts(
         store, account, auto_decisions=decisions, robot_candidates=candidates,
         _verified_robot_candidates=(() if legacy else approved),
         _read_snapshot_out=snapshots,
+        **({"_source_terminal_snapshot": _source_terminal_snapshot}
+           if _source_terminal_snapshot is not None else {}),
     )
     return portfolio, (snapshots[0] if snapshots else None)
+
+
+class PreparedArrivalStale(RuntimeError):
+    """No mutation occurred: the off-owner arrival read set is no longer exact."""
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedArrivalPortfolio:
+    witness: PreparedPortfolioVersion
+    candidate: _Candidate
+    decisions: tuple[RobotAutoDecisionRecord, ...]
+    portfolio: dict | None
+    snapshot: PortfolioReadSnapshot | None
+    terminal_snapshot: tuple[frozenset, str] | None
+
+    def close(self) -> None:
+        self.witness.close()
+
+    def require_current(self, store, account, candidate, decisions, changes):
+        # The owner already holds BEGIN IMMEDIATE. No write can interleave
+        # on the PAPER DB after this witness check. The independent append-only
+        # source-terminal sidecar is checked separately, not covered by data_version.
+        if (self.portfolio is None
+                or self.candidate != candidate
+                or self.decisions != decisions
+                or not self.witness.current(store, changes)
+                or self.terminal_snapshot != _source_terminal_identities(store, account)):
+            raise PreparedArrivalStale("arrival portfolio snapshot changed")
+        return self.portfolio, self.snapshot
+
+
+def prepare_arrival_portfolio(
+    database_path: Path, account: TradingAccountId, *, source: str, candidate_ref: str,
+    candidate_store_dir: Path | str | None = None, clock_ms: Callable[[], int] | None = None,
+) -> PreparedArrivalPortfolio | None:
+    """Prepare the canonical arrival portfolio off the owner, with no writes."""
+    connection = sqlite3.connect(
+        Path(database_path).resolve().as_uri() + "?mode=ro", uri=True,
+        timeout=1, isolation_level=None, check_same_thread=False,
+    )
+    handed_off = False
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        version = connection.execute("PRAGMA data_version").fetchone()[0]
+        store = SQLiteStore(connection, Path(database_path), 1000)
+        with store.read_snapshot():
+            state = store.get_robot_autopilot_state(account)
+            if state is None or state.mode != PAPER_AUTO_MODE:
+                return None
+            candidate = _resolve_candidate(
+                store, account, source=source, candidate_ref=candidate_ref,
+                candidate_store_dir=candidate_store_dir)
+            now = clock_ms() if clock_ms is not None else int(time.time() * 1000)
+            decisions = store.load_robot_auto_decisions_for_admission(
+                account, candidate_ref=candidate.ref, source_identity=candidate.source_identity,
+                policy_version=POLICY_VERSION, business_date_msk=msk_day_start_ms(now)[0])
+            existing = _latest_decision(
+                decisions, candidate.ref, candidate.source_identity, PAPER_AUTO_MODE)
+            portfolio = snapshot = terminal_snapshot = None
+            # Preserve the cheap idempotent path. If it becomes due before
+            # dispatch, the owner requests a new preparation instead of falling back.
+            if existing is None or _wait_reevaluation_due(
+                    existing, now, state, store.get_robot_runtime_state(account)):
+                terminal_snapshot = _source_terminal_identities(store, account)
+                portfolio, snapshot = _arrival_portfolio_facts(
+                    store, account, decisions, _source_terminal_snapshot=terminal_snapshot)
+        if connection.execute("PRAGMA data_version").fetchone()[0] != version:
+            raise PreparedArrivalStale("arrival read snapshot changed during preparation")
+        prepared = PreparedArrivalPortfolio(
+            PreparedPortfolioVersion(connection, database_path, version),
+            candidate, decisions, portfolio, snapshot, terminal_snapshot)
+        handed_off = True
+        return prepared
+    finally:
+        if not handed_off:
+            connection.close()
 
 
 def _fresh_facts(
@@ -489,11 +569,15 @@ def _fresh_facts(
     decision_count: int | None = None,
     daily_loss_gate_enabled: bool = True,
     daily_marks: DailyMarkProvider | None = None,
+    arrival_portfolio: tuple[dict, PortfolioReadSnapshot | None] | None = None,
 ) -> RobotAutoAdmissionFacts:
     portfolio_snapshot = None
     if batch is None:
-        portfolio, portfolio_snapshot = _arrival_portfolio_facts(
-            store, account, decisions)
+        if arrival_portfolio is None:
+            portfolio, portfolio_snapshot = _arrival_portfolio_facts(
+                store, account, decisions)
+        else:
+            portfolio, portfolio_snapshot = arrival_portfolio
     else:
         portfolio = dict(batch.portfolio())  # the batch copy is never mutated here
     # S3 conversion first: it keeps its fail-closed "exactly one matching reservation" proof.
@@ -820,6 +904,7 @@ def admit_arrived_auto_candidate(
     clock_ms: Callable[[], int] | None = None,
     daily_loss_gate_enabled: bool = True,
     daily_marks: DailyMarkProvider | None = None,
+    prepared_arrival: PreparedArrivalPortfolio | None = None,
 ) -> PaperAutoAdmission | None:
     """A7: evaluate one arrived candidate in PAPER_AUTO and admit it canonically.
 
@@ -833,6 +918,7 @@ def admit_arrived_auto_candidate(
         return None
 
     scanner_legacy_ref: str | None = None
+    changes = store._connection.total_changes
     with store.autopilot_decision_transaction():
         state = store.get_robot_autopilot_state(account)
         if state is None or state.mode != PAPER_AUTO_MODE:
@@ -863,11 +949,15 @@ def admit_arrived_auto_candidate(
                 raise PersistenceError("PAPER_AUTO audit lost its canonical candidate")
             return PaperAutoAdmission(facts, result, existing, False, robot_candidate, False)
 
+        arrival_portfolio = (prepared_arrival.require_current(
+            store, account, candidate, decisions, changes)
+            if prepared_arrival is not None else None)
         facts = _fresh_facts(
             store, account, mode=PAPER_AUTO_MODE, candidate=candidate,
             decisions=decisions, protection_healthy=protection_healthy,
             candidate_fresh=candidate_fresh, now_ms=now, decision_count=decision_count,
             daily_loss_gate_enabled=daily_loss_gate_enabled, daily_marks=daily_marks,
+            arrival_portfolio=arrival_portfolio,
         )
         result = evaluate_auto_admission(facts)
         robot_candidate = None

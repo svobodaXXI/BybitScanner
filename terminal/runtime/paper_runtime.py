@@ -42,8 +42,8 @@ from terminal.application.robot_autopilot import daily_loss_gate_enabled
 from terminal.application.paper_daily_equity import MarkPrice
 from terminal.application.robot_autopilot_shadow import (
     DEFERRED_HANDOVER, SOURCE_BOX_PLAN, SOURCE_SCANNER, ShadowChunk, ShadowDeferredObserver,
-    admit_arrived_auto_candidate, commit_shadow_chunk, observe_shadow_candidate,
-    owner_autopilot_mode, resolve_autopilot_evidence_target,
+    PreparedArrivalStale, admit_arrived_auto_candidate, commit_shadow_chunk, observe_shadow_candidate,
+    owner_autopilot_mode, prepare_arrival_portfolio, resolve_autopilot_evidence_target,
 )
 from terminal.application.wedge_source_terminal_producer import WedgeTerminalProducerWorker
 from mirror_retest_robot import build_runtime_policy as build_mirror_robot_policy
@@ -1449,19 +1449,47 @@ class PaperRuntime:
                 f"source={source} candidate_ref={candidate_ref} "
                 f"error_class={type(error).__name__}"
             )
-        # Marks are prepared off-owner only when PAPER_AUTO can evaluate.
-        # A late state change is rechecked at the canonical owner admission.
-        prepared_marks = self._prepare_autopilot_daily_marks()
-        try:
-            self._dispatch_robot_command(
-                lambda runtime: runtime.observe_autopilot_candidate(
-                    source, candidate_ref, handover=True, daily_marks=prepared_marks)
-            )
-        except TimeoutError:
-            print(
-                "[AUTOPILOT OBSERVATION TIMEOUT] "
-                f"source={source} candidate_ref={candidate_ref}"
-            )
+        # Prepare the expensive canonical portfolio outside the protection
+        # owner. Only a proven pre-mutation stale refusal permits one retry;
+        # never retry an uncertain owner dispatch or fall back to a heavy owner read.
+        for attempt in range(2):
+            prepared = None
+            try:
+                prepared = prepare_arrival_portfolio(
+                    self.store.path, self._paper_account_id,
+                    source=source, candidate_ref=candidate_ref)
+                if self._shadow_protection_health() is False:
+                    return
+                # A non-PAPER_AUTO snapshot still reaches the cheap owner
+                # mode check (including SHADOW drop accounting). If PAPER_AUTO
+                # appeared meanwhile, it requests preparation, never a heavy fallback.
+                # Marks remain fresh: prepare them after the portfolio read.
+                prepared_marks = (self._prepare_autopilot_daily_marks()
+                                  if prepared is not None else None)
+                self._dispatch_robot_command(
+                    lambda runtime, portfolio=prepared, marks=prepared_marks:
+                        runtime.observe_autopilot_candidate(
+                            source, candidate_ref, handover=True, daily_marks=marks,
+                            prepared_arrival=portfolio)
+                )
+                return
+            except PreparedArrivalStale:
+                if attempt or self._shadow_protection_health() is False:
+                    LOGGER.info("AUTOPILOT_ARRIVAL_PORTFOLIO_STALE")
+                    return
+            except TimeoutError:
+                print(
+                    "[AUTOPILOT OBSERVATION TIMEOUT] "
+                    f"source={source} candidate_ref={candidate_ref}"
+                )
+                return
+            except Exception as error:
+                LOGGER.warning("AUTOPILOT_ARRIVAL_PREPARATION_ERROR %s",
+                               type(error).__name__)
+                return
+            finally:
+                if prepared is not None:
+                    prepared.close()
 
     def _autopilot_open_position_symbols(self, *, reader=None) -> tuple[str, ...]:
         """Complete PAPER position set for mark-price acquisition, not admission."""
@@ -1549,7 +1577,7 @@ class PaperRuntime:
 
     def observe_autopilot_candidate(
         self, source: str, candidate_ref: str, *, handover: bool = False,
-        daily_marks=None,
+        daily_marks=None, prepared_arrival=None,
     ):
         """Owner thread. Autopilot evaluation of one arrived candidate.
 
@@ -1560,7 +1588,8 @@ class PaperRuntime:
 
         ``handover``: the deferred SHADOW observer saw a non-SHADOW mode. If the
         mode became SHADOW meanwhile, the owner never runs the SHADOW evaluation;
-        the arrival is counted as dropped.
+        the arrival is counted as dropped. A PAPER_AUTO handover without a
+        prepared portfolio must reprepare off-owner, not use the direct-call path.
         """
         state = self.store.get_robot_autopilot_state(self._paper_account_id)
         mode = state.mode if state is not None else "OFF"
@@ -1570,6 +1599,8 @@ class PaperRuntime:
             return None
         try:
             if mode == "PAPER_AUTO":
+                if handover and prepared_arrival is None:
+                    raise PreparedArrivalStale("PAPER_AUTO handover needs prepared portfolio")
                 return admit_arrived_auto_candidate(
                     self.store, self._paper_account_id,
                     source=source, candidate_ref=str(candidate_ref),
@@ -1577,12 +1608,15 @@ class PaperRuntime:
                     candidate_fresh=self._autopilot_candidate_fresh,
                     daily_loss_gate_enabled=getattr(self, "_autopilot_daily_loss_gate_enabled", True),
                     daily_marks=(lambda: daily_marks) if daily_marks is not None else None,
+                    **({"prepared_arrival": prepared_arrival} if prepared_arrival is not None else {}),
                 )
             return observe_shadow_candidate(
                 self.store, self._paper_account_id,
                 source=source, candidate_ref=str(candidate_ref),
                 protection_healthy=self._autopilot_protection_health,
             )
+        except PreparedArrivalStale:
+            raise  # proven pre-mutation refusal; caller may reprepare once
         except Exception as error:
             print(
                 f"[AUTOPILOT {mode} ERROR] "
