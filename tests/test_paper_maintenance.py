@@ -5316,6 +5316,7 @@ def test_generic_unsealed_shutdown_proves_source_and_exact_live_owner(
             else next(iter(maintenance._UNSEALED_SHUTDOWN_SERVER_BLOBS)))
     manifest.write_text(json.dumps({"build_sha": old, "blobs": {
         "terminal/runtime/paper_http_server.py": blob,
+        "tools/vps_release_identity.py": "d" * 40,
     }}))
     manifest.chmod(0o600)
     monkeypatch.setattr(recovery, "_trusted_journal", lambda *_a: None)
