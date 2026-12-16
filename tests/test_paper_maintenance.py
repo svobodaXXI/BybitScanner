@@ -5301,6 +5301,81 @@ def test_generic_unsealed_shutdown_binds_exact_returned_refusal(
         )
 
 
+@pytest.mark.parametrize("defect", (None, "server", "epoch", "request", "continuity", "instance", "ledger", "epoch_drift", "pid_drift"))
+def test_generic_unsealed_shutdown_proves_source_and_exact_live_owner(
+    monkeypatch, interrupted_stop_case, defect,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import flat_paper_recovery_transition as transition
+    from tools import paper_interrupted_stop_recovery as recovery
+
+    root, stage, journal, old, prior, target, request, marker, old_epoch = interrupted_stop_case
+    epoch = ("ROBOT_STOPPED", "ROBOT_STOPPED", None, old_epoch[3], old_epoch[4])
+    manifest = root / "manifest.json"
+    blob = ("f" * 40 if defect == "server"
+            else next(iter(maintenance._UNSEALED_SHUTDOWN_SERVER_BLOBS)))
+    manifest.write_text(json.dumps({"build_sha": old, "blobs": {
+        "terminal/runtime/paper_http_server.py": blob,
+    }}))
+    manifest.chmod(0o600)
+    monkeypatch.setattr(recovery, "_trusted_journal", lambda *_a: None)
+    reads = []
+    pids = []
+    proofs = []
+
+    def read_epoch(_db):
+        reads.append(True)
+        if defect == "epoch":
+            return old_epoch
+        if defect == "epoch_drift" and len(reads) > 1:
+            return (*epoch[:3], epoch[3] + 1, epoch[4] + 1)
+        return epoch
+
+    def prove_request(directory, sha, target_sha, observed, **kwargs):
+        assert (directory, sha, target_sha, observed) == (journal, old, prior, epoch)
+        assert kwargs["final_shutdown"] is True
+        if defect == "request":
+            raise ValueError("unproven request")
+        return request
+
+    def pid():
+        pids.append(True)
+        return 124 if defect == "pid_drift" and len(pids) > 1 else 123
+
+    monkeypatch.setattr(maintenance, "_read_required_recovery_epoch", read_epoch)
+    monkeypatch.setattr(maintenance, "_failed_interrupted_stop_request", prove_request)
+    monkeypatch.setattr(maintenance, "_legacy_paused_backend_predates_stop",
+                        lambda actual: actual == marker and defect != "continuity")
+    monkeypatch.setattr(transition, "_service_pid", pid)
+    monkeypatch.setattr(transition, "_process_start_token", lambda _pid: "456")
+
+    class Owner:
+        _backend = "http://127.0.0.1:8765"
+
+        def _get(self, url, timeout):
+            assert url == self._backend + "/api/health"
+            return 200, {"process_instance_id": "" if defect == "instance" else "exact-instance"}
+
+        def require_known_unsealed_shutdown_ready(self, sha, instance):
+            assert (sha, instance) == (old, "exact-instance")
+            proofs.append(True)
+            if defect == "ledger":
+                raise ValueError("ledger ownership unproven")
+
+    def prove():
+        return maintenance._prove_unsealed_shutdown_refusal(
+            journal, old, prior, root=root, manifest=manifest,
+            owner=Owner(), db=root / "paper.sqlite3", uid=os.geteuid(),
+        )
+
+    if defect is None:
+        assert prove() == (request, epoch, "exact-instance", 123, "456")
+        assert proofs == [True]
+    else:
+        with pytest.raises(ValueError):
+            prove()
+
+
 @pytest.mark.parametrize("outcome", ("success", "refusal_unproven", "owner_changed", "shutdown_unknown"))
 def test_generic_unsealed_shutdown_reuses_existing_one_shot_fence(
     monkeypatch, unsealed_paused_case, outcome,
