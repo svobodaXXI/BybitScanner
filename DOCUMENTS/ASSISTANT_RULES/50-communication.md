@@ -9,7 +9,29 @@ consequence evident from its label; the free-text path always remains available.
 Use options only where they save the owner effort: no buttons for open-ended input
 (logs, error text, paths, values, descriptions), for statements that need no reply, or
 as decoration. Options never replace `Сейчас сделай:` and its copy-ready block for
-commands or payloads (`2.1`, `2.2`).
+commands or external-tool payloads (`2.1`, `2.2`).
+
+**Permanent conveyor delivery — owner directive 2026-12-16.**
+[Owner coordination record #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7779253023).
+In every new ChatGPT project chat and all resumed workstreams, restore this section
+at the mandatory entry route in AGENTS.md, before the first owner-facing decision
+or confirmation. Reuse it for the session until changed. This is the delivery
+boundary of the existing approval/acceptance conveyor, not a new approval gate.
+Generic Custom Instructions or Project Instructions about copy-ready text apply
+to actual copy/run/external-send payloads; they do not override functional reply
+controls for bounded decisions. New-chat context loss is not a capability limitation.
+When the chat supports interactive reply controls, render the actual controls:
+one click submits the corresponding complete reply as a new user message, not
+just a label, a clipboard copy or an automatic tool/runtime action. For a required
+approval use the two exact-scope affirmative/decline replies below. For a short
+owner acceptance observation, offer accurate positive/negative result replies;
+never assert acceptance before the owner reports it. Check the actual outgoing
+response under §2.2.1, not a plan to include buttons. If supported controls were
+omitted, correct the response before sending. Use the existing explicit text
+fallback only for a genuinely unavailable control, explain that limitation, and
+do not request an already supplied approval again. No additional permission is
+created by rendering a button or clicking decline; decline stops the named
+operation.
 
 For a mandatory owner-approval gate, when functional reply buttons are available,
 offer an affirmative button submitting a new user message with the exact bounded

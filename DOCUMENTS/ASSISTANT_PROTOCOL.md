@@ -2,11 +2,11 @@
 
 Version:
 
-4.67
+4.68
 
 Date:
 
-2026-12-14
+2026-12-16
 
 Document Type:
 
@@ -943,7 +943,29 @@ consequence evident from its label; the free-text path always remains available.
 Use options only where they save the owner effort: no buttons for open-ended input
 (logs, error text, paths, values, descriptions), for statements that need no reply, or
 as decoration. Options never replace `Сейчас сделай:` and its copy-ready block for
-commands or payloads (`2.1`, `2.2`).
+commands or external-tool payloads (`2.1`, `2.2`).
+
+**Permanent conveyor delivery — owner directive 2026-12-16.**
+[Owner coordination record #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7779253023).
+In every new ChatGPT project chat and all resumed workstreams, restore this section
+at the mandatory entry route in AGENTS.md, before the first owner-facing decision
+or confirmation. Reuse it for the session until changed. This is the delivery
+boundary of the existing approval/acceptance conveyor, not a new approval gate.
+Generic Custom Instructions or Project Instructions about copy-ready text apply
+to actual copy/run/external-send payloads; they do not override functional reply
+controls for bounded decisions. New-chat context loss is not a capability limitation.
+When the chat supports interactive reply controls, render the actual controls:
+one click submits the corresponding complete reply as a new user message, not
+just a label, a clipboard copy or an automatic tool/runtime action. For a required
+approval use the two exact-scope affirmative/decline replies below. For a short
+owner acceptance observation, offer accurate positive/negative result replies;
+never assert acceptance before the owner reports it. Check the actual outgoing
+response under §2.2.1, not a plan to include buttons. If supported controls were
+omitted, correct the response before sending. Use the existing explicit text
+fallback only for a genuinely unavailable control, explain that limitation, and
+do not request an already supplied approval again. No additional permission is
+created by rendering a button or clicking decline; decline stops the named
+operation.
 
 For a mandatory owner-approval gate, when functional reply buttons are available,
 offer an affirmative button submitting a new user message with the exact bounded
@@ -1935,6 +1957,8 @@ extends `8.7` (no user as file transport) and `8.8` (machine-applied file change
 ---
 
 # 9. CURRENT REVISION RECORD
+
+`4.68` makes functional approval/confirmation delivery part of mandatory new-chat entry and the existing user-action preflight (owner decision 2026-12-16, #1077). Generic copy-ready instructions cannot displace supported reply controls; exact scope, decline, explicit text fallback and all existing authority remain unchanged. No new gate, runtime or trading authority.
 
 `4.67` strengthens the existing observable Result-first transition proof before material discretionary work: distinguish an evidenced blocking cause from a beneficial contributor, choose a decision-changing discriminator when causal evidence is missing, and reassess the product edge after delivery. Owner-directed recurrence in #766 on 2026-12-14. No new report, workflow stage, approval, runtime or trading authority.
 

@@ -47,8 +47,11 @@ At every new task or resumed workstream, load and apply the existing
 **Before sending any required owner action (including download/attachment and
 other host-file handoffs, not just approvals):** load and apply the mandatory
 [user-action preflight](DOCUMENTS/ASSISTANT_RULES/30-user-actions.md#221-user-action-preflight--hard-gate)
-to the actual outgoing payload; for host-file handoffs apply item 9. For approvals
-also load the [clickable reply standard](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12).
+to the actual outgoing payload; for host-file handoffs apply item 9. Apply the
+[clickable reply standard](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12)
+to every bounded confirmation/approval before sending: functional affirmative
+and decline replies, not manual copy/paste when supported. Commands and
+external-tool payloads remain copy-ready.
 
 ## VPS access priority — single canonical SSH authority
 
@@ -73,6 +76,9 @@ stopping boundary. Do not create serial owner handoffs.
 
 1. Identify the owner's observable outcome, intended repository ref or local
    worktree, and actual scope. Read [core](DOCUMENTS/ASSISTANT_RULES/00-core.md).
+   On every new ChatGPT project chat also load the
+   [clickable reply standard §2.2.5](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12)
+   as part of entry, not only after an approval is identified; reuse it until changed.
 2. For a new ChatGPT project chat or an open-ended workstream continuation, resolve the workstream using the current task and [workstream routing](DOCUMENTS/WORKSTREAM_COORDINATION.md).
    Recover its relevant `QUEST_STATE.md` entry, `BACKLOG.md` priority and owning
    issue/PR/spec checkpoint via [Context §3.2.2](DOCUMENTS/ASSISTANT_RULES/60-context.md#322-chat-independent-task-continuation).
