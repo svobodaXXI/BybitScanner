@@ -7353,3 +7353,166 @@ def test_pinned_sealed_backend_owner_update_never_starts_paper(
                  "--expected-installed-sha", late.OLD])
     assert rc == (0 if verified_stage else 2)
     assert steps == (["STAGE", "EDITOR_ONLY"] if verified_stage else [])
+
+
+@pytest.mark.parametrize("defect", (None, "wrong_action", "wrong_target", "unknown_refusal"))
+def test_standalone_unsealed_refusal_binds_original_owner_request(
+    monkeypatch, interrupted_stop_case, defect,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_owner_control as owner_control
+
+    root, stage, journal, old, original, target, request, marker, epoch = interrupted_stop_case
+    clean = ("ROBOT_STOPPED", "ROBOT_STOPPED", None, epoch[3], epoch[4])
+    prior = maintenance._owner_stop_only_target(old, "exact-instance")
+    marker.rename(journal / (".stop-invoked-" + prior))
+    path = journal / (".owner-request-" + request)
+    record = json.loads(path.read_bytes())
+    record["action"] = "update" if defect == "wrong_action" else "stop"
+    record["target_sha"] = target if defect == "wrong_target" else old
+    # Keep the protected request timestamp earlier than the original marker.
+    path.write_bytes((json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii"))
+    invoked = (journal / (".stop-invoked-" + prior)).stat().st_mtime_ns
+    os.utime(path, ns=(invoked - 1, invoked - 1))
+    original_fields = owner_control._read_owner_fields
+    monkeypatch.setattr(owner_control, "_read_owner_fields", lambda rid: {
+        **original_fields(rid),
+        "Description": "BybitScanner stop " + old + " origin=owner-test",
+    } if rid == request else {})
+    original_run = maintenance.subprocess.run
+    def journal_read(argv, **kwargs):
+        response = original_run(argv, **kwargs)
+        row = json.loads(response.stdout)
+        row["MESSAGE"] = ("BLOCKED: canonical_PAPER_STOP_unproven: STOP BLOCKED: "
+                          + ("unknown outcome" if defect == "unknown_refusal"
+                             else "PAPER backend refused shutdown: runtime_shutdown_unavailable")
+                          + "; no retry")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(row) + "\n", "")
+    monkeypatch.setattr(maintenance.subprocess, "run", journal_read)
+    if defect:
+        with pytest.raises(ValueError, match="failed_owner_request_unproven"):
+            maintenance._failed_interrupted_stop_request(
+                journal, old, prior, clean, uid=os.geteuid(),
+                final_shutdown=True, standalone=True,
+            )
+    else:
+        assert maintenance._failed_interrupted_stop_request(
+            journal, old, prior, clean, uid=os.geteuid(),
+            final_shutdown=True, standalone=True,
+        ) == request
+        with pytest.raises(ValueError, match="failed_owner_request_unproven"):
+            maintenance._failed_interrupted_stop_request(
+                journal, old, prior, clean, uid=os.geteuid(), final_shutdown=True,
+            )
+
+
+@pytest.mark.parametrize("outcome", (
+    "success", "unproven", "drift", "lost", "other_intent", "conflicting_ready",
+))
+def test_standalone_unsealed_stop_only_continues_final_phases(
+    monkeypatch, unsealed_paused_case, outcome,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_gitless_release_activate as activate
+    from tools import stop_robot_runtime as stop_runtime
+    from tools.stop_robot_runtime import ShutdownResult, SCOPE_ALL
+
+    root, stage, journal, old, original, target, marker = unsealed_paused_case
+    prior = maintenance._owner_stop_only_target(old, "exact-instance")
+    marker.rename(journal / (".stop-invoked-" + prior))
+    if outcome == "other_intent":
+        extra = journal / (".stop-invoked-" + "f" * 40)
+        extra.write_bytes(b"STOP_INVOKED; not install authorization\\n")
+        extra.chmod(0o600)
+        monkeypatch.setattr(maintenance, "_proven_prior_exceptional_completion", lambda *_a, **_kw: False)
+    if outcome == "conflicting_ready":
+        ready = journal / (".owner-stop-only-ready-" + prior)
+        ready.write_text(old + ":" + prior + "\n")
+        ready.chmod(0o600)
+    monkeypatch.setattr(maintenance, "REPO", root)
+    monkeypatch.setattr(activate, "TRANSACTIONS", journal)
+    monkeypatch.setattr(stop_runtime, "_database_path", lambda *_a: root / "paper.sqlite3")
+    calls = []
+
+    def prove(directory, actual_old, actual_prior, **kwargs):
+        assert (directory, actual_old, actual_prior) == (journal, old, prior)
+        assert kwargs["standalone"] is True
+        calls.append("proof")
+        if outcome == "unproven":
+            raise ValueError("unproven")
+        return ("d" * 32, ("ROBOT_STOPPED", "ROBOT_STOPPED", None, 1, 2),
+                "exact-instance", 124 if outcome == "drift" and len(calls) > 1 else 123, "456")
+
+    class Owner:
+        _backend = "http://127.0.0.1:8765"
+        def __init__(self, **_kwargs):
+            pass
+        def _get(self, *_a):
+            return 200, {"process_instance_id": "exact-instance"}
+        def run(self, *_a):
+            pytest.fail("canonical STOP must never replay")
+        def continue_known_unsealed_shutdown(self, sha, instance):
+            assert (sha, instance) == (old, "exact-instance")
+            assert maintenance._unsealed_paused_receipt(
+                journal, old, prior, old, "invoked", os.geteuid())
+            calls.append("final-phases")
+            if outcome == "lost":
+                raise TimeoutError("unknown final POST")
+            return ShutdownResult(SCOPE_ALL, True, "stopped", runtime_stopped=True)
+
+    monkeypatch.setattr(maintenance, "_prove_unsealed_shutdown_refusal", prove)
+    monkeypatch.setattr(maintenance, "RuntimeShutdown", Owner)
+    def run():
+        return maintenance._continue_standalone_unsealed_stop(
+            old, env_file=None, trusted_uid=os.geteuid(),
+        )
+    result = run()
+    if outcome == "success":
+        assert result.startswith("READY:")
+        assert calls == ["proof", "proof", "final-phases"]
+        assert maintenance._proven_prior_exceptional_completion(
+            journal, prior, root=root, uid=os.geteuid(),
+        )
+    else:
+        assert result.startswith("BLOCKED:")
+        assert not maintenance._unsealed_standalone_stop_completed(journal, prior, uid=os.geteuid())
+    assert not (journal / (".stop-confirmed-" + prior)).exists()
+    assert not (journal / prior).exists()
+    count = calls.count("final-phases")
+    assert count == (1 if outcome in ("success", "lost") else 0)
+    assert run().startswith("BLOCKED:")
+    assert calls.count("final-phases") == count
+
+
+@pytest.mark.parametrize("verified_stage, installed_matches", (
+    (True, True), (False, True), (True, False),
+))
+def test_standalone_stop_owner_action_requires_stage_and_exact_predecessor(
+    monkeypatch, tmp_path, verified_stage, installed_matches,
+):
+    from tools import paper_maintenance as maintenance
+    from tools import vps_release_identity as identity
+
+    old, stage_sha = "b" * 40, "a" * 40
+    monkeypatch.setattr(maintenance, "REPO", tmp_path)
+    monkeypatch.setattr(identity, "verify_release",
+                        lambda *_a, **_kw: old if installed_matches else "c" * 40)
+    monkeypatch.setattr(maintenance, "_verified_staged_module_bootstrap",
+                        lambda *_a, **_kw: verified_stage)
+    calls = []
+    def continue_stop(sha, **kwargs):
+        assert sha == old
+        calls.append("final-only")
+        return "READY: final phases"
+    def forbidden(*_a, **_kw):
+        pytest.fail("unapproved STOP, update or start")
+    monkeypatch.setattr(maintenance, "_continue_standalone_unsealed_stop", continue_stop)
+    monkeypatch.setattr(maintenance, "_stop_exact_installed_paper_once", forbidden)
+    monkeypatch.setattr(maintenance, "deploy_staged_editor_only", forbidden)
+    monkeypatch.setattr(maintenance, "start_installed_paper_from_editor", forbidden)
+    monkeypatch.setattr(maintenance, "run_maintenance", forbidden)
+    rc = maintenance.main([stage_sha, "--action", "stop-after-unsealed-refusal",
+                           "--expected-installed-sha", old])
+    allowed = verified_stage and installed_matches
+    assert rc == (0 if allowed else 2)
+    assert calls == (["final-only"] if allowed else [])

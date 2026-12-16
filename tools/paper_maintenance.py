@@ -840,9 +840,15 @@ def _returned_stop_failure_invocation(
         row = refusals[0]
         observed_ms = int(row["__REALTIME_TIMESTAMP"]) // 1000
         invoked_ms = marker.stat().st_mtime_ns // 1000000
+        expected_message = (
+            "BLOCKED: canonical_PAPER_STOP_unproven: STOP BLOCKED: "
+            + detail + "; no retry"
+            if action == "stop" else
+            "BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
+            + detail + "; no retry, no deployment"
+        )
         return (
-            row["MESSAGE"] == ("BLOCKED: canonical_safe_stop_unproven: STOP BLOCKED: "
-                               + detail + "; no retry, no deployment")
+            row["MESSAGE"] == expected_message
             and row.get("_UID") == str(uid)
             and row.get("_SYSTEMD_UNIT") == unit
             and row.get("_SYSTEMD_INVOCATION_ID") == invocation
@@ -855,9 +861,11 @@ def _returned_stop_failure_invocation(
 
 def _failed_interrupted_stop_request(
     journal: Path, old_sha: str, target: str, epoch: tuple, *, uid: int,
-    final_shutdown: bool = False,
+    final_shutdown: bool = False, standalone: bool = False,
 ) -> str:
-    """Prove the failed ordinary or staged owner request for this exact epoch."""
+    """Prove the exact returned owner refusal; standalone IDs are not release SHAs."""
+    if standalone and not final_shutdown:
+        raise ValueError("standalone_requires_final_shutdown")
     from tools import vps_owner_control as owner_control
     from tools.vps_gitless_release_activate import _trusted_file
 
@@ -889,11 +897,11 @@ def _failed_interrupted_stop_request(
         staged = (set(record) == fields | {"staged_coordinator"}
                   and record["expected_installed_sha"] == old_sha
                   and record["staged_coordinator"] is True)
-        if not ((ordinary or staged)
+        if not ((ordinary if standalone else (ordinary or staged))
                 and type(record.get("schema")) is int and record["schema"] == 1
                 and record.get("request_id") == request
-                and record.get("action") in ("update", "update-and-start")
-                and record.get("target_sha") == target
+                and record.get("action") in (("stop",) if standalone else ("update", "update-and-start"))
+                and record.get("target_sha") == (old_sha if standalone else target)
                 and isinstance(record.get("origin"), str)
                 and owner_control.ORIGIN.fullmatch(record["origin"])
                 and not path.stat().st_mode & 0o077
@@ -904,7 +912,7 @@ def _failed_interrupted_stop_request(
         # pre-STOP process continuity are independently re-proved by the caller.
         proof = (_unsealed_shutdown_failure_invocation if final_shutdown
                  else _interrupted_stop_failure_invocation)
-        if proof(request, record["action"], target, record["origin"], marker, epoch, uid=uid):
+        if proof(request, record["action"], record["target_sha"], record["origin"], marker, epoch, uid=uid):
             matches.append(request)
     if len(matches) != 1:
         raise ValueError("interrupted_stop_failed_owner_request_unproven")
@@ -1317,7 +1325,7 @@ _UNSEALED_SHUTDOWN_SERVER_BLOBS = frozenset({
 
 def _prove_unsealed_shutdown_refusal(
     directory: Path, old: str, prior: str, *, root: Path, manifest: Path,
-    owner: RuntimeShutdown, db: Path, uid: int,
+    owner: RuntimeShutdown, db: Path, uid: int, standalone: bool = False,
 ) -> tuple:
     """Prove a clean STOP and an explicitly unsealed final-phase refusal."""
     from tools.flat_paper_recovery_transition import _service_pid, _process_start_token
@@ -1339,6 +1347,7 @@ def _prove_unsealed_shutdown_refusal(
         raise ValueError("unsealed_shutdown_clean_epoch_unproven")
     request = _failed_interrupted_stop_request(
         directory, old, prior, epoch, uid=uid, final_shutdown=True,
+        **({"standalone": True} if standalone else {}),
     )
     marker = directory / (".stop-invoked-" + prior)
     if not _legacy_paused_backend_predates_stop(marker):
@@ -1347,7 +1356,8 @@ def _prove_unsealed_shutdown_refusal(
     token = _process_start_token(pid)
     status, health = owner._get(owner._backend + "/api/health", PROBE_TIMEOUT_S)
     instance = health.get("process_instance_id") if isinstance(health, dict) else None
-    if status != 200 or not isinstance(instance, str) or not instance:
+    if (status != 200 or not isinstance(instance, str) or not instance
+            or (standalone and _owner_stop_only_target(old, instance) != prior)):
         raise ValueError("unsealed_shutdown_instance_unproven")
     # Existing read-only complete ownership/protection/ledger proof. The final
     # canonical endpoint still repeats the atomic seal proof under its guards.
@@ -1403,6 +1413,41 @@ def _unsealed_paused_successor_proven(
         return False
 
 
+def _unsealed_standalone_stop_completed(journal: Path, prior: str, *, uid: int) -> bool:
+    """A separate final-phase completion, never a forged original STOP receipt."""
+    from tools.paper_interrupted_stop_recovery import RecoveryBlocked, _trusted_journal
+    from tools.vps_gitless_release_activate import ActivationBlocked, _trusted_file
+    try:
+        _trusted_journal(journal, uid)
+        if re.fullmatch(r"[0-9a-f]{40}", prior) is None:
+            return False
+        raw = _trusted_file(_unsealed_paused_receipt_path(journal, prior, "invoked"), uid)
+        prefix, old, original, target = raw.decode("ascii").removesuffix("\n").split(":")
+        if (prefix != "UNSEALED_PAUSED_CONTINUATION" or original != prior
+                or old != target or old == prior or re.fullmatch(r"[0-9a-f]{40}", old) is None
+                or raw != _unsealed_paused_payload(old, prior, old)):
+            return False
+        if any(path.exists() or path.is_symlink() for path in (
+            journal / prior, journal / (".stop-confirmed-" + prior),
+            journal / (".owner-stop-only-ready-" + prior),
+        )):
+            return False
+        for path in (
+            journal / (".stop-invoked-" + prior),
+            _unsealed_paused_receipt_path(journal, prior, "invoked"),
+            _unsealed_paused_receipt_path(journal, prior, "completed"),
+        ):
+            if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o077:
+                return False
+        return (
+            _trusted_file(journal / (".stop-invoked-" + prior), uid)
+            == b"STOP_INVOKED; not install authorization\\n"
+            and _unsealed_paused_receipt(journal, old, prior, old, "completed", uid)
+        )
+    except (ActivationBlocked, RecoveryBlocked, OSError, ValueError, UnicodeError, TypeError):
+        return False
+
+
 def _proven_prior_exceptional_completion(
     journal_root: Path, prior: str, *, root: Path, uid: int,
 ) -> bool:
@@ -1416,7 +1461,8 @@ def _proven_prior_exceptional_completion(
     # A confirmed STOP may be retired only by a separately sealed, one-shot
     # recovery of the exact previous EDITOR_ONLY release. Original STOP
     # receipts remain untouched and are validated by the recovery proof.
-    if _owner_stop_only_confirmed(journal_root, prior, uid=uid):
+    if (_owner_stop_only_confirmed(journal_root, prior, uid=uid)
+            or _unsealed_standalone_stop_completed(journal_root, prior, uid=uid)):
         return True
     from tools.paper_readonly_stop_refusal_recovery import proven_readonly_refusal
     if proven_readonly_refusal(journal_root, prior, uid=uid):
@@ -4629,11 +4675,92 @@ def _stop_exact_installed_paper_once(
 
 
 
+def _continue_standalone_unsealed_stop(
+    old: str, *, env_file: Path | None, trusted_uid: int = 0,
+) -> str:
+    """Complete only the proven final shutdown under the owner lifecycle lock."""
+    from tools.paper_interrupted_stop_recovery import _trusted_journal
+    from tools.stop_robot_runtime import _database_path, PROBE_TIMEOUT_S
+    from tools.vps_gitless_release_activate import TRANSACTIONS, _trusted_file
+    from tools.vps_release_identity import MANIFEST, verify_release
+
+    journal = TRANSACTIONS
+    try:
+        if os.geteuid() != trusted_uid or verify_release(REPO) != old:
+            raise ValueError("standalone_stop_installed_release_unproven")
+        _trusted_journal(journal, trusted_uid)
+        env = _environment(env_file)
+        owner = RuntimeShutdown(root=REPO, env=env)
+        status, health = owner._get(owner._backend + "/api/health", PROBE_TIMEOUT_S)
+        instance = health.get("process_instance_id") if isinstance(health, dict) else None
+        if status != 200 or not isinstance(instance, str) or not instance:
+            raise ValueError("standalone_stop_instance_unproven")
+        prior = _owner_stop_only_target(old, instance)
+        marker = journal / (".stop-invoked-" + prior)
+        if _trusted_file(marker, trusted_uid) != b"STOP_INVOKED; not install authorization\\n":
+            raise ValueError("standalone_stop_intent_unproven")
+        for path in journal.glob(".stop-invoked-*"):
+            previous = path.name.removeprefix(".stop-invoked-")
+            if (re.fullmatch(r"[0-9a-f]{40}", previous) is None
+                    or path.is_symlink() or not path.is_file()
+                    or path.stat().st_uid != trusted_uid or path.stat().st_mode & 0o077):
+                raise ValueError("standalone_stop_other_intent_untrusted")
+            if previous == prior:
+                continue
+            ready = journal / previous / "editor-ready"
+            if ready.exists() or ready.is_symlink():
+                if ((journal / previous).is_symlink()
+                        or _trusted_file(ready, trusted_uid) != previous.encode("ascii")):
+                    raise ValueError("standalone_stop_other_transaction_unproven")
+                continue
+            if (_ordinary_core_frozen_receipt(journal, previous, uid=trusted_uid)
+                    or _proven_prior_exceptional_completion(
+                        journal, previous, root=REPO, uid=trusted_uid)):
+                continue
+            raise ValueError("standalone_stop_other_unresolved_intent")
+        # A conflicting ready receipt must block before any new final POST,
+        # even when the original canonical STOP receipt is missing.
+        ready = journal / (".owner-stop-only-ready-" + prior)
+        if ready.exists() or ready.is_symlink():
+            raise ValueError("standalone_stop_conflicting_ready_receipt")
+        # No new STOP or release transaction is authorized. Equal old/target
+        # distinguishes this final-phase receipt from an update handoff.
+        for phase in ("invoked", "completed"):
+            path = _unsealed_paused_receipt_path(journal, prior, phase)
+            if path.exists() or path.is_symlink():
+                raise ValueError("standalone_stop_continuation_already_invoked")
+        db = _database_path(REPO, env)
+        def prove():
+            return _prove_unsealed_shutdown_refusal(
+                journal, old, prior, root=REPO, manifest=MANIFEST,
+                owner=owner, db=db, uid=trusted_uid, standalone=True,
+            )
+        proof = prove()
+        if proof[2] != instance:
+            raise ValueError("standalone_stop_instance_changed")
+        _write_unsealed_paused_receipt(journal, old, prior, old, "invoked", trusted_uid)
+        if prove() != proof:
+            raise ValueError("standalone_stop_identity_changed")
+        result = owner.continue_known_unsealed_shutdown(old, instance)
+        if not (isinstance(result, ShutdownResult) and result.ok is True
+                and result.runtime_stopped is True and result.scope == SCOPE_ALL):
+            raise ValueError("standalone_stop_final_shutdown_unproven")
+        _write_unsealed_paused_receipt(journal, old, prior, old, "completed", trusted_uid)
+        if not _unsealed_standalone_stop_completed(journal, prior, uid=trusted_uid):
+            raise ValueError("standalone_stop_completion_receipt_unproven")
+        return "READY: standalone PAPER STOP continuation confirmed; no update or restart"
+    except Exception as exc:
+        # A lost response or a second refusal retains the one-shot fence.
+        return ("BLOCKED: standalone_STOP_continuation_unproven:"
+                + type(exc).__name__ + ":" + str(exc).replace("\n", " ")[:160]
+                + "; no STOP replay or retry")
+
+
 def main(argv=None, *, _owner_update_and_start: bool = False,
          _sealed_backend_editor_only: bool = False) -> int:
     parser = _MaintenanceParser(description="Fail-closed one-action PAPER maintenance")
     parser.add_argument("sha")
-    parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal"),
+    parser.add_argument("--action", choices=("stop", "start", "update", "update-and-start", "provision-owner-pc", "telegram-recover", "update-take-closed", "github-status-enable", "github-diagnostic-enable", "owner-release-prepare", "update-after-readonly-stop-refusal", "stop-after-unsealed-refusal"),
                         help="single owner action: canonical STOP, PAPER START, or exact stable UPDATE")
     parser.add_argument("--env-file", type=Path, default=Path("/etc/bybitscanner/paper.env"))
     parser.add_argument("--wait-seconds", type=float, default=0)
@@ -4664,13 +4791,15 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
     parser.add_argument("--expected-old-backend", metavar="SHA",
                         help="exact installed Backend observed at the failed STOP")
     parser.add_argument("--expected-installed-sha", metavar="SHA",
-                        help="exact independently authorized predecessor for detached owner update")
+                        help="exact independently authorized installed release for staged owner operation")
     args = parser.parse_args(argv)
+    if args.action == "stop-after-unsealed-refusal" and args.expected_installed_sha is None:
+        parser.error("standalone STOP continuation requires an exact installed predecessor")
     if args.expected_installed_sha is not None and (
-            args.action not in ("update", "update-and-start")
+            args.action not in ("update", "update-and-start", "stop-after-unsealed-refusal")
             or re.fullmatch(r"[0-9a-f]{40}", args.expected_installed_sha) is None
             or args.expected_installed_sha == args.sha):
-        parser.error("expected-installed-sha requires a distinct exact owner UPDATE predecessor")
+        parser.error("expected-installed-sha requires a distinct exact owner operation predecessor")
     if args.action is not None:
         try:
             with _owner_action_lifecycle_guard():
@@ -4738,6 +4867,25 @@ def main(argv=None, *, _owner_update_and_start: bool = False,
                         return 2
                     print("READY: " + result)
                     return 0
+                if args.action == "stop-after-unsealed-refusal":
+                    # New recovery code runs only from the verified exact stage.
+                    # The installed release and all service files stay untouched.
+                    stage = Path("/var/lib") / ("bybitscanner-stage-git-" + args.sha)
+                    project_modules = tuple(
+                        (name, mod) for name, mod in sys.modules.items()
+                        if name in ("tools", "terminal")
+                        or name.startswith(("tools.", "terminal."))
+                    )
+                    if not _verified_staged_module_bootstrap(
+                        args.sha, stage, (("__main__", sys.modules[__name__]),) + project_modules,
+                    ):
+                        print("BLOCKED: standalone_STOP_stage_unproven; no mutation")
+                        return 2
+                    status = _continue_standalone_unsealed_stop(
+                        args.expected_installed_sha, env_file=args.env_file,
+                    )
+                    print(status)
+                    return 0 if status.startswith("READY:") else 2
                 if args.action == "stop":
                     status = _stop_exact_installed_paper_once(args.sha, env_file=args.env_file)
                     print(status)
