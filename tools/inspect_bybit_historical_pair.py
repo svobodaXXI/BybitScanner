@@ -134,6 +134,8 @@ def inspect_archive_pair(
 
     book_total = book_in = snapshots = deletes = 0
     last_seq = -1
+    tail_stamp = None
+    last_day_stamp = None
     have_snapshot = False
     try:
         with ZipFile(book_path) as archive:
@@ -160,8 +162,17 @@ def inspect_archive_pair(
                             or event.get("type") not in ("snapshot", "delta")):
                         raise ArchiveEvidenceError("foreign orderbook topic/symbol/type")
                     stamp = _timestamp_ms(event.get("cts", event.get("ts")))
-                    if not day_start <= stamp < day_end:
+                    if stamp < day_start or stamp >= day_end + 60_000:
                         raise ArchiveEvidenceError("foreign orderbook event date")
+                    if stamp >= day_end:
+                        if (last_day_stamp is None or last_day_stamp < day_end - 60_000
+                                or (tail_stamp is not None and stamp < tail_stamp)):
+                            raise ArchiveEvidenceError("foreign orderbook event date")
+                        tail_stamp = stamp
+                    else:
+                        if tail_stamp is not None:
+                            raise ArchiveEvidenceError("foreign orderbook event date")
+                        last_day_stamp = stamp
                     seq, update = data.get("seq"), data.get("u")
                     if (type(seq) is not int or type(update) is not int
                             or seq < 0 or update < 0):
