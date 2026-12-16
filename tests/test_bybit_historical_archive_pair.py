@@ -148,6 +148,32 @@ class HistoricalArchivePairTests(unittest.TestCase):
         with self.assertRaisesRegex(ArchiveEvidenceError, "date"):
             self.inspect()
 
+    def test_midnight_suffix_is_validated_but_excluded_from_window(self):
+        midnight = self.START + 86_400_000
+        self.book_events.extend([
+            self.event("delta", midnight - 100, 10, 20),
+            self.event("delta", midnight + 40, 11, 21),
+        ])
+        self.write_files()
+        result = self.inspect()
+        self.assertEqual(result.orderbook_rows, 4)
+        self.assertEqual(result.book_events_in_window, 2)
+        self.assertFalse(result.trading_authorized)
+        self.book_events.append(self.event("delta", midnight - 1, 12, 22))
+        self.write_files()
+        with self.assertRaisesRegex(ArchiveEvidenceError, "date"):
+            self.inspect()
+
+    def test_midnight_suffix_does_not_bypass_sequence_validation(self):
+        midnight = self.START + 86_400_000
+        self.book_events.extend([
+            self.event("delta", midnight - 100, 10, 20),
+            self.event("delta", midnight + 40, 11, 1),
+        ])
+        self.write_files()
+        with self.assertRaisesRegex(ArchiveEvidenceError, "ordered"):
+            self.inspect()
+
     def test_m5_only_interval_cannot_fake_M1_continuity(self):
         with self.assertRaisesRegex(ArchiveEvidenceError, "within one UTC day"):
             inspect_archive_pair(
