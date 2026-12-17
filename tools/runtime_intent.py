@@ -89,8 +89,8 @@ class Mismatch(Exception):
     """Something answered, but it is not the expected canonical dependency."""
 
 
-class BackendListenerStarting(Mismatch):
-    """A proven existing Backend listener may still be initializing HTTP."""
+class DependencyListenerStarting(Mismatch):
+    """An existing dependency listener may still be initializing HTTP."""
 
 
 class HttpResponse:
@@ -354,15 +354,15 @@ class RuntimeIntentBootstrap:
         self, name: str, probe: Callable[[], str], argv: list[str],
         child_env: Mapping[str, str] | None,
     ) -> None:
-        listener_starting: BackendListenerStarting | None = None
+        listener_starting: DependencyListenerStarting | None = None
 
         def probe_during_startup() -> str:
             nonlocal listener_starting
             try:
                 return probe()
-            except BackendListenerStarting as error:
+            except DependencyListenerStarting as error:
                 # The existing listener is not proof of health, but it is
-                # sufficient reason not to spawn another Backend. Use the
+                # sufficient reason not to spawn another dependency. Use the
                 # same bounded readiness window as the normal cold start.
                 if listener_starting is None:
                     self._out(f"Waiting for {name}: {error}")
@@ -395,7 +395,7 @@ class RuntimeIntentBootstrap:
         while True:
             try:
                 state = self._probe_backend()
-            except BackendListenerStarting:
+            except DependencyListenerStarting:
                 # systemd Type=simple can report started while the existing
                 # listener has not yet exposed /api/health. Wait for the same
                 # canonical Backend; never spawn/restart a second owner.
@@ -429,7 +429,7 @@ class RuntimeIntentBootstrap:
             except (LegacyOwnerUnproven, ValueError) as exc:
                 raise Mismatch("PAPER backend listener state cannot be proven; not starting another owner") from exc
             if listeners:
-                raise BackendListenerStarting("PAPER backend listener is alive but health is unavailable; not starting another owner")
+                raise DependencyListenerStarting("PAPER backend listener is alive but health is unavailable; not starting another owner")
             return ABSENT
         health = _json_or_none(response)
         if (
@@ -461,7 +461,7 @@ class RuntimeIntentBootstrap:
             except (LegacyOwnerUnproven, ValueError) as exc:
                 raise Mismatch("Telegram listener state cannot be proven; not starting another worker") from exc
             if listeners:
-                raise Mismatch("Telegram listener is alive but health is unavailable; not starting another worker")
+                raise DependencyListenerStarting("Telegram listener is alive but health is unavailable; not starting another worker")
             return ABSENT
         health = _json_or_none(response)
         if not isinstance(health, dict) or health.get("component") != "telegram_monitoring":
