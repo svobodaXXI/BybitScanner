@@ -452,12 +452,42 @@ def collect_portfolio_facts(
     ``robot_candidates``/``auto_decisions`` may be rows the caller already read
     inside the same decision transaction; they are never a cache across transactions.
     """
+    return _collect_account_portfolio_facts(
+        store, account, robot_candidates=robot_candidates, auto_decisions=auto_decisions,
+        _verified_robot_candidates=_verified_robot_candidates,
+        _read_snapshot_out=_read_snapshot_out, _source_terminal_snapshot=_source_terminal_snapshot)
+
+
+def collect_simulation_first_entry_portfolio_facts(store, account, *, _read_snapshot_out=None):
+    """Same portfolio calculations, limited to a pristine run-private first entry.
+
+    No caller-supplied rows, cached facts, or PAPER authority. Any prior
+    exposure, command, ownership, or protection obligation is unsupported.
+    """
+    return _collect_account_portfolio_facts(
+        store, account, _read_snapshot_out=_read_snapshot_out, simulation_first_entry=True)
+
+
+def _collect_account_portfolio_facts(
+    store, account, *, robot_candidates=None, auto_decisions=None,
+    _verified_robot_candidates=(), _read_snapshot_out=None,
+    _source_terminal_snapshot=None, simulation_first_entry=False,
+):
     facts = {"available": False, "reference_capital_usdt": 5000,
              "ro_usdt": RO_USDT, "cap_ro": CAP_RO, "new_reserve_ro": 1,
              "deferred_controls": {name: "NOT_EVALUATED" for name in DEFERRED}}
     try:
         paper_account = store.get_paper_account(account)
-        if account.value != "paper" or paper_account is None:
+        if simulation_first_entry:
+            import re
+
+            if (re.fullmatch(r"simulation:[0-9a-f]{32}", account.value) is None
+                    or not store.in_robot_admission_transaction() or paper_account is None
+                    or store.get_paper_account(TradingAccountId("paper")) is not None
+                    or store.get_robot_runtime_state(TradingAccountId("paper")) is not None
+                    or store.load_robot_candidates(TradingAccountId("paper"))):
+                raise Unavailable("isolated SIMULATION account is unavailable")
+        elif account.value != "paper" or paper_account is None:
             raise Unavailable("PAPER account is unavailable")
         # A persisted, potentially dispatched emergency close is NOT a bounded
         # 250-USDT RO. It might belong to an unprotected or replaced position.
@@ -471,7 +501,8 @@ def collect_portfolio_facts(
                 for symbol in sorted(quarantine)
             ]
             raise Unavailable("unproven emergency close prevents account risk attestation")
-        rows = store.load_paper_portfolio_rows(account)
+        rows = (store.load_simulation_first_entry_portfolio_rows(account)
+                if simulation_first_entry else store.load_paper_portfolio_rows(account))
         candidates = {c.candidate_id: c for c in (
             store.load_robot_candidates(account) if robot_candidates is None else robot_candidates)}
         verified_rows = tuple(_verified_robot_candidates)
@@ -481,6 +512,18 @@ def collect_portfolio_facts(
                        for candidate_id, candidate in verified.items())):
             raise Unavailable("verified candidate snapshot is inconsistent")
         trades = store.load_open_robot_trades(account)
+        if simulation_first_entry:
+            sole = next(iter(candidates.values()), None)
+            if (any(rows.values()) or trades or len(candidates) != 1
+                    or sole.trading_account_id != account or sole.status != "APPROVED"
+                    or sole.signal_snapshot.get("pattern") not in {"Falling Wedge", "Rising Wedge"}
+                    or (sole.robot_state or {}).get("execution") not in (None, {})
+                    or not store.prove_approved_candidate_never_traded(sole)
+                    or store.get_protection_projection(PositionKey(
+                        account, Category.LINEAR, sole.symbol, 0)) is not None
+                    or store.load_unresolved_paper_protection_obligations(account)
+                    or store.load_robot_auto_decisions(account)):
+                raise Unavailable("SIMULATION first-entry ledger is not pristine")
         if _read_snapshot_out is not None:
             if _read_snapshot_out:
                 raise ValueError("portfolio read snapshot output must be empty")
