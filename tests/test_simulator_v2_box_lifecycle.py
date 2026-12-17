@@ -455,9 +455,11 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         campaign, = result.campaign_reports
         self.assertEqual(campaign["admitted_at_ms"], 34 * 60_000)
         self.assertEqual(result.entry_fills, 1)
-        fill, = session.account.fills
-        self.assertEqual(fill.virtual_time_ms, 35 * 60_000)
-        self.assertEqual(fill.quantity, D("2"))
+        entry_fill, = [
+            fill for fill in session.account.fills if fill.side == "BUY"
+        ]
+        self.assertEqual(entry_fill.virtual_time_ms, 35 * 60_000)
+        self.assertEqual(entry_fill.quantity, D("2"))
 
     def test_verified_chunk_runner_uses_same_native_cycle(self):
         candles = [candle(index) for index in range(32)] + [
