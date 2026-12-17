@@ -3642,15 +3642,15 @@ class SQLiteStore:
         current = self._get_paper_limit_by_id(order_id.value)
         if current is not None and current.trading_account_id != trading_account_id:
             raise ValueError("PAPER limit account does not match active account")
-        action = self._connection.execute(
-            "SELECT operation, request_fingerprint, order_id FROM paper_limit_actions WHERE client_action_id = ?",
-            (client_action_id,),
-        ).fetchone()
-        if action is not None:
-            if action[0] != "cancel" or action[1] != request_fingerprint:
-                raise DuplicateIdentity("client action identity was reused with different intent")
-            return self.get_paper_limit(order_id.value, trading_account_id), False
         with self._transaction():
+            action = self._connection.execute(
+                "SELECT operation, request_fingerprint, order_id FROM paper_limit_actions WHERE client_action_id = ?",
+                (client_action_id,),
+            ).fetchone()
+            if action is not None:
+                if action[0] != "cancel" or action[1] != request_fingerprint:
+                    raise DuplicateIdentity("client action identity was reused with different intent")
+                return self.get_paper_limit(order_id.value, trading_account_id), False
             self._connection.execute(
                 "INSERT INTO paper_limit_actions VALUES (?, 'cancel', ?, NULL, ?)",
                 (client_action_id, request_fingerprint, updated_at_ms),
@@ -7531,10 +7531,12 @@ class SQLiteStore:
                    else self._transaction())
         with context:
             current = self._connection.execute(
-                "SELECT status FROM robot_candidates WHERE candidate_id=?", (candidate_id,),
+                "SELECT status, state_revision FROM robot_candidates WHERE candidate_id=?", (candidate_id,),
             ).fetchone()
             if current is None:
                 raise PersistenceError("Robot candidate does not exist")
+            if current["state_revision"] != expected_revision:
+                raise ConcurrentUpdate("Robot candidate state changed")
             if status not in ROBOT_CANDIDATE_TRANSITIONS[current["status"]]:
                 raise PersistenceError("Robot candidate lifecycle cannot move backwards")
             cursor = self._connection.execute(
