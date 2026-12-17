@@ -5,6 +5,7 @@ The production Robot monitor and ordered PaperRuntime process the new Box grid.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 import os
 import time
@@ -15,7 +16,8 @@ from terminal.application.robot_autopilot_shadow import (
     SOURCE_BOX_PLAN, SOURCE_SCANNER, admit_arrived_auto_candidate,
 )
 from terminal.application.robot_control import start_robot
-from terminal.domain.models import Category, PositionKey, Symbol
+from terminal.domain.models import Category, PositionKey, Symbol, Price, Quantity
+from terminal.market_data.models import PriceLevel
 from terminal.diary.reentry import ReentryDiaryReader
 from terminal.runtime.closed_candle_cache import CachedClosedCandleProvider
 from terminal.persistence.sqlite_store import SQLiteStore
@@ -258,8 +260,18 @@ class BoxRetryRealPaperE2E(MirrorStandaloneHarness):
                 take_price = Decimal(snapshot["plan"]["take_price"])
                 take_bid = take_price + instrument.tick_size
                 take_ask = take_bid + instrument.tick_size
-                book.set(SYMBOL, bid=take_bid, ask=take_ask)
-                take_book = _event_book(SYMBOL, bid=take_bid, ask=take_ask)
+                # Keep the polling provider non-marketable: only this ordered
+                # event can execute the EXIT, and no single level suffices.
+                qty = retry_trade.entry_quantity
+                first_qty = qty / Decimal("2")
+                take_book = replace(
+                    _event_book(SYMBOL, bid=take_bid, ask=take_ask),
+                    bids=(
+                        PriceLevel(Price(take_bid), Quantity(first_qty)),
+                        PriceLevel(Price(take_price), Quantity(qty)),
+                    ),
+                    available_depth=2,
+                )
                 runtime.call(lambda owner: owner.process_robot_market_event(
                     SYMBOL, take_book, event_id="box-retry-exit-take",
                     received_at_ms=take_book.received_at_ms,
@@ -289,6 +301,7 @@ class BoxRetryRealPaperE2E(MirrorStandaloneHarness):
                     })
                     self.fail(f"Box EXIT did not finalize retry trade: {diagnostic}")
                 self.assertEqual(closed.exit_reason, "TAKE")
+                self.assertEqual(closed.exit_price, (take_bid * first_qty + take_price * (qty - first_qty)) / qty)
                 self.assertGreater(closed.realized_pnl_usdt, 0)
                 self.assertEqual(candidate(second_id).status, "CLOSED")
                 self.assertIsNone(runtime.call(lambda owner:
