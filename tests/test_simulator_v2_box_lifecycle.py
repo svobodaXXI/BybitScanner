@@ -18,6 +18,10 @@ from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
 from research.simulator_v2.history import HistoryChunk
+from research.simulator_v2.historical_orderbook import BookState
+from research.simulator_v2.box_historical_market import (
+    HistoricalBoxMarketWindow, HistoricalBoxMinute,
+)
 from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, SimulationExecutionNotConnected,
 )
@@ -136,6 +140,55 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                    return_value=formation()):
             session.step(last_candle if last_candle is not None else candle(31))
         return session
+
+    def test_pinned_l2_and_admission_ports_are_atomic_and_causal(self):
+        session = self._detected_session("pinned_market_ports")
+        now_ms = session.virtual_time_ms
+        state = BookState(
+            symbol="BTCUSDT", available_at_ms=now_ms - 10,
+            engine_at_ms=now_ms - 11, update_id=17, sequence=23,
+            bids=((D("99.9"), D("12")), (D("99.8"), D("8"))),
+            asks=((D("100.1"), D("7")), (D("100.2"), D("9"))),
+        )
+        window = HistoricalBoxMarketWindow(
+            symbol="BTCUSDT", start_ms=now_ms - 60_000,
+            end_ms=now_ms + 60_000, book_sha256="a" * 64,
+            trade_sha256="b" * 64, depth=50, max_book_age_ms=100,
+            minutes=(HistoricalBoxMinute(
+                closed_at_ms=now_ms, prints=(), book=state,
+            ),),
+        )
+        with self.assertRaisesRegex(ValueError, "must be supplied together"):
+            ConnectedSimulationRobot(
+                session, tick_size=D("0.01"), terms=terms(),
+                historical_market=window,
+            )
+
+        decisions = []
+        denied = SimpleNamespace(admitted=False, normalized_quantity=None)
+
+        def preflight(request, identity):
+            decisions.append((request, identity))
+            return denied
+
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+            historical_market=window,
+            historical_admission_preflight=preflight,
+        ) as robot:
+            book = robot.market_book("BTCUSDT")
+            self.assertEqual(book.received_at_ms, now_ms - 10)
+            self.assertEqual(
+                [(level.price.value, level.quantity.amount) for level in book.bids],
+                [(D("99.9"), D("12")), (D("99.8"), D("8"))],
+            )
+            self.assertEqual(
+                [(level.price.value, level.quantity.amount) for level in book.asks],
+                [(D("100.1"), D("7")), (D("100.2"), D("9"))],
+            )
+            request, identity = object(), object()
+            self.assertIs(robot.market_preflight(request, identity), denied)
+            self.assertEqual(decisions, [(request, identity)])
 
     def test_native_market_order_side_translates_domain_enum_to_virtual_side(self):
         for side in (OrderSide.BUY, OrderSide.SELL):
