@@ -416,11 +416,31 @@ class ConnectedSimulationRobot:
             "accepted_pending", "awaiting next closed historical M1",
         )
 
-    def admit(self, observation: IkigaiObservation) -> BoxSimulationPreview:
+    def admit(
+        self, observation: IkigaiObservation, *,
+        decision_time_ms: int | None = None,
+        approved_at_ms: int | None = None,
+    ) -> BoxSimulationPreview:
         self._require_open()
         if not self.can_admit:
             raise ValueError("native symbol owner already has an active Box campaign")
-        preview = self.session.preview_ikigai_grid(observation, self.terms)
+        historical = decision_time_ms is not None or approved_at_ms is not None
+        now_ms = self.virtual_clock_ms()
+        if historical:
+            if (
+                type(decision_time_ms) is not int
+                or type(approved_at_ms) is not int
+                or not 0 <= decision_time_ms <= approved_at_ms <= now_ms
+                or observation.available_at_ms > now_ms
+            ):
+                raise ValueError("invalid historical Box decision/admission times")
+        else:
+            decision_time_ms = observation.available_at_ms
+            approved_at_ms = observation.available_at_ms
+        preview = self.session.preview_ikigai_grid(
+            observation, self.terms,
+            admission_at_ms=now_ms if historical else None,
+        )
         formation = observation.formation
         source, _ = persist_ikigai_box_plan(
             self._store, preview.plan, planner_version="SIMULATOR_NATIVE_REUSE_V1",
@@ -432,7 +452,7 @@ class ConnectedSimulationRobot:
                 "a_time_ms": observation.source_a_ms,
                 "b_time_ms": observation.source_b_ms,
             },
-            decision_time_ms=observation.available_at_ms,
+            decision_time_ms=decision_time_ms,
             anchor_a_price=Decimal(str(formation.anchor_start_price)),
             anchor_b_price=Decimal(str(formation.anchor_end_price)),
             frozen_f2618=Decimal(str(formation.fibonacci_2_618)),
@@ -441,7 +461,7 @@ class ConnectedSimulationRobot:
             entry_fee_rate=self.terms.entry_fee_rate,
             target_fee_rate=self.terms.exit_fee_rate,
             stop_fee_rate=self.terms.exit_fee_rate,
-            structural_stop=None, created_at_ms=observation.available_at_ms,
+            structural_stop=None, created_at_ms=approved_at_ms,
             trading_account_id=self.account_id,
         )
         self._source_candidate_id = source.candidate_id
@@ -450,7 +470,7 @@ class ConnectedSimulationRobot:
         self._store.handoff_box_plan_to_robot_for_account(
             source.candidate_id, trading_account_id=self.account_id,
             symbol=source.symbol, expected_snapshot_sha256=source.snapshot_sha256,
-            approved_at_ms=observation.available_at_ms,
+            approved_at_ms=approved_at_ms,
         )
         self._drive_robot()
         self._synchronize_exchange()
