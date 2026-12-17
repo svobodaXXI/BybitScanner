@@ -11,7 +11,9 @@ from geometry.ikigai_box import IkigaiBoxFormation
 from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
-from research.simulator_v2.box_backtest import _campaign_reports, run_verified_box_chunks
+from research.simulator_v2.box_backtest import (
+    HistoricalBoxAdmission, _campaign_reports, run_verified_box_chunks,
+)
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
@@ -382,6 +384,82 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             )[0]
             self.assertEqual(trade.exit_reason, "STOP")
             self.assertEqual(trade.fees_costs_usdt, expected_fees)
+
+    def test_explicit_historical_admission_preserves_durable_times(self):
+        session = self._detected_session("historical_box_times")
+        observation = session.ikigai_scanner.observations[-1]
+        with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                   return_value=None):
+            session.step(candle(32))
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            with self.assertRaisesRegex(ValueError, "stale Box"):
+                robot.admit(observation)
+            robot.admit(
+                observation,
+                decision_time_ms=31 * 60_000,
+                approved_at_ms=32 * 60_000 + 30_000,
+            )
+            records = robot._store.load_robot_candidates(robot.account_id)
+            source = next(item for item in records
+                          if item.candidate_id == robot.current_candidate_id)
+            admitted = next(item for item in records
+                            if item.candidate_id != robot.current_candidate_id)
+            self.assertEqual(source.signal_snapshot["decision_time_ms"],
+                             31 * 60_000)
+            self.assertEqual(admitted.approved_at_ms,
+                             32 * 60_000 + 30_000)
+            self.assertEqual(
+                admitted.signal_snapshot["source_box_candidate_id"],
+                source.candidate_id,
+            )
+
+    def test_verified_runner_delays_known_historical_admission(self):
+        candles = [candle(index) for index in range(32)] + [
+            candle(32, op="100", high="100", low="93.5", close="94"),
+            candle(33),
+            candle(34, op="100", high="100", low="93.5", close="94"),
+            candle(35),
+        ]
+        chunk = HistoryChunk(
+            symbol="BTCUSDT", start_ms=0, end_ms=36 * 60_000,
+            source_id="historical-admission-source", candles=tuple(candles),
+            sha256=_checksum(_rows(candles)),
+        )
+        session = VirtualReplaySession(
+            simulation_run_id="historical_admission", symbol="BTCUSDT",
+            initial_balance=D("1000"), maker_fee_rate=D("0.0002"),
+            taker_fee_rate=D("0.0006"),
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+
+        def detector(frame):
+            return formation() if len(frame) == 32 else None
+
+        pin = HistoricalBoxAdmission(
+            formation_id="1m:LONG:60000:120000",
+            decision_time_ms=31 * 60_000,
+            approved_at_ms=32 * 60_000 + 30_000,
+            admission_m1_ms=34 * 60_000,
+        )
+        with patch("research.simulator_v2.ikigai_observer.detect_ikigai_box",
+                   side_effect=detector):
+            result = run_verified_box_chunks(
+                session, (chunk,), start_ms=0,
+                end_inclusive_ms=35 * 60_000, terms=terms(),
+                historical_admissions=(pin,),
+            )
+        campaign, = result.campaign_reports
+        self.assertEqual(campaign["admitted_at_ms"], 34 * 60_000)
+        self.assertEqual(result.entry_fills, 1)
+        entry_fill, = [
+            fill for fill in session.account.fills if fill.side == "BUY"
+        ]
+        self.assertEqual(entry_fill.virtual_time_ms, 35 * 60_000)
+        self.assertEqual(entry_fill.quantity, D("2"))
 
     def test_verified_chunk_runner_uses_same_native_cycle(self):
         candles = [candle(index) for index in range(32)] + [
