@@ -1,4 +1,5 @@
 """Archive-only Wedge replay: real loaders/predicate, never native authorization."""
+from decimal import Decimal
 import gzip
 import hashlib
 import json
@@ -65,6 +66,30 @@ class HistoricalWedgeTests(unittest.TestCase):
             self.assertFalse(result['rest_overlap_proven'])
             self.assertFalse(result['admission_authorized'])
             self.assertEqual(result['execution_effect'], 'NONE')
+            self.assertEqual(len(list(Path(td).iterdir())), 2)
+
+    def test_native_admission_refuses_private_simulation_and_missing_receipt(self):
+        with TemporaryDirectory() as td:
+            args = self.fixture(Path(td))
+            result = sweep_pinned_wedge_impulse(**args, admission_probe_tick_size=Decimal('1'))
+            probe = result['first_precheck_match']['admission_probe']
+            self.assertTrue(probe['simulation_ready'])
+            self.assertFalse(probe['historical_runtime_proven'])
+            self.assertFalse(probe['historical_lineage_proven'])
+            self.assertEqual(probe['native_admission_rejection'],
+                             'COMMIT_RESERVATION_RUNTIME_NOT_READY')
+            self.assertEqual(probe['native_source_reads'], [])
+            self.assertIn('impulse receipt or quote clock unavailable', probe['native_quote_refusal'])
+            self.assertEqual(probe['inventory_before'], probe['inventory_after'])
+            self.assertEqual(probe['inventory_after'], {
+                'active_limits': 0, 'executions': 0, 'open_trades': 0,
+                'position_present': False, 'protection_present': False,
+                'protection_obligations': 0, 'reentry_attempt_present': False,
+                'candidate_unchanged': True, 'paper_runtime_present': False,
+                'paper_candidates': 0,
+            })
+            self.assertFalse(probe['admission_authorized'])
+            self.assertEqual(probe['execution_effect'], 'NONE')
             self.assertEqual(len(list(Path(td).iterdir())), 2)
 
     def test_cutoff_cannot_use_future_bracketing_print(self):

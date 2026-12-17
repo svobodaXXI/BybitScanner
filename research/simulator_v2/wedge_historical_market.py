@@ -11,6 +11,7 @@ from bisect import bisect_left
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from functools import lru_cache
 from heapq import merge
 from itertools import groupby
@@ -107,7 +108,8 @@ def _archive_window(cursor, times, *, newest_book, newest_trade, decision, known
 
 def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str,
                               book_path: Path, book_sha256: str,
-                              end_exclusive_ms: int) -> dict:
+                              end_exclusive_ms: int,
+                              admission_probe_tick_size: Decimal | None = None) -> dict:
     """Stop at the first positive native precheck or the bounded scope's end.
 
     Batch equal archive timestamps, expose only the past at decision=stamp+1,
@@ -218,6 +220,13 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
                              'minimum_depth_notional': str(absorption.minimum_depth_notional),
                          }),
                          'production_join': 'UNPROVEN_NO_INDEPENDENT_LIVE_SOURCE'}
+            if admission_probe_tick_size is not None:
+                from research.simulator_v2.wedge_historical_admission import (
+                    probe_historical_wedge_admission,
+                )
+                first_hit['admission_probe'] = probe_historical_wedge_admission(
+                    record, last_book, decision_ms=decision,
+                    tick_size=admission_probe_tick_size)
             break
     finally:
         stream.close()
@@ -243,13 +252,16 @@ def main():
     parser.add_argument('--book-path', type=Path, required=True)
     parser.add_argument('--book-sha256', required=True)
     parser.add_argument('--end-ms', type=int, required=True)
+    parser.add_argument('--admission-probe-tick-size', type=Decimal,
+                        help='explicit SIMULATION tick assumption; run native refusal probe')
     args = parser.parse_args()
     if args.candidate.is_symlink() or not 0 < args.candidate.stat().st_size <= 1_000_000:
         raise ValueError('explicit bounded candidate JSON required')
     candidate = json.loads(args.candidate.read_text(encoding='utf-8'))
     result = sweep_pinned_wedge_impulse(candidate=candidate, trade_path=args.trade_path,
                                        trade_sha256=args.trade_sha256, book_path=args.book_path,
-                                       book_sha256=args.book_sha256, end_exclusive_ms=args.end_ms)
+                                       book_sha256=args.book_sha256, end_exclusive_ms=args.end_ms,
+                                       admission_probe_tick_size=args.admission_probe_tick_size)
     print(json.dumps(result, default=str, indent=2))
 
 
