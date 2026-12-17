@@ -12,7 +12,7 @@ class HistoricalPatternFlowReplayTests(unittest.TestCase):
     def replay(self, rows, *, direction="SHORT"):
         with TemporaryDirectory() as directory:
             path = write_archive(
-                directory, rows, filename="WUSDT2026-09-18.csv.gz",
+                directory, rows, filename="WUSDT1970-01-01.csv.gz",
             )
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             return replay_pinned_pattern_flow(
