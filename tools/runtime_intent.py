@@ -93,6 +93,10 @@ class BackendListenerStarting(Mismatch):
     """A proven existing Backend listener may still be initializing HTTP."""
 
 
+class TelegramListenerStarting(Mismatch):
+    """An existing Telegram listener may still be initializing HTTP."""
+
+
 class HttpResponse:
     def __init__(self, status: int, body: bytes) -> None:
         self.status = status
@@ -354,7 +358,24 @@ class RuntimeIntentBootstrap:
         self, name: str, probe: Callable[[], str], argv: list[str],
         child_env: Mapping[str, str] | None,
     ) -> None:
-        state = probe()
+        listener_notice = None
+
+        def probe_once() -> str:
+            nonlocal listener_notice
+            try:
+                return probe()
+            except (BackendListenerStarting, TelegramListenerStarting) as error:
+                if self._systemd_managed:
+                    raise
+                # Desktop only: an occupied listener is never ABSENT.
+                # Wait read-only until the existing identity gate proves READY.
+                # Once the initial probe is done, _ensure never spawns again.
+                if listener_notice is None:
+                    self._out(f"Waiting for {name}: {error}")
+                listener_notice = str(error)
+                return STARTING
+
+        state = probe_once()
         if state == READY:
             return
         if state == ABSENT:
@@ -366,11 +387,12 @@ class RuntimeIntentBootstrap:
         deadline = self._monotonic() + READY_TIMEOUT_S
         while self._monotonic() < deadline:
             self._sleep(POLL_INTERVAL_S)
-            if probe() == READY:
+            if probe_once() == READY:
                 return
         owner = " (on Linux it is started by its systemd unit; nothing was spawned)" \
             if self._systemd_managed else ""
-        raise TimeoutError(f"{name} did not prove READY within {int(READY_TIMEOUT_S)} s{owner}")
+        observed = f"; observed: {listener_notice}" if listener_notice else ""
+        raise TimeoutError(f"{name} did not prove READY within {int(READY_TIMEOUT_S)} s{owner}{observed}")
 
     def wait_backend(self) -> int:
         """Readiness gate for dependent units: 0 once the canonical PAPER backend for the expected
@@ -445,7 +467,7 @@ class RuntimeIntentBootstrap:
             except (LegacyOwnerUnproven, ValueError) as exc:
                 raise Mismatch("Telegram listener state cannot be proven; not starting another worker") from exc
             if listeners:
-                raise Mismatch("Telegram listener is alive but health is unavailable; not starting another worker")
+                raise TelegramListenerStarting("Telegram listener is alive but health is unavailable; not starting another worker")
             return ABSENT
         health = _json_or_none(response)
         if not isinstance(health, dict) or health.get("component") != "telegram_monitoring":
