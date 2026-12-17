@@ -16,8 +16,10 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Callable
 
 from research.simulator_v2.session import VirtualReplaySession
+from research.simulator_v2.box_historical_market import HistoricalBoxMarketWindow
 from research.simulator_v2.ikigai_observer import IkigaiObservation
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationPreview, BoxSimulationRiskTerms
 from research.simulator_v2.virtual_account import VirtualFill
@@ -253,13 +255,26 @@ class ConnectedSimulationRobot:
     def __init__(
         self, session: VirtualReplaySession, *, tick_size: Decimal,
         terms: BoxSimulationRiskTerms,
+        historical_market: HistoricalBoxMarketWindow | None = None,
+        historical_admission_preflight: Callable[[object, object], object] | None = None,
     ) -> None:
         if not isinstance(session, VirtualReplaySession) or session.ikigai_scanner is None:
             raise TypeError("native Ikigai Scanner SIMULATION session required")
         if not isinstance(terms, BoxSimulationRiskTerms) or terms.tick_size != tick_size:
             raise ValueError("one explicit Box SIMULATION instrument profile required")
+        if (historical_market is None) != (historical_admission_preflight is None):
+            raise ValueError(
+                "pinned historical L2 and Admission preflight must be supplied together"
+            )
+        if (
+            historical_market is not None
+            and historical_market.symbol != session.account.symbol
+        ):
+            raise ValueError("pinned historical market symbol disagrees with SIMULATION")
         self.session = session
         self.terms = terms
+        self._historical_market = historical_market
+        self._historical_admission_preflight = historical_admission_preflight
         self.account_id = TradingAccountId("simulation:" + session.account.simulation_run_id)
         self._tick_size = tick_size
         self._closed = False
@@ -371,6 +386,41 @@ class ConnectedSimulationRobot:
 
     def market_book(self, symbol: str) -> NormalizedOrderBook | None:
         self._tick_size_for(symbol)
+        if self._historical_market is not None:
+            now_ms = self.virtual_clock_ms()
+            if not self._historical_market.start_ms <= now_ms < self._historical_market.end_ms:
+                return None
+            minute = next(
+                (
+                    item for item in reversed(self._historical_market.minutes)
+                    if item.book.available_at_ms <= now_ms
+                ),
+                None,
+            )
+            if minute is None:
+                return None
+            state = minute.book
+            if state.symbol != symbol or state.available_at_ms > now_ms:
+                raise SimulationExecutionNotConnected(
+                    "pinned historical L2 identity or causal time is invalid"
+                )
+            return NormalizedOrderBook(
+                symbol=Symbol(symbol),
+                bids=tuple(
+                    PriceLevel(Price(price), Quantity(quantity))
+                    for price, quantity in state.bids
+                ),
+                asks=tuple(
+                    PriceLevel(Price(price), Quantity(quantity))
+                    for price, quantity in state.asks
+                ),
+                health=BookHealth.READY,
+                received_at_ms=state.available_at_ms,
+                available_depth=min(len(state.bids), len(state.asks)),
+            )
+
+        # Legacy OHLC studies retain their existing deterministic model.  It is
+        # deliberately unreachable from the pinned production-proof boundary.
         candle = self.session.last_committed_minute
         if candle is None:
             return None
@@ -382,8 +432,14 @@ class ConnectedSimulationRobot:
             received_at_ms=candle.end_ms, available_depth=1,
         )
 
-    @staticmethod
-    def market_preflight(request, _identity):
+    def market_preflight(self, request, identity):
+        if self._historical_admission_preflight is not None:
+            result = self._historical_admission_preflight(request, identity)
+            if type(getattr(result, "admitted", None)) is not bool:
+                raise SimulationExecutionNotConnected(
+                    "historical Admission preflight returned no authoritative decision"
+                )
+            return result
         return SimpleNamespace(
             admitted=True,
             normalized_quantity=request.volume.amount / request.sizing_reference_price,
