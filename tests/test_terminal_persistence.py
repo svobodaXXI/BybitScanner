@@ -58,6 +58,29 @@ class TerminalPersistenceTests(unittest.TestCase):
     def open_store(self):
         return SQLiteStore.open(self.database_path, busy_timeout_ms=2500)
 
+    def test_paper_limit_cancel_rechecks_action_after_transaction_boundary(self):
+        from contextlib import contextmanager
+
+        kwargs = dict(
+            client_action_id="cancel-race", request_fingerprint="same-fingerprint",
+            order_id=OrderId("missing-order"), trading_account_id=TradingAccountId("paper"),
+            updated_at_ms=1000,
+        )
+        with self.open_store() as store, self.open_store() as competitor:
+            transaction = SQLiteStore._transaction
+
+            @contextmanager
+            def interleaved(instance):
+                if instance is store:
+                    self.assertEqual(competitor.cancel_paper_limit(**kwargs), (None, False))
+                with transaction(instance):
+                    yield
+
+            with mock.patch.object(SQLiteStore, "_transaction", interleaved):
+                self.assertEqual(store.cancel_paper_limit(**kwargs), (None, False))
+            with self.assertRaises(DuplicateIdentity):
+                store.cancel_paper_limit(**dict(kwargs, request_fingerprint="different"))
+
     @staticmethod
     def drop_v24_autopilot_objects(connection):
         # Downgrade fixtures built from the current schema must drop *all*
