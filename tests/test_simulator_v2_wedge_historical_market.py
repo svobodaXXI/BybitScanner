@@ -1,0 +1,90 @@
+"""Archive-only Wedge replay: real loaders/predicate, never native authorization."""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from research.simulator_v2.wedge_historical_market import sweep_pinned_wedge_impulse
+from scanner_geometry_cursor import (
+    build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
+)
+from terminal.application.robot_admission import candidate_snapshot_sha256
+from tests.test_robot_state_machine import _snapshot
+
+
+class HistoricalWedgeTests(unittest.TestCase):
+    def fixture(self, root):
+        frozen = _snapshot()
+        frozen.update(scanner_source_timeframe='1', scanner_source_candle_time_ms=60_000,
+                      robot_handoff_ready=True, robot_geometry=project_frozen_geometry_to_robot_1m(
+                          frozen['geometry'], source_timeframe='1'),
+                      scanner_geometry_cursor=build_scanner_geometry_cursor_anchor(
+                          geometry_index=100, source_candle_time_ms=60_000, timeframe='1'))
+        candidate = {'candidate_id': 'historical-test', 'symbol': 'TESTUSDT',
+                     'approved_at_ms': 120_000, 'snapshot_sha256': candidate_snapshot_sha256(frozen),
+                     'signal_snapshot': frozen}
+        trade_path = root / 'TESTUSDT1970-01-01.csv.gz'
+        with gzip.open(trade_path, 'wt', encoding='utf-8') as f:
+            f.write('timestamp,symbol,trdMatchID,price,size,side\n')
+            for i, t, p, q, side in ((1, '120.5', '98', '1', 'Sell'),
+                                      (2, '123', '98', '1', 'Sell'),
+                                      (3, '133', '100', '2', 'Buy'),
+                                      (4, '134', '101', '3', 'Buy'),
+                                      (5, '142', '101', '1', 'Buy'),
+                                      (6, '143', '90', '2', 'Sell')):
+                f.write(f'{t},TESTUSDT,t{i},{p},{q},{side}\n')
+        book_path = root / 'TESTUSDT.data'
+        frames = []
+        for i, stamp in enumerate((120000, 121000, 123100, 133100, 134100, 140500, 141500), 1):
+            initial = i == 1
+            crossed = i == 4
+            bids = [['98', '10']] if initial else [['98', '0'], ['100', '10']] if crossed else []
+            asks = [['99', '10']] if initial else [['99', '0'], ['102', '10']] if crossed else []
+            frames.append({'topic': 'orderbook.200.TESTUSDT', 'type': 'snapshot' if initial else 'delta',
+                           'ts': stamp, 'cts': stamp, 'data': {'s': 'TESTUSDT', 'u': i,
+                           'seq': 2*i, 'b': bids, 'a': asks}})
+        book_path.write_text('\n'.join(json.dumps(f) for f in frames)+'\n')
+        sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        return dict(candidate=candidate, trade_path=trade_path, trade_sha256=sha(trade_path),
+                    book_path=book_path, book_sha256=sha(book_path), end_exclusive_ms=144000)
+
+    def test_native_precheck_match_is_not_live_join_or_admission(self):
+        with TemporaryDirectory() as td:
+            args = self.fixture(Path(td))
+            result = sweep_pinned_wedge_impulse(**args)
+            hit = result['first_precheck_match']
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit['decision_ms'], 142001)
+            self.assertEqual(hit['crossing']['outside_print_at_ms'], 133000)
+            self.assertTrue(hit['crossing']['wave_accelerating'])
+            self.assertTrue(hit['reverse_timestamp_ties_precheck'])
+            self.assertEqual(hit['production_join'], 'UNPROVEN_NO_INDEPENDENT_LIVE_SOURCE')
+            self.assertFalse(result['host_receipts_proven'])
+            self.assertFalse(result['rest_overlap_proven'])
+            self.assertFalse(result['admission_authorized'])
+            self.assertEqual(result['execution_effect'], 'NONE')
+            self.assertEqual(len(list(Path(td).iterdir())), 2)
+
+    def test_cutoff_cannot_use_future_bracketing_print(self):
+        with TemporaryDirectory() as td:
+            args = self.fixture(Path(td))
+            result = sweep_pinned_wedge_impulse(**{**args, 'end_exclusive_ms': 142000})
+            self.assertIsNone(result['first_precheck_match'])
+            self.assertFalse(result['admission_authorized'])
+
+    def test_hash_mismatch_fails_before_market_evaluation(self):
+        with TemporaryDirectory() as td:
+            args = self.fixture(Path(td))
+            args['candidate']['snapshot_sha256'] = '0'*64
+            with self.assertRaisesRegex(ValueError, 'candidate identity/snapshot'):
+                sweep_pinned_wedge_impulse(**args)
+
+    def test_unpinned_market_archive_fails_closed(self):
+        with TemporaryDirectory() as td:
+            args = self.fixture(Path(td))
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                sweep_pinned_wedge_impulse(**{**args, 'trade_sha256': '0'*64})
+            with self.assertRaisesRegex(ValueError, 'archive SHA mismatch'):
+                sweep_pinned_wedge_impulse(**{**args, 'book_sha256': '0'*64})
