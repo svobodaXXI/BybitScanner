@@ -192,9 +192,9 @@ def run_verified_box_chunks(
             if visual_recorder is not None:
                 visual_recorder.record(active, robot, candle)
             return
-        observations = [
-            item for item in fresh if item.formation_id not in pins
-        ] + [
+        observations = (
+            [] if pins else fresh
+        ) + [
             observation for formation_id, observation in pending_pins.items()
             if pins[formation_id].admission_m1_ms == candle.end_ms
         ]
@@ -259,6 +259,7 @@ def run_verified_box_chunks(
             requested_end_inclusive_ms=end_inclusive_ms,
             scanner_box_observations=sum(
                 start_ms <= item.available_at_ms <= end_exclusive
+                and (not pins or item.formation_id in pins)
                 for item in session.ikigai_scanner.observations
             ),
             admitted_box_candidates=admitted,
