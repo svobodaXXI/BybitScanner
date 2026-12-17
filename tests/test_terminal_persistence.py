@@ -460,6 +460,13 @@ class TerminalPersistenceTests(unittest.TestCase):
                 "candidate-1", status="EXPIRED", robot_state={"phase": "EXPIRED_AT_APEX"},
                 expected_revision=1, updated_at_ms=1400,
             )
+            # A stale writer must see CAS failure, not an illegal transition.
+            with self.assertRaises(ConcurrentUpdate):
+                store.save_robot_candidate_state(
+                    "candidate-1", status="APPROVED", robot_state={},
+                    expected_revision=1, updated_at_ms=1500,
+                )
+            self.assertEqual(store.get_robot_candidate("candidate-1"), expired)
             with self.assertRaisesRegex(PersistenceError, "cannot move backwards"):
                 store.save_robot_candidate_state(
                     "candidate-1", status="APPROVED", robot_state={"phase": "WAITING_BREAKOUT"},
