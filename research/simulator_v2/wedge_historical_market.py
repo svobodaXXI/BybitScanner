@@ -169,15 +169,12 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
     Batch equal archive timestamps, expose only the past at decision=stamp+1,
     use the canonical geometry/acceleration/crossing and absorption functions,
     never pass archive-derived data off as independent live receipts. The
-    candidate's actual historical revision, portfolio and admission remain unknown.
+    A reconstructed source retains unknown lineage. An observed source may
+    exercise the isolated, rollback-only native preconditions diagnostic.
     """
     record = _record(candidate)
     observed = 'candidate' in candidate
     symbol, known = record.symbol.value, record.updated_at_ms
-    if observed and admission_probe_tick_size is not None:
-        # The existing refusal probe reconstructs its candidate at approval.
-        # It is not yet a binding of this independently observed revision.
-        raise ValueError('observed Wedge requires exact state-bound simulation Admission')
     direction = record.robot_state['direction']
     if type(end_exclusive_ms) is not int or not known < end_exclusive_ms:
         raise ValueError('invalid archive end')
@@ -283,9 +280,20 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
                 from research.simulator_v2.wedge_historical_admission import (
                     probe_historical_wedge_admission,
                 )
-                first_hit['admission_probe'] = probe_historical_wedge_admission(
-                    record, last_book, decision_ms=decision,
-                    tick_size=admission_probe_tick_size)
+                if observed:
+                    from research.simulator_v2.wedge_historical_admission import (
+                        _probe_observed_wedge_admission,
+                    )
+                    first_hit['admission_probe'] = _probe_observed_wedge_admission(
+                        candidate, record, last_book, decision_ms=decision,
+                        tick_size=admission_probe_tick_size, window=window,
+                        crossing=crossing, transition=transition, print_count=right-left,
+                        trade_sha256=trade_sha256, book_sha256=book_sha256,
+                        reverse_timestamp_ties_precheck=reverse_ok)
+                else:
+                    first_hit['admission_probe'] = probe_historical_wedge_admission(
+                        record, last_book, decision_ms=decision,
+                        tick_size=admission_probe_tick_size)
             break
     finally:
         stream.close()

@@ -112,6 +112,89 @@ class HistoricalWedgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'invalid archive end'):
                 sweep_pinned_wedge_impulse(**args)
 
+    def observed_positive_fixture(self, root):
+        # A wholly synthetic archive fixture, shifted to support a prior-day
+        # virtual deposit. These are not exchange or host receipts.
+        args = self.observed_fixture(root)
+        src = args['candidate']
+        c = src['candidate']
+        shift = 172800000
+        c['updated_at_ms'] = 120001 + shift
+        c['approved_at_ms'] += shift
+        snapshot = c['signal_snapshot']
+        snapshot['scanner_source_candle_time_ms'] += shift
+        snapshot['scanner_geometry_cursor']['source_candle_time_ms'] += shift
+        snapshot['geometry']['touches'] = {
+            'lower_touch_points': [{'price': '99', 'counted': True}]}
+        snapshot['geometry']['pair_metrics'] = {'reference_price': '100', 'start_width': '25'}
+        snapshot['robot_geometry'] = project_frozen_geometry_to_robot_1m(
+            snapshot['geometry'], source_timeframe='1')
+        digest = candidate_snapshot_sha256(snapshot)
+        c['snapshot_sha256'] = digest
+        c['robot_state']['entry_capital_stage'] = {
+            'stage': 'TARGETING_ONLY_V1', 'snapshot_sha256': digest}
+        d = src['admission_decisions'][0]
+        d['evaluated_at_ms'] += shift
+        d['snapshot_sha256'] = digest
+        d['source_identity'] = f"{c['candidate_id']}:{digest}"
+        old_trade = args['trade_path']
+        new_trade = root / 'TESTUSDT1970-01-03.csv.gz'
+        with gzip.open(old_trade, 'rt') as f, gzip.open(new_trade, 'wt') as out:
+            out.write(f.readline())
+            for line in f:
+                stamp, rest = line.split(',', 1)
+                out.write(str(Decimal(stamp) + Decimal(shift) / 1000) + ',' + rest)
+        book = args['book_path']
+        frames = [json.loads(line) for line in book.read_text().splitlines()]
+        for frame in frames:
+            frame['ts'] += shift
+            frame['cts'] += shift
+        # Fresh executable L2 at the decision cut (no future quote).
+        last = dict(frames[-1])
+        last.update(ts=shift + 142000, cts=shift + 142000)
+        last['data'] = {**last['data'], 'u': 8, 'seq': 16}
+        frames.append(last)
+        book.write_text('\n'.join(json.dumps(f) for f in frames) + '\n')
+        args.update(trade_path=new_trade,
+                    trade_sha256=hashlib.sha256(new_trade.read_bytes()).hexdigest(),
+                    book_sha256=hashlib.sha256(book.read_bytes()).hexdigest(),
+                    end_exclusive_ms=args['end_exclusive_ms'] + shift)
+        return args
+
+    def test_observed_archive_bound_to_native_reservation_and_capital_without_order(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_positive_fixture(Path(td))
+            result = sweep_pinned_wedge_impulse(**args, admission_probe_tick_size=Decimal('1'))
+            hit = result['first_precheck_match']
+            self.assertIsNotNone(hit, result['status_counts'])
+            proof = hit['admission_probe']
+            self.assertTrue(proof['archive_source_valid'], proof)
+            self.assertEqual(proof['source_revision'], 2)
+            self.assertEqual(proof['simulation_candidate_revision'], 1)
+            self.assertEqual(proof['campaign_risk_usdt'], '4.5500')
+            self.assertEqual(Decimal(proof['account_risk_limit_usdt']), Decimal('100'))
+            self.assertTrue(proof['entry_capital_proven'])
+            self.assertEqual(proof['maximum_loss_usdt'], '4.5500')
+            self.assertEqual(proof['blocker'], 'SIMULATION_INSTRUMENT_AND_PROTECTED_EXECUTOR_UNBOUND')
+            self.assertGreaterEqual(Decimal(proof['quote_preview']['net_rr']), Decimal('2'))
+            self.assertFalse(proof['admission_authorized'])
+            self.assertFalse(proof['host_receipts_proven'])
+            self.assertTrue(proof['inventory_after']['candidate_unchanged'])
+            self.assertFalse(any(value for key, value in proof['inventory_after'].items()
+                                 if key != 'candidate_unchanged'))
+
+    def test_observed_archive_bad_tick_refuses_and_rolls_back(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_positive_fixture(Path(td))
+            result = sweep_pinned_wedge_impulse(**args, admission_probe_tick_size=Decimal('7'))
+            proof = result['first_precheck_match']['admission_probe']
+            self.assertEqual(proof['blocker'], 'SIMULATION_QUOTE_ECONOMICS_REFUSED')
+            self.assertNotIn('quote_preview', proof)
+            self.assertFalse(proof['admission_authorized'])
+            self.assertTrue(proof['inventory_after']['candidate_unchanged'])
+            self.assertFalse(any(value for key, value in proof['inventory_after'].items()
+                                 if key != 'candidate_unchanged'))
+
     def test_native_precheck_match_is_not_live_join_or_admission(self):
         with TemporaryDirectory() as td:
             args = self.fixture(Path(td))

@@ -61,13 +61,21 @@ def _number(value):
     return number
 
 
-def _targeting_pristine(store, account, candidate):
+def _targeting_pristine(store, account, candidate, *, simulation_first_entry=False):
     """Only exact native unsubmitted targeting; never a STOP retry."""
     state = candidate.robot_state or {}
     pattern = candidate.signal_snapshot.get("pattern")
     direction = {**dict.fromkeys(TRIANGLE_PATTERNS | HEAD_SHOULDERS_PATTERNS), "Falling Wedge": "LONG",
                  "Rising Wedge": "SHORT"}
-    if (account.value != "paper" or candidate.status != "APPROVED"
+    if simulation_first_entry:
+        import re
+
+        account_allowed = (re.fullmatch(r"simulation:[0-9a-f]{32}", account.value) is not None
+                           and store.in_robot_admission_transaction()
+                           and pattern in {"Falling Wedge", "Rising Wedge"})
+    else:
+        account_allowed = account.value == "paper"
+    if (not account_allowed or candidate.status != "APPROVED"
             or candidate.trading_account_id != account
             or state.get("pattern") != pattern
             or state.get("execution") not in (None, {})):
@@ -153,6 +161,7 @@ def _batch_pristine_targeting(
 def _unreserved_targeting(
     store, account, candidate, *, verified_candidate=None,
     batch_proof: RobotPristineTargetingProof | None = None,
+    simulation_first_entry=False,
 ):
     """Recheck only explicitly marked candidates; ambiguous legacy stays reserved."""
     state = candidate.robot_state or {}
@@ -168,9 +177,10 @@ def _unreserved_targeting(
     return (full is not None and full.snapshot_sha256 == candidate.snapshot_sha256
             and full.state_revision == candidate.state_revision
             and full.robot_state == candidate.robot_state
-            and ((batch_proof is not None
+            and ((not simulation_first_entry and batch_proof is not None
                   and _batch_pristine_targeting(account, full, batch_proof))
-                 or _targeting_pristine(store, account, full)))
+                 or _targeting_pristine(store, account, full,
+                                       simulation_first_entry=simulation_first_entry)))
 
 
 def stage_native_wedge_targeting(store, account, record, *, now_ms):
@@ -685,7 +695,8 @@ def _collect_account_portfolio_facts(
             if c.status in {"APPROVED", "OPEN"}:
                 if _unreserved_targeting(
                         store, account, c, verified_candidate=verified.get(c.candidate_id),
-                        batch_proof=batch_proofs.get(c.candidate_id)):
+                        batch_proof=batch_proofs.get(c.candidate_id),
+                        simulation_first_entry=simulation_first_entry):
                     # Symbol ownership survives; only the monetary RO is deferred.
                     symbols.add(c.symbol.value)
                     targeting_ideas.append({"candidate_id": c.candidate_id, "symbol": c.symbol.value,
