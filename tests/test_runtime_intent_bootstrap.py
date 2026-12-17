@@ -153,6 +153,48 @@ class RuntimeIntentBootstrapTests(unittest.TestCase):
         self.assertEqual([name for name, _ in self.world.spawns], ["PAPER backend"])
         self.assertEqual(len(self.world.posts), 1)
 
+    def _bootstrap_with_backend_listener(self, listener_probe):
+        return RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, python="python.exe", sleep=self.world.sleep,
+            monotonic=lambda: self.world.now, out=self.world.lines.append,
+            listener_probe=listener_probe,
+        )
+
+    def test_existing_backend_listener_waits_for_health_then_sends_one_intent(self):
+        self.world.backend = [None, None, self.world.backend_health()]
+        bootstrap = self._bootstrap_with_backend_listener(lambda host, port: (14720,))
+        self.assertEqual(bootstrap.run("ALL"), 0)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [(INTENT_URL, {"intent": "ALL"})])
+
+    def test_cold_backend_listener_waits_after_single_spawn(self):
+        self.world.backend = None
+        self.world.after_spawn["PAPER backend"] = [None, None, self.world.backend_health()]
+        bootstrap = self._bootstrap_with_backend_listener(
+            lambda host, port: (14720,) if self.world.spawns else (),
+        )
+        self.assertEqual(bootstrap.run("ALL"), 0)
+        self.assertEqual([name for name, _ in self.world.spawns], ["PAPER backend"])
+        self.assertEqual(self.world.posts, [(INTENT_URL, {"intent": "ALL"})])
+
+    def test_existing_backend_listener_wrong_identity_after_wait_fails_closed(self):
+        self.world.backend = [None, self.world.backend_health(database_identity="0" * 64)]
+        bootstrap = self._bootstrap_with_backend_listener(lambda host, port: (14720,))
+        self.assertEqual(bootstrap.run("ALL"), 1)
+        self.assertGreater(self.world.now, 0)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [])
+
+    def test_existing_backend_listener_disappears_never_respawns_within_wait(self):
+        self.world.backend = None
+        listeners = iter([(14720,)])
+        bootstrap = self._bootstrap_with_backend_listener(lambda host, port: next(listeners, ()))
+        self.assertEqual(bootstrap.run("ALL"), 1)
+        self.assertGreaterEqual(self.world.now, runtime_intent.READY_TIMEOUT_S)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [])
+
     def test_wrong_backend_identity_fails_before_any_spawn_or_intent(self):
         for health in (
             self.world.backend_health(database_identity="0" * 64),

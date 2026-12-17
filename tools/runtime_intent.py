@@ -354,7 +354,22 @@ class RuntimeIntentBootstrap:
         self, name: str, probe: Callable[[], str], argv: list[str],
         child_env: Mapping[str, str] | None,
     ) -> None:
-        state = probe()
+        listener_starting: BackendListenerStarting | None = None
+
+        def probe_during_startup() -> str:
+            nonlocal listener_starting
+            try:
+                return probe()
+            except BackendListenerStarting as error:
+                # The existing listener is not proof of health, but it is
+                # sufficient reason not to spawn another Backend. Use the
+                # same bounded readiness window as the normal cold start.
+                if listener_starting is None:
+                    self._out(f"Waiting for {name}: {error}")
+                listener_starting = error
+                return STARTING
+
+        state = probe_during_startup()
         if state == READY:
             return
         if state == ABSENT:
@@ -366,11 +381,12 @@ class RuntimeIntentBootstrap:
         deadline = self._monotonic() + READY_TIMEOUT_S
         while self._monotonic() < deadline:
             self._sleep(POLL_INTERVAL_S)
-            if probe() == READY:
+            if probe_during_startup() == READY:
                 return
         owner = " (on Linux it is started by its systemd unit; nothing was spawned)" \
             if self._systemd_managed else ""
-        raise TimeoutError(f"{name} did not prove READY within {int(READY_TIMEOUT_S)} s{owner}")
+        detail = f"; observed during startup: {listener_starting}" if listener_starting else ""
+        raise TimeoutError(f"{name} did not prove READY within {int(READY_TIMEOUT_S)} s{owner}{detail}")
 
     def wait_backend(self) -> int:
         """Readiness gate for dependent units: 0 once the canonical PAPER backend for the expected
