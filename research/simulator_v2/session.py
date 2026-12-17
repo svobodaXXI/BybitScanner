@@ -172,8 +172,14 @@ class VirtualReplaySession:
 
     def preview_ikigai_grid(
         self, observation: IkigaiObservation, terms: BoxSimulationRiskTerms,
+        *, admission_at_ms: int | None = None,
     ):
-        """Original Box P1..P4/risk validation, never submit."""
+        """Original Box P1..P4/risk validation, never submit.
+
+        admission_at_ms is an explicit historical-replay gate. Omitting it
+        preserves immediate Scanner admission; supplying it permits only an
+        already committed observation at the current closed-M1 boundary.
+        """
         if self.ikigai_scanner is None or self.virtual_time_ms is None:
             raise ValueError("confirmed local Ikigai Scanner required")
         if self.timeline.paused_stage is not None or (
@@ -184,8 +190,15 @@ class VirtualReplaySession:
             item is observation for item in self.ikigai_scanner.observations
         ):
             raise ValueError("Box is not committed by this Scanner")
-        if observation.available_at_ms != self.virtual_time_ms:
-            raise ValueError("stale Box needs separate late-admission policy")
+        if admission_at_ms is None:
+            if observation.available_at_ms != self.virtual_time_ms:
+                raise ValueError("stale Box needs separate late-admission policy")
+        elif (
+            type(admission_at_ms) is not int
+            or admission_at_ms != self.virtual_time_ms
+            or observation.available_at_ms > admission_at_ms
+        ):
+            raise ValueError("invalid historical Box admission boundary")
         if self.exchange.pending is not None or self.exchange.active_protection is not None:
             raise ValueError("virtual exchange is occupied")
         if self.account.snapshot(
