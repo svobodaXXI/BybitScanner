@@ -25,6 +25,27 @@ from research.simulator_v2.wedge_backtest import _valid_window
 
 
 @dataclass(frozen=True)
+class HistoricalBoxAdmission:
+    """Pinned production times for one known Box formation in replay."""
+
+    formation_id: str
+    decision_time_ms: int
+    approved_at_ms: int
+    admission_m1_ms: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.formation_id, str) or not self.formation_id
+            or type(self.decision_time_ms) is not int
+            or type(self.approved_at_ms) is not int
+            or type(self.admission_m1_ms) is not int
+            or not 0 <= self.decision_time_ms <= self.approved_at_ms <= self.admission_m1_ms
+            or self.admission_m1_ms % MINUTE_MS
+        ):
+            raise ValueError("invalid historical Box admission pin")
+
+
+@dataclass(frozen=True)
 class BoxBacktestResult:
     report: ReplayReport
     requested_start_ms: int
@@ -129,32 +150,62 @@ def run_verified_box_chunks(
     session: VirtualReplaySession, chunks: Iterable[HistoryChunk], *,
     start_ms: int, end_inclusive_ms: int, terms: BoxSimulationRiskTerms,
     visual_recorder: BoxVisualReplay | None = None,
+    historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     if session.ikigai_scanner is None:
         raise ValueError("native Ikigai Scanner is required")
+    if (
+        not isinstance(historical_admissions, tuple)
+        or any(not isinstance(item, HistoricalBoxAdmission)
+               for item in historical_admissions)
+    ):
+        raise TypeError("historical Box admissions must be a tuple of pins")
+    pins = {item.formation_id: item for item in historical_admissions}
+    if len(pins) != len(historical_admissions) or any(
+        not start_ms <= item.admission_m1_ms < end_exclusive
+        for item in historical_admissions
+    ):
+        raise ValueError("historical Box admission pins conflict with replay window")
     robot: ConnectedSimulationRobot | None = None
     admitted = 0
     consumed: set[str] = set()
+    pending_pins = {}
+    matched_pins: set[str] = set()
     campaign_starts: list[tuple[str, VirtualAccountSnapshot]] = []
 
     def on_close(active: VirtualReplaySession, candle) -> None:
         nonlocal robot, admitted
         if robot is not None:
             robot.after_committed_minute()
+        fresh = [
+            item for item in active.ikigai_scanner.observations
+            if item.available_at_ms == candle.end_ms and item.formation_id not in consumed
+        ]
+        for observation in fresh:
+            pin = pins.get(observation.formation_id)
+            if pin is not None:
+                if observation.available_at_ms > pin.admission_m1_ms:
+                    raise ValueError("historical Box pin predates Scanner observation")
+                pending_pins[observation.formation_id] = observation
         if candle.start_ms < start_ms or candle.end_ms >= end_exclusive:
             if visual_recorder is not None:
                 visual_recorder.record(active, robot, candle)
             return
         observations = [
-            item for item in active.ikigai_scanner.observations
-            if item.available_at_ms == candle.end_ms and item.formation_id not in consumed
+            item for item in fresh if item.formation_id not in pins
+        ] + [
+            observation for formation_id, observation in pending_pins.items()
+            if pins[formation_id].admission_m1_ms == candle.end_ms
         ]
         for observation in observations:
             consumed.add(observation.formation_id)
+            pin = pins.get(observation.formation_id)
             if robot is not None and not robot.can_admit:
                 # One native symbol owner at a time. A later signal is observed
                 # but cannot stack onto an active Robot campaign.
+                if pin is not None:
+                    raise ValueError("historical Box admission blocked by active campaign")
                 continue
             if robot is None:
                 robot = ConnectedSimulationRobot(
@@ -165,7 +216,14 @@ def run_verified_box_chunks(
             )
             if before.position_quantity:
                 raise ValueError("Box admission lacks flat accounting boundary")
-            robot.admit(observation)
+            robot.admit(
+                observation,
+                decision_time_ms=None if pin is None else pin.decision_time_ms,
+                approved_at_ms=None if pin is None else pin.approved_at_ms,
+            )
+            if pin is not None:
+                matched_pins.add(observation.formation_id)
+                pending_pins.pop(observation.formation_id, None)
             candidate_id = robot.current_candidate_id
             if not candidate_id:
                 raise ValueError("Box admission lacks source identity")
@@ -178,6 +236,8 @@ def run_verified_box_chunks(
 
     try:
         report = run_verified_chunks(session, chunks, on_committed_m1=on_close)
+        if matched_pins != set(pins):
+            raise ValueError("historical Box admission pin was not reproduced")
         if report.last_closed_ms != end_exclusive:
             raise ValueError("verified market history does not reach chosen inclusive end")
         final = session.account.snapshot(
@@ -229,6 +289,7 @@ def run_cached_box_trade_range(
     capture_replay: bool = False,
     on_replay_events: Callable[[list[dict[str, object]]], None] | None = None,
     historical_sources: HistoricalBoxSources | None = None,
+    historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     _, archive_start, archive_end = _ordered_proofs(
@@ -288,6 +349,7 @@ def run_cached_box_trade_range(
             session, chunks(), start_ms=start_ms,
             end_inclusive_ms=end_inclusive_ms, terms=terms,
             visual_recorder=recorder,
+            historical_admissions=historical_admissions,
         ),
         archive_proofs=selected,
         historical_market=historical_market,
