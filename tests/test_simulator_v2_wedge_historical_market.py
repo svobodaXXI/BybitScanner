@@ -7,7 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from research.simulator_v2.wedge_historical_market import sweep_pinned_wedge_impulse
+from research.simulator_v2.wedge_historical_market import _record, sweep_pinned_wedge_impulse
+from robot_state_machine import initialize_state
 from scanner_geometry_cursor import (
     build_scanner_geometry_cursor_anchor, project_frozen_geometry_to_robot_1m,
 )
@@ -50,6 +51,66 @@ class HistoricalWedgeTests(unittest.TestCase):
         sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
         return dict(candidate=candidate, trade_path=trade_path, trade_sha256=sha(trade_path),
                     book_path=book_path, book_sha256=sha(book_path), end_exclusive_ms=144000)
+
+    def observed_fixture(self, root):
+        args = self.fixture(root)
+        old = args['candidate']
+        state, _ = initialize_state({'status': 'APPROVED', 'timeframe': '1',
+                                     'signal_snapshot': old['signal_snapshot']})
+        cid, digest = old['candidate_id'], old['snapshot_sha256']
+        source = {
+            'candidate': {**old, 'symbol': {'value': old['symbol']},
+                          'trading_account_id': {'value': 'paper'}, 'status': 'APPROVED',
+                          'updated_at_ms': 121000, 'state_revision': 2, 'robot_state': state},
+            'attempt': 1, 'reserved_risk': '4.5500',
+            'admission_decisions': [{
+                'candidate_ref': cid, 'resulting_candidate_id': cid,
+                'trading_account_id': {'value': 'paper'}, 'symbol': {'value': old['symbol']},
+                'pattern': old['signal_snapshot']['pattern'],
+                'snapshot_sha256': digest, 'source_identity': f'{cid}:{digest}',
+                'mode': 'PAPER_AUTO', 'outcome': 'ALLOW', 'reason_code': 'ELIGIBLE',
+                'evaluated_at_ms': old['approved_at_ms'],
+                'facts_json': json.dumps({'candidate_fresh': True, 'candidate_executable': True,
+                    'candidate_valid': True, 'protection_healthy': True,
+                    'reconciliation_clear': True, 'symbol_owned': False}),
+            }],
+        }
+        args['candidate'] = source
+        return args
+
+    def test_observed_source_preserves_revision_and_causal_cutoff(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_fixture(Path(td))
+            rec = _record(args['candidate'])
+            self.assertEqual((rec.approved_at_ms, rec.updated_at_ms, rec.state_revision),
+                             (120000, 121000, 2))
+            self.assertEqual(rec.robot_state, args['candidate']['candidate']['robot_state'])
+            result = sweep_pinned_wedge_impulse(**args)
+            self.assertFalse(result['initial_candidate_state_reconstructed'])
+            self.assertEqual(result['approved_ms'], 120000)
+            self.assertEqual(result['source_state_available_ms'], 121000)
+            self.assertEqual(result['source_state_revision'], 2)
+            self.assertFalse(result['admission_authorized'])
+            self.assertEqual(result['execution_effect'], 'NONE')
+
+    def test_observed_source_rejects_mismatched_lineage_or_risk(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_fixture(Path(td))
+            src = args['candidate']
+            src['reserved_risk'] = '99'
+            with self.assertRaises(ValueError):
+                _record(src)
+            src['reserved_risk'] = '4.5500'
+            src['admission_decisions'][0]['resulting_candidate_id'] = 'foreign'
+            with self.assertRaises(ValueError):
+                _record(src)
+
+    def test_observed_source_cannot_run_before_state_timestamp(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_fixture(Path(td))
+            args['end_exclusive_ms'] = 121000
+            with self.assertRaisesRegex(ValueError, 'invalid archive end'):
+                sweep_pinned_wedge_impulse(**args)
 
     def test_native_precheck_match_is_not_live_join_or_admission(self):
         with TemporaryDirectory() as td:

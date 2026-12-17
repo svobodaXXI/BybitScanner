@@ -20,12 +20,13 @@ from pathlib import Path
 
 from robot_state_machine import initialize_state, wedge_flow_bounds
 from terminal.application.robot_admission import candidate_snapshot_sha256
+from terminal.application.robot_reentry_adapter import proven_pattern_entry
 from terminal.persistence.sqlite_store import RobotCandidateRecord, Symbol, TradingAccountId
 from terminal.market_data.impulse_observation import PublicTradeObservation
 from terminal.market_data.passive_box_replay import (
     RECENT_BOX_WINDOW_MS, RECENT_BOX_MAX_AGE_MS, L200BookCursor,
     native_boundary_window_actionable, _recent_print_transition,
-    _boundary_crossing_facts, join_wedge_recent_prints,
+    _boundary_crossing_facts, join_wedge_recent_prints, wedge_recent_directions,
 )
 from terminal.market_data.sustained_absorption import (
     AvailablePrint, ReconstructedBook, observe_sustained_absorption,
@@ -44,7 +45,60 @@ class _ArchivePrint:
     quantity: object
 
 
+def _observed_record(source):
+    """Validate a recorded approval/attempt observation, not a live receipt.
+
+    Use the last persisted state timestamp as the earliest possible archive
+    observation, never backdate it to the approval or reinitialize its revision.
+    The input is exported evidence, not independent source attestation.
+    """
+    try:
+        c = source['candidate']
+        snapshot, state = c['signal_snapshot'], c['robot_state']
+        symbol, cid = c['symbol']['value'], c['candidate_id']
+        digest = candidate_snapshot_sha256(snapshot)
+        approved, updated, revision = (c['approved_at_ms'], c['updated_at_ms'],
+                                       c['state_revision'])
+        if (c['trading_account_id'] != {'value': 'paper'}
+                or c['status'] != 'APPROVED'
+                or not isinstance(cid, str) or not cid
+                or snapshot.get('symbol') != symbol or digest != c['snapshot_sha256']
+                or any(type(v) is not int for v in (approved, updated, revision))
+                or not 0 < approved <= updated or revision < 1
+                or type(source['attempt']) is not int or source['attempt'] != 1):
+            raise ValueError('observed Wedge identity/state unproven')
+        proof = proven_pattern_entry(snapshot, now_ms=approved)
+        if proof is None or proof.risk_reservation_usdt != Decimal(source['reserved_risk']):
+            raise ValueError('observed Wedge original risk unproven')
+        decisions = source['admission_decisions']
+        if not isinstance(decisions, list) or len(decisions) != 1:
+            raise ValueError('observed Wedge approval ambiguous')
+        d = decisions[0]
+        if (d['trading_account_id'] != {'value': 'paper'}
+                or d['symbol'] != {'value': symbol} or d['pattern'] != proof.pattern
+                or d['candidate_ref'] != cid or d['resulting_candidate_id'] != cid
+                or d['snapshot_sha256'] != digest or d['source_identity'] != f'{cid}:{digest}'
+                or (d['mode'], d['outcome'], d['reason_code']) != ('PAPER_AUTO', 'ALLOW', 'ELIGIBLE')
+                or d['evaluated_at_ms'] != approved):
+            raise ValueError('observed Wedge approval lineage mismatch')
+        facts = json.loads(d['facts_json'])
+        if (facts.get('symbol_owned') is not False or any(facts.get(k) is not True for k in (
+                'candidate_fresh', 'candidate_executable', 'candidate_valid',
+                'protection_healthy', 'reconciliation_clear'))):
+            raise ValueError('observed Wedge approval facts unproven')
+        record = RobotCandidateRecord(cid, TradingAccountId('paper'), Symbol(symbol),
+                                      'APPROVED', snapshot, digest, state, revision,
+                                      approved, updated)
+        if wedge_recent_directions(record, decision_ms=updated) != (proof.direction,):
+            raise ValueError('observed Wedge pre-breakout state unproven')
+        return record
+    except (AttributeError, KeyError, TypeError, ArithmeticError, IndexError) as error:
+        raise ValueError('invalid observed Wedge source') from error
+
+
 def _record(candidate):
+    if 'candidate' in candidate:
+        return _observed_record(candidate)
     frozen = candidate['signal_snapshot']
     symbol = candidate['symbol']
     approved = candidate['approved_at_ms']
@@ -118,7 +172,12 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
     candidate's actual historical revision, portfolio and admission remain unknown.
     """
     record = _record(candidate)
-    symbol, known = record.symbol.value, record.approved_at_ms
+    observed = 'candidate' in candidate
+    symbol, known = record.symbol.value, record.updated_at_ms
+    if observed and admission_probe_tick_size is not None:
+        # The existing refusal probe reconstructs its candidate at approval.
+        # It is not yet a binding of this independently observed revision.
+        raise ValueError('observed Wedge requires exact state-bound simulation Admission')
     direction = record.robot_state['direction']
     if type(end_exclusive_ms) is not int or not known < end_exclusive_ms:
         raise ValueError('invalid archive end')
@@ -232,12 +291,14 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
         stream.close()
     return {'scope': 'ARCHIVE_EVENT_CUT_LOCAL_PRECHECK_ONLY', 'symbol': symbol,
             'candidate_id': record.candidate_id, 'snapshot_sha256': record.snapshot_sha256,
-            'approved_ms': known, 'planned_end_exclusive_ms': end_exclusive_ms,
+            'approved_ms': record.approved_at_ms, 'source_state_available_ms': known,
+            'source_state_revision': record.state_revision,
+            'planned_end_exclusive_ms': end_exclusive_ms,
             'last_decision_ms': decision, 'trade_count_planned_scope': len(tape),
             'book_count': book_count, 'sampled_cuts': cuts, 'status_counts': dict(counts),
             'acceleration_diagnostics': dict(accels), 'first_two_sided_cross': first_quote,
             'first_precheck_match': first_hit, 'trade_sha256': trade_sha256,
-            'book_sha256': book_sha256, 'initial_candidate_state_reconstructed': True,
+            'book_sha256': book_sha256, 'initial_candidate_state_reconstructed': not observed,
             'sampling': 'EACH_DISTINCT_ARCHIVE_EVENT_TIMESTAMP_PLUS_ONE_MS',
             'clock': 'ARCHIVE_BOOK_PUBLICATION_PRINT_EVENT_TIME_ASSUMED_AVAILABLE',
             'host_receipts_proven': False, 'rest_overlap_proven': False,
