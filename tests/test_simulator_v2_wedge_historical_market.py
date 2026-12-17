@@ -175,7 +175,7 @@ class HistoricalWedgeTests(unittest.TestCase):
             self.assertEqual(Decimal(proof['account_risk_limit_usdt']), Decimal('100'))
             self.assertTrue(proof['entry_capital_proven'])
             self.assertEqual(proof['maximum_loss_usdt'], '4.5500')
-            self.assertEqual(proof['blocker'], 'SIMULATION_INSTRUMENT_AND_PROTECTED_EXECUTOR_UNBOUND')
+            self.assertEqual(proof['blocker'], 'SIMULATION_EXPLICIT_INSTRUMENT_AND_WV_REQUIRED')
             self.assertGreaterEqual(Decimal(proof['quote_preview']['net_rr']), Decimal('2'))
             self.assertFalse(proof['admission_authorized'])
             self.assertFalse(proof['host_receipts_proven'])
@@ -194,6 +194,87 @@ class HistoricalWedgeTests(unittest.TestCase):
             self.assertTrue(proof['inventory_after']['candidate_unchanged'])
             self.assertFalse(any(value for key, value in proof['inventory_after'].items()
                                  if key != 'candidate_unchanged'))
+
+    def virtual_terms(self, *, wv='250'):
+        from research.simulator_v2.wedge_virtual_entry import SimulationWedgeTerms
+        from terminal.exchange.events import InstrumentSnapshot
+        from terminal.domain.models import Category
+        return SimulationWedgeTerms(InstrumentSnapshot(
+            Category.LINEAR, 'TESTUSDT', 'LinearPerpetual', 'Trading',
+            'TEST', 'USDT', 'USDT', Decimal('1'), Decimal('10000'),
+            Decimal('0.001'), Decimal('0.1'), Decimal('10000'), Decimal('10000'),
+            Decimal('0.1'), Decimal('5')), Decimal(wv))
+
+    def test_virtual_wedge_protected_fill_only_on_later_pinned_book(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_positive_fixture(Path(td))
+            book = args['book_path']
+            frames = [json.loads(line) for line in book.read_text().splitlines()]
+            last = dict(frames[-1])
+            last.update(ts=172942500, cts=172942500)
+            last['data'] = {**last['data'], 'u': 9, 'seq': 18, 'b': [['100', '0'], ['101', '10']]}
+            frames.append(last)
+            book.write_text('\n'.join(json.dumps(f) for f in frames) + '\n')
+            args['book_sha256'] = hashlib.sha256(book.read_bytes()).hexdigest()
+            result = sweep_pinned_wedge_impulse(
+                **args, admission_probe_tick_size=Decimal('0.001'),
+                simulation_execution_terms=self.virtual_terms())
+            proof = result['first_precheck_match']['admission_probe']
+            execution = proof['virtual_execution']
+            self.assertTrue(execution['entry_protected'], execution)
+            self.assertEqual(result['execution_effect'], 'PROTECTED_VIRTUAL_ENTRY')
+            self.assertFalse(result['admission_authorized'])
+            self.assertEqual(execution['virtual_fill']['virtual_time_ms'], 172942500)
+            self.assertGreater(execution['virtual_fill']['virtual_time_ms'], proof['decision_ms'])
+            self.assertEqual(execution['virtual_fill']['namespace'], 'SIMULATION')
+            self.assertEqual(Decimal(execution['active_virtual_stop']), Decimal(proof['quote_preview']['stop']))
+            self.assertEqual(Decimal(execution['active_virtual_take']), Decimal(proof['quote_preview']['take']))
+            self.assertTrue(proof['inventory_after']['candidate_unchanged'])
+            self.assertFalse(any(value for key, value in proof['inventory_after'].items()
+                                 if key != 'candidate_unchanged'))
+
+    def test_virtual_wedge_market_event_at_submit_time_fails_closed(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_positive_fixture(Path(td))
+            book = args['book_path']
+            frames = [json.loads(line) for line in book.read_text().splitlines()]
+            last = dict(frames[-1])
+            last.update(ts=172942001, cts=172942001)
+            last['data'] = {**last['data'], 'u': 9, 'seq': 18,
+                            'b': [['100', '0'], ['101', '10']]}
+            frames.append(last)
+            book.write_text('\n'.join(json.dumps(f) for f in frames) + '\n')
+            args['book_sha256'] = hashlib.sha256(book.read_bytes()).hexdigest()
+            result = sweep_pinned_wedge_impulse(
+                **args, admission_probe_tick_size=Decimal('0.001'),
+                simulation_execution_terms=self.virtual_terms())
+            proof = result['first_precheck_match']['admission_probe']
+            self.assertEqual(proof['blocker'], 'SIMULATION_FILL_CHRONOLOGY_UNPROVEN')
+            self.assertFalse(result['simulation_entry_protected'])
+            self.assertNotIn('virtual_fill', proof['virtual_execution'])
+
+    def test_virtual_wedge_refuses_oversized_native_wv(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_positive_fixture(Path(td))
+            result = sweep_pinned_wedge_impulse(
+                **args, admission_probe_tick_size=Decimal('0.001'),
+                simulation_execution_terms=self.virtual_terms(wv='1000'))
+            proof = result['first_precheck_match']['admission_probe']
+            self.assertEqual(proof['blocker'], 'SIMULATION_NORMALIZED_LIMIT_REFUSED')
+            self.assertNotIn('intent', proof['virtual_execution'])
+            self.assertFalse(result['simulation_entry_protected'])
+
+    def test_virtual_wedge_never_fills_at_admission_cut(self):
+        with TemporaryDirectory() as td:
+            args = self.observed_positive_fixture(Path(td))
+            args['end_exclusive_ms'] = 172942002
+            result = sweep_pinned_wedge_impulse(
+                **args, admission_probe_tick_size=Decimal('0.001'),
+                simulation_execution_terms=self.virtual_terms())
+            proof = result['first_precheck_match']['admission_probe']
+            self.assertEqual(proof['blocker'], 'SIMULATION_NO_PROVEN_FILL_IN_WAVE')
+            self.assertFalse(result['simulation_entry_protected'])
+            self.assertNotIn('virtual_fill', proof['virtual_execution'])
 
     def test_native_precheck_match_is_not_live_join_or_admission(self):
         with TemporaryDirectory() as td:

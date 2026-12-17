@@ -32,7 +32,7 @@ from terminal.market_data.sustained_absorption import (
     AvailablePrint, ReconstructedBook, observe_sustained_absorption,
 )
 from research.simulator_v2.taker_flow_archive import pinned_taker_window
-from research.simulator_v2.historical_orderbook import iter_pinned_orderbook
+from research.simulator_v2.historical_orderbook import BookState, iter_pinned_orderbook
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +163,8 @@ def _archive_window(cursor, times, *, newest_book, newest_trade, decision, known
 def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str,
                               book_path: Path, book_sha256: str,
                               end_exclusive_ms: int,
-                              admission_probe_tick_size: Decimal | None = None) -> dict:
+                              admission_probe_tick_size: Decimal | None = None,
+                              simulation_execution_terms=None) -> dict:
     """Stop at the first positive native precheck or the bounded scope's end.
 
     Batch equal archive timestamps, expose only the past at decision=stamp+1,
@@ -175,6 +176,11 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
     record = _record(candidate)
     observed = 'candidate' in candidate
     symbol, known = record.symbol.value, record.updated_at_ms
+    if simulation_execution_terms is not None:
+        from research.simulator_v2.wedge_virtual_entry import SimulationWedgeTerms
+        if (not observed or admission_probe_tick_size is None
+                or not isinstance(simulation_execution_terms, SimulationWedgeTerms)):
+            raise ValueError("explicit terms require observed Wedge archive and Admission probe")
     direction = record.robot_state['direction']
     if type(end_exclusive_ms) is not int or not known < end_exclusive_ms:
         raise ValueError('invalid archive end')
@@ -197,10 +203,11 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
 
     try:
         events = merge(((b.available_at_ms, b) for b in stream),
-                       ((p.timestamp_ms, None) for p in tape), key=lambda e: e[0])
-        for stamp, group in groupby(events, key=lambda e: e[0]):
+                       ((p.event_ms, p) for p in prints), key=lambda e: e[0])
+        groups = groupby(events, key=lambda e: e[0])
+        for stamp, group in groups:
             for _, b in group:
-                if b is None:
+                if not isinstance(b, BookState):
                     last_print = stamp
                     continue
                 book_count += 1
@@ -289,7 +296,8 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
                         tick_size=admission_probe_tick_size, window=window,
                         crossing=crossing, transition=transition, print_count=right-left,
                         trade_sha256=trade_sha256, book_sha256=book_sha256,
-                        reverse_timestamp_ties_precheck=reverse_ok)
+                        reverse_timestamp_ties_precheck=reverse_ok,
+                        execution_terms=simulation_execution_terms, future_groups=groups)
                 else:
                     first_hit['admission_probe'] = probe_historical_wedge_admission(
                         record, last_book, decision_ms=decision,
@@ -297,7 +305,9 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
             break
     finally:
         stream.close()
-    return {'scope': 'ARCHIVE_EVENT_CUT_LOCAL_PRECHECK_ONLY', 'symbol': symbol,
+    effect = ((first_hit or {}).get('admission_probe') or {}).get('execution_effect', 'NONE')
+    return {'scope': ('ARCHIVE_FIRST_PROTECTED_VIRTUAL_ENTRY' if effect == 'PROTECTED_VIRTUAL_ENTRY'
+                      else 'ARCHIVE_EVENT_CUT_LOCAL_PRECHECK_ONLY'), 'symbol': symbol,
             'candidate_id': record.candidate_id, 'snapshot_sha256': record.snapshot_sha256,
             'approved_ms': record.approved_at_ms, 'source_state_available_ms': known,
             'source_state_revision': record.state_revision,
@@ -310,7 +320,8 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
             'sampling': 'EACH_DISTINCT_ARCHIVE_EVENT_TIMESTAMP_PLUS_ONE_MS',
             'clock': 'ARCHIVE_BOOK_PUBLICATION_PRINT_EVENT_TIME_ASSUMED_AVAILABLE',
             'host_receipts_proven': False, 'rest_overlap_proven': False,
-            'admission_authorized': False, 'execution_effect': 'NONE'}
+             'admission_authorized': False, 'execution_effect': effect,
+            'simulation_entry_protected': effect == 'PROTECTED_VIRTUAL_ENTRY'}
 
 
 def main():
@@ -322,15 +333,38 @@ def main():
     parser.add_argument('--book-sha256', required=True)
     parser.add_argument('--end-ms', type=int, required=True)
     parser.add_argument('--admission-probe-tick-size', type=Decimal,
-                        help='explicit SIMULATION tick assumption; run native refusal probe')
+                        help='explicit SIMULATION tick assumption; run native preconditions probe')
+    parser.add_argument('--simulation-terms', type=Path,
+                        help='explicit JSON instrument and one_wv_usdt research assumptions; opt in to virtual fill')
     args = parser.parse_args()
     if args.candidate.is_symlink() or not 0 < args.candidate.stat().st_size <= 1_000_000:
         raise ValueError('explicit bounded candidate JSON required')
     candidate = json.loads(args.candidate.read_text(encoding='utf-8'))
+    terms = None
+    if args.simulation_terms is not None:
+        from research.simulator_v2.wedge_virtual_entry import SimulationWedgeTerms
+        from terminal.exchange.events import InstrumentSnapshot
+        from terminal.domain.models import Category
+        path = args.simulation_terms
+        if path.is_symlink() or not 0 < path.stat().st_size <= 16384:
+            raise ValueError('explicit bounded SIMULATION terms JSON required')
+        data = json.loads(path.read_text(encoding='utf-8'), parse_float=Decimal)
+        instrument = dict(data['instrument'])
+        instrument['category'] = Category(instrument['category'])
+        for key in ('min_price', 'max_price', 'tick_size', 'min_order_quantity',
+                    'max_order_quantity', 'max_market_order_quantity', 'quantity_step',
+                    'min_notional_value'):
+            if isinstance(instrument[key], bool):
+                raise ValueError('boolean is not an instrument term')
+            instrument[key] = Decimal(instrument[key])
+        if isinstance(data['one_wv_usdt'], bool):
+            raise ValueError('boolean is not a WV assumption')
+        terms = SimulationWedgeTerms(InstrumentSnapshot(**instrument), Decimal(data['one_wv_usdt']))
     result = sweep_pinned_wedge_impulse(candidate=candidate, trade_path=args.trade_path,
                                        trade_sha256=args.trade_sha256, book_path=args.book_path,
                                        book_sha256=args.book_sha256, end_exclusive_ms=args.end_ms,
-                                       admission_probe_tick_size=args.admission_probe_tick_size)
+                                       admission_probe_tick_size=args.admission_probe_tick_size,
+                                       simulation_execution_terms=terms)
     print(json.dumps(result, default=str, indent=2))
 
 

@@ -132,7 +132,7 @@ def probe_historical_wedge_admission(record, archive_book, *, decision_ms, tick_
 def _probe_observed_wedge_admission(
     observed_source, source, archive_book, *, decision_ms, tick_size,
     window, crossing, transition, print_count, trade_sha256, book_sha256,
-    reverse_timestamp_ties_precheck,
+    reverse_timestamp_ties_precheck, execution_terms=None, future_groups=None,
 ):
     """Only invoked after pinned archive sweep and native boundary predicate.
 
@@ -297,10 +297,24 @@ def _probe_observed_wedge_admission(
                         "max_quantity_before_instrument_normalization": str(
                             maximum / (loss + price * REENTRY_ADVERSE_SLIPPAGE_FRACTION)),
                     }
-                    # Tick size is still only a research assumption. Neither
-                    # native quantity normalization nor the atomic virtual
-                    # protected execution port is bound. Never submit here.
-                    audit["blocker"] = "SIMULATION_INSTRUMENT_AND_PROTECTED_EXECUTOR_UNBOUND"
+                    # No assumed instrument metadata is derived from price
+                    # prints. Only an explicit SIMULATION terms object opts
+                    # into the private virtual exchange; PAPER remains off.
+                    if execution_terms is None:
+                        audit["blocker"] = "SIMULATION_EXPLICIT_INSTRUMENT_AND_WV_REQUIRED"
+                        raise RollbackProbe
+                    from research.simulator_v2.wedge_virtual_entry import execute_first_wedge_virtual_fill
+                    virtual_result = execute_first_wedge_virtual_fill(
+                        store, seeded, terms=execution_terms, account=account,
+                        runtime_version=runtime.version, source_revision=source.state_revision,
+                        source_state_ms=known, archive_book=b, decision_ms=decision_ms,
+                        expires_ms=end + RECENT_BOX_MAX_AGE_MS, tick_size=tick_size,
+                        maximum=maximum, loss_per_base=loss, price=price,
+                        protection=protection, min_rr=min_rr, future_groups=future_groups)
+                    audit["virtual_execution"] = virtual_result
+                    audit["blocker"] = virtual_result["blocker"]
+                    if virtual_result["entry_protected"]:
+                        audit["execution_effect"] = "PROTECTED_VIRTUAL_ENTRY"
                     raise RollbackProbe
             except RollbackProbe:
                 pass
