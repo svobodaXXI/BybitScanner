@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,7 @@ class PortableRecoveryProofTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "paper runtime.sqlite3"
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.executescript("""
                 CREATE TABLE robot_runtime_state (trading_account_id TEXT, mode TEXT,
                     recovery_status TEXT, reason TEXT, version INTEGER, updated_at_ms INTEGER);
@@ -41,14 +42,17 @@ class PortableRecoveryProofTests(unittest.TestCase):
             "ROBOT_STOPPED", "RECONCILIATION_REQUIRED", _INTERRUPTED_STOP_SYNC_REASON, 11, 1000,
         ))
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
+        # Windows refuses removal if any proof or fixture handle stays open.
+        self.db.unlink()
+        self.assertFalse(self.db.exists())
 
     def test_filled_candidate_is_not_flat(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("INSERT INTO executions VALUES ('paper','SAGAUSDT',900)")
         self.assertIsNone(interrupted_stop_epoch(self.db))
 
     def test_wrong_reason_is_not_an_interrupted_stop(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE robot_runtime_state SET reason='different timeout'")
         self.assertIsNone(interrupted_stop_epoch(self.db))
 

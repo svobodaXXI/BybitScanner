@@ -185,6 +185,14 @@ class WindowsInterruptedStopTests(unittest.TestCase):
             recovery._graceful_stop(self.root, recovery.TELEGRAM)
         self.assertEqual(wait.call_count, 1)
 
+    def test_windows_process_creation_token_actual_read_only(self):
+        if recovery.os.name != "nt":
+            self.skipTest("Windows process-token API only")
+        pid = recovery.os.getpid()
+        tokens = recovery._process_tokens((pid,))
+        self.assertEqual(set(tokens), {pid})
+        self.assertRegex(tokens[pid], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z$")
+
     def test_linux_host_rejected_without_git_or_mutation(self):
         if recovery.os.name == "nt":
             self.skipTest("Linux-only rejection check")

@@ -6,6 +6,7 @@ freeze, protection quiescence and the one-shot recovery receipt.
 """
 from __future__ import annotations
 
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
@@ -20,7 +21,7 @@ def active_required_flat_proof(db: Path) -> tuple[str, str, str | None] | None:
     if not db.is_file() or db.is_symlink():
         return None
     try:
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
@@ -87,7 +88,7 @@ def read_required_recovery_epoch(db: Path) -> tuple | None:
     if not db.is_file() or db.is_symlink():
         return None
     try:
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0) as conn:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
             conn.execute("PRAGMA query_only=ON")
             rows = conn.execute(
                 "SELECT mode, recovery_status, reason, version, updated_at_ms "
