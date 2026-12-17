@@ -420,10 +420,10 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             candle(32, op="100", high="100", low="93.5", close="94"),
             candle(33),
             candle(34, op="100", high="100", low="93.5", close="94"),
-            candle(35),
+            candle(35), candle(36), candle(37),
         ]
         chunk = HistoryChunk(
-            symbol="BTCUSDT", start_ms=0, end_ms=36 * 60_000,
+            symbol="BTCUSDT", start_ms=0, end_ms=38 * 60_000,
             source_id="historical-admission-source", candles=tuple(candles),
             sha256=_checksum(_rows(candles)),
         )
@@ -437,7 +437,13 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         )
 
         def detector(frame):
-            return formation() if len(frame) == 32 else None
+            if len(frame) == 32:
+                return formation()
+            if len(frame) == 37:
+                return replace(
+                    formation(), anchor_start_index=2, anchor_end_index=3,
+                )
+            return None
 
         pin = HistoricalBoxAdmission(
             formation_id="1m:LONG:60000:120000",
@@ -449,10 +455,13 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                    side_effect=detector):
             result = run_verified_box_chunks(
                 session, (chunk,), start_ms=0,
-                end_inclusive_ms=35 * 60_000, terms=terms(),
+                end_inclusive_ms=37 * 60_000, terms=terms(),
                 historical_admissions=(pin,),
             )
         campaign, = result.campaign_reports
+        self.assertEqual(len(session.ikigai_scanner.observations), 2)
+        self.assertEqual(result.scanner_box_observations, 1)
+        self.assertEqual(result.admitted_box_candidates, 1)
         self.assertEqual(campaign["admitted_at_ms"], 34 * 60_000)
         self.assertEqual(result.entry_fills, 1)
         entry_fill, = [
