@@ -6,15 +6,16 @@
   "schema_version": "1.0",
   "id": "CR-SIMULATION-NATIVE-WEDGE-ADMISSION-001",
   "title": "Исторический Wedge → общий Admission → защищённый SIMULATION вход",
-  "status": "AWAITING_APPROVAL",
+  "status": "BLOCKED",
   "revision": "1.0",
-  "lifecycle_stage": "SPEC",
+  "lifecycle_stage": "VERIFY",
   "objective": "На эпизоде SAGAUSDT доказать причинный вход и защиту через общие штатные решения Robot в отдельном SIMULATION ledger, либо первый оставшийся отказ; сохранить прежний PAPER путь.",
   "non_goals": [
     "Изменение торговых правил, коэффициентов риска, STOP/TAKE, LIVE, VPS, PAPER runtime, стратегия симулятора или новый исполнитель торговли."
   ],
   "approved_scope": [
-    "Владелец 17.12.2026 поручил изолированный исторический прогон и запретил подделку живых квитанций, ослабление защит, merge и VPS. Разрешена подготовка спецификации; предложенный ниже production refactor ещё не утверждён."
+    "Владелец 17.12.2026 поручил изолированный исторический прогон и запретил подделку живых квитанций, ослабление защит, merge и VPS.",
+    "17.12.2026: владелец явно утвердил CR v1.0, HEAD cd0cd8c0e277efa8cd3d6637ce8c623d36c9dff5; реализация и исторический прогон без изменения PAPER, merge и VPS."
   ],
   "prohibited_scope": [
     "Подмена SIMULATION на paper, выставление фиктивного live READY/source receipt/REST ACK, переход к записи ордера без полного проверенного Admission, ручной SQL, внешние торговые API, изменение или обход текущих PAPER защит."
@@ -35,7 +36,7 @@
     "Единственный SIMULATION ledger simulation:<run-id>; native policy, risk, ownership, STOP/TAKE; live gates fail closed; нет merge или VPS."
   ],
   "unresolved_decisions": [
-    "Утвердить точное разделение account/source boundary в production Robot/Admission и сохранение идентичности PAPER. Явные инструментальные/портфельные условия прогона не выдавать за фактический исторический PAPER портфель."
+    "SAGAUSDT: исходная M1 закрывается 1789760700000, approval 1789760691479 (−8521 ms). Native proven_pattern_entry None at approval, positive at decision. Нужна фактическая provenance original campaign либо другой кандидат с причинным подтверждением. Не переставлять historical approval, не создавать резерв задним числом. Отдельная SIMULATION portfolio/equity и executor интеграция не завершена."
   ],
   "acceptance_criteria": [
     "Исторический source-proof отдельного типа с pinned архивами, символом, snapshot hash, revision, run identity, causal cutoff; отклонение будущих событий, нарушенной последовательности/хэша, stale quote, отсутствующего подтверждения.",
@@ -59,30 +60,30 @@
     },
     {
       "id": "SPEC",
-      "status": "AWAITING_HUMAN_APPROVAL"
+      "status": "COMPLETED_HUMAN_APPROVED"
     },
     {
       "id": "CONTEXT",
-      "status": "NOT_STARTED"
+      "status": "COMPLETED"
     },
     {
       "id": "IMPLEMENT",
-      "status": "NOT_STARTED"
+      "status": "PARTIAL_ACCOUNT_SOURCE_SEPARATION"
     },
     {
       "id": "VERIFY",
-      "status": "NOT_STARTED"
+      "status": "BLOCKED_AT_ORIGINAL_CAMPAIGN"
     },
     {
       "id": "RECORD",
       "status": "NOT_STARTED"
     }
   ],
-  "current_phase": "SPEC",
-  "current_checkpoint": "PROPOSED_SOURCE_ACCOUNT_SEPARATION",
-  "implementation_status": "NOT_STARTED_NOT_AUTHORIZED",
-  "next_phase": "CONTEXT",
-  "next_phase_authorization": "EXPLICIT_OWNER_APPROVAL_OF_REVISION_1_0",
+  "current_phase": "VERIFY",
+  "current_checkpoint": "SAGA_SOURCE_CANDLE_NOT_CLOSED_AT_APPROVAL",
+  "implementation_status": "PARTIAL_IMPLEMENTATION_VERIFIED_BLOCKED_BEFORE_CAMPAIGN",
+  "next_phase": "RECORD",
+  "next_phase_authorization": "REQUIRE_ACTUAL_HISTORICAL_CAMPAIGN_PROVENANCE_OR_NEW_CAUSAL_EPISODE",
   "related_commits": [
     "e94c37d38475dfa29855fa0d8bfc56743aff67f2"
   ],
@@ -104,3 +105,7 @@
 ## Предлагаемая минимальная граница реализации
 
 Разделить source/account-specific проверку и общую policy внутри текущего Admission/entry path. Оригинальный PAPER wrapper оставляет обязательными exact live receipts, PAPER runtime и coverage; никакого флага, который превращает архив в live proof. Для SIMULATION — отдельная точка входа с закрытой run-private accounting boundary, historical source proof, отдельной семантикой coverage и явными ограничениями портфеля; нельзя вызвать через PAPER executor. Переиспользовать общую проверку и durable ownership/risk transaction; не реализовывать параллельную стратегию. Выполнение только через существующий VirtualExchange/VirtualAccount и штатный STOP-first lifecycle. Без полного доказательства обязательных условий или корректного размера — отказ без side effect. Не менять формулы или thresholds. Минимальный diff определяет проверенный контекст; невозможность сохранить parity — блокер, а не повод снять защиту.
+
+## Реализация и доказанный отказ (17.12.2026)
+
+Разделены общие read-only preconditions Wedge Admission и PAPER wrapper; отдельный архивный proof привязан к SIMULATION account, source snapshot, revision, causal times и хэшам архивов. Live quote отклоняет этот тип. Native campaign proposal выполняется на исходном approval в rollback-only transaction. На SAGAUSDT native proven_pattern_entry не подтверждает закрытый источник: approval 1789760691479, close 1789760700000, delta −8521 ms. На времени импульса (1789761321647) proof уже положительный, но это не даёт ретроактивного права на первую попытку. Первое препятствие — SIMULATION_INITIAL_CAMPAIGN_UNPROVEN / SOURCE_CANDLE_NOT_CLOSED_AT_APPROVAL. Фактический PAPER campaign/approval provenance отсутствует в переданном архиве; не считать это доказанным дефектом live Scanner. На тестовой корректно закрытой формации общие ownership/lineage/reentry checks проходят, native campaign risk 4.55 USDT; portfolio collector всё ещё явно PAPER-only и отказывает. Вход/intent/STOP/TAKE не создавались; rollback не оставляет резерва. Полноценный SIMULATION Admission/executor не реализован. PAPER wrapper не получил нового разрешительного маршрута.

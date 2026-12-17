@@ -1,5 +1,7 @@
 """Archive-only Wedge replay: real loaders/predicate, never native authorization."""
 from decimal import Decimal
+from dataclasses import replace
+from unittest.mock import patch
 import gzip
 import hashlib
 import json
@@ -88,9 +90,67 @@ class HistoricalWedgeTests(unittest.TestCase):
                 'candidate_unchanged': True, 'paper_runtime_present': False,
                 'paper_candidates': 0,
             })
+            check = probe['simulation_reservation_check']
+            self.assertTrue(check['historical_source_valid'])
+            self.assertTrue(check['shared_preconditions_passed'])
+            self.assertEqual(check['campaign_risk_usdt'], '4.5500')
+            self.assertFalse(check['portfolio_available'])
+            self.assertEqual(check['portfolio_error'], 'PAPER account is unavailable')
+            self.assertIsNone(check['native_account_headroom_usdt'])
+            self.assertEqual(check['blocker'], 'COMMIT_ACCOUNT_RISK')
             self.assertFalse(probe['admission_authorized'])
             self.assertEqual(probe['execution_effect'], 'NONE')
             self.assertEqual(len(list(Path(td).iterdir())), 2)
+
+    def test_historical_proof_rejects_mismatched_identity_future_and_noncausal_ties(self):
+        from research.simulator_v2 import wedge_historical_admission as adapter
+        from terminal.domain.models import TradingAccountId
+        original = adapter._check_simulation_reservation
+        def verify(store, record, runtime, proof):
+            self.assertTrue(proof.matches(record, record.trading_account_id, proof.decision_ms))
+            for bad in (
+                replace(proof, account=TradingAccountId('paper')),
+                replace(proof, revision=proof.revision+1),
+                replace(proof, snapshot_sha256='0'*64),
+                replace(proof, book=replace(proof.book, available_at_ms=proof.decision_ms+1)),
+                replace(proof, reverse_timestamp_ties_precheck=False),
+            ):
+                self.assertFalse(bad.matches(record, record.trading_account_id, proof.decision_ms))
+            self.assertFalse(proof.matches(record, TradingAccountId('paper'), proof.decision_ms))
+            rejection = []
+            with store.robot_admission_transaction():
+                self.assertIsNone(adapter.read_simulation_wedge_reservation_preconditions(
+                    store, account=TradingAccountId('paper'), candidate_id=record.candidate_id,
+                    expected_revision=record.state_revision, expected_ready_version=runtime.version,
+                    rejection=rejection))
+            self.assertEqual(rejection, ['SIMULATION_ACCOUNT_REQUIRED'])
+            return original(store, record, runtime, proof)
+        with TemporaryDirectory() as td, patch.object(adapter, '_check_simulation_reservation', side_effect=verify):
+            result = sweep_pinned_wedge_impulse(**self.fixture(Path(td)), admission_probe_tick_size=Decimal('1'))
+            self.assertEqual(result['first_precheck_match']['admission_probe']['simulation_reservation_check']['blocker'],
+                             'COMMIT_ACCOUNT_RISK')
+
+    def test_approval_before_source_close_cannot_retroactively_reserve_campaign(self):
+        with TemporaryDirectory() as td:
+            args = self.fixture(Path(td))
+            args['candidate']['approved_at_ms'] = 119999
+            book = args['book_path']
+            frames = [json.loads(line) for line in book.read_text().splitlines()]
+            frames[0]['ts'] = frames[0]['cts'] = 119999
+            book.write_text('\n'.join(json.dumps(f) for f in frames)+'\n')
+            args['book_sha256'] = hashlib.sha256(book.read_bytes()).hexdigest()
+            result = sweep_pinned_wedge_impulse(**args, admission_probe_tick_size=Decimal('1'))
+            probe = result['first_precheck_match']['admission_probe']
+            check = probe['simulation_reservation_check']
+            self.assertTrue(check['historical_source_valid'])
+            self.assertFalse(check['shared_preconditions_passed'])
+            self.assertFalse(check['native_pattern_proven_at_approval'])
+            self.assertTrue(check['native_pattern_proven_at_decision'])
+            self.assertEqual(check['approval_minus_source_close_ms'], -1)
+            self.assertEqual(check['blocker'], 'SIMULATION_INITIAL_CAMPAIGN_UNPROVEN')
+            self.assertEqual(check['blocker_detail'], 'SOURCE_CANDLE_NOT_CLOSED_AT_APPROVAL')
+            self.assertEqual(probe['inventory_before'], probe['inventory_after'])
+            self.assertFalse(probe['inventory_after']['reentry_attempt_present'])
 
     def test_cutoff_cannot_use_future_bracketing_print(self):
         with TemporaryDirectory() as td:

@@ -226,7 +226,10 @@ def sweep_pinned_wedge_impulse(*, candidate, trade_path: Path, trade_sha256: str
                 )
                 first_hit['admission_probe'] = probe_historical_wedge_admission(
                     record, last_book, decision_ms=decision,
-                    tick_size=admission_probe_tick_size)
+                    tick_size=admission_probe_tick_size,
+                    trade_sha256=trade_sha256, book_sha256=book_sha256,
+                    window=window, crossing=crossing, transition=transition,
+                    print_count=right-left, reverse_timestamp_ties_precheck=reverse_ok)
             break
     finally:
         stream.close()
