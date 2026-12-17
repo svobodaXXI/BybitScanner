@@ -179,11 +179,11 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             book = robot.market_book("BTCUSDT")
             self.assertEqual(book.received_at_ms, now_ms - 10)
             self.assertEqual(
-                [(level.price.value, level.quantity.amount) for level in book.bids],
+                [(level.price.value, level.quantity.value) for level in book.bids],
                 [(D("99.9"), D("12")), (D("99.8"), D("8"))],
             )
             self.assertEqual(
-                [(level.price.value, level.quantity.amount) for level in book.asks],
+                [(level.price.value, level.quantity.value) for level in book.asks],
                 [(D("100.1"), D("7")), (D("100.2"), D("9"))],
             )
             request, identity = object(), object()
