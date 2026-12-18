@@ -592,14 +592,22 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_
             earlier = cursor.previous_causal_start(
                 start=start, earliest=decision_ms - RECENT_BOX_MAX_AGE_MS - RECENT_BOX_WINDOW_MS,
             )
-            if earlier is not None:
+            if earlier is None:
+                fallback_detail = "detail_window_fallback_no_cut"
+            else:
                 earlier_end = earlier + RECENT_BOX_WINDOW_MS
-                if interval_rejection(earlier, earlier_end) is None:
-                    _, earlier_books = cursor.window(
+                earlier_reason = interval_rejection(earlier, earlier_end)
+                if earlier_reason is None:
+                    earlier_status, earlier_books = cursor.window(
                         start=earlier, end=earlier_end, decision=decision_ms,
                     )
                     if earlier_books:
                         return earlier, earlier_end
+                    fallback_detail = "detail_window_fallback_book_" + earlier_status.lower()
+                else:
+                    fallback_detail = "detail_window_fallback_interval_" + earlier_reason
+            if on_failure is not None:
+                on_failure(fallback_detail)
         if not book_states:
             return reject({
                 "WINDOW_INCOMPLETE": "window_book_end_missing",
