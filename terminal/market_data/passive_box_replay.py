@@ -611,6 +611,40 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_
         return reject("window_malformed")
 
 
+def native_window_failure_detail(snapshot, cursor, *, decision_ms, reason):
+    """Refine existing observer counters only; never change window selection."""
+    if reason not in ("window_stale", "window_book_baseline_missing"):
+        return None
+    try:
+        tape_end = snapshot["tape"]["prints"][-1].timestamp_ms
+        book_end = cursor.previous[2]
+        if reason == "window_stale":
+            book_stale = decision_ms > book_end + RECENT_BOX_MAX_AGE_MS
+            tape_stale = decision_ms > tape_end + RECENT_BOX_MAX_AGE_MS
+            if book_stale and tape_stale:
+                return "detail_window_stale_both"
+            if book_stale:
+                return "detail_window_stale_book"
+            if tape_stale:
+                return "detail_window_stale_tape"
+            return "detail_window_stale_unclassified"
+        start = min(tape_end, book_end) - RECENT_BOX_WINDOW_MS
+        baseline = next((state for state in reversed(cursor.states)
+                         if state.event_ms < start), None)
+        if baseline is not None:
+            if baseline.available_at_ms > start:
+                return "detail_window_baseline_late"
+            return "detail_window_baseline_unclassified"
+        anchor = _vendor_id(cursor.anchor[1])
+        if anchor is None:
+            return "detail_window_baseline_unclassified"
+        if anchor[2] < start:
+            return "detail_window_baseline_history_evicted"
+        return "detail_window_baseline_anchor_too_young"
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return "detail_window_unavailable"
+
+
 def _recent_print_transition(selected, *, symbol, start, end, decision_ms, on_windows=None):
     """Same local taker-window calculation before and after independent REST proof."""
     midpoint = start + RECENT_BOX_WINDOW_MS // 2
