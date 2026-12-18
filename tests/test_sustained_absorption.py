@@ -529,6 +529,38 @@ class L200WindowTests(unittest.TestCase):
         unbracketed = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
         self.assertIsNone(recent_box_window(record, unbracketed, cursor, decision_ms=now))
 
+    def test_fallback_diagnostics_preserve_window_and_failure_contract(self):
+        for preceding in (False, True):
+            with self.subTest(preceding=preceding):
+                record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture(
+                    preceding=preceding)
+                failures, details = [], []
+                result = recent_box_window(
+                    record, snapshot, cursor, decision_ms=now,
+                    on_failure=failures.append, on_detail=details.append)
+                if preceding:
+                    self.assertEqual(result, (nominal[0] - 1, nominal[1] - 1))
+                    self.assertEqual(failures, [])
+                    self.assertEqual(details, [])
+                else:
+                    self.assertIsNone(result)
+                    self.assertEqual(failures, ["window_book_baseline_missing"])
+                    self.assertEqual(details, ["detail_window_fallback_no_cut"])
+
+    def test_fallback_diagnostics_report_interval_refusal(self):
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
+        tape = snapshot["tape"]
+        pre, *rest = tape["prints"]
+        stamp = nominal[0] - 1
+        shifted = replace(pre, timestamp_ms=stamp, received_at_ms=stamp)
+        source = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
+        failures, details = [], []
+        self.assertIsNone(recent_box_window(
+            record, source, cursor, decision_ms=now,
+            on_failure=failures.append, on_detail=details.append))
+        self.assertEqual(failures, ["window_book_baseline_missing"])
+        self.assertEqual(details, ["detail_window_fallback_interval_window_print_bracket"])
+
     def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
         from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 
