@@ -321,51 +321,13 @@ def _read_fixed_direction_impulse_reservation(
     if mirror and not robot_l_shape.mirror_standalone_enabled():
         return _box_reject(rejection, "COMMIT_RESERVATION_MIRROR_DISABLED")
 
-    if not store.in_robot_admission_transaction():
-        raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
-    runtime = store.get_robot_runtime_state(PAPER_ACCOUNT_ID)
-    record = store.get_robot_candidate(candidate_id)
-    if (runtime is None or runtime.mode != "ROBOT_RUNNING"
-            or runtime.recovery_status != "READY"):
-        return _box_reject(rejection, "COMMIT_RESERVATION_RUNTIME_NOT_READY")
-    if type(expected_ready_version) is not int or runtime.version != expected_ready_version:
-        return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
-    if (record is None or record.trading_account_id != PAPER_ACCOUNT_ID
-            or record.status != "APPROVED" or record.state_revision != expected_revision
-            or record.signal_snapshot.get("pattern") not in patterns):
-        return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
-    if (not isinstance(record.robot_state, Mapping)
-            or record.robot_state.get("phase") != phase
-            or record.robot_state.get("execution") not in (None, {})):
-        return _box_reject(rejection, "COMMIT_RESERVATION_STATE")
-    if store.robot_symbol_quarantine_candidate_ids(PAPER_ACCOUNT_ID, record.symbol):
-        return _box_reject(rejection, "COMMIT_RESERVATION_QUARANTINE")
-    if not store.prove_approved_candidate_never_traded(record):
-        return _box_reject(rejection, "COMMIT_RESERVATION_LINEAGE_UNPROVEN")
-    attempt = store.get_robot_reentry_attempt_index(PAPER_ACCOUNT_ID, candidate_id)
-    retry = attempt in (2, 3)
-    if attempt != 1 and not retry:
-        return _box_reject(rejection, "COMMIT_RESERVATION_ATTEMPT_UNPROVEN")
-    key = PositionKey(PAPER_ACCOUNT_ID, Category.LINEAR, record.symbol, 0)
-    if store.load_active_paper_limits(PAPER_ACCOUNT_ID, record.symbol):
-        return _box_reject(rejection, "COMMIT_RESERVATION_ACTIVE_LIMIT")
-    if store.get_protection_projection(key) is not None:
-        return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_PRESENT")
-    if not retry and store.load_robot_reentry_campaign_trades(PAPER_ACCOUNT_ID, candidate_id):
-        return _box_reject(rejection, "COMMIT_RESERVATION_CAMPAIGN_ALREADY_TRADED")
-    if l_shape or mirror or retry:
-        if any(other.candidate_id != candidate_id for other in
-               store.load_active_robot_candidates_for_symbol(PAPER_ACCOUNT_ID, record.symbol)):
-            return _box_reject(rejection, "COMMIT_RESERVATION_SYMBOL_OWNED")
-        position = store.get_position_projection(key)
-        if (position is not None and (position.side is not PositionSide.FLAT
-                                     or position.quantity.value != 0)):
-            return _box_reject(rejection, "COMMIT_RESERVATION_POSITION_NOT_FLAT")
-        if retry and (position is None or position.sync_state != "synced"):
-            return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_POSITION_UNPROVEN")
-        if any(item.symbol == record.symbol for item in
-               store.load_unresolved_paper_protection_obligations(PAPER_ACCOUNT_ID)):
-            return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_OBLIGATION")
+    preconditions = _fixed_direction_reservation_preconditions(
+        store, account=PAPER_ACCOUNT_ID, candidate_id=candidate_id,
+        expected_revision=expected_revision, expected_ready_version=expected_ready_version,
+        patterns=patterns, phase=phase, l_shape=l_shape, mirror=mirror, rejection=rejection)
+    if preconditions is None:
+        return None
+    record, runtime, retry = preconditions
     try:
         risk = store.get_robot_reentry_attempt_risk(PAPER_ACCOUNT_ID, candidate_id)
         if risk is None:
@@ -396,6 +358,89 @@ def _read_fixed_direction_impulse_reservation(
         return _box_reject(rejection, "COMMIT_RESERVATION_QUOTE_UNPROVEN")
     except PersistenceError:
         return _box_reject(rejection, "COMMIT_RESERVATION_PERSISTENCE_REFUSED")
+
+
+def _fixed_direction_reservation_preconditions(
+    store, *, account, candidate_id, expected_revision, expected_ready_version,
+    patterns, phase, l_shape, mirror, rejection,
+):
+    """Common read-only ownership/lineage checks. Never grants execution."""
+    if not store.in_robot_admission_transaction():
+        raise RobotAdmissionRejected("Wedge entry requires existing Admission transaction")
+    runtime = store.get_robot_runtime_state(account)
+    record = store.get_robot_candidate(candidate_id)
+    if (runtime is None or runtime.mode != "ROBOT_RUNNING"
+            or runtime.recovery_status != "READY"):
+        return _box_reject(rejection, "COMMIT_RESERVATION_RUNTIME_NOT_READY")
+    if type(expected_ready_version) is not int or runtime.version != expected_ready_version:
+        return _box_reject(rejection, "COMMIT_RESERVATION_READY_VERSION")
+    if (record is None or record.trading_account_id != account
+            or record.status != "APPROVED" or record.state_revision != expected_revision
+            or record.signal_snapshot.get("pattern") not in patterns):
+        return _box_reject(rejection, "COMMIT_RESERVATION_CANDIDATE")
+    if (not isinstance(record.robot_state, Mapping)
+            or record.robot_state.get("phase") != phase
+            or record.robot_state.get("execution") not in (None, {})):
+        return _box_reject(rejection, "COMMIT_RESERVATION_STATE")
+    if store.robot_symbol_quarantine_candidate_ids(account, record.symbol):
+        return _box_reject(rejection, "COMMIT_RESERVATION_QUARANTINE")
+    if not store.prove_approved_candidate_never_traded(record):
+        return _box_reject(rejection, "COMMIT_RESERVATION_LINEAGE_UNPROVEN")
+    attempt = store.get_robot_reentry_attempt_index(account, candidate_id)
+    retry = attempt in (2, 3)
+    if attempt != 1 and not retry:
+        return _box_reject(rejection, "COMMIT_RESERVATION_ATTEMPT_UNPROVEN")
+    key = PositionKey(account, Category.LINEAR, record.symbol, 0)
+    if store.load_active_paper_limits(account, record.symbol):
+        return _box_reject(rejection, "COMMIT_RESERVATION_ACTIVE_LIMIT")
+    if store.get_protection_projection(key) is not None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_PRESENT")
+    if not retry and store.load_robot_reentry_campaign_trades(account, candidate_id):
+        return _box_reject(rejection, "COMMIT_RESERVATION_CAMPAIGN_ALREADY_TRADED")
+    if l_shape or mirror or retry:
+        if any(other.candidate_id != candidate_id for other in
+               store.load_active_robot_candidates_for_symbol(account, record.symbol)):
+            return _box_reject(rejection, "COMMIT_RESERVATION_SYMBOL_OWNED")
+        position = store.get_position_projection(key)
+        if (position is not None and (position.side is not PositionSide.FLAT
+                                     or position.quantity.value != 0)):
+            return _box_reject(rejection, "COMMIT_RESERVATION_POSITION_NOT_FLAT")
+        if retry and (position is None or position.sync_state != "synced"):
+            return _box_reject(rejection, "COMMIT_RESERVATION_RETRY_POSITION_UNPROVEN")
+        if any(item.symbol == record.symbol for item in
+               store.load_unresolved_paper_protection_obligations(account)):
+            return _box_reject(rejection, "COMMIT_RESERVATION_PROTECTION_OBLIGATION")
+    return record, runtime, retry
+
+
+def read_simulation_wedge_reservation_preconditions(
+    store, *, account, candidate_id, expected_revision, expected_ready_version,
+    rejection=None,
+):
+    """Read shared Wedge preconditions for SIMULATION only.
+
+    Historical proof, portfolio/quantity, coverage, quote and execution remain
+    separately required. This returns neither a live receipt nor an intent.
+    No PAPER wrapper accepts this account or calls this entrypoint.
+    """
+    import re
+    if (not isinstance(account, TradingAccountId)
+            or re.fullmatch(r"simulation:[0-9a-f]{32}", account.value) is None):
+        return _box_reject(rejection, "SIMULATION_ACCOUNT_REQUIRED")
+    checked = _fixed_direction_reservation_preconditions(
+        store, account=account, candidate_id=candidate_id,
+        expected_revision=expected_revision, expected_ready_version=expected_ready_version,
+        patterns=("Falling Wedge", "Rising Wedge"), phase="WAITING_BREAKOUT",
+        l_shape=False, mirror=False, rejection=rejection)
+    if checked is None:
+        return None
+    record, _runtime, retry = checked
+    if retry:
+        return _box_reject(rejection, "SIMULATION_STOP_RETRY_UNPROVEN")
+    risk = store.get_robot_reentry_attempt_risk(account, record.candidate_id)
+    if risk is None:
+        return _box_reject(rejection, "COMMIT_RESERVATION_RISK_UNPROVEN")
+    return risk
 
 
 def _deferred_entry_capital_available(store, record, portfolio_facts):
