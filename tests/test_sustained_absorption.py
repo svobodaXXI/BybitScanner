@@ -561,6 +561,20 @@ class L200WindowTests(unittest.TestCase):
         self.assertEqual(failures, ["window_book_baseline_missing"])
         self.assertEqual(details, ["detail_window_fallback_interval_window_print_bracket"])
 
+    def test_fallback_diagnostics_report_book_refusal(self):
+        from unittest.mock import patch
+
+        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
+        failures, details = [], []
+        with patch.object(L200BookCursor, "window", side_effect=[
+                ("BASELINE_NOT_AVAILABLE", ()), ("WINDOW_INCOMPLETE", ())]) as window:
+            self.assertIsNone(recent_box_window(
+                record, snapshot, cursor, decision_ms=now,
+                on_failure=failures.append, on_detail=details.append))
+        self.assertEqual(window.call_count, 2)
+        self.assertEqual(failures, ["window_book_baseline_missing"])
+        self.assertEqual(details, ["detail_window_fallback_book_window_incomplete"])
+
     def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
         from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 
