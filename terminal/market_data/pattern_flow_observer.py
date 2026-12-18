@@ -1156,32 +1156,32 @@ class PatternFlowObserver:
                 if box:
                     window = recent_box_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure)
+                        on_failure=on_window_failure, on_detail=self._native_stage)
                 elif pattern in TRIANGLE_PATTERNS:
                     directions = self._boundary_scope(host, decision)
                     if directions:
                         window = recent_triangle_window(
                             host, detached, cursor, direction=directions[0],
-                            decision_ms=decision, on_failure=on_window_failure)
+                            decision_ms=decision, on_failure=on_window_failure, on_detail=self._native_stage)
                     else:
                         self._native_stage("window_scope_unproven")
                         window = None
                 elif pattern == "L-shape":
                     window = recent_l_shape_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure)
+                        on_failure=on_window_failure, on_detail=self._native_stage)
                 elif pattern in _HEAD_SHOULDERS_PATTERNS:
                     window = recent_head_shoulders_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure)
+                        on_failure=on_window_failure, on_detail=self._native_stage)
                 elif pattern == "MIRROR":
                     window = recent_mirror_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure)
+                        on_failure=on_window_failure, on_detail=self._native_stage)
                 else:
                     window = recent_wedge_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure)
+                        on_failure=on_window_failure, on_detail=self._native_stage)
                 if window is None:
                     self._native_stage("window_unproven")
                     continue
