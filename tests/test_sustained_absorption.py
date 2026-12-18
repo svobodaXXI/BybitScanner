@@ -434,6 +434,44 @@ class L200WindowTests(unittest.TestCase):
         cursor.states.clear()
         check(snapshot, now, None, "window_book_end_missing")
 
+    def test_native_window_failure_detail_keeps_original_rejection(self):
+        from terminal.market_data.passive_box_replay import native_window_failure_detail
+        record, snapshot, cursor, _, window, now = self.recent_fixture()
+
+        def refused(source, decision, reason, detail):
+            reasons = []
+            self.assertIsNone(recent_box_window(record, source, cursor,
+                                               decision_ms=decision, on_failure=reasons.append))
+            self.assertEqual(reasons, [reason])
+            self.assertIsNone(recent_box_window(record, source, cursor, decision_ms=decision))
+            self.assertEqual(native_window_failure_detail(
+                source, cursor, decision_ms=decision, reason=reason), detail)
+
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now), window)
+        stale_now = now + 6000
+        refused(snapshot, stale_now, "window_stale", "detail_window_stale_both")
+        tape = snapshot["tape"]
+        fresh_print = replace(tape["prints"][-1], timestamp_ms=stale_now,
+                              received_at_ms=stale_now)
+        fresh_tape = {**snapshot, "tape": {**tape, "prints": (*tape["prints"][:-1], fresh_print)}}
+        refused(fresh_tape, stale_now, "window_stale", "detail_window_stale_book")
+
+        received, last = snapshot["book_frames"][-1]
+        new_frame = {**last, "type": "delta", "cts": stale_now, "ts": stale_now,
+                     "data": {**last["data"], "u": last["data"]["u"] + 1,
+                              "seq": last["data"]["seq"] + 1, "b": [], "a": []}}
+        frames = (*snapshot["book_frames"], (stale_now, new_frame))
+        self.assertTrue(cursor.advance(frames, decision=stale_now))
+        refused({**snapshot, "book_frames": frames}, stale_now,
+                "window_stale", "detail_window_stale_tape")
+
+        record, snapshot, cursor, _, window, now = self.late_baseline_fixture(preceding=False)
+        refused(snapshot, now, "window_book_baseline_missing", "detail_window_baseline_late")
+        while cursor.states and cursor.states[0].event_ms < window[0]:
+            cursor.states.popleft()
+        refused(snapshot, now, "window_book_baseline_missing",
+                "detail_window_baseline_history_evicted")
+
     def late_baseline_fixture(self, *, preceding=True):
         record, snapshot, _, recent, window, now = self.recent_fixture()
         received, first = snapshot["book_frames"][0]

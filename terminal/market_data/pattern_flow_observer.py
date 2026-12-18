@@ -41,6 +41,7 @@ from terminal.market_data.passive_box_replay import (
     recent_box_window, join_box_recent_prints,
     recent_triangle_window, join_triangle_recent_prints, triangle_recent_directions,
     native_boundary_window_actionable, native_fixed_window_actionable, native_ack_bound,
+    native_window_failure_detail,
     recent_wedge_window, join_wedge_recent_prints, wedge_recent_directions,
     recent_l_shape_window, join_l_shape_recent_prints, l_shape_recent_directions,
     recent_mirror_window, join_mirror_recent_prints, mirror_recent_directions,
@@ -1144,35 +1145,43 @@ class PatternFlowObserver:
                     self._native_activity[symbol] = decision, active
                     self._native_stage("activity_live_fresh" if active else "activity_live_sparse")
                 pattern = host.signal_snapshot.get("pattern")
+
+                def on_window_failure(reason):
+                    self._native_stage(reason)
+                    detail = native_window_failure_detail(
+                        detached, cursor, decision_ms=decision, reason=reason)
+                    if detail is not None:
+                        self._native_stage(detail)
+
                 if box:
                     window = recent_box_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=self._native_stage)
+                        on_failure=on_window_failure)
                 elif pattern in TRIANGLE_PATTERNS:
                     directions = self._boundary_scope(host, decision)
                     if directions:
                         window = recent_triangle_window(
                             host, detached, cursor, direction=directions[0],
-                            decision_ms=decision, on_failure=self._native_stage)
+                            decision_ms=decision, on_failure=on_window_failure)
                     else:
                         self._native_stage("window_scope_unproven")
                         window = None
                 elif pattern == "L-shape":
                     window = recent_l_shape_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=self._native_stage)
+                        on_failure=on_window_failure)
                 elif pattern in _HEAD_SHOULDERS_PATTERNS:
                     window = recent_head_shoulders_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=self._native_stage)
+                        on_failure=on_window_failure)
                 elif pattern == "MIRROR":
                     window = recent_mirror_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=self._native_stage)
+                        on_failure=on_window_failure)
                 else:
                     window = recent_wedge_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=self._native_stage)
+                        on_failure=on_window_failure)
                 if window is None:
                     self._native_stage("window_unproven")
                     continue
