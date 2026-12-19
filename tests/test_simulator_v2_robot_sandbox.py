@@ -89,6 +89,39 @@ class NativeRobotSandboxTests(unittest.TestCase):
         with self.assertRaises(SimulationExecutionNotConnected):
             robot.advance_historical_event_clock(60002)
 
+    def test_duplicate_exit_receipt_preserves_real_sqlite_projection(self):
+        from dataclasses import replace
+        from research.simulator_v2.virtual_account import VirtualFill
+        from terminal.domain.models import Category, PositionKey, Symbol
+        from terminal.persistence.sqlite_store import ImmutableExecutionConflict
+
+        session = VirtualReplaySession(
+            simulation_run_id="dedup-run", symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+        with IsolatedSimulationRobot(session, tick_size=D("0.01")) as isolated:
+            robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+            robot.session = session
+            robot.account_id = isolated.account_id
+            robot._store = isolated._store
+            robot._completed_market_ids = set()
+            key = PositionKey(robot.account_id, Category.LINEAR, Symbol("BTCUSDT"), 0)
+            entry = VirtualFill("dedup-run", "BTCUSDT", "entry", 60000,
+                                "BUY", D("3"), D("100"), D("0.1"))
+            exit_fill = VirtualFill("dedup-run", "BTCUSDT", "exit", 120000,
+                                    "SELL", D("2"), D("110"), D("0.2"))
+            robot._apply_fill(entry, "entry-order")
+            robot._apply_fill(exit_fill, "exit-order")
+            before = robot._store.get_position_projection(key)
+            self.assertEqual(before.quantity.value, D("1"))
+            self.assertEqual(before.realized_pnl, D("20"))
+            self.assertEqual(before.accumulated_fee, D("0.3"))
+            robot._apply_fill(exit_fill, "exit-order")
+            self.assertEqual(robot._store.get_position_projection(key), before)
+            with self.assertRaises(ImmutableExecutionConflict):
+                robot._apply_fill(replace(exit_fill, price=D("111")), "exit-order")
+            self.assertEqual(robot._store.get_position_projection(key), before)
+
     def test_invalid_or_duplicate_robot_is_not_connected(self):
         with self.assertRaises(ValueError):
             IsolatedSimulationRobot(
