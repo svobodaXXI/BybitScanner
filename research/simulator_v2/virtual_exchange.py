@@ -800,6 +800,34 @@ class VirtualExchange:
             return None
         raise ValueError("historical L2 does not prove sufficient executable depth")
 
+    def preview_historical_robot_market(self, book: BookState) -> VirtualFill:
+        """Price one registered intent without committing exposure or book state."""
+        if (not isinstance(book, BookState)
+                or book.symbol != self.account.symbol
+                or len(self._robot_markets) != 1
+                or self._robot_limits or self._robot_stop is not None
+                or self._pending is not None or self._active_protection is not None):
+            raise ValueError("isolated historical MARKET preview required")
+        self._require_l2_event(book.available_at_ms, kind="BOOK")
+        order_id, (request, submitted_at_ms) = next(iter(self._robot_markets.items()))
+        if book.available_at_ms <= submitted_at_ms:
+            raise ValueError("historical MARKET preview requires later book")
+        previous = self._l2_book
+        self._l2_book = book
+        try:
+            price = self._l2_sweep(
+                side=request.side, quantity=request.quantity, limit_price=None,
+            )
+        finally:
+            self._l2_book = previous
+        if price is None:
+            raise ValueError("historical MARKET depth unproven")
+        return self._l2_receipt(
+            order_id, event_at_ms=book.available_at_ms,
+            side=request.side, quantity=request.quantity, price=price,
+            fee_rate=self.taker_fee_rate, suffix="_fill",
+        )
+
     def _l2_receipt(
         self, order_id: str, *, event_at_ms: int, side: str,
         quantity: Decimal, price: Decimal, fee_rate: Decimal, suffix: str,
