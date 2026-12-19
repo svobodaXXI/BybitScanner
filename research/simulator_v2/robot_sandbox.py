@@ -472,7 +472,7 @@ class ConnectedSimulationRobot:
             "accepted_pending", "awaiting next closed historical M1",
         )
 
-    def admit(
+    def prepare_candidate(
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
         approved_at_ms: int | None = None,
@@ -526,6 +526,17 @@ class ConnectedSimulationRobot:
         self._store.handoff_box_plan_to_robot_for_account(
             source.candidate_id, trading_account_id=self.account_id,
             symbol=source.symbol, expected_snapshot_sha256=source.snapshot_sha256,
+            approved_at_ms=approved_at_ms,
+        )
+        return preview
+
+    def admit(
+        self, observation: IkigaiObservation, *,
+        decision_time_ms: int | None = None,
+        approved_at_ms: int | None = None,
+    ) -> BoxSimulationPreview:
+        preview = self.prepare_candidate(
+            observation, decision_time_ms=decision_time_ms,
             approved_at_ms=approved_at_ms,
         )
         self._drive_robot()
