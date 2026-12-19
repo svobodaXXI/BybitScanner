@@ -1,11 +1,12 @@
 """The *real* Robot coordinator runs only inside disposable SIMULATION scope."""
 import unittest
+from types import SimpleNamespace
 from decimal import Decimal as D
 
 from research.historical_market_replay import Candle
 from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.robot_sandbox import (
-    IsolatedSimulationRobot, SimulationExecutionNotConnected, _BlockedExecutionPort,
+    ConnectedSimulationRobot, IsolatedSimulationRobot, SimulationExecutionNotConnected, _BlockedExecutionPort,
 )
 from terminal.domain.models import TradingAccountId
 
@@ -58,6 +59,35 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     _BlockedExecutionPort().create_limit(object())
         with self.assertRaisesRegex(RuntimeError, "closed"):
             a.tick()
+
+    def test_connected_causal_clock_and_book(self):
+        from research.simulator_v2.virtual_exchange import BookState
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._closed = False
+        robot._historical_event_clock_ms = None
+        robot._historical_market = None
+        robot._tick_size = D("0.01")
+        exchange = SimpleNamespace(execution_mode="HISTORICAL_L2", _l2_book=None)
+        robot.session = SimpleNamespace(
+            virtual_time_ms=60000, exchange=exchange,
+            account=SimpleNamespace(symbol="BTCUSDT"),
+        )
+        self.assertEqual(robot.virtual_clock_ms(), 60000)
+        self.assertIsNone(robot.market_book("BTCUSDT"))
+        exchange._l2_book = BookState(
+            "BTCUSDT", 60001, 60001, 1, 1,
+            ((D("99"), D("2")),), ((D("100"), D("3")),))
+        with self.assertRaises(SimulationExecutionNotConnected):
+            robot.market_book("BTCUSDT")
+        robot.advance_historical_event_clock(60001)
+        self.assertEqual(robot.virtual_clock_ms(), 60001)
+        self.assertEqual(robot.market_book("BTCUSDT").received_at_ms, 60001)
+        with self.assertRaises(ValueError):
+            robot.advance_historical_event_clock(60000)
+        exchange.execution_mode = "OHLC"
+        self.assertEqual(robot.virtual_clock_ms(), 60000)
+        with self.assertRaises(SimulationExecutionNotConnected):
+            robot.advance_historical_event_clock(60002)
 
     def test_invalid_or_duplicate_robot_is_not_connected(self):
         with self.assertRaises(ValueError):
