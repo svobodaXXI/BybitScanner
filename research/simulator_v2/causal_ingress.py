@@ -21,6 +21,11 @@ class CausalIngress:
         self._reconstructor = HistoricalBybitOrderBook(symbol=symbol, depth=200)
         self._state = None
         self._failed = False
+        self._lease = None
+        self._acks = {}
+        self._lease_book = deque(maxlen=1024)
+        self._lease_epoch = 0
+        self._lease_tape = None
 
     def clock_ms(self):
         if self._tick < 0:
@@ -47,6 +52,11 @@ class CausalIngress:
                 elif row["type"] != "delta" or not self._book:
                     raise ValueError("missing book baseline")
                 self._book.append((event.available_ms, row))
+                if self._lease is not None and self._lease_book:
+                    if row["type"] == "snapshot":
+                        self._lease_book.clear()
+                        self._lease_epoch += 1
+                    self._lease_book.append((event.available_ms, row))
             else:
                 self._sequence += 1
                 frame = {"topic": f"publicTrade.{self.symbol}", "data": [{
@@ -56,10 +66,68 @@ class CausalIngress:
                 }]}
                 if not self._tape.observe(frame, received_at_ms=event.available_ms):
                     raise ValueError("trade ingress rejected")
+                if self._lease_tape is not None and not self._lease_tape.observe(
+                        frame, received_at_ms=event.available_ms):
+                    raise ValueError("virtual subscription trade rejected")
             self._tick = event.tick
         except Exception:
             self._failed = True
             raise
+
+    def open_subscription(self):
+        """Create a modeled passive trade lease, without historical backfill."""
+        if self._failed:
+            raise RuntimeError("causal ingress blocked")
+        if self._lease is not None:
+            return self._lease
+        now = self.clock_ms()
+        self._lease = object()
+        self._lease_tape = PublicTradeObservation(self.symbol)
+        self._lease_tape.enable_certification_buffer()
+        self._acks = {f"publicTrade.{self.symbol}": {
+            "generation": self._lease_tape.snapshot()["generation"],
+            "received_at_ms": now,
+        }}
+        return self._lease
+
+    def promote_subscription(self, lease):
+        if self._failed or lease is None or lease is not self._lease:
+            return False
+        if self._lease_book:
+            return True
+        if self._state is None:
+            return False
+        # Do not backdate the modeled subscription or replay an old delta.
+        now = self.clock_ms()
+        self._lease_epoch += 1
+        self._lease_book.append((now, self.virtual_book_snapshot()))
+        self._acks[f"orderbook.200.{self.symbol}"] = {
+            "generation": self._lease_tape.snapshot()["generation"],
+            "received_at_ms": now,
+        }
+        return True
+
+    def subscription_snapshot(self, lease):
+        if self._failed or lease is None or lease is not self._lease or not self._lease_book:
+            return None
+        return {
+            "book_frames": tuple(self._lease_book),
+            "tape": self._lease_tape.snapshot(),
+            "subscription_acks": deepcopy(self._acks),
+            "book_epoch": self._lease_epoch,
+            "namespace": "SIMULATION",
+            "receipt_provenance": "MODELED",
+            "trade_sequence_provenance": "MODELED",
+        }
+
+    def close_subscription(self, lease):
+        if lease is None or lease is not self._lease:
+            return False
+        self._lease = None
+        self._lease_tape = None
+        self._lease_book.clear()
+        self._acks.clear()
+        return True
 
     def virtual_book_snapshot(self):
         """Model a subscription snapshot from the current causal book only.
