@@ -257,6 +257,39 @@ class VirtualExchangeTests(unittest.TestCase):
                 self.assertEqual(exchange.robot_markets, (order,))
                 self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED"])
 
+    def test_historical_market_execution_commits_bracket_and_residual(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("3")),),
+                         ((D("100"), D("1")), (D("102"), D("3"))))
+        exchange.on_historical_book(book)
+        order = MarketRequest("protected-execution", "BUY", D("2"))
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                          book.bids, book.asks)
+        with self.assertRaises(ValueError):
+            exchange.execute_protected_historical_robot_market(
+                later, order_id=order.order_id, stop_price=D("100"), take_price=D("105"))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(exchange.robot_markets, (order,))
+        fill = exchange.execute_protected_historical_robot_market(
+            later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
+        self.assertEqual(fill.price, D("101"))
+        self.assertEqual(exchange.account.fills, (fill,))
+        self.assertEqual(exchange.robot_markets, ())
+        self.assertEqual(exchange._active_protection.stop_price, D("98"))
+        self.assertEqual(exchange._active_protection.take_price, D("105"))
+        self.assertEqual(exchange._l2_book.asks, ((D("102"), D("2")),))
+        self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED", "FILLED"])
+        with self.assertRaises(ValueError):
+            exchange.execute_protected_historical_robot_market(
+                later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
+        self.assertEqual(exchange.account.fills, (fill,))
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
