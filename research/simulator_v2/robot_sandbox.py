@@ -400,6 +400,21 @@ class ConnectedSimulationRobot:
 
     def market_book(self, symbol: str) -> NormalizedOrderBook | None:
         self._tick_size_for(symbol)
+        if self.session.exchange.execution_mode == "HISTORICAL_L2":
+            state = self.session.exchange._l2_book
+            now_ms = self.virtual_clock_ms()
+            if state is None:
+                return None
+            if state.symbol != symbol or state.available_at_ms > now_ms:
+                raise SimulationExecutionNotConnected("historical L2 book identity or time invalid")
+            return NormalizedOrderBook(
+                symbol=Symbol(symbol),
+                bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.bids),
+                asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.asks),
+                health=BookHealth.READY,
+                received_at_ms=state.available_at_ms,
+                available_depth=min(len(state.bids), len(state.asks)),
+            )
         if self._historical_market is not None:
             now_ms = self.virtual_clock_ms()
             if not self._historical_market.start_ms <= now_ms < self._historical_market.end_ms:
