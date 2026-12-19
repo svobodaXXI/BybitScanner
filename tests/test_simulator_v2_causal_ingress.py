@@ -67,6 +67,44 @@ class CausalIngressTest(unittest.TestCase):
         self.assertTrue(cursor.advance(second["book_frames"], decision=1001))
         self.assertEqual(len(cursor.states), 2)
 
+    def test_virtual_subscription_production_checkpoint(self):
+        from types import SimpleNamespace
+        from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+        ingress = CausalIngress("AXISUSDT")
+        def book(uid, stamp, kind):
+            return MarketEvent(stamp * 10, "L2", {
+                "topic": "orderbook.200.AXISUSDT", "ts": stamp,
+                "cts": stamp, "type": kind, "data": {
+                    "s": "AXISUSDT", "u": uid, "seq": uid,
+                    "b": [["0.24", "2"]], "a": [["0.25", "2"]],
+                },
+            })
+        ingress.publish(book(1, 1000, "snapshot"))
+        ingress.publish(trade(10010))
+        lease = ingress.open_subscription()
+        self.assertTrue(ingress.promote_subscription(lease))
+        host = SimpleNamespace(symbol=SimpleNamespace(value="AXISUSDT"),
+                               candidate_id="test", state_revision=1,
+                               snapshot_sha256="test", updated_at_ms=1001)
+        selected = (host, 1, lease)
+        checkpoint = PatternFlowObserver._native_cursor_checkpoint
+        first = ingress.subscription_snapshot(lease)
+        self.assertEqual(first["tape"]["prints"], ())
+        cached = checkpoint(selected, first, None, decision=1001)
+        self.assertIsNotNone(cached)
+        ingress.publish(book(2, 1002, "delta"))
+        ingress.publish(trade(10021))
+        second = ingress.subscription_snapshot(lease)
+        updated = checkpoint(selected, second, cached, decision=1003)
+        self.assertIsNotNone(updated)
+        self.assertIs(updated[2], cached[2])
+        self.assertEqual(updated[2].previous[0], 2)
+        self.assertEqual(len(second["tape"]["prints"]), 1)
+        self.assertTrue(ingress.close_subscription(lease))
+        self.assertIsNone(checkpoint(selected, ingress.subscription_snapshot(lease),
+                                     updated, decision=1003))
+        self.assertIsNot(ingress.open_subscription(), lease)
+
     def test_snapshot_is_detached(self):
         ingress = CausalIngress("AXISUSDT")
         frame = {"topic": "orderbook.200.AXISUSDT", "ts": 1000,
