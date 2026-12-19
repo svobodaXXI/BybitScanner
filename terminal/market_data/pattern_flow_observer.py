@@ -1178,7 +1178,8 @@ class PatternFlowObserver:
                 if box:
                     window = recent_box_window(
                         host, detached, cursor, decision_ms=decision,
-                        on_failure=on_window_failure, on_detail=self._native_stage)
+                        on_failure=on_window_failure, on_detail=self._native_stage,
+                        **({} if self._flow_account == _PAPER else {'simulation_account': self._flow_account.value}))
                 elif pattern in TRIANGLE_PATTERNS:
                     directions = self._boundary_scope(host, decision)
                     if directions:
@@ -1239,7 +1240,8 @@ class PatternFlowObserver:
                         reason = "boundary_trigger_absent"
                 elif not native_fixed_window_actionable(
                         host, detached, window=window, decision_ms=decision,
-                        on_acceleration=on_stage):
+                        on_acceleration=on_stage,
+                        **({} if self._flow_account == _PAPER else {'simulation_account': self._flow_account.value})):
                     reason = "fixed_trigger_absent"
                 if reason is not None:
                     self._native_stage(reason)
