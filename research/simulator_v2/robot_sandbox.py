@@ -631,6 +631,9 @@ class ConnectedSimulationRobot:
         if (fill.simulation_run_id != self.session.account.simulation_run_id
                 or fill.symbol != self.session.account.symbol):
             raise SimulationExecutionNotConnected("foreign SIMULATION execution receipt")
+        if (self.session.exchange.execution_mode == "HISTORICAL_L2"
+                and fill.virtual_time_ms != self.virtual_clock_ms()):
+            raise SimulationExecutionNotConnected("historical execution clock mismatch")
         key = PositionKey(
             self.account_id, Category.LINEAR, Symbol(fill.symbol), 0,
         )
