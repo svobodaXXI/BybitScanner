@@ -225,6 +225,38 @@ class VirtualExchangeTests(unittest.TestCase):
             residual, ((D("102"), D("2")),)), ())
         self.assertEqual(levels, ((D("100"), D("1")), (D("102"), D("3"))))
 
+    def test_historical_market_protection_preview_both_sides(self):
+        for side, stop, take in (("BUY", "98", "103"), ("SELL", "103", "98")):
+            with self.subTest(side=side):
+                exchange = VirtualExchange(
+                    account=self.setup_exchange().account,
+                    execution_mode="HISTORICAL_L2",
+                )
+                exchange.on_closed_minute(bar(0))
+                stamp = MINUTE_MS + 10
+                book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                                 ((D("99"), D("2")),), ((D("101"), D("2")),))
+                exchange.on_historical_book(book)
+                order = MarketRequest("protected-preview", side, D("1"))
+                exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+                later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                                  book.bids, book.asks)
+                for identity, sl, tp in (
+                    ("wrong-id", stop, take),
+                    (order.order_id, "100", take),
+                    (order.order_id, stop, "100"),
+                    (order.order_id, "NaN", take),
+                ):
+                    with self.assertRaises(ValueError):
+                        exchange.preview_protected_historical_robot_market(
+                            later, order_id=identity, stop_price=D(sl), take_price=D(tp))
+                fill = exchange.preview_protected_historical_robot_market(
+                    later, order_id=order.order_id, stop_price=D(stop), take_price=D(take))
+                self.assertEqual(fill.price, D("101" if side == "BUY" else "99"))
+                self.assertEqual(exchange.account.fills, ())
+                self.assertEqual(exchange.robot_markets, (order,))
+                self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED"])
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
