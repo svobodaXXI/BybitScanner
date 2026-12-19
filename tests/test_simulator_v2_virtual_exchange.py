@@ -290,6 +290,34 @@ class VirtualExchangeTests(unittest.TestCase):
                 later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
         self.assertEqual(exchange.account.fills, (fill,))
 
+    def test_historical_market_take_closes_position(self):
+        from robot_entry_flow_evidence import TakerPrint
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("3")),), ((D("100"), D("3")),))
+        exchange.on_historical_book(book)
+        order = MarketRequest("market-take", "BUY", D("1"))
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                          book.bids, book.asks)
+        entry = exchange.execute_protected_historical_robot_market(
+            later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
+        exit_fill = exchange.on_historical_trade(TakerPrint(
+            "BTCUSDT", "take-print", stamp + 3, "Buy", D("106"), D("2")))
+        self.assertIsNotNone(exit_fill)
+        self.assertEqual(exit_fill.price, D("105"))
+        self.assertEqual(exit_fill.side, "SELL")
+        self.assertEqual(exchange.account.fills, (entry, exit_fill))
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 3, mark_price=D("106")).position_quantity, D("0"))
+        self.assertIsNone(exchange._active_protection)
+        self.assertEqual([e.kind for e in exchange.events],
+                         ["SUBMITTED", "FILLED", "TAKE_FILLED"])
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
