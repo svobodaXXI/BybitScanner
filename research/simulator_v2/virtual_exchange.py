@@ -775,6 +775,21 @@ class VirtualExchange:
         )
         return None if plan is None else plan[0]
 
+    @staticmethod
+    def _l2_remaining_levels(
+        levels: tuple[tuple[Decimal, Decimal], ...],
+        consumed: tuple[tuple[Decimal, Decimal], ...],
+    ) -> tuple[tuple[Decimal, Decimal], ...]:
+        """Compute residual depth before committing any execution state."""
+        remaining = dict(levels)
+        for price, quantity in consumed:
+            if (price not in remaining or not quantity.is_finite()
+                    or quantity <= 0 or quantity > remaining[price]):
+                raise ValueError("historical L2 consumption exceeds available depth")
+            remaining[price] -= quantity
+        return tuple((price, remaining[price]) for price, _ in levels
+                     if remaining[price] > 0)
+
     def _l2_sweep_plan(
         self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
         allow_unfilled_limit: bool = False,
