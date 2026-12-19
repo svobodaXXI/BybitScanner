@@ -300,6 +300,7 @@ def run_cached_box_trade_range(
     on_replay_events: Callable[[list[dict[str, object]]], None] | None = None,
     historical_sources: HistoricalBoxSources | None = None,
     historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
+    passive_observer: Callable[[ConnectedSimulationRobot, object], None] | None = None,
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     _, archive_start, archive_end = _ordered_proofs(
@@ -360,6 +361,7 @@ def run_cached_box_trade_range(
             end_inclusive_ms=end_inclusive_ms, terms=terms,
             visual_recorder=recorder,
             historical_admissions=historical_admissions,
+            passive_observer=passive_observer,
         ),
         archive_proofs=selected,
         historical_market=historical_market,
