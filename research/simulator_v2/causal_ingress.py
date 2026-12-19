@@ -138,10 +138,9 @@ class CausalIngress:
         if self._failed or self._state is None:
             raise RuntimeError("causal book unavailable")
         state = self._state
-        now = self.clock_ms()
         return {
             "topic": f"orderbook.200.{self.symbol}",
-            "type": "snapshot", "ts": now, "cts": now,
+            "type": "snapshot", "ts": state.available_at_ms, "cts": state.engine_at_ms,
             "data": {
                 "s": self.symbol, "u": state.update_id, "seq": state.sequence,
                 "b": [[str(p), str(q)] for p, q in state.bids],
