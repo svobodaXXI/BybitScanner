@@ -409,11 +409,15 @@ RECENT_BOX_WINDOW_MS = 20_000
 RECENT_BOX_MAX_AGE_MS = 5_000
 
 
-def _box_scope(record, decision_ms):
+def _box_scope(record, decision_ms, *, simulation_account=None):
+    if simulation_account is not None and (not isinstance(simulation_account, str)
+            or not simulation_account.startswith('simulation:')
+            or not simulation_account.removeprefix('simulation:')):
+        return None
     try:
         scope = existing_pattern_entry_scope(record)
         if (scope is None or scope.pattern != "IKIGAI_BOX"
-                or record.trading_account_id.value != "paper"
+                or record.trading_account_id.value != (simulation_account or "paper")
                 or record.signal_snapshot["environment"] != "PAPER"
                 or record.signal_snapshot["execution_authorized"] is not False
                 or record.signal_snapshot["identity"]["symbol"] != scope.symbol
@@ -792,8 +796,8 @@ def _join_pattern_recent_prints(record, snapshot, cursor, recent_response, *,
 
 
 
-def recent_box_window(record, snapshot, cursor, *, decision_ms, on_failure=None, on_detail=None):
-    scope = _box_scope(record, decision_ms)
+def recent_box_window(record, snapshot, cursor, *, decision_ms, on_failure=None, on_detail=None, simulation_account=None):
+    scope = _box_scope(record, decision_ms, simulation_account=simulation_account)
     if scope is None:
         if on_failure is not None:
             on_failure("window_scope_unproven")
@@ -1161,7 +1165,7 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
         return reject("boundary_trigger_input_unproven")
 
 
-def native_fixed_window_actionable(record, snapshot, *, window, decision_ms, on_acceleration=None):
+def native_fixed_window_actionable(record, snapshot, *, window, decision_ms, on_acceleration=None, simulation_account=None):
     """Cheap necessary acceleration check for selected fixed-direction hosts.
 
     Use the original scope and taker transition. No proof of absorption,
@@ -1171,7 +1175,7 @@ def native_fixed_window_actionable(record, snapshot, *, window, decision_ms, on_
     try:
         pattern = record.signal_snapshot.get("pattern")
         if pattern == "IKIGAI_BOX":
-            box = _box_scope(record, decision_ms)
+            box = _box_scope(record, decision_ms, simulation_account=simulation_account)
             scope = (box.symbol, box.direction) if box is not None else None
         elif pattern == "L-shape":
             scope = _l_shape_recent_scope(record, decision_ms)
