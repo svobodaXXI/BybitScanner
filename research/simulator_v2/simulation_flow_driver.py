@@ -17,14 +17,15 @@ class UnavailableHistoricalREST:
 
 class SimulationFlowDriver:
     def __init__(self, ingress, database_path, *, select_candidate_ids,
-                 box_capture_path):
+                 box_capture_path, simulation_account):
         self.ingress = ingress
         self.hub = SimulationFlowHub(ingress)
         self.rest = UnavailableHistoricalREST()
         self.notifications = []
         self.observer = PatternFlowObserver(
             self.hub, self.rest, database_path,
-            clock_ms=ingress.clock_ms, box_capture_path=box_capture_path)
+            clock_ms=ingress.clock_ms, box_capture_path=box_capture_path,
+            simulation_account=simulation_account)
         self.observer.bind_native_monitor_selection(select_candidate_ids)
         self.observer.bind_box_entry_callback(self._notify)
         self._next_pass = None
