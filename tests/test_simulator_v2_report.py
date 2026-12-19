@@ -68,6 +68,30 @@ class ReplayReportTests(unittest.TestCase):
         self.assertEqual(payload["virtual_fills"], 2)
         self.assertEqual(payload["chunk_sha256"], list(result.chunk_sha256))
 
+    def test_pre_m1_callback_sees_only_previous_committed_clock(self):
+        calls = []
+        def before(active, boundary):
+            calls.append(("before", boundary, active.virtual_time_ms))
+        def after(active, candle):
+            calls.append(("after", candle.end_ms, active.virtual_time_ms))
+        result = run_verified_chunks(
+            session(), [chunk([bar(0)]), chunk([bar(1)])],
+            before_committed_m1=before, on_committed_m1=after,
+        )
+        self.assertEqual(calls, [
+            ("before", STEP, None), ("after", STEP, STEP),
+            ("before", 2*STEP, STEP), ("after", 2*STEP, 2*STEP),
+        ])
+        self.assertEqual(result.virtual_fills, 0)
+
+    def test_pre_m1_callback_rejects_manual_schedule(self):
+        with self.assertRaisesRegex(ValueError, "manual order schedule"):
+            run_verified_chunks(
+                session(), [chunk([bar(0)])],
+                before_committed_m1=lambda active, boundary: None,
+                order_schedule={STEP: MarketRequest("x", "BUY", D("1"))},
+            )
+
     def test_without_orders_does_not_invent_trades_or_profit(self):
         result = run_verified_chunks(session(), [chunk([bar(0), bar(1)])])
         self.assertEqual(result.virtual_fills, 0)
