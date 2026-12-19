@@ -897,6 +897,20 @@ class ConnectedSimulationRobot:
         if len(fills) != len(events):
             raise RuntimeError("SIMULATION exchange receipt mismatch")
         if fills:
+            owners = self.order_ownership(include_virtual_stop=True)
+            for fill, event in zip(fills, events):
+                owner = owners.get(event.order_id)
+                if owner is None or owner[0] != self._source_candidate_id:
+                    raise SimulationExecutionNotConnected(
+                        "SIMULATION receipt lacks current campaign order ownership"
+                    )
+                if (fill.simulation_run_id != self.session.account.simulation_run_id
+                        or fill.symbol != self.session.account.symbol):
+                    raise SimulationExecutionNotConnected("foreign SIMULATION execution receipt")
+                if event.kind == "STOP_FILLED" and (
+                        owner[1] != "EXIT"
+                        or event.order_id != self._virtual_stop_order_id(owner[0])):
+                    raise SimulationExecutionNotConnected("SIMULATION STOP ownership mismatch")
             for fill, event in zip(fills, events):
                 if event.kind == "STOP_FILLED":
                     self._apply_stop_fill(fill)
