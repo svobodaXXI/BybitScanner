@@ -769,6 +769,16 @@ class VirtualExchange:
         self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
         allow_unfilled_limit: bool = False,
     ) -> Decimal | None:
+        plan = self._l2_sweep_plan(
+            side=side, quantity=quantity, limit_price=limit_price,
+            allow_unfilled_limit=allow_unfilled_limit,
+        )
+        return None if plan is None else plan[0]
+
+    def _l2_sweep_plan(
+        self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
+        allow_unfilled_limit: bool = False,
+    ) -> tuple[Decimal, tuple[tuple[Decimal, Decimal], ...]] | None:
         """Full-size-only research model; market STOP remains strictly fail-closed.
 
         A GTC LIMIT may partially fill in reality. If available depth within
@@ -781,16 +791,19 @@ class VirtualExchange:
         levels = book.asks if side == "BUY" else book.bids
         remaining = quantity
         cost = Decimal(0)
+        consumed: list[tuple[Decimal, Decimal]] = []
         for price, available in levels:
             if (limit_price is not None and
                     ((side == "BUY" and price > limit_price)
                      or (side == "SELL" and price < limit_price))):
                 break
             used = min(remaining, available)
+            if used > 0:
+                consumed.append((price, used))
             cost += used * price
             remaining -= used
             if remaining == 0:
-                return cost / quantity
+                return cost / quantity, tuple(consumed)
         if limit_price is not None and (
             (side == "BUY" and book.best_ask[0] > limit_price)
             or (side == "SELL" and book.best_bid[0] < limit_price)
