@@ -122,6 +122,39 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 robot._apply_fill(replace(exit_fill, price=D("111")), "exit-order")
             self.assertEqual(robot._store.get_position_projection(key), before)
 
+    def test_foreign_order_batch_rejected_before_native_journal_write(self):
+        from research.simulator_v2.virtual_account import VirtualFill
+        from terminal.domain.models import Category, PositionKey, Symbol
+
+        session = VirtualReplaySession(
+            simulation_run_id="ownership-run", symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+        with IsolatedSimulationRobot(session, tick_size=D("0.01")) as isolated:
+            robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+            robot._closed = False
+            robot.account_id = isolated.account_id
+            robot._store = isolated._store
+            robot._source_candidate_id = "current"
+            robot._completed_market_ids = set()
+            robot.order_ownership = lambda **kwargs: {"owned": ("current", "ENTRY")}
+            fills = tuple(VirtualFill(
+                "ownership-run", "BTCUSDT", name, 60000,
+                "BUY", D("1"), D("100"), D("0.1"),
+            ) for name in ("owned-fill", "foreign-fill"))
+            events = tuple(SimpleNamespace(order_id=name, kind="FILLED")
+                           for name in ("owned", "foreign"))
+            robot.session = SimpleNamespace(
+                account=session.account,
+                exchange=SimpleNamespace(last_minute_fills=fills,
+                                         last_minute_order_events=events,
+                                         execution_mode="OHLC"),
+            )
+            key = PositionKey(robot.account_id, Category.LINEAR, Symbol("BTCUSDT"), 0)
+            with self.assertRaisesRegex(SimulationExecutionNotConnected, "ownership"):
+                robot.after_committed_minute()
+            self.assertIsNone(robot._store.get_position_projection(key))
+
     def test_invalid_or_duplicate_robot_is_not_connected(self):
         with self.assertRaises(ValueError):
             IsolatedSimulationRobot(
