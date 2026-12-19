@@ -185,6 +185,29 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.snapshot(
             as_of_ms=stamp + 1, mark_price=D("100")), before)
 
+    def test_historical_sweep_plan_tracks_exact_levels_without_consumption(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("3")),),
+                         ((D("100"), D("1")), (D("102"), D("3"))))
+        exchange.on_historical_book(book)
+        expected = (D("101"), ((D("100"), D("1")), (D("102"), D("1"))))
+        for _ in range(2):
+            self.assertEqual(exchange._l2_sweep_plan(
+                side="BUY", quantity=D("2"), limit_price=None), expected)
+        self.assertEqual(exchange._l2_sweep(
+            side="BUY", quantity=D("2"), limit_price=None), D("101"))
+        self.assertIsNone(exchange._l2_sweep_plan(
+            side="BUY", quantity=D("2"), limit_price=D("100"),
+            allow_unfilled_limit=True))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(exchange.events, ())
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
