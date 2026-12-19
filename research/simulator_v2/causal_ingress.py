@@ -55,10 +55,15 @@ class CausalIngress:
             raise
 
     def snapshot(self):
+        """Detached diagnostic view; not a cursor input."""
+        return deepcopy(self._observer_snapshot())
+
+    def _observer_snapshot(self):
+        """Private read-only observer view; preserve ingress row identity."""
         if self._failed:
             raise RuntimeError("causal ingress blocked")
         return {
-            "book_frames": deepcopy(tuple(self._book)),
+            "book_frames": tuple(self._book),
             "tape": self._tape.snapshot(),
             "subscription_acks": {},
             "book_epoch": self._epoch,
