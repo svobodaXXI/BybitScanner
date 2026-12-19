@@ -171,10 +171,10 @@ def _original_orderbook_lines(path: Path) -> Iterator[BinaryIO]:
         raise ValueError("corrupt historical L2 ZIP or CRC mismatch") from exc
 
 
-def iter_pinned_orderbook(
+def _iter_pinned_orderbook_records(
     path: Path, *, symbol: str, depth: int, sha256: str,
-    start_ms: int, end_exclusive_ms: int,
-) -> Iterator[BookState]:
+    start_ms: int, end_exclusive_ms: int, include_warmup: bool = False,
+) -> Iterator[tuple[dict, BookState]]:
     """Stream immutable original Bybit WS JSONL or single-member .data.zip.
 
     Messages before start_ms warm the book. A snapshot after the requested
@@ -209,6 +209,11 @@ def iter_pinned_orderbook(
             except (ValueError, UnicodeDecodeError) as exc:
                 raise ValueError("invalid historical L2 JSONL event") from exc
             state = book.apply(event)
+            if include_warmup:
+                if state.available_at_ms >= end_exclusive_ms:
+                    break
+                yield event, state
+                continue
             if state.available_at_ms <= start_ms:
                 initialized_at_or_before_start = True
                 if state.available_at_ms < start_ms:
@@ -217,4 +222,30 @@ def iter_pinned_orderbook(
                 raise ValueError("historical L2 has no at-or-before-window snapshot/book state")
             if state.available_at_ms >= end_exclusive_ms:
                 break
-            yield state
+            yield event, state
+
+
+def iter_pinned_orderbook(
+    path: Path, *, symbol: str, depth: int, sha256: str,
+    start_ms: int, end_exclusive_ms: int,
+) -> Iterator[BookState]:
+    for _, state in _iter_pinned_orderbook_records(
+        path, symbol=symbol, depth=depth, sha256=sha256,
+        start_ms=start_ms, end_exclusive_ms=end_exclusive_ms,
+    ):
+        yield state
+
+
+def iter_pinned_orderbook_events(
+    path: Path, *, symbol: str, depth: int, sha256: str,
+    end_exclusive_ms: int,
+):
+    """Original frames including initial snapshot; no fabricated receipt."""
+    from research.simulator_v2.causal_timeline import MarketEvent
+
+    for frame, state in _iter_pinned_orderbook_records(
+        path, symbol=symbol, depth=depth, sha256=sha256,
+        start_ms=0, end_exclusive_ms=end_exclusive_ms,
+        include_warmup=True,
+    ):
+        yield MarketEvent(state.available_at_ms * 10, "L2", frame)
