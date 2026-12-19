@@ -9,8 +9,12 @@ class PassiveFlowReplay:
         self.decisions = []
         self.candidate_id = None
         self.processed = 0
+        self._driver = None
+        self._ingress = None
+        self._start = None
+        self._pending_event = None
 
-    def __call__(self, robot, observation):
+    def begin(self, robot, observation):
         if self.candidate_id is not None:
             raise RuntimeError("passive replay accepts one candidate")
         self.candidate_id = robot.current_candidate_id
@@ -21,19 +25,43 @@ class PassiveFlowReplay:
             raise ValueError("passive replay ends before candidate preparation")
         ingress = CausalIngress(observation.symbol)
         driver = robot.create_passive_flow_driver(ingress)
+        self._driver = driver
+        self._ingress = ingress
+        self._start = start
+
+    def advance_before(self, boundary_ms):
+        if self._driver is None:
+            raise RuntimeError("passive replay is not active")
+        boundary = min(boundary_ms, self.end_ms + 1)
+        while True:
+            event = self._pending_event
+            if event is None:
+                event = next(self.events, None)
+            if event is None:
+                return
+            if event.available_ms >= boundary:
+                self._pending_event = event
+                return
+            self._pending_event = None
+            self.processed += 1
+            if event.tick < self._start * 10:
+                self._ingress.publish(event)
+                self._driver.rest.observe(event)
+                continue
+            decision = self._driver.publish(event)
+            if decision is not None:
+                self.decisions.append(decision)
+
+    def close(self):
+        if self._driver is not None:
+            driver, self._driver = self._driver, None
+            driver.close()
+
+    def __call__(self, robot, observation):
+        self.begin(robot, observation)
         try:
-            for event in self.events:
-                if event.available_ms > self.end_ms:
-                    break
-                self.processed += 1
-                if event.tick < start * 10:
-                    ingress.publish(event)
-                    driver.rest.observe(event)
-                    continue
-                decision = driver.publish(event)
-                if decision is not None:
-                    self.decisions.append(decision)
+            self.advance_before(self.end_ms + 1)
             if not self.decisions:
                 raise RuntimeError("no post-preparation observer pass")
         finally:
-            driver.close()
+            self.close()
