@@ -1,4 +1,5 @@
 """Deterministic passive observation; never dispatches a trading order."""
+from collections import deque
 from terminal.market_data.pattern_flow_observer import PatternFlowObserver
 from research.simulator_v2.simulation_flow_hub import SimulationFlowHub
 
@@ -15,12 +16,50 @@ class UnavailableHistoricalREST:
         pass
 
 
+class ModeledRecentREST(UnavailableHistoricalREST):
+    """Archive prefix, not independent exchange evidence."""
+    def __init__(self, symbol):
+        super().__init__()
+        self.symbol = symbol
+        self.rows = deque(maxlen=1000)
+        self.sequence = 0
+
+    def observe(self, event):
+        if event.channel != "TRADE":
+            return
+        row = event.payload
+        if row["symbol"] != self.symbol:
+            raise ValueError("foreign archive trade")
+        self.sequence += 1
+        self.rows.append(dict(symbol=self.symbol, execId=row["trdMatchID"],
+                              time=str(event.tick // 10), seq=str(self.sequence),
+                              side=row["side"], price=str(row["price"]),
+                              size=str(row["size"])))
+
+    def get(self, url, *, params, **kwargs):
+        self.requests.append((url, dict(params)))
+        if not url.endswith("/v5/market/recent-trade") or params.get("symbol") != self.symbol or params.get("category") != "linear":
+            raise RuntimeError("HISTORICAL_ENDPOINT_UNAVAILABLE")
+        limit = int(params.get("limit", 1000))
+        if not 1 <= limit <= 1000:
+            raise ValueError("invalid recent trade limit")
+        payload = {"retCode": 0, "result": {"category": "linear", "list": list(reversed(list(self.rows)[-limit:]))},
+                   "simulation_provenance": "MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT"}
+        class Response:
+            status_code = 200
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return payload
+        return Response()
+
+
 class SimulationFlowDriver:
     def __init__(self, ingress, database_path, *, select_candidate_ids,
                  box_capture_path, simulation_account):
         self.ingress = ingress
         self.hub = SimulationFlowHub(ingress)
-        self.rest = UnavailableHistoricalREST()
+        self.rest = ModeledRecentREST(ingress.symbol)
         self.notifications = []
         self.observer = PatternFlowObserver(
             self.hub, self.rest, database_path,
@@ -35,6 +74,7 @@ class SimulationFlowDriver:
 
     def publish(self, event):
         self.ingress.publish(event)
+        self.rest.observe(event)
         now = self.ingress.clock_ms()
         if self._next_pass is not None and now < self._next_pass:
             return None
