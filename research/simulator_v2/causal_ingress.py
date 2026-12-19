@@ -26,6 +26,7 @@ class CausalIngress:
         self._lease_book = deque(maxlen=1024)
         self._lease_epoch = 0
         self._lease_tape = None
+        self._promotion_ms = None
 
     def clock_ms(self):
         if self._tick < 0:
@@ -57,6 +58,10 @@ class CausalIngress:
                         self._lease_book.clear()
                         self._lease_epoch += 1
                     self._lease_book.append((event.available_ms, row))
+                elif (self._lease is not None and self._promotion_ms is not None
+                      and state.engine_at_ms >= self._promotion_ms):
+                    self._lease_epoch += 1
+                    self._lease_book.append((event.available_ms, self.virtual_book_snapshot()))
             else:
                 self._sequence += 1
                 frame = {"topic": f"publicTrade.{self.symbol}", "data": [{
@@ -95,16 +100,13 @@ class CausalIngress:
             return False
         if self._lease_book:
             return True
-        if self._state is None:
-            return False
-        # Do not backdate the modeled subscription or replay an old delta.
-        now = self.clock_ms()
-        self._lease_epoch += 1
-        self._lease_book.append((now, self.virtual_book_snapshot()))
-        self._acks[f"orderbook.200.{self.symbol}"] = {
-            "generation": self._lease_tape.snapshot()["generation"],
-            "received_at_ms": now,
-        }
+        if self._promotion_ms is None:
+            now = self.clock_ms()
+            self._promotion_ms = now
+            self._acks[f"orderbook.200.{self.symbol}"] = {
+                "generation": self._lease_tape.snapshot()["generation"],
+                "received_at_ms": now,
+            }
         return True
 
     def subscription_snapshot(self, lease):
@@ -127,6 +129,7 @@ class CausalIngress:
         self._lease_tape = None
         self._lease_book.clear()
         self._acks.clear()
+        self._promotion_ms = None
         return True
 
     def virtual_book_snapshot(self):
