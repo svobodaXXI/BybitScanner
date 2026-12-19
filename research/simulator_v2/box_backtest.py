@@ -151,6 +151,7 @@ def run_verified_box_chunks(
     start_ms: int, end_inclusive_ms: int, terms: BoxSimulationRiskTerms,
     visual_recorder: BoxVisualReplay | None = None,
     historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
+    passive_observer: Callable[[ConnectedSimulationRobot, object], None] | None = None,
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     if session.ikigai_scanner is None:
@@ -176,7 +177,7 @@ def run_verified_box_chunks(
 
     def on_close(active: VirtualReplaySession, candle) -> None:
         nonlocal robot, admitted
-        if robot is not None:
+        if robot is not None and passive_observer is None:
             robot.after_committed_minute()
         fresh = [
             item for item in active.ikigai_scanner.observations
@@ -216,7 +217,10 @@ def run_verified_box_chunks(
             )
             if before.position_quantity:
                 raise ValueError("Box admission lacks flat accounting boundary")
-            robot.admit(
+            if passive_observer is not None and admitted:
+                continue
+            prepare = robot.admit if passive_observer is None else robot.prepare_candidate
+            prepare(
                 observation,
                 decision_time_ms=None if pin is None else pin.decision_time_ms,
                 approved_at_ms=None if pin is None else pin.approved_at_ms,
@@ -229,6 +233,8 @@ def run_verified_box_chunks(
                 raise ValueError("Box admission lacks source identity")
             campaign_starts.append((candidate_id, before))
             admitted += 1
+            if passive_observer is not None:
+                passive_observer(robot, observation)
             if visual_recorder is not None:
                 visual_recorder.record_admitted_box(robot, observation)
         if visual_recorder is not None:
@@ -244,6 +250,8 @@ def run_verified_box_chunks(
             as_of_ms=report.last_closed_ms,
             mark_price=session.last_committed_minute.close,
         )
+        if passive_observer is not None and (final.applied_fills or final.position_quantity or session.exchange.events):
+            raise RuntimeError("passive replay produced execution activity")
         campaign_reports = _campaign_reports(campaign_starts, final)
         events = session.exchange.events
         roles = robot.ownership_roles() if robot is not None else {}
@@ -253,7 +261,8 @@ def run_verified_box_chunks(
         return BoxBacktestResult(
             report=replace(
                 report,
-                scenario_type="ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION",
+                scenario_type=("NATIVE_BOX_PASSIVE_OBSERVATION_SIMULATION" if passive_observer is not None
+                               else "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION"),
             ),
             requested_start_ms=start_ms,
             requested_end_inclusive_ms=end_inclusive_ms,
