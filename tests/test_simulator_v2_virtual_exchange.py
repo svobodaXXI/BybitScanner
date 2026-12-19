@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from research.historical_market_replay import Candle
 from research.simulator_v2.timeline import MINUTE_MS
+from research.simulator_v2.historical_orderbook import BookState
 from research.simulator_v2.virtual_account import VirtualAccount
 from research.simulator_v2.virtual_exchange import (
     MarketRequest,
@@ -121,6 +122,33 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertFalse(hasattr(exchange, "client"))
         with self.assertRaises(ValueError):
             VirtualExchange(account=exchange.account, taker_fee_rate=D("-0.01"))
+
+    def test_historical_native_market_registration_is_causal_and_inert(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("2")),), ((D("100"), D("2")),))
+        exchange.on_historical_book(book)
+        order = MarketRequest("historical-market", "BUY", D("1"))
+        for invalid in (stamp - 1, stamp, stamp + 2001):
+            with self.assertRaises(ValueError):
+                exchange.submit_robot_market(order, submitted_at_ms=invalid)
+        self.assertEqual(exchange.events, ())
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        self.assertEqual(exchange.robot_markets, (order,))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED"])
+        with self.assertRaises(ValueError):
+            exchange.submit_robot_market(order, submitted_at_ms=stamp + 2)
+        with self.assertRaises(ValueError):
+            exchange.on_historical_book(BookState(
+                "BTCUSDT", stamp + 2, stamp + 2, 2, 2, book.bids, book.asks,
+            ))
+        self.assertEqual(exchange.account.fills, ())
 
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
