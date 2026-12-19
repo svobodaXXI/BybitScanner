@@ -652,6 +652,38 @@ class BoxPassiveResearchTests(unittest.TestCase):
 
 
 class BoxPassiveReplayTests(unittest.TestCase):
+    def test_native_delta_cardinality_is_not_book_depth(self):
+        from terminal.market_data.passive_box_replay import L200BookCursor
+        for removed, added, expected in (
+            (112, 113, "BOOK_DEPTH_UNPROVEN"),
+            (113, 113, "OBSERVED_UNATTESTED"),
+            (200, 200, "OBSERVED_UNATTESTED"),
+            (200, 201, "INVALID_RECEIPT"),
+            (112, 112, "OBSERVED_UNATTESTED"),
+        ):
+            with self.subTest(removed=removed, added=added):
+                cursor = L200BookCursor("BTCUSDT", 1, 900)
+                def frame(stamp, uid, kind, bids, asks):
+                    return (stamp, {
+                        "topic": "orderbook.200.BTCUSDT", "type": kind,
+                        "ts": stamp, "cts": stamp,
+                        "data": {"s": "BTCUSDT", "u": uid, "seq": uid,
+                                 "b": bids, "a": asks},
+                    })
+                self.assertTrue(cursor.advance([frame(
+                    1000, 1, "snapshot", [["99", "1"]],
+                    [[str(p), "1"] for p in range(101, 301)],
+                )], decision=1000))
+                delta = ([[str(p), "0"] for p in range(101, 101+removed)]
+                         + [[str(p), "1"] for p in range(301, 301+added)])
+                accepted = cursor.advance([frame(
+                    1100, 2, "delta", [], delta,
+                )], decision=1100)
+                self.assertEqual(cursor.status, expected)
+                self.assertEqual(accepted, expected == "OBSERVED_UNATTESTED")
+                if accepted:
+                    self.assertEqual(len(cursor.asks), 200)
+
     def sample(self):
         symbol = "BTCUSDT"
         topic = "orderbook.200." + symbol
