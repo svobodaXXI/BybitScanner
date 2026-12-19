@@ -39,7 +39,7 @@ from terminal.domain.models import (
     TradingAccountId,
 )
 from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
-from terminal.persistence.sqlite_store import PositionProjectionUpdate, SQLiteStore
+from terminal.persistence.sqlite_store import ImmutableExecutionConflict, PositionProjectionUpdate, SQLiteStore
 
 
 class SimulationExecutionNotConnected(RuntimeError):
@@ -634,6 +634,25 @@ class ConnectedSimulationRobot:
         if (self.session.exchange.execution_mode == "HISTORICAL_L2"
                 and fill.virtual_time_ms != self.virtual_clock_ms()):
             raise SimulationExecutionNotConnected("historical execution clock mismatch")
+        execution = Execution(
+            ExecutionDedupKey(
+                self.account_id, Category.LINEAR,
+                execution_id or ExecutionId(
+                    "simulation-" + hashlib.sha256(fill.fill_id.encode()).hexdigest()
+                ),
+            ),
+            OrderId(order_id), Symbol(fill.symbol),
+            OrderSide.BUY if fill.side == "BUY" else OrderSide.SELL,
+            Price(fill.price), Quantity(fill.quantity), fill.fee,
+            fill.virtual_time_ms,
+        )
+        existing = self._store.get_execution(execution.dedup_key)
+        if existing is not None:
+            if existing != execution:
+                raise ImmutableExecutionConflict(
+                    "execution identity already exists with different immutable evidence"
+                )
+            return
         key = PositionKey(
             self.account_id, Category.LINEAR, Symbol(fill.symbol), 0,
         )
@@ -669,18 +688,6 @@ class ConnectedSimulationRobot:
         side = (
             PositionSide.LONG if next_signed > 0 else
             PositionSide.SHORT if next_signed < 0 else PositionSide.FLAT
-        )
-        execution = Execution(
-            ExecutionDedupKey(
-                self.account_id, Category.LINEAR,
-                execution_id or ExecutionId(
-                    "simulation-" + hashlib.sha256(fill.fill_id.encode()).hexdigest()
-                ),
-            ),
-            OrderId(order_id), Symbol(fill.symbol),
-            OrderSide.BUY if fill.side == "BUY" else OrderSide.SELL,
-            Price(fill.price), Quantity(fill.quantity), fill.fee,
-            fill.virtual_time_ms,
         )
         projection = PositionProjectionUpdate(
             key, side, Quantity(abs(next_signed)),
