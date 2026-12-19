@@ -599,6 +599,9 @@ class ConnectedSimulationRobot:
     def _apply_fill(
         self, fill: VirtualFill, order_id: str, *, execution_id: ExecutionId | None = None,
     ) -> None:
+        if (fill.simulation_run_id != self.session.account.simulation_run_id
+                or fill.symbol != self.session.account.symbol):
+            raise SimulationExecutionNotConnected("foreign SIMULATION execution receipt")
         key = PositionKey(
             self.account_id, Category.LINEAR, Symbol(fill.symbol), 0,
         )
