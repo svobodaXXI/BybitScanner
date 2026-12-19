@@ -159,3 +159,43 @@ def pinned_taker_window(
         (p for bucket in minutes.values() for p in bucket),
         key=lambda p: (p.event_ms, p.trade_id),
     ))
+
+
+def iter_pinned_taker_events(
+    path: Path, *, symbol: str, sha256: str, start_ms: int, end_ms: int,
+):
+    """Exact archive ticks, stable source order on ties; no live receipt claim."""
+    from research.simulator_v2.causal_timeline import MarketEvent, trade_tick
+
+    if type(start_ms) is not int or type(end_ms) is not int or not (
+        0 <= start_ms < end_ms and start_ms // DAY_MS == (end_ms - 1) // DAY_MS
+    ):
+        raise ValueError("one exact UTC-day taker window required")
+    day = datetime.fromtimestamp(start_ms // 1000, timezone.utc).date()
+    if path.name != f"{symbol}{day.isoformat()}.csv.gz":
+        raise ValueError("pinned taker archive name mismatch")
+    _verify_pinned_taker_file(path, sha256)
+    events = []
+    seen = set()
+    with gzip.open(path, "rt", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        required = {"timestamp", "symbol", "trdMatchID", "price", "size", "side"}
+        if (not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames))
+                or not required.issubset(reader.fieldnames)):
+            raise ValueError("invalid taker archive fields")
+        for count, row in enumerate(reader, 1):
+            if count > MAX_RECORDS:
+                raise ValueError("taker archive row limit exceeded")
+            tick = trade_tick(row["timestamp"])
+            if row["symbol"] != symbol or tick // (DAY_MS * 10) != start_ms // DAY_MS:
+                raise ValueError("foreign symbol or UTC day")
+            if not start_ms * 10 <= tick < end_ms * 10:
+                continue
+            trade = normalize_bybit_taker_print(row, layout="PUBLIC_TRADE_ARCHIVE")
+            if trade.symbol != symbol or trade.trade_id in seen:
+                raise ValueError("foreign or duplicated taker print")
+            seen.add(trade.trade_id)
+            events.append(MarketEvent(tick, "TRADE", row))
+            if len(events) > MAX_FOCUSED_PRINTS:
+                raise ValueError("focused taker tape exceeds bounded memory budget")
+    yield from sorted(events, key=lambda event: event.tick)
