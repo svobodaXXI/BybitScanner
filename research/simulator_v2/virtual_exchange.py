@@ -856,6 +856,28 @@ class VirtualExchange:
             fee_rate=self.taker_fee_rate, suffix="_fill",
         )
 
+    def preview_protected_historical_robot_market(
+        self, book: BookState, *, order_id: str,
+        stop_price: Decimal, take_price: Decimal,
+    ) -> VirtualFill:
+        """Validate caller-owned protection against modeled execution, without fill."""
+        if order_id not in self._robot_markets:
+            raise ValueError("protection must identify registered native MARKET")
+        for price in (stop_price, take_price):
+            if not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
+                raise ValueError("finite positive protective prices required")
+        fill = self.preview_historical_robot_market(book)
+        request, _ = self._robot_markets[order_id]
+        if request.side == "BUY":
+            valid = (stop_price < min(fill.price, book.best_bid[0])
+                     and take_price > max(fill.price, book.best_bid[0]))
+        else:
+            valid = (take_price < min(fill.price, book.best_ask[0])
+                     and stop_price > max(fill.price, book.best_ask[0]))
+        if not valid:
+            raise ValueError("historical MARKET protection must straddle execution and exit quote")
+        return fill
+
     def _l2_receipt(
         self, order_id: str, *, event_at_ms: int, side: str,
         quantity: Decimal, price: Decimal, fee_rate: Decimal, suffix: str,
