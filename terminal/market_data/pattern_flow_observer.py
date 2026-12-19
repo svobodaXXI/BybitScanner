@@ -232,7 +232,7 @@ def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: st
             if (state is None or state.mode != "ROBOT_RUNNING"
                     or state.recovery_status != "READY"):
                 return ()
-            records = (store.load_robot_candidates_by_status(_PAPER, ("APPROVED",))
+            records = (store.load_robot_candidates_by_status(account, ("APPROVED",))
                        if candidate_id is None else (store.get_robot_candidate(candidate_id),))
             return tuple(
                 (record, state.version)
@@ -242,6 +242,7 @@ def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: st
                 and inspect_private_box_receipts(
                     store.get_robot_candidate, lambda _: None,
                     candidate_id=record.candidate_id, observed_at_ms=now_ms,
+                    **({} if account == _PAPER else {"simulation_account": account.value}),
                 ).status == "NO_RECEIPT"
             )
     finally:
