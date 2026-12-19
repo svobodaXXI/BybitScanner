@@ -808,8 +808,11 @@ def recent_box_window(record, snapshot, cursor, *, decision_ms, on_failure=None,
 
 
 def join_box_recent_prints(record, snapshot, cursor, recent_response, *,
-                           window, decision_ms):
-    scope = _box_scope(record, decision_ms)
+                           window, decision_ms, simulation_account=None):
+    modeled = isinstance(recent_response, dict) and recent_response.get("simulation_provenance") == "MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT"
+    if modeled != (simulation_account is not None):
+        return None
+    scope = _box_scope(record, decision_ms, simulation_account=simulation_account)
     if scope is None:
         return None
     joined = _join_pattern_recent_prints(
