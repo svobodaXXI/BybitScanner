@@ -2334,7 +2334,8 @@ class PatternFlowObserver:
             cursor = self._advance_box_cursor(selected, detached, decision=self._clock())
             if cursor is None:
                 return False
-            window = recent_box_window(host, detached, cursor, decision_ms=self._clock())
+            scope = {} if self._flow_account == _PAPER else {"simulation_account": self._flow_account.value}
+            window = recent_box_window(host, detached, cursor, decision_ms=self._clock(), **scope)
             if window is None:
                 return False
             start, end = window
@@ -2348,14 +2349,14 @@ class PatternFlowObserver:
             })
             decision = self._clock()
             result = join_box_recent_prints(
-                host, detached, cursor, recent, window=window, decision_ms=decision,
+                host, detached, cursor, recent, window=window, decision_ms=decision, **scope,
             )
             if result is None or self._stop.is_set():
                 return False
             # Freeze only bounded in-memory research evidence before the
             # existing host/source recheck. Entry must not wait for archive IO.
             frozen_liquidation = None
-            if self._box_liquidation_enabled:
+            if self._box_liquidation_enabled and self._flow_account == _PAPER:
                 frozen_liquidation = self._freeze_box_liquidation_join(
                     host, ready_epoch, context, result, cursor, detached,
                     decision=decision, key=key, epoch=epoch, acks=acks,
