@@ -208,6 +208,23 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
+    def test_historical_residual_depth_rejects_reuse(self):
+        levels = ((D("100"), D("1")), (D("102"), D("3")))
+        consumed = ((D("100"), D("1")), (D("102"), D("1")))
+        residual = VirtualExchange._l2_remaining_levels(levels, consumed)
+        self.assertEqual(residual, ((D("102"), D("2")),))
+        for invalid in (
+            ((D("100"), D("1")),),
+            ((D("102"), D("3")),),
+            ((D("102"), D("1")), (D("102"), D("2"))),
+            ((D("102"), D("0")),),
+        ):
+            with self.assertRaises(ValueError):
+                VirtualExchange._l2_remaining_levels(residual, invalid)
+        self.assertEqual(VirtualExchange._l2_remaining_levels(
+            residual, ((D("102"), D("2")),)), ())
+        self.assertEqual(levels, ((D("100"), D("1")), (D("102"), D("3"))))
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
