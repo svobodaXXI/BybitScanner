@@ -28,6 +28,7 @@ class PassiveFlowReplay:
                 self.processed += 1
                 if event.tick < start * 10:
                     ingress.publish(event)
+                    driver.rest.observe(event)
                     continue
                 decision = driver.publish(event)
                 if decision is not None:
