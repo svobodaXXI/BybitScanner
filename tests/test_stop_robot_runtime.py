@@ -2717,10 +2717,12 @@ class BootstrapSinglePaperOwnerTests(unittest.TestCase):
         bootstrap = RuntimeIntentBootstrap(
             root=ROOT, env={}, get=unreachable, require_telegram=False,
             spawn=lambda *args: spawned.append(args),
+            sleep=lambda _: None, monotonic=iter([0.0, 1.0, 61.0]).__next__,
         )
         with mock.patch.object(legacy, "probe_listener_pids", return_value=(0,)):
             result = bootstrap.execute("ALL")
         self.assertFalse(result.ok)
+        self.assertIn("did not prove READY", result.message)
         self.assertIn("listener is alive", result.message)
         self.assertEqual(spawned, [])
 
