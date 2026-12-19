@@ -543,6 +543,31 @@ class ConnectedSimulationRobot:
         self._synchronize_exchange()
         return preview
 
+    def create_passive_flow_driver(self, ingress):
+        """Observe the native waiting candidate without dispatching orders."""
+        self._require_open()
+        from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
+
+        if ingress.symbol != self.session.account.symbol:
+            raise ValueError("SIMULATION flow symbol mismatch")
+
+        def select_candidate_ids(*args, **kwargs):
+            return tuple(
+                record.candidate_id
+                for record in self._store.load_robot_candidates(self.account_id)
+                if record.status == "APPROVED"
+                and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                and (record.robot_state or {}).get("phase") == "BOX_ENTRY_READY"
+                and not (record.robot_state or {}).get("execution")
+            )
+
+        return SimulationFlowDriver(
+            ingress, self._store_path,
+            select_candidate_ids=select_candidate_ids,
+            box_capture_path=self._store_path.parent / "simulation-flow",
+            simulation_account=self.account_id,
+        )
+
     def _drive_robot(self) -> None:
         def fingerprint():
             candidates = self._store.load_robot_candidates(self.account_id)
