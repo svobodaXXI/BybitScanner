@@ -70,8 +70,19 @@ class CausalIngressTest(unittest.TestCase):
     def test_snapshot_is_detached(self):
         ingress = CausalIngress("AXISUSDT")
         frame = {"topic": "orderbook.200.AXISUSDT", "ts": 1000,
-                 "type": "snapshot", "data": {"u": 1}}
+                 "type": "snapshot", "cts": 999, "data": {
+                     "s": "AXISUSDT", "u": 1, "seq": 1,
+                     "b": [["0.24", "2"]], "a": [["0.25", "2"]]}}
         ingress.publish(MarketEvent(10000, "L2", frame))
+        virtual = ingress.virtual_book_snapshot()
+        self.assertEqual(virtual["data"]["u"], 1)
+        self.assertEqual(virtual["data"]["b"], [["0.24", "2"]])
+        self.assertEqual(virtual["simulation_provenance"]["source_cts"], 999)
+        ingress.publish(trade(10011))
+        later = ingress.virtual_book_snapshot()
+        self.assertEqual(later["ts"], 1002)
+        self.assertEqual(later["simulation_provenance"]["source_ts"], 1000)
+        self.assertEqual(later["data"], virtual["data"])
         frame["data"]["u"] = 2
         snap = ingress.snapshot()
         snap["book_frames"][0][1]["data"]["u"] = 3
