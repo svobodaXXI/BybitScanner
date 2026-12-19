@@ -337,9 +337,19 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertIsNone(exchange.on_historical_trade(TakerPrint(
             "BTCUSDT", "stop-print", stamp + 3, "Sell", D("97"), D("2"))))
         self.assertEqual(exchange.account.fills, (entry,))
-        exit_fill = exchange.on_historical_book(BookState(
+        self.assertIsNone(exchange.last_historical_stop_settlement)
+        settlement_book = BookState(
             "BTCUSDT", stamp + 4, stamp + 4, 3, 3,
-            ((D("96"), D("3")),), ((D("97"), D("3")),)))
+            ((D("96"), D("3")),), ((D("97"), D("3")),))
+        exit_fill = exchange.on_historical_book(settlement_book)
+        evidence = exchange.last_historical_stop_settlement
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence.receipt, exit_fill)
+        self.assertEqual(evidence.entry_order_id, order.order_id)
+        self.assertEqual(evidence.trigger_at_ms, stamp + 3)
+        self.assertEqual(evidence.worst_print, D("97"))
+        self.assertEqual(evidence.stop_price, D("98"))
+        self.assertEqual(evidence.book, settlement_book)
         self.assertIsNotNone(exit_fill)
         self.assertEqual(exit_fill.price, D("96"))
         self.assertEqual(exchange.account.fills, (entry, exit_fill))
