@@ -150,6 +150,41 @@ class VirtualExchangeTests(unittest.TestCase):
             ))
         self.assertEqual(exchange.account.fills, ())
 
+    def test_historical_native_market_preview_depth_and_no_mutation(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("2")),), ((D("100"), D("1")),))
+        exchange.on_historical_book(book)
+        order = MarketRequest("preview-market", "BUY", D("2"))
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        events = exchange.events
+        before = exchange.account.snapshot(as_of_ms=stamp + 1, mark_price=D("100"))
+        for at, asks in (
+            (stamp + 1, ((D("100"), D("2")),)),
+            (stamp + 2, ((D("100"), D("1")),)),
+        ):
+            with self.assertRaises(ValueError):
+                exchange.preview_historical_robot_market(BookState(
+                    "BTCUSDT", at, at, 2, 2, book.bids, asks,
+                ))
+        later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                          book.bids, ((D("100"), D("1")), (D("102"), D("1"))))
+        fill = exchange.preview_historical_robot_market(later)
+        self.assertEqual(fill.price, D("101"))
+        self.assertEqual(fill.quantity, D("2"))
+        self.assertEqual(fill.fee, D("0.202"))
+        self.assertEqual(fill.virtual_time_ms, stamp + 2)
+        self.assertEqual(exchange.events, events)
+        self.assertEqual(exchange.robot_markets, (order,))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 1, mark_price=D("100")), before)
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
