@@ -318,6 +318,37 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual([e.kind for e in exchange.events],
                          ["SUBMITTED", "FILLED", "TAKE_FILLED"])
 
+    def test_historical_market_stop_closes_on_later_book(self):
+        from robot_entry_flow_evidence import TakerPrint
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("3")),), ((D("100"), D("3")),))
+        exchange.on_historical_book(book)
+        order = MarketRequest("market-stop", "BUY", D("1"))
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                          book.bids, book.asks)
+        entry = exchange.execute_protected_historical_robot_market(
+            later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
+        self.assertIsNone(exchange.on_historical_trade(TakerPrint(
+            "BTCUSDT", "stop-print", stamp + 3, "Sell", D("97"), D("2"))))
+        self.assertEqual(exchange.account.fills, (entry,))
+        exit_fill = exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp + 4, stamp + 4, 3, 3,
+            ((D("96"), D("3")),), ((D("97"), D("3")),)))
+        self.assertIsNotNone(exit_fill)
+        self.assertEqual(exit_fill.price, D("96"))
+        self.assertEqual(exchange.account.fills, (entry, exit_fill))
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 4, mark_price=D("96")).position_quantity, D("0"))
+        self.assertIsNone(exchange._active_protection)
+        self.assertIsNone(exchange._l2_pending_stop)
+        self.assertEqual(exchange.events[-1].kind, "STOP_FILLED")
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
