@@ -146,7 +146,9 @@ class L200BookCursor:
             asks = dict(_valid_side(data["a"], descending=False) or ())
         else:
             for book, raw in ((bids, data["b"]), (asks, data["a"])):
-                if not isinstance(raw, list) or len(raw) > 200:
+                # A delta can remove 200 old levels and add 200 new ones.
+                # The reconstructed side remains bounded to 200 below.
+                if not isinstance(raw, list) or len(raw) > 400:
                     raise _BookFault("INVALID_RECEIPT")
                 seen = set()
                 for level in raw:
