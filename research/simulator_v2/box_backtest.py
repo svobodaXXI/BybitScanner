@@ -11,6 +11,7 @@ from research.simulator_v2.history import HistoryChunk, MINUTE_MS
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.report import ReplayReport, run_verified_chunks
+from research.simulator_v2.passive_flow_replay import PassiveFlowReplay
 from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.box_historical_market import (
@@ -175,6 +176,12 @@ def run_verified_box_chunks(
     matched_pins: set[str] = set()
     campaign_starts: list[tuple[str, VirtualAccountSnapshot]] = []
 
+    incremental = passive_observer if isinstance(passive_observer, PassiveFlowReplay) else None
+
+    def before_close(active: VirtualReplaySession, boundary_ms: int) -> None:
+        if incremental is not None and admitted:
+            incremental.advance_before(boundary_ms)
+
     def on_close(active: VirtualReplaySession, candle) -> None:
         nonlocal robot, admitted
         if robot is not None and passive_observer is None:
@@ -233,7 +240,9 @@ def run_verified_box_chunks(
                 raise ValueError("Box admission lacks source identity")
             campaign_starts.append((candidate_id, before))
             admitted += 1
-            if passive_observer is not None:
+            if incremental is not None:
+                incremental.begin(robot, observation)
+            elif passive_observer is not None:
                 passive_observer(robot, observation)
             if visual_recorder is not None:
                 visual_recorder.record_admitted_box(robot, observation)
@@ -241,7 +250,12 @@ def run_verified_box_chunks(
             visual_recorder.record(active, robot, candle)
 
     try:
-        report = run_verified_chunks(session, chunks, on_committed_m1=on_close)
+        report = run_verified_chunks(
+            session, chunks, on_committed_m1=on_close,
+            before_committed_m1=before_close if incremental is not None else None,
+        )
+        if incremental is not None and admitted and not incremental.decisions:
+            raise RuntimeError("no post-preparation observer pass")
         if matched_pins != set(pins):
             raise ValueError("historical Box admission pin was not reproduced")
         if report.last_closed_ms != end_exclusive:
@@ -285,8 +299,12 @@ def run_verified_box_chunks(
             campaign_reports=campaign_reports,
         )
     finally:
-        if robot is not None:
-            robot.close()
+        try:
+            if incremental is not None:
+                incremental.close()
+        finally:
+            if robot is not None:
+                robot.close()
 
 
 def run_cached_box_trade_range(
