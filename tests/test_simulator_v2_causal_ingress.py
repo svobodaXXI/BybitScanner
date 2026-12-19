@@ -42,6 +42,31 @@ class CausalIngressTest(unittest.TestCase):
                 "type": "delta",
             }))
 
+    def test_production_cursor_retains_overlap(self):
+        from terminal.market_data.passive_box_replay import L200BookCursor
+        ingress = CausalIngress("AXISUSDT")
+        def book(uid, stamp, kind):
+            return MarketEvent(stamp * 10, "L2", {
+                "topic": "orderbook.200.AXISUSDT", "ts": stamp,
+                "cts": stamp, "type": kind, "data": {
+                    "s": "AXISUSDT", "u": uid, "seq": uid,
+                    "b": [["0.24", "2"]], "a": [["0.25", "2"]],
+                },
+            })
+        ingress.publish(book(1, 1000, "snapshot"))
+        first = ingress._observer_snapshot()
+        cursor = L200BookCursor("AXISUSDT", first["tape"]["generation"],
+                               1000, epoch=first["book_epoch"])
+        self.assertTrue(cursor.advance(first["book_frames"], decision=1000))
+        ingress.publish(book(2, 1001, "delta"))
+        second = ingress._observer_snapshot()
+        self.assertIs(first["book_frames"][0], second["book_frames"][0])
+        self.assertTrue(cursor.advance(second["book_frames"], decision=1001))
+        self.assertEqual(cursor.previous[0], 2)
+        self.assertEqual(len(cursor.states), 2)
+        self.assertTrue(cursor.advance(second["book_frames"], decision=1001))
+        self.assertEqual(len(cursor.states), 2)
+
     def test_snapshot_is_detached(self):
         ingress = CausalIngress("AXISUSDT")
         frame = {"topic": "orderbook.200.AXISUSDT", "ts": 1000,
