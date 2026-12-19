@@ -177,10 +177,7 @@ advance, recursively split the current dependency into smaller independently
 checkable operations, retaining the original outcome and all safety gates.
 Reuse established evidence; do not restart planning or reread unchanged
 sources. Execute the smallest available authorized operation immediately;
-increase batch size again when capacity permits. Before ending a turn with
-an unfinished authorized task, check whether a concrete safe tool action
-remains available. If so, attempt it and inspect its actual result instead
-of sending a status-only reply. An unchanged status or repeated plan is a
+increase batch size again when capacity permits. Before sending a status-only reply or ending a turn with unfinished authorized work, execute the next concrete safe tool action and inspect its actual result. Do not substitute a plan, promise, or unrelated tool call for that action. Continue dependent authorized actions until the outcome or an evidenced unavoidable blocker; a continuation command invokes this rule without another owner prompt. An unchanged status or repeated plan is a
 trigger to adapt execution, not a deliverable. On an observed tool failure,
 try a materially different authorized route if available; otherwise report
 the exact failure and unavoidable dependency. Never infer a tool failure
