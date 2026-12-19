@@ -140,6 +140,16 @@ class OrderEvent:
     order_type: str = "MARKET"
 
 
+@dataclass(frozen=True)
+class HistoricalStopSettlement:
+    receipt: VirtualFill
+    entry_order_id: str
+    trigger_at_ms: int
+    worst_print: Decimal
+    stop_price: Decimal
+    book: BookState
+
+
 class VirtualExchange:
     """Single-run local exchange adapter, with no network or filesystem IO.
 
@@ -186,6 +196,7 @@ class VirtualExchange:
         self._l2_event_kind: str | None = None
         self._l2_underdepth_order_ids: set[str] = set()
         self._l2_pending_stop: tuple[int, Decimal] | None = None
+        self._last_historical_stop_settlement: HistoricalStopSettlement | None = None
         self._l2_deferred_stop_count = 0
         self._last_minute_fills: tuple[VirtualFill, ...] = ()
         self._last_minute_order_events: tuple[OrderEvent, ...] = ()
@@ -214,6 +225,10 @@ class VirtualExchange:
     @property
     def active_protection(self) -> ProtectedLimitRequest | None:
         return self._active_protection
+
+    @property
+    def last_historical_stop_settlement(self) -> HistoricalStopSettlement | None:
+        return self._last_historical_stop_settlement
 
     @property
     def l2_stop_pending(self) -> bool:
@@ -756,7 +771,12 @@ class VirtualExchange:
             price=price, fee_rate=self.taker_fee_rate,
             suffix="_stop_fill",
         )
+        evidence = HistoricalStopSettlement(
+            receipt, plan.entry.order_id, trigger_ms, worst_print,
+            plan.stop_price, book,
+        )
         self.account.append(receipt)
+        self._last_historical_stop_settlement = evidence
         self._active_protection = None
         self._l2_pending_stop = None
         self._events.append(OrderEvent(
