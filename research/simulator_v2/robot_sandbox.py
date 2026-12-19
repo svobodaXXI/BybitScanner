@@ -820,6 +820,15 @@ class ConnectedSimulationRobot:
     def _apply_stop_fill(self, fill: VirtualFill) -> None:
         """Use the shared production Box finalizer on virtual evidence."""
 
+        if (fill.simulation_run_id != self.session.account.simulation_run_id
+                or fill.symbol != self.session.account.symbol
+                or fill.virtual_time_ms != self.virtual_clock_ms()):
+            raise SimulationExecutionNotConnected("STOP receipt identity or clock mismatch")
+        if self.session.exchange.execution_mode == "HISTORICAL_L2":
+            raise SimulationExecutionNotConnected(
+                "historical STOP requires original trigger and settlement evidence"
+            )
+
         symbol = Symbol(self.session.account.symbol)
         trade = self._store.get_open_robot_trade_for_symbol(self.account_id, symbol)
         key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
