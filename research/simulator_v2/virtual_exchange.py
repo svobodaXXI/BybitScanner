@@ -247,6 +247,9 @@ class VirtualExchange:
         self, request: MarketRequest, *, submitted_at_ms: int,
     ) -> None:
         """Queue a native Robot MARKET for the next historical M1 OPEN."""
+        if self.execution_mode == "HISTORICAL_L2":
+            self._register_historical_robot_market(request, submitted_at_ms=submitted_at_ms)
+            return
         if self.execution_mode != "OHLC_M1":
             raise ValueError("native Robot MARKET requires OHLC_M1")
         if not isinstance(request, MarketRequest):
@@ -263,6 +266,37 @@ class VirtualExchange:
         self._events.append(OrderEvent(
             request.order_id, "SUBMITTED", submitted_at_ms, order_type="MARKET",
         ))
+
+    def _register_historical_robot_market(
+        self, request: MarketRequest, *, submitted_at_ms: int,
+    ) -> None:
+        """Register an isolated native intent; execution remains fail-closed."""
+        if not isinstance(request, MarketRequest):
+            raise TypeError("MarketRequest required")
+        if (type(submitted_at_ms) is not int
+                or self._l2_event_at_ms is None
+                or submitted_at_ms <= self._l2_event_at_ms
+                or (self._last_close_ms is not None
+                    and submitted_at_ms < self._last_close_ms)
+                or self._l2_book is None
+                or not 0 < submitted_at_ms - self._l2_book.available_at_ms <= 2000
+                or self._pending is not None or self._active_protection is not None
+                or self._l2_pending_stop is not None
+                or self._robot_limits or self._robot_markets
+                or self._robot_stop is not None
+                or request.order_id in self._seen_order_ids):
+            raise ValueError("fresh isolated historical MARKET cut required")
+        if self.account.snapshot(
+            as_of_ms=submitted_at_ms, mark_price=self._l2_book.best_bid[0],
+        ).position_quantity != 0:
+            raise ValueError("historical MARKET registration requires flat account")
+        self._seen_order_ids.add(request.order_id)
+        self._robot_markets[request.order_id] = (request, submitted_at_ms)
+        self._events.append(OrderEvent(
+            request.order_id, "SUBMITTED", submitted_at_ms, order_type="MARKET",
+        ))
+        self._l2_event_at_ms = submitted_at_ms
+        self._l2_event_kind = "SUBMIT"
 
     def synchronize_robot_limits(
         self, requests: tuple[RobotLimitRequest, ...], *, synchronized_at_ms: int,
