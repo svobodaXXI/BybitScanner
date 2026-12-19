@@ -366,9 +366,22 @@ class ConnectedSimulationRobot:
 
     def virtual_clock_ms(self) -> int:
         self._require_open()
-        if self.session.virtual_time_ms is None:
+        committed = self.session.virtual_time_ms
+        if committed is None:
             raise RuntimeError("SIMULATION has no completed M1")
-        return self.session.virtual_time_ms
+        if self.session.exchange.execution_mode == "HISTORICAL_L2":
+            event = self._historical_event_clock_ms
+            if event is not None:
+                return max(committed, event)
+        return committed
+
+    def advance_historical_event_clock(self, at_ms: int) -> None:
+        self._require_open()
+        if self.session.exchange.execution_mode != "HISTORICAL_L2":
+            raise SimulationExecutionNotConnected("event clock requires HISTORICAL_L2")
+        if type(at_ms) is not int or at_ms < self.virtual_clock_ms():
+            raise ValueError("historical Robot clock reversed or invalid")
+        self._historical_event_clock_ms = at_ms
 
     def _tick_size_for(self, symbol: str) -> Decimal:
         if symbol != self.session.account.symbol:
