@@ -184,14 +184,22 @@ def read_approved_pattern_candidates(database_path: Path) -> tuple:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA busy_timeout=1000")
         store = SQLiteStore(connection, path, 1000)
-        return store.load_robot_candidates_by_status(_PAPER, ("APPROVED",))
+        return store.load_robot_candidates_by_status(account, ("APPROVED",))
     finally:
         connection.close()
 
 
 
-def read_active_pattern_candidates(database_path: Path) -> tuple:
+def _validate_flow_account(account):
+    if not isinstance(account, TradingAccountId) or not (
+            account == _PAPER or (account.value.startswith("simulation:")
+                                  and len(account.value) > len("simulation:"))):
+        raise ValueError("unsupported passive flow account")
+
+
+def read_active_pattern_candidates(database_path: Path, *, account=_PAPER) -> tuple:
     """Query-only source for the SAME Robot APPROVED and OPEN host IDs."""
+    _validate_flow_account(account)
     path = Path(database_path)
     connection = sqlite3.connect(
         path.resolve().as_uri() + "?mode=ro", uri=True,
@@ -202,13 +210,14 @@ def read_active_pattern_candidates(database_path: Path) -> tuple:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA busy_timeout=1000")
         store = SQLiteStore(connection, path, 1000)
-        return store.load_robot_candidates_by_status(_PAPER, ("APPROVED", "OPEN"))
+        return store.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
     finally:
         connection.close()
 
 
-def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: str | None = None) -> tuple:
+def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: str | None = None, account=_PAPER) -> tuple:
     """Exact eligible Box hosts and READY epoch from one query-only snapshot."""
+    _validate_flow_account(account)
     path = Path(database_path)
     connection = sqlite3.connect(
         path.resolve().as_uri() + "?mode=ro", uri=True,
@@ -219,7 +228,7 @@ def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: st
         connection.execute("PRAGMA query_only=ON")
         store = SQLiteStore(connection, path, 1000)
         with store.read_snapshot():
-            state = store.get_robot_runtime_state(_PAPER)
+            state = store.get_robot_runtime_state(account)
             if (state is None or state.mode != "ROBOT_RUNNING"
                     or state.recovery_status != "READY"):
                 return ()
@@ -228,7 +237,8 @@ def read_box_capture_hosts(database_path: Path, now_ms: int, *, candidate_id: st
             return tuple(
                 (record, state.version)
                 for record in records
-                if record is not None and record.candidate_id.startswith("box-robot-")
+                if record is not None and record.trading_account_id == account
+                and record.candidate_id.startswith("box-robot-")
                 and inspect_private_box_receipts(
                     store.get_robot_candidate, lambda _: None,
                     candidate_id=record.candidate_id, observed_at_ms=now_ms,
@@ -390,13 +400,19 @@ class PatternFlowObserver:
         box_capture_path: Path | None = None,
         native_refusal_capture_path: Path | None = None,
         capture_only: bool = False,
+        simulation_account: TradingAccountId | None = None,
     ) -> None:
         self._hub = hub
+        self._flow_account = _PAPER if simulation_account is None else simulation_account
+        _validate_flow_account(self._flow_account)
+        if simulation_account is not None and self._flow_account == _PAPER:
+            raise ValueError("explicit simulation account required")
         self._rest = rest_session
         self._db_path = Path(database_path)
         self._clock = clock_ms or (lambda: int(time.time() * 1000))
         self._get_candidates = get_candidates or (
-            lambda: read_active_pattern_candidates(self._db_path)
+            lambda: read_active_pattern_candidates(self._db_path) if simulation_account is None
+            else read_active_pattern_candidates(self._db_path, account=self._flow_account)
         )
         self._lock = threading.Lock()
         # A certificate is usable only while its originating observation
@@ -476,6 +492,11 @@ class PatternFlowObserver:
         self._boundary_recent: tuple | None = None
         self._boundary_entry_pin: tuple | None = None
         self._last_recent_request_ms: int | None = None
+
+    def _read_box_hosts(self, path, now, **kwargs):
+        if self._flow_account == _PAPER:
+            return read_box_capture_hosts(path, now, **kwargs)
+        return read_box_capture_hosts(path, now, account=self._flow_account, **kwargs)
 
     def bind_native_monitor_selection(self, select_candidate_ids) -> None:
         """Bind the owner-selected ordered cohort; never reserve capital here."""
@@ -685,7 +706,7 @@ class PatternFlowObserver:
         if (self._capture_only and chosen is None
                 and self._box_capture_path is not None and not self._box_capture_path.exists()):
             try:
-                hosts = read_box_capture_hosts(self._db_path, self._clock())
+                hosts = self._read_box_hosts(self._db_path, self._clock())
             except Exception:
                 hosts = ()  # also releases any prior Box lease below
             if hosts:
@@ -1450,8 +1471,7 @@ class PatternFlowObserver:
         try:
             # The existing Box research opt-in bounds source warming, not
             # the number of files left in its immutable archive.
-            for host, epoch in read_box_capture_hosts(
-                    self._db_path, self._clock(), candidate_id=chosen.candidate_id):
+            for host, epoch in self._read_box_hosts(self._db_path, self._clock(), candidate_id=chosen.candidate_id):
                 if (host.candidate_id == chosen.candidate_id
                         and host.symbol == chosen.symbol
                         and host.state_revision == chosen.state_revision
@@ -1652,8 +1672,7 @@ class PatternFlowObserver:
                 and item.state_revision == host.state_revision
                 and item.updated_at_ms == host.updated_at_ms
                 and item.snapshot_sha256 == host.snapshot_sha256
-                for item, ready in read_box_capture_hosts(
-                    self._db_path, self._clock(), candidate_id=host.candidate_id)
+                for item, ready in self._read_box_hosts(self._db_path, self._clock(), candidate_id=host.candidate_id)
             ):
                 return
             latest = self._hub.private_passive_wedge_snapshot(context)
@@ -1716,8 +1735,7 @@ class PatternFlowObserver:
 
     def _current_box_host(self, key):
         """Read the exact existing approved host; never choose another symbol."""
-        for host, epoch in read_box_capture_hosts(
-                self._db_path, self._clock(), candidate_id=key[0]):
+        for host, epoch in self._read_box_hosts(self._db_path, self._clock(), candidate_id=key[0]):
             if (host.candidate_id, host.state_revision, host.snapshot_sha256,
                     host.updated_at_ms, epoch) == key[:5]:
                 return host, epoch
@@ -2831,8 +2849,7 @@ class PatternFlowObserver:
                     and item.state_revision == record.state_revision
                     and item.updated_at_ms == record.updated_at_ms
                     and item.snapshot_sha256 == record.snapshot_sha256
-                    for item, epoch in read_box_capture_hosts(
-                        self._db_path, self._clock(), candidate_id=record.candidate_id)
+                    for item, epoch in self._read_box_hosts(self._db_path, self._clock(), candidate_id=record.candidate_id)
                 )
 
             payload = json.dumps({
