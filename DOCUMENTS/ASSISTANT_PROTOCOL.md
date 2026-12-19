@@ -343,6 +343,26 @@ dashboard, new approval gate or recurring meeting.
    fact (if any), and **one** next action. No new per-step document or
    mandatory reporting form.
 
+**Adaptive execution under constrained resources (owner directive, 2026-12-19).**
+Apply within steps 4–5, including every «э» continuation. If available
+reasoning, context, tool capacity or elapsed effort prevents a verifiable
+advance, recursively split the current dependency into smaller independently
+checkable operations, retaining the original outcome and all safety gates.
+Reuse established evidence; do not restart planning or reread unchanged
+sources. Execute the smallest available authorized operation immediately;
+increase batch size again when capacity permits. Before ending a turn with
+an unfinished authorized task, check whether a concrete safe tool action
+remains available. If so, attempt it and inspect its actual result instead
+of sending a status-only reply. An unchanged status or repeated plan is a
+trigger to adapt execution, not a deliverable. On an observed tool failure,
+try a materially different authorized route if available; otherwise report
+the exact failure and unavoidable dependency. Never infer a tool failure
+from an unattempted action. Do not split atomic safety transactions or bypass
+required approvals, tests, ownership or fail-closed boundaries. Microsteps
+are execution units, not new owner handoffs, quests, XP or stopping points.
+Use existing #766 feedback for recurring deviations; repository text cannot
+guarantee private model behavior.
+
 **Transparent dependency and stopping boundary (owner decision, 2026-12-10).**
 Each workstream owns its assigned outcome through the last authorized step.
 Before reporting HOLD/STOP, exhaust available safe dependent actions and
