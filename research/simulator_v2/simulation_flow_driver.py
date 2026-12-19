@@ -18,9 +18,10 @@ class UnavailableHistoricalREST:
 
 class ModeledRecentREST(UnavailableHistoricalREST):
     """Archive prefix, not independent exchange evidence."""
-    def __init__(self, symbol):
+    def __init__(self, symbol, clock_ms):
         super().__init__()
         self.symbol = symbol
+        self.clock_ms = clock_ms
         self.rows = deque(maxlen=1000)
         self.sequence = 0
 
@@ -43,7 +44,7 @@ class ModeledRecentREST(UnavailableHistoricalREST):
         limit = int(params.get("limit", 1000))
         if not 1 <= limit <= 1000:
             raise ValueError("invalid recent trade limit")
-        payload = {"retCode": 0, "result": {"category": "linear", "list": list(reversed(list(self.rows)[-limit:]))},
+        payload = {"time": self.clock_ms(), "retCode": 0, "result": {"category": "linear", "list": list(reversed(list(self.rows)[-limit:]))},
                    "simulation_provenance": "MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT"}
         class Response:
             status_code = 200
@@ -59,7 +60,7 @@ class SimulationFlowDriver:
                  box_capture_path, simulation_account):
         self.ingress = ingress
         self.hub = SimulationFlowHub(ingress)
-        self.rest = ModeledRecentREST(ingress.symbol)
+        self.rest = ModeledRecentREST(ingress.symbol, ingress.clock_ms)
         self.notifications = []
         self.observer = PatternFlowObserver(
             self.hub, self.rest, database_path,
