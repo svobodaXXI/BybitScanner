@@ -350,7 +350,10 @@ advance, recursively split the current dependency into smaller independently
 checkable operations, retaining the original outcome and all safety gates.
 Reuse established evidence; do not restart planning or reread unchanged
 sources. Execute the smallest available authorized operation immediately;
-increase batch size again when capacity permits. Before sending a status-only reply or ending a turn with unfinished authorized work, execute the next concrete safe tool action and inspect its actual result. Do not substitute a plan, promise, or unrelated tool call for that action. Continue dependent authorized actions until the outcome or an evidenced unavoidable blocker; a continuation command invokes this rule without another owner prompt. An unchanged status or repeated plan is a
+increase batch size again when capacity permits. Before ending a turn with
+an unfinished authorized task, check whether a concrete safe tool action
+remains available. If so, attempt it and inspect its actual result instead
+of sending a status-only reply. An unchanged status or repeated plan is a
 trigger to adapt execution, not a deliverable. On an observed tool failure,
 try a materially different authorized route if available; otherwise report
 the exact failure and unavoidable dependency. Never infer a tool failure
@@ -1384,12 +1387,10 @@ consume it. Detailed archive semantics remain owned by `PROJECT_RULES.md` and re
 
 ## 5.2 CONTINUATION_COMMAND_RULE
 
-The command `э` is an executable task invocation, meaning “execute the current authorized objective to a verified result”.
-Expand it before choosing a response: recover the next unfinished dependency, invoke the tool that performs it,
-inspect the receipt, and continue under the adaptive execution rule in section 11 until the result or an evidenced
-unavoidable blocker. Do not treat the command as a status request, acknowledgment, or permission to repeat a report.
-Reuse established evidence and preserve all scope, approval and safety gates. If a previous turn ended without action,
-resume the unfinished operation rather than inheriting that turn's response pattern.
+The command `э` means “continue the current project workflow”. It does not mean repeat the last file, command,
+result, or `notepad` instruction. Determine the next unfinished step, reuse already received artifacts, request only
+the exact missing artifact if necessary, and return only a new result. If no new result exists, do not manufacture a
+duplicate response.
 
 ---
 
