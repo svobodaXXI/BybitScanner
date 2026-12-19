@@ -88,21 +88,27 @@ class CausalIngressTest(unittest.TestCase):
                                snapshot_sha256="test", updated_at_ms=1001)
         selected = (host, 1, lease)
         checkpoint = PatternFlowObserver._native_cursor_checkpoint
+        self.assertIsNone(ingress.subscription_snapshot(lease))
+        late = book(2, 1002, "delta")
+        late.payload["cts"] = 1000
+        ingress.publish(late)
+        self.assertIsNone(ingress.subscription_snapshot(lease))
+        ingress.publish(book(3, 1003, "delta"))
         first = ingress.subscription_snapshot(lease)
         self.assertEqual(first["tape"]["prints"], ())
-        cached = checkpoint(selected, first, None, decision=1001)
+        cached = checkpoint(selected, first, None, decision=1003)
         self.assertIsNotNone(cached)
-        ingress.publish(book(2, 1002, "delta"))
-        ingress.publish(trade(10021))
+        ingress.publish(book(4, 1004, "delta"))
+        ingress.publish(trade(10041))
         second = ingress.subscription_snapshot(lease)
-        updated = checkpoint(selected, second, cached, decision=1003)
+        updated = checkpoint(selected, second, cached, decision=1005)
         self.assertIsNotNone(updated)
         self.assertIs(updated[2], cached[2])
-        self.assertEqual(updated[2].previous[0], 2)
+        self.assertEqual(updated[2].previous[0], 4)
         self.assertEqual(len(second["tape"]["prints"]), 1)
         self.assertTrue(ingress.close_subscription(lease))
         self.assertIsNone(checkpoint(selected, ingress.subscription_snapshot(lease),
-                                     updated, decision=1003))
+                                     updated, decision=1005))
         self.assertIsNot(ingress.open_subscription(), lease)
 
     def test_snapshot_is_detached(self):
@@ -118,7 +124,8 @@ class CausalIngressTest(unittest.TestCase):
         self.assertEqual(virtual["simulation_provenance"]["source_cts"], 999)
         ingress.publish(trade(10011))
         later = ingress.virtual_book_snapshot()
-        self.assertEqual(later["ts"], 1002)
+        self.assertEqual(later["ts"], 1000)
+        self.assertEqual(later["cts"], 999)
         self.assertEqual(later["simulation_provenance"]["source_ts"], 1000)
         self.assertEqual(later["data"], virtual["data"])
         frame["data"]["u"] = 2
