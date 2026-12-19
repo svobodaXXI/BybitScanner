@@ -281,6 +281,7 @@ class ConnectedSimulationRobot:
         self._source_candidate_id: str | None = None
         self._source_candidate_ids: list[str] = []
         self._completed_market_ids: set[str] = set()
+        self._historical_event_clock_ms: int | None = None
         self._temporary = TemporaryDirectory(prefix="bybitscanner-simulation-box-")
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
