@@ -878,6 +878,60 @@ class VirtualExchange:
             raise ValueError("historical MARKET protection must straddle execution and exit quote")
         return fill
 
+    def execute_protected_historical_robot_market(
+        self, book: BookState, *, order_id: str,
+        stop_price: Decimal, take_price: Decimal,
+    ) -> VirtualFill:
+        """Isolated bracket execution; not a production Admission receipt."""
+        fill = self.preview_protected_historical_robot_market(
+            book, order_id=order_id, stop_price=stop_price, take_price=take_price,
+        )
+        request, _ = self._robot_markets[order_id]
+        if self._l2_pending_stop is not None or self._pending_protection is not None:
+            raise ValueError("conflicting historical protection")
+        if self.account.snapshot(
+            as_of_ms=book.available_at_ms, mark_price=fill.price,
+        ).position_quantity != 0:
+            raise ValueError("historical MARKET execution requires flat account")
+        # Reuse the existing bracket exit engine. The entry price here is the
+        # modeled executed VWAP, not a resting LIMIT instruction.
+        protection = ProtectedLimitRequest(
+            LimitRequest(order_id=order_id, side=request.side,
+                         quantity=request.quantity, limit_price=fill.price),
+            stop_price, take_price,
+        )
+        previous = self._l2_book
+        self._l2_book = book
+        try:
+            plan = self._l2_sweep_plan(
+                side=request.side, quantity=request.quantity, limit_price=None,
+            )
+        finally:
+            self._l2_book = previous
+        if plan is None or plan[0] != fill.price:
+            raise ValueError("historical MARKET execution plan mismatch")
+        levels = book.asks if request.side == "BUY" else book.bids
+        residual = self._l2_remaining_levels(levels, plan[1])
+        # Do not publish an empty-sided synthetic book to the exit engine.
+        # Full exhaustion requires a later independently reconstructed book.
+        if not residual:
+            raise ValueError("historical MARKET exhausts visible side")
+        remaining_book = BookState(
+            book.symbol, book.available_at_ms, book.engine_at_ms,
+            book.update_id, book.sequence,
+            residual if request.side == "SELL" else book.bids,
+            residual if request.side == "BUY" else book.asks,
+        )
+        event = OrderEvent(order_id, "FILLED", book.available_at_ms, order_type="MARKET")
+        self.account.append(fill)
+        del self._robot_markets[order_id]
+        self._active_protection = protection
+        self._l2_book = remaining_book
+        self._l2_event_at_ms = book.available_at_ms
+        self._l2_event_kind = "BOOK"
+        self._events.append(event)
+        return fill
+
     def _l2_receipt(
         self, order_id: str, *, event_at_ms: int, side: str,
         quantity: Decimal, price: Decimal, fee_rate: Decimal, suffix: str,
