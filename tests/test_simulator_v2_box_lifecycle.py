@@ -17,6 +17,7 @@ from research.simulator_v2.box_backtest import (
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
+from research.simulator_v2.causal_ingress import CausalIngress
 from research.simulator_v2.history import HistoryChunk
 from research.simulator_v2.historical_orderbook import BookState
 from research.simulator_v2.box_historical_market import (
@@ -140,6 +141,37 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                    return_value=formation()):
             session.step(last_candle if last_candle is not None else candle(31))
         return session
+
+    def test_historical_notice_reaches_canonical_owner_guard_without_mutation(self):
+        session = self._detected_session("historical_owner_guard")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.prepare_candidate(observation)
+            record = next(
+                item for item in robot._store.load_robot_candidates(robot.account_id)
+                if item.status == "APPROVED"
+            )
+            runtime = robot._store.get_robot_runtime_state(robot.account_id)
+            before = robot._store.get_robot_candidate(record.candidate_id)
+            driver = robot.create_passive_flow_driver(CausalIngress("BTCUSDT"))
+            try:
+                self.assertFalse(driver._notify(record, runtime.version))
+                self.assertEqual(driver.owner_outcomes, [False])
+                self.assertEqual(driver.notifications, [((record, runtime.version), {})])
+            finally:
+                driver.close()
+
+            self.assertEqual(
+                robot._store.get_robot_candidate(record.candidate_id), before,
+            )
+            self.assertEqual(
+                robot._store.load_box_order_ownership(robot.current_candidate_id), (),
+            )
+            self.assertEqual(session.exchange.robot_limits, ())
+            self.assertEqual(session.exchange.robot_markets, ())
+            self.assertIsNone(session.exchange.robot_stop)
 
     def test_pinned_l2_and_admission_ports_are_atomic_and_causal(self):
         session = self._detected_session("pinned_market_ports")
