@@ -1073,10 +1073,12 @@ inside the project, without replacing mandatory repository safety and approval r
 state; repository authority does. During an existing chat, perform a bounded context refresh when
 the owner explicitly asks for it, returns to BybitScanner after a meaningful
 interruption, repo state materially changed for the active task, or chat memory
-conflicts with repository authority. Default refresh footprint:
-`QUEST_STATE.md` + current BACKLOG priority section + the active quest's owning
-spec; expand to staged/deep recovery only when the normal triggers below
-justify it.
+conflicts with repository authority. Refresh only the affected heading or
+authority: the active workstream section in `QUEST_STATE.md`, the exact current
+priority heading in `BACKLOG.md`, and the owning checkpoint only when the next
+mutation or claim depends on it. A bare continuation command in the same active
+task is not a refresh trigger. Expand to staged/deep recovery only when the
+normal triggers below justify it.
 
 ## 3.2 CONTEXT_AND_LIMIT_ECONOMY_RULE
 
@@ -1235,6 +1237,31 @@ its detail. The shared #1077 journal is only for material cross-workstream
 coordination. Ordinary same-direction chat replacement needs no HANDOFF or
 HANDOFF_ACCEPTED ceremony. Follow the existing safety, acceptance, dirty-work
 and approval boundaries; no full Project Sync or ContextDump just for a new chat.
+
+### 3.2.2a Lightweight continuation fast path
+
+For a bare continuation such as `э` during the same active task, continue from
+the retained task state. Do not rerun bootstrap, reread `AGENTS.md`,
+`QUEST_STATE.md`, `BACKLOG.md`, the owning spec, PR/CI state, or rebuild the
+plan solely because a new turn began. Refresh only when the owner asks, a
+relevant repository/host fact materially changed, work resumed after a
+meaningful interruption, retained state conflicts with authority, prior evidence
+failed or expired, or the next action needs a fact that was never loaded. Read
+only the smallest affected heading, diff, status or checkpoint.
+
+Keep a six-field working capsule in active context: workstream, observable
+outcome, authority boundary, proven checkpoint, next dependency, and done
+criterion. This is transient working state, not a new repository document,
+dashboard or reporting form. Reconstruct it from targeted authoritative
+sections only when it is missing or stale.
+
+Do not write a journal entry for reads, plans, tool calls, unchanged status,
+ordinary focused tests, or intermediate microsteps. Update `QUEST_STATE.md`,
+`BACKLOG.md`, #1077, or an owning issue/PR only for a material transition that
+changes the active goal/queue, authority, verified outcome, blocker, or next
+external boundary. Existing commit, PR, CI or runtime receipts are evidence;
+link to them instead of copying their detail. If nothing material changed,
+write no progress report.
 
 ---
 
