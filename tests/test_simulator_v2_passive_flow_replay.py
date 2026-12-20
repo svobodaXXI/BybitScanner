@@ -3,6 +3,29 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from research.simulator_v2.passive_flow_replay import PassiveFlowReplay
+from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
+
+
+class SimulationFlowDriverOwnerGateTests(unittest.TestCase):
+    def test_records_fail_closed_owner_outcome(self):
+        driver = object.__new__(SimulationFlowDriver)
+        driver.notifications = []
+        driver.owner_outcomes = []
+        driver._owner_gate = lambda record, epoch: False
+        record = object()
+
+        self.assertFalse(driver._notify(record, 7))
+        self.assertEqual(driver.notifications, [((record, 7), {})])
+        self.assertEqual(driver.owner_outcomes, [False])
+
+    def test_rejects_non_simulation_account_before_observer_setup(self):
+        with self.assertRaisesRegex(ValueError, "isolated SIMULATION"):
+            SimulationFlowDriver(
+                SimpleNamespace(), "unused.sqlite3",
+                select_candidate_ids=lambda: (),
+                box_capture_path="unused",
+                simulation_account=SimpleNamespace(value="paper"),
+            )
 
 
 class PassiveFlowReplayTests(unittest.TestCase):
