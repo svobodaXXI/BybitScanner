@@ -18,6 +18,7 @@ from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
 from research.simulator_v2.causal_ingress import CausalIngress
+from research.simulator_v2.causal_timeline import MarketEvent
 from research.simulator_v2.history import HistoryChunk
 from research.simulator_v2.historical_orderbook import BookState
 from research.simulator_v2.box_historical_market import (
@@ -155,7 +156,28 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             )
             runtime = robot._store.get_robot_runtime_state(robot.account_id)
             before = robot._store.get_robot_candidate(record.candidate_id)
-            driver = robot.create_passive_flow_driver(CausalIngress("BTCUSDT"))
+            ingress = CausalIngress("BTCUSDT")
+            driver = robot.create_passive_flow_driver(ingress)
+            event_ms = session.virtual_time_ms + 1
+            ingress.publish(MarketEvent(
+                event_ms * 10, "L2", {
+                    "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+                    "ts": event_ms, "cts": event_ms - 1,
+                    "data": {
+                        "s": "BTCUSDT", "u": 1, "seq": 7,
+                        "b": [["92.39", "10"]], "a": [["92.4", "11"]],
+                    },
+                },
+            ))
+            causal_book = robot.market_book("BTCUSDT")
+            self.assertEqual(causal_book.received_at_ms, event_ms)
+            self.assertEqual(causal_book.source_sequence, 7)
+            self.assertEqual(causal_book.source_update_id, 1)
+            self.assertEqual(causal_book.source_event_at_ms, event_ms)
+            self.assertEqual(
+                causal_book.source_matching_engine_cts_ms, event_ms - 1,
+            )
+            self.assertEqual(causal_book.asks[0].price.value, D("92.4"))
             try:
                 self.assertFalse(driver._notify(record, runtime.version))
                 self.assertEqual(driver.owner_outcomes, [False])
