@@ -33,6 +33,16 @@ class CausalIngress:
             raise RuntimeError("virtual clock not initialized")
         return (self._tick + 9) // 10
 
+    @property
+    def current_book_state(self):
+        """Latest immutable reconstructed L2 state; never OHLC or fill evidence."""
+        return self._state
+
+    @property
+    def current_book_generation(self) -> int:
+        """Modeled subscription generation of the current reconstructed state."""
+        return self._epoch
+
     def publish(self, event: MarketEvent):
         if self._failed:
             raise RuntimeError("causal ingress blocked")
