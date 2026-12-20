@@ -57,11 +57,17 @@ class ModeledRecentREST(UnavailableHistoricalREST):
 
 class SimulationFlowDriver:
     def __init__(self, ingress, database_path, *, select_candidate_ids,
-                 box_capture_path, simulation_account):
+                 box_capture_path, simulation_account, owner_gate=None):
+        if not str(getattr(simulation_account, "value", "")).startswith("simulation:"):
+            raise ValueError("flow driver requires isolated SIMULATION account")
+        if owner_gate is not None and not callable(owner_gate):
+            raise TypeError("owner gate must be callable")
         self.ingress = ingress
         self.hub = SimulationFlowHub(ingress)
         self.rest = ModeledRecentREST(ingress.symbol, ingress.clock_ms)
         self.notifications = []
+        self.owner_outcomes = []
+        self._owner_gate = owner_gate
         self.observer = PatternFlowObserver(
             self.hub, self.rest, database_path,
             clock_ms=ingress.clock_ms, box_capture_path=box_capture_path,
@@ -72,6 +78,9 @@ class SimulationFlowDriver:
 
     def _notify(self, *args, **kwargs):
         self.notifications.append((args, kwargs))
+        outcome = None if self._owner_gate is None else self._owner_gate(*args, **kwargs)
+        self.owner_outcomes.append(outcome)
+        return outcome
 
     def publish(self, event):
         self.ingress.publish(event)
@@ -87,6 +96,7 @@ class SimulationFlowDriver:
             "native_stages": dict(self.observer._native_stage_counts),
             "rest_requests": len(self.rest.requests),
             "notifications": len(self.notifications),
+            "owner_outcomes": list(self.owner_outcomes),
         }
 
     def close(self):
