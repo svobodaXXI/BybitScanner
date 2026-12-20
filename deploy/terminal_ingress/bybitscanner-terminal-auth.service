@@ -1,0 +1,26 @@
+# Reference template only; installation requires separate owner authorization.
+[Unit]
+Description=BybitScanner Telegram Terminal authentication sidecar
+After=network.target
+
+[Service]
+Type=simple
+User=bybitscanner
+Group=bybitscanner
+WorkingDirectory=/opt/BybitScanner
+EnvironmentFile=/etc/bybitscanner/terminal-ingress.env
+ExecStart=/opt/BybitScanner/venv/bin/python /opt/BybitScanner/deploy/terminal_ingress/auth_server.py
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
