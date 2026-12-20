@@ -139,6 +139,20 @@ class TaskContextRoutingTests(unittest.TestCase):
         self.assertFalse(any("#28." in reference for reference in references))
         self.assertIn("DOCUMENTS/GITHUB_FIRST_WORKFLOW.md", references)
 
+    def test_lightweight_continuation_fast_path_is_routed(self):
+        root = Path(__file__).resolve().parents[1]
+        agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+        context = (root / "DOCUMENTS/ASSISTANT_RULES/60-context.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn(
+            "A bare continuation in the same active chat uses retained task state", agents
+        )
+        self.assertIn("### 3.2.2a Lightweight continuation fast path", context)
+        self.assertIn("Do not rerun bootstrap", context)
+        self.assertIn("If nothing material changed,\nwrite no progress report.", context)
+
 
 if __name__ == "__main__":
     unittest.main()

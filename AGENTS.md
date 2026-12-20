@@ -79,10 +79,14 @@ stopping boundary. Do not create serial owner handoffs.
    On every new ChatGPT project chat also load the
    [clickable reply standard §2.2.5](DOCUMENTS/ASSISTANT_RULES/50-communication.md#225-clickable_reply_options_rule--owner-standard-2026-10-12)
    as part of entry, not only after an approval is identified; reuse it until changed.
-2. For a new ChatGPT project chat or an open-ended workstream continuation, resolve the workstream using the current task and [workstream routing](DOCUMENTS/WORKSTREAM_COORDINATION.md).
-   Recover its relevant `QUEST_STATE.md` entry, `BACKLOG.md` priority and owning
-   issue/PR/spec checkpoint via [Context §3.2.2](DOCUMENTS/ASSISTANT_RULES/60-context.md#322-chat-independent-task-continuation).
-   Reconcile with the latest owner command; continue in Russian GTD mode. No manual handoff.
+2. For a new ChatGPT project chat or a return after a meaningful interruption,
+   resolve the workstream using the current task and [workstream routing](DOCUMENTS/WORKSTREAM_COORDINATION.md).
+   Read only its active `QUEST_STATE.md` section and the exact current
+   `BACKLOG.md` priority heading. Load the owning issue/PR/spec checkpoint only
+   when the next mutation or claim needs it, via [Context §3.2.2](DOCUMENTS/ASSISTANT_RULES/60-context.md#322-chat-independent-task-continuation).
+   A bare continuation in the same active chat uses retained task state; it is
+   not an open-ended continuation or a refresh trigger. Reconcile with the latest
+   owner command; continue in Russian GTD mode. No manual handoff.
 3. Choose applicable routes below. Follow conditional links inside the owning
    rules as facts change; these are knowledge routes, not extra workflow stages.
    Keep loaded authority and evidence for the same task. Do not follow unrelated
