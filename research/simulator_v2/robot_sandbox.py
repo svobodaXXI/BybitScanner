@@ -595,6 +595,7 @@ class ConnectedSimulationRobot:
             select_candidate_ids=select_candidate_ids,
             box_capture_path=self._store_path.parent / "simulation-flow",
             simulation_account=self.account_id,
+            owner_gate=self._monitor.on_box_impulse_observation,
         )
 
     def _drive_robot(self) -> None:
