@@ -275,6 +275,7 @@ class ConnectedSimulationRobot:
         self.terms = terms
         self._historical_market = historical_market
         self._historical_admission_preflight = historical_admission_preflight
+        self._causal_ingress = None
         self.account_id = TradingAccountId("simulation:" + session.account.simulation_run_id)
         self._tick_size = tick_size
         self._closed = False
@@ -369,6 +370,9 @@ class ConnectedSimulationRobot:
         committed = self.session.virtual_time_ms
         if committed is None:
             raise RuntimeError("SIMULATION has no completed M1")
+        if self._causal_ingress is not None:
+            event = self._causal_ingress.clock_ms()
+            return max(committed, event)
         if self.session.exchange.execution_mode == "HISTORICAL_L2":
             event = self._historical_event_clock_ms
             if event is not None:
@@ -400,6 +404,28 @@ class ConnectedSimulationRobot:
 
     def market_book(self, symbol: str) -> NormalizedOrderBook | None:
         self._tick_size_for(symbol)
+        if self._causal_ingress is not None:
+            state = self._causal_ingress.current_book_state
+            if state is None:
+                return None
+            now_ms = self.virtual_clock_ms()
+            if state.symbol != symbol or state.available_at_ms > now_ms:
+                raise SimulationExecutionNotConnected(
+                    "causal L2 identity or event clock is invalid"
+                )
+            return NormalizedOrderBook(
+                symbol=Symbol(symbol),
+                bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.bids),
+                asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.asks),
+                health=BookHealth.READY,
+                received_at_ms=state.available_at_ms,
+                available_depth=min(len(state.bids), len(state.asks)),
+                source_generation=self._causal_ingress.current_book_generation,
+                source_sequence=state.sequence,
+                source_update_id=state.update_id,
+                source_event_at_ms=state.available_at_ms,
+                source_matching_engine_cts_ms=state.engine_at_ms,
+            )
         if self.session.exchange.execution_mode == "HISTORICAL_L2":
             state = self.session.exchange._l2_book
             now_ms = self.virtual_clock_ms()
@@ -579,6 +605,10 @@ class ConnectedSimulationRobot:
 
         if ingress.symbol != self.session.account.symbol:
             raise ValueError("SIMULATION flow symbol mismatch")
+
+        if self._causal_ingress is not None and self._causal_ingress is not ingress:
+            raise ValueError("SIMULATION causal ingress is already bound")
+        self._causal_ingress = ingress
 
         def select_candidate_ids(*args, **kwargs):
             return tuple(
