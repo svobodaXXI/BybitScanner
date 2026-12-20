@@ -66,6 +66,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         robot._closed = False
         robot._historical_event_clock_ms = None
         robot._historical_market = None
+        robot._causal_ingress = None
         robot._tick_size = D("0.01")
         exchange = SimpleNamespace(execution_mode="HISTORICAL_L2", _l2_book=None)
         robot.session = SimpleNamespace(
