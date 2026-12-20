@@ -146,7 +146,9 @@ class TaskContextRoutingTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn("A bare continuation in the same active chat uses retained task state", agents)
+        self.assertIn(
+            "A bare continuation in the same active chat uses retained task state", agents
+        )
         self.assertIn("### 3.2.2a Lightweight continuation fast path", context)
         self.assertIn("Do not rerun bootstrap", context)
         self.assertIn("If nothing material changed,\nwrite no progress report.", context)
