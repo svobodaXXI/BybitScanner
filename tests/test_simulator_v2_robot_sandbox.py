@@ -182,7 +182,8 @@ class NativeRobotSandboxTests(unittest.TestCase):
             ),
             account=SimpleNamespace(simulation_run_id="history", symbol="BTCUSDT"),
         )
-        robot.virtual_clock_ms = lambda: 60_003
+        # Delivery may trail the exchange event within its completed bucket.
+        robot.virtual_clock_ms = lambda: 60_004
         robot.order_ownership = lambda: {
             "entry_0123456789abcdef": ("source", "ENTRY"),
         }
