@@ -4888,6 +4888,19 @@ class SQLiteStore:
         self._assert_owner()
         if account.value != "paper":
             raise ValueError("portfolio collector is PAPER-only")
+        return self._load_account_portfolio_rows(account)
+
+    def load_simulation_first_entry_portfolio_rows(self, account: TradingAccountId):
+        """Read only a run-private first-entry ledger inside Admission."""
+        import re
+
+        self._assert_owner()
+        if (re.fullmatch(r"simulation:[0-9a-f]{32}", account.value) is None
+                or not self.in_robot_admission_transaction()):
+            raise ValueError("isolated SIMULATION Admission transaction required")
+        return self._load_account_portfolio_rows(account)
+
+    def _load_account_portfolio_rows(self, account: TradingAccountId):
         tables = ("paper_limit_orders", "box_order_ownership", "executions",
                   "position_projections", "trading_commands")
         return {table: tuple(self._aggregated_rows(

@@ -182,6 +182,30 @@ def compute_paper_daily_equity(
     max_mark_age_ms: int,
 ) -> PaperDailyEquityFacts:
     """Pure PAPER-equity v1 facts from one consistent snapshot of account rows."""
+    return _compute_account_daily_equity(
+        account, executions, projections, trading_account_id=trading_account_id,
+        as_of_ms=as_of_ms, marks=marks, max_mark_age_ms=max_mark_age_ms,
+        account_allowed=trading_account_id == "paper")
+
+
+def compute_simulation_daily_equity(
+    account, executions, projections, *, trading_account_id, as_of_ms,
+    marks, max_mark_age_ms,
+):
+    """Same equity formula, never accepts a PAPER identity."""
+    import re
+
+    return _compute_account_daily_equity(
+        account, executions, projections, trading_account_id=trading_account_id,
+        as_of_ms=as_of_ms, marks=marks, max_mark_age_ms=max_mark_age_ms,
+        account_allowed=isinstance(trading_account_id, str)
+        and re.fullmatch(r"simulation:[0-9a-f]{32}", trading_account_id) is not None)
+
+
+def _compute_account_daily_equity(
+    account, executions, projections, *, trading_account_id, as_of_ms,
+    marks, max_mark_age_ms, account_allowed,
+):
     business_date, day_start_ms = msk_day_start_ms(as_of_ms)
 
     def unavailable(reason: str) -> PaperDailyEquityFacts:
@@ -189,7 +213,7 @@ def compute_paper_daily_equity(
                                      None, None, None, None, False, reason)
 
     try:
-        if (account is None or trading_account_id != "paper"
+        if (account is None or not account_allowed
                 or account.get("trading_account_id") != trading_account_id):
             raise _Unavailable(ACCOUNT_UNAVAILABLE)
         deposit = _decimal(account.get("initial_deposit_usdt"))
