@@ -1102,7 +1102,20 @@ class ConnectedSimulationRobot:
                     or fill.simulation_run_id != self.session.account.simulation_run_id
                     or fill.symbol != self.session.account.symbol):
                 raise SimulationExecutionNotConnected(
-                    "historical protected exit ledger port is not connected"
+                    "HISTORICAL_RECEIPT_REJECT "
+                    + repr({
+                        "owner": owner,
+                        "expected_candidate": self._source_candidate_id,
+                        "event_kind": event.kind,
+                        "order_id": event.order_id,
+                        "fill_id": fill.fill_id,
+                        "fill_time": fill.virtual_time_ms,
+                        "clock": self.virtual_clock_ms(),
+                        "fill_run": fill.simulation_run_id,
+                        "expected_run": self.session.account.simulation_run_id,
+                        "fill_symbol": fill.symbol,
+                        "expected_symbol": self.session.account.symbol,
+                    })
                 )
         for fill, event in zip(fills, events):
             self._apply_fill(fill, event.order_id)

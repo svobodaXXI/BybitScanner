@@ -75,6 +75,8 @@ class SimulationFlowDriver:
         self.observer.bind_native_monitor_selection(select_candidate_ids)
         self.observer.bind_box_entry_callback(self._notify)
         self._next_pass = None
+        self._last_pass_ms = None
+        self._trade_wakeup = False
 
     def _notify(self, *args, **kwargs):
         self.notifications.append((args, kwargs))
@@ -86,12 +88,22 @@ class SimulationFlowDriver:
         """Publish one original event without running a decision pass."""
         self.ingress.publish(event)
         self.rest.observe(event)
+        if event.channel == "TRADE":
+            self._trade_wakeup = True
 
     def decide(self):
         """Run at most one observer pass at the caller-proven causal cut."""
         now = self.ingress.clock_ms()
         if self._next_pass is not None and now < self._next_pass:
-            return None
+            last_rest = self.observer._last_recent_request_ms
+            if not (
+                self._trade_wakeup
+                and now - self._last_pass_ms >= 1000
+                and (last_rest is None or now - last_rest >= 8000)
+            ):
+                return None
+        self._trade_wakeup = False
+        self._last_pass_ms = now
         self._next_pass = now + 8000
         count = self.observer.once(include_recent=True)
         return {
