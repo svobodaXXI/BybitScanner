@@ -535,7 +535,23 @@ def _commit_box_impulse_entry_for_account(
                     or not _entry_capital_from_facts(record, portfolio)):
                 return _box_reject(rejection, "COMMIT_CAPITAL")
         receipt, book = get_receipt(record), get_book(record.symbol.value)
-        intent = _build_box_impulse_limit_intent_for_account(record, source, receipt, book, quantity=quantity, qty_step=instrument.quantity_step, maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms, rejection=rejection, account=account)
+        if simulation:
+            intent = _build_box_impulse_limit_intent_for_account(
+                record, source, receipt, book, account=account,
+                quantity=quantity, qty_step=instrument.quantity_step,
+                maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(),
+                max_book_age_ms=max_book_age_ms, rejection=rejection,
+            )
+        else:
+            # Preserve the canonical PAPER boundary and its fail-closed
+            # patch/adapter seam.  Only SIMULATION needs the account-general
+            # builder; PAPER continues through the public contract.
+            intent = build_box_impulse_limit_intent(
+                record, source, receipt, book,
+                quantity=quantity, qty_step=instrument.quantity_step,
+                maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(),
+                max_book_age_ms=max_book_age_ms, rejection=rejection,
+            )
         if intent is None:
             return _box_reject(rejection, "COMMIT_INTENT_UNPROVEN")
         spec = intent.order
