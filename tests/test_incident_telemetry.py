@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from terminal.runtime import incident_telemetry as telemetry
 from robot_failure_diagnostics import MAX_INCIDENT_RECORDS, load_recent_robot_incidents
-from terminal.runtime.paper_http_server import SerializedPaperRuntime, ProtectionIngressOverflow
+from terminal.runtime.paper_http_server import SerializedPaperRuntime, ProtectionIngressOverflow, _owner_incident_task_label
 
 
 class IncidentTelemetryTests(unittest.TestCase):
@@ -115,6 +115,25 @@ class IncidentTelemetryTests(unittest.TestCase):
         observed = {x["stage"] for x in load_recent_robot_incidents(
             incident_dir=self.directory)}
         self.assertEqual(observed, {"OWNER_SLOW", "INGRESS_WATERMARK", "INGRESS_OVERFLOW"})
+
+    def test_nested_owner_calls_have_distinct_durable_labels(self):
+        owner = object.__new__(SerializedPaperRuntime)
+        owner._owner_diagnostics_disabled = False
+        owner._slowest_owner_task = (0.0, "", "")
+        owner._requests = queue.Queue()
+        first = lambda _: None
+        second = lambda _: None
+        with patch.object(telemetry, "_active", self.events):
+            owner._observe_owner_task("call", first, 305)
+            owner._observe_owner_task("call", second, 306)
+        self.events.queue.join()
+        records = load_recent_robot_incidents(incident_dir=self.directory)
+        labels = {r["facts"]["task_label"] for r in records}
+        self.assertEqual(len(labels), 2)
+        self.assertNotIn("UNAVAILABLE", labels)
+        self.assertTrue(all(telemetry._NAME.fullmatch(x) for x in labels))
+        self.assertEqual(labels, {_owner_incident_task_label(first), _owner_incident_task_label(second)})
+        self.assertFalse(owner._owner_diagnostics_disabled)
 
     def test_not_configured_is_nonfatal_and_does_not_write(self):
         with patch.object(telemetry, "_active", None):
