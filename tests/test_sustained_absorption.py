@@ -1256,11 +1256,24 @@ class L200WindowTests(unittest.TestCase):
         rejection.clear()
         self.assertIsNotNone(plan(rejection=rejection))
         self.assertEqual(rejection, [])
-        self.assertIsNone(plan(evidence=replace(receipt, print_transition=replace(
-            receipt.print_transition, buy_wave_accelerating=False))))
-        self.assertIsNone(plan(evidence=replace(receipt, absorption=replace(
-            receipt.absorption, observation=replace(
-                receipt.absorption.observation, adverse_quote_break=True)))))
+        rejection.clear()
+        self.assertIsNone(plan(evidence=replace(
+            receipt, print_transition=replace(
+                receipt.print_transition, buy_wave_accelerating=False,
+            ),
+        ), rejection=rejection))
+        self.assertEqual(rejection, ["INTENT_RECEIPT_PROOF_ACCELERATION"])
+        rejection.clear()
+        self.assertIsNone(plan(evidence=replace(
+            receipt, absorption=replace(
+                receipt.absorption, observation=replace(
+                    receipt.absorption.observation, adverse_quote_break=True,
+                ),
+            ),
+        ), rejection=rejection))
+        self.assertEqual(
+            rejection, ["INTENT_RECEIPT_PROOF_ADVERSE_QUOTE_BREAK"],
+        )
 
     def test_single_impulse_take_uses_terminal_actual_fill_not_grid_slice(self):
         from types import SimpleNamespace
