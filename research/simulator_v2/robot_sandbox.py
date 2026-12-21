@@ -598,6 +598,129 @@ class ConnectedSimulationRobot:
         self._synchronize_exchange()
         return preview
 
+    def _simulation_impulse_instrument(self, record):
+        from types import SimpleNamespace
+        from terminal.application.normalization import floor_to_step
+
+        if record.trading_account_id != self.account_id:
+            raise ValueError("foreign SIMULATION candidate")
+
+        book = self.market_book(record.symbol.value)
+        if book is None or not book.bids or not book.asks:
+            return None
+
+        terms = self.terms
+        price = max(book.bids[0].price.value, book.asks[0].price.value)
+        if price <= 0:
+            return None
+
+        quantity = floor_to_step(
+            min(terms.working_quantity, terms.maximum_notional_usdt / price),
+            terms.quantity_step,
+        )
+        if quantity < terms.minimum_quantity:
+            return None
+
+        return SimpleNamespace(
+            tick_size=terms.tick_size,
+            quantity_step=terms.quantity_step,
+            min_order_quantity=terms.minimum_quantity,
+            max_order_quantity=quantity,
+            min_price=terms.tick_size,
+            max_price=terms.maximum_notional_usdt / terms.minimum_quantity,
+            min_notional_value=Decimal("0"),
+        )
+
+    def _simulation_impulse_risk(self, store, account, *, now_ms, daily_marks):
+        self._require_open()
+        venue = self.session.exchange
+        if (
+            store is not self._store
+            or account != self.account_id
+            or venue.execution_mode != "HISTORICAL_L2"
+            or self._causal_ingress is None
+            or now_ms != self.virtual_clock_ms()
+            or daily_marks is not None
+            or self.session.account.fills
+            or venue.pending is not None
+            or venue.active_protection is not None
+            or venue.robot_limits
+            or venue.robot_markets
+            or venue.robot_stop is not None
+            or store.load_active_paper_limits_for_account(account)
+        ):
+            return None, None
+
+        snapshot = self.session.account.snapshot(as_of_ms=now_ms)
+        maximum = self.terms.maximum_loss_usdt
+        if (
+            snapshot.position_quantity != 0
+            or snapshot.balance <= 0
+            or not maximum.is_finite()
+            or maximum <= 0
+            or maximum > snapshot.balance
+        ):
+            return None, None
+
+        return maximum, None
+
+    def _audit_simulation_impulse(self, observer, record, ready_epoch):
+        from terminal.application.ikigai_box_first_grid import (
+            _build_box_impulse_limit_intent_for_account,
+        )
+        from terminal.application.normalization import floor_to_step
+
+        def reject(reason):
+            print("SIMULATION_IMPULSE_REFUSAL", reason)
+            return False
+
+        if record.trading_account_id != self.account_id:
+            return reject("ACCOUNT")
+        runtime = self._store.get_robot_runtime_state(self.account_id)
+        if (runtime is None or runtime.version != ready_epoch
+                or runtime.mode != "ROBOT_RUNNING"
+                or runtime.recovery_status != "READY"):
+            return reject("READY")
+        if not observer.pin_box_recent_for_entry(record):
+            return reject("PIN")
+        try:
+            source = self._store.get_robot_candidate(
+                record.signal_snapshot["source_box_candidate_id"])
+            if source is None:
+                return reject("SOURCE")
+            instrument = self._simulation_impulse_instrument(record)
+            if instrument is None:
+                return reject("INSTRUMENT")
+            maximum, _ = self._simulation_impulse_risk(
+                self._store, self.account_id,
+                now_ms=self.virtual_clock_ms(), daily_marks=None,
+            )
+            if maximum is None:
+                return reject("RISK")
+            plan = source.signal_snapshot["plan"]
+            maximum = min(maximum, Decimal(plan["full_position"]["net_stop_loss"]))
+            quantity = floor_to_step(
+                min(Decimal(plan["limit_quantities"][0]),
+                    instrument.max_order_quantity),
+                instrument.quantity_step,
+            )
+            reasons = []
+            intent = _build_box_impulse_limit_intent_for_account(
+                record, source, observer.get_pinned_box_recent(record),
+                self.market_book(record.symbol.value),
+                account=self.account_id, quantity=quantity,
+                qty_step=instrument.quantity_step,
+                maximum_allowed_loss_usdt=maximum,
+                now_ms=self.virtual_clock_ms(),
+                max_book_age_ms=2000, rejection=reasons,
+            )
+            if intent is None:
+                return reject(reasons)
+            print("SIMULATION_IMPULSE_INTENT_PROVEN", intent)
+            return False
+        finally:
+            observer.release_box_entry_pin()
+
     def create_passive_flow_driver(self, ingress):
         """Observe the native waiting candidate without dispatching orders."""
         self._require_open()
@@ -620,13 +743,15 @@ class ConnectedSimulationRobot:
                 and not (record.robot_state or {}).get("execution")
             )
 
-        return SimulationFlowDriver(
+        driver = SimulationFlowDriver(
             ingress, self._store_path,
             select_candidate_ids=select_candidate_ids,
             box_capture_path=self._store_path.parent / "simulation-flow",
             simulation_account=self.account_id,
-            owner_gate=self._monitor.on_box_impulse_observation,
+            owner_gate=lambda record, epoch: self._audit_simulation_impulse(
+                driver.observer, record, epoch),
         )
+        return driver
 
     def _drive_robot(self) -> None:
         def fingerprint():

@@ -319,6 +319,7 @@ def run_cached_box_trade_range(
     historical_sources: HistoricalBoxSources | None = None,
     historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
     passive_observer: Callable[[ConnectedSimulationRobot, object], None] | None = None,
+    execution_mode: str = "OHLC_M1",
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     _, archive_start, archive_end = _ordered_proofs(
@@ -367,6 +368,7 @@ def run_cached_box_trade_range(
         initial_balance=initial_balance,
         taker_fee_rate=taker_fee_rate, maker_fee_rate=maker_fee_rate,
         ikigai_scanner_config=scanner_config,
+        execution_mode=execution_mode,
     )
     recorder = BoxVisualReplay(
         run_id=simulation_run_id, symbol=symbol,

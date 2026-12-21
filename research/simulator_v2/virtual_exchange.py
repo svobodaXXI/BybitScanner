@@ -962,6 +962,35 @@ class VirtualExchange:
             price * quantity * fee_rate,
         )
 
+    def set_historical_entry_expiry(self, order_id, *, expires_at_ms):
+        if (self.execution_mode != "HISTORICAL_L2"
+                or self._pending is None
+                or self._pending[0].order_id != order_id
+                or type(expires_at_ms) is not int
+                or expires_at_ms < self._pending[1]
+                or getattr(self, "_historical_entry_expiry", None) is not None):
+            raise ValueError("historical entry expiry unproven")
+        self._historical_entry_expiry = (order_id, expires_at_ms)
+
+    def _expire_historical_entry(self, event_ms):
+        fence = getattr(self, "_historical_entry_expiry", None)
+        if fence is None:
+            return
+        order_id, expires = fence
+        if self._pending is None:
+            self._historical_entry_expiry = None
+            return
+        if self._pending[0].order_id != order_id:
+            raise ValueError("historical entry expiry ownership mismatch")
+        if event_ms <= expires:
+            return
+        self._pending = None
+        self._pending_protection = None
+        self._historical_entry_expiry = None
+        self._events.append(OrderEvent(
+            order_id, "CANCELLED", event_ms, order_type="LIMIT",
+        ))
+
     def on_historical_book(self, book: BookState) -> VirtualFill | None:
         """Marketable protected LIMIT on caller-validated time-ordered L2.
 
@@ -971,6 +1000,7 @@ class VirtualExchange:
         if not isinstance(book, BookState) or book.symbol != self.account.symbol:
             raise ValueError("original same-symbol L2 book state required")
         self._require_l2_event(book.available_at_ms, kind="BOOK")
+        self._expire_historical_entry(book.available_at_ms)
         if self._robot_limits or self._robot_markets or self._robot_stop is not None:
             raise ValueError("native multi-order matching not implemented for L2")
         if self._pending is not None and not isinstance(self._pending[0], LimitRequest):
@@ -1060,6 +1090,7 @@ class VirtualExchange:
         if len(trades) == 1:
             return self.on_historical_trade(trades[0])
         self._require_l2_event(stamp, kind="TRADE")
+        self._expire_historical_entry(stamp)
         if self._l2_book is None or stamp < self._l2_book.available_at_ms:
             raise ValueError("book state unavailable at historical trade time")
         if self._robot_limits or self._robot_markets or self._robot_stop is not None:
@@ -1142,6 +1173,7 @@ class VirtualExchange:
         if not isinstance(trade, TakerPrint) or trade.symbol != self.account.symbol:
             raise ValueError("original same-symbol taker execution required")
         self._require_l2_event(trade.event_ms, kind="TRADE")
+        self._expire_historical_entry(trade.event_ms)
         if self._l2_book is None or trade.event_ms < self._l2_book.available_at_ms:
             raise ValueError("book state unavailable at historical trade time")
         if self._robot_limits or self._robot_markets or self._robot_stop is not None:

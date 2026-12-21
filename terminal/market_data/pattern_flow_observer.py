@@ -2511,7 +2511,7 @@ class PatternFlowObserver:
             scope = existing_pattern_entry_scope(record)
             now = self._clock()
             if (scope is None or scope.pattern != "IKIGAI_BOX"
-                    or record.trading_account_id.value != "paper"
+                    or record.trading_account_id.value != self._flow_account.value
                     or scope.candidate_id != bound.candidate_id
                     or scope.state_revision != bound.state_revision
                     or scope.symbol != bound.symbol or scope.direction != bound.observation.direction
@@ -2629,7 +2629,7 @@ class PatternFlowObserver:
             if (record.candidate_id, record.state_revision, record.snapshot_sha256,
                     record.updated_at_ms) != host_key[:4]:
                 return None
-            if (record.status != "APPROVED" or record.trading_account_id.value != "paper"
+            if (record.status != "APPROVED" or record.trading_account_id.value != self._flow_account.value
                     or record.robot_state.get("phase") != "BOX_ENTRY_READY"
                     or record.robot_state.get("execution") not in (None, {})):
                 return None
@@ -2652,7 +2652,7 @@ class PatternFlowObserver:
         try:
             execution = record.robot_state["execution"]
             intent = execution["box_impulse_intent"]
-            if (record.trading_account_id.value != "paper"
+            if (record.trading_account_id.value != self._flow_account.value
                     or record.status not in {"APPROVED", "OPEN"}
                     or record.signal_snapshot["pattern"] != "IKIGAI_BOX"
                     or execution["entry_mode"] != "BOX_IMPULSE_LIMIT_V1"

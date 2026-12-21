@@ -58,6 +58,7 @@ def main():
                 D("300"), D("30"), D("0.0006"), D("0.0006"),
                 D("0"), D("0")),
             passive_observer=passive,
+            execution_mode="HISTORICAL_L2",
         )
         if not passive.decisions or result.admitted_box_candidates != 1:
             raise RuntimeError("native passive candidate was not observed")

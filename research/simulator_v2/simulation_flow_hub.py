@@ -19,6 +19,7 @@ class SimulationFlowHub:
     def __init__(self, ingress: CausalIngress):
         self._ingress = ingress
         self._context = None
+        self._box_handoff = None
 
     def list_contexts(self):
         return ()  # No protected/full market context is modeled here.
@@ -49,12 +50,18 @@ class SimulationFlowHub:
         context = self._context
         if context is None or context.symbol != symbol:
             return False
+        if self._box_handoff is not None:
+            pinned, expires = self._box_handoff
+            if pinned is context and self._ingress.clock_ms() <= expires:
+                return False
+            self._box_handoff = None
         if not self._ingress.close_subscription(context.lease):
             return False
         context.trades_subscription_state = "NOT_SUBSCRIBED"
         context.trade_bootstrap_complete = False
         context.impulse_observation.mark_gap()
         self._context = None
+        self._box_handoff = None
         return True
 
     def retire_unproven_flow_only(self, context):
@@ -70,8 +77,20 @@ class SimulationFlowHub:
     def private_liquidation_snapshot(self, context, lease, **kwargs):
         return None
 
-    def retain_box_flow_for_promotion(self, context, **kwargs):
-        return False  # Execution handoff is not implemented.
+    def retain_box_flow_for_promotion(self, context, *, expires_at_ms):
+        now = self._ingress.clock_ms()
+        if (
+            context is None
+            or context is not self._context
+            or type(expires_at_ms) is not int
+            or expires_at_ms < now
+            or self.private_passive_wedge_snapshot(context) is None
+            or self._box_handoff is not None
+        ):
+            return False
+        self._box_handoff = (context, expires_at_ms)
+        return True
 
     def release_box_flow_handoff(self, context):
-        return None
+        if self._box_handoff is not None and self._box_handoff[0] is context:
+            self._box_handoff = None
