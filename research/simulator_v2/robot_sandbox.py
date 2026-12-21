@@ -24,7 +24,8 @@ from research.simulator_v2.ikigai_observer import IkigaiObservation
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationPreview, BoxSimulationRiskTerms
 from research.simulator_v2.virtual_account import VirtualFill
 from research.simulator_v2.virtual_exchange import (
-    LimitRequest, MarketRequest, RobotLimitRequest, RobotStopRequest,
+    LimitRequest, MarketRequest, ProtectedLimitRequest,
+    RobotLimitRequest, RobotStopRequest,
 )
 from terminal.api.models import (
     CommandResult, CommandResultStatus, PaperLimitMutationResult,
@@ -664,11 +665,41 @@ class ConnectedSimulationRobot:
 
         return maximum, None
 
-    def _audit_simulation_impulse(self, observer, record, ready_epoch):
-        from terminal.application.ikigai_box_first_grid import (
-            _build_box_impulse_limit_intent_for_account,
+    def _submit_simulation_impulse_intent(self, committed) -> None:
+        """Project one durable native intent into the isolated virtual venue."""
+        try:
+            intent = committed.robot_state["execution"]["box_impulse_intent"]
+            side = {"Buy": "BUY", "Sell": "SELL"}[intent["side"]]
+            request = ProtectedLimitRequest(
+                LimitRequest(
+                    order_id=intent["order_id"], side=side,
+                    quantity=Decimal(intent["quantity"]),
+                    limit_price=Decimal(intent["price"]),
+                ),
+                stop_price=Decimal(intent["stop_price"]),
+                take_price=Decimal(intent["take_price"]),
+            )
+            decision = intent["decision_ms"]
+            expires = intent["expires_at_ms"]
+        except (KeyError, TypeError, ValueError, ArithmeticError) as error:
+            raise SimulationExecutionNotConnected(
+                "durable SIMULATION Box intent is invalid"
+            ) from error
+        if (type(decision) is not int or type(expires) is not int
+                or decision != self.virtual_clock_ms() or expires < decision):
+            raise SimulationExecutionNotConnected(
+                "durable SIMULATION Box intent clock is invalid"
+            )
+        venue = self.session.exchange
+        venue.submit_protected_limit(request, submitted_at_ms=decision)
+        venue.set_historical_entry_expiry(
+            request.entry.order_id, expires_at_ms=expires,
         )
-        from terminal.application.normalization import floor_to_step
+
+    def _commit_simulation_impulse(self, observer, record, ready_epoch):
+        from terminal.application.ikigai_box_first_grid import (
+            commit_simulation_box_impulse_entry,
+        )
 
         def reject(reason):
             print("SIMULATION_IMPULSE_REFUSAL", reason)
@@ -684,45 +715,37 @@ class ConnectedSimulationRobot:
         if not observer.pin_box_recent_for_entry(record):
             return reject("PIN")
         try:
-            source = self._store.get_robot_candidate(
-                record.signal_snapshot["source_box_candidate_id"])
-            if source is None:
-                return reject("SOURCE")
             instrument = self._simulation_impulse_instrument(record)
             if instrument is None:
                 return reject("INSTRUMENT")
-            maximum, _ = self._simulation_impulse_risk(
-                self._store, self.account_id,
-                now_ms=self.virtual_clock_ms(), daily_marks=None,
-            )
-            if maximum is None:
-                return reject("RISK")
-            plan = source.signal_snapshot["plan"]
-            maximum = min(maximum, Decimal(plan["full_position"]["net_stop_loss"]))
-            quantity = floor_to_step(
-                min(Decimal(plan["limit_quantities"][0]),
-                    instrument.max_order_quantity),
-                instrument.quantity_step,
-            )
             reasons = []
-            intent = _build_box_impulse_limit_intent_for_account(
-                record, source, observer.get_pinned_box_recent(record),
-                self.market_book(record.symbol.value),
-                account=self.account_id, quantity=quantity,
-                qty_step=instrument.quantity_step,
-                maximum_allowed_loss_usdt=maximum,
-                now_ms=self.virtual_clock_ms(),
-                max_book_age_ms=2000, rejection=reasons,
+            committed = commit_simulation_box_impulse_entry(
+                self._store, account=self.account_id,
+                candidate_id=record.candidate_id,
+                expected_revision=record.state_revision,
+                expected_ready_version=ready_epoch,
+                get_receipt=observer.get_pinned_box_recent,
+                get_book=self.market_book,
+                instrument=instrument,
+                coverage_ready=lambda symbol: symbol == self.session.account.symbol,
+                clock_ms=self.virtual_clock_ms,
+                max_book_age_ms=2000,
+                risk_reader=self._simulation_impulse_risk,
+                rejection=reasons,
             )
-            if intent is None:
+            if committed is None:
                 return reject(reasons)
-            print("SIMULATION_IMPULSE_INTENT_PROVEN", intent)
-            return False
+            self._submit_simulation_impulse_intent(committed)
+            print(
+                "SIMULATION_IMPULSE_ENTRY_COMMITTED",
+                committed.robot_state["execution"]["box_impulse_intent"],
+            )
+            return True
         finally:
             observer.release_box_entry_pin()
 
     def create_passive_flow_driver(self, ingress):
-        """Observe the native waiting candidate without dispatching orders."""
+        """Bind the native observer to the isolated protected execution port."""
         self._require_open()
         from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
 
@@ -748,7 +771,7 @@ class ConnectedSimulationRobot:
             select_candidate_ids=select_candidate_ids,
             box_capture_path=self._store_path.parent / "simulation-flow",
             simulation_account=self.account_id,
-            owner_gate=lambda record, epoch: self._audit_simulation_impulse(
+            owner_gate=lambda record, epoch: self._commit_simulation_impulse(
                 driver.observer, record, epoch),
         )
         return driver

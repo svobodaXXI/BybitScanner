@@ -90,6 +90,40 @@ class NativeRobotSandboxTests(unittest.TestCase):
         with self.assertRaises(SimulationExecutionNotConnected):
             robot.advance_historical_event_clock(60002)
 
+    def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
+        submitted = []
+        expiries = []
+        venue = SimpleNamespace(
+            submit_protected_limit=lambda request, submitted_at_ms:
+                submitted.append((request, submitted_at_ms)),
+            set_historical_entry_expiry=lambda order_id, expires_at_ms:
+                expiries.append((order_id, expires_at_ms)),
+        )
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot.session = SimpleNamespace(exchange=venue)
+        robot.virtual_clock_ms = lambda: 60_001
+        committed = SimpleNamespace(robot_state={"execution": {
+            "box_impulse_intent": {
+                "order_id": "boxentry_0123456789abcdef",
+                "side": "Buy", "quantity": "2", "price": "100",
+                "stop_price": "95", "take_price": "110",
+                "decision_ms": 60_001, "expires_at_ms": 62_000,
+            },
+        }})
+
+        robot._submit_simulation_impulse_intent(committed)
+
+        self.assertEqual(len(submitted), 1)
+        request, stamp = submitted[0]
+        self.assertEqual(stamp, 60_001)
+        self.assertEqual(request.entry.order_id, "boxentry_0123456789abcdef")
+        self.assertEqual(request.entry.side, "BUY")
+        self.assertEqual(request.entry.quantity, D("2"))
+        self.assertEqual(request.entry.limit_price, D("100"))
+        self.assertEqual(request.stop_price, D("95"))
+        self.assertEqual(request.take_price, D("110"))
+        self.assertEqual(expiries, [("boxentry_0123456789abcdef", 62_000)])
+
     def test_duplicate_exit_receipt_preserves_real_sqlite_projection(self):
         from dataclasses import replace
         from research.simulator_v2.virtual_account import VirtualFill
