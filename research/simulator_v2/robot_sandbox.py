@@ -1096,8 +1096,9 @@ class ConnectedSimulationRobot:
             or evidence.entry_order_id != event.order_id
             or event.kind != "TAKE_FILLED"
             or fill.fill_id != event.order_id + "_take_fill"
+            or event.virtual_time_ms != fill.virtual_time_ms
             or fill.virtual_time_ms != evidence.trigger_at_ms
-            or fill.virtual_time_ms != self.virtual_clock_ms()
+            or fill.virtual_time_ms > self.virtual_clock_ms()
             or fill.simulation_run_id != self.session.account.simulation_run_id
             or fill.symbol != symbol.value
             or evidence.book.symbol != symbol.value
@@ -1177,7 +1178,8 @@ class ConnectedSimulationRobot:
             if (owner is None or owner[0] != self._source_candidate_id
                     or owner[1] != "ENTRY" or expected_suffix is None
                     or fill.fill_id != event.order_id + expected_suffix
-                    or fill.virtual_time_ms != self.virtual_clock_ms()
+                    or event.virtual_time_ms != fill.virtual_time_ms
+                    or fill.virtual_time_ms > self.virtual_clock_ms()
                     or fill.simulation_run_id != self.session.account.simulation_run_id
                     or fill.symbol != self.session.account.symbol):
                 raise SimulationExecutionNotConnected(
