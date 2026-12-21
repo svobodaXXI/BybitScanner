@@ -866,6 +866,51 @@ def _signal_archive_ids(record: RobotCandidateRecord) -> list[str]:
     return ids
 
 
+def _load_archived_mirror_first(record: RobotCandidateRecord) -> dict | None:
+    """Resolve the standalone MIRROR campaign's immutable first breakout card."""
+    snapshot = record.signal_snapshot
+    terms = snapshot.get("mirror_entry")
+    if (snapshot.get("pattern") != "MIRROR"
+            or snapshot.get("symbol") != record.symbol.value
+            or not isinstance(terms, Mapping)):
+        return None
+    level_id = terms.get("level_id")
+    timeframe = terms.get("level_timeframe")
+    source = terms.get("level_source")
+    pattern = terms.get("level_pattern")
+    if (not isinstance(level_id, str) or not level_id.startswith("lvl-")
+            or not 4 < len(level_id) <= 128
+            or timeframe not in ("1", "5")
+            or source not in ("swing_zone", "pattern_boundary")
+            or (pattern is not None and not isinstance(pattern, str))
+            or (source == "pattern_boundary" and not pattern)):
+        return None
+
+    from mirror_scanner import mirror_first_card_archive_id
+
+    archive_id = mirror_first_card_archive_id(record.symbol.value, timeframe, level_id)
+    original = signal_archive.load_original_signal([archive_id])
+    if (original is None or original.get("candidate_id") != archive_id
+            or original.get("symbol") != record.symbol.value
+            or str(original.get("timeframe")) != timeframe
+            or original.get("pattern") != (pattern or "MIRROR")):
+        return None
+    # The exact first-card key is the producer's durable campaign identity.
+    # Where selected-level evidence exists, reject contradictory provenance.
+    frozen = signal_archive.load_frozen_signal_geometry(archive_id)
+    if frozen is not None:
+        origin = frozen.get("mirror_origin")
+        if origin is not None and (
+            origin.get("level_id") != level_id
+            or origin.get("source") != source
+            or origin.get("pattern") != pattern
+        ):
+            return None
+        if not any(item.get("boundary_id") == level_id for item in frozen["boundaries"]):
+            return None
+    return original
+
+
 def _load_archived_candidate_source(record: RobotCandidateRecord) -> dict | None:
     """Exact candidate archive first, then the Scanner's same-formation origin.
 
@@ -876,6 +921,9 @@ def _load_archived_candidate_source(record: RobotCandidateRecord) -> dict | None
     original = signal_archive.load_original_signal(_signal_archive_ids(record))
     if original is not None:
         return original
+    mirror = _load_archived_mirror_first(record)
+    if mirror is not None:
+        return mirror
     snapshot = record.signal_snapshot
     formation_id = snapshot.get("scanner_formation_id")
     timeframe = snapshot.get("timeframe")
