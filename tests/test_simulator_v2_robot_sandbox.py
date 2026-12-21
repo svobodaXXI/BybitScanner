@@ -157,7 +157,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         store = MagicMock()
         store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
-            trade_id="trade-1",
+            trade_id="trade-1", take_price=D("110"),
         )
         store.get_protection_projection.return_value = SimpleNamespace(
             version=3, status="confirmed_active", pending_command_id=None,
@@ -218,6 +218,20 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             SimulationExecutionNotConnected, "historical TAKE unproven: TAKE_PRICE",
+        ):
+            robot.after_historical_events((fill,), (event,))
+        store.latch_paper_protection_obligation.assert_not_called()
+        robot._apply_fill.assert_not_called()
+
+        # The durable OPEN trade, not the STOP-only projection, owns TAKE terms.
+        store.reset_mock()
+        robot._apply_fill.reset_mock()
+        robot.session.exchange.last_historical_take_settlement = evidence
+        store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
+            trade_id="trade-1", take_price=D("109"),
+        )
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "historical TAKE unproven: TRADE_TAKE_PRICE",
         ):
             robot.after_historical_events((fill,), (event,))
         store.latch_paper_protection_obligation.assert_not_called()
