@@ -2,6 +2,7 @@
 import unittest
 from types import SimpleNamespace
 from decimal import Decimal as D
+from unittest.mock import MagicMock, patch
 
 from research.historical_market_replay import Candle
 from research.simulator_v2.session import VirtualReplaySession
@@ -125,6 +126,88 @@ class NativeRobotSandboxTests(unittest.TestCase):
 
         self.assertEqual(applied, [(fill, "entry_0123456789abcdef")])
         self.assertEqual(processed, ["BTCUSDT", "DRIVEN"])
+
+    def test_historical_take_uses_durable_exit_obligation_and_finalizer(self):
+        from research.simulator_v2.virtual_account import VirtualFill
+        from research.simulator_v2.virtual_exchange import (
+            BookState, HistoricalTakeSettlement, OrderEvent,
+        )
+        from terminal.domain.models import (
+            ExecutionId, OrderId, PositionSide, Quantity,
+        )
+
+        fill = VirtualFill(
+            "history", "BTCUSDT", "entry_0123456789abcdef_take_fill", 60_003,
+            "SELL", D("2"), D("110"), D("0.044"),
+        )
+        book = BookState(
+            "BTCUSDT", 60_002, 60_002, 7, 9,
+            ((D("109"), D("3")),), ((D("110"), D("4")),),
+        )
+        evidence = HistoricalTakeSettlement(
+            fill, "entry_0123456789abcdef", 60_003, D("111"), D("110"), book,
+        )
+        triggered = SimpleNamespace(
+            obligation_id="obligation-1", order_id=OrderId("exit_0123456789abcdef"),
+            exec_id=ExecutionId("exec_0123456789abcdef"), version=1,
+        )
+        dispatching = SimpleNamespace(
+            obligation_id=triggered.obligation_id, order_id=triggered.order_id,
+            exec_id=triggered.exec_id, version=2,
+        )
+        store = MagicMock()
+        store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
+            trade_id="trade-1",
+        )
+        store.get_protection_projection.return_value = SimpleNamespace(
+            version=3, status="confirmed_active", pending_command_id=None,
+            take_profit=D("110"),
+        )
+        store.get_position_projection.return_value = SimpleNamespace(
+            side=PositionSide.LONG, quantity=Quantity(D("2")),
+        )
+        store.latch_paper_protection_obligation.return_value = (triggered, True)
+        store.transition_paper_protection_obligation.return_value = dispatching
+        store.get_execution.return_value = object()
+
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._closed = False
+        robot._source_candidate_id = "source"
+        robot.account_id = TradingAccountId("simulation:history")
+        robot._store = store
+        robot.session = SimpleNamespace(
+            exchange=SimpleNamespace(
+                execution_mode="HISTORICAL_L2",
+                last_historical_take_settlement=evidence,
+            ),
+            account=SimpleNamespace(simulation_run_id="history", symbol="BTCUSDT"),
+        )
+        robot.virtual_clock_ms = lambda: 60_003
+        robot.order_ownership = lambda: {
+            "entry_0123456789abcdef": ("source", "ENTRY"),
+        }
+        robot._apply_fill = MagicMock()
+        robot._drive_robot = MagicMock()
+        robot._monitor = MagicMock()
+        event = OrderEvent(
+            "entry_0123456789abcdef", "TAKE_FILLED", 60_003, order_type="TAKE",
+        )
+
+        with patch(
+            "research.simulator_v2.robot_sandbox.finalize_box_protection_obligation"
+        ) as finalize:
+            robot.after_historical_events((fill,), (event,))
+
+        store.reserve_box_order_identity.assert_called_once_with(
+            "source", order_id=triggered.order_id, role="EXIT", slot=0,
+        )
+        robot._apply_fill.assert_called_once_with(
+            fill, triggered.order_id.value, execution_id=triggered.exec_id,
+        )
+        finalize.assert_called_once_with(store, dispatching, store.get_open_robot_trade_for_symbol.return_value,
+                                         now_ms=60_003)
+        robot._monitor.process_authoritative_fill.assert_not_called()
+        robot._drive_robot.assert_called_once_with()
 
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
