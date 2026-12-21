@@ -307,7 +307,8 @@ def run_verified_box_chunks(
             ),
             stop_exits=sum(event.kind == "STOP_FILLED" for event in events),
             take_exits=sum(
-                event.kind == "FILLED" and roles.get(event.order_id) == "EXIT"
+                (event.kind == "FILLED" and roles.get(event.order_id) == "EXIT")
+                or (event.kind == "TAKE_FILLED" and roles.get(event.order_id) == "ENTRY")
                 for event in events
             ),
             replay_document=replay,
