@@ -217,7 +217,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             __import__("dataclasses").replace(evidence, take_price=D("109"))
         )
         with self.assertRaisesRegex(
-            SimulationExecutionNotConnected, "TAKE trigger",
+            SimulationExecutionNotConnected, "historical TAKE unproven: TAKE_PRICE",
         ):
             robot.after_historical_events((fill,), (event,))
         store.latch_paper_protection_obligation.assert_not_called()
