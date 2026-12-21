@@ -1111,17 +1111,13 @@ class ConnectedSimulationRobot:
             "PROTECTION_MISSING" if protection is None else
             "PROTECTION_STATUS" if protection.status != "confirmed_active" else
             "PROTECTION_PENDING" if protection.pending_command_id is not None else
-            "PROTECTION_PRICE" if protection.take_profit != evidence.take_price else
+            "TRADE_TAKE_PRICE" if trade.take_price != evidence.take_price else
             "SOURCE_CANDIDATE" if self._source_candidate_id is None else
             None
         )
         if refusal is not None:
-            detail = (
-                f" projection={protection.take_profit} evidence={evidence.take_price}"
-                if refusal == "PROTECTION_PRICE" else ""
-            )
             raise SimulationExecutionNotConnected(
-                f"historical TAKE unproven: {refusal}{detail}"
+                f"historical TAKE unproven: {refusal}"
             )
         obligation, _ = self._store.latch_paper_protection_obligation(
             trade_id=trade.trade_id, protection_version=protection.version,
