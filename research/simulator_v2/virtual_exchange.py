@@ -1249,12 +1249,16 @@ class VirtualExchange:
                     plan.entry.order_id, reason + "_FILLED", trade.event_ms,
                     order_type=reason,
                 )
-                if reason == "TAKE":
-                    self._last_historical_take_settlement = HistoricalTakeSettlement(
+                take_evidence = (
+                    HistoricalTakeSettlement(
                         receipt, plan.entry.order_id, trade.event_ms,
                         trade.price, plan.take_price, self._l2_book,
                     )
+                    if reason == "TAKE" else None
+                )
                 self.account.append(receipt)
+                if take_evidence is not None:
+                    self._last_historical_take_settlement = take_evidence
                 next_protection = None
         elif next_pending is not None:
             request, submitted_at_ms = next_pending
