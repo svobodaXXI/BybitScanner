@@ -82,9 +82,13 @@ class SimulationFlowDriver:
         self.owner_outcomes.append(outcome)
         return outcome
 
-    def publish(self, event):
+    def ingest(self, event):
+        """Publish one original event without running a decision pass."""
         self.ingress.publish(event)
         self.rest.observe(event)
+
+    def decide(self):
+        """Run at most one observer pass at the caller-proven causal cut."""
         now = self.ingress.clock_ms()
         if self._next_pass is not None and now < self._next_pass:
             return None
@@ -98,6 +102,10 @@ class SimulationFlowDriver:
             "notifications": len(self.notifications),
             "owner_outcomes": list(self.owner_outcomes),
         }
+
+    def publish(self, event):
+        self.ingest(event)
+        return self.decide()
 
     def close(self):
         self.observer.close()

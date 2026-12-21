@@ -43,6 +43,18 @@ class CausalIngress:
         """Modeled subscription generation of the current reconstructed state."""
         return self._epoch
 
+    def advance_decision_cut(self, cut_ms: int) -> None:
+        """Advance to the first provable integer cut after one complete ms bucket."""
+        if self._failed or self._tick < 0:
+            raise RuntimeError("causal ingress is unavailable")
+        expected = self._tick // 10 + 1
+        if type(cut_ms) is not int or cut_ms != expected:
+            raise ValueError("decision cut must immediately follow the completed event bucket")
+        # The cut is a clock phase, not a fabricated market event.  Retain one
+        # 100us tick before the next integer millisecond so a later event in
+        # the completed bucket is rejected while the next millisecond remains valid.
+        self._tick = cut_ms * 10 - 1
+
     def publish(self, event: MarketEvent):
         if self._failed:
             raise RuntimeError("causal ingress blocked")

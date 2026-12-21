@@ -1,0 +1,99 @@
+from types import SimpleNamespace
+import unittest
+
+from research.simulator_v2.causal_timeline import MarketEvent
+from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
+
+
+class _Exchange:
+    execution_mode = "HISTORICAL_L2"
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def on_historical_same_ms_inert_bucket(self, *, books, trades):
+        self.calls.append(("VENUE", books, trades))
+
+    def on_historical_book(self, book):
+        self.calls.append(("BOOK", book))
+
+    def on_historical_trade_batch(self, trades):
+        self.calls.append(("TRADE", trades))
+
+
+class _Driver:
+    def __init__(self, ingress, calls):
+        self.ingress = ingress
+        self.calls = calls
+        self.rest = SimpleNamespace(observe=lambda event: None)
+
+    def ingest(self, event):
+        self.ingress.publish(event)
+        self.calls.append(("INGEST", event.channel))
+
+    def decide(self):
+        now = self.ingress.clock_ms()
+        self.calls.append(("DECIDE", now))
+        return {"decision_ms": now}
+
+    def close(self):
+        self.calls.append(("CLOSE",))
+
+
+class HistoricalExecutionFlowTests(unittest.TestCase):
+    def test_complete_millisecond_bucket_reaches_venue_before_decision_cut(self):
+        calls = []
+        exchange = _Exchange(calls)
+        account = SimpleNamespace(symbol="BTCUSDT")
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 1000,
+            session=SimpleNamespace(exchange=exchange, account=account),
+        )
+        robot.create_passive_flow_driver = lambda ingress: _Driver(ingress, calls)
+        observation = SimpleNamespace(symbol="BTCUSDT")
+        book = MarketEvent(10000, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 1000, "cts": 999,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["100", "2"]]},
+        })
+        trade = MarketEvent(10000, "TRADE", {
+            "timestamp": "1.000", "symbol": "BTCUSDT",
+            "trdMatchID": "trade-1", "price": "100",
+            "size": "1", "side": "Buy",
+        })
+        replay = HistoricalExecutionFlowReplay((book, trade), end_ms=2000)
+        replay.begin(robot, observation)
+        replay.advance_before(2001)
+        replay.close()
+
+        self.assertEqual(calls[0:2], [("INGEST", "L2"), ("INGEST", "TRADE")])
+        self.assertEqual(calls[2][0], "VENUE")
+        self.assertEqual(calls[2][1][0].available_at_ms, 1000)
+        self.assertEqual(calls[2][2][0].event_ms, 1000)
+        self.assertEqual(calls[3], ("DECIDE", 1001))
+        self.assertEqual(replay.decisions, [{"decision_ms": 1001}])
+        self.assertEqual(replay.processed, 2)
+
+    def test_cut_rejects_late_event_from_completed_millisecond(self):
+        from research.simulator_v2.causal_ingress import CausalIngress
+
+        ingress = CausalIngress("BTCUSDT")
+        ingress.publish(MarketEvent(10000, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 1000, "cts": 999,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["100", "2"]]},
+        }))
+        ingress.advance_decision_cut(1001)
+        self.assertEqual(ingress.clock_ms(), 1001)
+        with self.assertRaisesRegex(ValueError, "causal clock regression"):
+            ingress.publish(MarketEvent(10005, "TRADE", {
+                "symbol": "BTCUSDT", "trdMatchID": "late",
+                "price": "100", "size": "1", "side": "Buy",
+            }))
+
+
+if __name__ == "__main__":
+    unittest.main()
