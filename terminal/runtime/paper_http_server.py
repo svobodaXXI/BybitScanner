@@ -1351,6 +1351,19 @@ def _owner_task_label(operation: Callable[[object], None]) -> str:
     return getattr(target, "__qualname__", None) or type(target).__qualname__
 
 
+def _owner_incident_task_label(operation) -> str:
+    label = _owner_task_label(operation)
+    if isinstance(operation, str):
+        return label
+    target = getattr(operation, "func", operation)
+    code = getattr(target, "__code__", None)
+    if code is not None and ("<locals>" in label or "<lambda>" in label):
+        label = label.replace("<locals>", "locals").replace("<lambda>", "lambda")
+        suffix = f".L{code.co_firstlineno}"
+        label = label[:80-len(suffix)] + suffix
+    return label
+
+
 @dataclass(frozen=True)
 class _OwnerTask:
     operation: Callable[[object], None]
@@ -1818,7 +1831,7 @@ class SerializedPaperRuntime:
                 )
                 report_incident(
                     "OWNER_SLOW", event_id=event_id,
-                    task_kind=kind, task_label=_owner_task_label(label_source),
+                    task_kind=kind, task_label=_owner_incident_task_label(label_source),
                     processing_ms=processing_ms, queue_depth=self._requests.qsize(),
                     ingress_queue_latency_ms=ingress_queue_latency_ms,
                     ingress_pending=ingress_pending, symbol=symbol, role=role,
