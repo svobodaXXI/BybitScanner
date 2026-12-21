@@ -91,6 +91,39 @@ class NativeRobotSandboxTests(unittest.TestCase):
         with self.assertRaises(SimulationExecutionNotConnected):
             robot.advance_historical_event_clock(60002)
 
+    def test_historical_apply_fill_accepts_completed_cut_and_rejects_future(self):
+        from research.simulator_v2.virtual_account import VirtualFill
+
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot.account_id = TradingAccountId("simulation:history")
+        robot._store = MagicMock()
+        robot._store.get_execution.return_value = None
+        robot._store.get_position_projection.return_value = None
+        robot._store.get_paper_limit.return_value = None
+        robot._completed_market_ids = set()
+        robot.session = SimpleNamespace(
+            exchange=SimpleNamespace(execution_mode="HISTORICAL_L2"),
+            account=SimpleNamespace(simulation_run_id="history", symbol="BTCUSDT"),
+        )
+        robot.virtual_clock_ms = lambda: 60_002
+        completed = VirtualFill(
+            "history", "BTCUSDT", "completed_fill", 60_001,
+            "BUY", D("2"), D("100"), D("0.04"),
+        )
+
+        robot._apply_fill(completed, "entry_0123456789abcdef")
+
+        robot._store.apply_execution_once.assert_called_once()
+        future = VirtualFill(
+            "history", "BTCUSDT", "future_fill", 60_003,
+            "BUY", D("2"), D("100"), D("0.04"),
+        )
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "historical execution clock mismatch",
+        ):
+            robot._apply_fill(future, "entry_0123456789abcdef")
+        self.assertEqual(robot._store.apply_execution_once.call_count, 1)
+
     def test_historical_entry_receipt_reaches_native_ledger_once(self):
         from research.simulator_v2.virtual_account import VirtualFill
         from research.simulator_v2.virtual_exchange import OrderEvent
