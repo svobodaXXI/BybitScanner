@@ -694,6 +694,8 @@ def _candidate_button_label(record: RobotCandidateRecord) -> str:
     return f"{marker} {record.symbol.value} · {label}"
 
 
+MONITOR_PAGE_PREFIX = "monitor:page:"
+MONITOR_PAGE_SIZE = 30
 MONITOR_CANDIDATE_PREFIX = "monitor:c:"
 SOURCE_SIGNAL_PREFIX = "monitor:s:"
 MONITOR_TOKEN_HEX_LENGTH = 16
@@ -712,7 +714,14 @@ def _resolve_candidate_callback_token(
     return matches[0] if len(matches) == 1 else None
 
 
-def build_candidate_keyboard(records: tuple[RobotCandidateRecord, ...]):
+def _candidate_page(records, page: int) -> tuple[int, int]:
+    pages = max(1, (len(records) + MONITOR_PAGE_SIZE - 1) // MONITOR_PAGE_SIZE)
+    return max(0, min(page, pages - 1)), pages
+
+
+def build_candidate_keyboard(records: tuple[RobotCandidateRecord, ...], page: int = 0):
+    page, pages = _candidate_page(records, page)
+    start = page * MONITOR_PAGE_SIZE
     rows = [
         [
             {
@@ -720,8 +729,15 @@ def build_candidate_keyboard(records: tuple[RobotCandidateRecord, ...]):
                 "callback_data": MONITOR_CANDIDATE_PREFIX + _candidate_callback_token(record.candidate_id),
             }
         ]
-        for record in records
+        for record in records[start:start + MONITOR_PAGE_SIZE]
     ]
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "⬅️ Назад", "callback_data": f"{MONITOR_PAGE_PREFIX}{page - 1}"})
+    if page + 1 < pages:
+        navigation.append({"text": "Далее ➡️", "callback_data": f"{MONITOR_PAGE_PREFIX}{page + 1}"})
+    if navigation:
+        rows.append(navigation)
     rows.append([{"text": "🔄 Обновить", "callback_data": "monitor:list"}])
     return {"inline_keyboard": rows}
 
@@ -1133,6 +1149,11 @@ def parse_monitor_callback(data: str):
     text = str(data)
     if text == "monitor:list":
         return {"action": "list"}
+    if text.startswith(MONITOR_PAGE_PREFIX):
+        page = text[len(MONITOR_PAGE_PREFIX):]
+        if 1 <= len(page) <= 9 and page.isascii() and page.isdecimal():
+            return {"action": "list", "page": int(page)}
+        return None
     if text.startswith(SOURCE_SIGNAL_PREFIX):
         token = text[len(SOURCE_SIGNAL_PREFIX):]
         if len(token) == MONITOR_TOKEN_HEX_LENGTH and all(c in "0123456789abcdef" for c in token):
@@ -1154,7 +1175,7 @@ def _require_monitoring_delivery(response, operation: str) -> None:
         raise RuntimeError(f"{operation} failed: {response}")
 
 
-def _send_candidate_list(chat_id) -> None:
+def _send_candidate_list(chat_id, page: int = 0) -> None:
     records = _load_active_candidates()
     if not records:
         response = telegram_bot.send_message(
@@ -1164,11 +1185,13 @@ def _send_candidate_list(chat_id) -> None:
         )
         _require_monitoring_delivery(response, "candidate list sendMessage")
         return
+    page, pages = _candidate_page(records, page)
     response = telegram_bot.send_message(
         config.TELEGRAM_TOKEN,
         chat_id,
-        f"🤖 Мониторинг\n\nАктивных кандидатов: {len(records)}\nВыберите тикер:",
-        reply_markup=build_candidate_keyboard(records),
+        f"🤖 Мониторинг\n\nАктивных кандидатов: {len(records)}\n"
+        f"Страница {page + 1}/{pages}\nВыберите тикер:",
+        reply_markup=build_candidate_keyboard(records, page),
     )
     _require_monitoring_delivery(response, "candidate list sendMessage")
 
@@ -1236,7 +1259,10 @@ def _process_monitor_callback(callback_query) -> bool:
         return True
     _answer_callback(callback_query.get("id"))
     if parsed["action"] == "list":
-        _send_candidate_list(chat_id)
+        if "page" in parsed:
+            _send_candidate_list(chat_id, parsed["page"])
+        else:
+            _send_candidate_list(chat_id)
     elif parsed["action"] == "source":
         _send_source_signal_card(chat_id, parsed["token"])
     elif "candidate_id" in parsed:

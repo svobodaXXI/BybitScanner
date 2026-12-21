@@ -36,6 +36,7 @@ class VirtualReplaySession:
         self, *, simulation_run_id: str, symbol: str,
         initial_balance: Decimal, taker_fee_rate: Decimal = Decimal("0.0006"),
         maker_fee_rate: Decimal = Decimal("0.0002"),
+        execution_mode: str = "OHLC_M1",
         enable_reused_geometry: bool = False,
         wedge_scanner_config: WedgeScannerConfig | None = None,
         ikigai_scanner_config: IkigaiScannerConfig | None = None,
@@ -78,6 +79,7 @@ class VirtualReplaySession:
         self.exchange = VirtualExchange(
             account=self.account, taker_fee_rate=taker_fee_rate,
             maker_fee_rate=maker_fee_rate,
+            execution_mode=execution_mode,
         )
         self.timeline = IsolatedTimeline(
             simulation_run_id=simulation_run_id, symbol=symbol,

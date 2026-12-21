@@ -187,9 +187,56 @@ class TelegramMonitoringTests(unittest.TestCase):
             record,
         )
 
+    @patch("telegram_monitoring.telegram_bot.send_message", return_value={"ok": True})
+    @patch("telegram_monitoring._load_active_candidates")
+    def test_large_candidate_list_is_bounded_and_all_candidates_reachable(self, load, send):
+        records = tuple(self._record(candidate_id=f"cand-{i}") for i in range(188))
+        load.return_value = records
+        seen = []
+        for page in range(7):
+            monitoring._send_candidate_list(123, page)
+            self.assertIn("Активных кандидатов: 188", send.call_args.args[2])
+            self.assertIn(f"Страница {page + 1}/7", send.call_args.args[2])
+            buttons = [button for row in send.call_args.kwargs["reply_markup"]["inline_keyboard"]
+                       for button in row]
+            self.assertLessEqual(len(buttons), 33)
+            callbacks = [button["callback_data"] for button in buttons]
+            if page < 6:
+                self.assertIn(f"monitor:page:{page + 1}", callbacks)
+            if page > 0:
+                self.assertIn(f"monitor:page:{page - 1}", callbacks)
+            seen.extend(value for value in callbacks if value.startswith("monitor:c:"))
+        self.assertEqual(seen, ["monitor:c:" + monitoring._candidate_callback_token(r.candidate_id)
+                                for r in records])
+        # A stale page after candidates are removed lands on the last available page.
+        load.return_value = records[:31]
+        monitoring._send_candidate_list(123, 6)
+        self.assertIn("Страница 2/2", send.call_args.args[2])
+        load.return_value = ()
+        monitoring._send_candidate_list(123, 6)
+        self.assertIn("Активных кандидатов сейчас нет", send.call_args.args[2])
+
+    @patch("telegram_monitoring._send_candidate_list")
+    @patch("telegram_monitoring._answer_callback")
+    def test_candidate_page_navigation_respects_owner(self, answer, send):
+        callback = {"id": "cb", "from": {"id": 456},
+                    "message": {"chat": {"id": 123}}, "data": "monitor:page:2"}
+        self.assertTrue(monitoring._process_monitor_callback(callback))
+        send.assert_not_called()
+        callback["from"]["id"] = 123
+        callback["message"]["chat"]["id"] = -100
+        self.assertTrue(monitoring._process_monitor_callback(callback))
+        send.assert_not_called()
+        callback["message"]["chat"]["id"] = 123
+        self.assertTrue(monitoring._process_monitor_callback(callback))
+        send.assert_called_once_with(123, 2)
+
     def test_parse_monitor_callbacks(self):
         token = "0123456789abcdef"
         self.assertEqual(monitoring.parse_monitor_callback("monitor:list"), {"action": "list"})
+        self.assertEqual(monitoring.parse_monitor_callback("monitor:page:2"), {"action": "list", "page": 2})
+        for invalid in ("", "-1", "+1", "1.5", "９", "1234567890"):
+            self.assertIsNone(monitoring.parse_monitor_callback("monitor:page:" + invalid))
         self.assertEqual(
             monitoring.parse_monitor_callback("monitor:c:" + token),
             {"action": "candidate", "token": token},

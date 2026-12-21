@@ -12,11 +12,13 @@ from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.box_backtest import (
-    HistoricalBoxAdmission, _campaign_reports, run_verified_box_chunks,
+    HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
 )
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.cache import _checksum, _rows
+from research.simulator_v2.causal_ingress import CausalIngress
+from research.simulator_v2.causal_timeline import MarketEvent
 from research.simulator_v2.history import HistoryChunk
 from research.simulator_v2.historical_orderbook import BookState
 from research.simulator_v2.box_historical_market import (
@@ -26,6 +28,7 @@ from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, SimulationExecutionNotConnected,
 )
 from research.simulator_v2.session import VirtualReplaySession
+from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
 from terminal.domain.models import OrderSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_box_plan_persistence import snapshot
@@ -62,6 +65,58 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_take_report_counts_legacy_and_historical_receipts_once(self):
+        roles = {"entry": "ENTRY", "exit": "EXIT"}
+        events = tuple(SimpleNamespace(kind=kind, order_id=order_id) for kind, order_id in (
+            ("FILLED", "entry"), ("TAKE_FILLED", "entry"),
+            ("FILLED", "exit"), ("STOP_FILLED", "entry"),
+            ("TAKE_FILLED", "foreign"),
+        ))
+        self.assertEqual(_count_take_exits(events, roles), 2)
+
+    def test_trade_wakeup_reopens_only_proven_causal_cut(self):
+        now = [10_000]
+        published, observed, passes = [], [], []
+        driver = object.__new__(SimulationFlowDriver)
+        driver.ingress = SimpleNamespace(
+            clock_ms=lambda: now[0], publish=published.append,
+        )
+        driver.rest = SimpleNamespace(observe=observed.append, requests=[])
+        driver.notifications = []
+        driver.owner_outcomes = []
+        driver.observer = SimpleNamespace(
+            _last_recent_request_ms=None,
+            _native_stage_counts={},
+            once=lambda *, include_recent: (
+                passes.append((now[0], include_recent)) or 0
+            ),
+        )
+        driver._next_pass = None
+        driver._last_pass_ms = None
+        driver._trade_wakeup = False
+
+        self.assertIsNotNone(driver.decide())
+        now[0] = 10_500
+        driver.ingest(SimpleNamespace(channel="L2"))
+        self.assertIsNone(driver.decide())
+
+        now[0] = 11_000
+        driver.ingest(SimpleNamespace(channel="TRADE"))
+        self.assertIsNotNone(driver.decide())
+
+        now[0] = 12_000
+        driver.observer._last_recent_request_ms = 11_999
+        driver.ingest(SimpleNamespace(channel="TRADE"))
+        self.assertIsNone(driver.decide())
+
+        now[0] = 19_000
+        self.assertIsNotNone(driver.decide())
+        self.assertEqual(passes, [(10_000, True), (11_000, True), (19_000, True)])
+        self.assertEqual(
+            [event.channel for event in published], ["L2", "TRADE", "TRADE"],
+        )
+        self.assertEqual(observed, published)
+
     def test_campaign_accounting_uses_native_account_deltas(self):
         account = VirtualAccount(
             simulation_run_id="box_accounting", symbol="BTCUSDT",
@@ -140,6 +195,58 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                    return_value=formation()):
             session.step(last_candle if last_candle is not None else candle(31))
         return session
+
+    def test_historical_notice_reaches_canonical_owner_guard_without_mutation(self):
+        session = self._detected_session("historical_owner_guard")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.prepare_candidate(observation)
+            record = next(
+                item for item in robot._store.load_robot_candidates(robot.account_id)
+                if item.status == "APPROVED"
+            )
+            runtime = robot._store.get_robot_runtime_state(robot.account_id)
+            before = robot._store.get_robot_candidate(record.candidate_id)
+            ingress = CausalIngress("BTCUSDT")
+            driver = robot.create_passive_flow_driver(ingress)
+            event_ms = session.virtual_time_ms + 1
+            ingress.publish(MarketEvent(
+                event_ms * 10, "L2", {
+                    "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+                    "ts": event_ms, "cts": event_ms - 1,
+                    "data": {
+                        "s": "BTCUSDT", "u": 1, "seq": 7,
+                        "b": [["92.39", "10"]], "a": [["92.4", "11"]],
+                    },
+                },
+            ))
+            causal_book = robot.market_book("BTCUSDT")
+            self.assertEqual(causal_book.received_at_ms, event_ms)
+            self.assertEqual(causal_book.source_sequence, 7)
+            self.assertEqual(causal_book.source_update_id, 1)
+            self.assertEqual(causal_book.source_event_at_ms, event_ms)
+            self.assertEqual(
+                causal_book.source_matching_engine_cts_ms, event_ms - 1,
+            )
+            self.assertEqual(causal_book.asks[0].price.value, D("92.4"))
+            try:
+                self.assertFalse(driver._notify(record, runtime.version))
+                self.assertEqual(driver.owner_outcomes, [False])
+                self.assertEqual(driver.notifications, [((record, runtime.version), {})])
+            finally:
+                driver.close()
+
+            self.assertEqual(
+                robot._store.get_robot_candidate(record.candidate_id), before,
+            )
+            self.assertEqual(
+                robot._store.load_box_order_ownership(robot.current_candidate_id), (),
+            )
+            self.assertEqual(session.exchange.robot_limits, ())
+            self.assertEqual(session.exchange.robot_markets, ())
+            self.assertIsNone(session.exchange.robot_stop)
 
     def test_pinned_l2_and_admission_ports_are_atomic_and_causal(self):
         session = self._detected_session("pinned_market_ports")

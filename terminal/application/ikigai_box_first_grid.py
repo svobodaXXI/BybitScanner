@@ -135,6 +135,24 @@ def build_box_impulse_limit_intent(
     maximum_allowed_loss_usdt: Decimal, now_ms: int, max_book_age_ms: int,
     rejection: list[str] | None = None,
 ) -> BoxImpulseLimitIntent | None:
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    return _build_box_impulse_limit_intent_for_account(
+        record, source, receipt, book,
+        account=PAPER_ACCOUNT_ID,
+        quantity=quantity, qty_step=qty_step,
+        maximum_allowed_loss_usdt=maximum_allowed_loss_usdt,
+        now_ms=now_ms, max_book_age_ms=max_book_age_ms,
+        rejection=rejection,
+    )
+
+
+def _build_box_impulse_limit_intent_for_account(
+    record: RobotCandidateRecord, source: RobotCandidateRecord,
+    receipt, book, *, account, quantity: Decimal, qty_step: Decimal,
+    maximum_allowed_loss_usdt: Decimal, now_ms: int, max_book_age_ms: int,
+    rejection: list[str] | None = None,
+) -> BoxImpulseLimitIntent | None:
     """One price-bounded LIMIT under the owner-approved vNext first-attempt terms.
 
     No persistence or execution. The caller must attest the exact fresh observer
@@ -156,7 +174,7 @@ def build_box_impulse_limit_intent(
                 or any(not isinstance(v, Decimal) or not v.is_finite() or v <= 0
                        for v in (quantity, qty_step, maximum_allowed_loss_usdt))
                 or quantity % qty_step
-                or source.trading_account_id.value != "paper"
+                or source.trading_account_id != account
                 or record.trading_account_id != source.trading_account_id
                 or record.symbol != source.symbol or record.status != "APPROVED"
                 or source.status != "BOX_PLAN_ONLY"
@@ -185,33 +203,75 @@ def build_box_impulse_limit_intent(
             return _box_reject(rejection, "INTENT_RECEIPT_MISSING")
         bound, flow = receipt.absorption, receipt.print_transition
         metric = bound.observation
-        if (bound.candidate_id != record.candidate_id
-                or bound.state_revision != record.state_revision
-                or bound.snapshot_sha256 != record.snapshot_sha256
-                or bound.symbol != record.symbol.value or metric.symbol != bound.symbol
-                or type(bound.generation) is not int or bound.generation < 0
-                or metric.generation != bound.generation or metric.direction != direction
-                or receipt.source_complete is not False or receipt.trading_authorized is not False
-                or metric.source_complete is not False or metric.trading_authorized is not False
-                or receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS
-                or not record.updated_at_ms < receipt.start_ms < receipt.end_ms
-                <= bound.available_at_ms <= now_ms <= receipt.end_ms + RECENT_BOX_MAX_AGE_MS
-                or flow.known_at_ms != bound.available_at_ms
-                or metric.decision_ms != bound.available_at_ms
-                or len(metric.windows) != 2
-                or metric.windows[0].start_ms != receipt.start_ms
-                or metric.windows[0].end_ms != metric.windows[1].start_ms
-                or metric.windows[-1].end_ms != receipt.end_ms
-                or type(receipt.matched_prints) is not int or receipt.matched_prints <= 0
-                or not isinstance(receipt.print_facts_sha256, str)
-                or len(receipt.print_facts_sha256) != 64
-                or any(ch not in "0123456789abcdef" for ch in receipt.print_facts_sha256)
-                or metric.adverse_quote_break is not False
-                or metric.minimum_depth_notional <= 0
-                or not metric.repeated_recovery_observed
-                or not (flow.buy_wave_accelerating if direction == "LONG"
-                        else flow.sell_wave_accelerating)):
-            return _box_reject(rejection, "INTENT_RECEIPT_PROOF")
+        if (
+            bound.candidate_id != record.candidate_id
+            or bound.state_revision != record.state_revision
+            or bound.snapshot_sha256 != record.snapshot_sha256
+            or bound.symbol != record.symbol.value
+            or metric.symbol != bound.symbol
+        ):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_IDENTITY")
+        if (
+            type(bound.generation) is not int
+            or bound.generation < 0
+            or metric.generation != bound.generation
+            or metric.direction != direction
+        ):
+            return _box_reject(
+                rejection, "INTENT_RECEIPT_PROOF_GENERATION_DIRECTION",
+            )
+        if (
+            receipt.source_complete is not False
+            or receipt.trading_authorized is not False
+            or metric.source_complete is not False
+            or metric.trading_authorized is not False
+        ):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_AUTHORITY")
+        if (
+            receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS
+            or not record.updated_at_ms < receipt.start_ms < receipt.end_ms
+            <= bound.available_at_ms <= now_ms
+            <= receipt.end_ms + RECENT_BOX_MAX_AGE_MS
+            or flow.known_at_ms != bound.available_at_ms
+            or metric.decision_ms != bound.available_at_ms
+        ):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_CLOCK")
+        if (
+            len(metric.windows) != 2
+            or metric.windows[0].start_ms != receipt.start_ms
+            or metric.windows[0].end_ms != metric.windows[1].start_ms
+            or metric.windows[-1].end_ms != receipt.end_ms
+        ):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_WINDOWS")
+        if (
+            type(receipt.matched_prints) is not int
+            or receipt.matched_prints <= 0
+            or not isinstance(receipt.print_facts_sha256, str)
+            or len(receipt.print_facts_sha256) != 64
+            or any(
+                ch not in "0123456789abcdef"
+                for ch in receipt.print_facts_sha256
+            )
+        ):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_PRINTS")
+        if metric.adverse_quote_break is not False:
+            return _box_reject(
+                rejection, "INTENT_RECEIPT_PROOF_ADVERSE_QUOTE_BREAK",
+            )
+        if metric.minimum_depth_notional <= 0:
+            return _box_reject(
+                rejection, "INTENT_RECEIPT_PROOF_MINIMUM_DEPTH",
+            )
+        if not metric.repeated_recovery_observed:
+            return _box_reject(
+                rejection, "INTENT_RECEIPT_PROOF_REPEATED_RECOVERY",
+            )
+        if not (
+            flow.buy_wave_accelerating
+            if direction == "LONG"
+            else flow.sell_wave_accelerating
+        ):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_ACCELERATION")
         if (not isinstance(book, NormalizedOrderBook)
                 or book.symbol != source.symbol or book.health is not BookHealth.READY
                 or type(book.received_at_ms) is not int
@@ -366,6 +426,60 @@ def commit_box_impulse_entry(
     Callbacks read only already-available in-process facts; no network IO.
     No legacy grid fallback, no dispatch/retry on an existing intent.
     """
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    return _commit_box_impulse_entry_for_account(
+        store, account=PAPER_ACCOUNT_ID,
+        candidate_id=candidate_id,
+        expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version,
+        get_receipt=get_receipt, get_book=get_book,
+        instrument=instrument, coverage_ready=coverage_ready,
+        daily_marks=daily_marks, clock_ms=clock_ms,
+        max_book_age_ms=max_book_age_ms, rejection=rejection,
+    )
+
+
+def commit_simulation_box_impulse_entry(
+    store, *, account, candidate_id, expected_revision,
+    expected_ready_version, get_receipt, get_book, instrument,
+    coverage_ready, clock_ms, max_book_age_ms, risk_reader,
+    rejection=None,
+):
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    if (account == PAPER_ACCOUNT_ID
+            or not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or getattr(store, "_allow_simulation_box_accounts", False) is not True
+            or not store._box_account_allowed(account)
+            or not callable(risk_reader)):
+        raise ValueError("isolated SIMULATION account required")
+
+    return _commit_box_impulse_entry_for_account(
+        store, account=account, candidate_id=candidate_id,
+        expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version,
+        get_receipt=get_receipt, get_book=get_book,
+        instrument=instrument, coverage_ready=coverage_ready,
+        daily_marks=None, clock_ms=clock_ms,
+        max_book_age_ms=max_book_age_ms, rejection=rejection,
+        risk_reader=risk_reader,
+    )
+
+
+def _commit_box_impulse_entry_for_account(
+    store, *, account, candidate_id: str, expected_revision: int, expected_ready_version: int,
+    get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
+    max_book_age_ms: int, rejection: list[str] | None = None,
+    risk_reader=None,
+) -> RobotCandidateRecord | None:
+    """Atomic owner-side standalone Box entry, including already admitted STOP retries.
+
+    Caller must select the approved standalone mode and arm protection first.
+    Callbacks read only already-available in-process facts; no network IO.
+    No legacy grid fallback, no dispatch/retry on an existing intent.
+    """
     from terminal.application.normalization import floor_to_step
     from terminal.application.robot_admission import PAPER_ACCOUNT_ID
     from terminal.domain.models import Category, PositionKey, PositionSide
@@ -373,7 +487,20 @@ def commit_box_impulse_entry(
 
     if store.in_robot_admission_transaction():
         raise ValueError("Box impulse entry owns its admission transaction")
-    account = PAPER_ACCOUNT_ID
+    simulation = account != PAPER_ACCOUNT_ID
+    if risk_reader is None:
+        if simulation:
+            raise ValueError("isolated SIMULATION risk reader required")
+        # Resolve at call time so the canonical PAPER collector remains the
+        # patchable/runtime-owned boundary instead of an import-time snapshot.
+        risk_reader = _box_impulse_account_limit_and_portfolio
+    if simulation and (
+            not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or getattr(store, "_allow_simulation_box_accounts", False) is not True
+            or not store._box_account_allowed(account)
+            or risk_reader is _box_impulse_account_limit_and_portfolio):
+        raise ValueError("isolated SIMULATION account required")
     with store.robot_admission_transaction():
         record = store.get_robot_candidate(candidate_id)
         runtime = store.get_robot_runtime_state(account)
@@ -412,12 +539,15 @@ def commit_box_impulse_entry(
         if attempt not in (None, 1, 2, 3):
             return _box_reject(rejection, "COMMIT_ATTEMPT_INDEX")
         retry = attempt in (2, 3)
+        if simulation and (
+                retry or "entry_capital_stage" in record.robot_state):
+            return _box_reject(rejection, "SIMULATION_CAPITAL_OR_RETRY_UNPROVEN")
         if retry and (position is None or position.sync_state != "synced"
                       or not store.prove_approved_candidate_never_traded(record)):
             return _box_reject(rejection, "COMMIT_RETRY_FLAT_PROOF")
         if coverage_ready(record.symbol.value) is not True:
             return _box_reject(rejection, "COMMIT_COVERAGE_UNREADY")
-        maximum, portfolio = _box_impulse_account_limit_and_portfolio(
+        maximum, portfolio = risk_reader(
             store, account, now_ms=clock_ms(), daily_marks=daily_marks,
         )
         if maximum is None:
@@ -447,11 +577,23 @@ def commit_box_impulse_entry(
                     or not _entry_capital_from_facts(record, portfolio)):
                 return _box_reject(rejection, "COMMIT_CAPITAL")
         receipt, book = get_receipt(record), get_book(record.symbol.value)
-        intent = build_box_impulse_limit_intent(
-            record, source, receipt, book, quantity=quantity, qty_step=instrument.quantity_step,
-            maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms,
-            rejection=rejection,
-        )
+        if simulation:
+            intent = _build_box_impulse_limit_intent_for_account(
+                record, source, receipt, book, account=account,
+                quantity=quantity, qty_step=instrument.quantity_step,
+                maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(),
+                max_book_age_ms=max_book_age_ms, rejection=rejection,
+            )
+        else:
+            # Preserve the canonical PAPER boundary and its fail-closed
+            # patch/adapter seam.  Only SIMULATION needs the account-general
+            # builder; PAPER continues through the public contract.
+            intent = build_box_impulse_limit_intent(
+                record, source, receipt, book,
+                quantity=quantity, qty_step=instrument.quantity_step,
+                maximum_allowed_loss_usdt=maximum, now_ms=clock_ms(),
+                max_book_age_ms=max_book_age_ms, rejection=rejection,
+            )
         if intent is None:
             return _box_reject(rejection, "COMMIT_INTENT_UNPROVEN")
         spec = intent.order
@@ -520,6 +662,16 @@ def commit_box_impulse_entry(
 
 
 def box_impulse_entry_window_valid(record, order, *, ready_version, event_ms, now_ms):
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    return _box_impulse_entry_window_valid_for_account(
+        record, order, account=PAPER_ACCOUNT_ID,
+        ready_version=ready_version,
+        event_ms=event_ms, now_ms=now_ms,
+    )
+
+
+def _box_impulse_entry_window_valid_for_account(record, order, *, account, ready_version, event_ms, now_ms):
     """Durable, non-renewable first-entry fence; never applies to EXIT orders.
 
     A new READY epoch cannot revive the old wave even if the generic admission
@@ -533,7 +685,7 @@ def box_impulse_entry_window_valid(record, order, *, ready_version, event_ms, no
         return (
             execution["entry_mode"] == BOX_IMPULSE_LIMIT_MODE
             and record.status in {"APPROVED", "OPEN"}
-            and record.trading_account_id.value == "paper"
+            and record.trading_account_id == account
             and record.signal_snapshot["pattern"] == "IKIGAI_BOX"
             and record.robot_state["phase"] == "BOX_ENTRY_READY"
             and intent["candidate_id"] == record.candidate_id

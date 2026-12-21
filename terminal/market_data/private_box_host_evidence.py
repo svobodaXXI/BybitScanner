@@ -35,6 +35,7 @@ def inspect_private_box_receipts(
     research_snapshot: Callable[[str], dict | None],
     *, candidate_id: str, observed_at_ms: int,
     max_quote_age_ms: int = 2000,
+    simulation_account: str | None = None,
 ) -> PrivateBoxReceiptEvidence:
     """Only an existing immutable APPROVED PAPER Box and existing witness.
 
@@ -43,6 +44,11 @@ def inspect_private_box_receipts(
     witness. Neither creates subscriptions or exports raw books and prints.
     """
     missing = PrivateBoxReceiptEvidence("NO_PROVEN_HOST")
+    if simulation_account is not None and (not isinstance(simulation_account, str)
+            or not simulation_account.startswith("simulation:")
+            or not simulation_account.removeprefix("simulation:")):
+        return missing
+    expected_account = simulation_account or "paper"
     if (not isinstance(candidate_id, str)
             or not candidate_id.startswith("box-robot-")
             or not 10 <= len(candidate_id) <= 128
@@ -63,7 +69,7 @@ def inspect_private_box_receipts(
         sha = record.snapshot_sha256
         revision = record.state_revision
         if (record.candidate_id != candidate_id
-                or record.trading_account_id.value != "paper"
+                or record.trading_account_id.value != expected_account
                 or record.status != "APPROVED"
                 or not isinstance(snapshot, dict) or not isinstance(state, dict)
                 or state.get("phase") != "BOX_ENTRY_READY"
@@ -89,7 +95,7 @@ def inspect_private_box_receipts(
         source_snapshot = dict(snapshot)
         source_snapshot.pop("source_box_candidate_id")
         if (source is None or source.candidate_id != source_id
-                or source.trading_account_id.value != "paper"
+                or source.trading_account_id.value != expected_account
                 or source.status != "BOX_PLAN_ONLY"
                 or source.robot_state is not None
                 or source.symbol.value != symbol
@@ -103,6 +109,9 @@ def inspect_private_box_receipts(
     host = dict(candidate_id=candidate_id, symbol=symbol,
                 state_revision=revision, snapshot_sha256=sha,
                 approved_at_ms=approved)
+    if simulation_account is not None:
+        # Host identity only: modeled receipts cannot become private PAPER evidence.
+        return PrivateBoxReceiptEvidence("NO_RECEIPT", **host)
     try:
         evidence = research_snapshot(symbol)
     except Exception:

@@ -105,6 +105,7 @@ def run_verified_chunks(
     *,
     order_schedule: Mapping[int, MarketRequest] | None = None,
     on_committed_m1: Callable[[VirtualReplaySession, Candle], None] | None = None,
+    before_committed_m1: Callable[[VirtualReplaySession, int], None] | None = None,
 ) -> ReplayReport:
     """Single-use, synchronous run of already verified chunks.
 
@@ -123,7 +124,9 @@ def run_verified_chunks(
         raise TypeError("schedule must be a mapping of closed-M1 time to request")
     if on_committed_m1 is not None and not callable(on_committed_m1):
         raise TypeError("SIMULATION M1 callback must be callable")
-    if on_committed_m1 is not None and order_schedule:
+    if before_committed_m1 is not None and not callable(before_committed_m1):
+        raise TypeError("SIMULATION pre-M1 callback must be callable")
+    if (on_committed_m1 is not None or before_committed_m1 is not None) and order_schedule:
         raise ValueError("cannot combine strategy replay with manual order schedule")
     for timestamp, request in order_schedule.items():
         if type(timestamp) is not int or timestamp < 0 or timestamp % MINUTE_MS:
@@ -170,6 +173,8 @@ def run_verified_chunks(
             if active_day is not None and current_day != active_day:
                 assert latest_snapshot is not None
                 days.append(_day_entry(active_day, latest_snapshot))
+            if before_committed_m1 is not None:
+                before_committed_m1(session, candle.end_ms)
             latest_snapshot = session.step(candle)
             # Only committed closed M1 may trigger a new strategy LIMIT; its
             # fill is eligible at the NEXT M1. Callback error blocks report.

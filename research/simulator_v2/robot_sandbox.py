@@ -24,7 +24,8 @@ from research.simulator_v2.ikigai_observer import IkigaiObservation
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationPreview, BoxSimulationRiskTerms
 from research.simulator_v2.virtual_account import VirtualFill
 from research.simulator_v2.virtual_exchange import (
-    LimitRequest, MarketRequest, RobotLimitRequest, RobotStopRequest,
+    LimitRequest, MarketRequest, ProtectedLimitRequest,
+    RobotLimitRequest, RobotStopRequest,
 )
 from terminal.api.models import (
     CommandResult, CommandResultStatus, PaperLimitMutationResult,
@@ -39,7 +40,7 @@ from terminal.domain.models import (
     TradingAccountId,
 )
 from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
-from terminal.persistence.sqlite_store import PositionProjectionUpdate, SQLiteStore
+from terminal.persistence.sqlite_store import ImmutableExecutionConflict, PositionProjectionUpdate, SQLiteStore
 
 
 class SimulationExecutionNotConnected(RuntimeError):
@@ -275,12 +276,14 @@ class ConnectedSimulationRobot:
         self.terms = terms
         self._historical_market = historical_market
         self._historical_admission_preflight = historical_admission_preflight
+        self._causal_ingress = None
         self.account_id = TradingAccountId("simulation:" + session.account.simulation_run_id)
         self._tick_size = tick_size
         self._closed = False
         self._source_candidate_id: str | None = None
         self._source_candidate_ids: list[str] = []
         self._completed_market_ids: set[str] = set()
+        self._historical_event_clock_ms: int | None = None
         self._temporary = TemporaryDirectory(prefix="bybitscanner-simulation-box-")
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
@@ -365,9 +368,25 @@ class ConnectedSimulationRobot:
 
     def virtual_clock_ms(self) -> int:
         self._require_open()
-        if self.session.virtual_time_ms is None:
+        committed = self.session.virtual_time_ms
+        if committed is None:
             raise RuntimeError("SIMULATION has no completed M1")
-        return self.session.virtual_time_ms
+        if self._causal_ingress is not None:
+            event = self._causal_ingress.clock_ms()
+            return max(committed, event)
+        if self.session.exchange.execution_mode == "HISTORICAL_L2":
+            event = self._historical_event_clock_ms
+            if event is not None:
+                return max(committed, event)
+        return committed
+
+    def advance_historical_event_clock(self, at_ms: int) -> None:
+        self._require_open()
+        if self.session.exchange.execution_mode != "HISTORICAL_L2":
+            raise SimulationExecutionNotConnected("event clock requires HISTORICAL_L2")
+        if type(at_ms) is not int or at_ms < self.virtual_clock_ms():
+            raise ValueError("historical Robot clock reversed or invalid")
+        self._historical_event_clock_ms = at_ms
 
     def _tick_size_for(self, symbol: str) -> Decimal:
         if symbol != self.session.account.symbol:
@@ -386,6 +405,43 @@ class ConnectedSimulationRobot:
 
     def market_book(self, symbol: str) -> NormalizedOrderBook | None:
         self._tick_size_for(symbol)
+        if self._causal_ingress is not None:
+            state = self._causal_ingress.current_book_state
+            if state is None:
+                return None
+            now_ms = self.virtual_clock_ms()
+            if state.symbol != symbol or state.available_at_ms > now_ms:
+                raise SimulationExecutionNotConnected(
+                    "causal L2 identity or event clock is invalid"
+                )
+            return NormalizedOrderBook(
+                symbol=Symbol(symbol),
+                bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.bids),
+                asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.asks),
+                health=BookHealth.READY,
+                received_at_ms=state.available_at_ms,
+                available_depth=min(len(state.bids), len(state.asks)),
+                source_generation=self._causal_ingress.current_book_generation,
+                source_sequence=state.sequence,
+                source_update_id=state.update_id,
+                source_event_at_ms=state.available_at_ms,
+                source_matching_engine_cts_ms=state.engine_at_ms,
+            )
+        if self.session.exchange.execution_mode == "HISTORICAL_L2":
+            state = self.session.exchange._l2_book
+            now_ms = self.virtual_clock_ms()
+            if state is None:
+                return None
+            if state.symbol != symbol or state.available_at_ms > now_ms:
+                raise SimulationExecutionNotConnected("historical L2 book identity or time invalid")
+            return NormalizedOrderBook(
+                symbol=Symbol(symbol),
+                bids=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.bids),
+                asks=tuple(PriceLevel(Price(p), Quantity(q)) for p, q in state.asks),
+                health=BookHealth.READY,
+                received_at_ms=state.available_at_ms,
+                available_depth=min(len(state.bids), len(state.asks)),
+            )
         if self._historical_market is not None:
             now_ms = self.virtual_clock_ms()
             if not self._historical_market.start_ms <= now_ms < self._historical_market.end_ms:
@@ -472,7 +528,7 @@ class ConnectedSimulationRobot:
             "accepted_pending", "awaiting next closed historical M1",
         )
 
-    def admit(
+    def prepare_candidate(
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
         approved_at_ms: int | None = None,
@@ -528,9 +584,197 @@ class ConnectedSimulationRobot:
             symbol=source.symbol, expected_snapshot_sha256=source.snapshot_sha256,
             approved_at_ms=approved_at_ms,
         )
+        return preview
+
+    def admit(
+        self, observation: IkigaiObservation, *,
+        decision_time_ms: int | None = None,
+        approved_at_ms: int | None = None,
+    ) -> BoxSimulationPreview:
+        preview = self.prepare_candidate(
+            observation, decision_time_ms=decision_time_ms,
+            approved_at_ms=approved_at_ms,
+        )
         self._drive_robot()
         self._synchronize_exchange()
         return preview
+
+    def _simulation_impulse_instrument(self, record):
+        from types import SimpleNamespace
+        from terminal.application.normalization import floor_to_step
+
+        if record.trading_account_id != self.account_id:
+            raise ValueError("foreign SIMULATION candidate")
+
+        book = self.market_book(record.symbol.value)
+        if book is None or not book.bids or not book.asks:
+            return None
+
+        terms = self.terms
+        price = max(book.bids[0].price.value, book.asks[0].price.value)
+        if price <= 0:
+            return None
+
+        quantity = floor_to_step(
+            min(terms.working_quantity, terms.maximum_notional_usdt / price),
+            terms.quantity_step,
+        )
+        if quantity < terms.minimum_quantity:
+            return None
+
+        return SimpleNamespace(
+            tick_size=terms.tick_size,
+            quantity_step=terms.quantity_step,
+            min_order_quantity=terms.minimum_quantity,
+            max_order_quantity=quantity,
+            min_price=terms.tick_size,
+            max_price=terms.maximum_notional_usdt / terms.minimum_quantity,
+            min_notional_value=Decimal("0"),
+        )
+
+    def _simulation_impulse_risk(self, store, account, *, now_ms, daily_marks):
+        self._require_open()
+        venue = self.session.exchange
+        if (
+            store is not self._store
+            or account != self.account_id
+            or venue.execution_mode != "HISTORICAL_L2"
+            or self._causal_ingress is None
+            or now_ms != self.virtual_clock_ms()
+            or daily_marks is not None
+            or self.session.account.fills
+            or venue.pending is not None
+            or venue.active_protection is not None
+            or venue.robot_limits
+            or venue.robot_markets
+            or venue.robot_stop is not None
+            or store.load_active_paper_limits_for_account(account)
+        ):
+            return None, None
+
+        snapshot = self.session.account.snapshot(as_of_ms=now_ms)
+        maximum = self.terms.maximum_loss_usdt
+        if (
+            snapshot.position_quantity != 0
+            or snapshot.balance <= 0
+            or not maximum.is_finite()
+            or maximum <= 0
+            or maximum > snapshot.balance
+        ):
+            return None, None
+
+        return maximum, None
+
+    def _submit_simulation_impulse_intent(self, committed) -> None:
+        """Project one durable native intent into the isolated virtual venue."""
+        try:
+            intent = committed.robot_state["execution"]["box_impulse_intent"]
+            side = {"Buy": "BUY", "Sell": "SELL"}[intent["side"]]
+            request = ProtectedLimitRequest(
+                LimitRequest(
+                    order_id=intent["order_id"], side=side,
+                    quantity=Decimal(intent["quantity"]),
+                    limit_price=Decimal(intent["price"]),
+                ),
+                stop_price=Decimal(intent["stop_price"]),
+                take_price=Decimal(intent["take_price"]),
+            )
+            decision = intent["decision_ms"]
+            expires = intent["expires_at_ms"]
+        except (KeyError, TypeError, ValueError, ArithmeticError) as error:
+            raise SimulationExecutionNotConnected(
+                "durable SIMULATION Box intent is invalid"
+            ) from error
+        if (type(decision) is not int or type(expires) is not int
+                or decision != self.virtual_clock_ms() or expires < decision):
+            raise SimulationExecutionNotConnected(
+                "durable SIMULATION Box intent clock is invalid"
+            )
+        venue = self.session.exchange
+        venue.submit_protected_limit(request, submitted_at_ms=decision)
+        venue.set_historical_entry_expiry(
+            request.entry.order_id, expires_at_ms=expires,
+        )
+
+    def _commit_simulation_impulse(self, observer, record, ready_epoch):
+        from terminal.application.ikigai_box_first_grid import (
+            commit_simulation_box_impulse_entry,
+        )
+
+        def reject(reason):
+            print("SIMULATION_IMPULSE_REFUSAL", reason)
+            return False
+
+        if record.trading_account_id != self.account_id:
+            return reject("ACCOUNT")
+        runtime = self._store.get_robot_runtime_state(self.account_id)
+        if (runtime is None or runtime.version != ready_epoch
+                or runtime.mode != "ROBOT_RUNNING"
+                or runtime.recovery_status != "READY"):
+            return reject("READY")
+        if not observer.pin_box_recent_for_entry(record):
+            return reject("PIN")
+        try:
+            instrument = self._simulation_impulse_instrument(record)
+            if instrument is None:
+                return reject("INSTRUMENT")
+            reasons = []
+            committed = commit_simulation_box_impulse_entry(
+                self._store, account=self.account_id,
+                candidate_id=record.candidate_id,
+                expected_revision=record.state_revision,
+                expected_ready_version=ready_epoch,
+                get_receipt=observer.get_pinned_box_recent,
+                get_book=self.market_book,
+                instrument=instrument,
+                coverage_ready=lambda symbol: symbol == self.session.account.symbol,
+                clock_ms=self.virtual_clock_ms,
+                max_book_age_ms=2000,
+                risk_reader=self._simulation_impulse_risk,
+                rejection=reasons,
+            )
+            if committed is None:
+                return reject(reasons)
+            self._submit_simulation_impulse_intent(committed)
+            print(
+                "SIMULATION_IMPULSE_ENTRY_COMMITTED",
+                committed.robot_state["execution"]["box_impulse_intent"],
+            )
+            return True
+        finally:
+            observer.release_box_entry_pin()
+
+    def create_passive_flow_driver(self, ingress):
+        """Bind the native observer to the isolated protected execution port."""
+        self._require_open()
+        from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
+
+        if ingress.symbol != self.session.account.symbol:
+            raise ValueError("SIMULATION flow symbol mismatch")
+
+        if self._causal_ingress is not None and self._causal_ingress is not ingress:
+            raise ValueError("SIMULATION causal ingress is already bound")
+        self._causal_ingress = ingress
+
+        def select_candidate_ids(*args, **kwargs):
+            return tuple(
+                record.candidate_id
+                for record in self._store.load_robot_candidates(self.account_id)
+                if record.status == "APPROVED"
+                and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                and (record.robot_state or {}).get("phase") == "BOX_ENTRY_READY"
+                and not (record.robot_state or {}).get("execution")
+            )
+
+        driver = SimulationFlowDriver(
+            ingress, self._store_path,
+            select_candidate_ids=select_candidate_ids,
+            box_capture_path=self._store_path.parent / "simulation-flow",
+            simulation_account=self.account_id,
+            owner_gate=lambda record, epoch: self._commit_simulation_impulse(
+                driver.observer, record, epoch),
+        )
+        return driver
 
     def _drive_robot(self) -> None:
         def fingerprint():
@@ -563,6 +807,31 @@ class ConnectedSimulationRobot:
     def _apply_fill(
         self, fill: VirtualFill, order_id: str, *, execution_id: ExecutionId | None = None,
     ) -> None:
+        if (fill.simulation_run_id != self.session.account.simulation_run_id
+                or fill.symbol != self.session.account.symbol):
+            raise SimulationExecutionNotConnected("foreign SIMULATION execution receipt")
+        if (self.session.exchange.execution_mode == "HISTORICAL_L2"
+                and fill.virtual_time_ms > self.virtual_clock_ms()):
+            raise SimulationExecutionNotConnected("historical execution clock mismatch")
+        execution = Execution(
+            ExecutionDedupKey(
+                self.account_id, Category.LINEAR,
+                execution_id or ExecutionId(
+                    "simulation-" + hashlib.sha256(fill.fill_id.encode()).hexdigest()
+                ),
+            ),
+            OrderId(order_id), Symbol(fill.symbol),
+            OrderSide.BUY if fill.side == "BUY" else OrderSide.SELL,
+            Price(fill.price), Quantity(fill.quantity), fill.fee,
+            fill.virtual_time_ms,
+        )
+        existing = self._store.get_execution(execution.dedup_key)
+        if existing is not None:
+            if existing != execution:
+                raise ImmutableExecutionConflict(
+                    "execution identity already exists with different immutable evidence"
+                )
+            return
         key = PositionKey(
             self.account_id, Category.LINEAR, Symbol(fill.symbol), 0,
         )
@@ -598,18 +867,6 @@ class ConnectedSimulationRobot:
         side = (
             PositionSide.LONG if next_signed > 0 else
             PositionSide.SHORT if next_signed < 0 else PositionSide.FLAT
-        )
-        execution = Execution(
-            ExecutionDedupKey(
-                self.account_id, Category.LINEAR,
-                execution_id or ExecutionId(
-                    "simulation-" + hashlib.sha256(fill.fill_id.encode()).hexdigest()
-                ),
-            ),
-            OrderId(order_id), Symbol(fill.symbol),
-            OrderSide.BUY if fill.side == "BUY" else OrderSide.SELL,
-            Price(fill.price), Quantity(fill.quantity), fill.fee,
-            fill.virtual_time_ms,
         )
         projection = PositionProjectionUpdate(
             key, side, Quantity(abs(next_signed)),
@@ -742,6 +999,15 @@ class ConnectedSimulationRobot:
     def _apply_stop_fill(self, fill: VirtualFill) -> None:
         """Use the shared production Box finalizer on virtual evidence."""
 
+        if (fill.simulation_run_id != self.session.account.simulation_run_id
+                or fill.symbol != self.session.account.symbol
+                or fill.virtual_time_ms != self.virtual_clock_ms()):
+            raise SimulationExecutionNotConnected("STOP receipt identity or clock mismatch")
+        if self.session.exchange.execution_mode == "HISTORICAL_L2":
+            raise SimulationExecutionNotConnected(
+                "historical STOP requires original trigger and settlement evidence"
+            )
+
         symbol = Symbol(self.session.account.symbol)
         trade = self._store.get_open_robot_trade_for_symbol(self.account_id, symbol)
         key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
@@ -811,6 +1077,127 @@ class ConnectedSimulationRobot:
             self._store, obligation, trade, now_ms=minute.end_ms,
         )
 
+    def _apply_historical_take_fill(self, fill: VirtualFill, event) -> None:
+        """Map original L2 TAKE evidence onto the production exit ledger."""
+
+        evidence = self.session.exchange.last_historical_take_settlement
+        symbol = Symbol(self.session.account.symbol)
+        key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
+        trade = self._store.get_open_robot_trade_for_symbol(self.account_id, symbol)
+        protection = self._store.get_protection_projection(key)
+        position = self._store.get_position_projection(key)
+        expected_side = (
+            "SELL" if position is not None and position.side is PositionSide.LONG
+            else "BUY" if position is not None and position.side is PositionSide.SHORT
+            else None
+        )
+        refusal = (
+            "EVIDENCE_MISSING" if evidence is None else
+            "EVIDENCE_RECEIPT" if evidence.receipt != fill else
+            "ENTRY_ORDER_ID" if evidence.entry_order_id != event.order_id else
+            "EVENT_KIND" if event.kind != "TAKE_FILLED" else
+            "FILL_ID" if fill.fill_id != event.order_id + "_take_fill" else
+            "EVENT_CLOCK" if event.virtual_time_ms != fill.virtual_time_ms else
+            "TRIGGER_CLOCK" if fill.virtual_time_ms != evidence.trigger_at_ms else
+            "FUTURE_FILL" if fill.virtual_time_ms > self.virtual_clock_ms() else
+            "RUN_ID" if fill.simulation_run_id != self.session.account.simulation_run_id else
+            "FILL_SYMBOL" if fill.symbol != symbol.value else
+            "BOOK_SYMBOL" if evidence.book.symbol != symbol.value else
+            "BOOK_CAUSALITY" if evidence.book.available_at_ms > evidence.trigger_at_ms else
+            "TAKE_PRICE" if evidence.take_price != fill.price else
+            "POSITION_SIDE" if expected_side is None or fill.side != expected_side else
+            "POSITION_QUANTITY" if position is None or fill.quantity != position.quantity.value else
+            "OPEN_TRADE" if trade is None else
+            "PROTECTION_MISSING" if protection is None else
+            "PROTECTION_STATUS" if protection.status != "confirmed_active" else
+            "PROTECTION_PENDING" if protection.pending_command_id is not None else
+            "TRADE_TAKE_PRICE" if trade.take_price != evidence.take_price else
+            "SOURCE_CANDIDATE" if self._source_candidate_id is None else
+            None
+        )
+        if refusal is not None:
+            raise SimulationExecutionNotConnected(
+                f"historical TAKE unproven: {refusal}"
+            )
+        obligation, _ = self._store.latch_paper_protection_obligation(
+            trade_id=trade.trade_id, protection_version=protection.version,
+            winning_leg="TAKE", trigger_price=evidence.take_price,
+            observed_exit_price=fill.price, observed_quantity=fill.quantity,
+            market_event_id=(
+                f"simulation:{self.session.account.simulation_run_id}:take:"
+                f"{evidence.entry_order_id}:{evidence.trigger_at_ms}"
+            ),
+            source_received_at_ms=evidence.book.available_at_ms,
+            source_generation=0, source_sequence=evidence.book.sequence,
+            source_update_id=evidence.book.update_id,
+            source_event_at_ms=evidence.trigger_at_ms,
+            source_matching_engine_cts_ms=evidence.book.engine_at_ms,
+            observed_bid_price=evidence.book.best_bid[0],
+            observed_ask_price=evidence.book.best_ask[0],
+            latched_at_ms=fill.virtual_time_ms,
+        )
+        self._store.reserve_box_order_identity(
+            self._source_candidate_id, order_id=obligation.order_id,
+            role="EXIT", slot=0,
+        )
+        obligation = self._store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="TRIGGERED",
+            next_status="DISPATCHING", expected_version=obligation.version,
+            updated_at_ms=fill.virtual_time_ms,
+        )
+        self._apply_fill(
+            fill, obligation.order_id.value, execution_id=obligation.exec_id,
+        )
+        execution = self._store.get_execution(ExecutionDedupKey(
+            self.account_id, Category.LINEAR, obligation.exec_id,
+        ))
+        if execution is None:
+            raise SimulationExecutionNotConnected(
+                "historical TAKE execution was not durable"
+            )
+        finalize_box_protection_obligation(
+            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
+        )
+
+    def after_historical_events(self, fills: tuple, events: tuple) -> None:
+        """Return causal historical ENTRY/TAKE receipts to the native ledger."""
+
+        self._require_open()
+        if (self.session.exchange.execution_mode != "HISTORICAL_L2"
+                or not isinstance(fills, tuple) or not isinstance(events, tuple)
+                or len(fills) != len(events)):
+            raise SimulationExecutionNotConnected(
+                "historical SIMULATION receipt batch is invalid"
+            )
+        if not fills:
+            return
+        owners = self.order_ownership()
+        for fill, event in zip(fills, events):
+            owner = owners.get(event.order_id)
+            expected_suffix = (
+                "_fill" if event.kind == "FILLED"
+                else "_take_fill" if event.kind == "TAKE_FILLED"
+                else None
+            )
+            if (owner is None or owner[0] != self._source_candidate_id
+                    or owner[1] != "ENTRY" or expected_suffix is None
+                    or fill.fill_id != event.order_id + expected_suffix
+                    or event.virtual_time_ms != fill.virtual_time_ms
+                    or fill.virtual_time_ms > self.virtual_clock_ms()
+                    or fill.simulation_run_id != self.session.account.simulation_run_id
+                    or fill.symbol != self.session.account.symbol):
+                raise SimulationExecutionNotConnected(
+                    "historical receipt ownership or identity is invalid"
+                )
+        for fill, event in zip(fills, events):
+            if event.kind == "TAKE_FILLED":
+                self._apply_historical_take_fill(fill, event)
+            else:
+                self._apply_fill(fill, event.order_id)
+        if any(event.kind == "FILLED" for event in events):
+            self._monitor.process_authoritative_fill(self.session.account.symbol)
+        self._drive_robot()
+
     def after_committed_minute(self) -> None:
         """Return this minute's exchange receipts to the native Robot once."""
         self._require_open()
@@ -819,6 +1206,20 @@ class ConnectedSimulationRobot:
         if len(fills) != len(events):
             raise RuntimeError("SIMULATION exchange receipt mismatch")
         if fills:
+            owners = self.order_ownership(include_virtual_stop=True)
+            for fill, event in zip(fills, events):
+                owner = owners.get(event.order_id)
+                if owner is None or owner[0] != self._source_candidate_id:
+                    raise SimulationExecutionNotConnected(
+                        "SIMULATION receipt lacks current campaign order ownership"
+                    )
+                if (fill.simulation_run_id != self.session.account.simulation_run_id
+                        or fill.symbol != self.session.account.symbol):
+                    raise SimulationExecutionNotConnected("foreign SIMULATION execution receipt")
+                if event.kind == "STOP_FILLED" and (
+                        owner[1] != "EXIT"
+                        or event.order_id != self._virtual_stop_order_id(owner[0])):
+                    raise SimulationExecutionNotConnected("SIMULATION STOP ownership mismatch")
             for fill, event in zip(fills, events):
                 if event.kind == "STOP_FILLED":
                     self._apply_stop_fill(fill)
