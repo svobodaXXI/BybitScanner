@@ -10,6 +10,7 @@ class _Exchange:
 
     def __init__(self, calls):
         self.calls = calls
+        self.events = ()
 
     def on_historical_same_ms_inert_bucket(self, *, books, trades):
         self.calls.append(("VENUE", books, trades))
@@ -44,13 +45,16 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
     def test_complete_millisecond_bucket_reaches_venue_before_decision_cut(self):
         calls = []
         exchange = _Exchange(calls)
-        account = SimpleNamespace(symbol="BTCUSDT")
+        account = SimpleNamespace(symbol="BTCUSDT", fills=())
         robot = SimpleNamespace(
             current_candidate_id="candidate",
             virtual_clock_ms=lambda: 1000,
             session=SimpleNamespace(exchange=exchange, account=account),
         )
         robot.create_passive_flow_driver = lambda ingress: _Driver(ingress, calls)
+        robot.after_historical_events = lambda fills, events: calls.append(
+            ("RECEIPTS", fills, events)
+        )
         observation = SimpleNamespace(symbol="BTCUSDT")
         book = MarketEvent(10000, "L2", {
             "topic": "orderbook.200.BTCUSDT", "type": "snapshot",

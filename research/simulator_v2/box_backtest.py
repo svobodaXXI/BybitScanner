@@ -12,6 +12,7 @@ from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.report import ReplayReport, run_verified_chunks
 from research.simulator_v2.passive_flow_replay import PassiveFlowReplay
+from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
 from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
 from research.simulator_v2.box_historical_market import (
@@ -153,6 +154,7 @@ def run_verified_box_chunks(
     visual_recorder: BoxVisualReplay | None = None,
     historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
     passive_observer: Callable[[ConnectedSimulationRobot, object], None] | None = None,
+    historical_execution: HistoricalExecutionFlowReplay | None = None,
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
     if session.ikigai_scanner is None:
@@ -176,7 +178,14 @@ def run_verified_box_chunks(
     matched_pins: set[str] = set()
     campaign_starts: list[tuple[str, VirtualAccountSnapshot]] = []
 
-    incremental = passive_observer if isinstance(passive_observer, PassiveFlowReplay) else None
+    if passive_observer is not None and historical_execution is not None:
+        raise ValueError("passive observation and historical execution are exclusive")
+    incremental = (
+        historical_execution
+        if historical_execution is not None
+        else passive_observer if isinstance(passive_observer, PassiveFlowReplay) else None
+    )
+    observed = passive_observer is not None or historical_execution is not None
 
     def before_close(active: VirtualReplaySession, boundary_ms: int) -> None:
         if incremental is not None and admitted:
@@ -184,7 +193,7 @@ def run_verified_box_chunks(
 
     def on_close(active: VirtualReplaySession, candle) -> None:
         nonlocal robot, admitted
-        if robot is not None and passive_observer is None:
+        if robot is not None and not observed:
             robot.after_committed_minute()
         fresh = [
             item for item in active.ikigai_scanner.observations
@@ -224,9 +233,9 @@ def run_verified_box_chunks(
             )
             if before.position_quantity:
                 raise ValueError("Box admission lacks flat accounting boundary")
-            if passive_observer is not None and admitted:
+            if observed and admitted:
                 continue
-            prepare = robot.admit if passive_observer is None else robot.prepare_candidate
+            prepare = robot.prepare_candidate if observed else robot.admit
             prepare(
                 observation,
                 decision_time_ms=None if pin is None else pin.decision_time_ms,
@@ -264,7 +273,8 @@ def run_verified_box_chunks(
             as_of_ms=report.last_closed_ms,
             mark_price=session.last_committed_minute.close,
         )
-        if passive_observer is not None and (final.applied_fills or final.position_quantity or session.exchange.events):
+        if passive_observer is not None and (
+                final.applied_fills or final.position_quantity or session.exchange.events):
             raise RuntimeError("passive replay produced execution activity")
         campaign_reports = _campaign_reports(campaign_starts, final)
         events = session.exchange.events
@@ -275,8 +285,13 @@ def run_verified_box_chunks(
         return BoxBacktestResult(
             report=replace(
                 report,
-                scenario_type=("NATIVE_BOX_PASSIVE_OBSERVATION_SIMULATION" if passive_observer is not None
-                               else "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION"),
+                scenario_type=(
+                    "NATIVE_BOX_HISTORICAL_L2_EXECUTION_SIMULATION"
+                    if historical_execution is not None else
+                    "NATIVE_BOX_PASSIVE_OBSERVATION_SIMULATION"
+                    if passive_observer is not None else
+                    "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION"
+                ),
             ),
             requested_start_ms=start_ms,
             requested_end_inclusive_ms=end_inclusive_ms,
@@ -319,6 +334,7 @@ def run_cached_box_trade_range(
     historical_sources: HistoricalBoxSources | None = None,
     historical_admissions: tuple[HistoricalBoxAdmission, ...] = (),
     passive_observer: Callable[[ConnectedSimulationRobot, object], None] | None = None,
+    historical_execution: HistoricalExecutionFlowReplay | None = None,
     execution_mode: str = "OHLC_M1",
 ) -> BoxBacktestResult:
     end_exclusive = _valid_window(start_ms, end_inclusive_ms)
@@ -382,6 +398,7 @@ def run_cached_box_trade_range(
             visual_recorder=recorder,
             historical_admissions=historical_admissions,
             passive_observer=passive_observer,
+            historical_execution=historical_execution,
         ),
         archive_proofs=selected,
         historical_market=historical_market,

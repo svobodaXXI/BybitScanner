@@ -82,6 +82,8 @@ class HistoricalExecutionFlowReplay:
 
         stamp = bucket[0].tick // 10
         venue = self._robot.session.exchange
+        fill_index = len(self._robot.session.account.fills)
+        event_index = len(venue.events)
         if books and trades:
             venue.on_historical_same_ms_inert_bucket(
                 books=tuple(books), trades=tuple(trades),
@@ -91,6 +93,13 @@ class HistoricalExecutionFlowReplay:
                 venue.on_historical_book(book)
         else:
             venue.on_historical_trade_batch(tuple(trades))
+        fills = self._robot.session.account.fills[fill_index:]
+        receipt_events = tuple(
+            event for event in venue.events[event_index:]
+            if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
+        )
+        if fills or receipt_events:
+            self._robot.after_historical_events(tuple(fills), receipt_events)
 
         cut = stamp + 1
         self._ingress.advance_decision_cut(cut)

@@ -1,4 +1,4 @@
-"""Offline AXISUSDT passive experiment; no PAPER or exchange authority."""
+"""Offline AXISUSDT causal execution experiment; no PAPER or exchange authority."""
 import argparse
 from datetime import date
 from decimal import Decimal as D
@@ -13,7 +13,7 @@ from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.historical_orderbook import iter_pinned_orderbook_events
 from research.simulator_v2.taker_flow_archive import iter_pinned_taker_events
 from research.simulator_v2.causal_timeline import merge_market_events
-from research.simulator_v2.passive_flow_replay import PassiveFlowReplay
+from research.simulator_v2.historical_execution_flow import HistoricalExecutionFlowReplay
 
 SYMBOL = "AXISUSDT"
 DAY = date(2026, 10, 24)
@@ -46,7 +46,7 @@ def main():
                 sha256=TRADE_SHA, start_ms=START, end_ms=END),
             tie_first=args.tie_first,
         )
-        passive = PassiveFlowReplay(events, end_ms=END)
+        replay = HistoricalExecutionFlowReplay(events, end_ms=END)
         result = run_cached_box_trade_range(
             cache_dir=cache, symbol=SYMBOL, proofs=proofs,
             latest_closed_boundary_ms=1792886400000,
@@ -57,16 +57,16 @@ def main():
                 D("0.0001"), D("996"), D("1"), D("1"),
                 D("300"), D("30"), D("0.0006"), D("0.0006"),
                 D("0"), D("0")),
-            passive_observer=passive,
+            historical_execution=replay,
             execution_mode="HISTORICAL_L2",
         )
-        if not passive.decisions or result.admitted_box_candidates != 1:
-            raise RuntimeError("native passive candidate was not observed")
+        if not replay.decisions or result.admitted_box_candidates != 1:
+            raise RuntimeError("native execution candidate was not observed")
         print(json.dumps({
             "namespace": "SIMULATION", "tie_first": args.tie_first,
-            "source_candidate_id": passive.candidate_id,
-            "processed_events": passive.processed,
-            "decisions": passive.decisions,
+            "source_candidate_id": replay.candidate_id,
+            "processed_events": replay.processed,
+            "decisions": replay.decisions,
             "result": result.to_payload(),
         }, default=str, sort_keys=True))
 

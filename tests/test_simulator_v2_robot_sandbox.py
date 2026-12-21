@@ -90,6 +90,42 @@ class NativeRobotSandboxTests(unittest.TestCase):
         with self.assertRaises(SimulationExecutionNotConnected):
             robot.advance_historical_event_clock(60002)
 
+    def test_historical_entry_receipt_reaches_native_ledger_once(self):
+        from research.simulator_v2.virtual_account import VirtualFill
+        from research.simulator_v2.virtual_exchange import OrderEvent
+
+        applied = []
+        processed = []
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._closed = False
+        robot._source_candidate_id = "source"
+        robot.account_id = TradingAccountId("simulation:history")
+        robot.session = SimpleNamespace(
+            exchange=SimpleNamespace(execution_mode="HISTORICAL_L2"),
+            account=SimpleNamespace(
+                simulation_run_id="history", symbol="BTCUSDT",
+            ),
+        )
+        robot.virtual_clock_ms = lambda: 60_001
+        robot.order_ownership = lambda: {"entry_0123456789abcdef": ("source", "ENTRY")}
+        robot._apply_fill = lambda fill, order_id: applied.append((fill, order_id))
+        robot._monitor = SimpleNamespace(
+            process_authoritative_fill=lambda symbol: processed.append(symbol),
+        )
+        robot._drive_robot = lambda: processed.append("DRIVEN")
+        fill = VirtualFill(
+            "history", "BTCUSDT", "entry_0123456789abcdef_fill", 60_001,
+            "BUY", D("2"), D("100"), D("0.04"),
+        )
+        event = OrderEvent(
+            "entry_0123456789abcdef", "FILLED", 60_001, order_type="LIMIT",
+        )
+
+        robot.after_historical_events((fill,), (event,))
+
+        self.assertEqual(applied, [(fill, "entry_0123456789abcdef")])
+        self.assertEqual(processed, ["BTCUSDT", "DRIVEN"])
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []

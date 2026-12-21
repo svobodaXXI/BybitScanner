@@ -1077,6 +1077,38 @@ class ConnectedSimulationRobot:
             self._store, obligation, trade, now_ms=minute.end_ms,
         )
 
+    def after_historical_events(self, fills: tuple, events: tuple) -> None:
+        """Return causal historical ENTRY receipts to the native ledger once.
+
+        Protected historical exits remain fail-closed until their original
+        trigger/settlement evidence is mapped to the production finalizer.
+        """
+        self._require_open()
+        if (self.session.exchange.execution_mode != "HISTORICAL_L2"
+                or not isinstance(fills, tuple) or not isinstance(events, tuple)
+                or len(fills) != len(events)):
+            raise SimulationExecutionNotConnected(
+                "historical SIMULATION receipt batch is invalid"
+            )
+        if not fills:
+            return
+        owners = self.order_ownership()
+        for fill, event in zip(fills, events):
+            owner = owners.get(event.order_id)
+            if (owner is None or owner[0] != self._source_candidate_id
+                    or owner[1] != "ENTRY" or event.kind != "FILLED"
+                    or fill.fill_id != event.order_id + "_fill"
+                    or fill.virtual_time_ms != self.virtual_clock_ms()
+                    or fill.simulation_run_id != self.session.account.simulation_run_id
+                    or fill.symbol != self.session.account.symbol):
+                raise SimulationExecutionNotConnected(
+                    "historical protected exit ledger port is not connected"
+                )
+        for fill, event in zip(fills, events):
+            self._apply_fill(fill, event.order_id)
+        self._monitor.process_authoritative_fill(self.session.account.symbol)
+        self._drive_robot()
+
     def after_committed_minute(self) -> None:
         """Return this minute's exchange receipts to the native Robot once."""
         self._require_open()
