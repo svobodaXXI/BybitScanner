@@ -26,6 +26,14 @@ from research.simulator_v2.trade_range import (
 from research.simulator_v2.wedge_backtest import _valid_window
 
 
+def _count_take_exits(events, roles) -> int:
+    return sum(
+        (event.kind == "FILLED" and roles.get(event.order_id) == "EXIT")
+        or (event.kind == "TAKE_FILLED" and roles.get(event.order_id) == "ENTRY")
+        for event in events
+    )
+
+
 @dataclass(frozen=True)
 class HistoricalBoxAdmission:
     """Pinned production times for one known Box formation in replay."""
@@ -306,11 +314,7 @@ def run_verified_box_chunks(
                 for event in events
             ),
             stop_exits=sum(event.kind == "STOP_FILLED" for event in events),
-            take_exits=sum(
-                (event.kind == "FILLED" and roles.get(event.order_id) == "EXIT")
-                or (event.kind == "TAKE_FILLED" and roles.get(event.order_id) == "ENTRY")
-                for event in events
-            ),
+            take_exits=_count_take_exits(events, roles),
             replay_document=replay,
             campaign_reports=campaign_reports,
         )
