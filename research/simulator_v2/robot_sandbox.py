@@ -1116,8 +1116,12 @@ class ConnectedSimulationRobot:
             None
         )
         if refusal is not None:
+            detail = (
+                f" projection={protection.take_profit} evidence={evidence.take_price}"
+                if refusal == "PROTECTION_PRICE" else ""
+            )
             raise SimulationExecutionNotConnected(
-                f"historical TAKE unproven: {refusal}"
+                f"historical TAKE unproven: {refusal}{detail}"
             )
         obligation, _ = self._store.latch_paper_protection_obligation(
             trade_id=trade.trade_id, protection_version=protection.version,
