@@ -22,7 +22,9 @@ geometry.evaluation
 from .apex import calculate_apex
 from .compression import calculate_compression
 from .touches import analyze_touches
-from .validation import validate_geometry
+from .validation import (
+    validate_apex, validate_compression, validate_geometry, validate_slopes,
+)
 from .model import GeometryModel
 from .pair_metrics import calculate_pair_metrics
 from .envelope_metrics import (
@@ -110,6 +112,7 @@ def evaluate_candidate_pair(
     touch_cache=None,
     triangle_raw_pivots=None,
     ascending_sequence=None,
+    admission_validation_only=False,
 ):
     """
     Оценивает пару линий
@@ -236,6 +239,17 @@ def evaluate_candidate_pair(
         end_index
     )
 
+    # These three validation checks do not depend on touches, pair metrics or
+    # envelope evidence. Every failed production model is rejected by Engine;
+    # its sole invalid-model recovery permits only apex_quality, never one of
+    # these failures. Diagnostic callers keep the complete legacy model.
+    if admission_validation_only and not all(check.get("valid", False) for check in (
+        validate_slopes(upper_line, lower_line),
+        validate_apex(upper_line, lower_line, apex, start_index, end_index),
+        validate_compression(compression),
+    )):
+        return None
+
     #
     # Touches
     #
@@ -263,6 +277,16 @@ def evaluate_candidate_pair(
         start_index,
         end_index
     )
+
+    # Production admission rejects every invalid model except the exact
+    # apex-quality-only case, which the Engine must retain for its bounded
+    # distant-apex recovery comparison. Stop admission calls here before
+    # the expensive pair/envelope evidence. The default remains diagnostic:
+    # direct research/test callers can still inspect a complete invalid model.
+    if admission_validation_only:
+        failed_checks = validation.get("failed_checks", [])
+        if failed_checks and failed_checks != ["apex_quality"]:
+            return None
 
     #
     # Pair Metrics
