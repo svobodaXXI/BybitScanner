@@ -12,7 +12,7 @@ from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.box_backtest import (
-    HistoricalBoxAdmission, _campaign_reports, run_verified_box_chunks,
+    HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
 )
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
@@ -28,6 +28,7 @@ from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, SimulationExecutionNotConnected,
 )
 from research.simulator_v2.session import VirtualReplaySession
+from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
 from terminal.domain.models import OrderSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_box_plan_persistence import snapshot
@@ -64,6 +65,58 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_take_report_counts_legacy_and_historical_receipts_once(self):
+        roles = {"entry": "ENTRY", "exit": "EXIT"}
+        events = tuple(SimpleNamespace(kind=kind, order_id=order_id) for kind, order_id in (
+            ("FILLED", "entry"), ("TAKE_FILLED", "entry"),
+            ("FILLED", "exit"), ("STOP_FILLED", "entry"),
+            ("TAKE_FILLED", "foreign"),
+        ))
+        self.assertEqual(_count_take_exits(events, roles), 2)
+
+    def test_trade_wakeup_reopens_only_proven_causal_cut(self):
+        now = [10_000]
+        published, observed, passes = [], [], []
+        driver = object.__new__(SimulationFlowDriver)
+        driver.ingress = SimpleNamespace(
+            clock_ms=lambda: now[0], publish=published.append,
+        )
+        driver.rest = SimpleNamespace(observe=observed.append, requests=[])
+        driver.notifications = []
+        driver.owner_outcomes = []
+        driver.observer = SimpleNamespace(
+            _last_recent_request_ms=None,
+            _native_stage_counts={},
+            once=lambda *, include_recent: (
+                passes.append((now[0], include_recent)) or 0
+            ),
+        )
+        driver._next_pass = None
+        driver._last_pass_ms = None
+        driver._trade_wakeup = False
+
+        self.assertIsNotNone(driver.decide())
+        now[0] = 10_500
+        driver.ingest(SimpleNamespace(channel="L2"))
+        self.assertIsNone(driver.decide())
+
+        now[0] = 11_000
+        driver.ingest(SimpleNamespace(channel="TRADE"))
+        self.assertIsNotNone(driver.decide())
+
+        now[0] = 12_000
+        driver.observer._last_recent_request_ms = 11_999
+        driver.ingest(SimpleNamespace(channel="TRADE"))
+        self.assertIsNone(driver.decide())
+
+        now[0] = 19_000
+        self.assertIsNotNone(driver.decide())
+        self.assertEqual(passes, [(10_000, True), (11_000, True), (19_000, True)])
+        self.assertEqual(
+            [event.channel for event in published], ["L2", "TRADE", "TRADE"],
+        )
+        self.assertEqual(observed, published)
+
     def test_campaign_accounting_uses_native_account_deltas(self):
         account = VirtualAccount(
             simulation_run_id="box_accounting", symbol="BTCUSDT",

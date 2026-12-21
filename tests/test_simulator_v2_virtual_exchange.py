@@ -315,6 +315,14 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.snapshot(
             as_of_ms=stamp + 3, mark_price=D("106")).position_quantity, D("0"))
         self.assertIsNone(exchange._active_protection)
+        evidence = exchange.last_historical_take_settlement
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence.receipt, exit_fill)
+        self.assertEqual(evidence.entry_order_id, order.order_id)
+        self.assertEqual(evidence.trigger_at_ms, stamp + 3)
+        self.assertEqual(evidence.trigger_price, D("106"))
+        self.assertEqual(evidence.take_price, D("105"))
+        self.assertEqual(evidence.book, exchange._l2_book)
         self.assertEqual([e.kind for e in exchange.events],
                          ["SUBMITTED", "FILLED", "TAKE_FILLED"])
 
