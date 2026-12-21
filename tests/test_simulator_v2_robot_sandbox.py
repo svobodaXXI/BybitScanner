@@ -209,6 +209,19 @@ class NativeRobotSandboxTests(unittest.TestCase):
         robot._monitor.process_authoritative_fill.assert_not_called()
         robot._drive_robot.assert_called_once_with()
 
+        # Immutable source evidence is checked before any exit-ledger mutation.
+        store.reset_mock()
+        robot._apply_fill.reset_mock()
+        robot.session.exchange.last_historical_take_settlement = (
+            __import__("dataclasses").replace(evidence, take_price=D("109"))
+        )
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "TAKE trigger",
+        ):
+            robot.after_historical_events((fill,), (event,))
+        store.latch_paper_protection_obligation.assert_not_called()
+        robot._apply_fill.assert_not_called()
+
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []
