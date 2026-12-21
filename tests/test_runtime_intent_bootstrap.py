@@ -198,6 +198,99 @@ class RuntimeIntentBootstrapTests(unittest.TestCase):
         self.assertEqual([name for name, _ in self.world.spawns], ["Telegram monitoring"])
         self.assertEqual(len(self.world.posts), 1)
 
+    def test_desktop_existing_backend_and_telegram_wait_then_post_once(self):
+        self.world.backend = [None, None, self.world.backend_health()]
+        self.world.telegram = [None, None, self.world.telegram_health()]
+        bootstrap = RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, python="python.exe", sleep=self.world.sleep,
+            monotonic=lambda: self.world.now, out=self.world.lines.append,
+            listener_probe=lambda host, port: (1000 if port == 8765 else 1001,),
+        )
+        self.assertTrue(bootstrap.execute("ALL").ok)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [(INTENT_URL, {"intent": "ALL"})])
+        self.assertEqual(sum("Waiting for" in line for line in self.world.lines), 2)
+        self.assertLess(self.world.now, runtime_intent.READY_TIMEOUT_S)
+
+    def test_desktop_cold_dependencies_wait_without_duplicate_spawn(self):
+        self.world.backend = None
+        self.world.telegram = None
+        self.world.after_spawn["PAPER backend"] = [None, self.world.backend_health()]
+        self.world.after_spawn["Telegram monitoring"] = [None, self.world.telegram_health()]
+
+        def listener_probe(host, port):
+            name = "PAPER backend" if port == 8765 else "Telegram monitoring"
+            return (1000 if port == 8765 else 1001,) if any(
+                spawned_name == name for spawned_name, _ in self.world.spawns
+            ) else ()
+
+        bootstrap = RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, python="python.exe", sleep=self.world.sleep,
+            monotonic=lambda: self.world.now, out=self.world.lines.append,
+            listener_probe=listener_probe,
+        )
+        self.assertTrue(bootstrap.execute("ALL").ok)
+        self.assertEqual([name for name, _ in self.world.spawns],
+                         ["PAPER backend", "Telegram monitoring"])
+        self.assertEqual(self.world.posts, [(INTENT_URL, {"intent": "ALL"})])
+
+    def test_desktop_live_backend_that_never_proves_health_times_out_without_spawn(self):
+        self.world.backend = None
+        bootstrap = RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, sleep=self.world.sleep,
+            monotonic=lambda: self.world.now, out=self.world.lines.append,
+            listener_probe=lambda host, port: (1000,),
+        )
+        result = bootstrap.execute("ALL")
+        self.assertFalse(result.ok)
+        self.assertIn("PAPER backend listener is alive", result.message)
+        self.assertGreaterEqual(self.world.now, runtime_intent.READY_TIMEOUT_S)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [])
+
+    def test_desktop_listener_wait_still_rejects_wrong_identity(self):
+        self.world.backend = [None, self.world.backend_health(database_identity="0" * 64)]
+        bootstrap = RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, sleep=self.world.sleep,
+            monotonic=lambda: self.world.now, listener_probe=lambda host, port: (1000,),
+        )
+        result = bootstrap.execute("ALL")
+        self.assertFalse(result.ok)
+        self.assertIn("expected PAPER DB", result.message)
+        self.assertLess(self.world.now, runtime_intent.READY_TIMEOUT_S)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [])
+
+    def test_desktop_listener_disappearing_does_not_trigger_spawn(self):
+        self.world.backend = None
+        bootstrap = RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, sleep=self.world.sleep,
+            monotonic=lambda: self.world.now,
+            listener_probe=lambda host, port: (1000,) if self.world.now == 0 else (),
+        )
+        self.assertFalse(bootstrap.execute("ALL").ok)
+        self.assertGreaterEqual(self.world.now, runtime_intent.READY_TIMEOUT_S)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [])
+
+    def test_systemd_execute_retains_immediate_listener_refusal(self):
+        self.world.backend = None
+        bootstrap = RuntimeIntentBootstrap(
+            root=ROOT, env={}, get=self.world.get, post=self.world.post,
+            spawn=self.world.spawn, sleep=self.world.sleep,
+            monotonic=lambda: self.world.now, systemd_managed=True,
+            listener_probe=lambda host, port: (1000,),
+        )
+        self.assertFalse(bootstrap.execute("ALL").ok)
+        self.assertEqual(self.world.now, 0)
+        self.assertEqual(self.world.spawns, [])
+        self.assertEqual(self.world.posts, [])
+
     def test_unreachable_telegram_with_live_listener_never_spawns(self):
         self.world.telegram = None
         spawned = self.world.spawns
@@ -210,6 +303,7 @@ class RuntimeIntentBootstrapTests(unittest.TestCase):
         result = bootstrap.execute("ALL")
         self.assertFalse(result.ok)
         self.assertIn("Telegram listener is alive", result.message)
+        self.assertGreaterEqual(self.world.now, runtime_intent.READY_TIMEOUT_S)
         self.assertEqual(spawned, [])
         self.assertEqual(self.world.posts, [])
 
