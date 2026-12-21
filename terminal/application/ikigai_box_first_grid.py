@@ -430,7 +430,7 @@ def _commit_box_impulse_entry_for_account(
     store, *, account, candidate_id: str, expected_revision: int, expected_ready_version: int,
     get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
     max_book_age_ms: int, rejection: list[str] | None = None,
-    risk_reader=_box_impulse_account_limit_and_portfolio,
+    risk_reader=None,
 ) -> RobotCandidateRecord | None:
     """Atomic owner-side standalone Box entry, including already admitted STOP retries.
 
@@ -446,6 +446,12 @@ def _commit_box_impulse_entry_for_account(
     if store.in_robot_admission_transaction():
         raise ValueError("Box impulse entry owns its admission transaction")
     simulation = account != PAPER_ACCOUNT_ID
+    if risk_reader is None:
+        if simulation:
+            raise ValueError("isolated SIMULATION risk reader required")
+        # Resolve at call time so the canonical PAPER collector remains the
+        # patchable/runtime-owned boundary instead of an import-time snapshot.
+        risk_reader = _box_impulse_account_limit_and_portfolio
     if simulation and (
             not account.value.startswith("simulation:")
             or not account.value.removeprefix("simulation:")
