@@ -12,7 +12,7 @@ from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.box_backtest import (
-    HistoricalBoxAdmission, _campaign_reports, run_verified_box_chunks,
+    HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
 )
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
@@ -65,6 +65,15 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_take_report_counts_legacy_and_historical_receipts_once(self):
+        roles = {"entry": "ENTRY", "exit": "EXIT"}
+        events = tuple(SimpleNamespace(kind=kind, order_id=order_id) for kind, order_id in (
+            ("FILLED", "entry"), ("TAKE_FILLED", "entry"),
+            ("FILLED", "exit"), ("STOP_FILLED", "entry"),
+            ("TAKE_FILLED", "foreign"),
+        ))
+        self.assertEqual(_count_take_exits(events, roles), 2)
+
     def test_trade_wakeup_reopens_only_proven_causal_cut(self):
         now = [10_000]
         published, observed, passes = [], [], []
