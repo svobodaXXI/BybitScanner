@@ -1091,29 +1091,33 @@ class ConnectedSimulationRobot:
             else "BUY" if position is not None and position.side is PositionSide.SHORT
             else None
         )
-        if (
-            evidence is None or evidence.receipt != fill
-            or evidence.entry_order_id != event.order_id
-            or event.kind != "TAKE_FILLED"
-            or fill.fill_id != event.order_id + "_take_fill"
-            or event.virtual_time_ms != fill.virtual_time_ms
-            or fill.virtual_time_ms != evidence.trigger_at_ms
-            or fill.virtual_time_ms > self.virtual_clock_ms()
-            or fill.simulation_run_id != self.session.account.simulation_run_id
-            or fill.symbol != symbol.value
-            or evidence.book.symbol != symbol.value
-            or evidence.book.available_at_ms > evidence.trigger_at_ms
-            or evidence.take_price != fill.price
-            or expected_side is None or fill.side != expected_side
-            or position is None or fill.quantity != position.quantity.value
-            or trade is None or protection is None
-            or protection.status != "confirmed_active"
-            or protection.pending_command_id is not None
-            or protection.take_profit != evidence.take_price
-            or self._source_candidate_id is None
-        ):
+        refusal = (
+            "EVIDENCE_MISSING" if evidence is None else
+            "EVIDENCE_RECEIPT" if evidence.receipt != fill else
+            "ENTRY_ORDER_ID" if evidence.entry_order_id != event.order_id else
+            "EVENT_KIND" if event.kind != "TAKE_FILLED" else
+            "FILL_ID" if fill.fill_id != event.order_id + "_take_fill" else
+            "EVENT_CLOCK" if event.virtual_time_ms != fill.virtual_time_ms else
+            "TRIGGER_CLOCK" if fill.virtual_time_ms != evidence.trigger_at_ms else
+            "FUTURE_FILL" if fill.virtual_time_ms > self.virtual_clock_ms() else
+            "RUN_ID" if fill.simulation_run_id != self.session.account.simulation_run_id else
+            "FILL_SYMBOL" if fill.symbol != symbol.value else
+            "BOOK_SYMBOL" if evidence.book.symbol != symbol.value else
+            "BOOK_CAUSALITY" if evidence.book.available_at_ms > evidence.trigger_at_ms else
+            "TAKE_PRICE" if evidence.take_price != fill.price else
+            "POSITION_SIDE" if expected_side is None or fill.side != expected_side else
+            "POSITION_QUANTITY" if position is None or fill.quantity != position.quantity.value else
+            "OPEN_TRADE" if trade is None else
+            "PROTECTION_MISSING" if protection is None else
+            "PROTECTION_STATUS" if protection.status != "confirmed_active" else
+            "PROTECTION_PENDING" if protection.pending_command_id is not None else
+            "PROTECTION_PRICE" if protection.take_profit != evidence.take_price else
+            "SOURCE_CANDIDATE" if self._source_candidate_id is None else
+            None
+        )
+        if refusal is not None:
             raise SimulationExecutionNotConnected(
-                "historical TAKE trigger, ownership or protection is unproven"
+                f"historical TAKE unproven: {refusal}"
             )
         obligation, _ = self._store.latch_paper_protection_obligation(
             trade_id=trade.trade_id, protection_version=protection.version,
