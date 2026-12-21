@@ -1077,12 +1077,86 @@ class ConnectedSimulationRobot:
             self._store, obligation, trade, now_ms=minute.end_ms,
         )
 
-    def after_historical_events(self, fills: tuple, events: tuple) -> None:
-        """Return causal historical ENTRY receipts to the native ledger once.
+    def _apply_historical_take_fill(self, fill: VirtualFill, event) -> None:
+        """Map original L2 TAKE evidence onto the production exit ledger."""
 
-        Protected historical exits remain fail-closed until their original
-        trigger/settlement evidence is mapped to the production finalizer.
-        """
+        evidence = self.session.exchange.last_historical_take_settlement
+        symbol = Symbol(self.session.account.symbol)
+        key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
+        trade = self._store.get_open_robot_trade_for_symbol(self.account_id, symbol)
+        protection = self._store.get_protection_projection(key)
+        position = self._store.get_position_projection(key)
+        expected_side = (
+            "SELL" if position is not None and position.side is PositionSide.LONG
+            else "BUY" if position is not None and position.side is PositionSide.SHORT
+            else None
+        )
+        if (
+            evidence is None or evidence.receipt != fill
+            or evidence.entry_order_id != event.order_id
+            or event.kind != "TAKE_FILLED"
+            or fill.fill_id != event.order_id + "_take_fill"
+            or fill.virtual_time_ms != evidence.trigger_at_ms
+            or fill.virtual_time_ms != self.virtual_clock_ms()
+            or fill.simulation_run_id != self.session.account.simulation_run_id
+            or fill.symbol != symbol.value
+            or evidence.book.symbol != symbol.value
+            or evidence.book.available_at_ms > evidence.trigger_at_ms
+            or evidence.take_price != fill.price
+            or expected_side is None or fill.side != expected_side
+            or position is None or fill.quantity != position.quantity.value
+            or trade is None or protection is None
+            or protection.status != "confirmed_active"
+            or protection.pending_command_id is not None
+            or protection.take_profit != evidence.take_price
+            or self._source_candidate_id is None
+        ):
+            raise SimulationExecutionNotConnected(
+                "historical TAKE trigger, ownership or protection is unproven"
+            )
+        obligation, _ = self._store.latch_paper_protection_obligation(
+            trade_id=trade.trade_id, protection_version=protection.version,
+            winning_leg="TAKE", trigger_price=evidence.take_price,
+            observed_exit_price=fill.price, observed_quantity=fill.quantity,
+            market_event_id=(
+                f"simulation:{self.session.account.simulation_run_id}:take:"
+                f"{evidence.entry_order_id}:{evidence.trigger_at_ms}"
+            ),
+            source_received_at_ms=evidence.book.available_at_ms,
+            source_generation=0, source_sequence=evidence.book.sequence,
+            source_update_id=evidence.book.update_id,
+            source_event_at_ms=evidence.trigger_at_ms,
+            source_matching_engine_cts_ms=evidence.book.engine_at_ms,
+            observed_bid_price=evidence.book.best_bid[0],
+            observed_ask_price=evidence.book.best_ask[0],
+            latched_at_ms=fill.virtual_time_ms,
+        )
+        self._store.reserve_box_order_identity(
+            self._source_candidate_id, order_id=obligation.order_id,
+            role="EXIT", slot=0,
+        )
+        obligation = self._store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="TRIGGERED",
+            next_status="DISPATCHING", expected_version=obligation.version,
+            updated_at_ms=fill.virtual_time_ms,
+        )
+        self._apply_fill(
+            fill, obligation.order_id.value, execution_id=obligation.exec_id,
+        )
+        execution = self._store.get_execution(ExecutionDedupKey(
+            self.account_id, Category.LINEAR, obligation.exec_id,
+        ))
+        if execution is None:
+            raise SimulationExecutionNotConnected(
+                "historical TAKE execution was not durable"
+            )
+        finalize_box_protection_obligation(
+            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
+        )
+
+    def after_historical_events(self, fills: tuple, events: tuple) -> None:
+        """Return causal historical ENTRY/TAKE receipts to the native ledger."""
+
         self._require_open()
         if (self.session.exchange.execution_mode != "HISTORICAL_L2"
                 or not isinstance(fills, tuple) or not isinstance(events, tuple)
@@ -1095,18 +1169,27 @@ class ConnectedSimulationRobot:
         owners = self.order_ownership()
         for fill, event in zip(fills, events):
             owner = owners.get(event.order_id)
+            expected_suffix = (
+                "_fill" if event.kind == "FILLED"
+                else "_take_fill" if event.kind == "TAKE_FILLED"
+                else None
+            )
             if (owner is None or owner[0] != self._source_candidate_id
-                    or owner[1] != "ENTRY" or event.kind != "FILLED"
-                    or fill.fill_id != event.order_id + "_fill"
+                    or owner[1] != "ENTRY" or expected_suffix is None
+                    or fill.fill_id != event.order_id + expected_suffix
                     or fill.virtual_time_ms != self.virtual_clock_ms()
                     or fill.simulation_run_id != self.session.account.simulation_run_id
                     or fill.symbol != self.session.account.symbol):
                 raise SimulationExecutionNotConnected(
-                    "historical protected exit ledger port is not connected"
+                    "historical receipt ownership or identity is invalid"
                 )
         for fill, event in zip(fills, events):
-            self._apply_fill(fill, event.order_id)
-        self._monitor.process_authoritative_fill(self.session.account.symbol)
+            if event.kind == "TAKE_FILLED":
+                self._apply_historical_take_fill(fill, event)
+            else:
+                self._apply_fill(fill, event.order_id)
+        if any(event.kind == "FILLED" for event in events):
+            self._monitor.process_authoritative_fill(self.session.account.symbol)
         self._drive_robot()
 
     def after_committed_minute(self) -> None:
