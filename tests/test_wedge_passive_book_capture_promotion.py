@@ -771,12 +771,21 @@ class BoxPassiveReplayTests(unittest.TestCase):
                 self.assertEqual(result.status, "CAUSAL_REPLAY_UNPROVEN")
                 self.assertIsNone(result.observation)
 
-    def test_late_snapshot_is_not_backdated(self):
+    def test_late_snapshot_receipt_is_not_backdated(self):
         from terminal.market_data.passive_box_replay import replay_passive_box
         payload = self.sample()
         payload["book_frames"][0][0] = 1005
         result = replay_passive_box(payload)
-        self.assertEqual(result.status, "BASELINE_NOT_AVAILABLE")
+        # CR-DECISION-TIME-CAUSAL-WINDOW-001: a pre-window snapshot may be
+        # received by the decision; its actual receipt clock is preserved,
+        # never backdated to the window start.
+        self.assertEqual(result.status, "OBSERVED_UNATTESTED")
+        self.assertIsNotNone(result.observation)
+        # A receipt after the decision remains future data and fails closed.
+        payload = self.sample()
+        payload["book_frames"][0][0] = 23001
+        result = replay_passive_box(payload)
+        self.assertEqual(result.status, "INVALID_RECEIPT")
         self.assertIsNone(result.observation)
 
     def test_gap_and_missing_terminal_frame_are_not_repaired(self):

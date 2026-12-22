@@ -26,9 +26,14 @@ class ReconstructedBook:
     asks: tuple[tuple[Decimal, Decimal], ...]
 
 
-def causal_book_baseline(book: ReconstructedBook, start_ms: int) -> bool:
-    """A pre-window book must be available by the window start."""
-    return book.event_ms < start_ms and book.available_at_ms <= start_ms
+def decision_time_baseline(book: ReconstructedBook, start_ms: int, decision_ms: int) -> bool:
+    """A pre-window state received by the decision, not by the window start.
+
+    The exchange event still predates the window, so the state's information
+    content cannot include post-start market data; only the host receipt
+    bound moves to the decision. Matching keeps strict event-time order.
+    """
+    return book.event_ms < start_ms and book.available_at_ms <= decision_ms
 
 
 def latest_pre_window_index(states, start_ms: int) -> int | None:
@@ -37,9 +42,11 @@ def latest_pre_window_index(states, start_ms: int) -> int | None:
                  if states[i].event_ms < start_ms), None)
 
 
-def append_causal_window_state(states, book: ReconstructedBook, start_ms: int):
-    """Retain the latest available baseline and subsequent states."""
-    if causal_book_baseline(book, start_ms):
+def append_causal_window_state(states, book: ReconstructedBook, start_ms: int, decision_ms: int):
+    """Retain the latest pre-window state received by the decision."""
+    if book.available_at_ms > decision_ms:
+        raise ValueError("future book state")
+    if decision_time_baseline(book, start_ms, decision_ms):
         states.clear()
     states.append(book)
 
@@ -120,20 +127,24 @@ def observe_sustained_absorption(
 ) -> AbsorptionObservation | None:
     """Describe fixed-band persistence under observed contra-side trades.
 
-    Books contain the last complete pre-start state and subsequent complete
-    states through the interval (not orphan deltas). Both streams are supplied
-    in event-time order with explicit availability. Historical archives can
-    use a declared simulated availability policy, never a real receipt claim.
-    Equal-millisecond cross-stream ordering is ambiguous: those prints count
-    in total pressure, but get no matching credit. Credit follows a strictly
-    ordered same-level print -> displayed decrease -> displayed increase.
-    No credit is reused across levels or subwindows. Counts measure compatible
-    aggregate revisions, NOT passive executions or guaranteed replenishment.
-    Native L200 may explicitly allow quiet consecutive deltas. Boundary quote
-    freshness and per-print matching age remain unchanged; stale intervals
-    cannot carry depletion/recovery credit forward.
-    No default trading thresholds: all fractions, breaks, missing pressure and
-    repeated windows stay descriptive.
+    Books contain complete states of one archive/connection generation in
+    consecutive update-ID order (not orphan deltas). The baseline is the
+    last pre-window state by exchange event and may be received any time
+    up to the decision (decision_time_baseline), like its consumers.
+    Both streams are supplied in event-time order with explicit
+    availability bounded by the decision. Historical archives can
+    use a declared simulated availability policy, never a real receipt
+    claim. Equal-millisecond cross-stream ordering is ambiguous: those
+    prints count in total pressure, but get no matching credit. Credit
+    follows a strictly ordered same-level print -> displayed decrease ->
+    displayed increase. No credit is reused across levels or subwindows.
+    Counts measure compatible aggregate revisions, NOT passive executions
+    or guaranteed replenishment. Native L200 may explicitly allow quiet
+    consecutive deltas. Boundary quote freshness and per-print matching
+    age remain unchanged; stale intervals cannot carry depletion/recovery
+    credit forward.
+    No default trading thresholds: all fractions, breaks, missing pressure
+    and repeated windows stay descriptive.
     """
     if (direction not in ("LONG", "SHORT") or not isinstance(symbol, str)
             or not symbol.endswith("USDT") or not symbol.isalnum()
@@ -172,11 +183,16 @@ def observe_sustained_absorption(
                 return None
             states.append(bids if direction == "LONG" else asks)
             previous = b
-        if (not causal_book_baseline(books[0], start_ms)
-                or start_ms > books[1].event_ms
-                or start_ms-books[0].event_ms > max_quote_age_ms
-                or end_ms-books[-1].event_ms > max_quote_age_ms):
+        baseline = latest_pre_window_index(books, start_ms)
+        if baseline is None:
             return None
+        window_books = books[baseline:]
+        if (len(window_books) < 2
+                or not decision_time_baseline(window_books[0], start_ms, decision_ms)
+                or start_ms-window_books[0].event_ms > max_quote_age_ms
+                or end_ms-window_books[-1].event_ms > max_quote_age_ms):
+            return None
+        states = states[baseline:]
         seen = set()
         last = -1
         for item in prints:
@@ -206,25 +222,25 @@ def observe_sustained_absorption(
         totals = [[ZERO, ZERO, ZERO] for _ in range(n)]
         # Sort only within a bounded caller-supplied interval. Equal-time
         # prints on book update times receive no credit (order unproven).
-        book_times = {b.event_ms for b in books}
-        events = [(b.event_ms, 0, j) for j,b in enumerate(books) if j]
+        book_times = {b.event_ms for b in window_books}
+        events = [(b.event_ms, 0, j) for j,b in enumerate(window_books) if j]
         events.extend((p.print.event_ms, 1, j) for j,p in enumerate(prints))
         # Receipt order breaks ties ONLY within one exchange millisecond.
         # It does not prove matching-engine order: tied prints still get no
         # matching credit below. Distinct event-time inversions remain invalid.
         events.sort(key=lambda row: (
             row[0],
-            books[row[2]].available_at_ms if row[1] == 0
+            window_books[row[2]].available_at_ms if row[1] == 0
             else prints[row[2]].available_at_ms,
             row[1], row[2],
         ))
         prior = 0
-        last_available = books[0].available_at_ms
+        last_available = window_books[0].available_at_ms
         current_slice = -1
         pending = {}
         depleted = {}
         for time, kind, j in events:
-            available = books[j].available_at_ms if kind == 0 else prints[j].available_at_ms
+            available = window_books[j].available_at_ms if kind == 0 else prints[j].available_at_ms
             if available < last_available:
                 return None  # source event and availability order disagree
             last_available = available
@@ -240,8 +256,8 @@ def observe_sustained_absorption(
                 totals[k][0] += p.notional_usdt
                 state = states[prior]
                 best = max(state) if direction == "LONG" else min(state)
-                if (time not in book_times and time-books[prior].event_ms <= max_quote_age_ms
-                        and books[prior].available_at_ms <= prints[j].available_at_ms
+                if (time not in book_times and time-window_books[prior].event_ms <= max_quote_age_ms
+                        and window_books[prior].available_at_ms <= prints[j].available_at_ms
                         and p.price == best and p.price in levels):
                     totals[k][1] += p.notional_usdt
                     # Store unmatched print quantity once by price. Book
@@ -249,7 +265,7 @@ def observe_sustained_absorption(
                     pending[p.price] = pending.get(p.price, ZERO) + p.size_base
                 continue
             if (allow_sparse_updates
-                    and books[j].event_ms - books[prior].event_ms > max_quote_age_ms):
+                    and window_books[j].event_ms - window_books[prior].event_ms > max_quote_age_ms):
                 pending.clear()
                 depleted.clear()
             old, new = states[prior], states[j]

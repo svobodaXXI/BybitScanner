@@ -107,6 +107,56 @@ class SustainedAbsorptionTests(unittest.TestCase):
 
 
 
+    def test_decision_time_baseline_matches_start_time_measurements(self):
+        books, prints = fixture()
+        late = replace(books[0], available_at_ms=1001)
+        result = observe((late,) + books[1:], prints)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.minimum_depth_fraction, D("0.6"))
+        self.assertEqual([w.recovery_fraction for w in result.windows], [D(1), D(1)])
+        self.assertFalse(result.adverse_quote_break)
+
+    def test_baseline_received_after_decision_is_future_data(self):
+        books, prints = fixture()
+        late = replace(books[0], available_at_ms=1021)
+        self.assertIsNone(observe((late,) + books[1:], prints))
+
+    def test_late_baseline_keeps_gap_future_and_crossed_rejections(self):
+        books, prints = fixture()
+        late = replace(books[0], available_at_ms=1001)
+        sequence = (late,) + books[1:]
+        self.assertIsNone(observe(sequence[:2] + sequence[3:], prints))
+        self.assertIsNone(observe(sequence, prints, decision_ms=1019))
+        crossed = replace(sequence[2], bids=((D("103"), D("10")),))
+        self.assertIsNone(observe(sequence[:2] + (crossed,) + sequence[3:], prints))
+
+    def test_late_intermediate_pre_window_state_is_the_true_baseline(self):
+        # The last pre-window exchange event defines the band even when its
+        # receipt completes only by the decision; the earlier, deeper state
+        # contributes neither depth nor recovery credit (no false attribution
+        # of the pre-window depletion to the window).
+        def book(uid, t, available, size):
+            return ReconstructedBook("BTCUSDT", 1, uid, t, available,
+                                     ((D("100"), D(size)),), ((D("102"), D("10")),))
+        books = (
+            book(0, 995, 996, "10"),
+            book(1, 998, 1010, "6"),
+            book(2, 1003, 1011, "6"),
+            book(3, 1009, 1012, "10"),
+            book(4, 1015, 1016, "10"),
+        )
+        prints = (AvailablePrint(TakerPrint(
+            "BTCUSDT", "0", 1005, "Sell", D("100"), D("4")), 1, 1011),)
+        result = observe(books, prints)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.minimum_depth_fraction, D(1))
+        self.assertEqual(result.windows[0].compatible_print_notional, D(400))
+        self.assertEqual(result.windows[0].compatible_recovery_notional, D(0))
+        self.assertEqual(result.windows[0].recovery_fraction, D(0))
+        self.assertFalse(result.repeated_recovery_observed)
+        self.assertFalse(result.adverse_quote_break)
+
+
 class L200WindowTests(unittest.TestCase):
     def fixture(self):
         symbol = "BTCUSDT"
@@ -466,7 +516,9 @@ class L200WindowTests(unittest.TestCase):
                 "window_stale", "detail_window_stale_tape")
 
         record, snapshot, cursor, _, window, now = self.late_baseline_fixture(preceding=False)
-        refused(snapshot, now, "window_book_baseline_missing", "detail_window_baseline_late")
+        # A pre-window state received after the start but by the decision now
+        # satisfies the nominal window (CR-DECISION-TIME-CAUSAL-WINDOW-001).
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now), window)
         while cursor.states and cursor.states[0].event_ms < window[0]:
             cursor.states.popleft()
         refused(snapshot, now, "window_book_baseline_missing",
@@ -495,41 +547,42 @@ class L200WindowTests(unittest.TestCase):
         self.assertTrue(cursor.advance(frames, decision=now))
         return record, snapshot, cursor, recent, window, now
 
-    def test_recent_window_recovers_late_baseline_with_one_earlier_native_cut(self):
+    def test_recent_window_accepts_decision_time_baseline_at_nominal_window(self):
         record, snapshot, cursor, recent, nominal, now = self.late_baseline_fixture()
         start, end = nominal
+        # The late pre-window receipt no longer forces an earlier cut.
         self.assertEqual(cursor.window(start=start, end=end, decision=now)[0],
-                         "BASELINE_NOT_AVAILABLE")
-        expected = (start - 1, end - 1)
+                         "OBSERVED_UNATTESTED")
         self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now),
-                         expected)
+                         nominal)
         joined = join_box_recent_prints(record, snapshot, cursor, recent,
-                                        window=expected, decision_ms=now)
+                                        window=nominal, decision_ms=now)
         self.assertIsNotNone(joined)
         self.assertEqual(joined.matched_prints, 3)
-        self.assertEqual((joined.start_ms, joined.end_ms), expected)
+        self.assertEqual((joined.start_ms, joined.end_ms), nominal)
         self.assertTrue(joined.absorption.observation.repeated_recovery_observed)
         self.assertTrue(joined.print_transition.buy_wave_accelerating)
         self.assertFalse(joined.trading_authorized)
         # No retry of a different window after independent evidence fails.
         self.assertIsNone(join_box_recent_prints(
-            record, snapshot, cursor, recent, window=nominal, decision_ms=now))
+            record, snapshot, cursor, recent, window=(start - 1, end - 1),
+            decision_ms=now))
 
-    def test_recent_window_cannot_recover_absent_baseline_or_expired_earlier_cut(self):
+    def test_recent_window_requires_pre_window_state_and_fresh_decision(self):
         record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture(preceding=False)
+        # A receipt by the decision is sufficient at the nominal window.
+        self.assertEqual(recent_box_window(record, snapshot, cursor, decision_ms=now),
+                         nominal)
+        # With no pre-window state the window stays unproven.
+        while cursor.states and cursor.states[0].event_ms < nominal[0]:
+            cursor.states.popleft()
         self.assertIsNone(recent_box_window(record, snapshot, cursor, decision_ms=now))
+        # A stale decision keeps refusing regardless of baseline receipt.
         record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
         self.assertIsNone(recent_box_window(
-            record, snapshot, cursor, decision_ms=nominal[1] + 5000))
-        # The earlier cut still requires strict print bracketing.
-        tape = snapshot["tape"]
-        pre, *rest = tape["prints"]
-        stamp = nominal[0] - 1
-        shifted = replace(pre, timestamp_ms=stamp, received_at_ms=stamp)
-        unbracketed = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
-        self.assertIsNone(recent_box_window(record, unbracketed, cursor, decision_ms=now))
+            record, snapshot, cursor, decision_ms=nominal[1] + 5001))
 
-    def test_fallback_diagnostics_preserve_window_and_failure_contract(self):
+    def test_window_diagnostics_keep_rejection_contract_without_fallback(self):
         for preceding in (False, True):
             with self.subTest(preceding=preceding):
                 record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture(
@@ -538,42 +591,19 @@ class L200WindowTests(unittest.TestCase):
                 result = recent_box_window(
                     record, snapshot, cursor, decision_ms=now,
                     on_failure=failures.append, on_detail=details.append)
-                if preceding:
-                    self.assertEqual(result, (nominal[0] - 1, nominal[1] - 1))
-                    self.assertEqual(failures, [])
-                    self.assertEqual(details, [])
-                else:
-                    self.assertIsNone(result)
-                    self.assertEqual(failures, ["window_book_baseline_missing"])
-                    self.assertEqual(details, ["detail_window_fallback_no_cut"])
-
-    def test_fallback_diagnostics_report_interval_refusal(self):
+                self.assertEqual(result, nominal)
+                self.assertEqual(failures, [])
+                self.assertEqual(details, [])
+        # Without any pre-window state the refusal is reported exactly once.
         record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
-        tape = snapshot["tape"]
-        pre, *rest = tape["prints"]
-        stamp = nominal[0] - 1
-        shifted = replace(pre, timestamp_ms=stamp, received_at_ms=stamp)
-        source = {**snapshot, "tape": {**tape, "prints": (shifted, *rest)}}
+        while cursor.states and cursor.states[0].event_ms < nominal[0]:
+            cursor.states.popleft()
         failures, details = [], []
         self.assertIsNone(recent_box_window(
-            record, source, cursor, decision_ms=now,
+            record, snapshot, cursor, decision_ms=now,
             on_failure=failures.append, on_detail=details.append))
         self.assertEqual(failures, ["window_book_baseline_missing"])
-        self.assertEqual(details, ["detail_window_fallback_interval_window_print_bracket"])
-
-    def test_fallback_diagnostics_report_book_refusal(self):
-        from unittest.mock import patch
-
-        record, snapshot, cursor, _, nominal, now = self.late_baseline_fixture()
-        failures, details = [], []
-        with patch.object(L200BookCursor, "window", side_effect=[
-                ("BASELINE_NOT_AVAILABLE", ()), ("WINDOW_INCOMPLETE", ())]) as window:
-            self.assertIsNone(recent_box_window(
-                record, snapshot, cursor, decision_ms=now,
-                on_failure=failures.append, on_detail=details.append))
-        self.assertEqual(window.call_count, 2)
-        self.assertEqual(failures, ["window_book_baseline_missing"])
-        self.assertEqual(details, ["detail_window_fallback_book_window_incomplete"])
+        self.assertEqual(details, [])
 
     def test_native_snapshot_before_ack_requires_actual_send_and_post_ack_window(self):
         from terminal.market_data.pattern_flow_observer import PatternFlowObserver
@@ -1571,44 +1601,25 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_shared_causal_book_baseline_boundaries():
+def test_shared_decision_time_baseline_accumulation():
     from types import SimpleNamespace
-    from terminal.market_data.sustained_absorption import causal_book_baseline
+    from terminal.market_data.sustained_absorption import append_causal_window_state
+
+    early = SimpleNamespace(event_ms=990, available_at_ms=995)
+    late = SimpleNamespace(event_ms=999, available_at_ms=1005)
+    inside = SimpleNamespace(event_ms=1010, available_at_ms=1011)
+    states = []
+    for book in (early, late, inside):
+        append_causal_window_state(states, book, 1000, 1020)
+    assert states == [late, inside]
+
+
+def test_shared_decision_time_baseline_boundaries():
+    from types import SimpleNamespace
+    from terminal.market_data.sustained_absorption import decision_time_baseline
 
     for event in (999, 1000, 1001):
-        for available in (999, 1000, 1001):
+        for available in (999, 1000, 1001, 1020, 1021):
             book = SimpleNamespace(event_ms=event, available_at_ms=available)
-            assert causal_book_baseline(book, 1000) == (
-                event < 1000 and available <= 1000
-            )
-
-
-def test_shared_baseline_selection_preserves_caller_policies():
-    from types import SimpleNamespace
-    from terminal.market_data.sustained_absorption import (
-        append_causal_window_state,
-        causal_book_baseline,
-        latest_pre_window_index,
-    )
-
-    states = [
-        SimpleNamespace(event_ms=800, available_at_ms=900),
-        SimpleNamespace(event_ms=950, available_at_ms=1100),
-        SimpleNamespace(event_ms=1000, available_at_ms=1200),
-    ]
-    start = 1000
-
-    assert latest_pre_window_index([], start) is None
-    assert latest_pre_window_index(states, start) == 1
-    assert not causal_book_baseline(states[1], start)
-
-    for cut in (800, 900, 950, 1000, 1100, 1200, 1300):
-        expected = []
-        actual = []
-        for book in states:
-            if book.event_ms < cut and book.available_at_ms <= cut:
-                expected = [book]
-            else:
-                expected.append(book)
-            append_causal_window_state(actual, book, cut)
-            assert actual == expected
+            assert decision_time_baseline(book, 1000, 1020) == (
+                event < 1000 and available <= 1020)

@@ -20,7 +20,8 @@ from terminal.market_data.impulse_observation import ObservedPrint, audit_recent
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.sustained_absorption import (
     AbsorptionObservation, AvailablePrint, ReconstructedBook,
-    causal_book_baseline, latest_pre_window_index, observe_sustained_absorption,
+    decision_time_baseline, latest_pre_window_index,
+    observe_sustained_absorption,
 )
 
 
@@ -177,33 +178,18 @@ class L200BookCursor:
             tuple(sorted(bids.items(), reverse=True)), tuple(sorted(asks.items())),
         ))
 
-    def previous_causal_start(self, *, start: int, earliest: int) -> int | None:
-        """Latest earlier native boundary if the nominal baseline arrived late.
-
-        Select on clocks alone, not book levels, print side or entry outcome.
-        A missing baseline cannot be recovered by moving further into the past.
-        The normal window and absorption proofs still own all acceptance.
-        """
-        states = tuple(item for item in self.states if item.event_ms < start)
-        if not states or states[-1].available_at_ms <= start:
-            return None
-        for i in range(len(states) - 1, 0, -1):
-            cut = states[i].event_ms
-            if cut < earliest:
-                break
-            prior = states[i - 1]
-            if causal_book_baseline(prior, cut):
-                return cut
-        return None
-
     def window(self, *, start: int, end: int, decision: int):
-        """A last pre-window baseline and actual end witness are mandatory."""
+        """A last pre-window baseline and actual end witness are mandatory.
+
+        The baseline state predates the window on the exchange; its host
+        receipt may complete any time up to the decision.
+        """
         if not any(item.event_ms >= end and item.available_at_ms <= decision
                    for item in self.states):
             return "WINDOW_INCOMPLETE", ()
         states = tuple(item for item in self.states if item.event_ms < end)
         baseline = latest_pre_window_index(states, start)
-        if baseline is None or not causal_book_baseline(states[baseline], start):
+        if baseline is None or not decision_time_baseline(states[baseline], start, decision):
             return "BASELINE_NOT_AVAILABLE", ()
         if any(item.available_at_ms > decision for item in states[baseline:]):
             return "INVALID_RECEIPT", ()
@@ -589,30 +575,6 @@ def _recent_pattern_window(record, snapshot, cursor, *, symbol, decision_ms, on_
         if reason is not None:
             return reject(reason)
         book_status, book_states = cursor.window(start=start, end=end, decision=decision_ms)
-        if not book_states and book_status == "BASELINE_NOT_AVAILABLE":
-            # The newest nominal cut may straddle a book update that had not
-            # arrived at its start. Select exactly one earlier native boundary
-            # using clocks only, then require the original complete proofs.
-            # Do not search on print direction, absorption or price outcomes.
-            earlier = cursor.previous_causal_start(
-                start=start, earliest=decision_ms - RECENT_BOX_MAX_AGE_MS - RECENT_BOX_WINDOW_MS,
-            )
-            if earlier is None:
-                fallback_detail = "detail_window_fallback_no_cut"
-            else:
-                earlier_end = earlier + RECENT_BOX_WINDOW_MS
-                earlier_reason = interval_rejection(earlier, earlier_end)
-                if earlier_reason is None:
-                    earlier_status, earlier_books = cursor.window(
-                        start=earlier, end=earlier_end, decision=decision_ms,
-                    )
-                    if earlier_books:
-                        return earlier, earlier_end
-                    fallback_detail = "detail_window_fallback_book_" + earlier_status.lower()
-                else:
-                    fallback_detail = "detail_window_fallback_interval_" + earlier_reason
-            if on_detail is not None:
-                on_detail(fallback_detail)
         if not book_states:
             return reject({
                 "WINDOW_INCOMPLETE": "window_book_end_missing",
@@ -645,7 +607,7 @@ def native_window_failure_detail(snapshot, cursor, *, decision_ms, reason):
         index = latest_pre_window_index(cursor.states, start)
         baseline = cursor.states[index] if index is not None else None
         if baseline is not None:
-            if not causal_book_baseline(baseline, start):
+            if not decision_time_baseline(baseline, start, decision_ms):
                 return "detail_window_baseline_late"
             return "detail_window_baseline_unclassified"
         anchor = _vendor_id(cursor.anchor[1])
