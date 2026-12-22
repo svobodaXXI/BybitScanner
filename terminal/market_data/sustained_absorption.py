@@ -31,6 +31,19 @@ def causal_book_baseline(book: ReconstructedBook, start_ms: int) -> bool:
     return book.event_ms < start_ms and book.available_at_ms <= start_ms
 
 
+def latest_pre_window_index(states, start_ms: int) -> int | None:
+    """Select the last pre-window state, regardless of availability."""
+    return next((i for i in range(len(states) - 1, -1, -1)
+                 if states[i].event_ms < start_ms), None)
+
+
+def append_causal_window_state(states, book: ReconstructedBook, start_ms: int):
+    """Retain the latest available baseline and subsequent states."""
+    if causal_book_baseline(book, start_ms):
+        states.clear()
+    states.append(book)
+
+
 @dataclass(frozen=True, slots=True)
 class AvailablePrint:
     print: TakerPrint

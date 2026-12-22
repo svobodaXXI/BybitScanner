@@ -32,3 +32,15 @@ No merge, runtime mutation, VPS, LIVE or MIRROR.
 Investigate remaining duplicated validation and the causal
 availability barrier. Do not change temporal semantics
 without separate authorization.
+
+## Stage 2
+
+Centralize pre-window state selection and causal baseline
+accumulation in the existing sustained_absorption module.
+
+Robot selection and diagnostics share the same index selector.
+Both historical Box routes share the same accumulation helper.
+Historical archive iteration remains unchanged.
+
+Targeted regression: 98 tests and 61 subtests passed,
+including preservation of distinct baseline selection policies.

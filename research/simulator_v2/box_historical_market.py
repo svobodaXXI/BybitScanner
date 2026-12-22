@@ -139,7 +139,7 @@ def observe_pinned_box_impulse_cut(
     from research.simulator_v2.taker_flow_archive import pinned_taker_window
     from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
     from terminal.market_data.sustained_absorption import (
-        ReconstructedBook, causal_book_baseline,
+        ReconstructedBook, append_causal_window_state,
     )
 
     if direction not in ("LONG", "SHORT") or type(cut_ms) is not int:
@@ -173,10 +173,7 @@ def observe_pinned_box_impulse_cut(
                 symbol, 0, state.update_id, state.engine_at_ms,
                 state.available_at_ms, state.bids, state.asks,
             )
-            if causal_book_baseline(item, start):
-                states = [item]
-            else:
-                states.append(item)
+            append_causal_window_state(states, item, start)
             if len(states) > 1024:
                 return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
     finally:
@@ -300,7 +297,7 @@ def sweep_pinned_box_impulse(
     from itertools import groupby
     from research.simulator_v2.taker_flow_archive import pinned_taker_window
     from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
-    from terminal.market_data.sustained_absorption import ReconstructedBook, causal_book_baseline
+    from terminal.market_data.sustained_absorption import ReconstructedBook, append_causal_window_state
 
     if (direction not in ("LONG", "SHORT")
             or type(known_after_ms) is not int or type(end_exclusive_ms) is not int
@@ -384,10 +381,7 @@ def sweep_pinned_box_impulse(
                 continue
             states = []
             for item in recent:
-                if causal_book_baseline(item, start):
-                    states = [item]
-                else:
-                    states.append(item)
+                append_causal_window_state(states, item, start)
             result = _archived_cut_absorption(result, tuple(states), selected)
             status = result["status"]
             if status != "ARCHIVE_FEATURES_MATCH":

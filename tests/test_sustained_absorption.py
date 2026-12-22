@@ -1581,3 +1581,34 @@ def test_shared_causal_book_baseline_boundaries():
             assert causal_book_baseline(book, 1000) == (
                 event < 1000 and available <= 1000
             )
+
+
+def test_shared_baseline_selection_preserves_caller_policies():
+    from types import SimpleNamespace
+    from terminal.market_data.sustained_absorption import (
+        append_causal_window_state,
+        causal_book_baseline,
+        latest_pre_window_index,
+    )
+
+    states = [
+        SimpleNamespace(event_ms=800, available_at_ms=900),
+        SimpleNamespace(event_ms=950, available_at_ms=1100),
+        SimpleNamespace(event_ms=1000, available_at_ms=1200),
+    ]
+    start = 1000
+
+    assert latest_pre_window_index([], start) is None
+    assert latest_pre_window_index(states, start) == 1
+    assert not causal_book_baseline(states[1], start)
+
+    for cut in (800, 900, 950, 1000, 1100, 1200, 1300):
+        expected = []
+        actual = []
+        for book in states:
+            if book.event_ms < cut and book.available_at_ms <= cut:
+                expected = [book]
+            else:
+                expected.append(book)
+            append_causal_window_state(actual, book, cut)
+            assert actual == expected
