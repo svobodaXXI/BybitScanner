@@ -473,13 +473,21 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         from terminal.application.robot_autopilot import daily_loss_gate_facts
         from terminal.domain.models import Symbol
-        from tests.test_robot_autopilot_shadow import ACCOUNT, _Db
+        from terminal.persistence.sqlite_store import SQLiteStore
+        ACCOUNT = TradingAccountId("paper")
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        store = _Db(Path(tmp.name)).store
+        store = SQLiteStore.open(Path(tmp.name) / "paper.sqlite3")
         self.addCleanup(store.close)
-        from terminal.persistence.sqlite_store import SQLiteStore
+        store.initialize_paper_account(ACCOUNT, D("5000"), updated_at_ms=1)
+        state = store.initialize_robot_runtime_state(ACCOUNT, updated_at_ms=1000)
+        store.update_robot_runtime_state(
+            ACCOUNT, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=state.version, updated_at_ms=1001)
+        ap = store.initialize_robot_autopilot_state(ACCOUNT, updated_at_ms=1000)
+        store.update_robot_autopilot_state(
+            ACCOUNT, mode="SHADOW", expected_version=ap.version, updated_at_ms=1001)
         sim_account = TradingAccountId("simulation:risk-equivalence")
         sim_store = SQLiteStore.open(
             Path(tmp.name) / "simulation.sqlite3",
