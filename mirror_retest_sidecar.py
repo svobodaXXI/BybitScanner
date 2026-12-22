@@ -175,6 +175,17 @@ def read_account_facts(
         **({"_portfolio_snapshot": _portfolio_snapshot}
            if _portfolio_snapshot is not None else {}))
 
+    committed = read_account_commitments(
+        reader, account, _portfolio_snapshot=_portfolio_snapshot,
+        _risk_candidates=_risk_candidates, _active_limits=_active_limits)
+    return AccountFacts(daily_gate=gate, committed_worst_case_usdt=committed)
+
+
+def read_account_commitments(
+    reader, account, *, _portfolio_snapshot=None,
+    _risk_candidates=None, _active_limits=None,
+):
+    """Collect authoritative loss commitments independently of the daily gate."""
     committed: list[Any] = []
     if _portfolio_snapshot is not None and _portfolio_snapshot.account != account:
         raise ValueError("portfolio snapshot account mismatch")
@@ -224,7 +235,7 @@ def read_account_facts(
                 from terminal.application.triangle_impulse_entry import native_pending_entry_loss
                 committed.append(native_pending_entry_loss(reader, candidate, orders[0])
                                  if len(orders) == 1 else None)
-    return AccountFacts(daily_gate=gate, committed_worst_case_usdt=committed)
+    return committed
 
 
 @dataclass

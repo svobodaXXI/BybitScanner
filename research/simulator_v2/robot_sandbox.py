@@ -632,6 +632,39 @@ class ConnectedSimulationRobot:
             min_notional_value=Decimal("0"),
         )
 
+    def _simulation_impulse_daily_gate(self, now_ms):
+        """Daily-loss gate facts from this run's own real ledger facts.
+
+        The PAPER owner reads the PAPER equity journal; the isolated
+        SIMULATION account has none, so the same canonical gate constructor
+        receives facts built from the virtual ledger's real snapshot under
+        the reader's isolation guard (flat, no committed fills): the
+        day-start baseline is the initial deposit and current equity is the
+        real balance. Unproven facts stay unavailable and the shared
+        account_risk_limit refuses; nothing is fabricated.
+        """
+        import os
+
+        from terminal.application.paper_daily_equity import PaperDailyEquityFacts, msk_day_start_ms
+        from terminal.application.robot_autopilot import daily_loss_gate_enabled, daily_loss_gate_facts
+
+        business_date, day_start_ms = msk_day_start_ms(now_ms)
+        snapshot = self.session.account.snapshot(as_of_ms=now_ms)
+        baseline = current = change = change_pct = None
+        available = False
+        reason = "SIMULATION_ACCOUNT_UNAVAILABLE"
+        if snapshot.initial_balance > 0 and snapshot.balance > 0 and snapshot.equity > 0:
+            baseline = snapshot.initial_balance
+            current = snapshot.equity
+            change = current - baseline
+            change_pct = change / baseline * Decimal(100)
+            available = True
+            reason = None
+        equity = PaperDailyEquityFacts(
+            self.account_id.value, business_date, day_start_ms, now_ms,
+            baseline, current, change, change_pct, available, reason)
+        return daily_loss_gate_facts(equity, (), enabled=daily_loss_gate_enabled(os.environ))
+
     def _simulation_impulse_risk(self, store, account, *, now_ms, daily_marks):
         self._require_open()
         venue = self.session.exchange
@@ -653,17 +686,27 @@ class ConnectedSimulationRobot:
             return None, None
 
         snapshot = self.session.account.snapshot(as_of_ms=now_ms)
-        maximum = self.terms.maximum_loss_usdt
         if (
             snapshot.position_quantity != 0
+            or not snapshot.balance.is_finite()
             or snapshot.balance <= 0
-            or not maximum.is_finite()
-            or maximum <= 0
-            or maximum > snapshot.balance
         ):
             return None, None
 
-        return maximum, None
+        from terminal.application.ikigai_box_first_grid import (
+            simulation_box_impulse_account_limit_and_portfolio,
+        )
+
+        # One canonical risk decision with the PAPER owner: the same
+        # read_account_facts obligations and account_risk_limit; only the
+        # daily gate facts come from this run's isolated real ledger. The
+        # explicit SIMULATION terms.maximum_loss_usdt is a plan-level
+        # research assumption and no longer substitutes for the account
+        # risk calculation.
+        return simulation_box_impulse_account_limit_and_portfolio(
+            self._store, self.account_id, now_ms=now_ms,
+            daily_gate=self._simulation_impulse_daily_gate(now_ms),
+        )
 
     def _submit_simulation_impulse_intent(self, committed) -> None:
         """Project one durable native intent into the isolated virtual venue."""

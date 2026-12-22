@@ -415,6 +415,26 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     return (risk.limit_usdt if risk.decision == DECISION_OK else None), portfolio
 
 
+def simulation_box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_gate):
+    """Calculate canonical risk from isolated simulation facts."""
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+    from mirror_retest_sidecar import read_account_commitments
+    from retest_account_risk import DECISION_OK, account_risk_limit
+
+    if (account == PAPER_ACCOUNT_ID
+            or not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or getattr(store, "_allow_simulation_box_accounts", False) is not True):
+        return None, None
+
+    committed = read_account_commitments(store, account)
+    risk = account_risk_limit(
+        daily_gate=daily_gate,
+        committed_worst_case_usdt=committed)
+    return (risk.limit_usdt if risk.decision == DECISION_OK else None), None
+
+
+
 def commit_box_impulse_entry(
     store, *, candidate_id: str, expected_revision: int, expected_ready_version: int,
     get_receipt, get_book, instrument, coverage_ready, daily_marks, clock_ms,
