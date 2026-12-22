@@ -7,7 +7,9 @@ from tempfile import TemporaryDirectory
 import json
 
 from research.simulator_v2.box_backtest import run_cached_box_trade_range
-from research.simulator_v2.trade_range import import_local_trade_range
+from research.simulator_v2.trade_range import (
+    import_local_trade_range, iter_pinned_trade_chunks,
+)
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.historical_orderbook import iter_pinned_orderbook_events
@@ -46,7 +48,11 @@ def main():
                 sha256=TRADE_SHA, start_ms=START, end_ms=END),
             tie_first=args.tie_first,
         )
-        replay = HistoricalExecutionFlowReplay(events, end_ms=END)
+        chunks = tuple(iter_pinned_trade_chunks(
+            cache_dir=cache, symbol=SYMBOL, proofs=proofs,
+            latest_closed_boundary_ms=1792886400000,
+        ))
+        replay = HistoricalExecutionFlowReplay(events, end_ms=END, history=chunks)
         result = run_cached_box_trade_range(
             cache_dir=cache, symbol=SYMBOL, proofs=proofs,
             latest_closed_boundary_ms=1792886400000,

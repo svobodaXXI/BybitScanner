@@ -15,7 +15,7 @@ from robot_entry_flow_evidence import (
     existing_pattern_entry_scope,
 )
 from terminal.market_data.ikigai_box_reversal_research import BoxBoundAbsorption
-from terminal.market_data.impulse_producer import certified_snapshot
+from terminal.market_data.impulse_producer import certified_snapshot, _modeled_rest_facts
 from terminal.market_data.impulse_observation import ObservedPrint, audit_recent_trade_overlap
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.sustained_absorption import (
@@ -309,6 +309,8 @@ def join_box_l200_certified_prints(
     detached tape. Never turn partial overlap into complete 20s prints or
     use candle colour as entry authority. No I/O, cache or order side effect.
     """
+    if _modeled_rest_facts(recent_response, previous_kline, current_kline):
+        return None
     try:
         scope = _box_scope(record, decision_ms)
         if scope is None:

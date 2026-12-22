@@ -11,9 +11,10 @@ from research.simulator_v2.causal_ingress import CausalIngress
 
 
 class HistoricalExecutionFlowReplay:
-    def __init__(self, events, *, end_ms):
+    def __init__(self, events, *, end_ms, history=()):
         self.events = iter(events)
         self.end_ms = end_ms
+        self.history = tuple(history or ())
         self.decisions = []
         self.candidate_id = None
         self.processed = 0
@@ -37,7 +38,7 @@ class HistoricalExecutionFlowReplay:
             raise ValueError("historical execution replay ends before candidate preparation")
         ingress = CausalIngress(observation.symbol)
         self._robot = robot
-        self._driver = robot.create_passive_flow_driver(ingress)
+        self._driver = robot.create_passive_flow_driver(ingress, history=self.history)
         self._ingress = ingress
         self._start = start
 

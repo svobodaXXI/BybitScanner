@@ -787,7 +787,7 @@ class ConnectedSimulationRobot:
         finally:
             observer.release_box_entry_pin()
 
-    def create_passive_flow_driver(self, ingress):
+    def create_passive_flow_driver(self, ingress, *, history=None):
         """Bind the native observer to the isolated protected execution port."""
         self._require_open()
         from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
@@ -814,6 +814,7 @@ class ConnectedSimulationRobot:
             select_candidate_ids=select_candidate_ids,
             box_capture_path=self._store_path.parent / "simulation-flow",
             simulation_account=self.account_id,
+            history=history,
             owner_gate=lambda record, epoch: self._commit_simulation_impulse(
                 driver.observer, record, epoch),
         )
