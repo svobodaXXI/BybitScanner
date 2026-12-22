@@ -370,6 +370,191 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 robot.after_committed_minute()
             self.assertIsNone(robot._store.get_position_projection(key))
 
+    def test_simulation_impulse_risk_uses_canonical_account_risk(self):
+        from retest_account_risk import DECISION_OK, account_risk_limit
+
+        session = VirtualReplaySession(
+            simulation_run_id="risk-run", symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+        with IsolatedSimulationRobot(session, tick_size=D("0.01")) as isolated:
+            robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+            robot._closed = False
+            robot.session = session
+            robot.account_id = isolated.account_id
+            from terminal.persistence.sqlite_store import SQLiteStore
+            from tempfile import TemporaryDirectory
+            from pathlib import Path
+
+            temporary = TemporaryDirectory()
+            self.addCleanup(temporary.cleanup)
+            robot._store = SQLiteStore.open(
+                Path(temporary.name) / "risk.sqlite3",
+                allow_simulation_box_accounts=True)
+            self.addCleanup(robot._store.close)
+            robot._store.initialize_robot_runtime_state(
+                robot.account_id, updated_at_ms=0)
+            robot._causal_ingress = object()
+            robot.virtual_clock_ms = lambda: 60_000
+            # Simulate only the venue-execution shape the isolation guard reads.
+            robot.session = SimpleNamespace(
+                account=session.account,
+                exchange=SimpleNamespace(
+                    execution_mode="HISTORICAL_L2", pending=None,
+                    active_protection=None, robot_limits=(), robot_markets=(),
+                    robot_stop=None,
+                ),
+            )
+
+            maximum, portfolio = robot._simulation_impulse_risk(
+                robot._store, robot.account_id, now_ms=60_000, daily_marks=None)
+
+            self.assertIsNotNone(maximum)
+            self.assertGreater(maximum, 0)
+            self.assertIsNone(portfolio)  # SIMULATION capital stage is refused upstream
+            gate = robot._simulation_impulse_daily_gate(60_000)
+            expected = account_risk_limit(daily_gate=gate, committed_worst_case_usdt=[])
+            self.assertEqual(expected.decision, DECISION_OK)
+            self.assertEqual(maximum, expected.limit_usdt)
+
+            # Isolation violations stay fail-closed before any fact is read.
+            self.assertEqual(robot._simulation_impulse_risk(
+                object(), robot.account_id, now_ms=60_000, daily_marks=None), (None, None))
+            self.assertEqual(robot._simulation_impulse_risk(
+                robot._store, TradingAccountId("paper"), now_ms=60_000,
+                daily_marks=None), (None, None))
+
+    def test_simulation_impulse_daily_gate_uses_real_ledger_facts(self):
+        from retest_account_risk import (
+            DECISION_OK, DECISION_WAIT, daily_loss_headroom_usdt,
+        )
+        from terminal.application.paper_daily_equity import PaperDailyEquityFacts
+        from terminal.application.robot_autopilot import (
+            DAILY_LOSS_BLOCK_PCT, daily_loss_gate_facts,
+        )
+
+        def build(balance):
+            robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+            robot.account_id = TradingAccountId("simulation:gate")
+            robot.session = SimpleNamespace(account=SimpleNamespace(snapshot=lambda *, as_of_ms: SimpleNamespace(
+                initial_balance=D("1000"), balance=D(balance), equity=D(balance))))
+            return robot._simulation_impulse_daily_gate(60_000)
+
+        ok_gate = build("1000")
+        decision, _, headroom = daily_loss_headroom_usdt(ok_gate)
+        self.assertEqual(decision, DECISION_OK)
+        self.assertEqual(headroom, D("1000") * (-DAILY_LOSS_BLOCK_PCT / D(100)))
+
+        # Unproven ledger facts stay unavailable; the shared risk limit
+        # refuses instead of fabricating headroom.
+        wait_gate = build("0")
+        decision, reason, _ = daily_loss_headroom_usdt(wait_gate)
+        self.assertEqual((decision, reason),
+                         (DECISION_WAIT, "daily_gate_data_unavailable"))
+        facts = PaperDailyEquityFacts(
+            "simulation:gate", "1970-01-01", 0, 60_000, None, None, None, None,
+            False, "SIMULATION_ACCOUNT_UNAVAILABLE")
+        self.assertEqual(daily_loss_headroom_usdt(
+            daily_loss_gate_facts(facts, (), enabled=True))[:2],
+            (DECISION_WAIT, "daily_gate_data_unavailable"))
+
+    def test_simulation_risk_matches_canonical_owner_on_identical_facts(self):
+        import tempfile
+        from pathlib import Path
+
+        from mirror_retest_sidecar import read_account_facts
+        from retest_account_risk import DECISION_OK, account_risk_limit
+        from terminal.application.ikigai_box_first_grid import (
+            _box_impulse_account_limit_and_portfolio,
+            simulation_box_impulse_account_limit_and_portfolio,
+        )
+        from terminal.application.paper_daily_equity import (
+            PaperDailyEquityFacts, msk_day_start_ms,
+        )
+        from terminal.application.robot_autopilot import daily_loss_gate_facts
+        from terminal.domain.models import Symbol
+        from terminal.persistence.sqlite_store import SQLiteStore
+        ACCOUNT = TradingAccountId("paper")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = SQLiteStore.open(Path(tmp.name) / "paper.sqlite3")
+        self.addCleanup(store.close)
+        store.initialize_paper_account(ACCOUNT, D("5000"), updated_at_ms=1)
+        state = store.initialize_robot_runtime_state(ACCOUNT, updated_at_ms=1000)
+        store.update_robot_runtime_state(
+            ACCOUNT, mode="ROBOT_RUNNING", recovery_status="READY",
+            reason=None, expected_version=state.version, updated_at_ms=1001)
+        ap = store.initialize_robot_autopilot_state(ACCOUNT, updated_at_ms=1000)
+        store.update_robot_autopilot_state(
+            ACCOUNT, mode="SHADOW", expected_version=ap.version, updated_at_ms=1001)
+        sim_account = TradingAccountId("simulation:risk-equivalence")
+        sim_store = SQLiteStore.open(
+            Path(tmp.name) / "simulation.sqlite3",
+            allow_simulation_box_accounts=True)
+        self.addCleanup(sim_store.close)
+        sim_store.initialize_robot_runtime_state(
+            sim_account, updated_at_ms=0)
+
+        store.create_robot_candidate(
+            candidate_id="plain", trading_account_id=ACCOUNT,
+            symbol=Symbol("MANUSDT"), status="APPROVED",
+            signal_snapshot={"id": "plain"}, approved_at_ms=1, updated_at_ms=1)
+
+        # Identical facts, including the gate mapping the PAPER owner itself
+        # consumed: both owners refuse identically (None limit).
+        with store.robot_admission_transaction():
+            facts = read_account_facts(store, ACCOUNT, now_ms=2000)
+            paper_limit, _ = _box_impulse_account_limit_and_portfolio(
+                store, ACCOUNT, now_ms=2000, daily_marks=None)
+            sim_limit, sim_portfolio = simulation_box_impulse_account_limit_and_portfolio(
+                sim_store, sim_account, now_ms=2000, daily_gate=facts.daily_gate)
+        self.assertIsNone(paper_limit)
+        self.assertEqual(sim_limit, paper_limit)
+        self.assertIsNone(sim_portfolio)
+
+        # Compare both owner paths with the actual PAPER ledger gate.
+        from unittest.mock import patch
+        now_ms = 1791925200000
+        with patch.dict("os.environ", {}, clear=True):
+            with store.robot_admission_transaction():
+                actual = read_account_facts(store, ACCOUNT, now_ms=now_ms)
+                paper_limit, _ = _box_impulse_account_limit_and_portfolio(
+                    store, ACCOUNT, now_ms=now_ms, daily_marks=None)
+            with sim_store.robot_admission_transaction():
+                sim_limit, _ = simulation_box_impulse_account_limit_and_portfolio(
+                    sim_store, sim_account, now_ms=now_ms,
+                    daily_gate=actual.daily_gate)
+            self.assertTrue(actual.daily_gate["data_available"])
+            self.assertEqual(actual.committed_worst_case_usdt, [])
+            self.assertIsNotNone(paper_limit)
+            self.assertGreater(paper_limit, 0)
+            self.assertEqual(sim_limit, paper_limit)
+
+        # Identical available gate: the SIMULATION composition returns
+        # exactly the canonical account_risk_limit on the same obligations.
+        business_date, day_start_ms = msk_day_start_ms(2000)
+        gate = daily_loss_gate_facts(PaperDailyEquityFacts(
+            ACCOUNT.value, business_date, day_start_ms, 2000,
+            D("5000"), D("5000"), D("0"), D("0"), True, None), (), enabled=True)
+        with sim_store.robot_admission_transaction():
+            sim_limit, _ = simulation_box_impulse_account_limit_and_portfolio(
+                sim_store, sim_account, now_ms=2000, daily_gate=gate)
+        expected = account_risk_limit(
+            daily_gate=gate, committed_worst_case_usdt=facts.committed_worst_case_usdt)
+        self.assertEqual(expected.decision, DECISION_OK)
+        self.assertEqual(sim_limit, expected.limit_usdt)
+        self.assertGreater(sim_limit, 0)
+
+        # A latched daily loss refuses identically through the same limit.
+        latched = dict(gate, latched=True)
+        with sim_store.robot_admission_transaction():
+            refused, _ = simulation_box_impulse_account_limit_and_portfolio(
+                sim_store, sim_account, now_ms=2000, daily_gate=latched)
+        self.assertIsNone(refused)
+        self.assertNotEqual(account_risk_limit(
+            daily_gate=latched, committed_worst_case_usdt=[]).decision, DECISION_OK)
+
     def test_invalid_or_duplicate_robot_is_not_connected(self):
         with self.assertRaises(ValueError):
             IsolatedSimulationRobot(
