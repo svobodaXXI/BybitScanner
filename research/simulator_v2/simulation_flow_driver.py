@@ -17,13 +17,61 @@ class UnavailableHistoricalREST:
 
 
 class ModeledRecentREST(UnavailableHistoricalREST):
-    """Archive prefix, not independent exchange evidence."""
-    def __init__(self, symbol, clock_ms):
+    """Archive prefix, not independent exchange evidence.
+
+    /v5/market/kline is served from verified HistoryChunk candles with the
+    forming minute cut off by the virtual clock; every payload is stamped
+    MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT so it can never be certified as
+    independent exchange evidence.
+    """
+    def __init__(self, symbol, clock_ms, history=()):
         super().__init__()
         self.symbol = symbol
         self.clock_ms = clock_ms
+        self.history = tuple(history or ())
         self.rows = deque(maxlen=1000)
         self.sequence = 0
+
+    @staticmethod
+    def _response(payload):
+        class Response:
+            status_code = 200
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return payload
+        return Response()
+
+    def _kline(self, params):
+        if (params.get("symbol") != self.symbol
+                or params.get("category") != "linear"
+                or params.get("interval") != "1"):
+            raise RuntimeError("HISTORICAL_ENDPOINT_UNAVAILABLE")
+        try:
+            start = int(params.get("start"))
+            end = int(params.get("end"))
+            limit = int(params.get("limit", 1))
+        except (TypeError, ValueError):
+            raise RuntimeError("HISTORICAL_ENDPOINT_UNAVAILABLE")
+        # Only candles fully closed at the virtual clock are served; the
+        # forming minute is never presented as a closed M1 fact.
+        cutoff = self.clock_ms() // 60_000 * 60_000
+        rows = [
+            [str(c.start_ms), str(c.open), str(c.high), str(c.low),
+             str(c.close), str(c.volume), "0"]
+            for chunk in self.history
+            if chunk.symbol == self.symbol
+            for c in chunk.candles
+            if start <= c.start_ms <= end and c.start_ms + c.interval_ms <= cutoff
+        ]
+        rows.sort(key=lambda row: row[0])
+        rows = rows[-limit:]
+        return self._response({
+            "time": self.clock_ms(), "retCode": 0,
+            "result": {"category": "linear", "symbol": self.symbol,
+                       "list": rows},
+            "simulation_provenance": "MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT",
+        })
 
     def observe(self, event):
         if event.channel != "TRADE":
@@ -39,6 +87,8 @@ class ModeledRecentREST(UnavailableHistoricalREST):
 
     def get(self, url, *, params, **kwargs):
         self.requests.append((url, dict(params)))
+        if url.endswith("/v5/market/kline"):
+            return self._kline(params)
         if not url.endswith("/v5/market/recent-trade") or params.get("symbol") != self.symbol or params.get("category") != "linear":
             raise RuntimeError("HISTORICAL_ENDPOINT_UNAVAILABLE")
         limit = int(params.get("limit", 1000))
@@ -46,25 +96,21 @@ class ModeledRecentREST(UnavailableHistoricalREST):
             raise ValueError("invalid recent trade limit")
         payload = {"time": self.clock_ms(), "retCode": 0, "result": {"category": "linear", "list": list(reversed(list(self.rows)[-limit:]))},
                    "simulation_provenance": "MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT"}
-        class Response:
-            status_code = 200
-            def raise_for_status(self):
-                pass
-            def json(self):
-                return payload
-        return Response()
+        return self._response(payload)
 
 
 class SimulationFlowDriver:
     def __init__(self, ingress, database_path, *, select_candidate_ids,
-                 box_capture_path, simulation_account, owner_gate=None):
+                 box_capture_path, simulation_account, owner_gate=None,
+                 history=None):
         if not str(getattr(simulation_account, "value", "")).startswith("simulation:"):
             raise ValueError("flow driver requires isolated SIMULATION account")
         if owner_gate is not None and not callable(owner_gate):
             raise TypeError("owner gate must be callable")
         self.ingress = ingress
         self.hub = SimulationFlowHub(ingress)
-        self.rest = ModeledRecentREST(ingress.symbol, ingress.clock_ms)
+        self.rest = ModeledRecentREST(ingress.symbol, ingress.clock_ms,
+                                      history=history)
         self.notifications = []
         self.owner_outcomes = []
         self._owner_gate = owner_gate

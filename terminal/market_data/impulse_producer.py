@@ -19,6 +19,17 @@ from terminal.market_data.impulse_observation import (
 )
 
 MAX_CERTIFICATION_DELAY_MS = 60_000
+MODELED_PROVENANCE = "MODELED_ARCHIVE_PREFIX_NOT_INDEPENDENT"
+
+
+def _modeled_rest_facts(*responses) -> bool:
+    """Any modeled archive-prefix REST payload voids independent certification."""
+    return any(
+        isinstance(facts, dict)
+        and facts.get("simulation_provenance") == MODELED_PROVENANCE
+        for facts in responses
+    )
+
 
 def certified_snapshot(
     observation: object,
@@ -35,6 +46,10 @@ def certified_snapshot(
     observed only' into a completeness claim without full independent facts.
     """
     if type(source_only) is not bool:
+        return None
+    # Modeled simulator REST facts are an archive prefix, never independent
+    # exchange evidence; they must not reach BYBIT_TRIPLE_CLOSED_M1_CERTIFIED.
+    if _modeled_rest_facts(recent_response, previous_kline, current_kline):
         return None
     if (type(closed_at_ms) is not int or closed_at_ms <= 120_000
             or closed_at_ms % 60_000 or type(decision_ms) is not int

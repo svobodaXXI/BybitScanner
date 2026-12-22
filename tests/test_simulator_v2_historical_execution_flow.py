@@ -51,7 +51,8 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
             virtual_clock_ms=lambda: 1000,
             session=SimpleNamespace(exchange=exchange, account=account),
         )
-        robot.create_passive_flow_driver = lambda ingress: _Driver(ingress, calls)
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
         robot.after_historical_events = lambda fills, events: calls.append(
             ("RECEIPTS", fills, events)
         )
