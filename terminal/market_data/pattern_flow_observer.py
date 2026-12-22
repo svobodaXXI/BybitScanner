@@ -446,6 +446,11 @@ class PatternFlowObserver:
         self._native_pool_started: dict[str, int] = {}
         self._native_pool_actionable: set[tuple] = set()
         self._native_pool_last: str | None = None
+        # Strictly monotonic round-robin queue position per candidate. Wall
+        # clock cannot order same-pass selections, and candidate_id sort
+        # order would then permanently privilege arbitrary candidates.
+        self._native_pool_turn: dict[str, int] = {}
+        self._native_turn_counter = 0
         self._native_activity: dict[str, tuple[int, bool | None]] = {}
         self._native_activity_candidates: tuple[str, ...] = ()
         self._native_stage_counts: dict[str, int] = {}
@@ -787,6 +792,10 @@ class PatternFlowObserver:
         self._stop_box_liquidations()
         return None
 
+    def _next_native_turn(self) -> int:
+        self._native_turn_counter += 1
+        return self._native_turn_counter
+
     def _native_stage(self, stage: str, count: int = 1) -> None:
         # Fixed internal labels, observer-thread only. No raw market payload,
         # candidate identity, additional REST, SQLite or owner work.
@@ -946,8 +955,10 @@ class PatternFlowObserver:
     def _sync_native_pool(self, candidates: tuple, now: int, *, pinned_context=None) -> tuple | None:
         """Warm selected sources independently; use one existing REST/owner pass.
 
-        Cohort selection is external to this observer. No implicit admission,
-        no rotation of warmed subscriptions merely because a peer is ready.
+        Cohort selection is external to this observer. No implicit admission.
+        Bounded fair native-source rotation (owner CR 2026-12-22): only proven
+        actionable or near-entry hosts keep a source past the warm-up turn;
+        every other warmed lease rotates out and rejoins the fairness queue.
         """
         capacity = self._hub.flow_only_capacity
         self._native_activity_candidates = ()
@@ -994,12 +1005,17 @@ class PatternFlowObserver:
                 symbol: stamp for symbol, stamp in self._native_pool_late_recovery.items()
                 if now - stamp < NATIVE_PROBE_TURN_MS
             }
-            # Preserve actionable hosts and the existing warm-up turn.
-            # A genuinely active incumbent can keep its continuous source
-            # instead of losing the warmed L200 and tape every 36 seconds.
-            # Sparse/unknown hosts still yield; idle REST discovers peers.
+            # Owner CR (2026-12-22): only proven actionable or near-entry
+            # hosts are retained past warm-up. A merely active incumbent no
+            # longer holds its slot; sparse/unknown hosts still yield to one
+            # positively active unwatched peer, and evicted leases rejoin the
+            # fairness queue at the back instead of keeping a source.
             self._native_pool_served = {
                 cid: stamp for cid, stamp in self._native_pool_served.items()
+                if cid in by_id
+            }
+            self._native_pool_turn = {
+                cid: stamp for cid, stamp in self._native_pool_turn.items()
                 if cid in by_id
             }
             self._native_activity = {symbol: hint for symbol, hint in self._native_activity.items()
@@ -1014,7 +1030,7 @@ class PatternFlowObserver:
             early_sparse = set()
 
             def rank(item):
-                symbol, (record, _) = item
+                symbol, (record, box) = item
                 prior = self._native_pool.get(symbol)
                 same = prior is not None and self._same_recent_host(record, prior[0])
                 hint = self._native_activity.get(symbol)
@@ -1033,7 +1049,11 @@ class PatternFlowObserver:
                     and age >= NATIVE_PROBE_TURN_MS
                     and 0 <= last_turn - started < RECENT_BOX_WINDOW_MS
                 )
-                if same and prior[0] in self._native_pool_actionable:
+                if same and (prior[0] in self._native_pool_actionable or box):
+                    # Proven actionable trigger or near-entry Box lease: the
+                    # only hosts retained past the warm-up turn (owner CR
+                    # 2026-12-22). Near-entry is the source owner's own
+                    # BOX_ENTRY_READY phase, not tape activity.
                     tier = 0
                 elif same and (0 <= age < NATIVE_PROBE_TURN_MS or missed_warm_turn):
                     tier = 1
@@ -1054,18 +1074,27 @@ class PatternFlowObserver:
                 else:
                     # Fresh peers get a fair turn after warm-up.
                     tier = 2
-                # A warm sparse host yields only to positive activity, never
-                # to an unknown/sparse peer before the ordinary turn ends.
-                activity_rank = (0 if active is True else
+                # A watched incumbent's own tape activity no longer retains its
+                # source past the warm-up turn. Within the rotating tier the
+                # fairness queue strictly precedes activity: the monotonic
+                # turn stamp cannot tie, so activity_rank remains only as the
+                # documented early-sparse tiebreak/expression and can never
+                # reorder waiting peers. A warm sparse host still yields only
+                # to one positively active unwatched peer via the tier-1
+                # live recheck, never to an unknown/sparse peer before the
+                # ordinary turn ends.
+                activity_rank = (0 if active is True and prior is None else
                                  1 if symbol in early_sparse else
                                  3 if active is False else 2)
-                return (tier, activity_rank,
-                        self._native_pool_served.get(record.candidate_id, -1))
+                return (tier, self._native_pool_turn.get(record.candidate_id, -1),
+                        activity_rank)
             for symbol, pair in sorted(eligible.items(), key=rank):
                 if len(selected) >= capacity:
                     break
                 selected[symbol] = pair
                 self._native_pool_served[pair[0].candidate_id] = now
+                self._native_pool_turn[pair[0].candidate_id] = \
+                    self._next_native_turn()
         else:
             # A pinned handoff may only advance already-owned peer cursors.
             for symbol, pair in eligible.items():
@@ -1081,6 +1110,11 @@ class PatternFlowObserver:
                     released = self._hub.release_flow_only(symbol)
                     if released and symbol in early_sparse:
                         self._native_stage("early_sparse_rotation")
+                    # A rotated-out lease joins the back of the fairness
+                    # queue; its monotonically increasing turn stamp cannot
+                    # outrank peers still waiting for this cycle.
+                    self._native_pool_turn[previous[0][0]] = \
+                        self._next_native_turn()
                     del self._native_pool[symbol]
                     self._native_pool_unready_since.pop(symbol, None)
                     self._native_pool_started.pop(symbol, None)
@@ -2996,6 +3030,8 @@ class PatternFlowObserver:
         self._native_pool_unready_since.clear()
         self._native_pool_late_recovery.clear()
         self._native_pool_served.clear()
+        self._native_pool_turn.clear()
+        self._native_turn_counter = 0
         self._native_pool_started.clear()
         self._native_pool_actionable.clear()
         self._native_activity.clear()

@@ -1299,6 +1299,209 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def _native_pool_fixture(self, symbols, *, capacity):
+        from terminal.market_data.impulse_observation import ObservedPrint
+        records = []
+        for index, symbol in enumerate(symbols):
+            record = _candidate()
+            record.candidate_id = str(index)
+            record.symbol = SimpleNamespace(value=symbol)
+            record.snapshot_sha256 = "a" * 64
+            record.updated_at_ms = 180_000
+            records.append(record)
+        clock = [240_000]
+        contexts = {}
+        released = []
+
+        def subscribe(symbol):
+            return contexts.setdefault(symbol, SimpleNamespace(symbol=symbol))
+
+        def release(symbol):
+            released.append(symbol)
+            contexts.pop(symbol, None)
+            return True
+
+        def detach(context):
+            symbol = context.symbol
+            offsets = (21000, 15000, 1500) if symbol == symbols[0] else ()
+            return {"tape": {"symbol": symbol, "generation": 1, "invalid_frames": 0,
+                             "prints": tuple(ObservedPrint(
+                                 str(i), clock[0]-age, i, "Buy", Decimal("100"),
+                                 Decimal("1"), clock[0]-age)
+                                 for i, age in enumerate(offsets))},
+                    "subscription_acks": {topic: {"received_at_ms": 210_000}
+                                          for topic in ("orderbook.200."+symbol,
+                                                        "publicTrade."+symbol)}}
+
+        def checkpoint(lease, detached, cached, **kwargs):
+            context = lease[2]
+            return None, context, SimpleNamespace(symbol=context.symbol, generation=1)
+
+        hub = SimpleNamespace(flow_only_capacity=capacity, list_contexts=lambda: (),
+                              subscribe_flow_only=subscribe, release_flow_only=release,
+                              private_passive_wedge_snapshot=detach)
+        rest = _REST({}, {}, {})
+        observer = PatternFlowObserver(
+            hub, rest, "unused", clock_ms=lambda: clock[0],
+            get_candidates=lambda: tuple(records))
+        observer.bind_native_monitor_selection(
+            lambda candidates: tuple(r.candidate_id for r in candidates))
+        patches = (
+            patch.object(observer, "_boundary_scope", return_value=("LONG",)),
+            patch.object(observer, "_observe_selected_boundary",
+                         side_effect=lambda r, c: (r, 0, c)),
+            patch.object(observer, "_native_cursor_checkpoint", side_effect=checkpoint),
+            patch("terminal.market_data.pattern_flow_observer.recent_wedge_window",
+                  return_value=None))
+        return records, clock, contexts, released, observer, rest, patches
+
+    def test_native_pool_rotates_mere_activity_incumbent_after_warmup(self):
+        # Owner CR 2026-12-22: tape activity alone must not retain a native
+        # source past the warm-up turn; the fresh peer gets the slot. The
+        # pre-existing missed_warm_turn rule may grant exactly one revision
+        # of an already proven cursor; served refresh prevents a repeat.
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(("BTCUSDT", "XRPUSDT"), capacity=1)
+        try:
+            with patches[0], patches[1], patches[2], patches[3]:
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT"})
+                self.assertEqual(observer._native_activity["BTCUSDT"], (clock[0], True))
+                clock[0] += NATIVE_PROBE_TURN_MS
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT"})
+                self.assertEqual(released, [])
+                clock[0] += 1
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"XRPUSDT"})
+                self.assertEqual(released, ["BTCUSDT"])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_retains_actionable_host_past_warmup(self):
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(("BTCUSDT", "XRPUSDT"), capacity=1)
+        try:
+            with patches[0], patches[1], patches[2], patches[3]:
+                observer._sync_native_pool(tuple(records), clock[0])
+                identity = observer._native_pool["BTCUSDT"][0]
+                clock[0] += NATIVE_PROBE_TURN_MS
+                # Exactly one pass: the recompute at the end of the next sync
+                # clears this set again when no host proves actionable.
+                observer._native_pool_actionable = {identity}
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT"})
+                self.assertEqual(released, [])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_retains_near_entry_box_host_past_warmup(self):
+        # BOX_ENTRY_READY is the source owner's near-entry proof; such a lease
+        # is retained past warm-up like an actionable host (owner CR). The
+        # host must NOT be actionable here: retention has to come solely from
+        # the near-entry tier, not from the actionable set recompute.
+        from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(("BTCUSDT", "XRPUSDT"), capacity=1)
+        box, xrp = records
+        box.signal_snapshot = {"pattern": "IKIGAI_BOX",
+                               "source_box_candidate_id": "box-plan-1"}
+        state = dict(box.robot_state)
+        state["phase"] = "BOX_ENTRY_READY"
+        box.robot_state = state
+        capture_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(capture_dir.cleanup)
+        observer._box_capture_path = Path(capture_dir.name) / "box.json"
+        observer.bind_box_entry_callback(lambda *args, **kwargs: None)
+        try:
+            with patches[0], patches[1], patches[2], patches[3], patch.object(
+                    observer, "_observe_selected_box",
+                    side_effect=lambda r, c: (r, 0, c)), patch(
+                    "terminal.market_data.pattern_flow_observer.recent_box_window",
+                    return_value=object()), patch(
+                    "terminal.market_data.pattern_flow_observer.native_fixed_window_actionable",
+                    return_value=False):
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT"})
+                clock[0] += NATIVE_PROBE_TURN_MS
+                observer._sync_native_pool(tuple(records), clock[0])
+                self.assertEqual(set(contexts), {"BTCUSDT"})
+                self.assertEqual(released, [])
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_rotation_no_starvation_with_mixed_activity(self):
+        # Owner CR 2026-12-22, multi-cycle check: across several rotation
+        # cycles the fairness clock, not tape activity or candidate_id order,
+        # must distribute native-source turns. BTC is permanently liquid;
+        # sparse peers must receive equal bounded turns. Regression: equal
+        # per-pass wall-clock stamps once resolved ties by candidate_id sort
+        # order, locking a 50/50/25/25/25 share split instead of 40% each.
+        flow = "terminal.market_data.pattern_flow_observer"
+        symbols = ("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT", "SOLUSDT")
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(symbols, capacity=2)
+        turns = {symbol: 0 for symbol in symbols}
+        try:
+            with patches[0], patches[1], patches[2], patches[3], patch(
+                    flow + ".NATIVE_PROBE_TURN_MS", 3600):
+                for _ in range(120):
+                    observer._sync_native_pool(tuple(records), clock[0])
+                    for symbol in contexts:
+                        turns[symbol] += 1
+                    clock[0] += 1000
+                shares = sorted(turns.values())
+                self.assertGreaterEqual(shares[0], 44, turns)
+                self.assertLessEqual(shares[-1], 52, turns)
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
+    def test_native_pool_bounded_waiting_with_rotating_activity_hints(self):
+        # Owner CR 2026-12-22: activity hints change every pass (a different
+        # unwatched peer is "hot" each time, as idle REST probing reports).
+        # The fairness queue must still bound every candidate's waiting time
+        # between native-source turns; no hint pattern may reorder the queue.
+        flow = "terminal.market_data.pattern_flow_observer"
+        symbols = ("BTCUSDT", "ETHUSDT", "XRPUSDT", "ADAUSDT")
+        records, clock, contexts, released, observer, rest, patches = \
+            self._native_pool_fixture(symbols, capacity=2)
+        turns = {symbol: 0 for symbol in symbols}
+        last_seen = {symbol: None for symbol in symbols}
+        max_gap = {symbol: 0 for symbol in symbols}
+        try:
+            with patches[0], patches[1], patches[2], patches[3], patch(
+                    flow + ".NATIVE_PROBE_TURN_MS", 3600):
+                for step in range(100):
+                    hot = symbols[step % len(symbols)]
+                    for symbol in symbols:
+                        observer._native_activity[symbol] = (
+                            clock[0], symbol == hot)
+                    observer._sync_native_pool(tuple(records), clock[0])
+                    for symbol in contexts:
+                        turns[symbol] += 1
+                        if last_seen[symbol] is not None:
+                            max_gap[symbol] = max(
+                                max_gap[symbol], step - last_seen[symbol])
+                        last_seen[symbol] = step
+                    clock[0] += 1000
+                for symbol in symbols:
+                    max_gap[symbol] = max(
+                        max_gap[symbol], 99 - last_seen[symbol])
+                shares = sorted(turns.values())
+                self.assertGreaterEqual(shares[0], 42, turns)
+                self.assertLessEqual(shares[-1], 58, turns)
+                self.assertTrue(all(gap <= 10 for gap in max_gap.values()),
+                                max_gap)
+                self.assertEqual(rest.requests, [])
+        finally:
+            observer.close()
+
     def test_native_activity_invalid_response_is_unknown_and_probe_shares_cadence(self):
         clock = [240_000]
         rest = _REST({"retCode": 1}, {}, {})
