@@ -20,7 +20,7 @@ from terminal.market_data.impulse_observation import ObservedPrint, audit_recent
 from terminal.market_data.research_l2_rest_anchor import _valid_side, _vendor_id
 from terminal.market_data.sustained_absorption import (
     AbsorptionObservation, AvailablePrint, ReconstructedBook,
-    observe_sustained_absorption,
+    causal_book_baseline, latest_pre_window_index, observe_sustained_absorption,
 )
 
 
@@ -192,7 +192,7 @@ class L200BookCursor:
             if cut < earliest:
                 break
             prior = states[i - 1]
-            if prior.event_ms < cut and prior.available_at_ms <= cut:
+            if causal_book_baseline(prior, cut):
                 return cut
         return None
 
@@ -202,9 +202,8 @@ class L200BookCursor:
                    for item in self.states):
             return "WINDOW_INCOMPLETE", ()
         states = tuple(item for item in self.states if item.event_ms < end)
-        baseline = next((i for i in range(len(states)-1, -1, -1)
-                         if states[i].event_ms < start), None)
-        if baseline is None or states[baseline].available_at_ms > start:
+        baseline = latest_pre_window_index(states, start)
+        if baseline is None or not causal_book_baseline(states[baseline], start):
             return "BASELINE_NOT_AVAILABLE", ()
         if any(item.available_at_ms > decision for item in states[baseline:]):
             return "INVALID_RECEIPT", ()
@@ -643,10 +642,10 @@ def native_window_failure_detail(snapshot, cursor, *, decision_ms, reason):
                 return "detail_window_stale_tape"
             return "detail_window_stale_unclassified"
         start = min(tape_end, book_end) - RECENT_BOX_WINDOW_MS
-        baseline = next((state for state in reversed(cursor.states)
-                         if state.event_ms < start), None)
+        index = latest_pre_window_index(cursor.states, start)
+        baseline = cursor.states[index] if index is not None else None
         if baseline is not None:
-            if baseline.available_at_ms > start:
+            if not causal_book_baseline(baseline, start):
                 return "detail_window_baseline_late"
             return "detail_window_baseline_unclassified"
         anchor = _vendor_id(cursor.anchor[1])
