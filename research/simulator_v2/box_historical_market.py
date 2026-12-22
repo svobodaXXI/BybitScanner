@@ -173,7 +173,7 @@ def observe_pinned_box_impulse_cut(
                 symbol, 0, state.update_id, state.engine_at_ms,
                 state.available_at_ms, state.bids, state.asks,
             )
-            append_causal_window_state(states, item, start)
+            append_causal_window_state(states, item, start, cut_ms)
             if len(states) > 1024:
                 return {**result, "status": "ARCHIVE_BOOK_UNPROVEN"}
     finally:
@@ -381,7 +381,7 @@ def sweep_pinned_box_impulse(
                 continue
             states = []
             for item in recent:
-                append_causal_window_state(states, item, start)
+                append_causal_window_state(states, item, start, cut)
             result = _archived_cut_absorption(result, tuple(states), selected)
             status = result["status"]
             if status != "ARCHIVE_FEATURES_MATCH":
