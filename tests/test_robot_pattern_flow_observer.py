@@ -5416,3 +5416,62 @@ class ObserverTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeWindowTelemetryTests(__import__("unittest").TestCase):
+    def test_bounded_failure_samples(self):
+        from types import SimpleNamespace
+        from terminal.market_data import pattern_flow_observer as module
+
+        cls = next(
+            obj for obj in vars(module).values()
+            if isinstance(obj, type)
+            and "_sample_native_window_failure" in vars(obj)
+        )
+        observer = SimpleNamespace(
+            _native_monitor_selector=True,
+            _native_pool_started={"BTCUSDT": 1000},
+        )
+        snapshot = {
+            "tape": {"generation": 1, "prints": ()},
+            "subscription_acks": {
+                "publicTrade.BTCUSDT": {"received_at_ms": 1100},
+                "orderbook.200.BTCUSDT": {"received_at_ms": 1200},
+            },
+        }
+        sample = cls._sample_native_window_failure
+        sample(observer, "BTCUSDT", {}, 3000, "window_malformed")
+        for _ in range(32):
+            sample(observer, "BTCUSDT", snapshot, 3000, "window_empty_tape")
+        self.assertEqual(len(observer._native_window_samples), 16)
+        row = observer._native_window_samples[0]
+        self.assertEqual(row["print_count"], 0)
+        self.assertIsNone(row["last_trade_ms"])
+        self.assertEqual(row["trade_ack_ms"], 1100)
+        self.assertEqual(row["lease_started_ms"], 1000)
+        self.assertEqual(row["reason"], "window_empty_tape")
+
+    def test_failure_samples_reset_on_minute_log(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from terminal.market_data import pattern_flow_observer as module
+
+        cls = next(
+            obj for obj in vars(module).values()
+            if isinstance(obj, type)
+            and "_sample_native_window_failure" in vars(obj)
+        )
+        observer = SimpleNamespace(
+            _native_monitor_selector=True,
+            _native_stage_log_ms=1000,
+            _native_stage_counts={"window_unproven": 1},
+            _native_window_samples=[{"symbol": "BTCUSDT"}],
+        )
+        with patch.object(module.LOGGER, "info") as log:
+            cls._log_native_stages(observer, 60999)
+            self.assertEqual(len(observer._native_window_samples), 1)
+            log.assert_not_called()
+            cls._log_native_stages(observer, 61000)
+            self.assertEqual(observer._native_window_samples, [])
+            self.assertEqual(observer._native_stage_counts, {})
+            self.assertEqual(log.call_count, 2)

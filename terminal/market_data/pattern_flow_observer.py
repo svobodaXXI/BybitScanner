@@ -802,6 +802,34 @@ class PatternFlowObserver:
         if self._native_monitor_selector is not None:
             self._native_stage_counts[stage] = self._native_stage_counts.get(stage, 0) + count
 
+    def _sample_native_window_failure(self, symbol, snapshot, decision, reason):
+        if self._native_monitor_selector is None:
+            return
+        try:
+            samples = getattr(self, "_native_window_samples", None)
+            if samples is None:
+                samples = self._native_window_samples = []
+            if len(samples) >= 16:
+                return
+            tape = snapshot["tape"]
+            prints = tape["prints"]
+            acks = snapshot["subscription_acks"]
+            samples.append({
+                "symbol": symbol,
+                "reason": reason,
+                "decision_ms": decision,
+                "generation": tape["generation"],
+                "lease_started_ms": self._native_pool_started.get(symbol),
+                "trade_ack_ms": acks.get(f"publicTrade.{symbol}", {}).get("received_at_ms"),
+                "book_ack_ms": acks.get(f"orderbook.200.{symbol}", {}).get("received_at_ms"),
+                "print_count": len(prints),
+                "first_trade_ms": prints[0].timestamp_ms if prints else None,
+                "last_trade_ms": prints[-1].timestamp_ms if prints else None,
+            })
+        except Exception:
+            # Diagnostics must not affect entry decisions.
+            return
+
     def _log_native_stages(self, now: int) -> None:
         if self._native_monitor_selector is None:
             return
@@ -810,6 +838,10 @@ class PatternFlowObserver:
         if now - self._native_stage_log_ms < 60_000:
             return
         LOGGER.info("Native PAPER entry stages: %s", json.dumps(self._native_stage_counts, sort_keys=True))
+        samples = getattr(self, "_native_window_samples", [])
+        if samples:
+            LOGGER.info("Native PAPER window failures: %s", json.dumps(samples, sort_keys=True))
+            samples.clear()
         self._native_stage_counts.clear()
         self._native_stage_log_ms = now
 
@@ -1204,6 +1236,7 @@ class PatternFlowObserver:
 
                 def on_window_failure(reason):
                     self._native_stage(reason)
+                    self._sample_native_window_failure(symbol, detached, decision, reason)
                     detail = native_window_failure_detail(
                         detached, cursor, decision_ms=decision, reason=reason)
                     if detail is not None:
