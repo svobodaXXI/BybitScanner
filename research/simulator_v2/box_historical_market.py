@@ -139,7 +139,7 @@ def observe_pinned_box_impulse_cut(
     from research.simulator_v2.taker_flow_archive import pinned_taker_window
     from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
     from terminal.market_data.sustained_absorption import (
-        ReconstructedBook,
+        ReconstructedBook, causal_book_baseline,
     )
 
     if direction not in ("LONG", "SHORT") or type(cut_ms) is not int:
@@ -173,7 +173,7 @@ def observe_pinned_box_impulse_cut(
                 symbol, 0, state.update_id, state.engine_at_ms,
                 state.available_at_ms, state.bids, state.asks,
             )
-            if item.event_ms < start and item.available_at_ms <= start:
+            if causal_book_baseline(item, start):
                 states = [item]
             else:
                 states.append(item)
@@ -300,7 +300,7 @@ def sweep_pinned_box_impulse(
     from itertools import groupby
     from research.simulator_v2.taker_flow_archive import pinned_taker_window
     from terminal.market_data.passive_box_replay import RECENT_BOX_WINDOW_MS
-    from terminal.market_data.sustained_absorption import ReconstructedBook
+    from terminal.market_data.sustained_absorption import ReconstructedBook, causal_book_baseline
 
     if (direction not in ("LONG", "SHORT")
             or type(known_after_ms) is not int or type(end_exclusive_ms) is not int
@@ -384,7 +384,7 @@ def sweep_pinned_box_impulse(
                 continue
             states = []
             for item in recent:
-                if item.event_ms < start and item.available_at_ms <= start:
+                if causal_book_baseline(item, start):
                     states = [item]
                 else:
                     states.append(item)

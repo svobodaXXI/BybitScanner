@@ -1569,3 +1569,15 @@ class L200WindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_shared_causal_book_baseline_boundaries():
+    from types import SimpleNamespace
+    from terminal.market_data.sustained_absorption import causal_book_baseline
+
+    for event in (999, 1000, 1001):
+        for available in (999, 1000, 1001):
+            book = SimpleNamespace(event_ms=event, available_at_ms=available)
+            assert causal_book_baseline(book, 1000) == (
+                event < 1000 and available <= 1000
+            )

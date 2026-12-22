@@ -26,6 +26,11 @@ class ReconstructedBook:
     asks: tuple[tuple[Decimal, Decimal], ...]
 
 
+def causal_book_baseline(book: ReconstructedBook, start_ms: int) -> bool:
+    """A pre-window book must be available by the window start."""
+    return book.event_ms < start_ms and book.available_at_ms <= start_ms
+
+
 @dataclass(frozen=True, slots=True)
 class AvailablePrint:
     print: TakerPrint
@@ -154,8 +159,8 @@ def observe_sustained_absorption(
                 return None
             states.append(bids if direction == "LONG" else asks)
             previous = b
-        if (not books[0].event_ms < start_ms <= books[1].event_ms
-                or books[0].available_at_ms > start_ms
+        if (not causal_book_baseline(books[0], start_ms)
+                or start_ms > books[1].event_ms
                 or start_ms-books[0].event_ms > max_quote_age_ms
                 or end_ms-books[-1].event_ms > max_quote_age_ms):
             return None
