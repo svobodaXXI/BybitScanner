@@ -1,6 +1,6 @@
 """Unified owner runtime shutdown with fake HTTP, Robot state and clock; no real process."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 import io
 import json
@@ -13,7 +13,9 @@ import subprocess
 import unittest
 from unittest import mock
 
-from terminal.application.robot_control import RobotControlRejected
+from terminal.application.robot_control import (
+    RobotControlRejected, _INTERRUPTED_STOP_SYNC_REASON,
+)
 import tools.legacy_runtime_process as legacy
 from tools.legacy_runtime_process import LegacyOwnerUnproven, ProcessInfo, select_legacy_chain
 import tools.stop_robot_runtime as shutdown
@@ -64,6 +66,10 @@ class FakeRuntime:
         self.shutdown_replies = {}
         self.reconcile_reply = (200, {"ok": True, "success": True})
         self.reconcile_state = PAUSED
+        self.synchronize_reply = (
+            200, {"ok": True, "unresolved_candidate_ids": [], "still_pending_protection": []},
+        )
+        self.robot_epoch_value = None
         self.exit_after_polls = {"telegram": 1, "backend": 1}
         self.calls = []
         self.now = 0.0
@@ -110,6 +116,20 @@ class FakeRuntime:
             if isinstance(self.reconcile_reply, Exception):
                 raise self.reconcile_reply
             return self.reconcile_reply
+        if url == BACKEND + "/api/robot/synchronize-pending-entries":
+            self.calls.append("robot:synchronize-pending-entries")
+            assert payload == {}
+            assert timeout == shutdown.MUTATION_TIMEOUT_S
+            if isinstance(self.synchronize_reply, Exception):
+                raise self.synchronize_reply
+            status, body = self.synchronize_reply
+            if (status == 200 and body.get("ok") is True
+                    and isinstance(body.get("unresolved_candidate_ids"), list)
+                    and not body.get("unresolved_candidate_ids")
+                    and isinstance(body.get("still_pending_protection"), list)
+                    and not body.get("still_pending_protection")):
+                self.robot = STOPPED
+            return status, body
         if url == BACKEND + "/api/scanner/stop":
             self.calls.append("scanner:stop")
             self.scanner_mode = "SCANNER_STOPPED"
@@ -188,6 +208,7 @@ class FakeRuntime:
         return shutdown.RuntimeShutdown(
             root=ROOT, env={}, get=self.get, post=self.post,
             robot_state=lambda: self.robot,
+            robot_epoch=lambda: self.robot_epoch_value,
             open_robot_ownership=lambda: self.robot_ownership_open,
             stop_robot_fn=self.stop_robot,
             pause_robot_fn=self.pause_robot,
@@ -2219,6 +2240,11 @@ class LegacyEntryCoverageBridgeTests(unittest.TestCase):
 
 class LegacyPaperQuiescenceTests(unittest.TestCase):
     @staticmethod
+    def _check_held_quiescence(path):
+        with shutdown.hold_legacy_paper_quiescence(path):
+            pass
+
+    @staticmethod
     def make_db(path: Path, blocker: str | None = None) -> None:
         connection = sqlite3.connect(path)
         try:
@@ -2304,7 +2330,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
             before = path.read_bytes()
             for proof in (
                 lambda: shutdown.prove_legacy_paper_quiescence(path),
-                lambda: shutdown.hold_legacy_paper_quiescence(path).__enter__(),
+                lambda: self._check_held_quiescence(path),
             ):
                 with self.assertRaisesRegex(
                     shutdown.SafeStopError, "protected PAPER exposure: MANUALUSDT",
@@ -2337,7 +2363,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
             self.make_db(path)
             for mode in ("PAPER_AUTO", "SHADOW", None):
                 with self.subTest(mode=mode):
-                    with sqlite3.connect(path) as db:
+                    with closing(sqlite3.connect(path)) as db, db:
                         db.execute(
                             "UPDATE robot_autopilot_state SET mode=? "
                             "WHERE trading_account_id='paper'", (mode,),
@@ -2346,20 +2372,20 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
                         shutdown.SafeStopError, "Autopilot OFF unproven",
                     ):
                         shutdown.prove_legacy_paper_quiescence(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("DELETE FROM robot_autopilot_state")
             with self.assertRaisesRegex(
                 shutdown.SafeStopError, "Autopilot OFF unproven",
             ):
                 shutdown.prove_legacy_paper_quiescence(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO robot_autopilot_state VALUES ('paper','OFF')")
                 db.execute("INSERT INTO robot_autopilot_state VALUES ('paper','OFF')")
             with self.assertRaisesRegex(
                 shutdown.SafeStopError, "Autopilot OFF unproven",
             ):
                 shutdown.prove_legacy_paper_quiescence(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("DELETE FROM robot_autopilot_state")
                 db.execute("INSERT INTO robot_autopilot_state VALUES ('paper','OFF')")
             shutdown.prove_legacy_paper_quiescence(path)
@@ -2380,7 +2406,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
                 with self.subTest(category=category, idx=idx, side=side):
                     path = Path(directory) / f"projection-{i}.sqlite3"
                     self.make_db(path)
-                    with sqlite3.connect(path) as db:
+                    with closing(sqlite3.connect(path)) as db, db:
                         db.execute(
                             "INSERT INTO position_projections VALUES "
                             "('paper',?,?,?, ?, ?,'synced')",
@@ -2394,7 +2420,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
             # Unrelated account remains outside the PAPER gate.
             path = Path(directory) / "other.sqlite3"
             self.make_db(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute(
                     "INSERT INTO position_projections VALUES "
                     "('other','linear','OTHERUSDT',1,'Long','1','synced')"
@@ -2407,7 +2433,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory) / "paper.sqlite3"
                     self.make_db(path)
-                    with sqlite3.connect(path) as db:
+                    with closing(sqlite3.connect(path)) as db, db:
                         db.execute(
                             "INSERT INTO position_projections VALUES "
                             "('paper','linear','BUSDT',0,'Flat','0',?)",
@@ -2425,7 +2451,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "paper.sqlite3"
             self.make_db(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute(
                     "INSERT INTO position_projections VALUES "
                     "('paper','linear','BUSDT',0,'Flat','0','synchronized')"
@@ -2446,7 +2472,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
                 with self.subTest(side=side, qty=qty):
                     path = Path(directory) / f"position-{i}.sqlite3"
                     self.make_db(path)
-                    with sqlite3.connect(path) as db:
+                    with closing(sqlite3.connect(path)) as db, db:
                         db.execute(
                             "INSERT INTO position_projections VALUES "
                             "('paper','linear','MANUALUSDT',0,?,?,'synced')",
@@ -2488,7 +2514,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
                 with self.subTest(mutation=mutation):
                     path = Path(directory) / f"blocked-{i}.sqlite3"
                     self.make_db(path)
-                    with sqlite3.connect(path) as db:
+                    with closing(sqlite3.connect(path)) as db, db:
                         db.execute(mutation)
                     with self.assertRaisesRegex(shutdown.SafeStopError, reason):
                         shutdown.prove_legacy_paper_quiescence(path)
@@ -2497,7 +2523,7 @@ class LegacyPaperQuiescenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "terminal.sqlite3"
             self.make_db(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.executescript("""
                     INSERT INTO paper_limit_orders VALUES ('paper','DONEUSDT','filled');
                     INSERT INTO paper_protection_obligations VALUES ('paper','RESOLVED');
@@ -3011,6 +3037,148 @@ class ScannerScopeTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertFalse(result.runtime_stopped)
         self.assertEqual(runtime.calls, ["scanner:stop"])
+
+
+class InterruptedStopRecoveryTests(unittest.TestCase):
+    """Штатное восстановление прерванного STOP: только точная потерянная
+    synchronize-эпоха, с повторной сверкой безопасности самим бэкендом."""
+
+    def _interrupted_runtime(self):
+        runtime = FakeRuntime(robot=STOPPED_REQUIRED)
+        epoch = (*STOPPED_REQUIRED, _INTERRUPTED_STOP_SYNC_REASON, 41, 1000)
+        runtime.robot_epoch_value = epoch
+        completed = []
+
+        def complete(actual):
+            completed.append(actual)
+            runtime.robot = STOPPED
+            return SimpleNamespace(
+                mode="ROBOT_STOPPED", recovery_status="ROBOT_STOPPED", reason=None,
+            )
+
+        return runtime, epoch, completed, complete
+
+    def test_recovers_after_synchronize_reproves_safety(self):
+        runtime, epoch, completed, complete = self._interrupted_runtime()
+        result = runtime.orchestrator(complete_interrupted_stop_fn=complete).run("all")
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("robot:synchronize-pending-entries", runtime.calls)
+        self.assertEqual(completed, [epoch])
+        self.assertIn("robot:interrupted-stop-completed", result.steps)
+        self.assertTrue(result.runtime_stopped)
+        self.assertNotIn("robot:stop", runtime.calls)
+
+    def test_requires_exact_interrupted_stop_sync_reason(self):
+        runtime = FakeRuntime(robot=STOPPED_REQUIRED)
+        runtime.robot_epoch_value = (
+            *STOPPED_REQUIRED, "manual reconciliation required", 41, 1000,
+        )
+        completed = []
+        result = runtime.orchestrator(
+            complete_interrupted_stop_fn=lambda actual: completed.append(actual),
+        ).run("all")
+        self.assertFalse(result.ok)
+        self.assertIn("STOP BLOCKED", result.message)
+        self.assertNotIn("robot:synchronize-pending-entries", runtime.calls)
+        self.assertEqual(completed, [])
+        self.assertEqual(runtime.robot, STOPPED_REQUIRED)
+
+    def test_fails_closed_on_unresolved_candidates(self):
+        runtime, _epoch, completed, complete = self._interrupted_runtime()
+        runtime.synchronize_reply = (
+            200, {"ok": True, "unresolved_candidate_ids": ["cand-1"],
+                 "still_pending_protection": []},
+        )
+        result = runtime.orchestrator(complete_interrupted_stop_fn=complete).run("all")
+        self.assertFalse(result.ok)
+        self.assertIn("STOP BLOCKED", result.message)
+        self.assertEqual(completed, [])
+        self.assertEqual(runtime.robot, STOPPED_REQUIRED)
+
+    def test_fails_closed_on_pending_protection(self):
+        runtime, _epoch, completed, complete = self._interrupted_runtime()
+        runtime.synchronize_reply = (
+            200, {"ok": True, "unresolved_candidate_ids": [],
+                 "still_pending_protection": ["cand-2"]},
+        )
+        result = runtime.orchestrator(complete_interrupted_stop_fn=complete).run("all")
+        self.assertFalse(result.ok)
+        self.assertEqual(completed, [])
+        self.assertEqual(runtime.robot, STOPPED_REQUIRED)
+
+    def test_fails_closed_when_safety_lists_are_not_explicit_empty(self):
+        for reply in (
+            (200, {"ok": True}),
+            (200, {"ok": True, "unresolved_candidate_ids": None,
+                   "still_pending_protection": None}),
+            (200, {"ok": True, "unresolved_candidate_ids": "[]",
+                   "still_pending_protection": "[]"}),
+            (200, {"ok": True, "unresolved_candidate_ids": {},
+                   "still_pending_protection": {}}),
+            (200, {"ok": True, "unresolved_candidate_ids": [],
+                   "still_pending_protection": None}),
+            (200, {"ok": True, "unresolved_candidate_ids": None,
+                   "still_pending_protection": []}),
+        ):
+            with self.subTest(reply=reply):
+                runtime, _epoch, completed, complete = self._interrupted_runtime()
+                runtime.synchronize_reply = reply
+                result = runtime.orchestrator(
+                    complete_interrupted_stop_fn=complete,
+                ).run("all")
+                self.assertFalse(result.ok)
+                self.assertIn("STOP BLOCKED", result.message)
+                self.assertEqual(completed, [])
+                self.assertEqual(runtime.robot, STOPPED_REQUIRED)
+                self.assertIn("robot:synchronize-pending-entries", runtime.calls)
+
+    def test_fails_closed_on_unknown_synchronize_outcome(self):
+        runtime, _epoch, completed, complete = self._interrupted_runtime()
+        runtime.synchronize_reply = shutdown.Unreachable("read timed out")
+        result = runtime.orchestrator(complete_interrupted_stop_fn=complete).run("all")
+        self.assertFalse(result.ok)
+        self.assertIn("STOP BLOCKED", result.message)
+        self.assertEqual(completed, [])
+        self.assertEqual(runtime.robot, STOPPED_REQUIRED)
+
+    def test_completion_without_stopped_postcondition_is_blocked(self):
+        runtime, epoch, completed, _complete = self._interrupted_runtime()
+
+        def inert(actual):
+            completed.append(actual)
+            runtime.robot = STOPPED_REQUIRED  # durable completion unproven
+            return SimpleNamespace(
+                mode="ROBOT_STOPPED", recovery_status="RECONCILIATION_REQUIRED",
+                reason=epoch[2],
+            )
+
+        result = runtime.orchestrator(complete_interrupted_stop_fn=inert).run("all")
+        self.assertFalse(result.ok)
+        self.assertIn("STOP BLOCKED", result.message)
+        self.assertEqual(completed, [epoch])
+
+    def test_read_robot_runtime_epoch_reads_full_durable_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "paper_runtime.sqlite3"
+            connection = sqlite3.connect(db)
+            connection.execute(
+                "CREATE TABLE robot_runtime_state ("
+                "trading_account_id TEXT PRIMARY KEY, mode TEXT NOT NULL,"
+                " recovery_status TEXT NOT NULL, reason TEXT,"
+                " version INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
+            )
+            connection.execute(
+                "INSERT INTO robot_runtime_state VALUES (?,?,?,?,?,?)",
+                ("paper", "ROBOT_STOPPED", "RECONCILIATION_REQUIRED",
+                 _INTERRUPTED_STOP_SYNC_REASON, 7, 1234),
+            )
+            connection.commit()
+            connection.close()
+            self.assertEqual(
+                shutdown.read_robot_runtime_epoch(db),
+                ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED",
+                 _INTERRUPTED_STOP_SYNC_REASON, 7, 1234),
+            )
 
 
 class HandoffAndCliTests(unittest.TestCase):

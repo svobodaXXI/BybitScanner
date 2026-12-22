@@ -34,7 +34,8 @@ import requests
 from urllib.parse import urlsplit
 
 from terminal.application.robot_control import (
-    RobotControlRejected, complete_interrupted_stop_after_sync_failure,
+    RobotControlRejected, _INTERRUPTED_STOP_SYNC_REASON,
+    complete_interrupted_stop_after_sync_failure,
     pause_robot, stop_robot,
 )
 from tools.legacy_runtime_process import (
@@ -59,6 +60,7 @@ NATURAL_ROBOT_DRAIN_WAIT_S = 10.0
 SCANNER_WORKER_DRAIN_WAIT_S = 15.0
 
 ROBOT_STOPPED_PAIR = ("ROBOT_STOPPED", "ROBOT_STOPPED")
+STOPPED_REQUIRED = ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED")
 ROBOT_STOPPABLE = {("ROBOT_RUNNING", "READY"), ("ROBOT_RUNNING", "PAUSED")}
 
 ABSENT = "absent"
@@ -145,6 +147,29 @@ def read_robot_state(database_path: Path) -> tuple[str, str] | None:
     except sqlite3.Error as exc:
         raise SafeStopError("durable Robot state is unreadable") from exc
     return None if row is None else (str(row[0]), str(row[1]))
+
+
+def read_robot_runtime_epoch(database_path: Path) -> tuple[str, str, str | None, int, int] | None:
+    """Full durable Robot epoch (mode, recovery_status, reason, version, updated_at_ms).
+
+    Read-only; never creates or migrates the DB. Used to bind the interrupted
+    STOP recovery to the exact epoch written by ``stop_robot``.
+    """
+    if not database_path.exists():
+        return None
+    try:
+        connection = sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT mode, recovery_status, reason, version, updated_at_ms "
+                "FROM robot_runtime_state WHERE trading_account_id = ?",
+                ("paper",),
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        raise SafeStopError("durable Robot epoch is unreadable") from exc
+    return None if row is None else (str(row[0]), str(row[1]), row[2], int(row[3]), int(row[4]))
 
 
 def read_open_robot_ownership(database_path: Path) -> bool:
@@ -387,6 +412,7 @@ class RuntimeShutdown:
         get: Callable[[str, float], tuple[int, object]] = _http_get,
         post: Callable[[str, Mapping[str, object], float], tuple[int, object]] = _http_post,
         robot_state: Callable[[], tuple[str, str] | None] | None = None,
+        robot_epoch: Callable[[], tuple[str, str, str | None, int, int] | None] | None = None,
         open_robot_ownership: Callable[[], bool] | None = None,
         stop_robot_fn: Callable[[], object] | None = None,
         pause_robot_fn: Callable[[], object] | None = None,
@@ -434,6 +460,7 @@ class RuntimeShutdown:
         self._get = get
         self._post = post
         self._robot_state = robot_state or (lambda: read_robot_state(database_path))
+        self._robot_epoch = robot_epoch or (lambda: read_robot_runtime_epoch(database_path))
         self._open_robot_ownership = open_robot_ownership or (
             lambda: read_open_robot_ownership(database_path)
         )
@@ -844,6 +871,19 @@ class RuntimeShutdown:
                         self._stop_robot()
                     steps.append("robot:stop")
                     self._mark("Robot STOPPED confirmed")
+                elif state == STOPPED_REQUIRED:
+                    # Canonical recovery of a proven interrupted STOP: only the
+                    # exact lost-synchronize epoch, with the backend itself
+                    # re-confirming pending-entry safety before the durable
+                    # completion. Any other REQUIRED reason still fails closed.
+                    self._mark("recovering interrupted Robot STOP after synchronize timeout")
+                    self._recover_interrupted_stop()
+                    steps.append("robot:interrupted-stop-completed")
+                    state = self._robot_state()
+                    if state != ROBOT_STOPPED_PAIR:
+                        raise SafeStopError(
+                            "interrupted stop completion unproven; runtime kept alive"
+                        )
                 elif state != ROBOT_STOPPED_PAIR:
                     raise SafeStopError(f"Robot state {state} requires the PAPER backend; runtime kept alive")
 
@@ -1127,6 +1167,57 @@ class RuntimeShutdown:
         # stopped. Never proceed to Robot/protection on stale state.
         self._require_scanner_stopped()
         return True
+
+    def _recover_interrupted_stop(self) -> None:
+        """Complete a proven STOP whose pending-entry response timed out.
+
+        Legal only for the exact STOPPED/RECONCILIATION_REQUIRED epoch whose
+        reason is ``_INTERRUPTED_STOP_SYNC_REASON`` -- the shape ``stop_robot``
+        writes after committing its durable STOP while the canonical
+        synchronize-pending-entries response was lost. The ambiguous original
+        POST is never replayed as such; instead the canonical endpoint must
+        itself re-confirm safety on this pass: an affirmative ``ok=true``
+        response whose ``unresolved_candidate_ids`` and
+        ``still_pending_protection`` fields are both present and exactly
+        ``[]`` -- absence, null or a wrong type is unproven and blocks the
+        recovery. Only that fresh proof permits
+        the durable completion via ``complete_interrupted_stop_after_sync_failure``.
+        Any other durable reason, owner, or synchronization outcome fails
+        closed with the runtime kept alive.
+        """
+        epoch = self._robot_epoch()
+        if (epoch is None or not isinstance(epoch, tuple) or len(epoch) != 5
+                or epoch[:2] != STOPPED_REQUIRED):
+            raise SafeStopError("interrupted stop recovery: durable epoch changed; runtime kept alive")
+        if epoch[2] != _INTERRUPTED_STOP_SYNC_REASON:
+            raise SafeStopError(
+                f"Robot state {epoch[:2]} is not a proven interrupted stop; runtime kept alive"
+            )
+        self._require_scanner_stopped()
+        self._require_autopilot_off()
+        try:
+            status, body = self._post(
+                self._backend + "/api/robot/synchronize-pending-entries", {},
+                MUTATION_TIMEOUT_S,
+            )
+        except Exception as exc:
+            raise SafeStopError(
+                "interrupted stop recovery: synchronize outcome unknown; "
+                "not retried; runtime kept alive"
+            ) from exc
+        unresolved = body.get("unresolved_candidate_ids") if isinstance(body, dict) else None
+        pending = body.get("still_pending_protection") if isinstance(body, dict) else None
+        # Safety must be affirmatively proven by the backend response itself:
+        # both evidence lists must be present and exactly empty. Absence, null
+        # or a wrong type is an unproven shape and blocks the recovery.
+        if (status != 200 or not isinstance(body, dict) or body.get("ok") is not True
+                or not isinstance(unresolved, list) or unresolved
+                or not isinstance(pending, list) or pending):
+            raise SafeStopError(
+                "interrupted stop recovery: synchronization did not prove pending-entry "
+                "safety; runtime kept alive"
+            )
+        self._complete_interrupted_stop(epoch)
 
     def _reconcile_robot(self) -> None:
         # The backend owns evidence and recovery. Never retry an ambiguous mutation.
