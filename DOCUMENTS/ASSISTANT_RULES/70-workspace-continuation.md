@@ -147,10 +147,7 @@ consume it. Detailed archive semantics remain owned by `PROJECT_RULES.md` and re
 
 ## 5.2 CONTINUATION_COMMAND_RULE
 
-The command `э` means “continue the current project workflow”. It does not mean repeat the last file, command,
-result, or `notepad` instruction. Determine the next unfinished step, reuse already received artifacts, request only
-the exact missing artifact if necessary, and return only a new result. If no new result exists, do not manufacture a
-duplicate response.
+The command `э` resumes the unfinished authorized objective. Execute the next applicable operation and its authorized dependent steps using available tools; identifying or describing the next operation is not execution. Reuse established evidence and switch to another authorized route when necessary. Stop at the requested outcome or a genuine blocker, including an explicit owner-directed iteration boundary. Report actual results and unresolved dependencies without fabricating evidence. This command grants no additional authority.
 
 ---
 
