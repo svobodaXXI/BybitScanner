@@ -9,7 +9,7 @@ venue: MARKET/marketable LIMIT fills share one residual-depth journal, fills
 register through the production coordinator ledger, and the aggregate
 STOP triggers on original prints and settles by fresh post-trigger depth.
 
-No PAPER/LIVE access, no network, no second execution engine.
+No PAPER/LIVE access, no second execution engine. DOLOUSDT may fetch public M1 on cache miss.
 """
 import argparse
 from datetime import date
@@ -21,6 +21,7 @@ import json
 
 from robot_entry_flow_evidence import normalize_bybit_taker_print
 
+from research.simulator_v2.cache import iter_cached_m1_chunks
 from research.simulator_v2.causal_timeline import merge_market_events
 from research.simulator_v2.historical_orderbook import (
     HistoricalBybitOrderBook, iter_pinned_orderbook_events,
@@ -104,13 +105,24 @@ def main():
     root = args.archive_dir
     with TemporaryDirectory(prefix=f"{symbol.lower()}-box-l2-") as directory:
         cache = Path(directory)
-        proofs = import_local_trade_range(
-            archive_dir=root, cache_dir=cache, symbol=symbol,
-            start_day=day, days=1,
-            latest_closed_boundary_ms=end,
-        )
-        if len(proofs) != 1 or proofs[0].raw_archive_sha256 != trade_sha:
-            raise ValueError("unexpected trade archive identity")
+        if args.episode == "DOLOUSDT":
+            chunks = tuple(iter_cached_m1_chunks(
+                cache_dir=root / "official-m1-cache", symbol=symbol,
+                start_ms=day_start, end_ms=end,
+                latest_closed_boundary_ms=end,
+            ))
+        else:
+            proofs = import_local_trade_range(
+                archive_dir=root, cache_dir=cache, symbol=symbol,
+                start_day=day, days=1,
+                latest_closed_boundary_ms=end,
+            )
+            if len(proofs) != 1 or proofs[0].raw_archive_sha256 != trade_sha:
+                raise ValueError("unexpected trade archive identity")
+            chunks = iter_pinned_trade_chunks(
+                cache_dir=cache, symbol=symbol, proofs=proofs,
+                latest_closed_boundary_ms=end,
+            )
         events = merge_market_events(
             iter_pinned_orderbook_events(
                 root / f"{day.isoformat()}_{symbol}_ob200.data.zip", symbol=symbol, depth=200,
@@ -119,10 +131,6 @@ def main():
                 root / f"{symbol}{day.isoformat()}.csv.gz", symbol=symbol,
                 sha256=trade_sha, start_ms=day_start, end_ms=end),
             tie_first=args.tie_first,
-        )
-        chunks = iter_pinned_trade_chunks(
-            cache_dir=cache, symbol=symbol, proofs=proofs,
-            latest_closed_boundary_ms=end,
         )
         session = VirtualReplaySession(
             simulation_run_id=f"{symbol.lower()}-box-l2", symbol=symbol,
@@ -142,7 +150,10 @@ def main():
         closed = False
         report = {"namespace": "SIMULATION",
                   "contour": "HISTORICAL_L2_BOX_CATCHUP_NATIVE_EXECUTION",
-                  "tie_first": args.tie_first}
+                  "tie_first": args.tie_first,
+                  "m1_source": "BYBIT_PUBLIC_V5_M1" if args.episode == "DOLOUSDT" else "TRADE_DERIVED_M1"}
+        if args.episode == "DOLOUSDT":
+            report["m1_sha256"] = [chunk.sha256 for chunk in chunks]
         try:
             for chunk in chunks:
                 for candle in chunk.candles:
