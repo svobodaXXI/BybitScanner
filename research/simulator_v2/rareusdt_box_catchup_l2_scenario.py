@@ -268,6 +268,17 @@ def main():
                 mark_price=session.last_committed_minute.close,
             )
             exchange = session.exchange
+            settlement = exchange.last_historical_stop_settlement
+            report["stop_settlement"] = (
+                {
+                    "trigger_at_ms": settlement.trigger_at_ms,
+                    "settled_at_ms": settlement.receipt.virtual_time_ms,
+                    "latency_ms": (
+                        settlement.receipt.virtual_time_ms - settlement.trigger_at_ms
+                    ),
+                }
+                if settlement is not None else None
+            )
             report["remaining_orders"] = {
                 "robot_limits": len(exchange.robot_limits),
                 "robot_markets": len(exchange.robot_markets),
