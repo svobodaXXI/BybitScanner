@@ -38,10 +38,13 @@ class BoxVisualReplay:
         self, robot: ConnectedSimulationRobot, observation: IkigaiObservation,
     ) -> None:
         candidate_id = robot.current_candidate_id
-        if (not candidate_id or observation.simulation_run_id != self.run_id
-                or observation.symbol != self.symbol
-                or observation.available_at_ms != robot.virtual_clock_ms()):
+        clock_ms = robot.virtual_clock_ms()
+        if not candidate_id or observation.simulation_run_id != self.run_id \
+                or observation.symbol != self.symbol \
+                or observation.available_at_ms > clock_ms:
             raise ValueError("Box visual geometry lacks current campaign identity")
+        # A pinned historical Admission (HistoricalBoxAdmission) is admitted
+        # after the observation's original close; only the future is invalid.
         f = observation.formation
         self._items.append({
             "kind": "BOX_ACCEPTED", "time_ms": observation.available_at_ms,

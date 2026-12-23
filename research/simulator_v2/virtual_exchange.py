@@ -206,6 +206,7 @@ class VirtualExchange:
         self._l2_event_kind: str | None = None
         self._l2_underdepth_order_ids: set[str] = set()
         self._l2_pending_stop: tuple[int, Decimal] | None = None
+        self._l2_pending_native_stop: tuple[int, Decimal] | None = None
         self._last_historical_stop_settlement: HistoricalStopSettlement | None = None
         self._last_historical_take_settlement: HistoricalTakeSettlement | None = None
         self._l2_deferred_stop_count = 0
@@ -247,7 +248,7 @@ class VirtualExchange:
 
     @property
     def l2_stop_pending(self) -> bool:
-        return self._l2_pending_stop is not None
+        return self._l2_pending_stop is not None or self._l2_pending_native_stop is not None
 
     @property
     def l2_unproven_entry_depth_count(self) -> int:
@@ -300,7 +301,13 @@ class VirtualExchange:
     def _register_historical_robot_market(
         self, request: MarketRequest, *, submitted_at_ms: int,
     ) -> None:
-        """Register an isolated native intent; execution remains fail-closed."""
+        """Register one native Robot MARKET intent for a later L2 sweep fill.
+
+        Multi-order native mode (Box catch-up grid beside resting LIMITs and
+        an aggregate STOP) is supported: coexistence and non-flat exposure are
+        allowed. Fill chronology stays strict: a MARKET fills only on a book
+        strictly after submission, so no same-millisecond marker is needed.
+        """
         if not isinstance(request, MarketRequest):
             raise TypeError("MarketRequest required")
         if (type(submitted_at_ms) is not int
@@ -312,21 +319,14 @@ class VirtualExchange:
                 or not 0 < submitted_at_ms - self._l2_book.available_at_ms <= 2000
                 or self._pending is not None or self._active_protection is not None
                 or self._l2_pending_stop is not None
-                or self._robot_limits or self._robot_markets
-                or self._robot_stop is not None
+                or self._l2_pending_native_stop is not None
                 or request.order_id in self._seen_order_ids):
-            raise ValueError("fresh isolated historical MARKET cut required")
-        if self.account.snapshot(
-            as_of_ms=submitted_at_ms, mark_price=self._l2_book.best_bid[0],
-        ).position_quantity != 0:
-            raise ValueError("historical MARKET registration requires flat account")
+            raise ValueError("causal historical MARKET registration required")
         self._seen_order_ids.add(request.order_id)
         self._robot_markets[request.order_id] = (request, submitted_at_ms)
         self._events.append(OrderEvent(
             request.order_id, "SUBMITTED", submitted_at_ms, order_type="MARKET",
         ))
-        self._l2_event_at_ms = submitted_at_ms
-        self._l2_event_kind = "SUBMIT"
 
     def synchronize_robot_limits(
         self, requests: tuple[RobotLimitRequest, ...], *, synchronized_at_ms: int,
@@ -337,6 +337,49 @@ class VirtualExchange:
         retain their original submission minute and therefore cannot be made
         artificially younger or older by repeated Robot reconciliation.
         """
+        if self.execution_mode == "HISTORICAL_L2":
+            # The native coordinator may reconcile at any delivered L2 cut;
+            # archived events continue strictly after it.
+            if self._pending is not None or self._active_protection is not None:
+                raise ValueError("legacy and native Robot exchange modes cannot mix")
+            if (self._l2_event_at_ms is None
+                    or not isinstance(synchronized_at_ms, int)
+                    or synchronized_at_ms < self._l2_event_at_ms
+                    or not isinstance(requests, tuple)):
+                raise ValueError(
+                    "Robot LIMIT sync requires a delivered historical L2 cut")
+            incoming: dict[str, RobotLimitRequest] = {}
+            for item in requests:
+                if not isinstance(item, RobotLimitRequest):
+                    raise TypeError("RobotLimitRequest tuple required")
+                if item.entry.order_id in incoming:
+                    raise ValueError("duplicate native Robot LIMIT identity")
+                incoming[item.entry.order_id] = item
+            for order_id, (prior, _sub) in self._robot_limits.items():
+                current = incoming.get(order_id)
+                if current is not None and current != prior:
+                    raise ValueError("native Robot LIMIT changed without durable amendment")
+            if any(order_id in self._seen_order_ids and order_id not in self._robot_limits
+                   for order_id in incoming):
+                raise ValueError("native Robot order identity already retired")
+            next_limits: dict[str, tuple[RobotLimitRequest, int]] = {}
+            for order_id, item in incoming.items():
+                if order_id in self._robot_limits:
+                    next_limits[order_id] = self._robot_limits[order_id]
+                else:
+                    if order_id in self._seen_order_ids:
+                        raise ValueError("native Robot order identity already retired")
+                    next_limits[order_id] = (item, synchronized_at_ms)
+                    self._seen_order_ids.add(order_id)
+                    self._events.append(OrderEvent(
+                        order_id, "SUBMITTED", synchronized_at_ms, order_type="LIMIT",
+                    ))
+            for order_id in self._robot_limits.keys() - next_limits.keys():
+                self._events.append(OrderEvent(
+                    order_id, "CANCELLED", synchronized_at_ms, order_type="LIMIT",
+                ))
+            self._robot_limits = next_limits
+            return
         if self.execution_mode != "OHLC_M1":
             raise ValueError("native Robot LIMIT sync requires OHLC_M1")
         if self._pending is not None or self._active_protection is not None:
@@ -355,6 +398,9 @@ class VirtualExchange:
             current = incoming.get(order_id)
             if current is not None and current != prior:
                 raise ValueError("native Robot LIMIT changed without durable amendment")
+        if any(order_id in self._seen_order_ids and order_id not in self._robot_limits
+               for order_id in incoming):
+            raise ValueError("native Robot order identity already retired")
         next_limits: dict[str, tuple[RobotLimitRequest, int]] = {}
         for order_id, item in incoming.items():
             if order_id in self._robot_limits:
