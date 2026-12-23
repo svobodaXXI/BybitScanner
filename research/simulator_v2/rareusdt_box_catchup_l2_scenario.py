@@ -81,43 +81,62 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive_dir", type=Path)
     parser.add_argument("--tie-first", choices=("L2", "TRADE"), default="L2")
+    parser.add_argument("--episode", choices=("RAREUSDT", "DOLOUSDT"), default="RAREUSDT")
     args = parser.parse_args()
+    if args.episode == "DOLOUSDT":
+        symbol = "DOLOUSDT"
+        day = date(2026, 11, 29)
+        trade_sha = "ebbcf61b619c035e8aec378523cdebd5f0e59bdd894517fead141d4edfccf0d6"
+        book_sha = "417fdb7660e1c2444ebd250d1fa6b9e498c047dfdd730f1ffa84871cdd559d27"
+        day_start = 1795910400000
+        end = day_start + 86400000
+        approved = 1795959205403
+        admission = ((approved + 59999) // 60000) * 60000
+        decision = 1795958700000
+        formation = "5m:SHORT:1795951500000:1795954500000"
+        tick, quantity = "0.00001", "14240"
+    else:
+        symbol, day, trade_sha, book_sha = SYMBOL, DAY, TRADE_SHA, BOOK_SHA
+        day_start, end = DAY_START_MS, END
+        approved, admission, decision = APPROVED_MS, ADMISSION_M1_MS, DECISION_MS
+        formation = FORMATION_ID
+        tick, quantity = "0.000001", "18692"
     root = args.archive_dir
-    with TemporaryDirectory(prefix="rareusdt-box-l2-") as directory:
+    with TemporaryDirectory(prefix=f"{symbol.lower()}-box-l2-") as directory:
         cache = Path(directory)
         proofs = import_local_trade_range(
-            archive_dir=root, cache_dir=cache, symbol=SYMBOL,
-            start_day=DAY, days=1,
-            latest_closed_boundary_ms=LATEST_CLOSED_BOUNDARY_MS,
+            archive_dir=root, cache_dir=cache, symbol=symbol,
+            start_day=day, days=1,
+            latest_closed_boundary_ms=end,
         )
-        if len(proofs) != 1 or proofs[0].raw_archive_sha256 != TRADE_SHA:
+        if len(proofs) != 1 or proofs[0].raw_archive_sha256 != trade_sha:
             raise ValueError("unexpected trade archive identity")
         events = merge_market_events(
             iter_pinned_orderbook_events(
-                root / BOOK_PATH, symbol=SYMBOL, depth=200,
-                sha256=BOOK_SHA, end_exclusive_ms=END),
+                root / f"{day.isoformat()}_{symbol}_ob200.data.zip", symbol=symbol, depth=200,
+                sha256=book_sha, end_exclusive_ms=end),
             iter_pinned_taker_events(
-                root / f"{SYMBOL}2026-11-23.csv.gz", symbol=SYMBOL,
-                sha256=TRADE_SHA, start_ms=DAY_START_MS, end_ms=END),
+                root / f"{symbol}{day.isoformat()}.csv.gz", symbol=symbol,
+                sha256=trade_sha, start_ms=day_start, end_ms=end),
             tie_first=args.tie_first,
         )
         chunks = iter_pinned_trade_chunks(
-            cache_dir=cache, symbol=SYMBOL, proofs=proofs,
-            latest_closed_boundary_ms=LATEST_CLOSED_BOUNDARY_MS,
+            cache_dir=cache, symbol=symbol, proofs=proofs,
+            latest_closed_boundary_ms=end,
         )
         session = VirtualReplaySession(
-            simulation_run_id="rareusdt-box-l2", symbol=SYMBOL,
+            simulation_run_id=f"{symbol.lower()}-box-l2", symbol=symbol,
             initial_balance=D("1000"), taker_fee_rate=D("0.0006"),
             maker_fee_rate=D("0.0006"),
             ikigai_scanner_config=IkigaiScannerConfig(timeframes=("5m",)),
             execution_mode="HISTORICAL_L2",
         )
         terms = BoxSimulationRiskTerms(
-            D("0.000001"), D("18692"), D("1"), D("1"),
+            D(tick), D(quantity), D("1"), D("1"),
             D("1000"), D("300"), D("0.0006"), D("0.0006"),
             D("0"), D("0"))
         pending = _buckets(events)
-        book = HistoricalBybitOrderBook(symbol=SYMBOL, depth=200)
+        book = HistoricalBybitOrderBook(symbol=symbol, depth=200)
         robot = None
         admitted = False
         closed = False
@@ -168,20 +187,20 @@ def main():
                     session.step(candle)
                     if closed:
                         break
-                    if candle.end_ms != ADMISSION_M1_MS or admitted:
+                    if candle.end_ms != admission or admitted:
                         continue
                     observation = next(
                         item for item in session.ikigai_scanner.observations
-                        if item.formation_id == FORMATION_ID
+                        if item.formation_id == formation
                     )
                     robot = ConnectedSimulationRobot(
                         session, tick_size=terms.tick_size, terms=terms)
                     preview = robot.prepare_candidate(
                         observation,
-                        decision_time_ms=DECISION_MS,
-                        approved_at_ms=APPROVED_MS,
+                        decision_time_ms=decision,
+                        approved_at_ms=approved,
                     )
-                    quote = robot.market_book(SYMBOL)
+                    quote = robot.market_book(symbol)
                     report["classification_book"] = {
                         "best_bid": str(quote.bids[0].price.value),
                         "best_ask": str(quote.asks[0].price.value),
