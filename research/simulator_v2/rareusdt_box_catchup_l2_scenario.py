@@ -139,6 +139,22 @@ def main():
                             if admitted:
                                 robot.advance_historical_event_clock(stamp)
                             _deliver(session.exchange, bucket, book)
+                            if admitted and not closed:
+                                fills = session.account.fills[fills_index:]
+                                venue_events = session.exchange.events
+                                receipts = tuple(
+                                    event for event in venue_events[events_index:]
+                                    if event.kind in RECEIPT_KINDS)
+                                if fills or receipts:
+                                    robot.after_historical_events(fills, receipts)
+                                    robot._synchronize_exchange()
+                                fills_index = len(session.account.fills)
+                                events_index = len(venue_events)
+                                if any(event.kind in {"STOP_FILLED", "TAKE_FILLED"}
+                                       for event in receipts):
+                                    closed = True
+                                if closed:
+                                    break
                     except ValueError as error:
                         if "deferred native STOP" not in str(error):
                             raise
@@ -149,20 +165,6 @@ def main():
                         }
                         closed = True
                         break
-                    if admitted and not closed:
-                        fills = session.account.fills[fills_index:]
-                        venue_events = session.exchange.events
-                        receipts = tuple(
-                            event for event in venue_events[events_index:]
-                            if event.kind in RECEIPT_KINDS)
-                        if fills or receipts:
-                            robot.after_historical_events(fills, receipts)
-                            robot._synchronize_exchange()
-                        fills_index = len(session.account.fills)
-                        events_index = len(venue_events)
-                        if any(event.kind in {"STOP_FILLED", "TAKE_FILLED"}
-                               for event in receipts):
-                            closed = True
                     session.step(candle)
                     if closed:
                         break
