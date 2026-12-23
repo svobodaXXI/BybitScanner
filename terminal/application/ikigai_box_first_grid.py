@@ -203,33 +203,26 @@ def _build_box_impulse_limit_intent_for_account(
             return _box_reject(rejection, "INTENT_RECEIPT_MISSING")
         bound, flow = receipt.absorption, receipt.print_transition
         metric = bound.observation
-        if (bound.candidate_id != record.candidate_id
-                or bound.state_revision != record.state_revision
-                or bound.snapshot_sha256 != record.snapshot_sha256
-                or bound.symbol != record.symbol.value or metric.symbol != bound.symbol
-                or type(bound.generation) is not int or bound.generation < 0
-                or metric.generation != bound.generation or metric.direction != direction
-                or receipt.source_complete is not False or receipt.trading_authorized is not False
-                or metric.source_complete is not False or metric.trading_authorized is not False
-                or receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS
-                or not record.updated_at_ms < receipt.start_ms < receipt.end_ms
-                <= bound.available_at_ms <= now_ms <= receipt.end_ms + RECENT_BOX_MAX_AGE_MS
-                or flow.known_at_ms != bound.available_at_ms
-                or metric.decision_ms != bound.available_at_ms
-                or len(metric.windows) != 2
-                or metric.windows[0].start_ms != receipt.start_ms
-                or metric.windows[0].end_ms != metric.windows[1].start_ms
-                or metric.windows[-1].end_ms != receipt.end_ms
-                or type(receipt.matched_prints) is not int or receipt.matched_prints <= 0
-                or not isinstance(receipt.print_facts_sha256, str)
-                or len(receipt.print_facts_sha256) != 64
-                or any(ch not in "0123456789abcdef" for ch in receipt.print_facts_sha256)
-                or metric.adverse_quote_break is not False
-                or metric.minimum_depth_notional <= 0
-                or not metric.repeated_recovery_observed
-                or not (flow.buy_wave_accelerating if direction == "LONG"
-                        else flow.sell_wave_accelerating)):
-            return _box_reject(rejection, "INTENT_RECEIPT_PROOF")
+        if (bound.candidate_id != record.candidate_id or bound.state_revision != record.state_revision or bound.snapshot_sha256 != record.snapshot_sha256 or bound.symbol != record.symbol.value or metric.symbol != bound.symbol):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_IDENTITY")
+        if (type(bound.generation) is not int or bound.generation < 0 or metric.generation != bound.generation or metric.direction != direction):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_GENERATION_DIRECTION")
+        if (receipt.source_complete is not False or receipt.trading_authorized is not False or metric.source_complete is not False or metric.trading_authorized is not False):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_AUTHORITY")
+        if (receipt.end_ms - receipt.start_ms != RECENT_BOX_WINDOW_MS or not record.updated_at_ms < receipt.start_ms < receipt.end_ms <= bound.available_at_ms <= now_ms <= receipt.end_ms + RECENT_BOX_MAX_AGE_MS or flow.known_at_ms != bound.available_at_ms or metric.decision_ms != bound.available_at_ms):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_CLOCK")
+        if (len(metric.windows) != 2 or metric.windows[0].start_ms != receipt.start_ms or metric.windows[0].end_ms != metric.windows[1].start_ms or metric.windows[-1].end_ms != receipt.end_ms):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_WINDOWS")
+        if (type(receipt.matched_prints) is not int or receipt.matched_prints <= 0 or not isinstance(receipt.print_facts_sha256, str) or len(receipt.print_facts_sha256) != 64 or any((ch not in '0123456789abcdef' for ch in receipt.print_facts_sha256))):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_PRINTS")
+        if metric.adverse_quote_break is not False:
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_ADVERSE_QUOTE_BREAK")
+        if metric.minimum_depth_notional <= 0:
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_MINIMUM_DEPTH")
+        if not metric.repeated_recovery_observed:
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_REPEATED_RECOVERY")
+        if (not (flow.buy_wave_accelerating if direction == 'LONG' else flow.sell_wave_accelerating)):
+            return _box_reject(rejection, "INTENT_RECEIPT_PROOF_ACCELERATION")
         if (not isinstance(book, NormalizedOrderBook)
                 or book.symbol != source.symbol or book.health is not BookHealth.READY
                 or type(book.received_at_ms) is not int

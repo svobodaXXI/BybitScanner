@@ -253,6 +253,9 @@ def observe_sustained_absorption(
         windows = tuple(RecoveryWindow(
             start_ms+i*window_ms, start_ms+(i+1)*window_ms, *t
         ) for i,t in enumerate(totals))
+        if symbol == "AXISUSDT":
+            contra = [x.print for x in prints if x.print.side == ("Sell" if direction == "LONG" else "Buy")]
+            print("ABSORPTION_AUDIT", decision_ms, "contra", len(contra), "ties", sum(x.event_ms in book_times for x in contra), "recovery", [str(w.compatible_recovery_notional) for w in windows], "break", broke)
         return AbsorptionObservation(
             symbol, direction, generation, decision_ms, levels,
             initial_depth, minimum_depth, depth(states[prior]), broke, windows
