@@ -471,6 +471,53 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertIsNone(exchange._l2_pending_stop)
         self.assertEqual(exchange.events[-1].kind, "STOP_FILLED")
 
+    def test_native_l2_stop_waits_and_clears_linked_orders(self):
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.virtual_exchange import LimitRequest, RobotLimitRequest
+
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+
+        def book(offset, sequence, bid, ask, depth="3"):
+            return BookState("BTCUSDT", stamp + offset, stamp + offset,
+                             sequence, sequence,
+                             ((D(bid), D(depth)),), ((D(ask), D("3")),))
+
+        exchange.on_historical_book(book(0, 1, "99", "100"))
+        exchange.submit_robot_market(
+            MarketRequest("native-entry", "BUY", D("1")), submitted_at_ms=stamp)
+        entry = exchange.on_historical_book(book(1, 2, "99", "100"))
+        self.assertIsNotNone(entry)
+        linked = (
+            RobotLimitRequest(LimitRequest("resting-entry", "BUY", D("1"), D("95")), False),
+            RobotLimitRequest(LimitRequest("resting-take", "SELL", D("1"), D("105")), True),
+        )
+        exchange.synchronize_robot_limits(linked, synchronized_at_ms=stamp + 1)
+        exchange.synchronize_robot_stop(
+            RobotStopRequest("native-stop", "LONG", D("98")),
+            synchronized_at_ms=stamp + 1)
+        self.assertIsNone(exchange.on_historical_trade(TakerPrint(
+            "BTCUSDT", "native-trigger", stamp + 2, "Sell", D("97"), D("2"))))
+        self.assertIsNone(exchange.on_historical_book(book(500, 3, "96", "97", "0.5")))
+        self.assertTrue(exchange.l2_stop_pending)
+        self.assertEqual(exchange.account.fills, (entry,))
+        self.assertEqual(exchange.robot_limits, linked)
+        exit_fill = exchange.on_historical_book(book(1004, 4, "94", "95"))
+        self.assertIsNotNone(exit_fill)
+        self.assertEqual(exit_fill.quantity, D("1"))
+        self.assertEqual(exchange.last_historical_stop_settlement.trigger_at_ms, stamp + 2)
+        self.assertFalse(exchange.l2_stop_pending)
+        self.assertEqual(exchange.robot_limits, ())
+        self.assertIsNone(exchange.robot_stop)
+        exchange.on_historical_book(book(1005, 5, "105", "106"))
+        exchange.on_historical_book(book(1006, 6, "94", "95"))
+        self.assertEqual(exchange.account.fills, (entry, exit_fill))
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 1006, mark_price=D("94")).position_quantity, D("0"))
+
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))
         exchange.on_closed_minute(bar(0))
