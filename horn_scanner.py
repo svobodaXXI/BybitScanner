@@ -303,12 +303,14 @@ def send_broadening_observation(symbol, observation, *, timeframe, test_mode=Fal
                 }])
             response = send_photo(config.TELEGRAM_TOKEN, chat_id, observation["chart_path"],
                                   caption=caption, reply_markup=markup)
-            ok = isinstance(response, dict) and bool(response.get("ok"))
-            result.update(ok=ok, message_id=((response or {}).get("result") or {}).get("message_id")
-                          if isinstance(response, dict) else None)
+            receipt = response.get("result") if isinstance(response, dict) else None
+            message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+            ok = (isinstance(response, dict) and response.get("ok") is True
+                  and type(message_id) is int and message_id > 0)
+            result.update(ok=ok, message_id=message_id if ok else None)
         except Exception as error:
             ok = False
-            result.update(ok=False, error=str(error)[:200])
+            result.update(ok=False, error=type(error).__name__)
         append_event(result, root)
         if not ok:
             all_ok = False
