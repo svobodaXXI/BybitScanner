@@ -141,6 +141,17 @@ failure, or a nested task-transaction rejection:
 This rule does not weaken repository integrity, fail-closed protection, PAPER/LIVE
 boundaries, mandatory gates or owner runtime authority.
 
+### Automatic execution-route fallback
+
+When an authorized operation repeatedly fails to execute, including failure
+to invoke an available tool, treat this as an execution-route failure.
+Proactively switch to an independently supported authorized route.
+If owner participation is unavoidable, immediately provide one complete,
+ready-to-run operation with applicable verification and fail-closed guards.
+Do not require repeated owner prompts, agent-behavior diagnosis or manual
+discovery of alternatives. Preserve all technical gates, scope, ownership
+and approval boundaries. Do not invent a technical blocker.
+
 ### Agent-owned GitHub delivery — OWNER RULE 2026-10-10
 
 The owner is NOT a courier between ChatGPT, Codex, Claude, sandboxes and GitHub.
