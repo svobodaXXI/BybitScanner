@@ -105,6 +105,8 @@ A user must not be asked to publish assistant-authored repository changes from t
 
 ## Evidence routing
 
+Read and inspect synchronized repository files directly through GitHub at the relevant ref. Do not ask the owner to run local file-reading commands for evidence already accessible through GitHub. Use local PowerShell only for unsynchronized local changes, local archives or execution, or a confirmed GitHub access failure. Preserve local changes and return to GitHub after synchronization. This routing rule adds no approval or verification gate.
+
 Use the smallest evidence source that proves the claim:
 
 - repository text/config/doc change: GitHub diff/review plus applicable static checks;
