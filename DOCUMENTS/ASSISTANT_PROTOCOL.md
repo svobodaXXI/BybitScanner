@@ -1431,6 +1431,12 @@ Before editing, identify applicable authority, callers, tests, runtime effects, 
 dirty scope in proportion to risk. Documentation changes only when owned current state, contract, decision, or plan
 actually changes.
 
+### Reuse First — owner rule 2026-12-23
+
+Before designing a nontrivial mechanism, check existing repository implementations and the concrete source and tests of relevant mature external projects. Prefer minimal adaptation of a compatible proven implementation over designing from scratch. Verify the pinned upstream revision, license compatibility and required attribution; record the source path, relevant tests and adaptation in the existing CR/PR. Implement independently only when no suitable solution exists, compatibility prevents reuse, or a concrete advantage is established. Bound the search to the nearest evidenced blocker and expected delivery benefit, including paid infrastructure downtime. Apply to all workstreams, agents, delegations and automations within the existing implementation step, without new gates, reports or research queues. Preserve all trading contracts, causality, Admission, risk, STOP/TAKE, fail-closed and owner permissions.
+
+Authority: [owner decision #1077](https://github.com/svobodaXXI/BybitScanner/issues/1077#issuecomment-7982063644).
+
 Ordinary work follows:
 
 ```text
