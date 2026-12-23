@@ -855,9 +855,12 @@ class VirtualExchange:
             price = self._l2_sweep(
                 side="SELL" if is_long else "BUY",
                 quantity=plan.entry.quantity, limit_price=None,
+                allow_unfilled_stop=True,
             )
         finally:
             self._l2_book = prior
+        if price is None:
+            return None
         receipt = self._l2_receipt(
             plan.entry.order_id, event_at_ms=book.available_at_ms,
             side="SELL" if is_long else "BUY",
@@ -882,10 +885,12 @@ class VirtualExchange:
     def _l2_sweep(
         self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
         allow_unfilled_limit: bool = False,
+        allow_unfilled_stop: bool = False,
     ) -> Decimal | None:
         plan = self._l2_sweep_plan(
             side=side, quantity=quantity, limit_price=limit_price,
             allow_unfilled_limit=allow_unfilled_limit,
+            allow_unfilled_stop=allow_unfilled_stop,
         )
         return None if plan is None else plan[0]
 
@@ -907,6 +912,7 @@ class VirtualExchange:
     def _l2_sweep_plan(
         self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
         allow_unfilled_limit: bool = False,
+        allow_unfilled_stop: bool = False,
         remaining_levels: tuple[tuple[Decimal, Decimal], ...] | None = None,
     ) -> tuple[Decimal, tuple[tuple[Decimal, Decimal], ...]] | None:
         """Full-size-only research model; market STOP remains strictly fail-closed.
@@ -942,7 +948,7 @@ class VirtualExchange:
             or (side == "SELL" and book.best_bid[0] < limit_price)
         ):
             return None
-        if allow_unfilled_limit and limit_price is not None:
+        if allow_unfilled_stop or (allow_unfilled_limit and limit_price is not None):
             return None
         raise ValueError("historical L2 does not prove sufficient executable depth")
 
@@ -1126,9 +1132,12 @@ class VirtualExchange:
             price = self._l2_sweep(
                 side="SELL" if is_long else "BUY",
                 quantity=quantity, limit_price=None,
+                allow_unfilled_stop=True,
             )
         finally:
             self._l2_book = previous
+        if price is None:
+            return None
         receipt = self._l2_receipt(
             stop.order_id, event_at_ms=book.available_at_ms,
             side="SELL" if is_long else "BUY", quantity=quantity, price=price,
