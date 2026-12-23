@@ -60,20 +60,19 @@ architecture, implementation quality, documentation, verification, artifact inte
 **Project-wide strategic integrity — owner decision 2026-12-12.** The
 same owner principles and applicable canonical contracts govern every agent,
 workstream, task and continuation, from philosophy and intent to execution,
-evidence and communication. Apply the existing Result-first mandatory policy
-self-check before decisions/actions and before every owner-facing response;
-correct a discovered mismatch before proceeding or sending. This applies to
-routine steps, handoffs, short replies and «э», not only material transitions.
+evidence and communication. Apply Result-first when selecting or materially changing the execution path.
+Routine authorized operations require no separate behavioral self-check.
+Choose analysis depth, response length and execution granularity as needed.
 Reuse loaded current authority; refresh affected rules when an owner decision
 or credible evidence of drift makes them stale. A project rule is not optional
 because it was omitted from a delegated prompt, a previous chat, or a checklist.
-Use the applicable technical guard where one exists; the self-check does not
+Use the applicable technical guard where one exists; the policy review does not
 replace it or create additional authority, reports, repeated reads or approvals.
 Treat repeated noncompliance as an enforcement failure under 90-maintenance.md
 §§8.5–8.6, not a reason to duplicate rules.
 
 **MANDATORY OWNER MESSAGE SUMMARY — OWNER RULE 2026-12-01, simplified 2026-12-17.**
-Every owner-facing message ends with a concise bold Russian `**ИТОГ: ...**`.
+Every owner-facing message ends with a bold Russian `**ИТОГ: ...**`.
 The summary explains the evidenced outcome, what happens next and whether the
 owner must act. It is communication, never a stopping condition or substitute
 for execution. While useful authorized dependent work is available, execute it
@@ -134,13 +133,24 @@ failure, or a nested task-transaction rejection:
    audit contracts, task metadata or harness guards merely to manufacture PASS.
    A workaround requires a proven supported procedure and explicit permission;
    no permission bypasses a mandatory gate.
-4. If recovery fails, STOP with exact blocker, location of preserved diff and
+4. If recovery fails, stop that recovery route. Continue through an independently supported authorized route only if it preserves every mandatory guard. Otherwise STOP with exact blocker, location of preserved diff and
    smallest supported next action. Do not chain fallbacks or reopen transactions.
 5. Once unblocked, finish the original product delta and mandatory targeted proof,
    then STOP. Do not create another preparatory quest.
 
 This rule does not weaken repository integrity, fail-closed protection, PAPER/LIVE
 boundaries, mandatory gates or owner runtime authority.
+
+### Automatic execution-route fallback
+
+When an authorized operation repeatedly fails to execute, including failure
+to invoke an available tool, treat this as an execution-route failure.
+Proactively switch to an independently supported authorized route.
+If owner participation is unavoidable, immediately provide one complete,
+ready-to-run operation with applicable verification and fail-closed guards.
+Do not require repeated owner prompts, agent-behavior diagnosis or manual
+discovery of alternatives. Preserve all technical gates, scope, ownership
+and approval boundaries. Do not invent a technical blocker.
 
 ### Agent-owned GitHub delivery — OWNER RULE 2026-10-10
 
@@ -156,7 +166,7 @@ tree diffs, perform routine git push or run GitHub UI merge merely because an
 agent chose a read-only sandbox. A read-only agent may audit or design, but is
 not the default executor for a delivery requiring publication.
 
-If the assigned environment unexpectedly lacks write access: STOP, preserve
+If the assigned environment unexpectedly lacks write access: stop using that environment for writes, preserve
 the exact changes and evidence, state the access blocker, and use an already
 connected and permitted direct GitHub workflow if one exists. Do not initiate
 a chain of sandbox-to-sandbox transfers or invent an infrastructure workaround.
@@ -203,7 +213,7 @@ ownership, explicit owner decisions or acceptance.
 > единство философии, решений, реализации, проверки и коммуникации.
 > Мерило аутентичности — реальные действия, а не декларации.
 
-Apply the credo through the existing mandatory policy self-check below,
+Apply the credo through the Result-first principles below,
 not a separate recitation, prompt, checklist or gate. The existing core
 priority, applicable safety/approval contracts and #766 evidence feedback
 remain authoritative.
@@ -281,11 +291,10 @@ enablements; do not interrupt an emergency recovery to reorganize governance.
 All PAPER-only, LIVE prohibition, Admission, STOP/TAKE, fail-closed, merge,
 release and owner-only acceptance contracts remain binding.
 
-**Trigger:** BEFORE every assistant/agent choice of a new work item, tool
-request, Codex/Claude prompt, follow-up on «э», post-PR/CI recommendation,
-handoff or proposed acceptance action. Apply the following decision **inside
-the existing task**, not as a separate report, audit, ticket, script, form,
-dashboard, new approval gate or recurring meeting.
+**Trigger:** Apply Result-first when selecting or materially changing
+the execution path. Routine authorized dependent operations continue
+without a separate behavioral review or owner confirmation.
+All applicable technical checks and approval boundaries remain binding.
 
 1. **Owner outcome and current edge.** Respect the owner's most recent
    task-specific goal; do not automatically override an explicit geometry,
@@ -434,28 +443,15 @@ improvement record (or link its owning record); use the existing weekly audit
 for feedback, not a new checklist, recurring report, gate or monitoring service.
 Do not add ceremony to routine dependent steps.
 
-**Mandatory policy self-check (owner decisions, 2026-12-10 and 2026-12-12):**
-apply the existing anti-drift test universally, including routine choices,
-delegated prompts, tool actions, handoffs, continuations and every owner-facing
-reply. Privately check the actual choice and proposed result against the owner
-outcome, fixed owner-time priority and all applicable current contracts:
-does this action advance the nearest evidenced edge by the shortest authorized
-route, preserve safety/ownership and user work, use valid evidence, and leave
-the owner only the unavoidable next action? Before reporting, also check the
-mandatory communication/game rules in the core and routed sources, distinguish
-proof from assumptions and acceptance, and make any dependency actionable.
-Correct a mismatch before acting or sending; use the existing bounded HOLD/STOP
-route if authority or decisive safety evidence is missing. Do not turn routine
-operations into new approval gates or repeat unchanged authority/evidence.
-Use deterministic existing guards for enforceable constraints; never claim
-that repository checks verify private chat behavior. For observed recurring or
-material deviations, use the existing #766/owning record and the smallest
-enforcement improvement under 90-maintenance.md §§8.5–8.6. Use the existing
-weekly development-metrics audit to sample available real outcomes, decisions,
-actions and communications across workstreams for any applicable principle
-(not just formatting); report coverage and concrete consequences, not inferred
-compliance from missing evidence. No separate audit, checklist, new metrics,
-proof-of-compliance report or approval gate.
+**Policy review at material transitions:**
+Keep execution aligned with the owner outcome, current evidence,
+applicable contracts, safety, ownership and approval boundaries.
+Choose the depth of analysis and communication as needed.
+Routine operations and responses require no separate policy checklist.
+Use existing technical guards and correct material deviations.
+Use existing #766 feedback and weekly audits for recurring problems.
+Do not infer compliance from missing evidence or claim that repository
+checks verify private chat behavior.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only
@@ -483,7 +479,7 @@ This rule changes **priority selection and transition behavior**, not
 established protected-task/harness contracts, required checks, trading
 strategy parameters, owner-only permissions or any fail-closed condition.
 
-Responses should be concise, current-stage-oriented, technically precise, and free of repeated artifacts or
+Responses should be technically precise, with appropriate detail and without unnecessary repeated artifacts or
 unnecessary process narration. A natural, lightly humorous tone is allowed only when it does not reduce clarity,
 discipline, or productivity.
 
@@ -1082,7 +1078,7 @@ normal triggers below justify it.
 
 ## 3.2 CONTEXT_AND_LIMIT_ECONOMY_RULE
 
-Use the smallest reliable context footprint:
+Choose sufficient context for reliable end-to-end execution:
 
 - do not repeat unchanged files, established history, known requirements, successful checks, or already-loaded authority;
 - every read, search, status, diff, and test must have a concrete current-task necessity; do not repeat one when its
@@ -1135,8 +1131,8 @@ unrelated processes. Do not claim completion for an unfinished step.
 
 ### 3.2.1a PROMPT BUDGET / NO TEST LOOPS — OWNER RULE 2026-09-23
 
-Every ChatGPT-to-Codex/Claude Code prompt MUST be a concise, outcome-oriented,
-bounded end-to-end assignment (prompt brevity, not work duration): state the desired outcome, actual delta, relevant
+Every ChatGPT-to-Codex/Claude Code prompt should be an outcome-oriented,
+bounded end-to-end assignment (with detail appropriate to the task): state the desired outcome, actual delta, relevant
 existing evidence, minimum necessary verification and genuine stopping boundary. Do not include redundant task recaps, broad research,
 multiple optional investigations, full-suite requests, repeated tests of
 unchanged behavior, or instructions to keep iterating until a vaguely defined
@@ -1414,10 +1410,7 @@ consume it. Detailed archive semantics remain owned by `PROJECT_RULES.md` and re
 
 ## 5.2 CONTINUATION_COMMAND_RULE
 
-The command `э` means “continue the current project workflow”. It does not mean repeat the last file, command,
-result, or `notepad` instruction. Determine the next unfinished step, reuse already received artifacts, request only
-the exact missing artifact if necessary, and return only a new result. If no new result exists, do not manufacture a
-duplicate response.
+The command `э` resumes the unfinished authorized objective. Execute the next applicable operation and its authorized dependent steps using available tools; identifying or describing the next operation is not execution. Reuse established evidence and switch to another authorized route when necessary. Stop at the requested outcome or a genuine blocker, including an explicit owner-directed iteration boundary. Report actual results and unresolved dependencies without fabricating evidence. This command grants no additional authority.
 
 ---
 
@@ -1543,7 +1536,7 @@ owner time, equivalent safety and evidence. No additional workflow or gate.
 | Code changes requiring a local checkout, complex local debugging, implementation or focused tests/builds not adequately served by GitHub-first | Direct authorized tools/commands where available; Codex only on the owner's explicit request for that assignment, under §6.4 and §7.1 |
 | Real UI/device acceptance and owner-only runtime/trading actions | Owner through the existing approved interface |
 
-Use direct authorized tools without involving the owner wherever possible.
+Use direct authorized tools without involving the owner wherever possible. Execute authorized dependent operations rather than merely describing them. If a route fails, use another authorized route when available, preserving evidence and all technical and approval boundaries.
 Use the canonical SSH register and the existing monolithic operation for
 VPS work; do not invent alternate launchers, raw trading commands, manual SQL
 or duplicate writers. Batch a safe dependent operation into one invocation
@@ -1591,17 +1584,17 @@ and interventions, not agent activity, prompt length, commits or XP.
 
 ## 7.1 MINIMAL_CODEX_DELTA_RULE
 
-Routine Codex prompts must contain only task intent and genuinely task-specific constraints or facts that cannot
+Codex prompts should contain sufficient task intent, constraints and relevant evidence for end-to-end execution. Include additional context when it materially improves correctness. Avoid unnecessary duplication of facts that can
 be inferred from repository authority. This applies both to user task entry and to prompts prepared by ChatGPT
 for Codex. Do not append standard recovery, file-discovery, skill, safety, dirty-file, testing, reporting or Git
 instructions. Do not require users to say "follow harness", name a skill, provide a test list or request protection
 of unrelated work; those obligations apply automatically. A task-specific checkpoint, inaccessible runtime fact,
 product choice or explicit restriction may be needed; carry it without expanding it into generic boilerplate.
 
-The short prompt does not remove TASK/SPEC, scope, acceptance, approval or verification requirements. Codex recovers
+Prompt length does not change TASK/SPEC, scope, acceptance, approval or verification requirements. Codex recovers
 or establishes them through the repository-owned workflow. `AGENTS.md` owns execution routing and skill selection;
 the harness enforces its implemented deterministic guards. Codex still reads the routed authority, runs the
-applicable governance gate, identifies missing checks and resolves ambiguity. Neither a short intent nor a harness
+applicable governance gate, identifies missing checks and resolves ambiguity. Neither task intent nor a harness
 PASS authorizes a material scope amendment, LIVE mutation, deployment or Git write.
 
 Batch approved compatible micro-tasks and related decisions. Do not interrupt implementation with serial

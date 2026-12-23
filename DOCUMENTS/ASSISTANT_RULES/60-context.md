@@ -43,7 +43,7 @@ normal triggers below justify it.
 
 ## 3.2 CONTEXT_AND_LIMIT_ECONOMY_RULE
 
-Use the smallest reliable context footprint:
+Choose sufficient context for reliable end-to-end execution:
 
 - do not repeat unchanged files, established history, known requirements, successful checks, or already-loaded authority;
 - every read, search, status, diff, and test must have a concrete current-task necessity; do not repeat one when its
@@ -96,8 +96,8 @@ unrelated processes. Do not claim completion for an unfinished step.
 
 ### 3.2.1a PROMPT BUDGET / NO TEST LOOPS — OWNER RULE 2026-09-23
 
-Every ChatGPT-to-Codex/Claude Code prompt MUST be a concise, outcome-oriented,
-bounded end-to-end assignment (prompt brevity, not work duration): state the desired outcome, actual delta, relevant
+Every ChatGPT-to-Codex/Claude Code prompt should be an outcome-oriented,
+bounded end-to-end assignment (with detail appropriate to the task): state the desired outcome, actual delta, relevant
 existing evidence, minimum necessary verification and genuine stopping boundary. Do not include redundant task recaps, broad research,
 multiple optional investigations, full-suite requests, repeated tests of
 unchanged behavior, or instructions to keep iterating until a vaguely defined

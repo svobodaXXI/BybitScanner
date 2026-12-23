@@ -60,20 +60,19 @@ architecture, implementation quality, documentation, verification, artifact inte
 **Project-wide strategic integrity — owner decision 2026-12-12.** The
 same owner principles and applicable canonical contracts govern every agent,
 workstream, task and continuation, from philosophy and intent to execution,
-evidence and communication. Apply the existing Result-first mandatory policy
-self-check before decisions/actions and before every owner-facing response;
-correct a discovered mismatch before proceeding or sending. This applies to
-routine steps, handoffs, short replies and «э», not only material transitions.
+evidence and communication. Apply Result-first when selecting or materially changing the execution path.
+Routine authorized operations require no separate behavioral self-check.
+Choose analysis depth, response length and execution granularity as needed.
 Reuse loaded current authority; refresh affected rules when an owner decision
 or credible evidence of drift makes them stale. A project rule is not optional
 because it was omitted from a delegated prompt, a previous chat, or a checklist.
-Use the applicable technical guard where one exists; the self-check does not
+Use the applicable technical guard where one exists; the policy review does not
 replace it or create additional authority, reports, repeated reads or approvals.
 Treat repeated noncompliance as an enforcement failure under 90-maintenance.md
 §§8.5–8.6, not a reason to duplicate rules.
 
 **MANDATORY OWNER MESSAGE SUMMARY — OWNER RULE 2026-12-01, simplified 2026-12-17.**
-Every owner-facing message ends with a concise bold Russian `**ИТОГ: ...**`.
+Every owner-facing message ends with a bold Russian `**ИТОГ: ...**`.
 The summary explains the evidenced outcome, what happens next and whether the
 owner must act. It is communication, never a stopping condition or substitute
 for execution. While useful authorized dependent work is available, execute it

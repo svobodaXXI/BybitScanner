@@ -14,13 +14,24 @@ failure, or a nested task-transaction rejection:
    audit contracts, task metadata or harness guards merely to manufacture PASS.
    A workaround requires a proven supported procedure and explicit permission;
    no permission bypasses a mandatory gate.
-4. If recovery fails, STOP with exact blocker, location of preserved diff and
+4. If recovery fails, stop that recovery route. Continue through an independently supported authorized route only if it preserves every mandatory guard. Otherwise STOP with exact blocker, location of preserved diff and
    smallest supported next action. Do not chain fallbacks or reopen transactions.
 5. Once unblocked, finish the original product delta and mandatory targeted proof,
    then STOP. Do not create another preparatory quest.
 
 This rule does not weaken repository integrity, fail-closed protection, PAPER/LIVE
 boundaries, mandatory gates or owner runtime authority.
+
+### Automatic execution-route fallback
+
+When an authorized operation repeatedly fails to execute, including failure
+to invoke an available tool, treat this as an execution-route failure.
+Proactively switch to an independently supported authorized route.
+If owner participation is unavoidable, immediately provide one complete,
+ready-to-run operation with applicable verification and fail-closed guards.
+Do not require repeated owner prompts, agent-behavior diagnosis or manual
+discovery of alternatives. Preserve all technical gates, scope, ownership
+and approval boundaries. Do not invent a technical blocker.
 
 ### Agent-owned GitHub delivery — OWNER RULE 2026-10-10
 
@@ -36,7 +47,7 @@ tree diffs, perform routine git push or run GitHub UI merge merely because an
 agent chose a read-only sandbox. A read-only agent may audit or design, but is
 not the default executor for a delivery requiring publication.
 
-If the assigned environment unexpectedly lacks write access: STOP, preserve
+If the assigned environment unexpectedly lacks write access: stop using that environment for writes, preserve
 the exact changes and evidence, state the access blocker, and use an already
 connected and permitted direct GitHub workflow if one exists. Do not initiate
 a chain of sandbox-to-sandbox transfers or invent an infrastructure workaround.

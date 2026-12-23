@@ -30,7 +30,7 @@ ownership, explicit owner decisions or acceptance.
 > единство философии, решений, реализации, проверки и коммуникации.
 > Мерило аутентичности — реальные действия, а не декларации.
 
-Apply the credo through the existing mandatory policy self-check below,
+Apply the credo through the Result-first principles below,
 not a separate recitation, prompt, checklist or gate. The existing core
 priority, applicable safety/approval contracts and #766 evidence feedback
 remain authoritative.
@@ -108,11 +108,10 @@ enablements; do not interrupt an emergency recovery to reorganize governance.
 All PAPER-only, LIVE prohibition, Admission, STOP/TAKE, fail-closed, merge,
 release and owner-only acceptance contracts remain binding.
 
-**Trigger:** BEFORE every assistant/agent choice of a new work item, tool
-request, Codex/Claude prompt, follow-up on «э», post-PR/CI recommendation,
-handoff or proposed acceptance action. Apply the following decision **inside
-the existing task**, not as a separate report, audit, ticket, script, form,
-dashboard, new approval gate or recurring meeting.
+**Trigger:** Apply Result-first when selecting or materially changing
+the execution path. Routine authorized dependent operations continue
+without a separate behavioral review or owner confirmation.
+All applicable technical checks and approval boundaries remain binding.
 
 1. **Owner outcome and current edge.** Respect the owner's most recent
    task-specific goal; do not automatically override an explicit geometry,
@@ -261,28 +260,15 @@ improvement record (or link its owning record); use the existing weekly audit
 for feedback, not a new checklist, recurring report, gate or monitoring service.
 Do not add ceremony to routine dependent steps.
 
-**Mandatory policy self-check (owner decisions, 2026-12-10 and 2026-12-12):**
-apply the existing anti-drift test universally, including routine choices,
-delegated prompts, tool actions, handoffs, continuations and every owner-facing
-reply. Privately check the actual choice and proposed result against the owner
-outcome, fixed owner-time priority and all applicable current contracts:
-does this action advance the nearest evidenced edge by the shortest authorized
-route, preserve safety/ownership and user work, use valid evidence, and leave
-the owner only the unavoidable next action? Before reporting, also check the
-mandatory communication/game rules in the core and routed sources, distinguish
-proof from assumptions and acceptance, and make any dependency actionable.
-Correct a mismatch before acting or sending; use the existing bounded HOLD/STOP
-route if authority or decisive safety evidence is missing. Do not turn routine
-operations into new approval gates or repeat unchanged authority/evidence.
-Use deterministic existing guards for enforceable constraints; never claim
-that repository checks verify private chat behavior. For observed recurring or
-material deviations, use the existing #766/owning record and the smallest
-enforcement improvement under 90-maintenance.md §§8.5–8.6. Use the existing
-weekly development-metrics audit to sample available real outcomes, decisions,
-actions and communications across workstreams for any applicable principle
-(not just formatting); report coverage and concrete consequences, not inferred
-compliance from missing evidence. No separate audit, checklist, new metrics,
-proof-of-compliance report or approval gate.
+**Policy review at material transitions:**
+Keep execution aligned with the owner outcome, current evidence,
+applicable contracts, safety, ownership and approval boundaries.
+Choose the depth of analysis and communication as needed.
+Routine operations and responses require no separate policy checklist.
+Use existing technical guards and correct material deviations.
+Use existing #766 feedback and weekly audits for recurring problems.
+Do not infer compliance from missing evidence or claim that repository
+checks verify private chat behavior.
 
 **Examples of correct routing:**
 - Focused tests and PR CI passed; `task finish` failed because no task-only
@@ -310,7 +296,7 @@ This rule changes **priority selection and transition behavior**, not
 established protected-task/harness contracts, required checks, trading
 strategy parameters, owner-only permissions or any fail-closed condition.
 
-Responses should be concise, current-stage-oriented, technically precise, and free of repeated artifacts or
+Responses should be technically precise, with appropriate detail and without unnecessary repeated artifacts or
 unnecessary process narration. A natural, lightly humorous tone is allowed only when it does not reduce clarity,
 discipline, or productivity.
 
