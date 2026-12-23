@@ -91,7 +91,10 @@ from terminal.application.paper_close_all_report import (
     verified_robot_close,
 )
 from terminal.application.ikigai_box_plan_persistence import persist_ikigai_box_plan
-from terminal.application.box_protection_finalizer import finalize_box_protection_obligation
+from terminal.application.box_protection_finalizer import (
+    cancel_box_aggregate_close_limits,
+    finalize_box_protection_obligation,
+)
 from terminal.application.ikigai_box_catchup import (
     build_box_manual_close_market_plan,
     durable_box_market_intent,
@@ -4593,28 +4596,10 @@ class PaperRuntime:
                         )
                         return obligation
 
-                # STOP/EMERGENCY_CLOSE wins the lifecycle. No resting Box entry
-                # or paired TAKE may survive and later reverse the flat position.
-                for owner in self.store.load_box_order_ownership(source_id.strip()):
-                    if owner.order_id == obligation.order_id:
-                        continue
-                    limit = self.store.get_paper_limit(
-                        owner.order_id.value, self._paper_account_id,
-                    )
-                    if limit is None or limit.status in INACTIVE_LIMIT_STATUSES:
-                        continue
-                    digest = hashlib.sha256(
-                        f"{source_id}\0aggregate-close-cancel\0{owner.order_id.value}".encode("utf-8")
-                    ).hexdigest()[:32]
-                    self.store.cancel_paper_limit(
-                        client_action_id=f"box-close-cancel-{digest}",
-                        request_fingerprint=hashlib.sha256(
-                            f"{trade.symbol.value}\0{owner.order_id.value}".encode("utf-8")
-                        ).hexdigest(),
-                        order_id=owner.order_id,
-                        trading_account_id=self._paper_account_id,
-                        updated_at_ms=now_ms,
-                    )
+                cancel_box_aggregate_close_limits(
+                    self.store, source_id.strip(), obligation.order_id,
+                    self._paper_account_id, trade.symbol, now_ms=now_ms,
+                )
             # A Wedge with a proven reduce-only partial has a smaller LOT and
             # a later position revision; original entry-version equality is no
             # longer valid. Prove the original entry + exact partial instead.

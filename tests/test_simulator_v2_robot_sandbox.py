@@ -376,7 +376,6 @@ class NativeRobotSandboxTests(unittest.TestCase):
             (dataclasses.replace(evidence, entry_order_id="other"), "ENTRY_ORDER_ID"),
             (None, "EVIDENCE_MISSING"),
             (dataclasses.replace(evidence, trigger_at_ms=60_003), "TRIGGER_ORDER"),
-            (dataclasses.replace(evidence, trigger_at_ms=59_000), "TRIGGER_WINDOW"),
         ]
         for broken, refusal in negatives:
             store.reset_mock()

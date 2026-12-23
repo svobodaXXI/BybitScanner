@@ -310,13 +310,18 @@ class VirtualExchange:
         """
         if not isinstance(request, MarketRequest):
             raise TypeError("MarketRequest required")
+        existing = self._robot_markets.get(request.order_id)
+        if existing is not None:
+            if existing[0] != request:
+                raise ValueError("native Robot MARKET identity conflict")
+            return
         if (type(submitted_at_ms) is not int
                 or self._l2_event_at_ms is None
-                or submitted_at_ms <= self._l2_event_at_ms
+                or submitted_at_ms < self._l2_event_at_ms
                 or (self._last_close_ms is not None
                     and submitted_at_ms < self._last_close_ms)
                 or self._l2_book is None
-                or not 0 < submitted_at_ms - self._l2_book.available_at_ms <= 2000
+                or not 0 <= submitted_at_ms - self._l2_book.available_at_ms <= 2000
                 or self._pending is not None or self._active_protection is not None
                 or self._l2_pending_stop is not None
                 or self._l2_pending_native_stop is not None
@@ -829,16 +834,16 @@ class VirtualExchange:
     def _l2_settle_triggered_stop(self, book: BookState) -> VirtualFill | None:
         """One post-trigger book may settle STOP, never using a future candle.
 
-        Only a quote no later than 250ms after the original trigger and no
-        better than its worst recorded trade can settle. Otherwise keep
+        Only a causally later quote consistent with the worst recorded
+        trade can settle; elapsed time alone does not expire STOP. Otherwise keep
         waiting or fail closed. Settlement is conditional simulated execution.
         """
         if self._l2_pending_stop is None or self._active_protection is None:
             raise ValueError("no historical STOP settlement pending")
         trigger_ms, worst_print = self._l2_pending_stop
         elapsed = book.available_at_ms - trigger_ms
-        if elapsed <= 0 or elapsed > 250:
-            raise ValueError("deferred L2 STOP has no fresh post-trigger book within 250ms")
+        if elapsed <= 0:
+            raise ValueError("deferred L2 STOP requires a post-trigger book")
         plan = self._active_protection
         is_long = plan.entry.side == "BUY"
         if ((is_long and book.best_bid[0] > worst_print)
@@ -1089,7 +1094,7 @@ class VirtualExchange:
         )
 
     def _settle_native_stop(self, book: BookState) -> VirtualFill | None:
-        """One post-trigger book settles the aggregate STOP (250ms window).
+        """A proven post-trigger book settles the aggregate STOP.
 
         The exit sweeps the full open position at the fresh book's depth,
         never worse than the worst recorded trigger print, and clears the
@@ -1099,9 +1104,9 @@ class VirtualExchange:
             raise ValueError("no pending native STOP to settle")
         trigger_ms, worst_print = self._l2_pending_native_stop
         elapsed = book.available_at_ms - trigger_ms
-        if elapsed <= 0 or elapsed > 250:
+        if elapsed <= 0:
             raise ValueError(
-                "deferred native STOP has no fresh post-trigger book within 250ms"
+                "deferred native STOP requires a post-trigger book"
                 f" (trigger={trigger_ms} book={book.available_at_ms} elapsed={elapsed})"
             )
         stop = self._robot_stop
@@ -1636,12 +1641,7 @@ class VirtualExchange:
             raise ValueError("M1 gap, overlap or duplicate at virtual exchange")
 
         if self.execution_mode == "HISTORICAL_L2":
-            if self._l2_pending_stop is not None:
-                if minute.end_ms - self._l2_pending_stop[0] > 250:
-                    raise ValueError("deferred historical STOP remained unfilled past 250ms")
-            if (self._l2_pending_native_stop is not None
-                    and minute.end_ms - self._l2_pending_native_stop[0] > 250):
-                raise ValueError("deferred native STOP remained unfilled past 250ms")
+            # A triggered STOP remains pending across candle boundaries.
             # M1 drives only chart/Scanner time; fills already happened at
             # original trade/book event timestamps. Never call OHLC matching.
             if (self._l2_event_at_ms is not None

@@ -32,7 +32,10 @@ from terminal.api.models import (
     PaperStopMutationResult,
 )
 from terminal.application.ikigai_box_plan_persistence import persist_ikigai_box_plan
-from terminal.application.box_protection_finalizer import finalize_box_protection_obligation
+from terminal.application.box_protection_finalizer import (
+    cancel_box_aggregate_close_limits,
+    finalize_box_protection_obligation,
+)
 from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
 from terminal.domain.models import (
     Category, Execution, ExecutionDedupKey, ExecutionId, Notional, OrderId,
@@ -1144,7 +1147,6 @@ class ConnectedSimulationRobot:
             "EVENT_CLOCK" if event.virtual_time_ms != fill.virtual_time_ms else
             "TRIGGER_ORDER" if evidence.book.available_at_ms <= evidence.trigger_at_ms else
             "BOOK_FILL_CLOCK" if fill.virtual_time_ms != evidence.book.available_at_ms else
-            "TRIGGER_WINDOW" if fill.virtual_time_ms > evidence.trigger_at_ms + 250 else
             "FUTURE_FILL" if fill.virtual_time_ms > self.virtual_clock_ms() else
             "RUN_ID" if fill.simulation_run_id != self.session.account.simulation_run_id else
             "FILL_SYMBOL" if fill.symbol != symbol.value else
@@ -1184,6 +1186,10 @@ class ConnectedSimulationRobot:
         self._store.reserve_box_order_identity(
             self._source_candidate_id, order_id=obligation.order_id,
             role="EXIT", slot=0,
+        )
+        cancel_box_aggregate_close_limits(
+            self._store, self._source_candidate_id, obligation.order_id,
+            self.account_id, symbol, now_ms=fill.virtual_time_ms,
         )
         obligation = self._store.transition_paper_protection_obligation(
             obligation.obligation_id, expected_status="TRIGGERED",

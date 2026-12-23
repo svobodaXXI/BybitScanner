@@ -189,9 +189,8 @@ def main():
                         if "deferred native STOP" not in str(error):
                             raise
                         report["first_blocker"] = {
-                            "cause": "ARCHIVE_BOOK_CADENCE_BELOW_STOP_SETTLEMENT_BUDGET",
+                            "cause": "HISTORICAL_STOP_CAUSAL_EVIDENCE_INVALID",
                             "error": str(error),
-                            "settlement_budget_ms": 250,
                         }
                         closed = True
                         break
@@ -268,6 +267,15 @@ def main():
                 as_of_ms=session.virtual_time_ms,
                 mark_price=session.last_committed_minute.close,
             )
+            exchange = session.exchange
+            report["remaining_orders"] = {
+                "robot_limits": len(exchange.robot_limits),
+                "robot_markets": len(exchange.robot_markets),
+                "robot_stop": exchange.robot_stop is not None,
+                "pending": exchange.pending is not None,
+                "active_protection": exchange.active_protection is not None,
+                "l2_stop_pending": exchange.l2_stop_pending,
+            }
             report["final"] = {
                 "position_quantity": str(final.position_quantity),
                 "realized_net_pnl": str(final.realized_net_pnl),
