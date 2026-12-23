@@ -1399,10 +1399,7 @@ consume it. Detailed archive semantics remain owned by `PROJECT_RULES.md` and re
 
 ## 5.2 CONTINUATION_COMMAND_RULE
 
-The command `э` means “continue the current project workflow”. It does not mean repeat the last file, command,
-result, or `notepad` instruction. Determine the next unfinished step, reuse already received artifacts, request only
-the exact missing artifact if necessary, and return only a new result. If no new result exists, do not manufacture a
-duplicate response.
+The command `э` resumes the unfinished authorized objective. Execute the next applicable operation and its authorized dependent steps using available tools; identifying or describing the next operation is not execution. Reuse established evidence and switch to another authorized route when necessary. Stop at the requested outcome or a genuine blocker, including an explicit owner-directed iteration boundary. Report actual results and unresolved dependencies without fabricating evidence. This command grants no additional authority.
 
 ---
 
@@ -1528,7 +1525,7 @@ owner time, equivalent safety and evidence. No additional workflow or gate.
 | Code changes requiring a local checkout, complex local debugging, implementation or focused tests/builds not adequately served by GitHub-first | Direct authorized tools/commands where available; Codex only on the owner's explicit request for that assignment, under §6.4 and §7.1 |
 | Real UI/device acceptance and owner-only runtime/trading actions | Owner through the existing approved interface |
 
-Use direct authorized tools without involving the owner wherever possible.
+Use direct authorized tools without involving the owner wherever possible. Execute authorized dependent operations rather than merely describing them. If a route fails, use another authorized route when available, preserving evidence and all technical and approval boundaries.
 Use the canonical SSH register and the existing monolithic operation for
 VPS work; do not invent alternate launchers, raw trading commands, manual SQL
 or duplicate writers. Batch a safe dependent operation into one invocation
@@ -1576,17 +1573,17 @@ and interventions, not agent activity, prompt length, commits or XP.
 
 ## 7.1 MINIMAL_CODEX_DELTA_RULE
 
-Routine Codex prompts must contain only task intent and genuinely task-specific constraints or facts that cannot
+Codex prompts should contain sufficient task intent, constraints and relevant evidence for end-to-end execution. Include additional context when it materially improves correctness. Avoid unnecessary duplication of facts that can
 be inferred from repository authority. This applies both to user task entry and to prompts prepared by ChatGPT
 for Codex. Do not append standard recovery, file-discovery, skill, safety, dirty-file, testing, reporting or Git
 instructions. Do not require users to say "follow harness", name a skill, provide a test list or request protection
 of unrelated work; those obligations apply automatically. A task-specific checkpoint, inaccessible runtime fact,
 product choice or explicit restriction may be needed; carry it without expanding it into generic boilerplate.
 
-The short prompt does not remove TASK/SPEC, scope, acceptance, approval or verification requirements. Codex recovers
+Prompt length does not change TASK/SPEC, scope, acceptance, approval or verification requirements. Codex recovers
 or establishes them through the repository-owned workflow. `AGENTS.md` owns execution routing and skill selection;
 the harness enforces its implemented deterministic guards. Codex still reads the routed authority, runs the
-applicable governance gate, identifies missing checks and resolves ambiguity. Neither a short intent nor a harness
+applicable governance gate, identifies missing checks and resolves ambiguity. Neither task intent nor a harness
 PASS authorizes a material scope amendment, LIVE mutation, deployment or Git write.
 
 Batch approved compatible micro-tasks and related decisions. Do not interrupt implementation with serial
