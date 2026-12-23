@@ -572,7 +572,38 @@ class NativeRobotSandboxTests(unittest.TestCase):
         )
         robot.virtual_clock_ms = lambda: stamp + 4
 
+        for oid, side, price, role, slot in (
+            ("remaining-entry", OrderSide.BUY, D("85"), "ENTRY", 2),
+            ("remaining-take", OrderSide.SELL, D("99"), "EXIT", 1),
+            ("unrelated-limit", OrderSide.BUY, D("80"), None, None),
+        ):
+            if role is not None:
+                self.assertTrue(store.reserve_box_order_identity(
+                    source.candidate_id, order_id=OrderId(oid),
+                    role=role, slot=slot,
+                ))
+            store.create_paper_limit(
+                client_action_id=oid, request_fingerprint=oid,
+                order_id=OrderId(oid), order_link_id=oid,
+                trading_account_id=account_id, symbol=symbol,
+                side=side, price=price, quantity=D("2"),
+                created_at_ms=stamp + 2,
+            )
+            self.assertNotIn(
+                store.get_paper_limit(oid, account_id).status,
+                ("filled", "cancelled"),
+            )
+
         robot._apply_historical_stop_fill(exit_fill, stop_event)
+
+        for oid in ("remaining-entry", "remaining-take"):
+            self.assertEqual(
+                store.get_paper_limit(oid, account_id).status, "cancelled",
+            )
+        self.assertNotIn(
+            store.get_paper_limit("unrelated-limit", account_id).status,
+            ("filled", "cancelled"),
+        )
 
         closed = store.get_robot_trade(trade.trade_id)
         self.assertIsNotNone(closed.exit_time_ms)
