@@ -41,8 +41,7 @@ STOP/START, admission, PAPER and LIVE safety gates remain in force.
 Maximize saved owner time within safety and authorization boundaries. The fixed
 priority is owned by [core](DOCUMENTS/ASSISTANT_RULES/00-core.md); execution and
 stopping decisions are owned by [Result-first](DOCUMENTS/ASSISTANT_RULES/11-result-first.md).
-At every new task or resumed workstream, load and apply the existing
-[«Кузница прибыли» decision gate](DOCUMENTS/ASSISTANT_RULES/11-result-first.md#result-first-next-action-gate--owner-rule-2026-10-17).
+Apply the owning Result-first principles when selecting or materially changing the execution path. Routine authorized dependent operations continue without a separate behavioral review or owner confirmation. Preserve all applicable technical checks and approval boundaries.
 
 **Before sending any required owner action (including download/attachment and
 other host-file handoffs, not just approvals):** load and apply the mandatory
