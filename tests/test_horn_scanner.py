@@ -235,14 +235,35 @@ class DeliveryTest(unittest.TestCase):
 
     def test_failed_recipient_stays_retryable(self):
         observation = self.observation()
-        result, _ = self.send(observation, [{"ok": True, "result": {"message_id": 3}}, RuntimeError("timeout")])
+        result, _ = self.send(observation, [{"ok": True, "result": {"message_id": 3}}, RuntimeError("timeout https://example.invalid/secret-token")])
         self.assertFalse(result)
         failed = [e for e in read_events(self.root) if e["event"] == "horn_delivery" and not e["ok"]]
         self.assertEqual(failed[0]["chat_id"], "friend")
-        self.assertIn("timeout", failed[0]["error"])
+        self.assertEqual(failed[0]["error"], "RuntimeError")
         result, photo = self.send(observation, [{"ok": True, "result": {"message_id": 4}}])
         self.assertTrue(result)
         self.assertEqual(photo.call_args.args[1], "friend")
+
+    def test_malformed_receipts_stay_retryable(self):
+        observation = self.observation()
+        ok = {"ok": True, "result": {"message_id": 7}}
+        invalid = [
+            {"ok": True}, {"ok": True, "result": []},
+            {"ok": 1, "result": {"message_id": 7}},
+            *[{"ok": True, "result": {"message_id": value}}
+              for value in (None, True, 0, -1, "7", 7.5, {})],
+        ]
+        for response in invalid:
+            with self.subTest(response=response):
+                self.memory.clear()
+                result, _ = self.send(observation, [ok, response])
+                self.assertFalse(result)
+                failed = [e for e in read_events(self.root)
+                          if e["event"] == "horn_delivery" and not e["ok"]]
+                self.assertIsNone(failed[-1]["message_id"])
+                result, photo = self.send(observation, [ok])
+                self.assertTrue(result)
+                self.assertEqual(photo.call_args.args[1], "friend")
 
     def test_test_mode_does_not_persist_memory(self):
         observation = self.observation()
