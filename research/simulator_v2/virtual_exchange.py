@@ -1008,6 +1008,7 @@ class VirtualExchange:
         """
         planned = self._plan_native_l2_book(book)
         receipt = None
+        prepared = []
         for request, _submitted, reduce_only, fill_price in planned:
             is_market = request.order_id in self._robot_markets
             fee_rate = self.taker_fee_rate if is_market else self.maker_fee_rate
@@ -1021,7 +1022,10 @@ class VirtualExchange:
                 side=request.side, quantity=request.quantity, price=fill_price,
                 fee_rate=fee_rate, suffix=suffix,
             )
-            self.account.append(fill)
+            prepared.append((request, reduce_only, is_market, kind, order_type, fill))
+        if prepared:
+            self.account.append_many(tuple(item[-1] for item in prepared))
+        for request, reduce_only, is_market, kind, order_type, fill in prepared:
             self._events.append(OrderEvent(
                 request.order_id, kind, book.available_at_ms,
                 order_type=order_type,
