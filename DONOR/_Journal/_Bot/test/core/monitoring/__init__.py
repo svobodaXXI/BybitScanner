@@ -1,2 +1,0 @@
-"""Monitoring domain tests."""
-

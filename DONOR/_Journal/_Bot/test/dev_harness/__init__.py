@@ -1,2 +1,0 @@
-"""Development harness tests."""
-

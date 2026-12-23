@@ -1,2 +1,0 @@
-"""Settlement domain package."""
-
