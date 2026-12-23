@@ -1121,6 +1121,89 @@ class ConnectedSimulationRobot:
             self._store, obligation, trade, now_ms=minute.end_ms,
         )
 
+    def _apply_historical_stop_fill(self, fill: VirtualFill, event) -> None:
+        """Map original L2 STOP evidence onto the production exit ledger."""
+
+        evidence = self.session.exchange.last_historical_stop_settlement
+        symbol = Symbol(self.session.account.symbol)
+        key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
+        trade = self._store.get_open_robot_trade_for_symbol(self.account_id, symbol)
+        protection = self._store.get_protection_projection(key)
+        position = self._store.get_position_projection(key)
+        expected_side = (
+            "SELL" if position is not None and position.side is PositionSide.LONG
+            else "BUY" if position is not None and position.side is PositionSide.SHORT
+            else None
+        )
+        refusal = (
+            "EVIDENCE_MISSING" if evidence is None else
+            "EVIDENCE_RECEIPT" if evidence.receipt != fill else
+            "ENTRY_ORDER_ID" if evidence.entry_order_id != event.order_id else
+            "EVENT_KIND" if event.kind != "STOP_FILLED" else
+            "FILL_ID" if fill.fill_id != event.order_id + "_stop_fill" else
+            "EVENT_CLOCK" if event.virtual_time_ms != fill.virtual_time_ms else
+            "TRIGGER_ORDER" if evidence.book.available_at_ms <= evidence.trigger_at_ms else
+            "BOOK_FILL_CLOCK" if fill.virtual_time_ms != evidence.book.available_at_ms else
+            "TRIGGER_WINDOW" if fill.virtual_time_ms > evidence.trigger_at_ms + 250 else
+            "FUTURE_FILL" if fill.virtual_time_ms > self.virtual_clock_ms() else
+            "RUN_ID" if fill.simulation_run_id != self.session.account.simulation_run_id else
+            "FILL_SYMBOL" if fill.symbol != symbol.value else
+            "BOOK_SYMBOL" if evidence.book.symbol != symbol.value else
+            "POSITION_SIDE" if expected_side is None or fill.side != expected_side else
+            "POSITION_QUANTITY" if position is None or fill.quantity != position.quantity.value else
+            "OPEN_TRADE" if trade is None else
+            "PROTECTION_MISSING" if protection is None else
+            "PROTECTION_STATUS" if protection.status != "confirmed_active" else
+            "PROTECTION_PENDING" if protection.pending_command_id is not None else
+            "STOP_LOSS" if protection.stop_loss != evidence.stop_price else
+            "TRADE_STOP_PRICE" if trade.stop_price != evidence.stop_price else
+            "SOURCE_CANDIDATE" if self._source_candidate_id is None else
+            None
+        )
+        if refusal is not None:
+            raise SimulationExecutionNotConnected(
+                f"historical STOP unproven: {refusal}"
+            )
+        obligation, _ = self._store.latch_paper_protection_obligation(
+            trade_id=trade.trade_id, protection_version=protection.version,
+            winning_leg="STOP", trigger_price=evidence.stop_price,
+            observed_exit_price=fill.price, observed_quantity=fill.quantity,
+            market_event_id=(
+                f"simulation:{self.session.account.simulation_run_id}:stop:"
+                f"{evidence.entry_order_id}:{evidence.trigger_at_ms}"
+            ),
+            source_received_at_ms=evidence.book.available_at_ms,
+            source_generation=0, source_sequence=evidence.book.sequence,
+            source_update_id=evidence.book.update_id,
+            source_event_at_ms=evidence.trigger_at_ms,
+            source_matching_engine_cts_ms=evidence.book.engine_at_ms,
+            observed_bid_price=evidence.book.best_bid[0],
+            observed_ask_price=evidence.book.best_ask[0],
+            latched_at_ms=fill.virtual_time_ms,
+        )
+        self._store.reserve_box_order_identity(
+            self._source_candidate_id, order_id=obligation.order_id,
+            role="EXIT", slot=0,
+        )
+        obligation = self._store.transition_paper_protection_obligation(
+            obligation.obligation_id, expected_status="TRIGGERED",
+            next_status="DISPATCHING", expected_version=obligation.version,
+            updated_at_ms=fill.virtual_time_ms,
+        )
+        self._apply_fill(
+            fill, obligation.order_id.value, execution_id=obligation.exec_id,
+        )
+        execution = self._store.get_execution(ExecutionDedupKey(
+            self.account_id, Category.LINEAR, obligation.exec_id,
+        ))
+        if execution is None:
+            raise SimulationExecutionNotConnected(
+                "historical STOP execution was not durable"
+            )
+        finalize_box_protection_obligation(
+            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
+        )
+
     def _apply_historical_take_fill(self, fill: VirtualFill, event) -> None:
         """Map original L2 TAKE evidence onto the production exit ledger."""
 
@@ -1221,6 +1304,7 @@ class ConnectedSimulationRobot:
             expected_suffix = (
                 "_fill" if event.kind == "FILLED"
                 else "_take_fill" if event.kind == "TAKE_FILLED"
+                else "_stop_fill" if event.kind == "STOP_FILLED"
                 else None
             )
             if (owner is None or owner[0] != self._source_candidate_id
@@ -1236,6 +1320,8 @@ class ConnectedSimulationRobot:
         for fill, event in zip(fills, events):
             if event.kind == "TAKE_FILLED":
                 self._apply_historical_take_fill(fill, event)
+            elif event.kind == "STOP_FILLED":
+                self._apply_historical_stop_fill(fill, event)
             else:
                 self._apply_fill(fill, event.order_id)
         if any(event.kind == "FILLED" for event in events):

@@ -270,6 +270,338 @@ class NativeRobotSandboxTests(unittest.TestCase):
         store.latch_paper_protection_obligation.assert_not_called()
         robot._apply_fill.assert_not_called()
 
+    def test_historical_stop_uses_durable_exit_obligation_and_finalizer(self):
+        import dataclasses
+
+        from research.simulator_v2.virtual_account import VirtualFill
+        from research.simulator_v2.virtual_exchange import (
+            BookState, HistoricalStopSettlement, OrderEvent,
+        )
+        from terminal.domain.models import (
+            ExecutionId, OrderId, PositionSide, Quantity,
+        )
+
+        fill = VirtualFill(
+            "history", "BTCUSDT", "entry_0123456789abcdef_stop_fill", 60_003,
+            "SELL", D("2"), D("99.5"), D("0.04"),
+        )
+        book = BookState(
+            "BTCUSDT", 60_003, 60_002, 7, 9,
+            ((D("99.5"), D("3")),), ((D("99.6"), D("4")),),
+        )
+        evidence = HistoricalStopSettlement(
+            fill, "entry_0123456789abcdef", 60_000, D("99.4"), D("100"), book,
+        )
+        triggered = SimpleNamespace(
+            obligation_id="obligation-1", order_id=OrderId("exit_0123456789abcdef"),
+            exec_id=ExecutionId("exec_0123456789abcdef"), version=1,
+        )
+        dispatching = SimpleNamespace(
+            obligation_id=triggered.obligation_id, order_id=triggered.order_id,
+            exec_id=triggered.exec_id, version=2,
+        )
+        store = MagicMock()
+        store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
+            trade_id="trade-1", stop_price=D("100"),
+        )
+        store.get_protection_projection.return_value = SimpleNamespace(
+            version=3, status="confirmed_active", pending_command_id=None,
+            stop_loss=D("100"),
+        )
+        store.get_position_projection.return_value = SimpleNamespace(
+            side=PositionSide.LONG, quantity=Quantity(D("2")),
+        )
+        store.latch_paper_protection_obligation.return_value = (triggered, True)
+        store.transition_paper_protection_obligation.return_value = dispatching
+        store.get_execution.return_value = object()
+
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._closed = False
+        robot._source_candidate_id = "source"
+        robot.account_id = TradingAccountId("simulation:history")
+        robot._store = store
+        robot.session = SimpleNamespace(
+            exchange=SimpleNamespace(
+                execution_mode="HISTORICAL_L2",
+                last_historical_stop_settlement=evidence,
+            ),
+            account=SimpleNamespace(simulation_run_id="history", symbol="BTCUSDT"),
+        )
+        robot.virtual_clock_ms = lambda: 60_004
+        robot.order_ownership = lambda: {
+            "entry_0123456789abcdef": ("source", "ENTRY"),
+        }
+        robot._apply_fill = MagicMock()
+        robot._drive_robot = MagicMock()
+        robot._monitor = MagicMock()
+        event = OrderEvent(
+            "entry_0123456789abcdef", "STOP_FILLED", 60_003, order_type="STOP",
+        )
+
+        with patch(
+            "research.simulator_v2.robot_sandbox.finalize_box_protection_obligation"
+        ) as finalize:
+            robot.after_historical_events((fill,), (event,))
+
+        store.latch_paper_protection_obligation.assert_called_once_with(
+            trade_id="trade-1", protection_version=3,
+            winning_leg="STOP", trigger_price=D("100"),
+            observed_exit_price=D("99.5"), observed_quantity=D("2"),
+            market_event_id=(
+                "simulation:history:stop:entry_0123456789abcdef:60000"
+            ),
+            source_received_at_ms=60_003,
+            source_generation=0, source_sequence=9, source_update_id=7,
+            source_event_at_ms=60_000, source_matching_engine_cts_ms=60_002,
+            observed_bid_price=D("99.5"), observed_ask_price=D("99.6"),
+            latched_at_ms=60_003,
+        )
+        store.reserve_box_order_identity.assert_called_once_with(
+            "source", order_id=triggered.order_id, role="EXIT", slot=0,
+        )
+        robot._apply_fill.assert_called_once_with(
+            fill, triggered.order_id.value, execution_id=triggered.exec_id,
+        )
+        finalize.assert_called_once_with(
+            store, dispatching,
+            store.get_open_robot_trade_for_symbol.return_value,
+            now_ms=60_003,
+        )
+        robot._monitor.process_authoritative_fill.assert_not_called()
+        robot._drive_robot.assert_called_once_with()
+
+        # Immutable source evidence is checked before any exit-ledger mutation.
+        negatives = [
+            (dataclasses.replace(evidence, receipt=object()), "EVIDENCE_RECEIPT"),
+            (dataclasses.replace(evidence, entry_order_id="other"), "ENTRY_ORDER_ID"),
+            (None, "EVIDENCE_MISSING"),
+            (dataclasses.replace(evidence, trigger_at_ms=60_003), "TRIGGER_ORDER"),
+            (dataclasses.replace(evidence, trigger_at_ms=59_000), "TRIGGER_WINDOW"),
+        ]
+        for broken, refusal in negatives:
+            store.reset_mock()
+            robot._apply_fill.reset_mock()
+            robot.session.exchange.last_historical_stop_settlement = broken
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected,
+                f"historical STOP unproven: {refusal}",
+            ):
+                robot.after_historical_events((fill,), (event,))
+            store.latch_paper_protection_obligation.assert_not_called()
+            robot._apply_fill.assert_not_called()
+
+        # The armed protection owns the STOP terms, not the receipt alone.
+        store.reset_mock()
+        robot._apply_fill.reset_mock()
+        robot.session.exchange.last_historical_stop_settlement = evidence
+        store.get_protection_projection.return_value = SimpleNamespace(
+            version=3, status="confirmed_active", pending_command_id=None,
+            stop_loss=D("101"),
+        )
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "historical STOP unproven: STOP_LOSS",
+        ):
+            robot.after_historical_events((fill,), (event,))
+        store.latch_paper_protection_obligation.assert_not_called()
+        robot._apply_fill.assert_not_called()
+
+        # The durable OPEN trade, not the STOP-only projection, owns STOP terms.
+        store.reset_mock()
+        robot._apply_fill.reset_mock()
+        robot.session.exchange.last_historical_stop_settlement = evidence
+        store.get_protection_projection.return_value = SimpleNamespace(
+            version=3, status="confirmed_active", pending_command_id=None,
+            stop_loss=D("100"),
+        )
+        store.get_open_robot_trade_for_symbol.return_value = SimpleNamespace(
+            trade_id="trade-1", stop_price=D("101"),
+        )
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected, "historical STOP unproven: TRADE_STOP_PRICE",
+        ):
+            robot.after_historical_events((fill,), (event,))
+        store.latch_paper_protection_obligation.assert_not_called()
+        robot._apply_fill.assert_not_called()
+
+    def test_historical_stop_parity_hits_real_store_and_finalizer(self):
+        import tempfile
+        from pathlib import Path
+
+        from robot_entry_flow_evidence import TakerPrint
+        from research.historical_market_replay import Candle
+        from research.simulator_v2.historical_orderbook import BookState
+        from research.simulator_v2.timeline import MINUTE_MS
+        from research.simulator_v2.virtual_account import VirtualAccount
+        from research.simulator_v2.virtual_exchange import MarketRequest, VirtualExchange
+        from terminal.domain.models import (
+            Category, Execution, ExecutionDedupKey, ExecutionId, Notional,
+            OrderId, OrderSide, PositionKey, PositionSide, Price, Quantity,
+            Symbol,
+        )
+        from terminal.persistence.sqlite_store import (
+            PositionProjectionUpdate, ProtectionProjectionRecord, SQLiteStore,
+        )
+        from tests.test_box_plan_persistence import snapshot as box_snapshot
+
+        tmp = tempfile.TemporaryDirectory(prefix="bybitscanner-stop-parity-")
+        self.addCleanup(tmp.cleanup)
+        store = SQLiteStore.open(
+            Path(tmp.name) / "simulation.sqlite3",
+            allow_simulation_box_accounts=True,
+        )
+        self.addCleanup(store.close)
+        account_id = TradingAccountId("simulation:history")
+        store.initialize_robot_runtime_state(account_id, updated_at_ms=0)
+        symbol = Symbol("BTCUSDT")
+        key = PositionKey(account_id, Category.LINEAR, symbol, 0)
+
+        raw = box_snapshot()
+        raw["identity"]["symbol"] = symbol.value
+        source, _ = store.save_box_plan_only_for_account(
+            snapshot=raw, trading_account_id=account_id, created_at_ms=3001,
+        )
+        candidate, _ = store.handoff_box_plan_to_robot_for_account(
+            source.candidate_id, trading_account_id=account_id, symbol=source.symbol,
+            expected_snapshot_sha256=source.snapshot_sha256, approved_at_ms=3002,
+        )
+        self.assertTrue(store.begin_box_attempt_ownership(source.candidate_id))
+
+        # Original L2 evidence: bracketed market entry, stop trigger print and
+        # settlement book all pass through the real VirtualExchange handling.
+        venue = VirtualExchange(
+            account=VirtualAccount(
+                simulation_run_id="history", symbol=symbol.value,
+                initial_balance=D("1000"),
+            ),
+            execution_mode="HISTORICAL_L2",
+        )
+        venue.on_closed_minute(Candle(
+            start_ms=0, interval_ms=MINUTE_MS, open=D("100"), high=D("110"),
+            low=D("90"), close=D("105"), volume=D("10"),
+        ))
+        stamp = MINUTE_MS + 10
+        entry_book = BookState(
+            symbol.value, stamp, stamp, 1, 1,
+            ((D("93"), D("3")),), ((D("94"), D("2")), (D("95"), D("3"))),
+        )
+        venue.on_historical_book(entry_book)
+        order = MarketRequest("entry-0123456789abcdef", "BUY", D("2"))
+        venue.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        execution_book = BookState(
+            symbol.value, stamp + 2, stamp + 2, 2, 2,
+            entry_book.bids, entry_book.asks,
+        )
+        entry_fill = venue.execute_protected_historical_robot_market(
+            execution_book, order_id=order.order_id,
+            stop_price=D("90"), take_price=D("99"),
+        )
+        self.assertEqual(entry_fill.price, D("94"))
+        self.assertEqual(entry_fill.quantity, D("2"))
+        # Original stop trigger print is held, not settled, by the exchange.
+        self.assertIsNone(venue.on_historical_trade(TakerPrint(
+            symbol.value, "stop-print", stamp + 3, "Sell", D("89"), D("2"),
+        )))
+        settlement_book = BookState(
+            symbol.value, stamp + 4, stamp + 4, 3, 3,
+            ((D("88.5"), D("3")),), ((D("89.5"), D("3")),),
+        )
+        exit_fill = venue.on_historical_book(settlement_book)
+        self.assertIsNotNone(exit_fill)
+        evidence = venue.last_historical_stop_settlement
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence.receipt, exit_fill)
+        self.assertEqual(evidence.entry_order_id, order.order_id)
+        self.assertEqual(evidence.stop_price, D("90"))
+        self.assertEqual(evidence.book, settlement_book)
+        stop_event = venue.events[-1]
+        self.assertEqual(stop_event.kind, "STOP_FILLED")
+        self.assertEqual(stop_event.order_id, order.order_id)
+
+        # Real native ledger mirrors the same proven entry economics.
+        trade, _ = store.create_robot_trade(
+            trade_id=f"robot-trade-{candidate.candidate_id}",
+            trading_account_id=account_id, candidate_id=candidate.candidate_id,
+            symbol=symbol, direction="LONG", pattern="IKIGAI_BOX",
+            source_timeframe="5", signal_time_ms=3002, entry_time_ms=3100,
+            entry_path="MARKET", actual_wv=D("0.25"),
+            average_entry=entry_fill.price, stop_price=D("90"),
+            take_price=D("99"), entry_quantity=entry_fill.quantity,
+            entry_position_version=1, created_at_ms=3100,
+        )
+        self.assertTrue(store.reserve_box_order_identity(
+            source.candidate_id, order_id=OrderId(order.order_id),
+            role="ENTRY", slot=1,
+        ))
+        store.apply_execution_once(
+            Execution(
+                ExecutionDedupKey(
+                    account_id, Category.LINEAR, ExecutionId("exec-entry-1"),
+                ),
+                OrderId(order.order_id), symbol, OrderSide.BUY,
+                Price(entry_fill.price), Quantity(entry_fill.quantity),
+                entry_fill.fee, 3100,
+            ),
+            PositionProjectionUpdate(
+                key, PositionSide.LONG, Quantity(entry_fill.quantity),
+                Price(entry_fill.price), D("0"), entry_fill.fee,
+                Notional(entry_fill.price * entry_fill.quantity),
+                "synced", None, 3100,
+            ),
+        )
+        store.upsert_protection_projection(
+            ProtectionProjectionRecord(
+                position_key=key, status="confirmed_active",
+                take_profit=D("99"), stop_loss=D("90"), trailing_stop=None,
+                pending_command_id=None, version=1,
+                evidence_at_ms=3100, updated_at_ms=3100,
+            ),
+            expected_version=None,
+        )
+
+        robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)
+        robot._closed = False
+        robot._source_candidate_id = source.candidate_id
+        robot._source_candidate_ids = [source.candidate_id]
+        robot._completed_market_ids = set()
+        robot.account_id = account_id
+        robot._store = store
+        robot.session = SimpleNamespace(
+            exchange=venue,
+            account=SimpleNamespace(
+                simulation_run_id="history", symbol=symbol.value,
+            ),
+        )
+        robot.virtual_clock_ms = lambda: stamp + 4
+
+        robot._apply_historical_stop_fill(exit_fill, stop_event)
+
+        closed = store.get_robot_trade(trade.trade_id)
+        self.assertIsNotNone(closed.exit_time_ms)
+        self.assertEqual(closed.exit_reason, "STOP")
+        self.assertEqual(closed.exit_price, exit_fill.price)
+        self.assertEqual(closed.exit_time_ms, exit_fill.virtual_time_ms)
+        self.assertEqual(
+            closed.fees_costs_usdt, entry_fill.fee + exit_fill.fee,
+        )
+        flat = store.get_position_projection(key)
+        self.assertIs(flat.side, PositionSide.FLAT)
+        self.assertEqual(flat.quantity.value, D("0"))
+        self.assertIsNone(store.get_protection_projection(key))
+        self.assertIsNone(store.get_open_robot_trade_for_symbol(account_id, symbol))
+        self.assertEqual(
+            len(store.load_executions_for_symbol(account_id, symbol)), 2,
+        )
+
+        # Replay of the same original receipt stays fail-closed: the position
+        # is FLAT and no third execution may enter the journal.
+        with self.assertRaisesRegex(
+            SimulationExecutionNotConnected,
+            "historical STOP unproven: POSITION_SIDE",
+        ):
+            robot._apply_historical_stop_fill(exit_fill, stop_event)
+        self.assertEqual(
+            len(store.load_executions_for_symbol(account_id, symbol)), 2,
+        )
     def test_durable_impulse_intent_projects_one_protected_historical_limit(self):
         submitted = []
         expiries = []
