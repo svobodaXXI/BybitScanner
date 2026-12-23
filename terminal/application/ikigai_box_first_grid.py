@@ -351,16 +351,16 @@ def _box_impulse_account_limit(
     return limit
 
 
-def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_marks):
-    """Reuse the existing account headroom and portfolio collectors.
+def _box_impulse_account_risk_inputs(store, account):
+    """Shared PAPER/SIMULATION fact collection for the Box impulse account risk.
 
-    Pending Box and exactly owned standalone boundary LIMITs are bounded.
-    Unknown working LIMITs cannot be silently omitted from commitments.
-    Existing candidate reservations establish identity, not executed exposure.
-    Retain the loss commitment checks; actual exposure is fenced on fill.
+    One canonical portfolio collector and the same fail-closed active-LIMIT
+    ownership check back both owners; no parallel risk inputs. Returns
+    ``(portfolio, read_snapshot, candidates, active)``. ``portfolio`` is None
+    when the facts are not ready or an unknown working LIMIT cannot be
+    bounded; ``read_snapshot`` is None only when the prepared owner snapshot
+    is stale, so callers keep the original ``(None, {})`` refusal shape.
     """
-    from mirror_retest_sidecar import read_account_facts
-    from retest_account_risk import DECISION_OK, account_risk_limit
     from terminal.application.robot_portfolio import collect_portfolio_facts, paper_open_exposure_ready
 
     # Admission already owns BEGIN IMMEDIATE. Reuse the exact native-monitor
@@ -373,7 +373,7 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     if prepared is not None:
         snapshot, changes = prepared
         if not snapshot.current(store, changes):
-            return None, {}
+            return None, None, None, None
         approved, candidates = snapshot.approved, snapshot.candidates
     else:
         approved = store.load_robot_candidates_by_status(account, ("APPROVED",))
@@ -386,7 +386,7 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
         _verified_robot_candidates=approved,
         _read_snapshot_out=read_snapshot)
     if not paper_open_exposure_ready(portfolio):
-        return None, portfolio
+        return None, portfolio, None, None
     active = store.load_active_paper_limits_for_account(account)
     candidates = approved
     if active:
@@ -405,7 +405,24 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
                 continue
             matches = [candidate for candidate in candidates if candidate.symbol == order.symbol]
             if len(matches) != 1 or native_pending_entry_loss(store, matches[0], order) is None:
-                return None, portfolio
+                return None, portfolio, None, None
+    return portfolio, read_snapshot, candidates, active
+
+
+def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_marks):
+    """Reuse the existing account headroom and portfolio collectors.
+
+    Pending Box and exactly owned standalone boundary LIMITs are bounded.
+    Unknown working LIMITs cannot be silently omitted from commitments.
+    Existing candidate reservations establish identity, not executed exposure.
+    Retain the loss commitment checks; actual exposure is fenced on fill.
+    """
+    from mirror_retest_sidecar import read_account_facts
+    from retest_account_risk import DECISION_OK, account_risk_limit
+
+    portfolio, read_snapshot, candidates, active = _box_impulse_account_risk_inputs(store, account)
+    if read_snapshot is None:
+        return None, portfolio if portfolio is not None else {}
     facts = read_account_facts(
         store, account, now_ms=now_ms, daily_marks=daily_marks,
         _portfolio_snapshot=read_snapshot[0], _risk_candidates=candidates,
@@ -413,6 +430,35 @@ def _box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_ma
     risk = account_risk_limit(daily_gate=facts.daily_gate,
                               committed_worst_case_usdt=facts.committed_worst_case_usdt)
     return (risk.limit_usdt if risk.decision == DECISION_OK else None), portfolio
+
+
+def simulation_box_impulse_account_limit_and_portfolio(store, account, *, now_ms, daily_gate):
+    """Canonical SIMULATION composition of the same account risk calculation.
+
+    The identical ``read_account_facts`` obligations and
+    ``retest_account_risk.account_risk_limit`` decision as the PAPER owner;
+    only the daily-loss gate facts are the caller's own isolated real account
+    facts (the SIMULATION sandbox builds them from its virtual ledger).
+    Unavailable gate facts refuse through the same ``account_risk_limit``;
+    nothing is fabricated.
+
+    The PAPER-only ``robot_portfolio`` collector is intentionally untouched:
+    it hard-requires the PAPER account row. The sandbox's risk-reader
+    isolation guard (no committed fills, no working LIMITs/protection) and
+    the commit's existing ``COMMIT_NONFLAT`` / ``COMMIT_EXISTING_LIMIT_OR_PROTECTION``
+    checks prove the equivalent flat state of the isolated ledger, and
+    ``read_account_facts`` stays fail-closed for any unproven obligation.
+    """
+    from mirror_retest_sidecar import read_account_facts
+    from retest_account_risk import DECISION_OK, account_risk_limit
+
+    candidates = store.load_robot_candidates_by_status(account, ("APPROVED", "OPEN"))
+    facts = read_account_facts(
+        store, account, now_ms=now_ms, daily_marks=None,
+        _risk_candidates=candidates)
+    risk = account_risk_limit(daily_gate=daily_gate,
+                              committed_worst_case_usdt=facts.committed_worst_case_usdt)
+    return (risk.limit_usdt if risk.decision == DECISION_OK else None), None
 
 
 def commit_box_impulse_entry(
