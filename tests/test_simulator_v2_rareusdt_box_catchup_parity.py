@@ -178,7 +178,7 @@ class L2BoxCatchupVenueBoundaryTests(unittest.TestCase):
         exchange.on_closed_minute(candle(0))
         return exchange
 
-    def test_robot_limit_requires_l2_cut_and_stop_requires_ohlc(self):
+    def test_robot_limit_and_stop_projection_require_delivered_l2_cut(self):
         from research.simulator_v2.virtual_exchange import (
             RobotLimitRequest, RobotStopRequest, LimitRequest,
         )
@@ -200,13 +200,67 @@ class L2BoxCatchupVenueBoundaryTests(unittest.TestCase):
         exchange.synchronize_robot_limits(
             (request,), synchronized_at_ms=60_012)
         self.assertEqual(exchange.account.fills, ())
-        with self.assertRaisesRegex(ValueError, "requires OHLC_M1"):
-            exchange.synchronize_robot_stop(
-                RobotStopRequest("stop-1", "SHORT", D("101")),
-                synchronized_at_ms=60_000,
-            )
+        stop = RobotStopRequest("stop-1", "SHORT", D("101"))
+        exchange.synchronize_robot_stop(stop, synchronized_at_ms=60_012)
+        self.assertEqual(exchange.robot_stop, stop)
 
-    def test_historical_events_fail_closed_with_live_native_orders(self):
+    def test_l2_sweeps_share_residual_depth(self):
+        from research.simulator_v2.virtual_exchange import BookState
+        exchange = self._exchange()
+        book = BookState(
+            "BTCUSDT", 60_010, 60_010, 1, 1,
+            ((D("99"), D("2")),),
+            ((D("101"), D("2")), (D("102"), D("1"))),
+        )
+        exchange.on_historical_book(book)
+        first = exchange._l2_sweep_plan(
+            side="BUY", quantity=D("2"), limit_price=None,
+        )
+        self.assertEqual(first[0], D("101"))
+        residual = exchange._l2_remaining_levels(book.asks, first[1])
+        self.assertEqual(residual, ((D("102"), D("1")),))
+        second = exchange._l2_sweep_plan(
+            side="BUY", quantity=D("1"), limit_price=None,
+            remaining_levels=residual,
+        )
+        self.assertEqual(second[0], D("102"))
+        with self.assertRaisesRegex(ValueError, "sufficient executable depth"):
+            exchange._l2_sweep_plan(
+                side="BUY", quantity=D("2"), limit_price=None,
+                remaining_levels=residual,
+            )
+        self.assertEqual(book.asks[0], (D("101"), D("2")))
+        self.assertEqual(exchange.account.fills, ())
+
+    def test_native_l2_market_plan_consumes_shared_depth(self):
+        from research.simulator_v2.virtual_exchange import BookState, MarketRequest
+        exchange = self._exchange()
+        book = BookState(
+            "BTCUSDT", 60_010, 60_010, 1, 1,
+            ((D("99"), D("2")),),
+            ((D("101"), D("1")), (D("102"), D("1"))),
+        )
+        exchange.on_historical_book(book)
+        for order_id in ("market-1", "market-2"):
+            exchange.submit_robot_market(
+                MarketRequest(order_id, "BUY", D("1")),
+                submitted_at_ms=60_011,
+            )
+        later = BookState(
+            "BTCUSDT", 60_012, 60_012, 2, 2,
+            book.bids, book.asks,
+        )
+        self.assertEqual(tuple(
+            (item[0].order_id, item[0].side, item[3])
+            for item in exchange._plan_native_l2_book(later)
+        ), (
+            ("market-1", "BUY", D("101")),
+            ("market-2", "BUY", D("102")),
+        ))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(len(exchange.robot_markets), 2)
+
+    def test_historical_book_commits_native_fills_with_live_orders(self):
         from research.simulator_v2.virtual_exchange import (
             BookState, MarketRequest,
         )
@@ -221,11 +275,12 @@ class L2BoxCatchupVenueBoundaryTests(unittest.TestCase):
         )
         later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
                           book.bids, book.asks)
-        with self.assertRaisesRegex(
-            ValueError, "native multi-order matching not implemented for L2",
-        ):
-            exchange.on_historical_book(later)
-        self.assertEqual(exchange.account.fills, ())
+        exchange.on_historical_book(later)
+        (fill,) = exchange.account.fills
+        self.assertEqual(fill.price, D("99"))
+        self.assertEqual(exchange.robot_markets, ())
+        self.assertEqual(
+            [e.kind for e in exchange.events], ["SUBMITTED", "FILLED"])
 
 
 if __name__ == "__main__":

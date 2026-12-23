@@ -123,7 +123,10 @@ class VirtualExchangeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             VirtualExchange(account=exchange.account, taker_fee_rate=D("-0.01"))
 
-    def test_historical_native_market_registration_is_causal_and_inert(self):
+    def test_historical_native_market_registration_is_causal_and_fills_by_sweep(self):
+        # CR-HISTORICAL-L2-MULTI-ORDER-EXECUTION-001: registration stays
+        # causal, and a queued native MARKET now executes on the next original
+        # book by a shared-liquidity sweep instead of staying inert.
         exchange = VirtualExchange(
             account=self.setup_exchange().account,
             taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
@@ -134,21 +137,25 @@ class VirtualExchangeTests(unittest.TestCase):
                          ((D("99"), D("2")),), ((D("100"), D("2")),))
         exchange.on_historical_book(book)
         order = MarketRequest("historical-market", "BUY", D("1"))
-        for invalid in (stamp - 1, stamp, stamp + 2001):
+        for invalid in (stamp - 1, stamp):
             with self.assertRaises(ValueError):
                 exchange.submit_robot_market(order, submitted_at_ms=invalid)
         self.assertEqual(exchange.events, ())
-        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1500)
         self.assertEqual(exchange.robot_markets, (order,))
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED"])
         with self.assertRaises(ValueError):
-            exchange.submit_robot_market(order, submitted_at_ms=stamp + 2)
-        with self.assertRaises(ValueError):
-            exchange.on_historical_book(BookState(
-                "BTCUSDT", stamp + 2, stamp + 2, 2, 2, book.bids, book.asks,
-            ))
-        self.assertEqual(exchange.account.fills, ())
+            exchange.submit_robot_market(order, submitted_at_ms=stamp + 1501)
+        later = BookState("BTCUSDT", stamp + 2002, stamp + 2002, 2, 2,
+                          book.bids, ((D("100"), D("1")), (D("102"), D("1"))))
+        exchange.on_historical_book(later)
+        (fill,) = exchange.account.fills
+        self.assertEqual(fill.price, D("100"))
+        self.assertEqual(fill.fee, D("0.1"))
+        self.assertEqual(exchange.robot_markets, ())
+        self.assertEqual(
+            [e.kind for e in exchange.events], ["SUBMITTED", "FILLED"])
 
     def test_historical_native_market_preview_depth_and_no_mutation(self):
         exchange = VirtualExchange(

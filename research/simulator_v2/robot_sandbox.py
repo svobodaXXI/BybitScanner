@@ -1301,14 +1301,27 @@ class ConnectedSimulationRobot:
         owners = self.order_ownership()
         for fill, event in zip(fills, events):
             owner = owners.get(event.order_id)
+            if (owner is None and event.kind == "STOP_FILLED"
+                    and self._source_candidate_id is not None
+                    and event.order_id == self._virtual_stop_order_id(
+                        self._source_candidate_id)):
+                # Aggregate native STOP receipt: the venue settles under the
+                # projected stop alias, not a durable per-order identity.
+                owner = (self._source_candidate_id, "STOP")
             expected_suffix = (
                 "_fill" if event.kind == "FILLED"
                 else "_take_fill" if event.kind == "TAKE_FILLED"
                 else "_stop_fill" if event.kind == "STOP_FILLED"
                 else None
             )
+            allowed_role = (
+                "ENTRY" if event.kind == "FILLED"
+                else ("ENTRY", "EXIT") if event.kind == "TAKE_FILLED"
+                else ("ENTRY", "STOP") if event.kind == "STOP_FILLED"
+                else ()
+            )
             if (owner is None or owner[0] != self._source_candidate_id
-                    or owner[1] != "ENTRY" or expected_suffix is None
+                    or owner[1] not in allowed_role or expected_suffix is None
                     or fill.fill_id != event.order_id + expected_suffix
                     or event.virtual_time_ms != fill.virtual_time_ms
                     or fill.virtual_time_ms > self.virtual_clock_ms()

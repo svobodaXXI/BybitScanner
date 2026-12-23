@@ -1,21 +1,19 @@
-"""Offline RAREUSDT BOX_CATCHUP on HISTORICAL_L2 — boundary probe, no authority.
+"""Offline RAREUSDT autonomous BOX_CATCHUP on HISTORICAL_L2; no authority.
 
 Delivers the pinned original ob200/taker RAREUSDT stream to the shared
 VirtualExchange in HISTORICAL_L2 mode, performs the pinned historical
-Admission through the native Robot coordinator and lets the monitor freeze
-the durable BOX_CATCHUP plan against the REAL last L2 book before admission.
-Execution then hits the venue's explicit fail-closed boundary: native
-multi-order (grid) matching is not implemented for L2
-(virtual_exchange.py: "native multi-order matching not implemented for L2";
-synchronize_robot_limits/stop are OHLC_M1 only). This scenario proves the
-first documented cause instead of fabricating grid fills.
+Admission through the native Robot coordinator and lets the production
+monitor freeze the durable BOX_CATCHUP plan against the REAL last L2 book
+before admission. Native multi-order execution then runs through the common
+venue: MARKET/marketable LIMIT fills share one residual-depth journal, fills
+register through the production coordinator ledger, and the aggregate
+STOP triggers on original prints and settles by fresh post-trigger depth.
 
 No PAPER/LIVE access, no network, no second execution engine.
 """
 import argparse
 from datetime import date
 from decimal import Decimal as D
-from heapq import merge  # noqa: F401  (kept for clarity; merge happens upstream)
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,11 +46,17 @@ DECISION_MS = 1795407600000
 APPROVED_MS = 1795408126247
 FORMATION_ID = "5m:SHORT:1795402200000:1795404000000"
 BOOK_PATH = "2026-11-23_RAREUSDT_ob200.data.zip"
+RECEIPT_KINDS = {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
 
 
 def _buckets(events):
     for stamp, group in groupby(events, key=lambda event: event.tick // 10):
         yield stamp, tuple(group)
+
+
+def _chain(iterator, stamp, bucket):
+    yield (stamp, bucket)
+    yield from iterator
 
 
 def _deliver(venue, bucket, book):
@@ -103,7 +107,8 @@ def main():
         )
         session = VirtualReplaySession(
             simulation_run_id="rareusdt-box-l2", symbol=SYMBOL,
-            initial_balance=D("1000"),
+            initial_balance=D("1000"), taker_fee_rate=D("0.0006"),
+            maker_fee_rate=D("0.0006"),
             ikigai_scanner_config=IkigaiScannerConfig(timeframes=("5m",)),
             execution_mode="HISTORICAL_L2",
         )
@@ -114,25 +119,54 @@ def main():
         pending = _buckets(events)
         book = HistoricalBybitOrderBook(symbol=SYMBOL, depth=200)
         robot = None
+        admitted = False
+        closed = False
         report = {"namespace": "SIMULATION",
-                  "contour": "HISTORICAL_L2_BOX_CATCHUP_BOUNDARY_PROBE",
+                  "contour": "HISTORICAL_L2_BOX_CATCHUP_NATIVE_EXECUTION",
                   "tie_first": args.tie_first}
         try:
             for chunk in chunks:
                 for candle in chunk.candles:
-                    # Causally deliver every original event strictly before
-                    # this M1 close; the venue sees nothing from the future.
-                    while True:
-                        item = next(pending, None)
-                        if item is None:
-                            break
-                        stamp, bucket = item
-                        if stamp >= candle.end_ms:
-                            pending = _chain(pending, stamp, bucket)
-                            break
-                        _deliver(session.exchange, bucket, book)
+                    try:
+                        while True:
+                            item = next(pending, None)
+                            if item is None:
+                                break
+                            stamp, bucket = item
+                            if stamp >= candle.end_ms:
+                                pending = _chain(pending, stamp, bucket)
+                                break
+                            if admitted:
+                                robot.advance_historical_event_clock(stamp)
+                            _deliver(session.exchange, bucket, book)
+                    except ValueError as error:
+                        if "deferred native STOP" not in str(error):
+                            raise
+                        report["first_blocker"] = {
+                            "cause": "ARCHIVE_BOOK_CADENCE_BELOW_STOP_SETTLEMENT_BUDGET",
+                            "error": str(error),
+                            "settlement_budget_ms": 250,
+                        }
+                        closed = True
+                        break
+                    if admitted and not closed:
+                        fills = session.account.fills[fills_index:]
+                        venue_events = session.exchange.events
+                        receipts = tuple(
+                            event for event in venue_events[events_index:]
+                            if event.kind in RECEIPT_KINDS)
+                        if fills or receipts:
+                            robot.after_historical_events(fills, receipts)
+                            robot._synchronize_exchange()
+                        fills_index = len(session.account.fills)
+                        events_index = len(venue_events)
+                        if any(event.kind in {"STOP_FILLED", "TAKE_FILLED"}
+                               for event in receipts):
+                            closed = True
                     session.step(candle)
-                    if candle.end_ms != ADMISSION_M1_MS:
+                    if closed:
+                        break
+                    if candle.end_ms != ADMISSION_M1_MS or admitted:
                         continue
                     observation = next(
                         item for item in session.ikigai_scanner.observations
@@ -156,58 +190,61 @@ def main():
                         "limit_quantities": [str(q) for q in preview.plan.limit_quantities],
                         "take_price": str(preview.plan.take_price),
                     }
-                    try:
-                        robot._drive_robot()
-                    except ValueError as error:
-                        report["first_blocker"] = {
-                            "phase": "native_monitor_drive",
-                            "error": str(error),
-                        }
-                        break
-                    admitted = next(
+                    robot._drive_robot()
+                    record = next(
                         item for item in robot._store.load_robot_candidates(
                             robot.account_id)
                         if item.status == "APPROVED"
                     )
-                    execution = (admitted.robot_state or {}).get("execution", {})
+                    execution = (record.robot_state or {}).get("execution", {})
                     report["durable_catchup_plan"] = {
                         "entry_mode": execution.get("entry_mode"),
                         "market_slots": (execution.get("box_catchup") or {}).get("market_slots"),
                         "limit_slots": (execution.get("box_catchup") or {}).get("limit_slots"),
                         "box_ownership_ready": execution.get("box_ownership_ready"),
                     }
-                    try:
-                        robot._synchronize_exchange()
-                        report["first_blocker"] = None
-                    except ValueError as error:
-                        report["first_blocker"] = {
-                            "phase": "venue_order_projection",
-                            "error": str(error),
-                        }
-                    # Demonstrate the second, independent fail-closed gate:
-                    # any further original L2 event with live grid orders.
-                    item = next(pending, None)
-                    if item is not None:
-                        try:
-                            _deliver(session.exchange, item[1], book)
-                            report["delivery_boundary_error"] = None
-                        except ValueError as error:
-                            report["delivery_boundary_error"] = str(error)
+                    robot._synchronize_exchange()
+                    fills_index = len(session.account.fills)
+                    events_index = len(session.exchange.events)
+                    admitted = True
+                if closed:
                     break
-                if "first_blocker" in report:
-                    break
-            report["virtual_fills"] = len(session.account.fills)
-            report["execution_effect"] = (
-                "NONE" if not session.account.fills else "UNEXPECTED")
+            report["virtual_fills"] = [
+                {"time_ms": fill.virtual_time_ms, "side": fill.side,
+                 "price": str(fill.price), "quantity": str(fill.quantity),
+                 "fee": str(fill.fee)}
+                for fill in session.account.fills
+            ]
+            report["venue_receipts"] = [
+                {"kind": event.kind, "time_ms": event.virtual_time_ms,
+                 "order_id": event.order_id}
+                for event in session.exchange.events
+                if event.kind in RECEIPT_KINDS
+            ]
+            if robot is not None:
+                trades = robot._store.load_robot_trades_with_events_since(
+                    robot.account_id, 0)
+                report["trades"] = [
+                    {"trade_id": trade.trade_id, "exit_reason": trade.exit_reason,
+                     "entry_time_ms": trade.entry_time_ms,
+                     "exit_time_ms": trade.exit_time_ms,
+                     "entry_quantity": str(trade.entry_quantity),
+                     "fees_costs_usdt": str(trade.fees_costs_usdt)}
+                    for trade in trades
+                ]
+            final = session.account.snapshot(
+                as_of_ms=session.virtual_time_ms,
+                mark_price=session.last_committed_minute.close,
+            )
+            report["final"] = {
+                "position_quantity": str(final.position_quantity),
+                "realized_net_pnl": str(final.realized_net_pnl),
+                "fees": str(final.fees),
+            }
         finally:
             if robot is not None:
                 robot.close()
         print(json.dumps(report, default=str, sort_keys=True))
-
-
-def _chain(iterator, stamp, bucket):
-    yield (stamp, bucket)
-    yield from iterator
 
 
 if __name__ == "__main__":
