@@ -8,6 +8,8 @@ Status: ACCEPTED DESIGN / IMPLEMENTATION NOT YET AUTHORIZED
 
 Purpose: define the BybitScanner Trading Diary and research-data architecture by integrating the strongest applicable ideas from the temporary donor Trading Journal with the existing Scanner, strategy-research, Trading Workspace, risk and execution architecture.
 
+The original donor is preserved in [Git history](https://github.com/svobodaXXI/BybitScanner/tree/8e1a33d50eebf9d8df8470b466eb4dadcfa0e9a4/DONOR). The active tree no longer vendors this reference; this does not assert completion of all Diary implementation stages.
+
 The donor is a reference source only. `DONOR/` is not a runtime dependency, is not copied wholesale into production architecture, and may be removed after the required ideas have been captured in BybitScanner-owned documents and implementation.
 
 ---

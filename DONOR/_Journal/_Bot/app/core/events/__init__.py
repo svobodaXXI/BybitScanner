@@ -1,2 +1,0 @@
-"""Domain events package."""
-

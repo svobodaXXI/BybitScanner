@@ -1,1 +1,0 @@
-"""Concrete external exchange adapters."""

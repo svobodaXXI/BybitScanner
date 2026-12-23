@@ -1,2 +1,0 @@
-"""PnL domain package."""
-
