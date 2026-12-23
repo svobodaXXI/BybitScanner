@@ -20,6 +20,7 @@ from typing import Callable, Mapping
 
 from terminal.api.rest import TerminalCommandApi
 import robot_protection
+from robot_state_machine import TRIANGLE_PATTERNS
 from robot_entry_limit import IMPULSE_ENTRY_LIMIT_MAX_AGE_MS
 from terminal.application.command_identity import (
     CommandIdentityCandidate, robot_emergency_close_identity,
@@ -1577,7 +1578,7 @@ class PaperRuntime:
         """
         import robot_state_machine
 
-        if isinstance(signal_snapshot, Mapping) and signal_snapshot.get("pattern") == "Triangle Compression":
+        if isinstance(signal_snapshot, Mapping) and signal_snapshot.get("pattern") in TRIANGLE_PATTERNS:
             # Geometry is a time-bounded aiming context only. Source M5 is
             # proven by the canonical handoff; actual L200/prints remain mandatory.
             try:
@@ -2953,7 +2954,7 @@ class PaperRuntime:
             phase = candidate.robot_state.get("phase")
             execution = candidate.robot_state.get("execution") or {}
             stamp = execution.get("entry_admission_version")
-            if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
+            if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") in TRIANGLE_PATTERNS
                     or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")):
                 if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
                         ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),
@@ -3118,7 +3119,7 @@ class PaperRuntime:
             execution = candidate_state.get("execution") or {}
             if not isinstance(execution, Mapping):
                 continue
-            if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
+            if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") in TRIANGLE_PATTERNS
                     or candidate_state.get("phase") in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY", "MIRROR_IMPULSE_ENTRY")
                     or execution.get("entry_mode") in ("WEDGE_IMPULSE_LIMIT_V1", "L_SHAPE_IMPULSE_LIMIT_V1", "MIRROR_IMPULSE_LIMIT_V1")):
                 from terminal.application.triangle_impulse_entry import (
@@ -3304,7 +3305,7 @@ class PaperRuntime:
                     continue
                 execution = candidate.robot_state.get("execution") or {}
                 phase = candidate.robot_state.get("phase")
-                if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") == "Triangle Compression"
+                if ((getattr(candidate, "signal_snapshot", None) or {}).get("pattern") in TRIANGLE_PATTERNS
                         or phase in ("WEDGE_IMPULSE_ENTRY", "L_SHAPE_IMPULSE_ENTRY")):
                     if (candidate.status == "APPROVED" and (phase, execution.get("entry_mode")) in (
                             ("TRIANGLE_IMPULSE_ENTRY", "TRIANGLE_IMPULSE_LIMIT_V1"),

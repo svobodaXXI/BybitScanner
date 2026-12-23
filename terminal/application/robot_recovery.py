@@ -8,7 +8,7 @@ never submits, retries, amends, cancels, or closes an exchange order.
 from __future__ import annotations
 
 import robot_l_shape
-from robot_state_machine import RobotStateMachineError
+from robot_state_machine import RobotStateMachineError, TRIANGLE_PATTERNS
 from scanner_geometry_cursor import ScannerGeometryCursorError
 
 from dataclasses import dataclass
@@ -546,7 +546,7 @@ class RobotRecoveryCoordinator:
     def _is_staged_triangle(candidate) -> bool:
         state = candidate.robot_state or {}
         return (
-            candidate.signal_snapshot.get("pattern") == "Triangle Compression"
+            candidate.signal_snapshot.get("pattern") in TRIANGLE_PATTERNS
             and state.get("phase") == "WAITING_BREAKOUT"
             and state.get("execution") in (None, {})
         )

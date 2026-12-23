@@ -54,6 +54,8 @@ PATTERN_LABELS_RU = {
     "Falling Wedge": "Клин",
     "Rising Wedge": "Клин",
     "Triangle Compression": "Треугольник",
+    "Ascending Triangle": "Поджатие",
+    "Descending Triangle": "Поджатие",
     "No wedge": "Клин не найден",
     "Unknown": "Неизвестная структура",
 }
@@ -371,6 +373,9 @@ def format_signal(
         # A wedge's own slope, not the (possibly not-yet-happened) breakout
         # direction: fixed for the pattern and never changes after breakout.
         arrow = WEDGE_GEOMETRY_ARROWS[pattern]
+    elif pattern in ("Ascending Triangle", "Descending Triangle"):
+        # The pattern has one permitted targeting side, not a confirmed entry.
+        arrow = "↑" if pattern == "Ascending Triangle" else "↓"
     else:
         confirmation = result.get("confirmation") or {}
         arrow = DIRECTION_ARROWS.get(confirmation.get("direction"), "")
@@ -582,6 +587,13 @@ def send_signal(
     )
     robot_candidate_id = handoff.candidate_id
     robot_candidate_failed = handoff.persistence_failed
+
+    if (result.get("pattern") in ("Ascending Triangle", "Descending Triangle")
+            and not test_mode and not robot_candidate_id):
+        # Compression is trading-only: never publish an orphan card without
+        # the durable candidate that the owner would be shown.
+        print(f"[COMPRESSION HANDOFF FAILED] {symbol} {timeframe}m")
+        return False
 
     # Persist the existing Robot handoff before synchronous Telegram I/O.
     # The missing-chart guard above still prevents orphan cards/handoffs.

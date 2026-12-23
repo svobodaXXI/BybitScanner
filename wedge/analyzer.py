@@ -43,7 +43,7 @@ Result
 """
 
 
-from geometry.engine import analyze_geometry
+from geometry.engine import analyze_geometry, analyze_ascending_triangle
 
 
 from .detector import (
@@ -151,6 +151,20 @@ def analyze_wedge(
         freshness_predicate=_freshness_predicate
     )
 
+    return _analyze_geometry_result(geometry, candles)
+
+
+def analyze_ascending(candles, current_index, *, direction="LONG"):
+    """Native pattern result for the #1627 Scanner/Robot integration.
+
+    This is not a second Scanner or observation publication path.
+    """
+    geometry = analyze_ascending_triangle(candles, current_index, _freshness_predicate, direction=direction)
+    prefix = candles.iloc[:current_index+1] if geometry is not None else None
+    return _analyze_geometry_result(geometry, prefix)
+
+
+def _analyze_geometry_result(geometry, candles):
     geometry_data = _normalize_geometry(
         geometry
     )
