@@ -340,5 +340,22 @@ class L2BoxCatchupDriveGateTests(unittest.TestCase):
             robot.calls, [("receipts", (fill,), (stop,)), ("sync",)])
 
 
+class ScheduledRobotTickTest(unittest.TestCase):
+    def test_clock_advances_before_monitor_and_sync(self):
+        from research.simulator_v2.rareusdt_box_catchup_l2_scenario import (
+            _run_scheduled_robot_tick,
+        )
+        calls = []
+        robot = SimpleNamespace(
+            advance_historical_event_clock=lambda ms: calls.append(("clock", ms)),
+            _drive_robot=lambda: calls.append(("drive",)),
+            _synchronize_exchange=lambda: calls.append(("sync",)),
+        )
+        _run_scheduled_robot_tick(robot, 60_000)
+        self.assertEqual(
+            calls, [("clock", 60_000), ("drive",), ("sync",)]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

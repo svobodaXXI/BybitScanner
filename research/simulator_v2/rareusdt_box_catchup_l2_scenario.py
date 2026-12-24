@@ -87,6 +87,13 @@ def _deliver(venue, bucket, book):
         venue.on_historical_trade_batch(tuple(trades))
 
 
+def _run_scheduled_robot_tick(robot, due_ms):
+    """Run the monitor at its scheduled causal timestamp."""
+    robot.advance_historical_event_clock(due_ms)
+    robot._drive_robot()
+    robot._synchronize_exchange()
+
+
 def _drive_admitted_robot(robot, session, fills_index, events_index, *,
                           timer_due_ms):
     """Deliver receipts and re-drive the admitted candidate after one bucket.
