@@ -3484,7 +3484,15 @@ class SQLiteStore:
     ) -> tuple[PaperLimitOrderRecord, bool]:
         self._assert_owner()
         if admission_transaction and (
-                not robot_entry or trading_account_id.value != "paper"
+                not robot_entry
+                or not (
+                    trading_account_id.value == "paper"
+                    or (
+                        self._allow_simulation_box_accounts is True
+                        and trading_account_id.value.startswith("simulation:")
+                        and bool(trading_account_id.value.removeprefix("simulation:"))
+                    )
+                )
                 or not self.in_robot_admission_transaction()
                 or not self._connection.in_transaction):
             raise PersistenceError("Robot PAPER entry requires active Admission transaction")
