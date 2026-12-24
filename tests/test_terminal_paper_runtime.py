@@ -2996,7 +2996,7 @@ def test_robot_close_all_marks_reconciliation_required_on_unconfirmed_close():
 
 
 def _seed_pending_candidate_with_resting_limit(
-    runtime, *, candidate_id, order_id, symbol="BTCUSDT",
+    runtime, *, candidate_id, order_id, symbol="BTCUSDT", quantity=Decimal("1"),
 ):
     """Directly seed an APPROVED/RETEST_DETECTED candidate with a real
     resting paper_limit order already submitted -- bypasses the full
@@ -3012,7 +3012,7 @@ def _seed_pending_candidate_with_resting_limit(
         symbol=Symbol(symbol),
         side=OrderSide.BUY,
         price=Decimal("64000"),
-        quantity=Decimal("1"),
+        quantity=quantity,
         created_at_ms=1000,
     )
     runtime.store.create_robot_candidate(
