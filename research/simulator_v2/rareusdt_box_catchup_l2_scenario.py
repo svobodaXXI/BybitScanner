@@ -22,7 +22,9 @@ import json
 from robot_entry_flow_evidence import normalize_bybit_taker_print
 
 from research.simulator_v2.cache import iter_cached_m1_chunks
-from research.simulator_v2.causal_timeline import merge_market_events
+from research.simulator_v2.causal_timeline import (
+    CausalIntervalTimer, merge_market_events,
+)
 from research.simulator_v2.historical_orderbook import (
     HistoricalBybitOrderBook, iter_pinned_orderbook_events,
 )
@@ -33,6 +35,9 @@ from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.taker_flow_archive import iter_pinned_taker_events
 from research.simulator_v2.trade_range import (
     import_local_trade_range, iter_pinned_trade_chunks,
+)
+from terminal.application.robot_breakout_monitor import (
+    DEFAULT_TICK_INTERVAL_S as ROBOT_TICK_INTERVAL_S,
 )
 
 SYMBOL = "RAREUSDT"
@@ -48,6 +53,10 @@ APPROVED_MS = 1795408126247
 FORMATION_ID = "5m:SHORT:1795402200000:1795404000000"
 BOOK_PATH = "2026-11-23_RAREUSDT_ob200.data.zip"
 RECEIPT_KINDS = {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
+# Production Robot background-monitor cadence
+# (terminal/application/robot_breakout_monitor.py DEFAULT_TICK_INTERVAL_S),
+# expressed on the causal market-event clock.
+ROBOT_TICK_INTERVAL_MS = int(ROBOT_TICK_INTERVAL_S * 1000)
 
 
 def _buckets(events):
@@ -76,6 +85,32 @@ def _deliver(venue, bucket, book):
             venue.on_historical_book(state)
     else:
         venue.on_historical_trade_batch(tuple(trades))
+
+
+def _drive_admitted_robot(robot, session, fills_index, events_index, *,
+                          timer_due_ms):
+    """Deliver receipts and re-drive the admitted candidate after one bucket.
+
+    Fills/receipts are processed immediately; otherwise the candidate is
+    re-driven only on the causal production-cadence timer, like the periodic
+    background Robot monitor tick (NautilusTrader backtest timer semantics on
+    the causal market-event clock). A previously rejected (fail-closed,
+    retriable) MARKET registration is therefore retried at the next timer
+    boundary instead of waiting for an unrelated fill. Returns the updated
+    (fills_index, events_index, receipts).
+    """
+    fills = session.account.fills[fills_index:]
+    venue_events = session.exchange.events
+    receipts = tuple(
+        event for event in venue_events[events_index:]
+        if event.kind in RECEIPT_KINDS)
+    if fills or receipts:
+        robot.after_historical_events(fills, receipts)
+        robot._synchronize_exchange()
+    elif timer_due_ms is not None:
+        robot._drive_robot()
+        robot._synchronize_exchange()
+    return len(session.account.fills), len(venue_events), receipts
 
 
 def main():
@@ -148,6 +183,7 @@ def main():
         robot = None
         admitted = False
         closed = False
+        timer = None
         report = {"namespace": "SIMULATION",
                   "contour": "HISTORICAL_L2_BOX_CATCHUP_NATIVE_EXECUTION",
                   "tie_first": args.tie_first,
@@ -170,16 +206,10 @@ def main():
                                 robot.advance_historical_event_clock(stamp)
                             _deliver(session.exchange, bucket, book)
                             if admitted and not closed:
-                                fills = session.account.fills[fills_index:]
-                                venue_events = session.exchange.events
-                                receipts = tuple(
-                                    event for event in venue_events[events_index:]
-                                    if event.kind in RECEIPT_KINDS)
-                                if fills or receipts:
-                                    robot.after_historical_events(fills, receipts)
-                                    robot._synchronize_exchange()
-                                fills_index = len(session.account.fills)
-                                events_index = len(venue_events)
+                                fills_index, events_index, receipts = (
+                                    _drive_admitted_robot(
+                                        robot, session, fills_index, events_index,
+                                        timer_due_ms=timer.pop_due(stamp)))
                                 if any(event.kind in {"STOP_FILLED", "TAKE_FILLED"}
                                        for event in receipts):
                                     closed = True
@@ -237,6 +267,8 @@ def main():
                     robot._synchronize_exchange()
                     fills_index = len(session.account.fills)
                     events_index = len(session.exchange.events)
+                    timer = CausalIntervalTimer(
+                        start_ms=admission, interval_ms=ROBOT_TICK_INTERVAL_MS)
                     admitted = True
                 if closed:
                     break

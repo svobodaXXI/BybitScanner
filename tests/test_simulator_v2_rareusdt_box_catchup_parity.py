@@ -283,5 +283,62 @@ class L2BoxCatchupVenueBoundaryTests(unittest.TestCase):
             [e.kind for e in exchange.events], ["SUBMITTED", "FILLED"])
 
 
+class L2BoxCatchupDriveGateTests(unittest.TestCase):
+    """DOLOUSDT P0 replay: the admitted candidate is re-driven on the causal
+    production-cadence timer, so a fail-closed (retriable) MARKET registration
+    rejection is retried at the next timer boundary (like the periodic
+    background Robot monitor tick) instead of waiting for an unrelated fill."""
+
+    def _fixtures(self, fills=(), events=()):
+        session = SimpleNamespace(
+            account=SimpleNamespace(fills=tuple(fills)),
+            exchange=SimpleNamespace(events=tuple(events)),
+        )
+        robot = SimpleNamespace(
+            calls=[],
+            after_historical_events=lambda f, e: robot.calls.append(("receipts", f, e)),
+            _synchronize_exchange=lambda: robot.calls.append(("sync",)),
+            _drive_robot=lambda: robot.calls.append(("drive",)),
+        )
+        return session, robot
+
+    @staticmethod
+    def _event(kind):
+        return SimpleNamespace(kind=kind)
+
+    def test_timer_due_redrives_without_fills(self):
+        from research.simulator_v2.rareusdt_box_catchup_l2_scenario import (
+            _drive_admitted_robot,
+        )
+        session, robot = self._fixtures()
+        result = _drive_admitted_robot(
+            robot, session, 0, 0, timer_due_ms=61_000)
+        self.assertEqual(result, (0, 0, ()))
+        self.assertEqual(robot.calls, [("drive",), ("sync",)])
+
+    def test_no_timer_due_and_no_receipts_does_not_redrive(self):
+        from research.simulator_v2.rareusdt_box_catchup_l2_scenario import (
+            _drive_admitted_robot,
+        )
+        session, robot = self._fixtures()
+        result = _drive_admitted_robot(
+            robot, session, 0, 0, timer_due_ms=None)
+        self.assertEqual(result, (0, 0, ()))
+        self.assertEqual(robot.calls, [])
+
+    def test_receipts_still_take_the_immediate_path(self):
+        from research.simulator_v2.rareusdt_box_catchup_l2_scenario import (
+            _drive_admitted_robot,
+        )
+        fill = SimpleNamespace(side="SELL")
+        stop = self._event("STOP_FILLED")
+        session, robot = self._fixtures(fills=(fill,), events=(stop,))
+        result = _drive_admitted_robot(
+            robot, session, 0, 0, timer_due_ms=61_000)
+        self.assertEqual(result, (1, 1, (stop,)))
+        self.assertEqual(
+            robot.calls, [("receipts", (fill,), (stop,)), ("sync",)])
+
+
 if __name__ == "__main__":
     unittest.main()
