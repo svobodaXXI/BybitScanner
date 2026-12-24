@@ -830,6 +830,47 @@ class ConnectedSimulationRobot:
         finally:
             observer.release_box_entry_pin()
 
+    def _commit_simulation_wedge(
+        self, record, ready_epoch, *, instrument,
+        get_pinned_receipt, coverage_ready, rejection=None,
+    ):
+        from terminal.application.triangle_impulse_entry import (
+            commit_simulation_wedge_impulse_entry,
+        )
+        from terminal.exchange.events import InstrumentSnapshot
+
+        self._require_open()
+        if (
+            record.trading_account_id != self.account_id
+            or record.signal_snapshot.get("pattern")
+                not in ("Falling Wedge", "Rising Wedge")
+            or not isinstance(instrument, InstrumentSnapshot)
+            or instrument.symbol != self.session.account.symbol
+            or instrument.category is not Category.LINEAR
+            or instrument.tick_size != self._tick_size
+        ):
+            raise SimulationExecutionNotConnected(
+                "SIMULATION Wedge context mismatch"
+            )
+
+        return commit_simulation_wedge_impulse_entry(
+            self._store,
+            account=self.account_id,
+            candidate_id=record.candidate_id,
+            expected_revision=record.state_revision,
+            expected_ready_version=ready_epoch,
+            get_pinned_receipt=get_pinned_receipt,
+            get_book=self.market_book,
+            coverage_ready=coverage_ready,
+            tick_size=self._tick_size,
+            clock_ms=self.virtual_clock_ms,
+            create_entry=lambda request: self._executor.create_wedge_entry(
+                request, store=self._store, instrument=instrument,
+            ),
+            risk_reader=self._simulation_impulse_risk,
+            rejection=rejection,
+        )
+
     def create_passive_flow_driver(self, ingress, *, history=None):
         """Bind the native observer to the isolated protected execution port."""
         self._require_open()
