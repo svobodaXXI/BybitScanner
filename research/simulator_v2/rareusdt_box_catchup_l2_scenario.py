@@ -23,7 +23,7 @@ from robot_entry_flow_evidence import normalize_bybit_taker_print
 
 from research.simulator_v2.cache import iter_cached_m1_chunks
 from research.simulator_v2.causal_timeline import (
-    CausalIntervalTimer, merge_market_events,
+    CausalIntervalTimer, iter_due_before, merge_market_events,
 )
 from research.simulator_v2.historical_orderbook import (
     HistoricalBybitOrderBook, iter_pinned_orderbook_events,
@@ -210,13 +210,15 @@ def main():
                                 pending = _chain(pending, stamp, bucket)
                                 break
                             if admitted:
+                                for due in iter_due_before(timer, stamp):
+                                    _run_scheduled_robot_tick(robot, due)
                                 robot.advance_historical_event_clock(stamp)
                             _deliver(session.exchange, bucket, book)
                             if admitted and not closed:
                                 fills_index, events_index, receipts = (
                                     _drive_admitted_robot(
                                         robot, session, fills_index, events_index,
-                                        timer_due_ms=timer.pop_due(stamp)))
+                                        timer_due_ms=None))
                                 if any(event.kind in {"STOP_FILLED", "TAKE_FILLED"}
                                        for event in receipts):
                                     closed = True
@@ -231,7 +233,14 @@ def main():
                         }
                         closed = True
                         break
+                    if admitted and not closed:
+                        for due in iter_due_before(timer, candle.end_ms):
+                            _run_scheduled_robot_tick(robot, due)
                     session.step(candle)
+                    if admitted and not closed:
+                        due = timer.pop_due(candle.end_ms)
+                        if due is not None:
+                            _run_scheduled_robot_tick(robot, due)
                     if closed:
                         break
                     if candle.end_ms != admission or admitted:
