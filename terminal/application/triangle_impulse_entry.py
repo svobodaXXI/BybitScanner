@@ -317,7 +317,9 @@ def _commit_boundary_impulse_entry(
                         return (freeze(
                             record, receipt, book, ready_version=expected_ready_version,
                             tick_size=tick_size, now_ms=intent["decision_ms"],
-                            max_book_age_ms=max_book_age_ms) == (quote, intent)
+                            max_book_age_ms=max_book_age_ms,
+                            **({"account": account.value}
+                               if wedge else {})) == (quote, intent)
                             and (attempt_index == 1 or attempt_index in (2, 3))
                             and store.get_robot_reentry_attempt_index(account, candidate_id) == attempt_index
                             and store.get_robot_reentry_attempt_risk(account, candidate_id) == proposal)

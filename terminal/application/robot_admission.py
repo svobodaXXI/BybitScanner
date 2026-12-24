@@ -385,7 +385,8 @@ def _read_fixed_direction_impulse_reservation(
         receipt, book = get_pinned_receipt(record), get_book(record.symbol.value)
         quote, intent = freeze(
             record, receipt, book, ready_version=runtime.version,
-            tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms)
+            tick_size=tick_size, now_ms=clock_ms(), max_book_age_ms=max_book_age_ms,
+            **({"account": account.value} if not l_shape and not mirror else {}))
         if get_pinned_receipt(record) != receipt or get_book(record.symbol.value) != book:
             return _box_reject(rejection, "COMMIT_RESERVATION_SOURCE_CHANGED")
         if coverage_ready(record.symbol.value) is not True:

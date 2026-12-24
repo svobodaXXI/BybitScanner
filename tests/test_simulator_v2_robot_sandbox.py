@@ -61,6 +61,254 @@ class NativeRobotSandboxTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "closed"):
             a.tick()
 
+    def test_wedge_simulation_account_isolation(self):
+        session = VirtualReplaySession(
+            simulation_run_id="wedge-isolation",
+            symbol="BTCUSDT",
+            initial_balance=D("1000"),
+        )
+        with IsolatedSimulationRobot(session, tick_size=D("0.01")) as robot:
+            self.assertEqual(robot.account_id.value, "simulation:wedge-isolation")
+            self.assertIsNone(robot._store.get_robot_runtime_state(TradingAccountId("paper")))
+            self.assertEqual(session.account.fills, ())
+
+    def test_wedge_simulation_candidate_persistence(self):
+        from terminal.domain.models import Symbol
+        from dataclasses import replace as replace_fields
+        from tests.test_robot_paper_acceptance import _instrument
+        from research.simulator_v2.causal_ingress import CausalIngress
+        from research.simulator_v2.causal_timeline import MarketEvent
+        from research.simulator_v2.virtual_exchange import BookState
+        from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
+
+        from tests.test_sustained_absorption import L200WindowTests
+
+        offset = 20_000 * 86_400_000
+        raw, detached, _, recent, window, now = (
+            L200WindowTests().recent_fixture(day_offset=offset)
+        )
+        session = VirtualReplaySession(
+            simulation_run_id="wedge-candidate",
+            symbol=raw.symbol.value,
+            initial_balance=D("1000"),
+            execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
+        )
+        instrument = _instrument(raw.symbol.value)
+        risk_terms = replace_fields(
+            terms(), tick_size=instrument.tick_size,
+            quantity_step=instrument.quantity_step,
+            minimum_quantity=instrument.min_order_quantity,
+        )
+        with ConnectedSimulationRobot(
+            session, tick_size=instrument.tick_size,
+            terms=risk_terms, instrument=instrument,
+        ) as robot:
+            runtime = robot._store.get_robot_runtime_state(robot.account_id)
+            self.assertEqual(runtime.mode, "ROBOT_RUNNING")
+            self.assertEqual(runtime.recovery_status, "READY")
+            snapshot = {
+                "pattern": "Falling Wedge",
+                "geometry": {
+                    "current_index": 100,
+                    "upper_line": {"slope": -2, "intercept": 303},
+                    "lower_line": {"slope": -1, "intercept": 200},
+                    "apex": {
+                        "index": 103,
+                        "price": 97,
+                        "valid_intersection": True,
+                    },
+                    "pair_metrics": {
+                        "reference_price": "100",
+                        "start_width": "10",
+                    },
+                    "touches": {
+                        "lower_touch_points": [
+                            {"index": 99, "price": "99", "counted": True},
+                        ],
+                        "upper_touch_points": [
+                            {"index": 99, "price": "101", "counted": True},
+                        ],
+                    },
+                },
+                "symbol": raw.symbol.value,
+            }
+            from robot_state_machine import initialize_state
+            from scanner_geometry_cursor import (
+                project_frozen_geometry_to_robot_1m,
+                build_scanner_geometry_cursor_anchor,
+            )
+            geometry = snapshot["geometry"]
+            source_ms = offset + 1_500_000
+            snapshot.update({
+                "scanner_source_timeframe": "5",
+                "scanner_source_candle_time_ms": source_ms,
+                "robot_handoff_ready": True,
+                "robot_geometry": project_frozen_geometry_to_robot_1m(
+                    geometry, source_timeframe="5",
+                ),
+                "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                    geometry_index=100,
+                    source_candle_time_ms=source_ms,
+                    timeframe="1",
+                ),
+            })
+            state, _ = initialize_state({
+                "status": "APPROVED",
+                "timeframe": "1",
+                "signal_snapshot": snapshot,
+            })
+            row, _ = robot._store.create_robot_candidate(
+                candidate_id=raw.candidate_id,
+                trading_account_id=robot.account_id,
+                symbol=Symbol(raw.symbol.value),
+                status="APPROVED",
+                signal_snapshot=snapshot,
+                approved_at_ms=raw.approved_at_ms,
+                updated_at_ms=raw.approved_at_ms,
+            )
+            robot._store.save_robot_candidate_state(
+                row.candidate_id,
+                status="APPROVED",
+                robot_state=state,
+                expected_revision=row.state_revision,
+                updated_at_ms=raw.approved_at_ms,
+            )
+            saved = robot._store.get_robot_candidate(row.candidate_id)
+            self.assertEqual(saved.trading_account_id, robot.account_id)
+            self.assertEqual(saved.signal_snapshot["pattern"], "Falling Wedge")
+            self.assertEqual(saved.status, "APPROVED")
+            self.assertEqual(saved.robot_state, state)
+
+            from copy import deepcopy
+            from tests.test_robot_pattern_flow_observer import _Context, _REST
+            from terminal.market_data.pattern_flow_observer import PatternFlowObserver
+
+            frames = deepcopy(detached["book_frames"])
+            frames[-3][1]["data"]["b"] = [["101.5", "10"]]
+            detached = {**detached, "book_frames": frames}
+            ctx = _Context(detached["tape"])
+            hub = SimpleNamespace(
+                list_contexts=lambda: (ctx,),
+                subscribe_flow_only=lambda _: ctx,
+                release_flow_only=lambda _: None,
+                promote_flow_research_book=lambda context, rolling=False: True,
+                private_passive_wedge_snapshot=lambda _: detached,
+                retain_box_flow_for_promotion=lambda context, expires_at_ms: True,
+                release_box_flow_handoff=lambda _: None,
+            )
+            observer = PatternFlowObserver(
+                hub, _REST(recent, None, None), robot._store_path,
+                clock_ms=lambda: now,
+                get_candidates=lambda: (saved,),
+                simulation_account=robot.account_id,
+            )
+            observer.bind_wedge_flow(lambda *args, **kwargs: None)
+            self.assertEqual(observer.once(), 0)
+            self.assertTrue(observer.recent_once())
+
+            from terminal.application.robot_admission import candidate_snapshot_sha256
+
+            with robot._store.robot_admission_transaction():
+                robot._store.create_robot_reentry_campaign(
+                    account=robot.account_id,
+                    campaign_id="simulation-wedge-first-campaign",
+                    first_candidate_id=saved.candidate_id,
+                    frozen_thesis_sha256=candidate_snapshot_sha256(snapshot),
+                    direction="LONG",
+                    original_risk_budget_usdt=D("10"),
+                    reserved_risk_usdt=D("10"),
+                    reserved_at_ms=raw.approved_at_ms,
+                )
+            print("SIMULATION_WEDGE_CAMPAIGN_CREATED")
+
+            ingress = CausalIngress(raw.symbol.value)
+            driver = robot.create_passive_flow_driver(ingress)
+            self.addCleanup(driver.close)
+
+            closed_index = (now - 1) // 60_000 - 1
+            session.step(minute(closed_index))
+            self.assertLess(session.virtual_time_ms, now)
+
+            stamp = now - 1
+            payload = {
+                "topic": "orderbook.200." + raw.symbol.value,
+                "type": "snapshot", "ts": stamp, "cts": stamp,
+                "data": {
+                    "s": raw.symbol.value, "u": 1, "seq": 1,
+                    "b": [["101.5", "1000"]],
+                    "a": [["102", "1000"]],
+                },
+            }
+            ingress.publish(MarketEvent(stamp * 10, "L2", payload))
+            session.exchange.on_historical_book(BookState(
+                raw.symbol.value, stamp, stamp, 1, 1,
+                ((D("101.5"), D("1000")),),
+                ((D("102"), D("1000")),),
+            ))
+            ingress.advance_decision_cut(now)
+            self.assertTrue(robot._dispatch_simulation_wedge(
+                observer, saved, runtime.version,
+            ))
+            self.assertEqual(len(robot._store.load_active_paper_limits_for_account(
+                robot.account_id)), 1)
+            committed = robot._store.get_robot_candidate(saved.candidate_id)
+            intent = committed.robot_state["execution"]["wedge_impulse_intent"]
+            self.assertEqual(
+                robot.order_ownership()[intent["order_id"]],
+                (saved.candidate_id, "ENTRY"),
+            )
+            print("SIMULATION_WEDGE_VENUE_SUBMITTED", intent)
+            print("SIMULATION_WEDGE_NATIVE_LIMIT_CREATED")
+
+
+            self.assertEqual(saved.signal_snapshot["geometry"], snapshot["geometry"])
+            self.assertEqual(session.account.fills, ())
+            venue = session.exchange
+            fill_index = len(session.account.fills)
+            event_index = len(venue.events)
+            fill_ms = now + 100
+            self.assertLess(fill_ms, intent["expires_at_ms"])
+
+            payload = {
+                "topic": "orderbook.200." + raw.symbol.value,
+                "type": "snapshot", "ts": fill_ms, "cts": fill_ms,
+                "data": {
+                    "s": raw.symbol.value, "u": 2, "seq": 2,
+                    "b": [["101.5", "1000"]],
+                    "a": [["102", "1000"]],
+                },
+            }
+            ingress.publish(MarketEvent(fill_ms * 10, "L2", payload))
+            fill = venue.on_historical_book(BookState(
+                raw.symbol.value, fill_ms, fill_ms, 2, 2,
+                ((D("101.5"), D("1000")),),
+                ((D("102"), D("1000")),),
+            ))
+            self.assertIsNotNone(fill)
+            self.assertEqual(fill.quantity, D(intent["quantity"]))
+            self.assertEqual(fill.price, D(intent["price"]))
+
+            fills = tuple(session.account.fills[fill_index:])
+            events = tuple(
+                event for event in venue.events[event_index:]
+                if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
+            )
+            self.assertEqual(len(fills), 1)
+            self.assertEqual(len(events), 1)
+            robot.after_historical_events(fills, events)
+
+            opened = robot._store.get_robot_candidate(saved.candidate_id)
+            self.assertEqual(opened.status, "OPEN")
+            trade = robot._store.get_robot_trade(
+                "robot-trade-" + saved.candidate_id
+            )
+            self.assertIsNotNone(trade)
+            self.assertEqual(trade.entry_quantity, fill.quantity)
+            self.assertEqual(trade.entry_path, "LIMIT")
+            print("SIMULATION_WEDGE_NATIVE_TRADE_OPEN", trade)
+
+
     def test_connected_causal_clock_and_book(self):
         from research.simulator_v2.virtual_exchange import BookState
         robot = ConnectedSimulationRobot.__new__(ConnectedSimulationRobot)

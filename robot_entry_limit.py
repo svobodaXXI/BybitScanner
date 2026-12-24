@@ -624,12 +624,12 @@ def build_triangle_impulse_limit_research(
 
 def build_wedge_impulse_limit_research(
     record, flow_receipt, book, *, tick_size: Decimal,
-    now_ms: int, max_book_age_ms: int = 1000,
+    now_ms: int, max_book_age_ms: int = 1000, account="paper",
 ) -> PostBreakoutImpulseLimitResearch:
     """Quote an unowned Wedge before a closed breakout; no execution authority."""
     return _build_boundary_impulse_limit_research(
         record, flow_receipt, book, tick_size=tick_size, now_ms=now_ms,
-        max_book_age_ms=max_book_age_ms, wedge=True)
+        max_book_age_ms=max_book_age_ms, wedge=True, account=account)
 
 
 def build_l_shape_impulse_limit_research(
@@ -664,7 +664,7 @@ def build_head_shoulders_impulse_limit_research(
 
 def _build_boundary_impulse_limit_research(
     record, flow_receipt, book, *, tick_size, now_ms, max_book_age_ms, wedge,
-    l_shape=False, mirror=False, head_shoulders=False,
+    l_shape=False, mirror=False, head_shoulders=False, account="paper",
 ):
     import robot_l_shape
     import robot_protection
@@ -686,6 +686,16 @@ def _build_boundary_impulse_limit_research(
                   wedge_recent_directions if wedge else triangle_recent_directions)
     bounds = wedge_flow_bounds if wedge else triangle_flow_bounds
 
+    if account != "paper" and (
+        not wedge or l_shape or mirror or head_shoulders
+        or not isinstance(account, str)
+        or not account.startswith("simulation:")
+        or not account.removeprefix("simulation:")
+        or getattr(record.trading_account_id, "value", None) != account
+    ):
+        raise RobotEntryLimitError("Boundary account unavailable")
+    account_kwargs = {"account": account} if wedge else {}
+
     try:
         if (type(now_ms) is not int or now_ms <= 0
                 or type(max_book_age_ms) is not int or max_book_age_ms <= 0
@@ -700,7 +710,7 @@ def _build_boundary_impulse_limit_research(
             scope = head_shoulders_recent_scope(record, decision_ms=now_ms)
             allowed = (scope[1],) if scope is not None else ()
         else:
-            allowed = directions(record, decision_ms=now_ms)
+            allowed = directions(record, decision_ms=now_ms, **account_kwargs)
         if (direction not in allowed
                 or receipt.pattern != record.signal_snapshot.get("pattern")
                 or receipt.pattern not in patterns
@@ -757,8 +767,8 @@ def _build_boundary_impulse_limit_research(
                     raise RobotEntryLimitError("H&S frozen neckline or crossing book unavailable")
                 boundary_end = at_end.price
             else:
-                at_end = bounds(record, receipt.end_ms)
-                current = bounds(record, now_ms)
+                at_end = bounds(record, receipt.end_ms, **account_kwargs)
+                current = bounds(record, now_ms, **account_kwargs)
                 if at_end is None or current is None:
                     raise RobotEntryLimitError(f"{family} frozen geometry expired or unavailable")
                 boundary_end = at_end[1] if long else at_end[0]
@@ -854,11 +864,11 @@ def freeze_triangle_impulse_intent(record, receipt, book, *, ready_version,
 
 
 def freeze_wedge_impulse_intent(record, receipt, book, *, ready_version,
-                                tick_size, now_ms, max_book_age_ms=1000):
+                                tick_size, now_ms, max_book_age_ms=1000, account="paper"):
     """Freeze first Wedge wave economics; no new campaign or execution permit."""
     return _freeze_boundary_impulse_intent(
         record, receipt, book, ready_version=ready_version, tick_size=tick_size,
-        now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=True)
+        now_ms=now_ms, max_book_age_ms=max_book_age_ms, wedge=True, account=account)
 
 
 def freeze_l_shape_impulse_intent(record, receipt, book, *, ready_version,
@@ -887,7 +897,7 @@ def freeze_head_shoulders_impulse_intent(record, receipt, book, *, ready_version
 
 def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
                                     tick_size, now_ms, max_book_age_ms, wedge,
-                                    l_shape=False, mirror=False, head_shoulders=False):
+                                    l_shape=False, mirror=False, head_shoulders=False, account="paper"):
     from terminal.market_data.passive_box_replay import RECENT_BOX_MAX_AGE_MS
 
     if type(ready_version) is not int or ready_version < 0:
@@ -897,7 +907,8 @@ def _freeze_boundary_impulse_intent(record, receipt, book, *, ready_version,
                build_l_shape_impulse_limit_research if l_shape else
                build_wedge_impulse_limit_research if wedge else build_triangle_impulse_limit_research)
     quote = builder(record, receipt, book, tick_size=tick_size, now_ms=now_ms,
-                    max_book_age_ms=max_book_age_ms)
+                    max_book_age_ms=max_book_age_ms,
+                    **({"account": account} if wedge else {}))
     intent = {
         "version": (HEAD_SHOULDERS_IMPULSE_LIMIT_MODE if head_shoulders else
                     MIRROR_IMPULSE_LIMIT_MODE if mirror else L_SHAPE_IMPULSE_LIMIT_MODE if l_shape else
