@@ -58,10 +58,11 @@ class CausalIntervalTimerTest(unittest.TestCase):
         self.assertIsNone(timer.pop_due(120_999))
         self.assertEqual(timer.pop_due(121_000), 121_000)
 
-    def test_elapsed_dues_collapse_into_one_phase_preserving_fire(self):
+    def test_elapsed_dues_preserve_every_scheduled_fire(self):
         timer = CausalIntervalTimer(start_ms=1_000, interval_ms=60_000)
-        # Long market-event gap: one advance fires once, phase is kept.
-        self.assertEqual(timer.pop_due(500_000), 61_000)
+        for due in range(61_000, 500_001, 60_000):
+            self.assertEqual(timer.pop_due(500_000), due)
+        self.assertIsNone(timer.pop_due(500_000))
         self.assertEqual(timer.next_due_ms, 541_000)
 
     def test_invalid_bounds(self):

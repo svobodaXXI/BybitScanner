@@ -59,16 +59,7 @@ def merge_market_events(
 
 
 class CausalIntervalTimer:
-    """Interval timer on the causal market-event clock (ms).
-
-    Mirrors the NautilusTrader backtest timer semantics
-    (crates/backtest/src/engine.rs ``advance_time_impl`` /
-    ``run_timer_handlers_at``): the engine advances only to the next market
-    event, and a timer whose due boundary has been reached fires once for
-    that advance. The timer is anchored at ``start_ms`` and keeps its phase;
-    dues elapsed during a long event gap collapse into one fire, matching a
-    single ``advance_time`` to the newest event timestamp.
-    """
+    """Periodic causal timer preserving every scheduled firing."""
 
     def __init__(self, *, start_ms: int, interval_ms: int):
         if type(start_ms) is not int or type(interval_ms) is not int:
@@ -85,14 +76,13 @@ class CausalIntervalTimer:
     def pop_due(self, causal_ms: int) -> int | None:
         """Fire once if causal time reached the due boundary.
 
-        Returns the fired due boundary, else None. Elapsed intermediate dues
-        are skipped while preserving the anchor phase.
+        Returns one scheduled boundary, else None. Drain all due boundaries
+        before advancing the market clock.
         """
         if type(causal_ms) is not int:
             raise ValueError("causal clock ms must be int")
         if causal_ms < self._next_due_ms:
             return None
         due = self._next_due_ms
-        elapsed = causal_ms - due
-        self._next_due_ms += (elapsed // self._interval_ms + 1) * self._interval_ms
+        self._next_due_ms += self._interval_ms
         return due
