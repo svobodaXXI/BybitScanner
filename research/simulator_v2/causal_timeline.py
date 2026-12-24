@@ -86,3 +86,13 @@ class CausalIntervalTimer:
         due = self._next_due_ms
         self._next_due_ms += self._interval_ms
         return due
+
+
+def iter_due_before(
+    timer: CausalIntervalTimer, boundary_ms: int
+) -> Iterator[int]:
+    """Drain scheduled deadlines strictly before the next event."""
+    if type(boundary_ms) is not int:
+        raise ValueError("causal boundary must be int ms")
+    while timer.next_due_ms < boundary_ms:
+        yield timer.pop_due(boundary_ms - 1)

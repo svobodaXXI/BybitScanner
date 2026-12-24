@@ -2,6 +2,7 @@ import unittest
 
 from research.simulator_v2.causal_timeline import (
     CausalIntervalTimer, MarketEvent, merge_market_events, trade_tick,
+    iter_due_before,
 )
 
 
@@ -72,6 +73,20 @@ class CausalIntervalTimerTest(unittest.TestCase):
             CausalIntervalTimer(start_ms="1_000", interval_ms=60_000)
         with self.assertRaises(ValueError):
             CausalIntervalTimer(start_ms=1_000, interval_ms=60_000).pop_due("x")
+
+
+class CausalDispatcherTest(unittest.TestCase):
+    def test_gap_drains_all_deadlines_before_market_event(self):
+        timer = CausalIntervalTimer(start_ms=0, interval_ms=60_000)
+        self.assertEqual(
+            list(iter_due_before(timer, 180_000)),
+            [60_000, 120_000],
+        )
+        self.assertEqual(timer.next_due_ms, 180_000)
+        self.assertEqual(
+            list(iter_due_before(timer, 180_001)),
+            [180_000],
+        )
 
 
 if __name__ == "__main__":
