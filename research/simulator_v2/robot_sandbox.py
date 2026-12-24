@@ -42,6 +42,7 @@ from terminal.domain.models import (
     OrderSide, PositionKey, PositionSide, Price, Quantity, Symbol,
     TradingAccountId,
 )
+from terminal.exchange.events import InstrumentSnapshot
 from terminal.market_data.models import BookHealth, NormalizedOrderBook, PriceLevel
 from terminal.persistence.sqlite_store import ImmutableExecutionConflict, PositionProjectionUpdate, SQLiteStore
 
@@ -295,6 +296,7 @@ class ConnectedSimulationRobot:
     def __init__(
         self, session: VirtualReplaySession, *, tick_size: Decimal,
         terms: BoxSimulationRiskTerms,
+        instrument: InstrumentSnapshot | None = None,
         historical_market: HistoricalBoxMarketWindow | None = None,
         historical_admission_preflight: Callable[[object, object], object] | None = None,
     ) -> None:
@@ -312,6 +314,16 @@ class ConnectedSimulationRobot:
         ):
             raise ValueError("pinned historical market symbol disagrees with SIMULATION")
         self.session = session
+        if instrument is not None and (
+            not isinstance(instrument, InstrumentSnapshot)
+            or instrument.symbol != session.account.symbol
+            or instrument.category is not Category.LINEAR
+            or instrument.tick_size != tick_size
+            or instrument.quantity_step != terms.quantity_step
+            or instrument.min_order_quantity != terms.minimum_quantity
+        ):
+            raise ValueError("SIMULATION instrument profile mismatch")
+        self._instrument = instrument
         self.terms = terms
         self._historical_market = historical_market
         self._historical_admission_preflight = historical_admission_preflight
