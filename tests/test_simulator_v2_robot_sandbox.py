@@ -73,6 +73,12 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual(session.account.fills, ())
 
     def test_wedge_simulation_candidate_persistence(self):
+        self._verify_wedge_lifecycle("STOP")
+
+    def test_wedge_simulation_take_lifecycle(self):
+        self._verify_wedge_lifecycle("TAKE")
+
+    def _verify_wedge_lifecycle(self, exit_kind):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
         from tests.test_robot_paper_acceptance import _instrument
@@ -307,6 +313,94 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual(trade.entry_quantity, fill.quantity)
             self.assertEqual(trade.entry_path, "LIMIT")
             print("SIMULATION_WEDGE_NATIVE_TRADE_OPEN", trade)
+            from research.simulator_v2.virtual_exchange import TakerPrint
+
+            if exit_kind == "STOP":
+                stop_ms = fill_ms + 100
+                stop = D(intent["stop_price"])
+                stop_bid = stop - D("0.1")
+                stop_ask = stop
+                fill_index = len(session.account.fills)
+                event_index = len(venue.events)
+
+                venue.on_historical_trade(TakerPrint(
+                    raw.symbol.value, "wedge-stop-print",
+                    stop_ms, "Sell", stop_bid, fill.quantity,
+                ))
+                settlement_ms = stop_ms + 1
+                payload = {
+                    "topic": "orderbook.200." + raw.symbol.value,
+                    "type": "snapshot",
+                    "ts": settlement_ms, "cts": settlement_ms,
+                    "data": {
+                        "s": raw.symbol.value, "u": 3, "seq": 3,
+                        "b": [[str(stop_bid), "1000"]],
+                        "a": [[str(stop_ask), "1000"]],
+                    },
+                }
+                ingress.publish(MarketEvent(
+                    settlement_ms * 10, "L2", payload,
+                ))
+                exit_fill = venue.on_historical_book(BookState(
+                    raw.symbol.value, settlement_ms, settlement_ms, 3, 3,
+                    ((stop_bid, D("1000")),),
+                    ((stop_ask, D("1000")),),
+                ))
+            else:
+                settlement_ms = fill_ms + 100
+                take = D(intent["take_price"])
+                stop_bid = take + D("0.1")
+                fill_index = len(session.account.fills)
+                event_index = len(venue.events)
+                ingress.publish(MarketEvent(
+                    settlement_ms * 10, "TRADE", {
+                        "symbol": raw.symbol.value,
+                        "trdMatchID": "wedge-take-print",
+                        "side": "Buy",
+                        "price": str(stop_bid),
+                        "size": str(fill.quantity),
+                    },
+                ))
+                self.assertEqual(robot.virtual_clock_ms(), settlement_ms)
+                exit_fill = venue.on_historical_trade(TakerPrint(
+                    raw.symbol.value, "wedge-take-print",
+                    settlement_ms, "Buy", stop_bid, fill.quantity,
+                ))
+            self.assertIsNotNone(exit_fill)
+            fills = tuple(session.account.fills[fill_index:])
+            events = tuple(
+                event for event in venue.events[event_index:]
+                if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
+            )
+            self.assertEqual(len(fills), 1)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].kind, exit_kind + "_FILLED")
+            robot.after_historical_events(fills, events)
+
+            closed = robot._store.get_robot_trade(trade.trade_id)
+            self.assertEqual(closed.exit_reason, exit_kind)
+            self.assertEqual(closed.exit_price, exit_fill.price)
+            if exit_kind == "STOP":
+                self.assertLess(closed.realized_pnl_usdt, D("0"))
+            else:
+                self.assertGreater(closed.realized_pnl_usdt, D("0"))
+                self.assertEqual(closed.exit_price, D(intent["take_price"]))
+            self.assertEqual(
+                robot._store.get_robot_candidate(saved.candidate_id).status,
+                "CLOSED",
+            )
+            self.assertEqual(
+                session.account.snapshot(
+                    as_of_ms=settlement_ms, mark_price=stop_bid,
+                ).position_quantity, D("0"),
+            )
+            self.assertFalse(
+                robot._store.load_active_paper_limits_for_account(
+                    robot.account_id
+                )
+            )
+            print("SIMULATION_WEDGE_" + exit_kind + "_CLOSED", closed)
+
 
 
     def test_connected_causal_clock_and_book(self):
