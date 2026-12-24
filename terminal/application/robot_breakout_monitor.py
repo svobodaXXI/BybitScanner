@@ -2278,7 +2278,7 @@ class RobotBreakoutMonitor:
                 self._account_id, record.symbol, intent["client_action_id"])
         except (AttributeError, KeyError, TypeError, ValueError):
             order = None
-        if order is None or not identity_valid(record, order):
+        if order is None or not identity_valid(record, order, **({"account": self._account_id} if wedge else {})):
             self._escalate_reconciliation(f"ROBOT_{family}_ENTRY_OWNERSHIP_UNPROVEN")
             return False
         if fill_only and order.filled_quantity == 0:
@@ -2301,7 +2301,7 @@ class RobotBreakoutMonitor:
                 self._account_id, record.symbol, intent["client_action_id"])
             if (getattr(result, "status", None) != CommandResultStatus.COMPLETED
                     or order is None or order.status not in INACTIVE_LIMIT_STATUSES
-                    or not identity_valid(record, order)):
+                    or not identity_valid(record, order, **({"account": self._account_id} if wedge else {}))):
                 self._escalate_reconciliation(f"ROBOT_{family}_ENTRY_CANCEL_UNPROVEN")
                 return False
         fresh = store.get_robot_candidate(record.candidate_id)
