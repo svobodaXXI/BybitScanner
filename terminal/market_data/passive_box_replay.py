@@ -853,7 +853,7 @@ def recent_triangle_window(record, snapshot, cursor, *, direction, decision_ms, 
     )
 
 
-def _wedge_recent_scope(record, decision_ms):
+def _wedge_recent_scope(record, decision_ms, *, account="paper"):
     """Only unowned pre-breakout Wedges, with their original fixed direction."""
     from robot_state_machine import wedge_flow_bounds
     try:
@@ -868,20 +868,20 @@ def _wedge_recent_scope(record, decision_ms):
                 or type(record.state_revision) is not int or record.state_revision < 0
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest)
-                or wedge_flow_bounds(record, decision_ms) is None):
+                or wedge_flow_bounds(record, decision_ms, account=account) is None):
             return None
         return symbol, direction
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
 
-def wedge_recent_directions(record, *, decision_ms):
-    scope = _wedge_recent_scope(record, decision_ms)
+def wedge_recent_directions(record, *, decision_ms, account="paper"):
+    scope = _wedge_recent_scope(record, decision_ms, account=account)
     return (scope[1],) if scope is not None else ()
 
 
-def recent_wedge_window(record, snapshot, cursor, *, decision_ms, on_failure=None, on_detail=None):
-    scope = _wedge_recent_scope(record, decision_ms)
+def recent_wedge_window(record, snapshot, cursor, *, decision_ms, on_failure=None, on_detail=None, account="paper"):
+    scope = _wedge_recent_scope(record, decision_ms, account=account)
     if scope is None:
         if on_failure is not None:
             on_failure("window_scope_unproven")
@@ -892,10 +892,10 @@ def recent_wedge_window(record, snapshot, cursor, *, decision_ms, on_failure=Non
 
 
 def join_wedge_recent_prints(record, snapshot, cursor, recent_response, *,
-                             window, decision_ms):
+                             window, decision_ms, account="paper"):
     """Reuse the native recent overlap and crossing proof, not candle breakout."""
     from robot_state_machine import wedge_flow_bounds
-    scope = _wedge_recent_scope(record, decision_ms)
+    scope = _wedge_recent_scope(record, decision_ms, account=account)
     if scope is None:
         return None
     joined = _join_pattern_recent_prints(
@@ -905,7 +905,7 @@ def join_wedge_recent_prints(record, snapshot, cursor, recent_response, *,
     if joined is None:
         return None
     return replace(joined, boundary_crossing=_observe_boundary_crossing(
-        joined, snapshot, cursor, bounds_at_ms=lambda stamp: wedge_flow_bounds(record, stamp),
+        joined, snapshot, cursor, bounds_at_ms=lambda stamp: wedge_flow_bounds(record, stamp, account=account),
     ))
 
 

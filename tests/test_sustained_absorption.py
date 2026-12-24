@@ -1083,6 +1083,38 @@ class L200WindowTests(unittest.TestCase):
                 self.assertIsNotNone(receipt)
                 self.assertEqual(receipt.absorption.direction, direction)
                 self.assertEqual(receipt.pattern, pattern)
+
+                from types import SimpleNamespace
+                paper_account = record.trading_account_id
+                paper_bounds = wedge_flow_bounds(record, now)
+                try:
+                    record.trading_account_id = SimpleNamespace(value="simulation:wedge-test")
+                    self.assertIsNone(wedge_flow_bounds(record, now))
+                    self.assertIsNone(wedge_flow_bounds(
+                        record, now, account="simulation:other"))
+                    self.assertEqual(wedge_flow_bounds(
+                        record, now, account="simulation:wedge-test"), paper_bounds)
+                    self.assertEqual(recent_wedge_window(
+                        record, data, cursor, decision_ms=now,
+                        account="simulation:wedge-test"), window)
+                    simulated = join_wedge_recent_prints(
+                        record, data, cursor, response,
+                        window=window, decision_ms=now,
+                        account="simulation:wedge-test")
+                    self.assertEqual(simulated, receipt)
+                    self.assertIsNone(join_wedge_recent_prints(
+                        record, data, cursor, response,
+                        window=window, decision_ms=now,
+                        account="simulation:other"))
+                    for forbidden in ("live", "mirror", "simulation:"):
+                        record.trading_account_id = SimpleNamespace(value=forbidden)
+                        self.assertIsNone(wedge_flow_bounds(
+                            record, now, account=forbidden))
+                finally:
+                    record.trading_account_id = paper_account
+                self.assertIsNone(wedge_flow_bounds(
+                    record, now, account="simulation:wedge-test"))
+
                 self.assertIsNotNone(receipt.boundary_crossing)
                 self.assertTrue(receipt.boundary_crossing.wave_accelerating)
                 self.assertFalse(receipt.trading_authorized)
