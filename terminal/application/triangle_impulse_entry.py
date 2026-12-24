@@ -201,11 +201,29 @@ def commit_head_shoulders_impulse_entry(
         max_book_age_ms=max_book_age_ms, wedge=False, head_shoulders=True, rejection=rejection)
 
 
+def commit_simulation_wedge_impulse_entry(
+    store, *, account, candidate_id, expected_revision, expected_ready_version,
+    get_pinned_receipt, get_book, coverage_ready, tick_size,
+    clock_ms, create_entry, risk_reader, max_book_age_ms=1000, rejection=None,
+):
+    if account == PAPER_ACCOUNT_ID:
+        return _box_reject(rejection, "COMMIT_SIMULATION_ACCOUNT")
+    return _commit_boundary_impulse_entry(
+        store, account=account, risk_reader=risk_reader,
+        candidate_id=candidate_id, expected_revision=expected_revision,
+        expected_ready_version=expected_ready_version,
+        get_pinned_receipt=get_pinned_receipt, get_book=get_book,
+        coverage_ready=coverage_ready, tick_size=tick_size,
+        daily_marks=None, clock_ms=clock_ms, create_entry=create_entry,
+        max_book_age_ms=max_book_age_ms, wedge=True, rejection=rejection)
+
+
 def _commit_boundary_impulse_entry(
     store, *, candidate_id, expected_revision, expected_ready_version,
     get_pinned_receipt, get_book, coverage_ready, tick_size, daily_marks,
     clock_ms, create_entry, max_book_age_ms, wedge, l_shape=False, mirror=False,
     prepared_campaign=None, rejection=None, head_shoulders=False,
+    account=PAPER_ACCOUNT_ID, risk_reader=None,
 ):
     patterns = tuple(_HEAD_SHOULDERS_DIRECTIONS) if head_shoulders else (
         ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
@@ -221,7 +239,16 @@ def _commit_boundary_impulse_entry(
             "wedge_impulse_intent" if wedge else "triangle_impulse_intent"))
     if store.in_robot_admission_transaction():
         raise ValueError("Boundary impulse entry owns its Admission transaction")
-    account = PAPER_ACCOUNT_ID
+    simulation = account != PAPER_ACCOUNT_ID
+    if simulation:
+        if (not wedge or l_shape or mirror or head_shoulders
+                or not account.value.startswith("simulation:")
+                or not account.value.removeprefix("simulation:")
+                or getattr(store, "_allow_simulation_box_accounts", False) is not True
+                or risk_reader is None):
+            return _box_reject(rejection, "COMMIT_SIMULATION_ACCOUNT")
+    elif risk_reader is not None:
+        return _box_reject(rejection, "COMMIT_PAPER_RISK_OVERRIDE")
     try:
         with store.robot_admission_transaction():
             record = store.get_robot_candidate(candidate_id)
@@ -233,9 +260,15 @@ def _commit_boundary_impulse_entry(
             # refuses unknown/unbounded pending obligations (including
             # non-Box working LIMITs) rather than inventing spare capacity.
             portfolio_facts = []
-            maximum = _box_impulse_account_limit(
-                store, account, now_ms=clock_ms(), daily_marks=daily_marks,
-                portfolio_out=portfolio_facts)
+            if simulation:
+                maximum, facts = risk_reader(
+                    store, account, now_ms=clock_ms(), daily_marks=daily_marks)
+                if facts is not None:
+                    return _box_reject(rejection, "COMMIT_SIMULATION_FACTS")
+            else:
+                maximum = _box_impulse_account_limit(
+                    store, account, now_ms=clock_ms(), daily_marks=daily_marks,
+                    portfolio_out=portfolio_facts)
             if maximum is None or not maximum.is_finite() or maximum <= 0:
                 return _box_reject(rejection, "COMMIT_ACCOUNT_RISK")
             book = get_book(record.symbol.value)
@@ -250,6 +283,7 @@ def _commit_boundary_impulse_entry(
                     coverage_ready=coverage_ready, tick_size=tick_size, clock_ms=clock_ms,
                     max_book_age_ms=max_book_age_ms, rejection=rejection,
                     portfolio_facts=(portfolio_facts[0] if portfolio_facts else None),
+                    **({'account': account} if simulation else {}),
                 )
             except PersistenceError as error:
                 if wedge or l_shape or mirror:
