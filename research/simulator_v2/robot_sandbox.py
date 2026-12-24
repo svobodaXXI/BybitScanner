@@ -763,10 +763,10 @@ class ConnectedSimulationRobot:
             daily_gate=self._simulation_impulse_daily_gate(now_ms),
         )
 
-    def _submit_simulation_impulse_intent(self, committed) -> None:
+    def _submit_simulation_impulse_intent(self, committed, *, intent_key="box_impulse_intent") -> None:
         """Project one durable native intent into the isolated virtual venue."""
         try:
-            intent = committed.robot_state["execution"]["box_impulse_intent"]
+            intent = committed.robot_state["execution"][intent_key]
             side = {"Buy": "BUY", "Sell": "SELL"}[intent["side"]]
             request = ProtectedLimitRequest(
                 LimitRequest(
@@ -883,6 +883,29 @@ class ConnectedSimulationRobot:
             rejection=rejection,
         )
 
+    def _dispatch_simulation_wedge(self, observer, record, ready_epoch):
+        if self._instrument is None or record.trading_account_id != self.account_id:
+            return False
+        if not observer.pin_wedge_recent_for_entry(record):
+            return False
+        try:
+            reasons = []
+            committed = self._commit_simulation_wedge(
+                record, ready_epoch, instrument=self._instrument,
+                get_pinned_receipt=observer.get_pinned_wedge_recent,
+                coverage_ready=lambda symbol: symbol == self.session.account.symbol,
+                rejection=reasons,
+            )
+            if committed is None:
+                print("SIMULATION_WEDGE_REFUSAL", reasons)
+                return False
+            self._submit_simulation_impulse_intent(
+                committed, intent_key="wedge_impulse_intent",
+            )
+            return True
+        finally:
+            observer.release_wedge_entry_pin()
+
     def create_passive_flow_driver(self, ingress, *, history=None):
         """Bind the native observer to the isolated protected execution port."""
         self._require_open()
@@ -900,8 +923,13 @@ class ConnectedSimulationRobot:
                 record.candidate_id
                 for record in self._store.load_robot_candidates(self.account_id)
                 if record.status == "APPROVED"
-                and record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
-                and (record.robot_state or {}).get("phase") == "BOX_ENTRY_READY"
+                and (
+                    (record.signal_snapshot.get("pattern") == "IKIGAI_BOX"
+                     and (record.robot_state or {}).get("phase") == "BOX_ENTRY_READY")
+                    or (self._instrument is not None
+                        and record.signal_snapshot.get("pattern")
+                        in ("Falling Wedge", "Rising Wedge"))
+                )
                 and not (record.robot_state or {}).get("execution")
             )
 
@@ -911,6 +939,11 @@ class ConnectedSimulationRobot:
             box_capture_path=self._store_path.parent / "simulation-flow",
             simulation_account=self.account_id,
             history=history,
+            wedge_owner_gate=(
+                None if self._instrument is None else
+                lambda record, epoch: self._dispatch_simulation_wedge(
+                    driver.observer, record, epoch)
+            ),
             owner_gate=lambda record, epoch: self._commit_simulation_impulse(
                 driver.observer, record, epoch),
         )
