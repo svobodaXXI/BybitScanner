@@ -195,6 +195,44 @@ class _SimulationActionExecutor:
 
     amend_limit = create_limit
 
+    def create_wedge_entry(self, request, *, store, instrument):
+        """Reuse the native LIMIT creator inside the private Admission owner."""
+        owner = self.owner
+        owner._require_open()
+        account = owner.account_id
+        now = owner.virtual_clock_ms()
+        if (
+            store is not owner._store
+            or not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or not store.in_robot_admission_transaction()
+            or request.symbol != owner.session.account.symbol
+            or instrument.symbol != request.symbol
+            or instrument.category is not Category.LINEAR
+        ):
+            raise SimulationExecutionNotConnected("SIMULATION Wedge Admission context required")
+        maximum, facts = owner._simulation_impulse_risk(
+            store, account, now_ms=now, daily_marks=None,
+        )
+        if maximum is None or not maximum.is_finite() or maximum <= 0 or facts is not None:
+            raise SimulationExecutionNotConnected("SIMULATION Wedge risk unavailable")
+        snapshot = owner.session.account.snapshot(as_of_ms=now)
+        ledger = store.initialize_paper_account(
+            account, snapshot.balance, updated_at_ms=now,
+        )
+        if ledger.equity_usdt != snapshot.balance:
+            raise SimulationExecutionNotConnected("SIMULATION equity mismatch")
+        from terminal.application.pretrade_guard import MutationGate, PreTradeGuard
+        from terminal.runtime.paper_context import PaperCommandContextProvider
+        from terminal.runtime.paper_runtime import create_account_limit
+
+        return create_account_limit(
+            store=store, guard=PreTradeGuard(gate=MutationGate(mutations_enabled=True)),
+            account_id=account, paper_account_id=account, request=request,
+            context_provider=PaperCommandContextProvider(store, account, instrument),
+            robot_entry=True, admission_transaction=True, created_at_ms=now,
+        )
+
     def cancel_limit(self, request):
         order, changed = self.owner._store.cancel_paper_limit(
             client_action_id=request.client_action_id.value,
