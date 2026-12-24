@@ -406,6 +406,17 @@ class ConnectedSimulationRobot:
         for candidate_id in self._source_candidate_ids:
             items = [(item.order_id.value, item.role)
                      for item in self._store.load_box_order_ownership(candidate_id)]
+            candidate = self._store.get_robot_candidate(candidate_id)
+            if (candidate is not None
+                    and candidate.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")):
+                from terminal.application.triangle_impulse_entry import wedge_owned_order_identity_valid
+                execution = candidate.robot_state.get("execution") or {}
+                order_id = execution.get("limit_order_id")
+                if isinstance(order_id, str) and order_id:
+                    order = self._store.get_paper_limit(order_id, self.account_id)
+                    if not wedge_owned_order_identity_valid(candidate, order, account=self.account_id):
+                        raise SimulationExecutionNotConnected("unproven SIMULATION wedge order ownership")
+                    items.append((order_id, "ENTRY"))
             # The virtual STOP receipt uses the same deterministic alias
             # as _synchronize_exchange, not the durable protection order ID.
             if include_virtual_stop:
@@ -899,6 +910,9 @@ class ConnectedSimulationRobot:
             if committed is None:
                 print("SIMULATION_WEDGE_REFUSAL", reasons)
                 return False
+            self._source_candidate_id = committed.candidate_id
+            if committed.candidate_id not in self._source_candidate_ids:
+                self._source_candidate_ids.append(committed.candidate_id)
             self._submit_simulation_impulse_intent(
                 committed, intent_key="wedge_impulse_intent",
             )
