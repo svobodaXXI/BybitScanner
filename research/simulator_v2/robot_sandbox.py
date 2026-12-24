@@ -1264,6 +1264,55 @@ class ConnectedSimulationRobot:
             self._store, obligation, trade, now_ms=minute.end_ms,
         )
 
+    def _historical_exit_entry_fees(self, trade, fill, event):
+        if trade.pattern == "IKIGAI_BOX":
+            return None
+        from terminal.application.robot_manual_close_proof import robot_owned_entry_fees
+
+        candidate = self._store.get_robot_candidate(trade.candidate_id)
+        state = (candidate.robot_state or {}).get("execution") or {} if candidate is not None else {}
+        if (
+            trade.pattern not in ("Falling Wedge", "Rising Wedge")
+            or trade.trading_account_id != self.account_id
+            or trade.candidate_id != self._source_candidate_id
+            or candidate is None
+            or candidate.trading_account_id != self.account_id
+            or candidate.signal_snapshot.get("pattern") != trade.pattern
+            or trade.entry_path != "LIMIT"
+            or trade.entry_quantity != fill.quantity
+            or state.get("limit_order_id") != event.order_id
+            or any(key in state for key in (
+                "wedge_be_partial_intent", "wedge_catapult_intent",
+                "robot_close_all_manual_intent",
+            ))
+            or self._store.load_active_paper_limits_for_account(self.account_id)
+        ):
+            raise SimulationExecutionNotConnected("SIMULATION wedge exit proof unavailable")
+        fees = robot_owned_entry_fees(self._store, trade)
+        if fees is None:
+            raise SimulationExecutionNotConnected("SIMULATION entry fees unproven")
+        return fees
+
+    def _finalize_historical_exit(self, obligation, trade, execution, fill, fees):
+        if trade.pattern == "IKIGAI_BOX":
+            finalize_box_protection_obligation(
+                self._store, obligation, trade, now_ms=fill.virtual_time_ms,
+            )
+            return
+        from terminal.runtime.paper_runtime import finalize_account_protection_obligation
+
+        def reject_partial(*args, **kwargs):
+            raise RuntimeError("SIMULATION partial lineage not connected")
+
+        resolved = finalize_account_protection_obligation(
+            self._store, obligation, trade, execution,
+            now_ms=fill.virtual_time_ms,
+            entry_fees_reader=lambda _: fees,
+            partial_reader=reject_partial,
+        )
+        if resolved.status != "RESOLVED":
+            raise SimulationExecutionNotConnected("SIMULATION protection unresolved")
+
     def _apply_historical_stop_fill(self, fill: VirtualFill, event) -> None:
         """Map original L2 STOP evidence onto the production exit ledger."""
 
@@ -1306,6 +1355,7 @@ class ConnectedSimulationRobot:
             raise SimulationExecutionNotConnected(
                 f"historical STOP unproven: {refusal}"
             )
+        fees = self._historical_exit_entry_fees(trade, fill, event)
         obligation, _ = self._store.latch_paper_protection_obligation(
             trade_id=trade.trade_id, protection_version=protection.version,
             winning_leg="STOP", trigger_price=evidence.stop_price,
@@ -1323,14 +1373,15 @@ class ConnectedSimulationRobot:
             observed_ask_price=evidence.book.best_ask[0],
             latched_at_ms=fill.virtual_time_ms,
         )
-        self._store.reserve_box_order_identity(
-            self._source_candidate_id, order_id=obligation.order_id,
-            role="EXIT", slot=0,
-        )
-        cancel_box_aggregate_close_limits(
-            self._store, self._source_candidate_id, obligation.order_id,
-            self.account_id, symbol, now_ms=fill.virtual_time_ms,
-        )
+        if trade.pattern == "IKIGAI_BOX":
+            self._store.reserve_box_order_identity(
+                self._source_candidate_id, order_id=obligation.order_id,
+                role="EXIT", slot=0,
+            )
+            cancel_box_aggregate_close_limits(
+                self._store, self._source_candidate_id, obligation.order_id,
+                self.account_id, symbol, now_ms=fill.virtual_time_ms,
+            )
         obligation = self._store.transition_paper_protection_obligation(
             obligation.obligation_id, expected_status="TRIGGERED",
             next_status="DISPATCHING", expected_version=obligation.version,
@@ -1346,9 +1397,7 @@ class ConnectedSimulationRobot:
             raise SimulationExecutionNotConnected(
                 "historical STOP execution was not durable"
             )
-        finalize_box_protection_obligation(
-            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
-        )
+        self._finalize_historical_exit(obligation, trade, execution, fill, fees)
 
     def _apply_historical_take_fill(self, fill: VirtualFill, event) -> None:
         """Map original L2 TAKE evidence onto the production exit ledger."""
@@ -1392,6 +1441,7 @@ class ConnectedSimulationRobot:
             raise SimulationExecutionNotConnected(
                 f"historical TAKE unproven: {refusal}"
             )
+        fees = self._historical_exit_entry_fees(trade, fill, event)
         obligation, _ = self._store.latch_paper_protection_obligation(
             trade_id=trade.trade_id, protection_version=protection.version,
             winning_leg="TAKE", trigger_price=evidence.take_price,
@@ -1409,10 +1459,11 @@ class ConnectedSimulationRobot:
             observed_ask_price=evidence.book.best_ask[0],
             latched_at_ms=fill.virtual_time_ms,
         )
-        self._store.reserve_box_order_identity(
-            self._source_candidate_id, order_id=obligation.order_id,
-            role="EXIT", slot=0,
-        )
+        if trade.pattern == "IKIGAI_BOX":
+            self._store.reserve_box_order_identity(
+                self._source_candidate_id, order_id=obligation.order_id,
+                role="EXIT", slot=0,
+            )
         obligation = self._store.transition_paper_protection_obligation(
             obligation.obligation_id, expected_status="TRIGGERED",
             next_status="DISPATCHING", expected_version=obligation.version,
@@ -1428,9 +1479,7 @@ class ConnectedSimulationRobot:
             raise SimulationExecutionNotConnected(
                 "historical TAKE execution was not durable"
             )
-        finalize_box_protection_obligation(
-            self._store, obligation, trade, now_ms=fill.virtual_time_ms,
-        )
+        self._finalize_historical_exit(obligation, trade, execution, fill, fees)
 
     def after_historical_events(self, fills: tuple, events: tuple) -> None:
         """Return causal historical ENTRY/TAKE receipts to the native ledger."""
