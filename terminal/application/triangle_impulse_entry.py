@@ -401,8 +401,8 @@ def _commit_boundary_impulse_entry(
         return _box_reject(rejection, "COMMIT_ROLLBACK")
 
 
-def wedge_owned_order_identity_valid(record, order) -> bool:
-    return _boundary_owned_order_identity_valid(record, order, wedge=True)
+def wedge_owned_order_identity_valid(record, order, *, account=PAPER_ACCOUNT_ID) -> bool:
+    return _boundary_owned_order_identity_valid(record, order, wedge=True, account=account)
 
 
 def triangle_owned_order_identity_valid(record, order) -> bool:
@@ -422,12 +422,17 @@ def head_shoulders_owned_order_identity_valid(record, order) -> bool:
 
 
 def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False, mirror=False,
-                                         head_shoulders=False) -> bool:
+                                         head_shoulders=False, account=PAPER_ACCOUNT_ID) -> bool:
     """Durable identity, independent of whether the source is still live.
 
     Required for cancellation and protection even after restart/expiry.
     """
     try:
+        if account != PAPER_ACCOUNT_ID and (
+                not wedge or l_shape or mirror or head_shoulders
+                or not account.value.startswith("simulation:")
+                or not account.value.removeprefix("simulation:")):
+            return False
         execution = record.robot_state["execution"]
         intent = execution["head_shoulders_impulse_intent" if head_shoulders else
                            "mirror_impulse_intent" if mirror else "l_shape_impulse_intent" if l_shape else
@@ -471,7 +476,7 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
                     or Decimal(attachment["target_price"]) != Decimal(intent["take_price"])):
                 return False
         return (
-            record.trading_account_id == PAPER_ACCOUNT_ID
+            record.trading_account_id == account
             and record.signal_snapshot["pattern"] in (tuple(_HEAD_SHOULDERS_DIRECTIONS) if head_shoulders else
                 ("MIRROR",) if mirror else ("L-shape",) if l_shape else (
                     ("Falling Wedge", "Rising Wedge") if wedge else TRIANGLE_PATTERNS))
@@ -491,7 +496,7 @@ def _boundary_owned_order_identity_valid(record, order, *, wedge, l_shape=False,
             and intent["direction"] == record.robot_state["direction"]
             and intent["direction"] in ("LONG", "SHORT")
             and intent["side"] == ("Buy" if intent["direction"] == "LONG" else "Sell")
-            and order.trading_account_id == PAPER_ACCOUNT_ID
+            and order.trading_account_id == account
             and order.symbol == record.symbol
             and execution["limit_order_id"] == intent["order_id"] == order.order_id.value
             and order.side.value == intent["side"]
