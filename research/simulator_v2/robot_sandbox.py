@@ -217,10 +217,8 @@ class _SimulationActionExecutor:
         if maximum is None or not maximum.is_finite() or maximum <= 0 or facts is not None:
             raise SimulationExecutionNotConnected("SIMULATION Wedge risk unavailable")
         snapshot = owner.session.account.snapshot(as_of_ms=now)
-        ledger = store.initialize_paper_account(
-            account, snapshot.balance, updated_at_ms=now,
-        )
-        if ledger.equity_usdt != snapshot.balance:
+        ledger = store.get_paper_account(account)
+        if ledger is None or ledger.equity_usdt != snapshot.balance:
             raise SimulationExecutionNotConnected("SIMULATION equity mismatch")
         from terminal.application.pretrade_guard import MutationGate, PreTradeGuard
         from terminal.runtime.paper_context import PaperCommandContextProvider
@@ -329,6 +327,10 @@ class ConnectedSimulationRobot:
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
             self._store_path, allow_simulation_box_accounts=True,
+        )
+        self._store.initialize_paper_account(
+            self.account_id, session.account.initial_balance,
+            updated_at_ms=0,
         )
         runtime = self._store.initialize_robot_runtime_state(
             self.account_id, updated_at_ms=0,
