@@ -188,7 +188,13 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     robot.prepare_wedge_candidate(observation)
 
-    def _verify_wedge_lifecycle(self, exit_kind):
+    def test_wedge_partial_stop_lifecycle(self):
+        self._verify_wedge_lifecycle("STOP", partial=True)
+
+    def test_wedge_partial_take_lifecycle(self):
+        self._verify_wedge_lifecycle("TAKE", partial=True)
+
+    def _verify_wedge_lifecycle(self, exit_kind, *, partial=False):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
         from tests.test_robot_paper_acceptance import _instrument
@@ -346,6 +352,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             session.step(minute(closed_index))
             self.assertLess(session.virtual_time_ms, now)
 
+            depth = D("0.200") if partial else D("1000")
             stamp = now - 1
             payload = {
                 "topic": "orderbook.200." + raw.symbol.value,
@@ -353,66 +360,37 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 "data": {
                     "s": raw.symbol.value, "u": 1, "seq": 1,
                     "b": [["101.5", "1000"]],
-                    "a": [["102", "1000"]],
+                    "a": [["102", str(depth)], ["103", "1000"]],
                 },
             }
             ingress.publish(MarketEvent(stamp * 10, "L2", payload))
             session.exchange.on_historical_book(BookState(
                 raw.symbol.value, stamp, stamp, 1, 1,
                 ((D("101.5"), D("1000")),),
-                ((D("102"), D("1000")),),
+                ((D("102"), depth), (D("103"), D("1000"))),
             ))
             ingress.advance_decision_cut(now)
             self.assertTrue(robot._dispatch_simulation_wedge(
                 observer, saved, runtime.version,
             ))
-            self.assertEqual(len(robot._store.load_active_paper_limits_for_account(
-                robot.account_id)), 1)
+            self.assertFalse(robot._store.load_active_paper_limits_for_account(
+                robot.account_id))
             committed = robot._store.get_robot_candidate(saved.candidate_id)
             intent = committed.robot_state["execution"]["wedge_impulse_intent"]
-            self.assertEqual(
-                robot.order_ownership()[intent["order_id"]],
-                (saved.candidate_id, "ENTRY"),
-            )
-            print("SIMULATION_WEDGE_VENUE_SUBMITTED", intent)
-            print("SIMULATION_WEDGE_NATIVE_LIMIT_CREATED")
-
-
             self.assertEqual(saved.signal_snapshot["geometry"], snapshot["geometry"])
-            self.assertEqual(session.account.fills, ())
             venue = session.exchange
-            fill_index = len(session.account.fills)
-            event_index = len(venue.events)
-            fill_ms = now + 100
-            self.assertLess(fill_ms, intent["expires_at_ms"])
-
-            payload = {
-                "topic": "orderbook.200." + raw.symbol.value,
-                "type": "snapshot", "ts": fill_ms, "cts": fill_ms,
-                "data": {
-                    "s": raw.symbol.value, "u": 2, "seq": 2,
-                    "b": [["101.5", "1000"]],
-                    "a": [["102", "1000"]],
-                },
-            }
-            ingress.publish(MarketEvent(fill_ms * 10, "L2", payload))
-            fill = venue.on_historical_book(BookState(
-                raw.symbol.value, fill_ms, fill_ms, 2, 2,
-                ((D("101.5"), D("1000")),),
-                ((D("102"), D("1000")),),
-            ))
-            self.assertIsNotNone(fill)
-            self.assertEqual(fill.quantity, D(intent["quantity"]))
+            self.assertEqual(len(session.account.fills), 1)
+            fill = session.account.fills[0]
+            fill_ms = now
+            self.assertEqual(fill.virtual_time_ms, now)
+            expected = depth if partial else D(intent["quantity"])
+            self.assertEqual(fill.quantity, expected)
             self.assertEqual(fill.price, D(intent["price"]))
-
-            fills = tuple(session.account.fills[fill_index:])
-            events = tuple(
-                event for event in venue.events[event_index:]
-                if event.kind in {"FILLED", "STOP_FILLED", "TAKE_FILLED"}
-            )
-            self.assertEqual(len(fills), 1)
-            self.assertEqual(len(events), 1)
-            robot.after_historical_events(fills, events)
+            self.assertIsNone(venue.pending)
+            self.assertEqual(venue._active_protection.entry.quantity, expected)
+            self.assertEqual([e.kind for e in venue.events],
+                ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"] if partial
+                else ["SUBMITTED", "FILLED"])
 
             opened = robot._store.get_robot_candidate(saved.candidate_id)
             self.assertEqual(opened.status, "OPEN")
@@ -421,6 +399,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             )
             self.assertIsNotNone(trade)
             self.assertEqual(trade.entry_quantity, fill.quantity)
+            self.assertEqual(trade.actual_wv, fill.quantity / D(intent["quantity"]))
             self.assertEqual(trade.entry_path, "LIMIT")
             print("SIMULATION_WEDGE_NATIVE_TRADE_OPEN", trade)
             from research.simulator_v2.virtual_exchange import TakerPrint
@@ -477,6 +456,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     settlement_ms, "Buy", stop_bid, fill.quantity,
                 ))
             self.assertIsNotNone(exit_fill)
+            self.assertEqual(exit_fill.quantity, fill.quantity)
             fills = tuple(session.account.fills[fill_index:])
             events = tuple(
                 event for event in venue.events[event_index:]

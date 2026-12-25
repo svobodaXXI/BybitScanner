@@ -223,6 +223,69 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
 
+    def test_historical_partial_limit_sweep_is_opt_in(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp, stamp, 1, 1,
+            ((D("99"), D("38")), (D("98"), D("200"))),
+            ((D("100"), D("38")), (D("102"), D("200"))),
+        ))
+        for side, price in (("BUY", D("100")), ("SELL", D("99"))):
+            args = dict(side=side, quantity=D("179"), limit_price=price,
+                        allow_unfilled_limit=True)
+            self.assertIsNone(exchange._l2_sweep_plan(**args))
+            self.assertEqual(exchange._l2_sweep_plan(
+                **args, allow_partial_limit=True),
+                (price, ((price, D("38")),)))
+        self.assertIsNone(exchange._l2_sweep_plan(
+            side="BUY", quantity=D("179"), limit_price=D("99"),
+            allow_unfilled_limit=True, allow_partial_limit=True))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(exchange.events, ())
+
+    def test_historical_wedge_partial_submission_and_cancel(self):
+        from research.simulator_v2.virtual_exchange import (
+            LimitRequest, ProtectedLimitRequest,
+        )
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp, stamp, 1, 1,
+            ((D("99"), D("38")), (D("98"), D("200"))),
+            ((D("100"), D("38")), (D("102"), D("200"))),
+        ))
+        request = ProtectedLimitRequest(
+            LimitRequest(order_id="wedge_partial_001", side="SELL",
+                         quantity=D("179"), limit_price=D("99")),
+            D("105"), D("90"),
+        )
+        exchange.submit_protected_limit(request, submitted_at_ms=stamp + 1)
+        fill, event = exchange.match_historical_wedge_submission(
+            request.entry.order_id)
+        self.assertEqual(fill.quantity, D("38"))
+        self.assertEqual(fill.price, D("99"))
+        self.assertEqual(event.kind, "PARTIALLY_FILLED")
+        self.assertEqual(exchange._pending[0].quantity, D("141"))
+        self.assertEqual(exchange._active_protection.entry.quantity, D("38"))
+        self.assertEqual(exchange._l2_book.bids, ((D("98"), D("200")),))
+        exchange.cancel_historical_wedge_remainder(
+            request.entry.order_id, cancelled_at_ms=stamp + 1)
+        self.assertIsNone(exchange.pending)
+        self.assertIsNone(exchange._pending_protection)
+        self.assertEqual(exchange._active_protection.entry.quantity, D("38"))
+        self.assertEqual(exchange.account.fills, (fill,))
+        self.assertEqual([e.kind for e in exchange.events],
+                         ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"])
+
     def test_historical_residual_depth_rejects_reuse(self):
         levels = ((D("100"), D("1")), (D("102"), D("3")))
         consumed = ((D("100"), D("1")), (D("102"), D("1")))

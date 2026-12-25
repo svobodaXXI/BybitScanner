@@ -609,6 +609,95 @@ class VirtualExchange:
         self._l2_event_at_ms = submitted_at_ms
         self._l2_event_kind = "SUBMIT"
 
+    def match_historical_wedge_submission(
+        self, order_id: str,
+    ) -> tuple[VirtualFill, OrderEvent] | None:
+        from dataclasses import replace
+
+        if (self.execution_mode != "HISTORICAL_L2"
+                or self._pending is None
+                or self._pending_protection is None
+                or self._active_protection is not None
+                or self._l2_event_kind != "SUBMIT"
+                or self._l2_book is None):
+            raise ValueError("isolated historical Wedge submission required")
+        entry, stamp = self._pending
+        if entry.order_id != order_id or stamp != self._l2_event_at_ms:
+            raise ValueError("Wedge submission identity mismatch")
+        plan = self._l2_sweep_plan(
+            side=entry.side, quantity=entry.quantity,
+            limit_price=entry.limit_price,
+            allow_unfilled_limit=True, allow_partial_limit=True,
+        )
+        if plan is None:
+            return None
+        price, consumed = plan
+        quantity = sum(q for _, q in consumed)
+        protection = self._pending_protection
+        book = self._l2_book
+        if entry.side == "BUY":
+            valid = (protection.stop_price < min(price, book.best_bid[0])
+                     and protection.take_price > max(price, book.best_bid[0]))
+        else:
+            valid = (protection.take_price < min(price, book.best_ask[0])
+                     and protection.stop_price > max(price, book.best_ask[0]))
+        if not valid:
+            raise ValueError("historical Wedge protection does not straddle execution")
+        levels = book.asks if entry.side == "BUY" else book.bids
+        residual = self._l2_remaining_levels(levels, consumed)
+        if not residual:
+            raise ValueError("historical Wedge exhausts visible side")
+        remaining_book = replace(
+            book,
+            asks=residual if entry.side == "BUY" else book.asks,
+            bids=residual if entry.side == "SELL" else book.bids,
+        )
+        active = replace(protection, entry=replace(entry, quantity=quantity))
+        partial = quantity < entry.quantity
+        fill = self._l2_receipt(
+            order_id, event_at_ms=stamp, side=entry.side,
+            quantity=quantity, price=price,
+            fee_rate=self.taker_fee_rate, suffix="_fill",
+        )
+        event = OrderEvent(
+            order_id, "PARTIALLY_FILLED" if partial else "FILLED",
+            stamp, order_type="LIMIT",
+        )
+        self.account.append(fill)
+        self._active_protection = active
+        self._l2_book = remaining_book
+        if partial:
+            remainder = replace(entry, quantity=entry.quantity - quantity)
+            self._pending = (remainder, stamp)
+            self._pending_protection = replace(protection, entry=remainder)
+        else:
+            self._pending = None
+            self._pending_protection = None
+        self._events.append(event)
+        return fill, event
+
+    def cancel_historical_wedge_remainder(
+        self, order_id: str, *, cancelled_at_ms: int,
+    ) -> None:
+        if (self.execution_mode != "HISTORICAL_L2"
+                or self._pending is None
+                or self._pending_protection is None
+                or self._active_protection is None
+                or self._pending[0].order_id != order_id
+                or self._active_protection.entry.order_id != order_id
+                or self._l2_event_kind != "SUBMIT"
+                or cancelled_at_ms != self._l2_event_at_ms
+                or cancelled_at_ms != self._pending[1]
+                or not self._events
+                or self._events[-1].kind != "PARTIALLY_FILLED"
+                or self._events[-1].order_id != order_id):
+            raise ValueError("historical Wedge remainder identity or chronology unproven")
+        self._pending = None
+        self._pending_protection = None
+        self._events.append(OrderEvent(
+            order_id, "CANCELLED", cancelled_at_ms, order_type="LIMIT",
+        ))
+
     def amend_limit(
         self, request: LimitRequest, *, amended_at_ms: int,
     ) -> None:
@@ -693,7 +782,44 @@ class VirtualExchange:
             fee=price * request.entry.quantity * self.taker_fee_rate,
         )
 
-    def _require_l2_event(self, at_ms: int, *, kind: str) -> None:
+    def _historical_wedge_submission_inert(
+        self, stamp: int, trades: tuple[TakerPrint, ...],
+    ) -> bool:
+        if (self._l2_event_at_ms != stamp
+                or self._l2_event_kind != "SUBMIT"
+                or self._active_protection is None
+                or self._pending is not None
+                or self._pending_protection is not None
+                or self._l2_pending_stop is not None
+                or self._l2_pending_native_stop is not None
+                or self._robot_limits or self._robot_markets
+                or self._robot_stop is not None):
+            return False
+        plan = self._active_protection
+        order_id = plan.entry.order_id
+        fills = self.account.fills
+        if not fills:
+            return False
+        fill = fills[-1]
+        if (fill.fill_id != order_id + "_fill"
+                or fill.virtual_time_ms != stamp
+                or fill.quantity != plan.entry.quantity
+                or fill.side != plan.entry.side):
+            return False
+        long = plan.entry.side == "BUY"
+        return not any(
+            (t.price <= plan.stop_price if long
+             else t.price >= plan.stop_price)
+            or ((t.side == "Buy" and t.price > plan.take_price)
+                if long else
+                (t.side == "Sell" and t.price < plan.take_price))
+            for t in trades
+        )
+
+    def _require_l2_event(
+        self, at_ms: int, *, kind: str,
+        submission_trades: tuple[TakerPrint, ...] | None = None,
+    ) -> None:
         if self.execution_mode != "HISTORICAL_L2":
             raise ValueError("historical L2 events require explicit HISTORICAL_L2 mode")
         if type(at_ms) is not int or at_ms < 0:
@@ -703,6 +829,25 @@ class VirtualExchange:
         if self._l2_event_at_ms is not None and at_ms < self._l2_event_at_ms:
             raise ValueError("historical market event time reversed")
         if self._l2_event_at_ms == at_ms and self._l2_event_kind == "SUBMIT":
+            if (self._pending is not None
+                    and isinstance(self._pending[0], LimitRequest)
+                    and self._pending[1] == at_ms
+                    and self._pending_protection is not None
+                    and self._active_protection is None
+                    and self._l2_pending_stop is None
+                    and self._l2_pending_native_stop is None
+                    and not self._robot_limits
+                    and not self._robot_markets
+                    and self._robot_stop is None
+                    and self.account.snapshot(
+                        as_of_ms=at_ms,
+                        mark_price=self._pending[0].limit_price,
+                    ).position_quantity == 0):
+                return
+            if (submission_trades is not None
+                    and self._historical_wedge_submission_inert(
+                        at_ms, submission_trades)):
+                return
             raise ValueError("market event at submission millisecond is unproven")
         if (self._l2_event_at_ms == at_ms and self._l2_event_kind != kind):
             raise ValueError("cross-channel trade/book order ambiguous at same millisecond")
@@ -912,6 +1057,7 @@ class VirtualExchange:
     def _l2_sweep_plan(
         self, *, side: str, quantity: Decimal, limit_price: Decimal | None,
         allow_unfilled_limit: bool = False,
+        allow_partial_limit: bool = False,
         allow_unfilled_stop: bool = False,
         remaining_levels: tuple[tuple[Decimal, Decimal], ...] | None = None,
     ) -> tuple[Decimal, tuple[tuple[Decimal, Decimal], ...]] | None:
@@ -943,6 +1089,9 @@ class VirtualExchange:
             remaining -= used
             if remaining == 0:
                 return cost / quantity, tuple(consumed)
+        if allow_partial_limit and limit_price is not None and consumed:
+            filled = sum(q for _, q in consumed)
+            return sum(p * q for p, q in consumed) / filled, tuple(consumed)
         if limit_price is not None and (
             (side == "BUY" and book.best_ask[0] > limit_price)
             or (side == "SELL" and book.best_bid[0] < limit_price)
@@ -1417,7 +1566,7 @@ class VirtualExchange:
             raise ValueError("mixed or duplicate same-millisecond taker prints")
         if len(trades) == 1:
             return self.on_historical_trade(trades[0])
-        self._require_l2_event(stamp, kind="TRADE")
+        self._require_l2_event(stamp, kind="TRADE", submission_trades=trades)
         self._expire_historical_entry(stamp)
         if self._l2_book is None or stamp < self._l2_book.available_at_ms:
             raise ValueError("book state unavailable at historical trade time")
@@ -1526,7 +1675,7 @@ class VirtualExchange:
         """
         if not isinstance(trade, TakerPrint) or trade.symbol != self.account.symbol:
             raise ValueError("original same-symbol taker execution required")
-        self._require_l2_event(trade.event_ms, kind="TRADE")
+        self._require_l2_event(trade.event_ms, kind="TRADE", submission_trades=(trade,))
         self._expire_historical_entry(trade.event_ms)
         if self._l2_book is None or trade.event_ms < self._l2_book.available_at_ms:
             raise ValueError("book state unavailable at historical trade time")

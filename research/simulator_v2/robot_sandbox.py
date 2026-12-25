@@ -242,6 +242,15 @@ class _SimulationActionExecutor:
             trading_account_id=self.owner.account_id,
             updated_at_ms=self.owner.virtual_clock_ms(),
         )
+        venue = self.owner.session.exchange
+        if (venue.execution_mode == "HISTORICAL_L2"
+                and venue.pending is not None
+                and venue._active_protection is not None
+                and venue._active_protection.entry.order_id == order.order_id.value):
+            venue.cancel_historical_wedge_remainder(
+                order.order_id.value,
+                cancelled_at_ms=self.owner.virtual_clock_ms(),
+            )
         return PaperLimitMutationResult(
             request.client_action_id.value, CommandResultStatus.COMPLETED,
             "cancelled" if changed else "already_absent", order.order_id.value,
@@ -895,6 +904,18 @@ class ConnectedSimulationRobot:
             )
         venue = self.session.exchange
         venue.submit_protected_limit(request, submitted_at_ms=decision)
+        if intent_key == "wedge_impulse_intent":
+            receipt = venue.match_historical_wedge_submission(
+                request.entry.order_id)
+            if receipt is not None:
+                fill, event = receipt
+                self.after_historical_events(
+                    (fill,), (event,), drive=False,
+                )
+                if venue.pending is not None:
+                    raise SimulationExecutionNotConnected(
+                        "historical Wedge remainder was not retired")
+                return
         venue.set_historical_entry_expiry(
             request.entry.order_id, expires_at_ms=expires,
         )
@@ -1575,7 +1596,7 @@ class ConnectedSimulationRobot:
             )
         self._finalize_historical_exit(obligation, trade, execution, fill, fees)
 
-    def after_historical_events(self, fills: tuple, events: tuple) -> None:
+    def after_historical_events(self, fills: tuple, events: tuple, *, drive: bool = True) -> None:
         """Return causal historical ENTRY/TAKE receipts to the native ledger."""
 
         self._require_open()
@@ -1598,13 +1619,13 @@ class ConnectedSimulationRobot:
                 # projected stop alias, not a durable per-order identity.
                 owner = (self._source_candidate_id, "STOP")
             expected_suffix = (
-                "_fill" if event.kind == "FILLED"
+                "_fill" if event.kind in ("FILLED", "PARTIALLY_FILLED")
                 else "_take_fill" if event.kind == "TAKE_FILLED"
                 else "_stop_fill" if event.kind == "STOP_FILLED"
                 else None
             )
             allowed_role = (
-                "ENTRY" if event.kind == "FILLED"
+                "ENTRY" if event.kind in ("FILLED", "PARTIALLY_FILLED")
                 else ("ENTRY", "EXIT") if event.kind == "TAKE_FILLED"
                 else ("ENTRY", "STOP") if event.kind == "STOP_FILLED"
                 else ()
@@ -1626,9 +1647,10 @@ class ConnectedSimulationRobot:
                 self._apply_historical_stop_fill(fill, event)
             else:
                 self._apply_fill(fill, event.order_id)
-        if any(event.kind == "FILLED" for event in events):
+        if any(event.kind in ("FILLED", "PARTIALLY_FILLED") for event in events):
             self._monitor.process_authoritative_fill(self.session.account.symbol)
-        self._drive_robot()
+        if drive:
+            self._drive_robot()
 
     def after_committed_minute(self) -> None:
         """Return this minute's exchange receipts to the native Robot once."""
@@ -1665,6 +1687,59 @@ class ConnectedSimulationRobot:
     def _synchronize_exchange(self) -> None:
         if self._source_candidate_id is None:
             return
+        venue = self.session.exchange
+        plan = venue._active_protection
+        if venue.execution_mode == "HISTORICAL_L2" and plan is not None:
+            candidate = self._store.get_robot_candidate(self._source_candidate_id)
+            if (candidate is not None
+                    and candidate.signal_snapshot.get("pattern")
+                    in ("Falling Wedge", "Rising Wedge")):
+                symbol = Symbol(self.session.account.symbol)
+                key = PositionKey(self.account_id, Category.LINEAR, symbol, 0)
+                trade = self._store.get_open_robot_trade_for_symbol(
+                    self.account_id, symbol)
+                position = self._store.get_position_projection(key)
+                protection = self._store.get_protection_projection(key)
+                state = (candidate.robot_state or {}).get("execution") or {}
+                expected_side = (
+                    PositionSide.LONG if plan.entry.side == "BUY"
+                    else PositionSide.SHORT
+                )
+                if (
+                    candidate.status != "OPEN"
+                    or candidate.trading_account_id != self.account_id
+                    or trade is None
+                    or trade.candidate_id != self._source_candidate_id
+                    or trade.entry_path != "LIMIT"
+                    or trade.pattern != candidate.signal_snapshot.get("pattern")
+                    or state.get("limit_order_id") != plan.entry.order_id
+                    or trade.entry_quantity != plan.entry.quantity
+                    or position is None
+                    or position.side is not expected_side
+                    or position.quantity.value != plan.entry.quantity
+                    or protection is None
+                    or protection.status != "confirmed_active"
+                    or protection.pending_command_id is not None
+                    or protection.stop_loss != plan.stop_price
+                    or trade.stop_price != plan.stop_price
+                    or trade.take_price != plan.take_price
+                    or venue.pending is not None
+                    or venue._pending_protection is not None
+                    or venue._robot_limits
+                    or venue._robot_markets
+                    or venue._robot_stop is not None
+                    or venue._l2_pending_native_stop is not None
+                    or self._store.load_active_paper_limits_for_account(
+                        self.account_id)
+                    or any(name in state for name in (
+                        "wedge_be_partial_intent",
+                        "wedge_catapult_intent",
+                        "robot_close_all_manual_intent",
+                    ))
+                ):
+                    raise SimulationExecutionNotConnected(
+                        "historical Wedge protection ownership mismatch")
+                return
         ownership = self._store.load_box_order_ownership(self._source_candidate_id)
         roles = {item.order_id.value: item.role for item in ownership}
         active = self._store.load_active_paper_limits(
