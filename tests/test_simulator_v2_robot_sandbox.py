@@ -78,6 +78,116 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_wedge_simulation_take_lifecycle(self):
         self._verify_wedge_lifecycle("TAKE")
 
+    def test_historical_wedge_adapter(self):
+        from terminal.domain.models import Symbol
+        from dataclasses import replace as replace_fields
+        from tests.test_robot_paper_acceptance import _instrument
+        from research.simulator_v2.causal_ingress import CausalIngress
+        from research.simulator_v2.causal_timeline import MarketEvent
+        from research.simulator_v2.virtual_exchange import BookState
+        from tests.test_simulator_v2_box_lifecycle import terms, IkigaiScannerConfig
+
+        from tests.test_sustained_absorption import L200WindowTests
+
+        offset = 20_000 * 86_400_000
+        raw, detached, _, recent, window, now = (
+            L200WindowTests().recent_fixture(day_offset=offset)
+        )
+        session = VirtualReplaySession(
+            simulation_run_id="wedge-candidate",
+            symbol=raw.symbol.value,
+            initial_balance=D("1000"),
+            execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(window_bars=50, timeframes=("1m",)),
+        )
+        instrument = _instrument(raw.symbol.value)
+        risk_terms = replace_fields(
+            terms(), tick_size=instrument.tick_size,
+            quantity_step=instrument.quantity_step,
+            minimum_quantity=instrument.min_order_quantity,
+        )
+        with ConnectedSimulationRobot(
+            session, tick_size=instrument.tick_size,
+            terms=risk_terms, instrument=instrument,
+        ) as robot:
+            runtime = robot._store.get_robot_runtime_state(robot.account_id)
+            self.assertEqual(runtime.mode, "ROBOT_RUNNING")
+            self.assertEqual(runtime.recovery_status, "READY")
+            snapshot = {
+                "pattern": "Falling Wedge",
+                "geometry": {
+                    "current_index": 100,
+                    "upper_line": {"slope": -2, "intercept": 303},
+                    "lower_line": {"slope": -1, "intercept": 200},
+                    "apex": {
+                        "index": 103,
+                        "price": 97,
+                        "valid_intersection": True,
+                    },
+                    "pair_metrics": {
+                        "reference_price": "100",
+                        "start_width": "10",
+                    },
+                    "touches": {
+                        "lower_touch_points": [
+                            {"index": 99, "price": "99", "counted": True},
+                        ],
+                        "upper_touch_points": [
+                            {"index": 99, "price": "101", "counted": True},
+                        ],
+                    },
+                },
+                "symbol": raw.symbol.value,
+            }
+            from robot_state_machine import initialize_state
+            from scanner_geometry_cursor import (
+                project_frozen_geometry_to_robot_1m,
+                build_scanner_geometry_cursor_anchor,
+            )
+            geometry = snapshot["geometry"]
+            source_ms = offset + 1_500_000
+            snapshot.update({
+                "scanner_source_timeframe": "5",
+                "scanner_source_candle_time_ms": source_ms,
+                "robot_handoff_ready": True,
+                "robot_geometry": project_frozen_geometry_to_robot_1m(
+                    geometry, source_timeframe="5",
+                ),
+                "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                    geometry_index=100,
+                    source_candle_time_ms=source_ms,
+                    timeframe="1",
+                ),
+            })
+
+            session.step(minute((source_ms + 300_000) // 60_000 - 1))
+            observation = SimpleNamespace(
+                simulation_run_id="wedge-candidate",
+                symbol=raw.symbol.value,
+                pattern="Falling Wedge",
+                formation_id="historical-wedge-test",
+                scanner_filter_approved=True,
+                robot_geometry_ready=True,
+                source_candle_start_ms=source_ms,
+                available_at_ms=source_ms + 300_000,
+                scanner_geometry=geometry,
+                robot_geometry=snapshot["robot_geometry"],
+            )
+            with patch.object(robot, "virtual_clock_ms",
+                              return_value=observation.available_at_ms - 1):
+                with self.assertRaises(ValueError):
+                    robot.prepare_wedge_candidate(observation)
+            self.assertIsNone(robot.current_candidate_id)
+            with patch.object(robot, "virtual_clock_ms",
+                              return_value=observation.available_at_ms):
+                saved = robot.prepare_wedge_candidate(observation)
+                self.assertEqual(saved.status, "APPROVED")
+                self.assertEqual(saved.trading_account_id, robot.account_id)
+                self.assertEqual(saved.candidate_id, robot.current_candidate_id)
+                self.assertEqual(saved.signal_snapshot["geometry"], geometry)
+                with self.assertRaises(ValueError):
+                    robot.prepare_wedge_candidate(observation)
+
     def _verify_wedge_lifecycle(self, exit_kind):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields

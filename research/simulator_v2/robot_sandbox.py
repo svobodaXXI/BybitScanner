@@ -152,7 +152,7 @@ class IsolatedSimulationRobot:
         if candle.end_ms != self.session.virtual_time_ms:
             raise RuntimeError("SIMULATION source clock diverged")
         return {
-            "time_ms": candle.end_ms,
+            "time_ms": candle.end_ms - 60_000,
             "high": float(candle.high), "low": float(candle.low),
             "close": float(candle.close),
         }
@@ -300,8 +300,10 @@ class ConnectedSimulationRobot:
         historical_market: HistoricalBoxMarketWindow | None = None,
         historical_admission_preflight: Callable[[object, object], object] | None = None,
     ) -> None:
-        if not isinstance(session, VirtualReplaySession) or session.ikigai_scanner is None:
-            raise TypeError("native Ikigai Scanner SIMULATION session required")
+        if not isinstance(session, VirtualReplaySession):
+            raise TypeError("native SIMULATION session required")
+        if session.ikigai_scanner is None and session.wedge_scanner is None:
+            raise TypeError("native SIMULATION Scanner required")
         if not isinstance(terms, BoxSimulationRiskTerms) or terms.tick_size != tick_size:
             raise ValueError("one explicit Box SIMULATION instrument profile required")
         if (historical_market is None) != (historical_admission_preflight is None):
@@ -465,7 +467,7 @@ class ConnectedSimulationRobot:
         if candle is None:
             return None
         return {
-            "time_ms": candle.end_ms, "high": float(candle.high),
+            "time_ms": candle.end_ms - 60_000, "high": float(candle.high),
             "low": float(candle.low), "close": float(candle.close),
         }
 
@@ -594,12 +596,104 @@ class ConnectedSimulationRobot:
             "accepted_pending", "awaiting next closed historical M1",
         )
 
+    def prepare_wedge_candidate(self, observation):
+        from copy import deepcopy
+        from robot_state_machine import initialize_state
+        from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
+        from terminal.application.robot_reentry_adapter import proven_pattern_entry
+        from terminal.application.robot_admission import candidate_snapshot_sha256
+        from terminal.domain.models import Symbol
+
+        self._require_open()
+        if not self.can_admit:
+            raise ValueError("SIMULATION symbol owner is busy")
+        if self._source_candidate_id is not None:
+            previous = self._store.get_robot_candidate(self._source_candidate_id)
+            if previous is None or previous.status not in (
+                "CLOSED", "INVALIDATED", "EXPIRED"
+            ):
+                raise ValueError("previous SIMULATION candidate is not terminal")
+        now = self.virtual_clock_ms()
+        if (
+            self.account_id.value != "simulation:" + observation.simulation_run_id
+            or observation.symbol != self.session.account.symbol
+            or observation.scanner_filter_approved is not True
+            or observation.robot_geometry_ready is not True
+            or not observation.formation_id
+            or observation.available_at_ms != observation.source_candle_start_ms + 300_000
+            or observation.available_at_ms > now
+            or not isinstance(observation.scanner_geometry, dict)
+            or not isinstance(observation.robot_geometry, dict)
+        ):
+            raise ValueError("invalid historical Wedge observation")
+
+        snapshot = {
+            "pattern": observation.pattern,
+            "symbol": observation.symbol,
+            "geometry": deepcopy(observation.scanner_geometry),
+            "robot_geometry": deepcopy(observation.robot_geometry),
+            "scanner_source_timeframe": "5",
+            "scanner_source_candle_time_ms": observation.source_candle_start_ms,
+            "robot_handoff_ready": True,
+            "scanner_geometry_cursor": build_scanner_geometry_cursor_anchor(
+                geometry_index=observation.robot_geometry["current_index"],
+                source_candle_time_ms=observation.source_candle_start_ms,
+                timeframe="1",
+            ),
+        }
+        proof = proven_pattern_entry(snapshot, now_ms=now)
+        if proof is None:
+            raise ValueError("unproven historical Wedge")
+
+        digest = candidate_snapshot_sha256(snapshot)
+        candidate_id = "simulation-wedge-" + digest
+        state, _ = initialize_state({
+            "candidate_id": candidate_id,
+            "status": "APPROVED",
+            "timeframe": "1",
+            "signal_snapshot": snapshot,
+        })
+        with self._store.robot_admission_transaction():
+            row, created = self._store.create_robot_candidate(
+                candidate_id=candidate_id,
+                trading_account_id=self.account_id,
+                symbol=Symbol(observation.symbol),
+                status="APPROVED",
+                signal_snapshot=snapshot,
+                approved_at_ms=now,
+                updated_at_ms=now,
+            )
+            if not created:
+                raise ValueError("historical Wedge already admitted")
+            self._store.save_robot_candidate_state(
+                row.candidate_id,
+                status="APPROVED",
+                robot_state=state,
+                expected_revision=row.state_revision,
+                updated_at_ms=now,
+            )
+            self._store.create_robot_reentry_campaign(
+                account=self.account_id,
+                campaign_id=candidate_id + "-campaign",
+                first_candidate_id=candidate_id,
+                frozen_thesis_sha256=digest,
+                direction=proof.direction,
+                original_risk_budget_usdt=proof.risk_reservation_usdt,
+                reserved_risk_usdt=proof.risk_reservation_usdt,
+                reserved_at_ms=now,
+            )
+        self._source_candidate_id = candidate_id
+        self._source_candidate_ids.append(candidate_id)
+        return self._store.get_robot_candidate(candidate_id)
+
     def prepare_candidate(
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
         approved_at_ms: int | None = None,
     ) -> BoxSimulationPreview:
         self._require_open()
+        if self.session.ikigai_scanner is None:
+            raise TypeError("native Ikigai Scanner SIMULATION session required")
         if not self.can_admit:
             raise ValueError("native symbol owner already has an active Box campaign")
         historical = decision_time_ms is not None or approved_at_ms is not None
