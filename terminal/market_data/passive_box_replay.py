@@ -906,6 +906,7 @@ def join_wedge_recent_prints(record, snapshot, cursor, recent_response, *,
         return None
     return replace(joined, boundary_crossing=_observe_boundary_crossing(
         joined, snapshot, cursor, bounds_at_ms=lambda stamp: wedge_flow_bounds(record, stamp, account=account),
+        initial_crossing_book=account.startswith("simulation:") and bool(account.removeprefix("simulation:")),
     ))
 
 
@@ -1020,17 +1021,19 @@ def join_mirror_recent_prints(record, snapshot, cursor, recent_response, *,
     )
 
 
-def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms):
+def _observe_boundary_crossing(joined, snapshot, cursor, *, bounds_at_ms, initial_crossing_book=False):
     """Exact source crossing from an independently matched receipt."""
     return _boundary_crossing_facts(
         snapshot, cursor, direction=joined.absorption.direction,
         start=joined.start_ms, end=joined.end_ms, decision_ms=joined.available_at_ms,
         transition=joined.print_transition, bounds_at_ms=bounds_at_ms,
+        initial_crossing_book=initial_crossing_book,
     )
 
 
 def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
-                             decision_ms, transition, bounds_at_ms, on_failure=None):
+                             decision_ms, transition, bounds_at_ms, on_failure=None,
+                             initial_crossing_book=False):
     """Shared local crossing facts, without independently attested receipt authority."""
     def reject(reason):
         if on_failure is not None:
@@ -1112,7 +1115,7 @@ def _boundary_crossing_facts(snapshot, cursor, *, direction, start, end,
         book = states[-1]
         # An outside print alone is not enough: a strictly later complete
         # two-sided book must also have cleared the same frozen boundary.
-        if (book.event_ms <= last_outside
+        if (book.event_ms <= (first_outside if initial_crossing_book else last_outside)
                 or end - book.event_ms > 2000):
             return reject("boundary_trigger_book_unproven")
         bid, ask = book.bids[0][0], book.asks[0][0]
@@ -1182,6 +1185,14 @@ def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
     A successful direction suppresses all failure labels.
     """
     failures = []
+    account = getattr(getattr(record, "trading_account_id", None), "value", "")
+    initial_crossing_book = (
+        isinstance(account, str)
+        and account.startswith("simulation:")
+        and bool(account.removeprefix("simulation:"))
+        and record.signal_snapshot.get("pattern")
+        in ("Falling Wedge", "Rising Wedge")
+    )
 
     def reject(reason):
         if on_failure is not None:
@@ -1209,13 +1220,15 @@ def native_boundary_window_actionable(record, snapshot, cursor, *, directions,
                 record, direction, windows, selected, transition, on_acceleration,
                 crossing_probe=lambda: _boundary_crossing_facts(
                     snapshot, cursor, direction=direction, start=start, end=end,
-                    decision_ms=decision_ms, transition=transition, bounds_at_ms=bounds_at_ms))
+                    decision_ms=decision_ms, transition=transition, bounds_at_ms=bounds_at_ms,
+                    initial_crossing_book=initial_crossing_book))
             if accelerating is not True:
                 failures.append("boundary_trigger_acceleration_absent")
                 continue
             crossing = _boundary_crossing_facts(snapshot, cursor, direction=direction,
                 start=start, end=end, decision_ms=decision_ms, transition=transition,
-                bounds_at_ms=bounds_at_ms, on_failure=failures.append)
+                bounds_at_ms=bounds_at_ms, on_failure=failures.append,
+                initial_crossing_book=initial_crossing_book)
             if crossing is not None and crossing.wave_accelerating is True:
                 return True
         for reason in ("boundary_trigger_input_unproven",
