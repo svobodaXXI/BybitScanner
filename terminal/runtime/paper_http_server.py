@@ -3290,9 +3290,12 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             if observer is None:
                 self._json_response(503, {"ok": False, "error": "native_entry_monitoring_disabled"})
                 return
+            from terminal.runtime.native_entry_refusal_monitor import persistent_native_entry_reasons
             history = getattr(observer, "_native_stage_history", ())
+            persistent = persistent_native_entry_reasons(history)
             self._json_response(200, {
                 "ok": True,
+                "persistent_reasons": persistent,
                 "intervals": [
                     {"start_ms": start, "end_ms": end, "counts": dict(counts)}
                     for start, end, counts in history
