@@ -184,6 +184,40 @@ def _run_market_radar(stop):
             source.close()
 
 
+def _native_entry_alert_loop(stop):
+    """Existing owner Telegram listener; read-only local diagnostics, no retry."""
+    from native_entry_telegram_alerts import NativeEntryAlertTracker, format_native_entry_alert
+
+    tracker = NativeEntryAlertTracker()
+    base = os.environ.get("BYBITSCANNER_PAPER_BACKEND_URL", "http://127.0.0.1:8765").rstrip("/")
+    # Only loopback backend diagnostics may drive owner alerts.
+    from urllib.parse import urlsplit
+    parsed = urlsplit(base)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost") or parsed.username or parsed.password:
+        return
+    url = base + "/api/robot/native-entry-monitoring"
+    while not stop.is_set() and not _SHUTDOWN_REQUESTED.is_set():
+        try:
+            response = requests.get(url, timeout=5, allow_redirects=False)
+            if response.status_code == 200:
+                reasons = tracker.new_reasons(response.json())
+                if reasons:
+                    owner = _owner_id()
+                    if owner:
+                        # State advanced before send: no retry on ambiguous delivery.
+                        _send_text(owner, format_native_entry_alert(reasons))
+        except Exception as exc:
+            print("[NATIVE ENTRY ALERT ERROR]", type(exc).__name__)
+        stop.wait(60)
+
+
+def start_native_entry_alert_thread(stop):
+    worker = threading.Thread(target=_native_entry_alert_loop, args=(stop,),
+                              name="native-entry-telegram-alerts", daemon=True)
+    worker.start()
+    return worker
+
+
 def start_market_thread(stop):
     worker = threading.Thread(target=_run_market_radar, args=(stop,),
                               name="telegram-market-radar", daemon=True)
@@ -1669,6 +1703,7 @@ def run() -> int:
                 owned = True
                 start_lifecycle_thread()
                 start_market_thread(radar_stop)
+                start_native_entry_alert_thread(radar_stop)
                 configure_monitoring_menu()
         except TelegramUpdateConflict as exc:
             print("[MONITORING TELEGRAM CONFLICT] another getUpdates consumer is active:", exc)
