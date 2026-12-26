@@ -236,10 +236,10 @@ def _safe_palantir_box_summary(raw):
     """Public aggregate only: no candidate identifiers or raw fields."""
     if type(raw) is dict and raw == {"state": "UNKNOWN"}:
         return raw
-    expected = {"state", "pattern", "scanned", "counts", "admission"}
+    expected = {"state", "pattern", "scanned_all_patterns", "counts", "admission"}
     if (type(raw) is not dict or set(raw) != expected
             or raw["state"] != "OBSERVED" or raw["pattern"] != "IKIGAI_BOX"
-            or type(raw["scanned"]) is not int or not 0 <= raw["scanned"] <= 2000
+            or type(raw["scanned_all_patterns"]) is not int or not 0 <= raw["scanned_all_patterns"] <= 2000
             or type(raw["counts"]) is not dict or len(raw["counts"]) > 16):
         raise ValueError("unsafe Palantir summary")
     total = 0
@@ -248,10 +248,10 @@ def _safe_palantir_box_summary(raw):
                 or type(count) is not int or not 1 <= count <= 2000):
             raise ValueError("unsafe Palantir status count")
         total += count
-    if total > raw["scanned"]:
+    if total > raw["scanned_all_patterns"]:
         raise ValueError("inconsistent Palantir summary")
-    if "admission" in raw:
-        admission = raw["admission"]
+    admission = raw["admission"]
+    if True:
         if (type(admission) is not dict
                 or set(admission) != {"scope", "sample_count", "truncated", "wait_reasons"}
                 or admission["scope"] != "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT"
