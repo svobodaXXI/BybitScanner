@@ -1,0 +1,114 @@
+
+import json
+import subprocess
+import sys
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "historical-data" / "THEUSDT"
+
+
+@unittest.skipUnless(
+    all((DATA / name).is_file() for name in (
+        "THEUSDT2026-11-29.csv.gz",
+        "2026-11-29_THEUSDT_ob200.data.zip",
+        "THEUSDT_kline_1m_2026-11-27_2026-11-30.csv",
+    )),
+    "Pinned THEUSDT historical archives unavailable locally",
+)
+class TheusdtHistoricalBoxRegressionTests(unittest.TestCase):
+    def test_native_four_entries_stop_and_flat_account(self):
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "research.simulator_v2.theusdt_box_historical_regression",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+
+        self.assertEqual(
+            completed.returncode, 0,
+            (completed.stdout + "\n" + completed.stderr)[-6000:],
+        )
+
+        lines = completed.stdout.splitlines()
+        self.assertIn("PRE_L2_TRADES_EXCLUDED 14", lines)
+        self.assertTrue(any(
+            line.startswith("OFFICIAL_M1_SHA256 ")
+            for line in lines
+        ))
+
+        reports = [
+            json.loads(line) for line in lines
+            if line.startswith("{") and '"virtual_fills"' in line
+        ]
+        self.assertEqual(len(reports), 1)
+        report = reports[0]
+
+        self.assertEqual(report["namespace"], "SIMULATION")
+        self.assertEqual(
+            report["contour"],
+            "HISTORICAL_L2_BOX_CATCHUP_NATIVE_EXECUTION",
+        )
+        self.assertEqual(
+            report["m1_source"], "BYBIT_OFFICIAL_LOCAL_CSV"
+        )
+
+        self.assertTrue(
+            report["durable_catchup_plan"]["box_ownership_ready"]
+        )
+        self.assertEqual(
+            report["durable_catchup_plan"]["entry_mode"],
+            "BOX_CATCHUP",
+        )
+        self.assertEqual(len(report["virtual_fills"]), 5)
+        self.assertEqual(
+            [x["side"] for x in report["virtual_fills"]],
+            ["SELL", "SELL", "SELL", "SELL", "BUY"],
+        )
+
+        receipts = report["venue_receipts"]
+        self.assertEqual(
+            [x["kind"] for x in receipts],
+            ["FILLED"] * 4 + ["STOP_FILLED"],
+        )
+        self.assertEqual(len(report["trades"]), 1)
+        self.assertEqual(report["trades"][0]["exit_reason"], "STOP")
+        self.assertEqual(
+            Decimal(report["trades"][0]["entry_quantity"]),
+            Decimal("3024"),
+        )
+
+        self.assertEqual(
+            Decimal(report["final"]["position_quantity"]),
+            Decimal("0"),
+        )
+        self.assertEqual(
+            Decimal(report["final"]["realized_net_pnl"]),
+            Decimal("-1.492622570000000000000000017"),
+        )
+        self.assertEqual(
+            report["stop_settlement"]["latency_ms"], 16
+        )
+        self.assertEqual(
+            report["remaining_orders"],
+            {
+                "robot_limits": 0,
+                "robot_markets": 0,
+                "robot_stop": False,
+                "pending": False,
+                "active_protection": False,
+                "l2_stop_pending": False,
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

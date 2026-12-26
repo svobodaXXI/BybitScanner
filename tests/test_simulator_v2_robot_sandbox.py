@@ -195,6 +195,39 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertEqual(saved.trading_account_id, robot.account_id)
                 self.assertEqual(saved.candidate_id, robot.current_candidate_id)
                 self.assertEqual(saved.signal_snapshot["geometry"], geometry)
+                other_session = VirtualReplaySession(
+                    simulation_run_id="wedge-isolation-peer",
+                    symbol=raw.symbol.value,
+                    initial_balance=D("1000"),
+                    execution_mode="HISTORICAL_L2",
+                    ikigai_scanner_config=IkigaiScannerConfig(
+                        window_bars=50, timeframes=("1m",),
+                    ),
+                )
+                other_session.step(
+                    minute((source_ms + 300_000) // 60_000 - 1)
+                )
+                with ConnectedSimulationRobot(
+                    other_session, tick_size=instrument.tick_size,
+                    terms=risk_terms, instrument=instrument,
+                ) as other:
+                    self.assertNotEqual(robot.account_id, other.account_id)
+                    self.assertNotEqual(robot._store_path, other._store_path)
+                    self.assertIsNone(
+                        other._store.get_robot_candidate(saved.candidate_id)
+                    )
+                    with self.assertRaises(ValueError):
+                        other.prepare_wedge_candidate(observation)
+                    peer_observation = SimpleNamespace(**vars(observation))
+                    peer_observation.simulation_run_id = "wedge-isolation-peer"
+                    peer = other.prepare_wedge_candidate(peer_observation)
+                    self.assertEqual(peer.status, "APPROVED")
+                    self.assertEqual(peer.trading_account_id, other.account_id)
+                    self.assertEqual(
+                        robot._store.get_robot_candidate(saved.candidate_id),
+                        saved,
+                    )
+
                 with self.assertRaises(ValueError):
                     robot.prepare_wedge_candidate(observation)
                 self.assertTrue(robot._monitor._wedge_first_targeting(saved))

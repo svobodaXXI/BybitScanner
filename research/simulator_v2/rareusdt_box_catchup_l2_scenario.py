@@ -64,9 +64,31 @@ def _buckets(events):
         yield stamp, tuple(group)
 
 
+class _PendingBucketIterator:
+    def __init__(self, source):
+        self.source = iter(source)
+        self.pending = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.pending is not None:
+            item = self.pending
+            self.pending = None
+            return item
+        return next(self.source)
+
+
 def _chain(iterator, stamp, bucket):
-    yield (stamp, bucket)
-    yield from iterator
+    result = (
+        iterator if isinstance(iterator, _PendingBucketIterator)
+        else _PendingBucketIterator(iterator)
+    )
+    if result.pending is not None:
+        raise RuntimeError("historical bucket pushback already occupied")
+    result.pending = (stamp, bucket)
+    return result
 
 
 def _deliver(venue, bucket, book):

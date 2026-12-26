@@ -613,7 +613,11 @@ class ConnectedSimulationRobot:
         from robot_state_machine import initialize_state
         from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
         from terminal.application.robot_reentry_adapter import proven_pattern_entry
-        from terminal.application.robot_admission import candidate_snapshot_sha256
+        from terminal.application.robot_admission import (
+            candidate_snapshot_sha256,
+            _admit_scanner_candidate,
+            RobotReentryAdmissionRequest,
+        )
         from terminal.domain.models import Symbol
 
         self._require_open()
@@ -666,14 +670,26 @@ class ConnectedSimulationRobot:
             "signal_snapshot": snapshot,
         })
         with self._store.robot_admission_transaction():
-            row, created = self._store.create_robot_candidate(
-                candidate_id=candidate_id,
+            row, created = _admit_scanner_candidate(
+                candidate_id,
+                candidate={
+                    "status": "AVAILABLE",
+                    "symbol": observation.symbol,
+                    "timeframe": "5",
+                    "signal_snapshot": snapshot,
+                },
                 trading_account_id=self.account_id,
-                symbol=Symbol(observation.symbol),
-                status="APPROVED",
-                signal_snapshot=snapshot,
-                approved_at_ms=now,
-                updated_at_ms=now,
+                transaction_store=self._store,
+                clock_ms=self.virtual_clock_ms,
+                expected_snapshot_sha256=digest,
+                mark_legacy_approved=False,
+                reentry=RobotReentryAdmissionRequest(
+                    campaign_id=candidate_id + "-campaign",
+                    direction=proof.direction,
+                    frozen_thesis_sha256=digest,
+                    original_risk_budget_usdt=proof.risk_reservation_usdt,
+                    reserved_risk_usdt=proof.risk_reservation_usdt,
+                ),
             )
             if not created:
                 raise ValueError("historical Wedge already admitted")
@@ -683,16 +699,6 @@ class ConnectedSimulationRobot:
                 robot_state=state,
                 expected_revision=row.state_revision,
                 updated_at_ms=now,
-            )
-            self._store.create_robot_reentry_campaign(
-                account=self.account_id,
-                campaign_id=candidate_id + "-campaign",
-                first_candidate_id=candidate_id,
-                frozen_thesis_sha256=digest,
-                direction=proof.direction,
-                original_risk_budget_usdt=proof.risk_reservation_usdt,
-                reserved_risk_usdt=proof.risk_reservation_usdt,
-                reserved_at_ms=now,
             )
         self._source_candidate_id = candidate_id
         self._source_candidate_ids.append(candidate_id)
@@ -748,14 +754,22 @@ class ConnectedSimulationRobot:
             structural_stop=None, created_at_ms=approved_at_ms,
             trading_account_id=self.account_id,
         )
+        from terminal.application.robot_admission import (
+            _admit_box_plan_candidate,
+            box_plan_admission_handle,
+        )
+        with self._store.robot_admission_transaction():
+            _admit_box_plan_candidate(
+                box_plan_admission_handle(source.candidate_id),
+                database_path=None,
+                clock_ms=lambda: approved_at_ms,
+                transaction_store=self._store,
+                expected_snapshot_sha256=source.snapshot_sha256,
+                trading_account_id=self.account_id,
+            )
         self._source_candidate_id = source.candidate_id
         if source.candidate_id not in self._source_candidate_ids:
             self._source_candidate_ids.append(source.candidate_id)
-        self._store.handoff_box_plan_to_robot_for_account(
-            source.candidate_id, trading_account_id=self.account_id,
-            symbol=source.symbol, expected_snapshot_sha256=source.snapshot_sha256,
-            approved_at_ms=approved_at_ms,
-        )
         return preview
 
     def admit(
