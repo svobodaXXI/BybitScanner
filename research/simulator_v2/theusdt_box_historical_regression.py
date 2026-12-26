@@ -16,6 +16,19 @@ from terminal.market_data.instrument_registry import InstrumentRegistry
 
 sys.stderr = sys.stdout
 
+# Historical market execution after a forced candidate handoff is NOT PAPER_AUTO.
+# Fail closed by default: callers must explicitly opt in to the narrow
+# execution-only regression. This switch never authorizes or emulates admission.
+if sys.argv[1:] != ["--execution-only"]:
+    raise SystemExit(
+        "HISTORICAL_PAPER_AUTO_PARITY_UNPROVEN: the pinned BOX candidate uses "
+        "a fixed admission boundary; pass --execution-only only to test "
+        "post-admission virtual execution, not trading-strategy parity"
+    )
+sys.argv = [sys.argv[0]]
+print("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
+
+
 def ms(day, hour=0, minute=0):
     return int(datetime(2026, 11, day, hour, minute,
                         tzinfo=timezone.utc).timestamp() * 1000)
