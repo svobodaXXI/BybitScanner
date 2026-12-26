@@ -62,6 +62,63 @@ class AdmissionIsolationTests(unittest.TestCase):
             )
 
 class HistoricalPaperAutoIsolationTests(unittest.TestCase):
+    def test_isolated_auto_arrival_waits_without_authoritative_protection(self):
+        import tempfile
+        from decimal import Decimal
+        from pathlib import Path
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from terminal.application.robot_autopilot_shadow import prepare_arrival_portfolio
+        from tests.test_box_plan_persistence import snapshot
+
+        account = TradingAccountId("simulation:autopilot-parity")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "simulation.sqlite3"
+            store = SQLiteStore.open(path, allow_simulation_box_accounts=True)
+            try:
+                store.initialize_paper_account(account, Decimal("5000"), updated_at_ms=1)
+                runtime = store.initialize_robot_runtime_state(account, updated_at_ms=1000)
+                store.update_robot_runtime_state(
+                    account, mode="ROBOT_RUNNING", recovery_status="READY",
+                    reason=None, expected_version=runtime.version,
+                    updated_at_ms=1001,
+                )
+                autopilot = store.initialize_robot_autopilot_state(account, updated_at_ms=1000)
+                store.update_robot_autopilot_state(
+                    account, mode="PAPER_AUTO",
+                    expected_version=autopilot.version, updated_at_ms=1001,
+                )
+                plan, _ = store.save_box_plan_only_for_account(
+                    snapshot=snapshot(), trading_account_id=account,
+                    created_at_ms=3001,
+                )
+                prepared = prepare_arrival_portfolio(
+                    path, account, source=SOURCE_BOX_PLAN,
+                    candidate_ref=plan.candidate_id, clock_ms=lambda: 5000,
+                )
+                self.assertIsNotNone(prepared)
+                try:
+                    decision = admit_arrived_auto_candidate(
+                        store, account, source=SOURCE_BOX_PLAN,
+                        candidate_ref=plan.candidate_id, clock_ms=lambda: 5000,
+                        simulation_replay=True,
+                        prepared_arrival=prepared,
+                        protection_healthy=lambda: None,
+                        candidate_fresh=lambda _symbol, _snapshot: True,
+                    )
+                finally:
+                    prepared.close()
+                self.assertEqual(decision.result.outcome, "WAIT")
+                self.assertEqual(decision.result.reason_code, "PROTECTION_HEALTH_UNKNOWN")
+                self.assertIsNone(decision.candidate)
+                self.assertFalse(decision.candidate_created)
+                self.assertEqual(store.count_robot_auto_decisions(account), 1)
+                self.assertFalse(store.load_active_robot_candidates_for_symbol(
+                    account, plan.symbol
+                ))
+            finally:
+                store.close()
+
+
     def test_public_admission_rejects_non_box_or_nonisolated_replay(self):
         for account, candidate in (
             ("simulation:case", "scanner-id"),
