@@ -205,6 +205,9 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertEqual(session.account.fills, ())
                 self.assertFalse(session.exchange.events)
 
+    def test_wedge_unfilled_native_order_ownership(self):
+        self._verify_wedge_lifecycle("UNFILLED")
+
     def test_wedge_partial_stop_lifecycle(self):
         self._verify_wedge_lifecycle("STOP", partial=True)
 
@@ -387,6 +390,25 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 ((D("102"), depth), (D("103"), D("1000"))),
             ))
             ingress.advance_decision_cut(now)
+            if exit_kind == "UNFILLED":
+                venue = session.exchange
+                with patch.object(venue, "match_historical_wedge_submission",
+                                  return_value=None):
+                    self.assertTrue(robot._dispatch_simulation_wedge(
+                        observer, saved, runtime.version,
+                    ))
+                committed = robot._store.get_robot_candidate(saved.candidate_id)
+                intent = committed.robot_state["execution"]["wedge_impulse_intent"]
+                self.assertIsNotNone(venue.pending)
+                self.assertEqual(venue.pending.order_id, intent["order_id"])
+                self.assertEqual(len(robot._store.load_active_paper_limits_for_account(
+                    robot.account_id)), 1)
+                robot._synchronize_exchange()
+                self.assertIsNotNone(venue.pending)
+                self.assertEqual(venue.pending.order_id, intent["order_id"])
+                self.assertFalse(venue._robot_limits)
+                self.assertEqual(session.account.fills, ())
+                return
             self.assertTrue(robot._dispatch_simulation_wedge(
                 observer, saved, runtime.version,
             ))
