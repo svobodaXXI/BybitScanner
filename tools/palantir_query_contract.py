@@ -76,7 +76,7 @@ def paper_wait_reason_summary(summary, *, max_reasons=12):
     """Allowlisted aggregate from the existing bounded PAPER admission sampler.
 
     No raw decision facts, candidate IDs, or inferred reasons are returned.
-    Truncated samples remain explicitly partial.
+    Sample count includes every mode/outcome for IKIGAI_BOX; only wait_reasons\n    are PAPER_AUTO WAIT. Truncated samples remain explicitly partial.
     """
     if (type(summary) is not dict or type(summary.get("sample_count")) is not int
             or not 0 <= summary["sample_count"] <= 2000
@@ -101,7 +101,7 @@ def paper_wait_reason_summary(summary, *, max_reasons=12):
                 counts[row["reason_code"]] += row["count"]
     if observed > summary["sample_count"]:
         raise ValueError("inconsistent PAPER admission sample")
-    return {"scope": "IKIGAI_BOX_PAPER_AUTO",
+    return {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
             "sample_count": summary["sample_count"],
             "truncated": summary["truncated"],
             "wait_reasons": {k: v for k, v in counts.items() if v}}
