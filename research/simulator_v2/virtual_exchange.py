@@ -1494,6 +1494,8 @@ class VirtualExchange:
         next_protection = self._active_protection
         if next_pending is not None:
             request, submitted_at_ms = next_pending
+            if book.available_at_ms == submitted_at_ms:
+                raise ValueError("historical entry cannot use submission millisecond")
             if book.available_at_ms > submitted_at_ms:
                 previous = self._l2_book
                 self._l2_book = book
