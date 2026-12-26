@@ -246,6 +246,33 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.account.fills, ())
             self.assertFalse(session.exchange.events)
 
+    def test_historical_l2_precedes_closed_scanner_m1_and_native_book_is_original(self):
+        session = VirtualReplaySession(
+            simulation_run_id="causal_native_book", symbol="BTCUSDT",
+            initial_balance=D("1000"), execution_mode="HISTORICAL_L2",
+            ikigai_scanner_config=IkigaiScannerConfig(
+                window_bars=50, timeframes=("1m",),
+            ),
+        )
+        session.step(candle(0))
+        original = BookState(
+            symbol="BTCUSDT", available_at_ms=60_096,
+            engine_at_ms=60_094, update_id=1, sequence=1,
+            bids=((D("99"), D("5")),),
+            asks=((D("100"), D("7")),),
+        )
+        session.exchange.on_historical_book(original)
+        session.step(candle(1))
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            observed = robot.market_book("BTCUSDT")
+            self.assertEqual(observed.received_at_ms, original.available_at_ms)
+            self.assertEqual(observed.bids[0].price.value, D("99"))
+            self.assertEqual(observed.asks[0].price.value, D("100"))
+            self.assertEqual(session.account.fills, ())
+            self.assertEqual(session.exchange.events, ())
+
     def test_native_box_source_only_never_shortcuts_paper_auto(self):
         session = self._detected_session("box_source_only_auto")
         observation = session.ikigai_scanner.observations[-1]
