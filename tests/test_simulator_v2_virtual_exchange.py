@@ -123,7 +123,10 @@ class VirtualExchangeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             VirtualExchange(account=exchange.account, taker_fee_rate=D("-0.01"))
 
-    def test_historical_native_market_registration_is_causal_and_inert(self):
+    def test_historical_native_market_registration_is_causal_and_fills_by_sweep(self):
+        # CR-HISTORICAL-L2-MULTI-ORDER-EXECUTION-001: registration stays
+        # causal, and a queued native MARKET now executes on the next original
+        # book by a shared-liquidity sweep instead of staying inert.
         exchange = VirtualExchange(
             account=self.setup_exchange().account,
             taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
@@ -134,21 +137,33 @@ class VirtualExchangeTests(unittest.TestCase):
                          ((D("99"), D("2")),), ((D("100"), D("2")),))
         exchange.on_historical_book(book)
         order = MarketRequest("historical-market", "BUY", D("1"))
-        for invalid in (stamp - 1, stamp, stamp + 2001):
+        for invalid in (stamp - 1, stamp + 2001):
             with self.assertRaises(ValueError):
                 exchange.submit_robot_market(order, submitted_at_ms=invalid)
         self.assertEqual(exchange.events, ())
-        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        exchange.submit_robot_market(order, submitted_at_ms=stamp)
         self.assertEqual(exchange.robot_markets, (order,))
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED"])
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1501)
+        self.assertEqual(exchange.robot_markets, (order,))
+        self.assertEqual([e.kind for e in exchange.events], ["SUBMITTED"])
         with self.assertRaises(ValueError):
-            exchange.submit_robot_market(order, submitted_at_ms=stamp + 2)
+            exchange.submit_robot_market(
+                MarketRequest(order.order_id, "BUY", D("2")),
+                submitted_at_ms=stamp + 1501)
+        later = BookState("BTCUSDT", stamp + 2002, stamp + 2002, 2, 2,
+                          book.bids, ((D("100"), D("1")), (D("102"), D("1"))))
+        exchange.on_historical_book(later)
+        (fill,) = exchange.account.fills
+        self.assertEqual(fill.price, D("100"))
+        self.assertEqual(fill.fee, D("0.1"))
+        self.assertEqual(exchange.robot_markets, ())
+        self.assertEqual(
+            [e.kind for e in exchange.events], ["SUBMITTED", "FILLED"])
         with self.assertRaises(ValueError):
-            exchange.on_historical_book(BookState(
-                "BTCUSDT", stamp + 2, stamp + 2, 2, 2, book.bids, book.asks,
-            ))
-        self.assertEqual(exchange.account.fills, ())
+            exchange.submit_robot_market(order, submitted_at_ms=stamp + 2002)
+        self.assertEqual(len(exchange.account.fills), 1)
 
     def test_historical_native_market_preview_depth_and_no_mutation(self):
         exchange = VirtualExchange(
@@ -207,6 +222,106 @@ class VirtualExchangeTests(unittest.TestCase):
             allow_unfilled_limit=True))
         self.assertEqual(exchange.account.fills, ())
         self.assertEqual(exchange.events, ())
+
+    def test_historical_partial_limit_sweep_is_opt_in(self):
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp, stamp, 1, 1,
+            ((D("99"), D("38")), (D("98"), D("200"))),
+            ((D("100"), D("38")), (D("102"), D("200"))),
+        ))
+        for side, price in (("BUY", D("100")), ("SELL", D("99"))):
+            args = dict(side=side, quantity=D("179"), limit_price=price,
+                        allow_unfilled_limit=True)
+            self.assertIsNone(exchange._l2_sweep_plan(**args))
+            self.assertEqual(exchange._l2_sweep_plan(
+                **args, allow_partial_limit=True),
+                (price, ((price, D("38")),)))
+        self.assertIsNone(exchange._l2_sweep_plan(
+            side="BUY", quantity=D("179"), limit_price=D("99"),
+            allow_unfilled_limit=True, allow_partial_limit=True))
+        self.assertEqual(exchange.account.fills, ())
+        self.assertEqual(exchange.events, ())
+
+    def test_historical_wedge_partial_submission_and_cancel(self):
+        from research.simulator_v2.virtual_exchange import (
+            LimitRequest, ProtectedLimitRequest,
+        )
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            taker_fee_rate=D("0.001"), execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp, stamp, 1, 1,
+            ((D("99"), D("38")), (D("98"), D("200"))),
+            ((D("100"), D("38")), (D("102"), D("200"))),
+        ))
+        request = ProtectedLimitRequest(
+            LimitRequest(order_id="wedge_partial_001", side="SELL",
+                         quantity=D("179"), limit_price=D("99")),
+            D("105"), D("90"),
+        )
+        exchange.submit_protected_limit(request, submitted_at_ms=stamp + 1)
+        fill, event = exchange.match_historical_wedge_submission(
+            request.entry.order_id)
+        self.assertEqual(fill.quantity, D("38"))
+        self.assertEqual(fill.price, D("99"))
+        self.assertEqual(event.kind, "PARTIALLY_FILLED")
+        self.assertEqual(exchange._pending[0].quantity, D("141"))
+        self.assertEqual(exchange._active_protection.entry.quantity, D("38"))
+        self.assertEqual(exchange._l2_book.bids, ((D("98"), D("200")),))
+        exchange.cancel_historical_wedge_remainder(
+            request.entry.order_id, cancelled_at_ms=stamp + 1)
+        self.assertIsNone(exchange.pending)
+        self.assertIsNone(exchange._pending_protection)
+        self.assertEqual(exchange._active_protection.entry.quantity, D("38"))
+        self.assertEqual(exchange.account.fills, (fill,))
+        self.assertEqual([e.kind for e in exchange.events],
+                         ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"])
+
+    def test_historical_wedge_unfilled_expiry_across_minute(self):
+        from research.simulator_v2.virtual_exchange import (
+            LimitRequest, ProtectedLimitRequest,
+        )
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = 2 * MINUTE_MS - 10
+        bids, asks = ((D("99"), D("38")),), ((D("100"), D("38")),)
+        exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp, stamp, 1, 1, bids, asks))
+        request = ProtectedLimitRequest(
+            LimitRequest(order_id="wedge_unfilled", side="BUY",
+                         quantity=D("1"), limit_price=D("98")),
+            D("95"), D("105"),
+        )
+        exchange.submit_protected_limit(request, submitted_at_ms=stamp + 1)
+        self.assertIsNone(exchange.match_historical_wedge_submission(
+            request.entry.order_id))
+        expiry = stamp + 5000
+        exchange.set_historical_entry_expiry(request.entry.order_id, expires_at_ms=expiry)
+        exchange.on_closed_minute(bar(1))
+        self.assertIsNotNone(exchange.pending)
+        for seq, at in ((2, expiry), (3, expiry + 1)):
+            self.assertIsNone(exchange.on_historical_book(BookState(
+                "BTCUSDT", at, at, seq, seq, bids, asks)))
+            if at == expiry:
+                self.assertIsNotNone(exchange.pending)
+        self.assertIsNone(exchange.pending)
+        self.assertIsNone(exchange._pending_protection)
+        self.assertIsNone(exchange._active_protection)
+        self.assertFalse(exchange.account.fills)
+        self.assertEqual([e.kind for e in exchange.events],
+                         ["SUBMITTED", "CANCELLED"])
 
     def test_historical_residual_depth_rejects_reuse(self):
         levels = ((D("100"), D("1")), (D("102"), D("3")))
@@ -366,6 +481,142 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertIsNone(exchange._active_protection)
         self.assertIsNone(exchange._l2_pending_stop)
         self.assertEqual(exchange.events[-1].kind, "STOP_FILLED")
+
+    def test_historical_market_stop_survives_settlement_delay(self):
+        from robot_entry_flow_evidence import TakerPrint
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("3")),), ((D("100"), D("3")),))
+        exchange.on_historical_book(book)
+        order = MarketRequest("market-stop", "BUY", D("1"))
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                          book.bids, book.asks)
+        entry = exchange.execute_protected_historical_robot_market(
+            later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
+        self.assertIsNone(exchange.on_historical_trade(TakerPrint(
+            "BTCUSDT", "stop-print", stamp + 3, "Sell", D("97"), D("2"))))
+        self.assertEqual(exchange.account.fills, (entry,))
+        self.assertIsNone(exchange.last_historical_stop_settlement)
+        settlement_book = BookState(
+            "BTCUSDT", stamp + 1004, stamp + 1004, 3, 3,
+            ((D("96"), D("3")),), ((D("97"), D("3")),))
+        exit_fill = exchange.on_historical_book(settlement_book)
+        evidence = exchange.last_historical_stop_settlement
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence.receipt, exit_fill)
+        self.assertEqual(evidence.entry_order_id, order.order_id)
+        self.assertEqual(evidence.trigger_at_ms, stamp + 3)
+        self.assertEqual(evidence.worst_print, D("97"))
+        self.assertEqual(evidence.stop_price, D("98"))
+        self.assertEqual(evidence.book, settlement_book)
+        self.assertIsNotNone(exit_fill)
+        self.assertEqual(exit_fill.price, D("96"))
+        self.assertEqual(exchange.account.fills, (entry, exit_fill))
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 1004, mark_price=D("96")).position_quantity, D("0"))
+        self.assertIsNone(exchange._active_protection)
+        self.assertIsNone(exchange._l2_pending_stop)
+        self.assertEqual(exchange.events[-1].kind, "STOP_FILLED")
+
+    def test_historical_market_stop_waits_for_sufficient_depth(self):
+        from robot_entry_flow_evidence import TakerPrint
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+        book = BookState("BTCUSDT", stamp, stamp, 1, 1,
+                         ((D("99"), D("3")),), ((D("100"), D("3")),))
+        exchange.on_historical_book(book)
+        order = MarketRequest("market-stop", "BUY", D("1"))
+        exchange.submit_robot_market(order, submitted_at_ms=stamp + 1)
+        later = BookState("BTCUSDT", stamp + 2, stamp + 2, 2, 2,
+                          book.bids, book.asks)
+        entry = exchange.execute_protected_historical_robot_market(
+            later, order_id=order.order_id, stop_price=D("98"), take_price=D("105"))
+        self.assertIsNone(exchange.on_historical_trade(TakerPrint(
+            "BTCUSDT", "stop-print", stamp + 3, "Sell", D("97"), D("2"))))
+        self.assertEqual(exchange.account.fills, (entry,))
+        self.assertIsNone(exchange.last_historical_stop_settlement)
+        shallow_book = BookState(
+            "BTCUSDT", stamp + 500, stamp + 500, 3, 3,
+            ((D("96"), D("0.5")),), ((D("97"), D("3")),))
+        self.assertIsNone(exchange.on_historical_book(shallow_book))
+        self.assertEqual(exchange.account.fills, (entry,))
+        self.assertIsNone(exchange.last_historical_stop_settlement)
+        self.assertTrue(exchange.l2_stop_pending)
+        settlement_book = BookState(
+            "BTCUSDT", stamp + 1004, stamp + 1004, 4, 4,
+            ((D("96"), D("3")),), ((D("97"), D("3")),))
+        exit_fill = exchange.on_historical_book(settlement_book)
+        evidence = exchange.last_historical_stop_settlement
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence.receipt, exit_fill)
+        self.assertEqual(evidence.entry_order_id, order.order_id)
+        self.assertEqual(evidence.trigger_at_ms, stamp + 3)
+        self.assertEqual(evidence.worst_print, D("97"))
+        self.assertEqual(evidence.stop_price, D("98"))
+        self.assertEqual(evidence.book, settlement_book)
+        self.assertIsNotNone(exit_fill)
+        self.assertEqual(exit_fill.price, D("96"))
+        self.assertEqual(exchange.account.fills, (entry, exit_fill))
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 1004, mark_price=D("96")).position_quantity, D("0"))
+        self.assertIsNone(exchange._active_protection)
+        self.assertIsNone(exchange._l2_pending_stop)
+        self.assertEqual(exchange.events[-1].kind, "STOP_FILLED")
+
+    def test_native_l2_stop_waits_and_clears_linked_orders(self):
+        from robot_entry_flow_evidence import TakerPrint
+        from research.simulator_v2.virtual_exchange import LimitRequest, RobotLimitRequest
+
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account, execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = MINUTE_MS + 10
+
+        def book(offset, sequence, bid, ask, depth="3"):
+            return BookState("BTCUSDT", stamp + offset, stamp + offset,
+                             sequence, sequence,
+                             ((D(bid), D(depth)),), ((D(ask), D("3")),))
+
+        exchange.on_historical_book(book(0, 1, "99", "100"))
+        exchange.submit_robot_market(
+            MarketRequest("native-entry", "BUY", D("1")), submitted_at_ms=stamp)
+        entry = exchange.on_historical_book(book(1, 2, "99", "100"))
+        self.assertIsNotNone(entry)
+        linked = (
+            RobotLimitRequest(LimitRequest("resting-entry", "BUY", D("1"), D("95")), False),
+            RobotLimitRequest(LimitRequest("resting-take", "SELL", D("1"), D("105")), True),
+        )
+        exchange.synchronize_robot_limits(linked, synchronized_at_ms=stamp + 1)
+        exchange.synchronize_robot_stop(
+            RobotStopRequest("native-stop", "LONG", D("98")),
+            synchronized_at_ms=stamp + 1)
+        self.assertIsNone(exchange.on_historical_trade(TakerPrint(
+            "BTCUSDT", "native-trigger", stamp + 2, "Sell", D("97"), D("2"))))
+        self.assertIsNone(exchange.on_historical_book(book(500, 3, "96", "97", "0.5")))
+        self.assertTrue(exchange.l2_stop_pending)
+        self.assertEqual(exchange.account.fills, (entry,))
+        self.assertEqual(exchange.robot_limits, linked)
+        exit_fill = exchange.on_historical_book(book(1004, 4, "94", "95"))
+        self.assertIsNotNone(exit_fill)
+        self.assertEqual(exit_fill.quantity, D("1"))
+        self.assertEqual(exchange.last_historical_stop_settlement.trigger_at_ms, stamp + 2)
+        self.assertFalse(exchange.l2_stop_pending)
+        self.assertEqual(exchange.robot_limits, ())
+        self.assertIsNone(exchange.robot_stop)
+        exchange.on_historical_book(book(1005, 5, "105", "106"))
+        exchange.on_historical_book(book(1006, 6, "94", "95"))
+        self.assertEqual(exchange.account.fills, (entry, exit_fill))
+        self.assertEqual(exchange.account.snapshot(
+            as_of_ms=stamp + 1006, mark_price=D("94")).position_quantity, D("0"))
 
     def test_native_robot_markets_fill_one_per_minute_and_stop_has_priority(self):
         exchange = self.setup_exchange(initial=D("10000"), fee=D("0.001"))

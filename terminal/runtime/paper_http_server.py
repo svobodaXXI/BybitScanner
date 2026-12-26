@@ -3285,6 +3285,39 @@ class PaperHttpHandler(BaseHTTPRequestHandler):
             self._json_response(200, {"ok": True, **diagnostics})
             return
 
+        if parsed.path == "/api/robot/native-entry-agent-snapshot":
+            observer = getattr(self.server, "native_entry_monitoring_observer", None)
+            if observer is None:
+                self._json_response(503, {"ok": False, "error": "native_entry_monitoring_disabled"})
+                return
+            from terminal.runtime.native_entry_refusal_monitor import native_entry_agent_snapshot
+            try:
+                history = getattr(observer, "_native_stage_history", ())
+                snapshot = native_entry_agent_snapshot(history, now_ms=int(time.time() * 1000))
+            except Exception:
+                self._json_response(503, {"ok": False, "error": "native_entry_snapshot_unavailable"})
+                return
+            self._json_response(200, {"ok": True, **snapshot})
+            return
+
+        if parsed.path == "/api/robot/native-entry-monitoring":
+            observer = getattr(self.server, "native_entry_monitoring_observer", None)
+            if observer is None:
+                self._json_response(503, {"ok": False, "error": "native_entry_monitoring_disabled"})
+                return
+            from terminal.runtime.native_entry_refusal_monitor import persistent_native_entry_reasons
+            history = getattr(observer, "_native_stage_history", ())
+            persistent = persistent_native_entry_reasons(history)
+            self._json_response(200, {
+                "ok": True,
+                "persistent_reasons": persistent,
+                "intervals": [
+                    {"start_ms": start, "end_ms": end, "counts": dict(counts)}
+                    for start, end, counts in history
+                ],
+            })
+            return
+
         if parsed.path == "/api/robot/wedge-breakeven-evidence":
             # Fixed redacted proof on the existing local backend; run the
             # bounded query-only read outside the serialized trading owner.
@@ -6059,6 +6092,9 @@ def main() -> None:
         server.runtime = runtime
         server.market_data = market_data
         server.robot_protection_coverage = robot_protection_coverage
+        server.native_entry_monitoring_observer = (
+            pattern_flow_observer if robot_pattern_flow_enabled else None
+        )
         server.runtime_intent_lock = threading.Lock()
         server.diary_source_db_path = database_path.resolve()
         server.diary_setup_store_path = decision_store_path(database_path)

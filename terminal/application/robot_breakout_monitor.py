@@ -370,9 +370,11 @@ class RobotBreakoutMonitor:
         self._get_pattern_flow_evidence = observer
 
     def bind_wedge_native_first_entry(self) -> None:
-        """Cut over unowned first attempts with the existing PAPER source binding."""
-        if self._started or self._account_id.value != "paper" or self._wedge_native_first_entry:
-            raise RuntimeError("Wedge first entry must bind before PAPER Robot start")
+        """Route unowned Wedge attempts through the bound native source owner."""
+        if (self._started or self._wedge_native_first_entry
+                or (self._account_id.value != "paper"
+                    and not self._account_id.value.startswith("simulation:"))):
+            raise RuntimeError("Wedge first entry requires PAPER or SIMULATION before Robot start")
         self._wedge_native_first_entry = True
 
     def bind_l_shape_native_first_entry(self) -> None:
@@ -457,6 +459,8 @@ class RobotBreakoutMonitor:
 
     def _wedge_first_targeting(self, record):
         if (self._account_id.value != "paper"
+                and not (self._wedge_native_first_entry
+                         and self._account_id.value.startswith("simulation:"))
                 or record.signal_snapshot.get("pattern") not in ("Falling Wedge", "Rising Wedge")):
             return False
         # Once the RO was deferred, absence of the observer after restart
@@ -779,6 +783,7 @@ class RobotBreakoutMonitor:
                             advanced.append(record.candidate_id)
                         continue
                     if (self._wedge_native_first_entry
+                            and self._account_id.value == "paper"
                             and record.signal_snapshot.get("pattern") in ("Falling Wedge", "Rising Wedge")
                             and (record.robot_state or {}).get("phase") == "WAITING_BREAKOUT"
                             and (record.robot_state or {}).get("execution") in (None, {})
@@ -2278,7 +2283,7 @@ class RobotBreakoutMonitor:
                 self._account_id, record.symbol, intent["client_action_id"])
         except (AttributeError, KeyError, TypeError, ValueError):
             order = None
-        if order is None or not identity_valid(record, order):
+        if order is None or not identity_valid(record, order, **({"account": self._account_id} if wedge else {})):
             self._escalate_reconciliation(f"ROBOT_{family}_ENTRY_OWNERSHIP_UNPROVEN")
             return False
         if fill_only and order.filled_quantity == 0:
@@ -2301,7 +2306,7 @@ class RobotBreakoutMonitor:
                 self._account_id, record.symbol, intent["client_action_id"])
             if (getattr(result, "status", None) != CommandResultStatus.COMPLETED
                     or order is None or order.status not in INACTIVE_LIMIT_STATUSES
-                    or not identity_valid(record, order)):
+                    or not identity_valid(record, order, **({"account": self._account_id} if wedge else {}))):
                 self._escalate_reconciliation(f"ROBOT_{family}_ENTRY_CANCEL_UNPROVEN")
                 return False
         fresh = store.get_robot_candidate(record.candidate_id)

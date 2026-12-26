@@ -91,7 +91,10 @@ from terminal.application.paper_close_all_report import (
     verified_robot_close,
 )
 from terminal.application.ikigai_box_plan_persistence import persist_ikigai_box_plan
-from terminal.application.box_protection_finalizer import finalize_box_protection_obligation
+from terminal.application.box_protection_finalizer import (
+    cancel_box_aggregate_close_limits,
+    finalize_box_protection_obligation,
+)
 from terminal.application.ikigai_box_catchup import (
     build_box_manual_close_market_plan,
     durable_box_market_intent,
@@ -4593,28 +4596,10 @@ class PaperRuntime:
                         )
                         return obligation
 
-                # STOP/EMERGENCY_CLOSE wins the lifecycle. No resting Box entry
-                # or paired TAKE may survive and later reverse the flat position.
-                for owner in self.store.load_box_order_ownership(source_id.strip()):
-                    if owner.order_id == obligation.order_id:
-                        continue
-                    limit = self.store.get_paper_limit(
-                        owner.order_id.value, self._paper_account_id,
-                    )
-                    if limit is None or limit.status in INACTIVE_LIMIT_STATUSES:
-                        continue
-                    digest = hashlib.sha256(
-                        f"{source_id}\0aggregate-close-cancel\0{owner.order_id.value}".encode("utf-8")
-                    ).hexdigest()[:32]
-                    self.store.cancel_paper_limit(
-                        client_action_id=f"box-close-cancel-{digest}",
-                        request_fingerprint=hashlib.sha256(
-                            f"{trade.symbol.value}\0{owner.order_id.value}".encode("utf-8")
-                        ).hexdigest(),
-                        order_id=owner.order_id,
-                        trading_account_id=self._paper_account_id,
-                        updated_at_ms=now_ms,
-                    )
+                cancel_box_aggregate_close_limits(
+                    self.store, source_id.strip(), obligation.order_id,
+                    self._paper_account_id, trade.symbol, now_ms=now_ms,
+                )
             # A Wedge with a proven reduce-only partial has a smaller LOT and
             # a later position revision; original entry-version equality is no
             # longer valid. Prove the original entry + exact partial instead.
@@ -4719,131 +4704,11 @@ class PaperRuntime:
         self, obligation: PaperProtectionObligationRecord, trade: RobotTradeRecord,
         execution: Execution, *, now_ms: int,
     ) -> PaperProtectionObligationRecord:
-        """Call close_robot_trade() from proven execution/position evidence
-        and resolve the obligation, only once FLAT is itself proven.
-
-        Deterministic from durable evidence alone (the obligation's own
-        recorded execution plus the trade's own recorded entry), so a restart
-        between execution and finalization reproduces the exact same close
-        evidence and close_robot_trade()'s own idempotent replay guard
-        (matching evidence -> no-op) makes this safe to repeat.
-        """
-        position_key = PositionKey(trade.trading_account_id, Category.LINEAR, trade.symbol, 0)
-        position = self.store.get_position_projection(position_key)
-        if position is None or position.side is not PositionSide.FLAT:
-            # Our own exec is recorded but FLAT is not yet proven: leave
-            # DISPATCHING for reconciliation rather than finalize from an
-            # unproven position state.
-            return obligation
-        if trade.pattern == "IKIGAI_BOX":
-            return finalize_box_protection_obligation(
-                self.store, obligation, trade, now_ms=now_ms,
-            )
-
-        if trade.entry_quantity is None:
-            # Reached only if an exec was somehow recorded for a trade
-            # lacking the ownership attestation (e.g. resuming a lifecycle
-            # dispatched before this gate existed): missing attestation
-            # fails closed here too, not only at the pre-execute gate.
-            LOGGER.error(
-                "Robot protection finalize cannot prove entry attestation; "
-                "leaving for reconciliation; obligation=%s trade_id=%s",
-                obligation.obligation_id, trade.trade_id,
-            )
-            return obligation
-        exit_price = execution.price.value
-        exit_quantity = execution.quantity.value
-        entry_fees = self._robot_entry_fees(trade)
-        if entry_fees is None:
-            # Unproven entry correlation keeps the previous exit-only total
-            # rather than guessing; the close itself must still finalize.
-            LOGGER.error(
-                "Robot protection finalize cannot prove entry fees; recording exit fee only; "
-                "obligation=%s trade_id=%s",
-                obligation.obligation_id, trade.trade_id,
-            )
-            entry_fees = Decimal("0")
-        fees_costs_usdt = entry_fees + execution.fee
-        expected_side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
-        sign = Decimal(1) if expected_side is PositionSide.LONG else Decimal(-1)
-        realized_pnl_usdt = sign * exit_quantity * (exit_price - trade.average_entry)
-        candidate = self.store.get_robot_candidate(trade.candidate_id)
-        execution_state = (
-            candidate.robot_state.get("execution") or {}
-            if candidate is not None and isinstance(candidate.robot_state, Mapping)
-            else {}
+        return finalize_account_protection_obligation(
+            self.store, obligation, trade, execution, now_ms=now_ms,
+            entry_fees_reader=self._robot_entry_fees,
+            partial_reader=self._attested_wedge_partial_for_protection,
         )
-        if (isinstance(execution_state, Mapping)
-                and "wedge_be_partial_intent" in execution_state):
-            try:
-                facts = self._attested_wedge_partial_for_protection(
-                    trade, remaining_quantity=exit_quantity, position=position,
-                    terminal_fill=execution,
-                )
-                residual_intent = execution_state.get("robot_close_all_manual_intent")
-                residual_close = isinstance(residual_intent, Mapping) and "partial_command_id" in residual_intent
-                if (execution.order_id != obligation.order_id
-                        or execution.dedup_key.exec_id != obligation.exec_id
-                        or execution.symbol != trade.symbol
-                        or execution.dedup_key.trading_account_id != trade.trading_account_id
-                        or execution.side is not (
-                            OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
-                        )
-                        or execution.exchange_timestamp_ms < facts.latest_partial_fill_ms
-                        or (not residual_close and execution.exchange_timestamp_ms == facts.latest_partial_fill_ms)
-                        or trade.entry_quantity != facts.closed_quantity + exit_quantity):
-                    raise RuntimeError("Wedge final STOP execution contradicts partial lineage")
-                realized_pnl_usdt += facts.realized_gross_pnl
-                fees_costs_usdt = (
-                    facts.total_entry_fees + facts.realized_exit_fees + execution.fee
-                )
-            except (RuntimeError, ValueError, TypeError, robot_protection.RobotProtectionError):
-                LOGGER.exception(
-                    "Wedge aggregate partial+STOP PnL proof unavailable; "
-                    "preserving unresolved obligation=%s trade_id=%s",
-                    obligation.obligation_id, trade.trade_id,
-                )
-                return obligation
-        # Owner-frozen convention (CR-PAPER-PROTECTION-LIFECYCLE-001 section 12):
-        # actual_entry_notional_usdt is the attested Robot-owned entry
-        # quantity (trade.entry_quantity, proven -- not merely assumed --
-        # equal to the aggregate at dispatch time by the ownership gate
-        # above) times the actual average entry price; never the closing
-        # execution/aggregate quantity, and never actual_wv, which is a WV
-        # fraction, not a USDT notional.
-        actual_entry_notional_usdt = trade.entry_quantity * trade.average_entry
-        if actual_entry_notional_usdt <= 0:
-            LOGGER.error(
-                "Robot protection close cannot prove a positive entry notional; "
-                "leaving for reconciliation; obligation=%s trade_id=%s",
-                obligation.obligation_id, trade.trade_id,
-            )
-            return obligation
-        realized_pnl_pct = (
-            (realized_pnl_usdt - fees_costs_usdt) / actual_entry_notional_usdt * 100
-        )
-        # The crossing receipt precedes execution on the owner thread.
-        # A settled ledger cannot be updated before its own immutable fill.
-        finalized_at_ms = max(now_ms, execution.exchange_timestamp_ms)
-        self.store.close_robot_trade(
-            trade.trade_id,
-            exit_time_ms=execution.exchange_timestamp_ms,
-            exit_price=exit_price,
-            exit_reason=obligation.winning_leg,
-            realized_pnl_usdt=realized_pnl_usdt,
-            realized_pnl_pct=realized_pnl_pct,
-            fees_costs_usdt=fees_costs_usdt,
-            updated_at_ms=finalized_at_ms,
-        )
-        if obligation.status == "DISPATCHING":
-            obligation = self.store.transition_paper_protection_obligation(
-                obligation.obligation_id,
-                expected_status="DISPATCHING",
-                next_status="RESOLVED",
-                expected_version=obligation.version,
-                updated_at_ms=finalized_at_ms,
-            )
-        return obligation
 
     def paper_state(self, symbol: str) -> dict[str, object]:
         normalized_symbol = symbol.strip().upper()
@@ -8057,58 +7922,16 @@ class PaperRuntime:
     def _create_limit(
         self, request: LimitCommandRequest, context_provider: PaperCommandContextProvider,
         *, robot_entry: bool = False, admission_transaction: bool = False,
+        created_at_ms: int | None = None,
     ) -> PaperLimitMutationResult:
-        symbol = request.symbol.strip().upper()
-        if request.time_in_force is not TimeInForce.GTC:
-            raise ValueError("PAPER Limit supports GTC only")
-        context = context_provider.context_for(symbol)
-        volume = (
-            NotionalIntent(request.volume.amount)
-            if request.volume.unit.value == "usdt"
-            else WorkingVolumeIntent(request.volume.amount, context.one_wv_usdt)
-        )
-        decision = self._guard.evaluate(
-            PreTradeIntent(
-                symbol, request.side, OrderKind.LIMIT, volume,
-                request.sizing_reference_price, request.limit_price,
-            ),
-            context.pretrade,
-        )
-        if not decision.admitted:
-            code = decision.reason_code.value if decision.reason_code else "blocked"
-            return PaperLimitMutationResult(
-                request.client_action_id.value, CommandResultStatus.BLOCKED, code, None,
-            )
-        admitted = decision.request
-        assert admitted is not None and admitted.normalized_limit_price is not None
-        if not robot_entry and self.store.robot_symbol_quarantine_candidate_ids(
-            self._paper_account_id, Symbol(symbol),
-        ):
-            return PaperLimitMutationResult(
-                request.client_action_id.value, CommandResultStatus.BLOCKED,
-                "robot_symbol_quarantined", None,
-            )
-        fingerprint = _fingerprint(
-            symbol, request.side.value, str(request.volume.amount), request.volume.unit.value,
-            str(admitted.normalized_limit_price), request.time_in_force.value,
-        )
-        order_id = OrderId(f"paper-limit-{admitted.identity.order_link_id}")
-        order, created = self.store.create_paper_limit(
-            client_action_id=request.client_action_id.value,
-            request_fingerprint=fingerprint,
-            order_id=order_id,
-            order_link_id=admitted.identity.order_link_id,
-            trading_account_id=self._account_id,
-            symbol=Symbol(symbol), side=request.side,
-            price=admitted.normalized_limit_price,
-            quantity=admitted.final_quantity,
-            created_at_ms=int(time.time() * 1000),
+        return create_account_limit(
+            store=self.store, guard=self._guard,
+            account_id=self._account_id,
+            paper_account_id=self._paper_account_id,
+            request=request, context_provider=context_provider,
             robot_entry=robot_entry,
-            **({"admission_transaction": True} if admission_transaction else {}),
-        )
-        return PaperLimitMutationResult(
-            request.client_action_id.value, CommandResultStatus.COMPLETED,
-            "created" if created else "duplicate_action", order.order_id.value,
+            admission_transaction=admission_transaction,
+            created_at_ms=created_at_ms,
         )
 
     def cancel_limit(self, request: PaperLimitCancelRequest) -> PaperLimitMutationResult:
@@ -8300,3 +8123,195 @@ class PaperRuntime:
 
 def _fingerprint(*values: str) -> str:
     return hashlib.sha256("\x1f".join(values).encode("utf-8")).hexdigest()
+
+
+def create_account_limit(
+    *, store, guard, account_id, paper_account_id, request: LimitCommandRequest, context_provider: PaperCommandContextProvider,
+    robot_entry: bool = False, admission_transaction: bool = False,
+    created_at_ms: int | None = None,
+) -> PaperLimitMutationResult:
+    symbol = request.symbol.strip().upper()
+    if request.time_in_force is not TimeInForce.GTC:
+        raise ValueError("PAPER Limit supports GTC only")
+    context = context_provider.context_for(symbol)
+    volume = (
+        NotionalIntent(request.volume.amount)
+        if request.volume.unit.value == "usdt"
+        else WorkingVolumeIntent(request.volume.amount, context.one_wv_usdt)
+    )
+    decision = guard.evaluate(
+        PreTradeIntent(
+            symbol, request.side, OrderKind.LIMIT, volume,
+            request.sizing_reference_price, request.limit_price,
+        ),
+        context.pretrade,
+    )
+    if not decision.admitted:
+        code = decision.reason_code.value if decision.reason_code else "blocked"
+        return PaperLimitMutationResult(
+            request.client_action_id.value, CommandResultStatus.BLOCKED, code, None,
+        )
+    admitted = decision.request
+    assert admitted is not None and admitted.normalized_limit_price is not None
+    if not robot_entry and store.robot_symbol_quarantine_candidate_ids(
+        paper_account_id, Symbol(symbol),
+    ):
+        return PaperLimitMutationResult(
+            request.client_action_id.value, CommandResultStatus.BLOCKED,
+            "robot_symbol_quarantined", None,
+        )
+    fingerprint = _fingerprint(
+        symbol, request.side.value, str(request.volume.amount), request.volume.unit.value,
+        str(admitted.normalized_limit_price), request.time_in_force.value,
+    )
+    order_id = OrderId(f"paper-limit-{admitted.identity.order_link_id}")
+    order, created = store.create_paper_limit(
+        client_action_id=request.client_action_id.value,
+        request_fingerprint=fingerprint,
+        order_id=order_id,
+        order_link_id=admitted.identity.order_link_id,
+        trading_account_id=account_id,
+        symbol=Symbol(symbol), side=request.side,
+        price=admitted.normalized_limit_price,
+        quantity=admitted.final_quantity,
+        created_at_ms=(int(time.time() * 1000) if created_at_ms is None else created_at_ms),
+        robot_entry=robot_entry,
+        **({"admission_transaction": True} if admission_transaction else {}),
+    )
+    return PaperLimitMutationResult(
+        request.client_action_id.value, CommandResultStatus.COMPLETED,
+        "created" if created else "duplicate_action", order.order_id.value,
+    )
+
+
+
+def finalize_account_protection_obligation(
+    store, obligation: PaperProtectionObligationRecord, trade: RobotTradeRecord,
+    execution: Execution, *, now_ms: int, entry_fees_reader, partial_reader,
+) -> PaperProtectionObligationRecord:
+    """Call close_robot_trade() from proven execution/position evidence
+    and resolve the obligation, only once FLAT is itself proven.
+
+    Deterministic from durable evidence alone (the obligation's own
+    recorded execution plus the trade's own recorded entry), so a restart
+    between execution and finalization reproduces the exact same close
+    evidence and close_robot_trade()'s own idempotent replay guard
+    (matching evidence -> no-op) makes this safe to repeat.
+    """
+    position_key = PositionKey(trade.trading_account_id, Category.LINEAR, trade.symbol, 0)
+    position = store.get_position_projection(position_key)
+    if position is None or position.side is not PositionSide.FLAT:
+        # Our own exec is recorded but FLAT is not yet proven: leave
+        # DISPATCHING for reconciliation rather than finalize from an
+        # unproven position state.
+        return obligation
+    if trade.pattern == "IKIGAI_BOX":
+        return finalize_box_protection_obligation(
+            store, obligation, trade, now_ms=now_ms,
+        )
+
+    if trade.entry_quantity is None:
+        # Reached only if an exec was somehow recorded for a trade
+        # lacking the ownership attestation (e.g. resuming a lifecycle
+        # dispatched before this gate existed): missing attestation
+        # fails closed here too, not only at the pre-execute gate.
+        LOGGER.error(
+            "Robot protection finalize cannot prove entry attestation; "
+            "leaving for reconciliation; obligation=%s trade_id=%s",
+            obligation.obligation_id, trade.trade_id,
+        )
+        return obligation
+    exit_price = execution.price.value
+    exit_quantity = execution.quantity.value
+    entry_fees = entry_fees_reader(trade)
+    if entry_fees is None:
+        # Unproven entry correlation keeps the previous exit-only total
+        # rather than guessing; the close itself must still finalize.
+        LOGGER.error(
+            "Robot protection finalize cannot prove entry fees; recording exit fee only; "
+            "obligation=%s trade_id=%s",
+            obligation.obligation_id, trade.trade_id,
+        )
+        entry_fees = Decimal("0")
+    fees_costs_usdt = entry_fees + execution.fee
+    expected_side = PositionSide.LONG if trade.direction == "LONG" else PositionSide.SHORT
+    sign = Decimal(1) if expected_side is PositionSide.LONG else Decimal(-1)
+    realized_pnl_usdt = sign * exit_quantity * (exit_price - trade.average_entry)
+    candidate = store.get_robot_candidate(trade.candidate_id)
+    execution_state = (
+        candidate.robot_state.get("execution") or {}
+        if candidate is not None and isinstance(candidate.robot_state, Mapping)
+        else {}
+    )
+    if (isinstance(execution_state, Mapping)
+            and "wedge_be_partial_intent" in execution_state):
+        try:
+            facts = partial_reader(
+                trade, remaining_quantity=exit_quantity, position=position,
+                terminal_fill=execution,
+            )
+            residual_intent = execution_state.get("robot_close_all_manual_intent")
+            residual_close = isinstance(residual_intent, Mapping) and "partial_command_id" in residual_intent
+            if (execution.order_id != obligation.order_id
+                    or execution.dedup_key.exec_id != obligation.exec_id
+                    or execution.symbol != trade.symbol
+                    or execution.dedup_key.trading_account_id != trade.trading_account_id
+                    or execution.side is not (
+                        OrderSide.SELL if trade.direction == "LONG" else OrderSide.BUY
+                    )
+                    or execution.exchange_timestamp_ms < facts.latest_partial_fill_ms
+                    or (not residual_close and execution.exchange_timestamp_ms == facts.latest_partial_fill_ms)
+                    or trade.entry_quantity != facts.closed_quantity + exit_quantity):
+                raise RuntimeError("Wedge final STOP execution contradicts partial lineage")
+            realized_pnl_usdt += facts.realized_gross_pnl
+            fees_costs_usdt = (
+                facts.total_entry_fees + facts.realized_exit_fees + execution.fee
+            )
+        except (RuntimeError, ValueError, TypeError, robot_protection.RobotProtectionError):
+            LOGGER.exception(
+                "Wedge aggregate partial+STOP PnL proof unavailable; "
+                "preserving unresolved obligation=%s trade_id=%s",
+                obligation.obligation_id, trade.trade_id,
+            )
+            return obligation
+    # Owner-frozen convention (CR-PAPER-PROTECTION-LIFECYCLE-001 section 12):
+    # actual_entry_notional_usdt is the attested Robot-owned entry
+    # quantity (trade.entry_quantity, proven -- not merely assumed --
+    # equal to the aggregate at dispatch time by the ownership gate
+    # above) times the actual average entry price; never the closing
+    # execution/aggregate quantity, and never actual_wv, which is a WV
+    # fraction, not a USDT notional.
+    actual_entry_notional_usdt = trade.entry_quantity * trade.average_entry
+    if actual_entry_notional_usdt <= 0:
+        LOGGER.error(
+            "Robot protection close cannot prove a positive entry notional; "
+            "leaving for reconciliation; obligation=%s trade_id=%s",
+            obligation.obligation_id, trade.trade_id,
+        )
+        return obligation
+    realized_pnl_pct = (
+        (realized_pnl_usdt - fees_costs_usdt) / actual_entry_notional_usdt * 100
+    )
+    # The crossing receipt precedes execution on the owner thread.
+    # A settled ledger cannot be updated before its own immutable fill.
+    finalized_at_ms = max(now_ms, execution.exchange_timestamp_ms)
+    store.close_robot_trade(
+        trade.trade_id,
+        exit_time_ms=execution.exchange_timestamp_ms,
+        exit_price=exit_price,
+        exit_reason=obligation.winning_leg,
+        realized_pnl_usdt=realized_pnl_usdt,
+        realized_pnl_pct=realized_pnl_pct,
+        fees_costs_usdt=fees_costs_usdt,
+        updated_at_ms=finalized_at_ms,
+    )
+    if obligation.status == "DISPATCHING":
+        obligation = store.transition_paper_protection_obligation(
+            obligation.obligation_id,
+            expected_status="DISPATCHING",
+            next_status="RESOLVED",
+            expected_version=obligation.version,
+            updated_at_ms=finalized_at_ms,
+        )
+    return obligation
+

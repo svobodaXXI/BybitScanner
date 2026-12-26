@@ -165,7 +165,7 @@ class WedgeOwnershipGateTests(unittest.TestCase):
             client_action_id=action_id, request_fingerprint=f"fp-{order_id}",
             order_id=OrderId(order_id), order_link_id=f"link-{order_id}",
             trading_account_id=ACCOUNT, symbol=Symbol("BTCUSDT"), side=OrderSide.BUY,
-            price=D("64000"), quantity=D("1"),
+            price=D("64000"), quantity=D("0.01"),
             created_at_ms=_now() if created_at_ms is None else created_at_ms,
             robot_entry=robot,
         )
@@ -232,7 +232,7 @@ class WedgeOwnershipGateTests(unittest.TestCase):
         # A future Robot writer with an id nobody has listed is still a Robot ENTRY.
         result = self.runtime._robot_create_limit(LimitCommandRequest(
             ClientActionId("robot-some-new-entry-kind-1"), "BTCUSDT", OrderSide.BUY,
-            VolumeRequest(VolumeUnit.USDT, D("64000")), D("64000"), D("64000"),
+            VolumeRequest(VolumeUnit.USDT, D("640")), D("64000"), D("64000"),
         ))
         self.assertIs(result.status, CommandResultStatus.COMPLETED)
         entries = self.runtime.store.load_active_robot_entry_orders(ACCOUNT)
@@ -308,7 +308,7 @@ class WedgeOwnershipGateTests(unittest.TestCase):
     def _robot_entry(self, action_id):
         result = self.runtime._robot_create_limit(LimitCommandRequest(
             ClientActionId(action_id), "BTCUSDT", OrderSide.BUY,
-            VolumeRequest(VolumeUnit.USDT, D("64000")), D("64000"), D("64000"),
+            VolumeRequest(VolumeUnit.USDT, D("640")), D("64000"), D("64000"),
         ))
         self.assertIs(result.status, CommandResultStatus.COMPLETED)
         return result.order_id

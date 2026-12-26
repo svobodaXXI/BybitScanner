@@ -12,7 +12,7 @@ from research.historical_market_replay import Candle
 from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
 from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
 from research.simulator_v2.box_backtest import (
-    HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
+    BoxBacktestResult, HistoricalBoxAdmission, _campaign_reports, _count_take_exits, run_verified_box_chunks,
 )
 from research.simulator_v2.virtual_account import VirtualAccount, VirtualFill
 from research.simulator_v2.box_visual_replay import BoxVisualReplay
@@ -65,6 +65,29 @@ def terms():
 
 
 class NativeBoxSimulationLifecycleTests(unittest.TestCase):
+    def test_execution_model_matches_report_scenario(self):
+        cases = (
+            ("NATIVE_BOX_HISTORICAL_L2_EXECUTION_SIMULATION",
+             "SIMULATION_HISTORICAL_L2_EXECUTION_NOT_REAL_BYBIT_FILLS"),
+            ("NATIVE_BOX_PASSIVE_OBSERVATION_SIMULATION",
+             "SIMULATION_PASSIVE_OBSERVATION_NO_EXECUTIONS"),
+            ("ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION",
+             "SIMULATION_OHLC_ONE_BOX_FILL_PER_CLOSED_M1_STOP_FIRST_NOT_REAL_BYBIT_FILLS"),
+        )
+        for scenario, expected in cases:
+            with self.subTest(scenario=scenario):
+                report = SimpleNamespace(
+                    scenario_type=scenario,
+                    to_payload=lambda: {"scenario_type": scenario},
+                )
+                result = BoxBacktestResult(
+                    report=report, requested_start_ms=0,
+                    requested_end_inclusive_ms=0, scanner_box_observations=0,
+                    admitted_box_candidates=0, entry_fills=0,
+                    stop_exits=0, take_exits=0,
+                )
+                self.assertEqual(result.to_payload()["execution_model"], expected)
+
     def test_take_report_counts_legacy_and_historical_receipts_once(self):
         roles = {"entry": "ENTRY", "exit": "EXIT"}
         events = tuple(SimpleNamespace(kind=kind, order_id=order_id) for kind, order_id in (

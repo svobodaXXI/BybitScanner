@@ -36,6 +36,12 @@ _ALLOWED = {
         "capacity": "count", "pending": "count",
         "symbol": "symbol", "role": "name",
     },
+    "RUNTIME_SOURCE_UNKNOWN": {
+        "reason": "name", "instance": "name", "diagnostic_route": "name",
+    },
+    "RUNTIME_SOURCE_RESOLVED": {
+        "instance": "name", "diagnostic_route": "name",
+    },
     "WS_DISCONNECT": {
         "contexts": "count", "generation": "count",
         "symbol": "symbol", "error_class": "name",
@@ -139,11 +145,38 @@ class IncidentTelemetry:
         return not self._thread.is_alive()
 
 
+def diagnostic_runtime_source(*, platform: str | None = None,
+                              deployment_identity: str | None = None) -> str:
+    """Diagnostic-only host classification; never grants trading authority.
+
+    Windows desktop is local. VPS requires explicit deployment identity on a
+    POSIX host; files or hostname alone never authorize a remote route.
+    """
+    try:
+        system = os.name if platform is None else platform
+        identity = (os.environ.get("BYBITSCANNER_DEPLOYMENT_IDENTITY")
+                    if deployment_identity is None else deployment_identity)
+        if system == "nt" and identity in (None, "", "local"):
+            return "LOCAL"
+        if system == "posix" and identity == "vps":
+            return "VPS"
+    except Exception:
+        pass
+    return "UNKNOWN"
+
+
 def start_incident_telemetry(*, directory: Path | str | None = None):
-    """Start once after the HTTP port-ownership barrier; no disk IO on owner."""
+    """Start once after HTTP ownership; unknown routing never gates trading."""
     global _active
     if _active is None:
         _active = IncidentTelemetry(directory=directory)
+        if diagnostic_runtime_source() == "UNKNOWN":
+            _active.publish(
+                "RUNTIME_SOURCE_UNKNOWN",
+                reason="UNRECOGNIZED_HOST",
+                diagnostic_route="DISABLED",
+                instance="PAPER_BACKEND",
+            )
     return _active
 
 

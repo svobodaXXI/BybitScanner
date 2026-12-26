@@ -91,10 +91,15 @@ class BoxBacktestResult:
                if self.replay_document is not None else {}),
             **({"historical_market": self.historical_market.provenance()}
                if self.historical_market is not None else {}),
-            "execution_model": (
-                "SIMULATION_OHLC_ONE_BOX_FILL_PER_CLOSED_M1_STOP_FIRST_"
-                "NOT_REAL_BYBIT_FILLS"
-            ),
+            "execution_model": {
+                "NATIVE_BOX_HISTORICAL_L2_EXECUTION_SIMULATION":
+                    "SIMULATION_HISTORICAL_L2_EXECUTION_NOT_REAL_BYBIT_FILLS",
+                "NATIVE_BOX_PASSIVE_OBSERVATION_SIMULATION":
+                    "SIMULATION_PASSIVE_OBSERVATION_NO_EXECUTIONS",
+                "ORIGINAL_IKIGAI_BOX_SCANNER_ROBOT_LOCAL_OHLC_SIMULATION":
+                    "SIMULATION_OHLC_ONE_BOX_FILL_PER_CLOSED_M1_STOP_FIRST_"
+                    "NOT_REAL_BYBIT_FILLS",
+            }[self.report.scenario_type],
         }
 
 

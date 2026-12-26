@@ -81,6 +81,38 @@ class HistoricalExecutionFlowTests(unittest.TestCase):
         self.assertEqual(replay.decisions, [{"decision_ms": 1001}])
         self.assertEqual(replay.processed, 2)
 
+    def test_opt_in_discards_decision_payload_but_counts_decisions(self):
+        calls = []
+        exchange = _Exchange(calls)
+        account = SimpleNamespace(symbol="BTCUSDT", fills=())
+        robot = SimpleNamespace(
+            current_candidate_id="candidate",
+            virtual_clock_ms=lambda: 1000,
+            session=SimpleNamespace(exchange=exchange, account=account),
+        )
+        robot.create_passive_flow_driver = (
+            lambda ingress, *, history=None: _Driver(ingress, calls))
+        robot.after_historical_events = lambda fills, events: None
+        observation = SimpleNamespace(symbol="BTCUSDT")
+        book = MarketEvent(10000, "L2", {
+            "topic": "orderbook.200.BTCUSDT", "type": "snapshot",
+            "ts": 1000, "cts": 999,
+            "data": {"s": "BTCUSDT", "u": 1, "seq": 1,
+                     "b": [["99", "2"]], "a": [["100", "2"]]},
+        })
+        replay = HistoricalExecutionFlowReplay(
+            (book,), end_ms=2000, retain_decisions=False,
+        )
+        replay(robot, observation)
+        self.assertEqual(replay.decisions, [])
+        self.assertEqual(replay.decision_count, 1)
+        self.assertEqual(replay.processed, 1)
+        self.assertIn(("CLOSE",), calls)
+
+    def test_rejects_non_boolean_decision_retention(self):
+        with self.assertRaisesRegex(TypeError, "retain_decisions"):
+            HistoricalExecutionFlowReplay((), end_ms=2000, retain_decisions=0)
+
     def test_cut_rejects_late_event_from_completed_millisecond(self):
         from research.simulator_v2.causal_ingress import CausalIngress
 

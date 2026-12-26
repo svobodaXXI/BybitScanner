@@ -219,14 +219,14 @@ class WedgeEntryFenceTests(unittest.TestCase):
         self.runtime = _runtime(Path(self.tmp.name) / "paper.sqlite3")
         self.addCleanup(self.runtime.close)
         _seed_pending_candidate_with_resting_limit(
-            self.runtime, candidate_id="candidate-btc", order_id="wedge-entry-1",
+            self.runtime, candidate_id="candidate-btc", order_id="wedge-entry-1", quantity=D("0.01"),
         )
         # A manual (non-Robot) PAPER LIMIT on the same symbol is not Robot entry exposure.
         self.runtime.store.create_paper_limit(
             client_action_id="seed-manual", request_fingerprint="seed-fp-manual",
             order_id=OrderId("manual-limit-1"), order_link_id="seed-link-manual",
             trading_account_id=ACCOUNT, symbol=Symbol("BTCUSDT"), side=OrderSide.BUY,
-            price=D("64000"), quantity=D("1"), created_at_ms=1000,
+            price=D("64000"), quantity=D("0.01"), created_at_ms=1000,
         )
 
     def _limits_status(self):
@@ -249,7 +249,7 @@ class WedgeEntryFenceTests(unittest.TestCase):
             Symbol("BTCUSDT"), _book("BTCUSDT", "63990", "63995"), "BTCUSDT:1",
         )
         self.assertEqual(applied, 1)
-        self.assertEqual(self._limits(), {"wedge-entry-1": D("0"), "manual-limit-1": D("1")})
+        self.assertEqual(self._limits(), {"wedge-entry-1": D("0"), "manual-limit-1": D("0.01")})
 
     def test_stopped_robot_never_fills_a_stale_entry_limit(self):
         for recovery in ("ROBOT_STOPPED", "RECONCILIATION_REQUIRED"):
@@ -271,7 +271,7 @@ class WedgeEntryFenceTests(unittest.TestCase):
         )
 
         self.assertEqual(applied, 1)  # only the manual limit
-        self.assertEqual(self._limits(), {"wedge-entry-1": D("0"), "manual-limit-1": D("1")})
+        self.assertEqual(self._limits(), {"wedge-entry-1": D("0"), "manual-limit-1": D("0.01")})
 
     def test_ready_admission_fills_the_entry_once_the_monitor_confirmed_it(self):
         store = self.runtime.store
@@ -296,7 +296,7 @@ class WedgeEntryFenceTests(unittest.TestCase):
             expected_revision=record.state_revision, updated_at_ms=int(time.time() * 1000),
         )
         self.assertEqual(match(), 1)
-        self.assertEqual(self._limits()["wedge-entry-1"], D("1"))
+        self.assertEqual(self._limits()["wedge-entry-1"], D("0.01"))
 
 
 if __name__ == "__main__":
