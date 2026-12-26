@@ -237,7 +237,7 @@ def _safe_palantir_box_summary(raw):
     if type(raw) is dict and raw == {"state": "UNKNOWN"}:
         return raw
     expected = {"state", "pattern", "scanned", "counts"}
-    if "admission" in raw if type(raw) is dict else False:
+    if type(raw) is dict and "admission" in raw:
         expected.add("admission")
     if (type(raw) is not dict or set(raw) != expected
             or raw["state"] != "OBSERVED" or raw["pattern"] != "IKIGAI_BOX"
