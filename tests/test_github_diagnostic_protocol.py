@@ -1083,3 +1083,47 @@ def test_palantir_signed_wait_reasons_and_rejects_raw_decisions(context):
             protocol.process_request(
                 wire, **dict(kw, reserve=lambda rid, digest: True),
                 palantir_box_summary=lambda: invalid)
+
+
+@pytest.mark.parametrize("state", ["MATCHED", "MISMATCH", "DISABLED", "UNCONFIGURED", "UNPROVEN"])
+def test_palantir_pin_status_signed_roundtrip_and_replay(context, state):
+    payload, _, kw, _, issuer, responder, _, _ = context
+    request = protocol.sign_request(
+        dict(payload, operation="palantir_pin_status"),
+        issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    reads = []
+    reply = protocol.process_request(
+        request, **dict(kw, fetch=lambda url: reads.append(url)),
+        palantir_pin_status=lambda: {"state": state})
+    assert protocol.verify_response(
+        reply, expected_request=request, issuer_public=issuer.public_key(),
+        responder_public=responder.public_key(), audience=AUDIENCE, now=NOW) == {"state": state}
+    assert not reads
+    with pytest.raises(ValueError):
+        protocol.process_request(request, **kw, palantir_pin_status=lambda: {"state": state})
+
+
+@pytest.mark.parametrize("invalid", [
+    {"state": "MATCHED", "release_sha": "private"},
+    {"state": "MATCHED", "config": {}},
+    {"state": "READY"},
+    {"state": None},
+    {"state": True},
+    {},
+])
+def test_palantir_pin_status_rejects_unsafe_fields(context, invalid):
+    payload, _, kw, _, issuer, _, _, _ = context
+    request = protocol.sign_request(
+        dict(payload, operation="palantir_pin_status"),
+        issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    with pytest.raises(ValueError):
+        protocol.process_request(request, **kw, palantir_pin_status=lambda: invalid)
+
+
+def test_palantir_pin_status_requires_reader(context):
+    payload, _, kw, _, issuer, _, _, _ = context
+    request = protocol.sign_request(
+        dict(payload, operation="palantir_pin_status"),
+        issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    with pytest.raises(ValueError, match="reader unavailable"):
+        protocol.process_request(request, **kw)
