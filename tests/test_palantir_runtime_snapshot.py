@@ -87,7 +87,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
             result = _palantir_box_snapshot(self.store, since_ms=2, until_ms=4)
         self.assertEqual(calls, [{"since_ms": 2, "until_ms": 4,
                                   "limit": 1000, "pattern": "IKIGAI_BOX"}])
-        self.assertEqual(result["admission"]["scope"], "IKIGAI_BOX_PAPER_AUTO")
+        self.assertEqual(result["admission"]["scope"], "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT")
         self.assertEqual(result["admission"]["wait_reasons"], {"SYMBOL_OWNED": 1})
 
     def test_real_sqlite_sampler_filters_mixed_patterns_and_accounts(self):
@@ -114,7 +114,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
             projected = paper_wait_reason_summary(summary)
             self.assertEqual(summary["sample_count"], 3)
             self.assertEqual(projected["wait_reasons"], {"SYMBOL_OWNED": 2})
-            self.assertEqual(projected["scope"], "IKIGAI_BOX_PAPER_AUTO")
+            self.assertEqual(projected["scope"], "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT")
             limited = SQLiteStore.summarize_recent_robot_auto_decisions(
                 store, TradingAccountId("paper"), since_ms=10, until_ms=15,
                 limit=2, pattern="IKIGAI_BOX")
