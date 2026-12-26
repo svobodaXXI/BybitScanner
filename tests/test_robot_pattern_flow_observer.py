@@ -829,6 +829,29 @@ class ObserverTests(unittest.TestCase):
         finally:
             observer.close()
 
+    def test_native_stage_history_retains_last_sixty_immutable_intervals(self):
+        observer = PatternFlowObserver(
+            SimpleNamespace(), _REST({}, {}, {}), "unused",
+            clock_ms=lambda: 240_000, get_candidates=lambda: (),
+        )
+        observer.bind_native_monitor_selection(lambda candidates: ())
+        try:
+            with patch("terminal.market_data.pattern_flow_observer.LOGGER.info"):
+                observer._log_native_stages(240_000)
+                for index in range(61):
+                    observer._native_stage("window_unproven", index + 1)
+                    observer._log_native_stages(240_000 + (index + 1) * 60_000)
+                    if index == 0:
+                        first = observer._native_stage_history
+                history = observer._native_stage_history
+                self.assertEqual(len(history), 60)
+                self.assertEqual(history[0], (300_000, 360_000, (("window_unproven", 2),)))
+                self.assertEqual(history[-1][2], (("window_unproven", 61),))
+                self.assertEqual(first, ((240_000, 300_000, (("window_unproven", 1),)),))
+                self.assertEqual(observer._native_stage_counts, {})
+        finally:
+            observer.close()
+
     def test_native_pool_recovers_unchanged_unproven_lease(self):
         from terminal.market_data.pattern_flow_observer import NATIVE_PROBE_TURN_MS
         first = _candidate()
