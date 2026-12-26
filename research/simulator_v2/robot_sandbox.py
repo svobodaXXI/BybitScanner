@@ -568,7 +568,16 @@ class ConnectedSimulationRobot:
             received_at_ms=candle.end_ms, available_depth=1,
         )
 
+    def _auto_market_preflight_required(self) -> bool:
+        state = self._store.get_robot_autopilot_state(self.account_id)
+        return state is not None and state.mode == "PAPER_AUTO"
+
     def market_preflight(self, request, identity):
+        if (self._auto_market_preflight_required()
+                and self._historical_admission_preflight is None):
+            raise SimulationExecutionNotConnected(
+                "historical PAPER_AUTO MARKET preflight unavailable"
+            )
         if self._historical_admission_preflight is not None:
             result = self._historical_admission_preflight(request, identity)
             if type(getattr(result, "admitted", None)) is not bool:
@@ -592,6 +601,11 @@ class ConnectedSimulationRobot:
         raise RuntimeError("native Box MARKET identity is unavailable")
 
     def submit_market(self, request, identity):
+        if (self._auto_market_preflight_required()
+                and self._historical_admission_preflight is None):
+            raise SimulationExecutionNotConnected(
+                "historical PAPER_AUTO MARKET preflight unavailable"
+            )
         order_id = self._market_order_id(identity.command_id.value)
         if order_id in self._completed_market_ids:
             return CommandResult(
