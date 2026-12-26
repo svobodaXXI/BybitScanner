@@ -1512,6 +1512,34 @@ def test_native_entry_monitoring_get_returns_immutable_interval_counts():
         thread.join(timeout=5)
 
 
+
+def test_native_entry_monitoring_get_reports_persistent_reason():
+    from types import SimpleNamespace
+
+    history = tuple(
+        (i * 60_000, (i + 1) * 60_000,
+         (("window_unproven", 3 + i), ("isolated", 1)))
+        for i in range(3)
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.native_entry_monitoring_observer = SimpleNamespace(_native_stage_history=history)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/api/robot/native-entry-monitoring"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            result = json.load(response)
+        assert result["persistent_reasons"] == [
+            {"reason": "window_unproven", "intervals": 3, "total_count": 12,
+             "start_ms": 0, "end_ms": 180_000}
+        ]
+        assert len(result["intervals"]) == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_robot_protection_health_get_returns_ingress_diagnostics():
     class CoverageHealth:
         def health(self):
