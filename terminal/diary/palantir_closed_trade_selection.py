@@ -26,11 +26,11 @@ def select_paper_closed_trades(
         raise ValueError("invalid result bound")
     if pattern is not None and (type(pattern) is not str or not 1 <= len(pattern) <= 128):
         raise ValueError("invalid pattern filter")
-    if outcome not in _OUTCOMES or type(outcome) is not str:
+    if type(outcome) is not str or outcome not in _OUTCOMES:
         raise ValueError("invalid outcome filter")
     if (type(report) is not dict
             or report.get("account_id") != "paper"
-            or report.get("owner") not in {"ROBOT", "MANUAL"}
+            or type(report.get("owner")) is not str\n            or report["owner"] not in {"ROBOT", "MANUAL"}
             or report.get("source") != "PAPER_EXECUTIONS_ATTRIBUTED"
             or report.get("pnl_basis") != "REALIZED_PRICE_MINUS_EXECUTION_FEES"
             or type(report.get("source_revision")) is not int
