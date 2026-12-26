@@ -1009,7 +1009,7 @@ def test_palantir_signed_aggregate_roundtrip_and_replay(context):
                                  issuer_key=issuer, audience=AUDIENCE, now=NOW)
     snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 4,
                 "counts": {"APPROVED": 2, "OPEN": 1},
-                "admission": {"scope": "IKIGAI_BOX_PAPER_AUTO",
+                "admission": {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
                               "sample_count": 0, "truncated": False,
                               "wait_reasons": {}}}
     reply = protocol.process_request(wire, **kw, palantir_box_summary=lambda: snapshot)
@@ -1045,7 +1045,7 @@ def test_palantir_signed_wait_reasons_and_rejects_raw_decisions(context):
                                  issuer_key=issuer, audience=AUDIENCE, now=NOW)
     snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 2,
                 "counts": {"APPROVED": 1},
-                "admission": {"scope": "IKIGAI_BOX_PAPER_AUTO",
+                "admission": {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
                               "sample_count": 3, "truncated": True,
                               "wait_reasons": {"SYMBOL_OWNED": 2}}}
     reply = protocol.process_request(
