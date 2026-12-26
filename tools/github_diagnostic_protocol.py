@@ -236,9 +236,7 @@ def _safe_palantir_box_summary(raw):
     """Public aggregate only: no candidate identifiers or raw fields."""
     if type(raw) is dict and raw == {"state": "UNKNOWN"}:
         return raw
-    expected = {"state", "pattern", "scanned", "counts"}
-    if type(raw) is dict and "admission" in raw:
-        expected.add("admission")
+    expected = {"state", "pattern", "scanned", "counts", "admission"}
     if (type(raw) is not dict or set(raw) != expected
             or raw["state"] != "OBSERVED" or raw["pattern"] != "IKIGAI_BOX"
             or type(raw["scanned"]) is not int or not 0 <= raw["scanned"] <= 2000
