@@ -27,7 +27,11 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
             _connection=self.db,
             read_snapshot=lambda: contextlib.nullcontext(),
             get_robot_runtime_state=lambda account: object(),
-            get_robot_autopilot_state=lambda account: object())
+            get_robot_autopilot_state=lambda account: object(),
+            summarize_recent_robot_auto_decisions=lambda account, **kwargs: {
+                "sample_count": 2, "truncated": False, "counts": [
+                    {"mode": "PAPER_AUTO", "outcome": "WAIT",
+                     "reason_code": "SYMBOL_OWNED", "count": 2}]})
 
     def tearDown(self):
         self.db.close()
