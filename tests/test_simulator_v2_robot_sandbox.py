@@ -187,6 +187,23 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertEqual(saved.signal_snapshot["geometry"], geometry)
                 with self.assertRaises(ValueError):
                     robot.prepare_wedge_candidate(observation)
+                self.assertTrue(robot._monitor._wedge_first_targeting(saved))
+                retired_state = dict(saved.robot_state)
+                retired_state["phase"] = "RETEST_DETECTED"
+                robot._store.save_robot_candidate_state(
+                    saved.candidate_id, status="APPROVED",
+                    robot_state=retired_state, expected_revision=saved.state_revision,
+                    updated_at_ms=observation.available_at_ms,
+                )
+                robot._monitor.tick()
+                retired = robot._store.get_robot_candidate(saved.candidate_id)
+                self.assertEqual(retired.status, "INVALIDATED")
+                self.assertEqual(
+                    retired.robot_state["execution"]["stopped_without_entry_reason"],
+                    "WEDGE_LEGACY_UNOWNED_ENTRY_RETIRED",
+                )
+                self.assertEqual(session.account.fills, ())
+                self.assertFalse(session.exchange.events)
 
     def test_wedge_partial_stop_lifecycle(self):
         self._verify_wedge_lifecycle("STOP", partial=True)
