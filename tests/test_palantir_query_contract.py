@@ -76,6 +76,25 @@ class PalantirIssuerIntegrationTests(unittest.TestCase):
         wire = make_request(public, {**base, "operation": "palantir_box_summary"},
                             seed, 1800000001)
         self.assertIn(b"palantir_box_summary", wire)
+        from tools import github_diagnostic_protocol as protocol
+        snapshot = {
+            "state": "OBSERVED", "pattern": "IKIGAI_BOX",
+            "scanned_all_patterns": 2, "counts": {"APPROVED": 1},
+            "admission": {
+                "scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
+                "sample_count": 1, "truncated": False,
+                "wait_reasons": {"SYMBOL_OWNED": 1}}}
+        reply = protocol.process_request(
+            wire, issuer_public=issuer.public_key(), responder_key=responder,
+            audience=public["audience"], clock=lambda: 1800000002,
+            reserve=lambda rid, digest: True,
+            fetch=lambda url: (_ for _ in ()).throw(AssertionError("unexpected network")),
+            palantir_box_summary=lambda: snapshot)
+        verified = protocol.verify_response(
+            reply, expected_request=wire, issuer_public=issuer.public_key(),
+            responder_public=responder.public_key(), audience=public["audience"],
+            now=1800000003)
+        self.assertEqual(verified, snapshot)
         for operation in ("start", "owner_status", "delete", "sql"):
             with self.subTest(operation=operation), self.assertRaises(ValueError):
                 make_request(public, {**base, "operation": operation},
