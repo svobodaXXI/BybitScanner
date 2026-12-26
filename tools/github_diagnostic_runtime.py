@@ -559,6 +559,9 @@ def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
             paper_activity=lambda: _read_paper_activity(
                 root=root, manifest_path=manifest_path, expected_sha=config['release_sha'],
                 fetch=fetch, clock=clock, uid=uid),
+            palantir_pin_status=lambda: {"state": read_pin_status(
+                config["release_sha"], root=root, manifest_path=manifest_path,
+                config_dir=config_dir, uid=uid)},
             palantir_box_summary=lambda: _read_palantir_box(
                 root=root, manifest_path=manifest_path, expected_sha=config["release_sha"],
                 fetch=fetch, clock=clock, uid=uid))
