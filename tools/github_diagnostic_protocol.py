@@ -99,7 +99,7 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if operation in ("observe", "paper_activity", "palantir_box_summary"):
+    if operation in ("observe", "paper_activity", "palantir_box_summary", "palantir_pin_status"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
@@ -230,6 +230,15 @@ def _safe_palantir_box_summary(raw):
     return raw
 
 
+def _safe_pin_status(raw):
+    """Existing release-pin verdict only; never expose paths or configuration."""
+    if (type(raw) is not dict or set(raw) != {"state"}
+            or type(raw["state"]) is not str
+            or raw["state"] not in ("MATCHED", "MISMATCH", "DISABLED", "UNCONFIGURED", "UNPROVEN")):
+        raise ValueError("unsafe diagnostic pin status")
+    return raw
+
+
 def _safe_reply(snapshot, request, observed_at=None):
     if request["operation"] == "observe":
         return _safe_snapshot(snapshot)
@@ -237,6 +246,8 @@ def _safe_reply(snapshot, request, observed_at=None):
         return _safe_paper_activity(snapshot, request, observed_at)
     if request["operation"] == "palantir_box_summary":
         return _safe_palantir_box_summary(snapshot)
+    if request["operation"] == "palantir_pin_status":
+        return _safe_pin_status(snapshot)
     return _safe_owner_snapshot(snapshot, request)
 
 
@@ -249,7 +260,8 @@ def sign_request(payload: dict, *, issuer_key: EccKey, audience: str, now: int) 
 def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey,
                     audience: str, clock: Callable[[], int],
                     reserve: Callable[[str, str], bool], fetch: Callable[[str], dict],
-                    owner_status=None, paper_activity=None, palantir_box_summary=None) -> bytes:
+                    owner_status=None, paper_activity=None, palantir_box_summary=None,
+                    palantir_pin_status=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -276,6 +288,10 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         if palantir_box_summary is None:
             raise ValueError("Palantir reader unavailable")
         snapshot = _safe_palantir_box_summary(palantir_box_summary())
+    elif request["operation"] == "palantir_pin_status":
+        if palantir_pin_status is None:
+            raise ValueError("diagnostic pin reader unavailable")
+        snapshot = _safe_pin_status(palantir_pin_status())
     else:
         if owner_status is None:
             raise ValueError("owner status reader unavailable")
