@@ -273,6 +273,30 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.account.fills, ())
             self.assertEqual(session.exchange.events, ())
 
+    def test_historical_auto_refuses_synthetic_protection_before_any_write(self):
+        session = self._detected_session("historical_health_refusal")
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.arm_historical_paper_auto()
+            before = robot._store.load_robot_candidates(robot.account_id)
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected,
+                "arbitrary callback refused",
+            ):
+                robot.observe_closed_box_paper_auto(
+                    protection_healthy=lambda: True,
+                )
+            self.assertEqual(
+                robot._store.load_robot_candidates(robot.account_id), before,
+            )
+            self.assertEqual(
+                robot._store.count_robot_auto_decisions(robot.account_id), 0,
+            )
+            self.assertEqual(session.account.fills, ())
+            self.assertEqual(session.exchange.events, ())
+            self.assertEqual(session.exchange.robot_limits, ())
+
     def test_native_box_source_only_never_shortcuts_paper_auto(self):
         session = self._detected_session("box_source_only_auto")
         observation = session.ikigai_scanner.observations[-1]
