@@ -99,7 +99,7 @@ class DiagnosticJournal:
         return state
 
     def process(self, wire, *, issuer_public, responder_key, audience, clock, fetch,
-                owner_status=None, paper_activity=None):
+                owner_status=None, paper_activity=None, palantir_box_summary=None):
         """Consume before observation; save signed receipt before returning it."""
         def reserve(rid, digest):
             with self._lock():
@@ -133,7 +133,8 @@ class DiagnosticJournal:
         reply = protocol.process_request(
             wire, issuer_public=issuer_public, responder_key=responder_key,
             audience=audience, clock=clock, reserve=reserve, fetch=fetch,
-            owner_status=owner_status, paper_activity=paper_activity)
+            owner_status=owner_status, paper_activity=paper_activity,
+            palantir_box_summary=palantir_box_summary)
         verify_historical_response(
             reply, expected_request=wire, issuer_public=issuer_public,
             responder_public=responder_key.public_key(), audience=audience, now=clock())
@@ -180,7 +181,8 @@ class DiagnosticJournal:
 
 
     def run_once(self, *, enabled, issuer_public, responder_key, audience,
-                 clock, fetch, transport, owner_status=None, paper_activity=None):
+                 clock, fetch, transport, owner_status=None, paper_activity=None,
+                 palantir_box_summary=None):
         """Drain pending replies first, then consume at most one new request.
 
         The caller provides the trusted local enable decision and pinned keys.
@@ -214,7 +216,8 @@ class DiagnosticJournal:
             self.process(wire, issuer_public=issuer_public,
                          responder_key=responder_key, audience=audience,
                          clock=clock, fetch=fetch, owner_status=owner_status,
-                         paper_activity=paper_activity)
+                         paper_activity=paper_activity,
+                         palantir_box_summary=palantir_box_summary)
             return {"enabled": True, "observed": 1,
                     "delivered": delivered + self.deliver_pending(**delivery)}
         return {"enabled": True, "observed": 0, "delivered": delivered}
