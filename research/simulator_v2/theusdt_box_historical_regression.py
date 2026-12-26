@@ -138,6 +138,10 @@ try:
                     robot.arm_historical_paper_auto()
                 decisions.extend(robot.observe_closed_box_paper_auto())
             counts = Counter(outcome for _, outcome, _ in decisions)
+            reasons = Counter(
+                reason for _, outcome, reason in decisions
+                if outcome in ("WAIT", "REJECT")
+            )
             from terminal.application.robot_autopilot import OUTCOME_ALLOW
             if (counts.get(OUTCOME_ALLOW, 0)
                     or session.account.fills
@@ -155,6 +159,7 @@ try:
                 "closed_m1": len(candles),
                 "official_m1_sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
                 "auto_outcomes": dict(sorted(counts.items())),
+                "auto_reason_codes": dict(sorted(reasons.items())),
                 "source_refusals": [
                     {"formation_id": fid, "reason": why}
                     for fid, outcome, why in decisions
