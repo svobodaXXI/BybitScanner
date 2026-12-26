@@ -71,6 +71,25 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result["scanned"], 1)
         self.assertEqual(result["counts"], {"OPEN": 1})
 
+    def test_admission_sampler_is_pattern_scoped(self):
+        calls = []
+        def sampled(account, **kwargs):
+            calls.append(kwargs)
+            return {"sample_count": 1, "truncated": False, "counts": [
+                {"mode": "PAPER_AUTO", "outcome": "WAIT",
+                 "reason_code": "SYMBOL_OWNED", "count": 1}]}
+        self.store.summarize_recent_robot_auto_decisions = sampled
+        def decode(row):
+            import json
+            return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                                   status=row["status"])
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            result = _palantir_box_snapshot(self.store, since_ms=2, until_ms=4)
+        self.assertEqual(calls, [{"since_ms": 2, "until_ms": 4,
+                                  "limit": 1000, "pattern": "IKIGAI_BOX"}])
+        self.assertEqual(result["admission"]["scope"], "IKIGAI_BOX_PAPER_AUTO")
+        self.assertEqual(result["admission"]["wait_reasons"], {"SYMBOL_OWNED": 1})
+
     def test_invalid_window_rejected_before_database_read(self):
         for since, until in [(1, 1), (-1, 2), (1, 86_400_002),
                              (True, 5), (1, None)]:
