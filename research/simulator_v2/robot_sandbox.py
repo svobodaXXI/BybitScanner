@@ -708,8 +708,18 @@ class ConnectedSimulationRobot:
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
         approved_at_ms: int | None = None,
+        source_only: bool = False,
     ) -> BoxSimulationPreview:
+        """Freeze a native BOX source; optionally defer admission to PAPER_AUTO.
+
+        source_only is not an ALLOW, an order authorization or a replay shortcut.
+        The default retains the explicitly execution-only regression behaviour.
+        """
         self._require_open()
+        if type(source_only) is not bool:
+            raise TypeError("explicit source-only mode required")
+        if source_only and (decision_time_ms is not None or approved_at_ms is not None):
+            raise ValueError("PAPER_AUTO source cannot use forced historical admission")
         if self.session.ikigai_scanner is None:
             raise TypeError("native Ikigai Scanner SIMULATION session required")
         if not self.can_admit:
@@ -725,8 +735,21 @@ class ConnectedSimulationRobot:
             ):
                 raise ValueError("invalid historical Box decision/admission times")
         else:
-            decision_time_ms = observation.available_at_ms
+            # PAPER Scanner freezes a source from the last CLOSED source bar;
+            # its decision_time_ms is that bar's OPEN, not its availability close.
+            # Execution-only legacy callers retain the old timestamp so their
+            # independent post-admission regression is not silently rewritten.
+            decision_time_ms = (
+                observation.available_at_ms
+                - (300_000 if observation.timeframe == "5m" else 60_000)
+                if source_only else observation.available_at_ms
+            )
             approved_at_ms = observation.available_at_ms
+        if source_only and (
+            observation.available_at_ms != now_ms
+            or observation.timeframe not in ("1m", "5m")
+        ):
+            raise ValueError("PAPER_AUTO source must arrive on its causal close")
         preview = self.session.preview_ikigai_grid(
             observation, self.terms,
             admission_at_ms=now_ms if historical else None,
@@ -754,6 +777,11 @@ class ConnectedSimulationRobot:
             structural_stop=None, created_at_ms=approved_at_ms,
             trading_account_id=self.account_id,
         )
+        if source_only:
+            self._source_candidate_id = source.candidate_id
+            if source.candidate_id not in self._source_candidate_ids:
+                self._source_candidate_ids.append(source.candidate_id)
+            return preview  # Source ONLY; PAPER_AUTO decision must be separate.
         from terminal.application.robot_admission import (
             _admit_box_plan_candidate,
             box_plan_admission_handle,
