@@ -89,7 +89,13 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_wedge_simulation_take_lifecycle(self):
         self._verify_wedge_lifecycle("TAKE")
 
+    def test_historical_rising_wedge_adapter(self):
+        self._verify_historical_wedge_adapter("Rising Wedge")
+
     def test_historical_wedge_adapter(self):
+        self._verify_historical_wedge_adapter("Falling Wedge")
+
+    def _verify_historical_wedge_adapter(self, pattern):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
         from research.simulator_v2.causal_ingress import CausalIngress
@@ -124,7 +130,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual(runtime.mode, "ROBOT_RUNNING")
             self.assertEqual(runtime.recovery_status, "READY")
             snapshot = {
-                "pattern": "Falling Wedge",
+                "pattern": pattern,
                 "geometry": {
                     "current_index": 100,
                     "upper_line": {"slope": -2, "intercept": 303},
@@ -174,7 +180,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             observation = SimpleNamespace(
                 simulation_run_id="wedge-candidate",
                 symbol=raw.symbol.value,
-                pattern="Falling Wedge",
+                pattern=pattern,
                 formation_id="historical-wedge-test",
                 scanner_filter_approved=True,
                 robot_geometry_ready=True,
