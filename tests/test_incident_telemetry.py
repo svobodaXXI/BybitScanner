@@ -59,6 +59,26 @@ class IncidentTelemetryTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertEqual(len(result["facts"]["incident_id"]), 32)
 
+    def test_unknown_runtime_source_warning_is_sanitized_and_nonblocking(self):
+        self.assertTrue(self.events.publish(
+            "RUNTIME_SOURCE_UNKNOWN", reason="MISSING_RUNTIME_IDENTITY",
+            instance="local_1", diagnostic_route="DISABLED",
+            token="secretTokenHere",
+        ))
+        self.assertTrue(self.events.publish(
+            "RUNTIME_SOURCE_RESOLVED", instance="local_1",
+            diagnostic_route="LOCAL",
+        ))
+        self.events.queue.join()
+        records = load_recent_robot_incidents(incident_dir=self.directory)
+        self.assertEqual(
+            {item["stage"] for item in records},
+            {"RUNTIME_SOURCE_UNKNOWN", "RUNTIME_SOURCE_RESOLVED"},
+        )
+        self.assertNotIn("secretTokenHere", json.dumps(records))
+        self.assertTrue(all(item["incident_type"] == "PAPER_OWNER_OBSERVABILITY"
+                            for item in records))
+
     def test_full_queue_never_waits_for_slow_filesystem(self):
         entered, release = threading.Event(), threading.Event()
         def hung_writer(**_):
