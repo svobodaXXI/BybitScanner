@@ -243,6 +243,14 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.exchange.robot_markets, ())
             self.assertIsNone(session.exchange.robot_stop)
             robot.arm_historical_paper_auto()
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected, "MARKET preflight unavailable"
+            ):
+                robot.market_preflight(None, None)
+            with self.assertRaisesRegex(
+                SimulationExecutionNotConnected, "MARKET preflight unavailable"
+            ):
+                robot.submit_market(None, None)
             decision = robot.decide_staged_box_paper_auto()
             self.assertIsNotNone(decision)
             self.assertEqual(decision.result.outcome, "WAIT")
