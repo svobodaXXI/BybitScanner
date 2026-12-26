@@ -1,0 +1,48 @@
+"""Trusted issuer compatibility: fixed, signed, read-only Palantir operation."""
+import unittest
+from Crypto.PublicKey import ECC
+from tools.github_diagnostic_issuer import make_request
+from tools import github_diagnostic_protocol as protocol
+
+
+class TrustedPalantirIssuerTests(unittest.TestCase):
+    def setUp(self):
+        self.issuer = ECC.generate(curve="Ed25519")
+        self.responder = ECC.generate(curve="Ed25519")
+        self.audience = "a" * 32
+        self.public = {
+            "audience": self.audience,
+            "issuer_public": self.issuer.public_key().export_key(format="raw").hex(),
+            "responder_public": self.responder.public_key().export_key(format="raw").hex()}
+        self.request = {"request_id": "b" * 32, "issued_at": 1800000000,
+                        "expires_at": 1800000060, "operation": "palantir_box_summary"}
+
+    def test_signed_roundtrip_and_fail_closed(self):
+        wire = make_request(self.public, self.request, self.issuer.seed.hex(), 1800000001)
+        with self.assertRaisesRegex(ValueError, "reader unavailable"):
+            protocol.process_request(
+                wire, issuer_public=self.issuer.public_key(), responder_key=self.responder,
+                audience=self.audience, clock=lambda: 1800000002,
+                reserve=lambda *_: True, fetch=lambda *_: {})
+        reply = protocol.process_request(
+            wire, issuer_public=self.issuer.public_key(), responder_key=self.responder,
+            audience=self.audience, clock=lambda: 1800000002,
+            reserve=lambda *_: True, fetch=lambda *_: {},
+            palantir_box_summary=lambda: {"state": "UNKNOWN"})
+        self.assertEqual(protocol.verify_response(
+            reply, expected_request=wire, issuer_public=self.issuer.public_key(),
+            responder_public=self.responder.public_key(), audience=self.audience,
+            now=1800000003), {"state": "UNKNOWN"})
+
+    def test_rejects_commands_and_unbounded_query(self):
+        for operation in ("start", "sql", "owner_status"):
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                make_request(self.public, {**self.request, "operation": operation},
+                             self.issuer.seed.hex(), 1800000001)
+        with self.assertRaises(ValueError):
+            make_request(self.public, {**self.request, "query": "SELECT * FROM robot_candidates"},
+                         self.issuer.seed.hex(), 1800000001)
+
+
+if __name__ == "__main__":
+    unittest.main()
