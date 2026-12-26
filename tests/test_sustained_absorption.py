@@ -1142,6 +1142,19 @@ class L200WindowTests(unittest.TestCase):
                     record.trading_account_id = SimpleNamespace(
                         value="simulation:wedge-test")
 
+                    reset_print = replace(extra, price=D("100") if long else D("102"))
+                    reset_data = {
+                        **continued_data, "tape": {
+                            **continued_data["tape"],
+                            "prints": (*prints[:-1], reset_print, post)}}
+                    reset_response = deepcopy(continued_response)
+                    reset_response["result"]["list"][-2]["price"] = str(reset_print.price)
+                    reset = join_wedge_recent_prints(
+                        record, reset_data, cursor, reset_response,
+                        window=window, decision_ms=now,
+                        account="simulation:wedge-test")
+                    self.assertTrue(reset is None or reset.boundary_crossing is None)
+
                     self.assertIsNone(join_wedge_recent_prints(
                         record, data, cursor, response,
                         window=window, decision_ms=now,
