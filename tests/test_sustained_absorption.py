@@ -1193,6 +1193,24 @@ class L200WindowTests(unittest.TestCase):
                         record, continued, book, tick_size=D("0.01"), now_ms=now,
                         account="simulation:wedge-test")
                     self.assertEqual(accepted.request.side, quote.request.side)
+                    last_print = continued.boundary_crossing.last_outside_print_at_ms
+                    fresh_book = replace(
+                        book, source_event_at_ms=last_print,
+                        source_matching_engine_cts_ms=last_print)
+                    self.assertEqual(
+                        build_wedge_impulse_limit_research(
+                            record, continued, fresh_book, tick_size=D("0.01"),
+                            now_ms=now, account="simulation:wedge-test").request.side,
+                        quote.request.side)
+                    for clock in ("source_event_at_ms", "source_matching_engine_cts_ms"):
+                        with self.subTest(stale_clock=clock):
+                            with self.assertRaises(RobotEntryLimitError):
+                                build_wedge_impulse_limit_research(
+                                    record, continued,
+                                    replace(fresh_book, **{clock: last_print - 1}),
+                                    tick_size=D("0.01"), now_ms=now,
+                                    account="simulation:wedge-test")
+
                     premature = replace(
                         continued, boundary_crossing=replace(
                             continued.boundary_crossing,
