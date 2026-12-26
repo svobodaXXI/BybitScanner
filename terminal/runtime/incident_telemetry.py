@@ -145,11 +145,36 @@ class IncidentTelemetry:
         return not self._thread.is_alive()
 
 
+def diagnostic_runtime_source(*, platform: str | None = None,
+                              vps_config: Path | str = "/etc/bybitscanner/github-diagnostic/config.json") -> str:
+    """Identify a diagnostic route without granting it any runtime authority.
+
+    Windows is the supported local desktop. Linux needs the existing protected
+    VPS diagnostic configuration; an arbitrary Linux host is not presumed VPS.
+    """
+    try:
+        system = os.name if platform is None else platform
+        if system == "nt":
+            return "LOCAL"
+        if system == "posix" and Path(vps_config).is_file():
+            return "VPS"
+    except Exception:
+        pass
+    return "UNKNOWN"
+
+
 def start_incident_telemetry(*, directory: Path | str | None = None):
-    """Start once after the HTTP port-ownership barrier; no disk IO on owner."""
+    """Start once after HTTP ownership; unknown routing never gates trading."""
     global _active
     if _active is None:
         _active = IncidentTelemetry(directory=directory)
+        if diagnostic_runtime_source() == "UNKNOWN":
+            _active.publish(
+                "RUNTIME_SOURCE_UNKNOWN",
+                reason="UNRECOGNIZED_HOST",
+                diagnostic_route="DISABLED",
+                instance="PAPER_BACKEND",
+            )
     return _active
 
 
