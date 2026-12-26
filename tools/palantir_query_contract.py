@@ -12,7 +12,7 @@ MAX_PAGE_SIZE = 25
 MAX_WINDOW_MS = 3_600_000
 
 
-def validate_query(query):
+def validate_query(query, *, expected_runtime_id=None):
     """Return a normalized query, or reject it before any source is read."""
     if type(query) is not dict or set(query) != {
         "kind", "pattern", "runtime_id", "since_ms", "until_ms",
@@ -26,6 +26,9 @@ def validate_query(query):
     rid = query["runtime_id"]
     if type(rid) is not str or _HEX32.fullmatch(rid) is None:
         raise ValueError("unproven runtime identity")
+    if expected_runtime_id is not None and (type(expected_runtime_id) is not str
+                                            or rid != expected_runtime_id):
+        raise ValueError("diagnostic runtime mismatch")
     since, until = query["since_ms"], query["until_ms"]
     if (type(since) is not int or type(until) is not int
             or not 0 <= since < until or until - since > MAX_WINDOW_MS):
