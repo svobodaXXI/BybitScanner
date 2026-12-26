@@ -42,6 +42,23 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result, {"state": "OBSERVED", "pattern": "IKIGAI_BOX",
                                   "scanned": 3, "counts": {"APPROVED": 1, "OPEN": 1}})
 
+    def test_recent_window_excludes_historical_rows(self):
+        def decode(row):
+            import json
+            return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                                   status=row["status"])
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            result = _palantir_box_snapshot(self.store, since_ms=2, until_ms=4)
+        self.assertEqual(result["scanned"], 2)
+        self.assertEqual(result["counts"], {"OPEN": 1})
+
+    def test_invalid_window_rejected_before_database_read(self):
+        for since, until in [(1, 1), (-1, 2), (1, 86_400_002),
+                             (True, 5), (1, None)]:
+            with self.subTest(since=since, until=until):
+                with self.assertRaises(ValueError):
+                    _palantir_box_snapshot(self.store, since_ms=since, until_ms=until)
+
     def test_signed_protocol_accepts_real_store_aggregate(self):
         import json
         from Crypto.PublicKey import ECC
