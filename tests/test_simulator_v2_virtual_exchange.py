@@ -308,7 +308,7 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertIsNone(exchange.match_historical_wedge_submission(
             request.entry.order_id))
         expiry = stamp + 5000
-        exchange.set_historical_entry_expiry(request.entry.order_id, expiry)
+        exchange.set_historical_entry_expiry(request.entry.order_id, expires_at_ms=expiry)
         exchange.on_closed_minute(bar(1))
         self.assertIsNotNone(exchange.pending)
         for seq, at in ((2, expiry), (3, expiry + 1)):
