@@ -409,6 +409,11 @@ def _palantir_box_snapshot(store, *, since_ms=None, until_ms=None):
             raise ValueError("candidate snapshot exceeds safe bound")
         summary = candidate_status_summary(
             (_robot_candidate_from_row(row) for row in rows), max_candidates=2000)
+        if since_ms is not None:
+            from tools.palantir_query_contract import paper_wait_reason_summary
+            admission = store.summarize_recent_robot_auto_decisions(
+                account, since_ms=since_ms, until_ms=until_ms, limit=1000)
+            summary["admission"] = paper_wait_reason_summary(admission)
     return {"state": "OBSERVED", **summary}
 
 
