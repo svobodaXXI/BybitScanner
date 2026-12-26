@@ -90,6 +90,38 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result["admission"]["scope"], "IKIGAI_BOX_PAPER_AUTO")
         self.assertEqual(result["admission"]["wait_reasons"], {"SYMBOL_OWNED": 1})
 
+    def test_real_sqlite_sampler_filters_mixed_patterns_and_accounts(self):
+        from terminal.domain.models import TradingAccountId
+        from terminal.persistence.sqlite_store import SQLiteStore
+        db = sqlite3.connect(":memory:")
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE robot_auto_decisions (decision_id TEXT, "
+                       "trading_account_id TEXT, evaluated_at_ms INTEGER, "
+                       "pattern TEXT, mode TEXT, outcome TEXT, reason_code TEXT)")
+            db.executemany("INSERT INTO robot_auto_decisions VALUES (?,?,?,?,?,?,?)", [
+                ("a", "paper", 10, "IKIGAI_BOX", "PAPER_AUTO", "WAIT", "SYMBOL_OWNED"),
+                ("b", "paper", 11, "WEDGE", "PAPER_AUTO", "WAIT", "PORTFOLIO_AGGREGATE_CAP"),
+                ("c", "paper", 12, "IKIGAI_BOX", "SHADOW", "WAIT", "SYMBOL_OWNED"),
+                ("d", "live", 13, "IKIGAI_BOX", "PAPER_AUTO", "WAIT", "SYMBOL_OWNED"),
+                ("e", "paper", 14, "IKIGAI_BOX", "PAPER_AUTO", "WAIT", "SYMBOL_OWNED")])
+            db.execute("PRAGMA query_only=ON")
+            store = SimpleNamespace(_connection=db, _assert_owner=lambda: None)
+            summary = SQLiteStore.summarize_recent_robot_auto_decisions(
+                store, TradingAccountId("paper"), since_ms=10, until_ms=15,
+                limit=1000, pattern="IKIGAI_BOX")
+            from tools.palantir_query_contract import paper_wait_reason_summary
+            projected = paper_wait_reason_summary(summary)
+            self.assertEqual(summary["sample_count"], 3)
+            self.assertEqual(projected["wait_reasons"], {"SYMBOL_OWNED": 2})
+            self.assertEqual(projected["scope"], "IKIGAI_BOX_PAPER_AUTO")
+            with self.assertRaises(ValueError):
+                SQLiteStore.summarize_recent_robot_auto_decisions(
+                    store, TradingAccountId("paper"), since_ms=10, until_ms=15,
+                    pattern="WEDGE")
+        finally:
+            db.close()
+
     def test_invalid_window_rejected_before_database_read(self):
         for since, until in [(1, 1), (-1, 2), (1, 86_400_002),
                              (True, 5), (1, None)]:
