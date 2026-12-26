@@ -1513,6 +1513,37 @@ def test_native_entry_monitoring_get_returns_immutable_interval_counts():
 
 
 
+
+def test_native_entry_agent_snapshot_get_returns_compact_evidence():
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    now_ms = int(time.time() * 1000)
+    history = ((now_ms - 60_000, now_ms - 1_000,
+                (("window_unproven", 4),)),)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.native_entry_monitoring_observer = SimpleNamespace(_native_stage_history=history)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/robot/native-entry-agent-snapshot"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            result = json.load(response)
+        assert result["ok"] is True
+        assert result["schema"] == "NATIVE_ENTRY_AGENT_SNAPSHOT_V1"
+        assert result["status"] == "OBSERVED"
+        assert result["top_reasons"] == [{"reason": "window_unproven", "count": 4}]
+        assert result["persistent_reasons"] == []
+        server.native_entry_monitoring_observer = None
+        with pytest.raises(HTTPError) as error:
+            urllib.request.urlopen(url, timeout=5)
+        assert error.value.code == 503
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_native_entry_monitoring_get_reports_persistent_reason():
     from types import SimpleNamespace
 
