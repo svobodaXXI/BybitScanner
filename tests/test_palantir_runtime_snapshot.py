@@ -63,7 +63,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
             return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
                                    status=row["status"])
         with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
-            result = _palantir_box_snapshot(self.store, since_ms=2, until_ms=3)
+            result = _palantir_box_snapshot(self.store, since_ms=3, until_ms=4)
         self.assertEqual(result["scanned"], 1)
         self.assertEqual(result["counts"], {})
 
