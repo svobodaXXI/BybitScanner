@@ -1059,6 +1059,21 @@ def test_palantir_signed_wait_reasons_and_rejects_raw_decisions(context):
         protocol.process_request(
             wire, **dict(kw, reserve=lambda rid, digest: True),
             palantir_box_summary=lambda: missing)
+    for change in (
+        {"scanned_all_patterns": True},
+        {"scanned_all_patterns": 0},
+        {"scanned_all_patterns": 2001},
+        {"scanned": 2},
+        {"admission": {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
+                       "sample_count": True, "truncated": False, "wait_reasons": {}}},
+        {"admission": {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
+                       "sample_count": 3, "truncated": "false", "wait_reasons": {}}},
+    ):
+        invalid = dict(snapshot, **change)
+        with pytest.raises(ValueError):
+            protocol.process_request(
+                wire, **dict(kw, reserve=lambda rid, digest: True),
+                palantir_box_summary=lambda: invalid)
     for extra in ({"raw_decisions": []},
                   {"wait_reasons": {"PRIVATE_REASON": 1}},
                   {"wait_reasons": {"SYMBOL_OWNED": True}},
