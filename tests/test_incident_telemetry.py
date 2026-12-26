@@ -59,6 +59,29 @@ class IncidentTelemetryTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertEqual(len(result["facts"]["incident_id"]), 32)
 
+    def test_diagnostic_host_classification_does_not_guess_vps(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "config.json"
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="nt", vps_config=config), "LOCAL")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="posix", vps_config=config), "UNKNOWN")
+            config.write_text("{}")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="posix", vps_config=config), "VPS")
+            self.assertEqual(telemetry.diagnostic_runtime_source(
+                platform="other", vps_config=config), "UNKNOWN")
+
+    def test_unknown_host_emits_warning_once_without_startup_failure(self):
+        with patch.object(telemetry, "_active", None):
+            with patch.object(telemetry, "diagnostic_runtime_source", return_value="UNKNOWN"):
+                with patch.object(telemetry, "IncidentTelemetry", return_value=self.events):
+                    self.assertIs(telemetry.start_incident_telemetry(), self.events)
+                    self.assertIs(telemetry.start_incident_telemetry(), self.events)
+        self.events.queue.join()
+        records = load_recent_robot_incidents(incident_dir=self.directory)
+        self.assertEqual([x["stage"] for x in records], ["RUNTIME_SOURCE_UNKNOWN"])
+
     def test_unknown_runtime_source_warning_is_sanitized_and_nonblocking(self):
         self.assertTrue(self.events.publish(
             "RUNTIME_SOURCE_UNKNOWN", reason="MISSING_RUNTIME_IDENTITY",
