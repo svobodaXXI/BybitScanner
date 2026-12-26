@@ -136,6 +136,7 @@ def main():
             print("CANDIDATE", candidate.candidate_id, flush=True)
             replay = HistoricalExecutionFlowReplay(
                 events, end_ms=REPLAY_END - 1, history=chunks,
+                retain_decisions=False,
             )
             replay.begin(robot, observation)
             previous = None
