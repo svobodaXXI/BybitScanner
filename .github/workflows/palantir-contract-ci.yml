@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - 'tools/palantir_query_contract.py'
+      - 'tools/palantir_local_replay_examples.py'
+      - 'terminal/diary/palantir_closed_trade_selection.py'
+      - 'tests/test_palantir_closed_trade_selection.py'
+      - 'tests/test_palantir_local_replay_examples.py'
       - 'tools/github_diagnostic_protocol.py'
       - 'tools/github_diagnostic_issuer.py'
       - 'tools/github_diagnostic_journal.py'
@@ -31,6 +35,10 @@ jobs:
         run: python -m pip install pytest pycryptodome requests
       - name: Compile
         run: python -m py_compile tools/palantir_query_contract.py tools/github_diagnostic_protocol.py tools/github_diagnostic_issuer.py tools/github_diagnostic_journal.py tools/github_diagnostic_runtime.py tests/test_palantir_query_contract.py tests/test_github_diagnostic_protocol.py tests/test_palantir_runtime_snapshot.py
+      - name: Compile local closed-trade selector
+        run: python -m py_compile terminal/diary/palantir_closed_trade_selection.py tools/palantir_local_replay_examples.py tests/test_palantir_closed_trade_selection.py tests/test_palantir_local_replay_examples.py
+      - name: Local profitable PAPER trade selection tests
+        run: python -m unittest -v tests.test_palantir_closed_trade_selection tests.test_palantir_local_replay_examples
       - name: Contract tests
         run: |
           python -m unittest -v tests.test_palantir_query_contract tests.test_palantir_runtime_snapshot
