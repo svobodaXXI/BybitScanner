@@ -115,6 +115,14 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
             self.assertEqual(summary["sample_count"], 3)
             self.assertEqual(projected["wait_reasons"], {"SYMBOL_OWNED": 2})
             self.assertEqual(projected["scope"], "IKIGAI_BOX_PAPER_AUTO")
+            limited = SQLiteStore.summarize_recent_robot_auto_decisions(
+                store, TradingAccountId("paper"), since_ms=10, until_ms=15,
+                limit=2, pattern="IKIGAI_BOX")
+            self.assertEqual(limited["sample_count"], 2)
+            self.assertTrue(limited["truncated"])
+            self.assertEqual(paper_wait_reason_summary(limited)["wait_reasons"],
+                             {"SYMBOL_OWNED": 1})
+
             with self.assertRaises(ValueError):
                 SQLiteStore.summarize_recent_robot_auto_decisions(
                     store, TradingAccountId("paper"), since_ms=10, until_ms=15,
