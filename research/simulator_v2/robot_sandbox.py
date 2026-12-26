@@ -1742,6 +1742,16 @@ class ConnectedSimulationRobot:
                     raise SimulationExecutionNotConnected(
                         "historical Wedge protection ownership mismatch")
                 return
+        if venue.execution_mode == "HISTORICAL_L2" and venue.pending is not None:
+            candidate = self._store.get_robot_candidate(self._source_candidate_id)
+            if (candidate is not None and candidate.signal_snapshot.get("pattern")
+                    in ("Falling Wedge", "Rising Wedge")):
+                active = self._store.load_active_paper_limits_for_account(self.account_id)
+                if (candidate.status != "APPROVED" or len(active) != 1
+                        or active[0].order_id.value != venue.pending.order_id):
+                    raise SimulationExecutionNotConnected(
+                        "historical Wedge pending ownership mismatch")
+                return
         ownership = self._store.load_box_order_ownership(self._source_candidate_id)
         roles = {item.order_id.value: item.role for item in ownership}
         active = self._store.load_active_paper_limits(
