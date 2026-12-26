@@ -76,7 +76,8 @@ class PalantirWaitReasonsTests(unittest.TestCase):
             {"mode": "PAPER_AUTO", "outcome": "ALLOW",
              "reason_code": "OTHER", "count": 1}]}
         self.assertEqual(paper_wait_reason_summary(source),
-                         {"sample_count": 4, "truncated": True,
+                         {"scope": "ALL_PATTERNS_PAPER_AUTO",
+                          "sample_count": 4, "truncated": True,
                           "wait_reasons": {"SYMBOL_OWNED": 2}})
 
     def test_rejects_inconsistent_or_boolean_counts(self):
