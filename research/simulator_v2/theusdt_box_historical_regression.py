@@ -109,6 +109,7 @@ try:
         from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
         from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
         from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
+        from research.simulator_v2.protection_ingress import HistoricalProtectionIngress
 
         session = VirtualReplaySession(
             simulation_run_id="theusdt-paper-auto-observation",
@@ -144,6 +145,10 @@ try:
         first_l2_ms = next_event.available_ms if next_event is not None else None
         last_book = None
         event_count = 0
+        # Count completed SIMULATION owner handoffs, NOT protection-owner health.
+        ingress_clock = [0]
+        venue_ingress = HistoricalProtectionIngress(lambda: ingress_clock[0])
+        venue_l2_deliveries = 0
         l2_arrivals = []
         decisions = []
         robot = None
@@ -153,7 +158,15 @@ try:
                 # A frame on the boundary belongs to the NEXT M1 interval.
                 while next_event is not None and next_event.available_ms < candle.end_ms:
                     state = reconstructor.apply(next_event.payload)
-                    session.exchange.on_historical_book(state)
+                    ingress_clock[0] = state.available_at_ms
+                    # Explicit bounded owner delivery: the virtual venue is NOT
+                    # the native PAPER protection owner. This remains an audit.
+                    venue_ingress.enqueue(
+                        f"venue-l2-{event_count}",
+                        lambda state=state: session.exchange.on_historical_book(state),
+                    )
+                    venue_ingress.drain()
+                    venue_l2_deliveries += 1
                     last_book = state
                     event_count += 1
                     next_event = next(l2_source, None)
@@ -193,6 +206,9 @@ try:
                 reconstructor.apply(next_event.payload)
                 event_count += 1
                 next_event = next(l2_source, None)
+            if (venue_ingress.continuity_failed
+                    or venue_l2_deliveries > event_count):
+                raise RuntimeError("HISTORICAL_VENUE_OWNER_CONTINUITY_FAILED")
             counts = Counter(outcome for _, outcome, _ in decisions)
             reasons = Counter(
                 reason for _, outcome, reason in decisions
@@ -224,6 +240,8 @@ try:
                 "l2_arrival_evidence": l2_arrivals,
                 "l2_is_not_protection_health": True,
                 "l2_delivered_to_native_exchange": True,
+                "l2_bounded_simulation_venue_deliveries": venue_l2_deliveries,
+                "native_protection_owner_connected": False,
                 "source_refusals": [
                     {"formation_id": fid, "reason": why}
                     for fid, outcome, why in decisions
