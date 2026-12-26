@@ -375,21 +375,35 @@ def _read_native_stages(since_ms, until_ms, *, run=subprocess.run):
         return unknown
 
 
-def _palantir_box_snapshot(store):
+def _palantir_box_snapshot(store, *, since_ms=None, until_ms=None):
     """Bounded, consistent read using the store's verified candidate decoder."""
     from terminal.domain.models import TradingAccountId
     from terminal.persistence.sqlite_store import _robot_candidate_from_row
     from tools.palantir_query_contract import candidate_status_summary
 
+    if (since_ms is None) != (until_ms is None):
+        raise ValueError("incomplete diagnostic time window")
+    if since_ms is not None and (type(since_ms) is not int or type(until_ms) is not int
+                                  or not 0 <= since_ms < until_ms
+                                  or until_ms - since_ms > 86_400_000):
+        raise ValueError("invalid diagnostic time window")
     account = TradingAccountId("paper")
     with store.read_snapshot():
         if (store.get_robot_runtime_state(account) is None
                 or store.get_robot_autopilot_state(account) is None):
             raise ValueError("PAPER runtime history unavailable")
-        rows = store._connection.execute(
-            "SELECT * FROM robot_candidates WHERE trading_account_id=? "
-            "ORDER BY approved_at_ms, candidate_id LIMIT 2001", (account.value,),
-        ).fetchall()
+        if since_ms is None:
+            rows = store._connection.execute(
+                "SELECT * FROM robot_candidates WHERE trading_account_id=? "
+                "ORDER BY approved_at_ms, candidate_id LIMIT 2001", (account.value,),
+            ).fetchall()
+        else:
+            rows = store._connection.execute(
+                "SELECT * FROM robot_candidates WHERE trading_account_id=? "
+                "AND approved_at_ms >= ? AND approved_at_ms < ? "
+                "ORDER BY approved_at_ms, candidate_id LIMIT 2001",
+                (account.value, since_ms, until_ms),
+            ).fetchall()
         if len(rows) > 2000:
             raise ValueError("candidate snapshot exceeds safe bound")
         summary = candidate_status_summary(
@@ -428,7 +442,9 @@ def _read_palantir_box(*, root, manifest_path, expected_sha, fetch, clock, uid,
             store = SQLiteStore(connection, path, 1000)
             if before.get("database_identity") != store.database_identity:
                 return unknown
-            result = _palantir_box_snapshot(store)
+            now_ms = int(clock() * 1000)
+            result = _palantir_box_snapshot(
+                store, since_ms=max(0, now_ms - 86_400_000), until_ms=now_ms)
         finally:
             connection.close()
         after = fetch(BACKEND + "/api/health")
