@@ -130,6 +130,24 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_other_patterns_cannot_hide_candidate_scan_overflow(self):
+        import json
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.executemany(
+            "INSERT INTO robot_candidates VALUES ('paper', ?, ?, ?, 'APPROVED')",
+            [(10 + i, "other-" + str(i), '{"pattern":"WEDGE"}')
+             for i in range(2000)])
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+
+        def decode(row):
+            return SimpleNamespace(
+                signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                status=row["status"])
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            with self.assertRaisesRegex(ValueError, "safe bound"):
+                _palantir_box_snapshot(self.store, since_ms=1, until_ms=2011)
+
     def test_invalid_window_rejected_before_database_read(self):
         for since, until in [(1, 1), (-1, 2), (1, 86_400_002),
                              (True, 5), (1, None)]:
