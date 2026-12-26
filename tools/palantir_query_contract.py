@@ -51,11 +51,12 @@ def candidate_status_summary(states, *, pattern="IKIGAI_BOX", max_candidates=200
     """
     if pattern != "IKIGAI_BOX" or type(max_candidates) is not int or not 1 <= max_candidates <= 2000:
         raise ValueError("invalid candidate summary scope")
+    # Includes other patterns; only counts below are IKIGAI_BOX.
     counts = {}
-    scanned = 0
+    scanned_all_patterns = 0
     for candidate in states:
-        scanned += 1
-        if scanned > max_candidates:
+        scanned_all_patterns += 1
+        if scanned_all_patterns > max_candidates:
             raise ValueError("candidate summary exceeds safe bound")
         snapshot = getattr(candidate, "signal_snapshot", None)
         if type(snapshot) is not dict:
@@ -69,7 +70,7 @@ def candidate_status_summary(states, *, pattern="IKIGAI_BOX", max_candidates=200
         if type(status) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", status):
             raise ValueError("invalid candidate status")
         counts[status] = counts.get(status, 0) + 1
-    return {"pattern": pattern, "scanned": scanned, "counts": dict(sorted(counts.items()))}
+    return {"pattern": pattern, "scanned_all_patterns": scanned_all_patterns, "counts": dict(sorted(counts.items()))}
 
 
 def paper_wait_reason_summary(summary, *, max_reasons=12):
