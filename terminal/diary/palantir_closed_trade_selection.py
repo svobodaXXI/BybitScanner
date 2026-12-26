@@ -30,7 +30,8 @@ def select_paper_closed_trades(
         raise ValueError("invalid outcome filter")
     if (type(report) is not dict
             or report.get("account_id") != "paper"
-            or type(report.get("owner")) is not str\n            or report["owner"] not in {"ROBOT", "MANUAL"}
+            or type(report.get("owner")) is not str
+            or report["owner"] not in {"ROBOT", "MANUAL"}
             or report.get("source") != "PAPER_EXECUTIONS_ATTRIBUTED"
             or report.get("pnl_basis") != "REALIZED_PRICE_MINUS_EXECUTION_FEES"
             or type(report.get("source_revision")) is not int
