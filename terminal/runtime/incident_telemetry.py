@@ -36,6 +36,12 @@ _ALLOWED = {
         "capacity": "count", "pending": "count",
         "symbol": "symbol", "role": "name",
     },
+    "RUNTIME_SOURCE_UNKNOWN": {
+        "reason": "name", "instance": "name", "diagnostic_route": "name",
+    },
+    "RUNTIME_SOURCE_RESOLVED": {
+        "instance": "name", "diagnostic_route": "name",
+    },
     "WS_DISCONNECT": {
         "contexts": "count", "generation": "count",
         "symbol": "symbol", "error_class": "name",
