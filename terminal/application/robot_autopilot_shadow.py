@@ -905,6 +905,7 @@ def admit_arrived_auto_candidate(
     daily_loss_gate_enabled: bool = True,
     daily_marks: DailyMarkProvider | None = None,
     prepared_arrival: PreparedArrivalPortfolio | None = None,
+    simulation_replay: bool = False,
 ) -> PaperAutoAdmission | None:
     """A7: evaluate one arrived candidate in PAPER_AUTO and admit it canonically.
 
@@ -913,6 +914,28 @@ def admit_arrived_auto_candidate(
     recorded WAIT is re-evaluated under the A6 rule; ALLOW/REJECT stay terminal.
     Returns None unless durable Autopilot state is PAPER_AUTO.
     """
+    from terminal.application.robot_admission import PAPER_ACCOUNT_ID
+
+    simulation = account != PAPER_ACCOUNT_ID
+    if simulation:
+        if (
+            simulation_replay is not True
+            or not isinstance(account, TradingAccountId)
+            or not account.value.startswith("simulation:")
+            or not account.value.removeprefix("simulation:")
+            or source != SOURCE_BOX_PLAN
+            or getattr(store, "_allow_simulation_box_accounts", False) is not True
+            or not store._box_account_allowed(account)
+            or not callable(clock_ms)
+            or not callable(protection_healthy)
+            or not callable(candidate_fresh)
+            or daily_loss_gate_enabled is not True
+            or prepared_arrival is None
+        ):
+            raise ValueError("isolated historical PAPER_AUTO evidence required")
+    elif simulation_replay:
+        raise ValueError("historical replay must never address the PAPER account")
+
     state = store.get_robot_autopilot_state(account)
     if state is None or state.mode != PAPER_AUTO_MODE:
         return None
@@ -994,6 +1017,7 @@ def admit_arrived_auto_candidate(
                         facts.linked_mirror_parent_candidate_id
                     ),
                     reentry=reentry_plan,
+                    trading_account_id=account,
                 )
         decision, decision_created = record_auto_decision(
             store,
