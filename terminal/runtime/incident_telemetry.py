@@ -146,17 +146,19 @@ class IncidentTelemetry:
 
 
 def diagnostic_runtime_source(*, platform: str | None = None,
-                              vps_config: Path | str = "/etc/bybitscanner/github-diagnostic/config.json") -> str:
-    """Identify a diagnostic route without granting it any runtime authority.
+                              deployment_identity: str | None = None) -> str:
+    """Diagnostic-only host classification; never grants trading authority.
 
-    Windows is the supported local desktop. Linux needs the existing protected
-    VPS diagnostic configuration; an arbitrary Linux host is not presumed VPS.
+    Windows desktop is local. VPS requires explicit deployment identity on a
+    POSIX host; files or hostname alone never authorize a remote route.
     """
     try:
         system = os.name if platform is None else platform
-        if system == "nt":
+        identity = (os.environ.get("BYBITSCANNER_DEPLOYMENT_IDENTITY")
+                    if deployment_identity is None else deployment_identity)
+        if system == "nt" and identity in (None, "", "local"):
             return "LOCAL"
-        if system == "posix" and Path(vps_config).is_file():
+        if system == "posix" and identity == "vps":
             return "VPS"
     except Exception:
         pass
