@@ -101,6 +101,7 @@ def paper_wait_reason_summary(summary, *, max_reasons=12):
                 counts[row["reason_code"]] += row["count"]
     if observed > summary["sample_count"]:
         raise ValueError("inconsistent PAPER admission sample")
-    return {"sample_count": summary["sample_count"],
+    return {"scope": "ALL_PATTERNS_PAPER_AUTO",
+            "sample_count": summary["sample_count"],
             "truncated": summary["truncated"],
             "wait_reasons": {k: v for k, v in counts.items() if v}}
