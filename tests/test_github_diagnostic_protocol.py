@@ -1001,3 +1001,36 @@ def test_native_stage_journal_unproven_is_unknown(failure):
             return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in reversed(rows)))
         return SimpleNamespace(stdout=("b" if failure == "invocation" and len(calls) > 1 else "a") * 32)
     assert _read_native_stages(start, end, run=run) == {"state": "UNKNOWN"}
+
+
+def test_palantir_signed_aggregate_roundtrip_and_replay(context):
+    payload, _, kw, _, issuer, responder, claims, reads = context
+    wire = protocol.sign_request(dict(payload, operation="palantir_box_summary"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 4,
+                "counts": {"APPROVED": 2, "OPEN": 1}}
+    reply = protocol.process_request(wire, **kw, palantir_box_summary=lambda: snapshot)
+    assert protocol.verify_response(reply, expected_request=wire,
+        issuer_public=issuer.public_key(), responder_public=responder.public_key(),
+        audience=AUDIENCE, now=NOW) == snapshot
+    assert len(claims) == 1 and not reads
+    with pytest.raises(ValueError):
+        protocol.process_request(wire, **kw, palantir_box_summary=lambda: snapshot)
+
+
+def test_palantir_rejects_unavailable_reader_and_private_fields(context):
+    payload, _, kw, _, issuer, _, _, _ = context
+    wire = protocol.sign_request(dict(payload, operation="palantir_box_summary"),
+                                 issuer_key=issuer, audience=AUDIENCE, now=NOW)
+    with pytest.raises(ValueError, match="unavailable"):
+        protocol.process_request(wire, **kw)
+    # Separate reservation state for each invalid response attempt.
+    for raw in ({"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 1,
+                 "counts": {"APPROVED": 1}, "symbol": "PRIVATEUSDT"},
+                {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 1,
+                 "counts": {"APPROVED": True}},
+                {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 1,
+                 "counts": {"APPROVED": 2}}):
+        local = dict(kw, reserve=lambda rid, digest: True)
+        with pytest.raises(ValueError):
+            protocol.process_request(wire, **local, palantir_box_summary=lambda: raw)
