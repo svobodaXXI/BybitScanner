@@ -151,6 +151,17 @@ def main():
                             if current != previous:
                                 print("STATE", candle.end_ms, current, flush=True)
                                 previous = current
+                            # Small, durable progress receipt if the host stops early.
+                            # Read-only diagnostics: no changes to event ordering,
+                            # orders, Robot decisions, or replay lifecycle.
+                            if candle.end_ms % (30 * 60_000) == 0:
+                                print(
+                                    "CHECKPOINT", candle.end_ms,
+                                    "EVENTS", replay.processed,
+                                    "FILLS", len(session.account.fills),
+                                    "STATE", current,
+                                    flush=True,
+                                )
                 row = robot._store.get_robot_candidate(candidate.candidate_id)
                 print("PROCESSED", replay.processed, flush=True)
                 print("FILLS", session.account.fills, flush=True)
