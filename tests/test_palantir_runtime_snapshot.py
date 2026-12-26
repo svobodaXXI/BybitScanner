@@ -42,6 +42,33 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result, {"state": "OBSERVED", "pattern": "IKIGAI_BOX",
                                   "scanned": 3, "counts": {"APPROVED": 1, "OPEN": 1}})
 
+    def test_signed_protocol_accepts_real_store_aggregate(self):
+        import json
+        from Crypto.PublicKey import ECC
+        from tools import github_diagnostic_protocol as protocol
+
+        def decode(row):
+            return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                                   status=row["status"])
+        issuer, responder = ECC.generate(curve="Ed25519"), ECC.generate(curve="Ed25519")
+        now, audience = 1_800_000_000, "a" * 32
+        request = {"version": 1, "operation": "palantir_box_summary",
+                   "audience": audience, "request_id": "b" * 32,
+                   "issued_at": now - 1, "expires_at": now + 60}
+        wire = protocol.sign_request(request, issuer_key=issuer, audience=audience, now=now)
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            reply = protocol.process_request(
+                wire, issuer_public=issuer.public_key(), responder_key=responder,
+                audience=audience, clock=lambda: now, reserve=lambda rid, digest: True,
+                fetch=lambda url: (_ for _ in ()).throw(AssertionError("unexpected network")),
+                palantir_box_summary=lambda: _palantir_box_snapshot(self.store))
+        observed = protocol.verify_response(
+            reply, expected_request=wire, issuer_public=issuer.public_key(),
+            responder_public=responder.public_key(), audience=audience, now=now)
+        self.assertEqual(observed["counts"], {"APPROVED": 1, "OPEN": 1})
+        self.assertEqual(observed["scanned"], 3)
+        self.assertNotIn("candidate_id", repr(observed))
+
     def test_real_candidate_decoder_validates_hash(self):
         import hashlib
         from terminal.persistence.sqlite_store import _robot_candidate_from_row
