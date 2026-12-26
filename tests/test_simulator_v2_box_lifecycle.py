@@ -219,6 +219,36 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             session.step(last_candle if last_candle is not None else candle(31))
         return session
 
+    def test_native_box_source_only_never_shortcuts_paper_auto(self):
+        session = self._detected_session("box_source_only_auto")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.prepare_candidate(observation, source_only=True)
+            source = robot._store.get_robot_candidate(robot.current_candidate_id)
+            self.assertIsNotNone(source)
+            self.assertEqual(source.status, "BOX_PLAN_ONLY")
+            self.assertEqual(
+                source.signal_snapshot["decision_time_ms"],
+                observation.available_at_ms - 60_000,
+            )
+            self.assertEqual(
+                [c for c in robot._store.load_robot_candidates(robot.account_id)
+                 if c.status in ("APPROVED", "OPEN")], [],
+            )
+            self.assertEqual(session.account.fills, ())
+            self.assertEqual(session.exchange.events, ())
+            self.assertEqual(session.exchange.robot_limits, ())
+            self.assertEqual(session.exchange.robot_markets, ())
+            self.assertIsNone(session.exchange.robot_stop)
+            with self.assertRaisesRegex(ValueError, "forced historical admission"):
+                robot.prepare_candidate(
+                    observation, source_only=True,
+                    decision_time_ms=observation.available_at_ms,
+                    approved_at_ms=observation.available_at_ms,
+                )
+
     def test_historical_notice_reaches_canonical_owner_guard_without_mutation(self):
         session = self._detected_session("historical_owner_guard")
         observation = session.ikigai_scanner.observations[-1]
