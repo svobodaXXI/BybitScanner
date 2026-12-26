@@ -1494,7 +1494,7 @@ def test_native_entry_monitoring_get_returns_immutable_interval_counts():
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             assert json.load(response) == {
-                "ok": True, "intervals": [
+                "ok": True, "persistent_reasons": [], "intervals": [
                     {"start_ms": 1000, "end_ms": 61000, "counts": {"window_unproven": 3}}
                 ],
             }
