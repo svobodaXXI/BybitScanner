@@ -10,21 +10,21 @@ import json
 from urllib.request import ProxyHandler, build_opener
 
 from terminal.diary.palantir_closed_trade_selection import (
-    select_profitable_robot_replay_examples,
+    select_paper_closed_trades,
 )
 
-_FINREZ_URL = (
-    "http://127.0.0.1:8765/api/diary/ticker-finrez"
-    "?account_id=paper&owner=ROBOT&period=ALL"
-)
+_FINREZ_URL = "http://127.0.0.1:8765/api/diary/ticker-finrez?account_id=paper&owner=ROBOT&period=ALL"
+_MANUAL_FINREZ_URL = "http://127.0.0.1:8765/api/diary/ticker-finrez?account_id=paper&owner=MANUAL&period=ALL"
 _MAX_BYTES = 4_000_000
 
 
-def find_local_paper_replay_examples(*, limit: int = 10, opener=None):
+def find_local_paper_replay_examples(*, limit: int = 10, pattern=None, outcome="ALL", owner="ROBOT", opener=None):
     """Reuse the current localhost Finrez reader, without accessing files or mutating state."""
+    if owner not in {"ROBOT", "MANUAL"} or type(owner) is not str:
+        raise ValueError("unsupported PAPER owner")
     # Do not let a configured system proxy redirect the localhost read.
     client = opener if opener is not None else build_opener(ProxyHandler({}))
-    with client.open(_FINREZ_URL, timeout=3) as response:
+    with client.open(_FINREZ_URL if owner == "ROBOT" else _MANUAL_FINREZ_URL, timeout=3) as response:
         if response.status != 200:
             raise ValueError("local PAPER Diary unavailable")
         raw = response.read(_MAX_BYTES + 1)
@@ -33,7 +33,9 @@ def find_local_paper_replay_examples(*, limit: int = 10, opener=None):
     data = json.loads(raw)
     if type(data) is not dict or data.get("ok") is not True:
         raise ValueError("local PAPER Diary evidence unavailable")
-    return select_profitable_robot_replay_examples(data, limit=limit)
+    if data.get("owner") != owner:
+        raise ValueError("PAPER owner mismatch")
+    return select_paper_closed_trades(data, limit=limit, pattern=pattern, outcome=outcome)
 
 
 def main() -> int:
