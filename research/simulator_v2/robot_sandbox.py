@@ -568,7 +568,16 @@ class ConnectedSimulationRobot:
             received_at_ms=candle.end_ms, available_depth=1,
         )
 
+    def _auto_market_preflight_required(self) -> bool:
+        state = self._store.get_robot_autopilot_state(self.account_id)
+        return state is not None and state.mode == "PAPER_AUTO"
+
     def market_preflight(self, request, identity):
+        if (self._auto_market_preflight_required()
+                and self._historical_admission_preflight is None):
+            raise SimulationExecutionNotConnected(
+                "historical PAPER_AUTO MARKET preflight unavailable"
+            )
         if self._historical_admission_preflight is not None:
             result = self._historical_admission_preflight(request, identity)
             if type(getattr(result, "admitted", None)) is not bool:
@@ -592,6 +601,11 @@ class ConnectedSimulationRobot:
         raise RuntimeError("native Box MARKET identity is unavailable")
 
     def submit_market(self, request, identity):
+        if (self._auto_market_preflight_required()
+                and self._historical_admission_preflight is None):
+            raise SimulationExecutionNotConnected(
+                "historical PAPER_AUTO MARKET preflight unavailable"
+            )
         order_id = self._market_order_id(identity.command_id.value)
         if order_id in self._completed_market_ids:
             return CommandResult(
@@ -613,7 +627,11 @@ class ConnectedSimulationRobot:
         from robot_state_machine import initialize_state
         from scanner_geometry_cursor import build_scanner_geometry_cursor_anchor
         from terminal.application.robot_reentry_adapter import proven_pattern_entry
-        from terminal.application.robot_admission import candidate_snapshot_sha256
+        from terminal.application.robot_admission import (
+            candidate_snapshot_sha256,
+            _admit_scanner_candidate,
+            RobotReentryAdmissionRequest,
+        )
         from terminal.domain.models import Symbol
 
         self._require_open()
@@ -666,14 +684,26 @@ class ConnectedSimulationRobot:
             "signal_snapshot": snapshot,
         })
         with self._store.robot_admission_transaction():
-            row, created = self._store.create_robot_candidate(
-                candidate_id=candidate_id,
+            row, created = _admit_scanner_candidate(
+                candidate_id,
+                candidate={
+                    "status": "AVAILABLE",
+                    "symbol": observation.symbol,
+                    "timeframe": "5",
+                    "signal_snapshot": snapshot,
+                },
                 trading_account_id=self.account_id,
-                symbol=Symbol(observation.symbol),
-                status="APPROVED",
-                signal_snapshot=snapshot,
-                approved_at_ms=now,
-                updated_at_ms=now,
+                transaction_store=self._store,
+                clock_ms=self.virtual_clock_ms,
+                expected_snapshot_sha256=digest,
+                mark_legacy_approved=False,
+                reentry=RobotReentryAdmissionRequest(
+                    campaign_id=candidate_id + "-campaign",
+                    direction=proof.direction,
+                    frozen_thesis_sha256=digest,
+                    original_risk_budget_usdt=proof.risk_reservation_usdt,
+                    reserved_risk_usdt=proof.risk_reservation_usdt,
+                ),
             )
             if not created:
                 raise ValueError("historical Wedge already admitted")
@@ -684,16 +714,6 @@ class ConnectedSimulationRobot:
                 expected_revision=row.state_revision,
                 updated_at_ms=now,
             )
-            self._store.create_robot_reentry_campaign(
-                account=self.account_id,
-                campaign_id=candidate_id + "-campaign",
-                first_candidate_id=candidate_id,
-                frozen_thesis_sha256=digest,
-                direction=proof.direction,
-                original_risk_budget_usdt=proof.risk_reservation_usdt,
-                reserved_risk_usdt=proof.risk_reservation_usdt,
-                reserved_at_ms=now,
-            )
         self._source_candidate_id = candidate_id
         self._source_candidate_ids.append(candidate_id)
         return self._store.get_robot_candidate(candidate_id)
@@ -702,8 +722,18 @@ class ConnectedSimulationRobot:
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
         approved_at_ms: int | None = None,
+        source_only: bool = False,
     ) -> BoxSimulationPreview:
+        """Freeze a native BOX source; optionally defer admission to PAPER_AUTO.
+
+        source_only is not an ALLOW, an order authorization or a replay shortcut.
+        The default retains the explicitly execution-only regression behaviour.
+        """
         self._require_open()
+        if type(source_only) is not bool:
+            raise TypeError("explicit source-only mode required")
+        if source_only and (decision_time_ms is not None or approved_at_ms is not None):
+            raise ValueError("PAPER_AUTO source cannot use forced historical admission")
         if self.session.ikigai_scanner is None:
             raise TypeError("native Ikigai Scanner SIMULATION session required")
         if not self.can_admit:
@@ -719,8 +749,21 @@ class ConnectedSimulationRobot:
             ):
                 raise ValueError("invalid historical Box decision/admission times")
         else:
-            decision_time_ms = observation.available_at_ms
+            # PAPER Scanner freezes a source from the last CLOSED source bar;
+            # its decision_time_ms is that bar's OPEN, not its availability close.
+            # Execution-only legacy callers retain the old timestamp so their
+            # independent post-admission regression is not silently rewritten.
+            decision_time_ms = (
+                observation.available_at_ms
+                - (300_000 if observation.timeframe == "5m" else 60_000)
+                if source_only else observation.available_at_ms
+            )
             approved_at_ms = observation.available_at_ms
+        if source_only and (
+            observation.available_at_ms != now_ms
+            or observation.timeframe not in ("1m", "5m")
+        ):
+            raise ValueError("PAPER_AUTO source must arrive on its causal close")
         preview = self.session.preview_ikigai_grid(
             observation, self.terms,
             admission_at_ms=now_ms if historical else None,
@@ -748,15 +791,176 @@ class ConnectedSimulationRobot:
             structural_stop=None, created_at_ms=approved_at_ms,
             trading_account_id=self.account_id,
         )
+        if source_only:
+            self._source_candidate_id = source.candidate_id
+            if source.candidate_id not in self._source_candidate_ids:
+                self._source_candidate_ids.append(source.candidate_id)
+            return preview  # Source ONLY; PAPER_AUTO decision must be separate.
+        from terminal.application.robot_admission import (
+            _admit_box_plan_candidate,
+            box_plan_admission_handle,
+        )
+        with self._store.robot_admission_transaction():
+            _admit_box_plan_candidate(
+                box_plan_admission_handle(source.candidate_id),
+                database_path=None,
+                clock_ms=lambda: approved_at_ms,
+                transaction_store=self._store,
+                expected_snapshot_sha256=source.snapshot_sha256,
+                trading_account_id=self.account_id,
+            )
         self._source_candidate_id = source.candidate_id
         if source.candidate_id not in self._source_candidate_ids:
             self._source_candidate_ids.append(source.candidate_id)
-        self._store.handoff_box_plan_to_robot_for_account(
-            source.candidate_id, trading_account_id=self.account_id,
-            symbol=source.symbol, expected_snapshot_sha256=source.snapshot_sha256,
-            approved_at_ms=approved_at_ms,
-        )
         return preview
+
+    def arm_historical_paper_auto(self) -> None:
+        """Enable only this run-private PAPER_AUTO state; never touch PAPER."""
+        self._require_open()
+        now = self.virtual_clock_ms()
+        if (self._store.get_paper_account(self.account_id) is None
+                or self._store.get_robot_runtime_state(self.account_id) is None
+                or self.account_id.value != "simulation:" + self.session.account.simulation_run_id
+                or getattr(self._store, "_allow_simulation_box_accounts", False) is not True):
+            raise SimulationExecutionNotConnected("isolated PAPER_AUTO account unavailable")
+        state = self._store.get_robot_autopilot_state(self.account_id)
+        if state is None:
+            state = self._store.initialize_robot_autopilot_state(
+                self.account_id, updated_at_ms=0,
+            )
+        if state.mode == "PAPER_AUTO":
+            return
+        if state.mode != "OFF":
+            raise SimulationExecutionNotConnected("historical PAPER_AUTO mode transition refused")
+        self._store.update_robot_autopilot_state(
+            self.account_id, mode="PAPER_AUTO", reason="historical-simulation",
+            expected_version=state.version, updated_at_ms=now,
+        )
+
+    def _historical_box_candidate_fresh(self, symbol: str, snapshot: dict) -> bool | None:
+        """Use the PAPER freshness predicate on the already committed Scanner bars."""
+        import pattern_freshness
+
+        scanner = self.session.ikigai_scanner
+        if (scanner is None or symbol != self.session.account.symbol
+                or snapshot.get("pattern") != "IKIGAI_BOX"):
+            return None
+        try:
+            timeframe = str(snapshot["identity"]["timeframe"]) + "m"
+            bars = scanner._bars[timeframe]
+            source_open = snapshot["decision_time_ms"]
+            interval = 300_000 if timeframe == "5m" else 60_000
+            now = self.virtual_clock_ms()
+            if (not bars or not any(c.start_ms == source_open for c in bars)
+                    or bars[-1].end_ms > now):
+                return None
+            after = tuple({
+                "closed": True, "timeframe": timeframe.removesuffix("m"),
+                "time_ms": c.start_ms, "high": str(c.high),
+                "low": str(c.low), "close": str(c.close),
+            } for c in bars if c.start_ms >= source_open + interval)
+            return pattern_freshness.pattern_candidate_fresh(
+                snapshot, after, now_ms=now,
+            )
+        except (KeyError, ValueError, TypeError, ArithmeticError,
+                pattern_freshness.PatternFreshnessError):
+            return None
+
+    def decide_staged_box_paper_auto(self, *, protection_healthy=None):
+        """One canonical PAPER_AUTO arrival; a missing protection proof is WAIT."""
+        from terminal.application.robot_autopilot_shadow import (
+            SOURCE_BOX_PLAN, admit_arrived_auto_candidate,
+            prepare_arrival_portfolio,
+        )
+
+        self._require_open()
+        source_id = self.current_candidate_id
+        if source_id is None:
+            raise SimulationExecutionNotConnected("no historically frozen Box source")
+        source = self._store.get_robot_candidate(source_id)
+        if (source is None or source.trading_account_id != self.account_id
+                or source.status != "BOX_PLAN_ONLY"
+                or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"):
+            raise SimulationExecutionNotConnected("historical Box source unproven")
+        # A caller-supplied callback has no connection to the production
+        # coverage manager or its recent owner-ingress metrics.  In particular
+        # lambda: True must never authorize a historical admission. Until an
+        # independent, verified simulation ingress/coverage adapter exists,
+        # the canonical PAPER_AUTO policy receives UNKNOWN.
+        if protection_healthy is not None:
+            raise SimulationExecutionNotConnected(
+                "historical protection witness unavailable; arbitrary callback refused"
+            )
+        health = lambda: None
+        prepared = prepare_arrival_portfolio(
+            self._store_path, self.account_id, source=SOURCE_BOX_PLAN,
+            candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
+        )
+        if prepared is None:
+            return None
+        try:
+            return admit_arrived_auto_candidate(
+                self._store, self.account_id, source=SOURCE_BOX_PLAN,
+                candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
+                candidate_fresh=self._historical_box_candidate_fresh,
+                protection_healthy=health, prepared_arrival=prepared,
+                simulation_replay=True,
+            )
+        finally:
+            prepared.close()
+
+    def observe_closed_box_paper_auto(self, *, protection_healthy=None):
+        """Route every NEW committed BOX source through actual PAPER_AUTO.
+
+        Call after each successful session.step(M1). No caller-chosen pattern,
+        formation ID, approval time or ALLOW is accepted. A refused, invalid
+        or occupied candidate never becomes a virtual exchange order.
+        """
+        self._require_open()
+        if protection_healthy is not None:
+            raise SimulationExecutionNotConnected(
+                "historical protection witness unavailable; arbitrary callback refused"
+            )
+        clock = self.virtual_clock_ms()
+        scanner = self.session.ikigai_scanner
+        if scanner is None or self.session.last_committed_minute is None:
+            raise SimulationExecutionNotConnected("committed native Box Scanner required")
+        if self.session.last_committed_minute.end_ms != clock:
+            raise SimulationExecutionNotConnected("historical closed-M1 clock diverged")
+        state = self._store.get_robot_autopilot_state(self.account_id)
+        if state is None or state.mode != "PAPER_AUTO":
+            raise SimulationExecutionNotConnected("historical PAPER_AUTO not armed")
+        fresh = tuple(
+            observation for observation in scanner.observations
+            if observation.available_at_ms == clock
+        )
+        results = []
+        for observation in fresh:
+            if not self.can_admit:
+                results.append((observation.formation_id, "WAIT", "SYMBOL_OWNED"))
+                continue
+            try:
+                self.prepare_candidate(observation, source_only=True)
+            except (ValueError, TypeError) as error:
+                # A non-admissible source never becomes an approved candidate.
+                results.append((observation.formation_id, "SOURCE_REFUSED", type(error).__name__))
+                continue
+            decision = self.decide_staged_box_paper_auto(
+                protection_healthy=protection_healthy,
+            )
+            if decision is None:
+                raise SimulationExecutionNotConnected(
+                    "historical PAPER_AUTO arrival not evaluated"
+                )
+            results.append((
+                observation.formation_id,
+                decision.result.outcome,
+                decision.result.reason_code,
+            ))
+            if decision.candidate_created:
+                self._drive_robot()
+                self._synchronize_exchange()
+        return tuple(results)
 
     def admit(
         self, observation: IkigaiObservation, *,
