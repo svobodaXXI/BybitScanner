@@ -1,0 +1,9 @@
+# CR-NATIVE-ENTRY-MONITORING-001
+
+Owner authorized 2026-12-26.
+
+Extend CR-NATIVE-WINDOW-TELEMETRY-001 with bounded aggregate history of existing native stage/refusal events and a read-only diagnostic API. Reuse Prometheus Python client counter semantics and compatible upstream implementation/tests where appropriate; verify dependency compatibility and retain applicable license notices before copying code.
+
+Preserve existing diagnostic event semantics. Bound history and label cardinality; no per-candidate metric labels. No extra exchange subscriptions, REST requests to exchange, trading database writes, or changes to Admission, risk, STOP/TAKE, trading decisions or authority. Diagnostics must not affect entry decisions.
+
+Acceptance: focused tests for counter accuracy, history bounds, concurrent snapshots, diagnostic isolation and observer regression; harness verification. No merge or runtime deployment/restart authorized.
