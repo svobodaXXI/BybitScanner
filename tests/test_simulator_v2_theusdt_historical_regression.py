@@ -20,12 +20,13 @@ DATA = ROOT / "historical-data" / "THEUSDT"
     "Pinned THEUSDT historical archives unavailable locally",
 )
 class TheusdtHistoricalBoxRegressionTests(unittest.TestCase):
-    def test_native_four_entries_stop_and_flat_account(self):
+    def test_execution_only_four_entries_stop_and_flat_account(self):
         completed = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "research.simulator_v2.theusdt_box_historical_regression",
+                "--execution-only",
             ],
             cwd=ROOT,
             capture_output=True,
@@ -39,6 +40,7 @@ class TheusdtHistoricalBoxRegressionTests(unittest.TestCase):
         )
 
         lines = completed.stdout.splitlines()
+        self.assertIn("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", lines)
         self.assertIn("PRE_L2_TRADES_EXCLUDED 14", lines)
         self.assertTrue(any(
             line.startswith("OFFICIAL_M1_SHA256 ")
@@ -108,6 +110,22 @@ class TheusdtHistoricalBoxRegressionTests(unittest.TestCase):
                 "l2_stop_pending": False,
             },
         )
+
+
+class TheusdtPaperAutoParityGateTests(unittest.TestCase):
+    def test_fixed_admission_replay_refuses_strategy_parity_by_default(self):
+        completed = subprocess.run(
+            [sys.executable, "-m",
+             "research.simulator_v2.theusdt_box_historical_regression"],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn(
+            "HISTORICAL_PAPER_AUTO_PARITY_UNPROVEN",
+            completed.stdout + completed.stderr,
+        )
+        self.assertNotIn("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY",
+                         completed.stdout + completed.stderr)
 
 
 if __name__ == "__main__":
