@@ -184,7 +184,7 @@ class DiagnosticJournal:
 
     def run_once(self, *, enabled, issuer_public, responder_key, audience,
                  clock, fetch, transport, owner_status=None, paper_activity=None,
-                 palantir_box_summary=None):
+                 palantir_box_summary=None, palantir_pin_status=None):
         """Drain pending replies first, then consume at most one new request.
 
         The caller provides the trusted local enable decision and pinned keys.
