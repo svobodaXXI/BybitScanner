@@ -3,7 +3,7 @@ import json
 import unittest
 
 from tools.palantir_local_replay_examples import (
-    _FINREZ_URL, _MAX_BYTES, find_local_paper_replay_examples,
+    _FINREZ_URL, _MANUAL_FINREZ_URL, _MAX_BYTES, find_local_paper_replay_examples,
 )
 
 
@@ -58,6 +58,29 @@ class PalantirLocalReplayExamplesTests(unittest.TestCase):
         self.assertEqual(opener.requested, [(_FINREZ_URL, 3)])
         self.assertEqual(result["episodes"][0]["net_pnl_usdt"], "1.25")
         self.assertEqual(result["episodes"][0]["holding_ms"], 11000)
+
+    def test_filters_arbitrary_patterns_and_manual_reader(self):
+        report = {
+            "ok": True, "account_id": "paper", "owner": "MANUAL",
+            "source": "PAPER_EXECUTIONS_ATTRIBUTED",
+            "pnl_basis": "REALIZED_PRICE_MINUS_EXECUTION_FEES",
+            "source_revision": 5,
+            "attribution_coverage": {"status": "COMPLETE"},
+            "closed_episodes": [{
+                "trade_episode_id": "te_" + "b" * 24,
+                "symbol": "BTCUSDT", "cohort": "MANUAL",
+                "opened_at_ms": 1000, "closed_at_ms": 12000,
+                "pnl_usdt": "-1.0",
+            }],
+        }
+        opener = _Opener(_Response(json.dumps(report).encode()))
+        result = find_local_paper_replay_examples(
+            opener=opener, owner="MANUAL", outcome="LOSS", pattern="UNKNOWN")
+        self.assertEqual(opener.requested, [(_MANUAL_FINREZ_URL, 3)])
+        self.assertEqual(len(result["episodes"]), 1)
+        self.assertEqual(result["episodes"][0]["outcome"], "LOSS")
+        with self.assertRaises(ValueError):
+            find_local_paper_replay_examples(opener=opener, owner="SIMULATION")
 
     def test_does_not_interpret_missing_data_as_no_trades(self):
         for body in (b"", b"{}", b'{"ok":false}', b'{"ok":true}'):
