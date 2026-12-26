@@ -782,6 +782,7 @@ def admit_robot_candidate(
     mark_legacy_approved: bool = True,
     linked_mirror_parent_candidate_id: str | None = None,
     reentry: RobotReentryAdmissionRequest | None = None,
+    trading_account_id: TradingAccountId = PAPER_ACCOUNT_ID,
 ) -> tuple[RobotCandidateRecord, bool]:
     """Admit one approved Scanner candidate into authoritative SQLite state.
 
@@ -790,6 +791,24 @@ def admit_robot_candidate(
     A ``bp-`` handle names an immutable Ikigai Box plan (SQLite only, no JSON envelope).
     """
 
+    # The public entrypoint remains PAPER-only by default. A replay may use
+    # precisely the same Box admission transaction, but only on a private
+    # SIMULATION store, with an explicit virtual clock and no legacy writes.
+    if trading_account_id != PAPER_ACCOUNT_ID and (
+        not isinstance(trading_account_id, TradingAccountId)
+        or not trading_account_id.value.startswith("simulation:")
+        or not trading_account_id.value.removeprefix("simulation:")
+        or not str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX)
+        or transaction_store is None
+        or getattr(transaction_store, "_allow_simulation_box_accounts", False) is not True
+        or not transaction_store._box_account_allowed(trading_account_id)
+        or not transaction_store.in_robot_admission_transaction()
+        or clock_ms is None
+        or mark_legacy_approved
+        or linked_mirror_parent_candidate_id is not None
+    ):
+        raise RobotAdmissionRejected("SIMULATION Box admission requires isolated transaction")
+
     if str(candidate_id).startswith(BOX_PLAN_HANDLE_PREFIX):
         return _admit_box_plan_candidate(
             str(candidate_id), database_path=database_path, clock_ms=clock_ms,
@@ -797,6 +816,7 @@ def admit_robot_candidate(
             expected_snapshot_sha256=expected_snapshot_sha256,
             linked_mirror_parent_candidate_id=linked_mirror_parent_candidate_id,
             reentry=reentry,
+            trading_account_id=trading_account_id,
         )
 
     candidate = load_candidate(candidate_id, store_dir=store_dir)
