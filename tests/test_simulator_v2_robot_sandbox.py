@@ -430,6 +430,8 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual([e.kind for e in venue.events],
                 ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"] if partial
                 else ["SUBMITTED", "FILLED"])
+            if partial:
+                robot.after_committed_minute()
 
             opened = robot._store.get_robot_candidate(saved.candidate_id)
             self.assertEqual(opened.status, "OPEN")
