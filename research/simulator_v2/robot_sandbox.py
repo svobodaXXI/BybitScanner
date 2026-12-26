@@ -1697,6 +1697,12 @@ class ConnectedSimulationRobot:
                 if event.kind != "CANCELLED":
                     continue
                 candidate = self._store.get_robot_candidate(self._source_candidate_id)
+                if (candidate is not None and candidate.status == "OPEN"
+                        and (candidate.robot_state or {}).get("execution", {}).get("limit_order_id") == event.order_id
+                        and venue._active_protection is not None
+                        and venue._active_protection.entry.order_id == event.order_id
+                        and not self._store.load_active_paper_limits_for_account(self.account_id)):
+                    continue  # remainder retired after an authoritative partial fill
                 if (candidate is None or candidate.signal_snapshot.get("pattern")
                         not in ("Falling Wedge", "Rising Wedge")
                         or candidate.status != "APPROVED"
