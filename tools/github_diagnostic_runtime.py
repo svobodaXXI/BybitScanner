@@ -24,7 +24,8 @@ STATE_DIR = Path("/var/lib/bybitscanner-github-diagnostic")
 NAMES = ("bybitscanner-github-diagnostic.service", "bybitscanner-github-diagnostic.timer")
 SOURCES = ("tools/github_diagnostic_runtime.py", "tools/github_diagnostic_journal.py",
            "tools/github_diagnostic_protocol.py", "tools/github_diagnostic_transport.py",
-           "tools/github_status_reporter.py", "tools/vps_release_identity.py",
+           "tools/github_status_reporter.py", "tools/palantir_query_contract.py",
+           "tools/vps_release_identity.py",
            "tools/vps_gitless_release_activate.py")
 PINNED = SOURCES + tuple("deploy/systemd/" + name for name in NAMES)
 OWNER_SOURCES = ("tools/vps_owner_control.py", "tools/paper_maintenance.py",
@@ -374,6 +375,94 @@ def _read_native_stages(since_ms, until_ms, *, run=subprocess.run):
         return unknown
 
 
+def _palantir_box_snapshot(store, *, since_ms=None, until_ms=None):
+    """Bounded, consistent read using the store's verified candidate decoder."""
+    from terminal.domain.models import TradingAccountId
+    from terminal.persistence.sqlite_store import _robot_candidate_from_row
+    from tools.palantir_query_contract import candidate_status_summary
+
+    if (since_ms is None) != (until_ms is None):
+        raise ValueError("incomplete diagnostic time window")
+    if since_ms is not None and (type(since_ms) is not int or type(until_ms) is not int
+                                  or not 0 <= since_ms < until_ms
+                                  or until_ms - since_ms > 86_400_000):
+        raise ValueError("invalid diagnostic time window")
+    account = TradingAccountId("paper")
+    with store.read_snapshot():
+        if (store.get_robot_runtime_state(account) is None
+                or store.get_robot_autopilot_state(account) is None):
+            raise ValueError("PAPER runtime history unavailable")
+        if since_ms is None:
+            rows = store._connection.execute(
+                "SELECT * FROM robot_candidates WHERE trading_account_id=? "
+                "ORDER BY approved_at_ms, candidate_id LIMIT 2001", (account.value,),
+            ).fetchall()
+        else:
+            rows = store._connection.execute(
+                "SELECT * FROM robot_candidates WHERE trading_account_id=? "
+                "AND ((approved_at_ms >= ? AND approved_at_ms < ?) "
+                "OR status IN ('APPROVED', 'OPEN')) "
+                "ORDER BY approved_at_ms, candidate_id LIMIT 2001",
+                (account.value, since_ms, until_ms),
+            ).fetchall()
+        if len(rows) > 2000:
+            raise ValueError("candidate snapshot exceeds safe bound")
+        summary = candidate_status_summary(
+            (_robot_candidate_from_row(row) for row in rows), max_candidates=2000)
+        if since_ms is not None:
+            from tools.palantir_query_contract import paper_wait_reason_summary
+            admission = store.summarize_recent_robot_auto_decisions(
+                account, since_ms=since_ms, until_ms=until_ms, limit=1000, pattern="IKIGAI_BOX")
+            summary["admission"] = paper_wait_reason_summary(admission)
+    return {"state": "OBSERVED", **summary}
+
+
+def _read_palantir_box(*, root, manifest_path, expected_sha, fetch, clock, uid,
+                       env_file=Path("/etc/bybitscanner/paper.env")):
+    """Fail closed on release, source, database, or runtime identity ambiguity."""
+    unknown = {"state": "UNKNOWN"}
+    try:
+        if verify_release(root, manifest_path, require_protected_manifest=(uid == 0)) != expected_sha:
+            return unknown
+        from tools.stop_robot_runtime import _database_path, _environment
+        from terminal.persistence.sqlite_store import SQLiteStore
+        from tools.github_status_reporter import BACKEND
+
+        path = _database_path(root, _environment(env_file))
+        if not path.is_file() or path.is_symlink():
+            return unknown
+        before = fetch(BACKEND + "/api/health")
+        if (before.get("ok") is not True or before.get("component") != "paper_backend"
+                or before.get("mode") != "paper" or before.get("paper_live_safe") is not True
+                or before.get("build_sha") != expected_sha
+                or not isinstance(before.get("process_instance_id"), str)
+                or not before["process_instance_id"]):
+            return unknown
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                     timeout=1, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            deadline = time.monotonic() + 2
+            connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
+            store = SQLiteStore(connection, path, 1000)
+            if before.get("database_identity") != store.database_identity:
+                return unknown
+            now_ms = int(clock() * 1000)
+            result = _palantir_box_snapshot(
+                store, since_ms=max(0, now_ms - 86_400_000), until_ms=now_ms)
+        finally:
+            connection.close()
+        after = fetch(BACKEND + "/api/health")
+        identity_fields = ("ok", "component", "mode", "paper_live_safe", "build_sha",
+                           "process_instance_id", "database_identity")
+        if any(after.get(k) != before.get(k) for k in identity_fields):
+            return unknown
+        return result
+    except Exception:
+        return unknown
+
+
 def _read_paper_activity(*, root, manifest_path, expected_sha, fetch, clock, uid,
                          env_file=Path("/etc/bybitscanner/paper.env")):
     """One bounded off-owner read-only snapshot, with no public raw fields."""
@@ -469,6 +558,9 @@ def run_once(*, config_dir=CONFIG_DIR, root=ROOT, manifest_path=MANIFEST,
             owner_status=owner_status,
             paper_activity=lambda: _read_paper_activity(
                 root=root, manifest_path=manifest_path, expected_sha=config['release_sha'],
+                fetch=fetch, clock=clock, uid=uid),
+            palantir_box_summary=lambda: _read_palantir_box(
+                root=root, manifest_path=manifest_path, expected_sha=config["release_sha"],
                 fetch=fetch, clock=clock, uid=uid))
 
 

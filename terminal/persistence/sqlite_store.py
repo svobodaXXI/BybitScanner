@@ -5114,7 +5114,7 @@ class SQLiteStore:
     def summarize_recent_robot_auto_decisions(
         self, trading_account_id: TradingAccountId, *, since_ms: int,
         until_ms: int, limit: int = 1000,
-        include_reentry_breakdown: bool = False,
+        include_reentry_breakdown: bool = False, pattern: str | None = None,
     ) -> dict[str, object]:
         """Bounded observation, never an admission input or a full audit count.
 
@@ -5130,7 +5130,8 @@ class SQLiteStore:
                 or not 0 <= since_ms < until_ms <= 2**63 - 1
                 or until_ms - since_ms > 86_400_000
                 or type(limit) is not int or not 1 <= limit <= 2000
-                or type(include_reentry_breakdown) is not bool):
+                or type(include_reentry_breakdown) is not bool
+                or (pattern is not None and pattern != 'IKIGAI_BOX')):
             raise ValueError("invalid bounded PAPER admission observation")
         # Fixed projections only; never interpolate caller-controlled text.
         columns = "evaluated_at_ms, mode, outcome, reason_code"
@@ -5146,8 +5147,9 @@ class SQLiteStore:
             f"""SELECT {columns}
                FROM robot_auto_decisions
                WHERE trading_account_id=? AND evaluated_at_ms>=? AND evaluated_at_ms<?
+               {"AND pattern=?" if pattern is not None else ""}
                ORDER BY evaluated_at_ms DESC, decision_id DESC LIMIT ?""",
-            (trading_account_id.value, since_ms, until_ms, limit + 1),
+            (trading_account_id.value, since_ms, until_ms, *([pattern] if pattern is not None else []), limit + 1),
         ).fetchall()
         truncated = len(rows) > limit
         rows = rows[:limit]
