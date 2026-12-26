@@ -19,14 +19,18 @@ sys.stderr = sys.stdout
 # Historical market execution after a forced candidate handoff is NOT PAPER_AUTO.
 # Fail closed by default: callers must explicitly opt in to the narrow
 # execution-only regression. This switch never authorizes or emulates admission.
-if sys.argv[1:] != ["--execution-only"]:
+_MODE = sys.argv[1:]
+if _MODE not in (["--execution-only"], ["--auto-admission-audit"]):
     raise SystemExit(
-        "HISTORICAL_PAPER_AUTO_PARITY_UNPROVEN: the pinned BOX candidate uses "
-        "a fixed admission boundary; pass --execution-only only to test "
-        "post-admission virtual execution, not trading-strategy parity"
+        "HISTORICAL_PAPER_AUTO_PARITY_UNPROVEN: choose --auto-admission-audit "
+        "to replay Scanner -> PAPER_AUTO decisions without trading, or "
+        "--execution-only for forced post-admission exchange regression"
     )
 sys.argv = [sys.argv[0]]
-print("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
+if _MODE == ["--execution-only"]:
+    print("EXECUTION_ONLY_NOT_PAPER_AUTO_PARITY", flush=True)
+else:
+    print("AUTO_ADMISSION_AUDIT_ONLY_NO_TRADE_PARITY", flush=True)
 
 
 def ms(day, hour=0, minute=0):
@@ -87,6 +91,77 @@ try:
     ) * grid_step
     if quantity / 4 < minimum:
         raise ValueError("Research BOX slot below instrument minimum")
+
+    if _MODE == ["--auto-admission-audit"]:
+        # This is the first causal admission slice, NOT a trade simulation.
+        # It deliberately does not supply a protection HEALTHY witness or
+        # MARKET preflight. Unknown evidence remains WAIT; no virtual orders.
+        import json
+        from collections import Counter
+        from research.simulator_v2.session import VirtualReplaySession
+        from research.simulator_v2.ikigai_observer import IkigaiScannerConfig
+        from research.simulator_v2.ikigai_plan_preview import BoxSimulationRiskTerms
+        from research.simulator_v2.robot_sandbox import ConnectedSimulationRobot
+
+        session = VirtualReplaySession(
+            simulation_run_id="theusdt-paper-auto-observation",
+            symbol=symbol, initial_balance=Decimal("1000"),
+            ikigai_scanner_config=IkigaiScannerConfig(timeframes=("5m",)),
+            execution_mode="OHLC_M1",
+        )
+        terms = BoxSimulationRiskTerms(
+            tick_size=tick, working_quantity=quantity,
+            quantity_step=step, minimum_quantity=minimum,
+            maximum_notional_usdt=Decimal("1000"),
+            maximum_loss_usdt=Decimal("300"),
+            entry_fee_rate=Decimal("0.0006"),
+            exit_fee_rate=Decimal("0.0006"),
+            adverse_stop_slippage_per_unit=Decimal("0"),
+            additional_cost_allowance_usdt=Decimal("0"),
+        )
+        decisions = []
+        robot = None
+        try:
+            for candle in candles:
+                session.step(candle)
+                if robot is None:
+                    robot = ConnectedSimulationRobot(
+                        session, tick_size=tick, terms=terms,
+                    )
+                    robot.arm_historical_paper_auto()
+                decisions.extend(robot.observe_closed_box_paper_auto())
+            counts = Counter(outcome for _, outcome, _ in decisions)
+            from terminal.application.robot_autopilot import OUTCOME_ALLOW
+            if (counts.get(OUTCOME_ALLOW, 0)
+                    or session.account.fills
+                    or session.exchange.events
+                    or session.exchange.robot_limits
+                    or session.exchange.robot_markets
+                    or session.exchange.robot_stop is not None):
+                raise RuntimeError("AUTO_AUDIT_UNAUTHORIZED_EXECUTION")
+            print(json.dumps({
+                "contour": "HISTORICAL_SCANNER_TO_PAPER_AUTO_ADMISSION_AUDIT",
+                "namespace": "SIMULATION",
+                "not_trade_parity": True,
+                "protection_evidence": "UNAVAILABLE",
+                "market_preflight": "UNAVAILABLE",
+                "closed_m1": len(candles),
+                "official_m1_sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+                "auto_outcomes": dict(sorted(counts.items())),
+                "source_refusals": [
+                    {"formation_id": fid, "reason": why}
+                    for fid, outcome, why in decisions
+                    if outcome == "SOURCE_REFUSED"
+                ][:20],
+                "durable_auto_decisions": robot._store.count_robot_auto_decisions(
+                    robot.account_id),
+                "fills": len(session.account.fills),
+                "venue_events": len(session.exchange.events),
+            }, sort_keys=True))
+        finally:
+            if robot is not None:
+                robot.close()
+        sys.exit(0)
 
     tree = ast.parse(source.read_text(encoding="utf-8-sig"))
 
@@ -204,6 +279,8 @@ try:
     sys.argv = [str(source), str(root), "--episode", "RAREUSDT"]
     namespace["main"]()
 
+except SystemExit:
+    raise
 except BaseException:
     traceback.print_exc(file=sys.stdout)
     sys.exit(1)
