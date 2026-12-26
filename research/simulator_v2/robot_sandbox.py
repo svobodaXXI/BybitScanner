@@ -882,9 +882,16 @@ class ConnectedSimulationRobot:
                 or source.status != "BOX_PLAN_ONLY"
                 or source.signal_snapshot.get("pattern") != "IKIGAI_BOX"):
             raise SimulationExecutionNotConnected("historical Box source unproven")
-        if protection_healthy is not None and not callable(protection_healthy):
-            raise TypeError("protection health must be an authoritative callback")
-        health = protection_healthy if protection_healthy is not None else (lambda: None)
+        # A caller-supplied callback has no connection to the production
+        # coverage manager or its recent owner-ingress metrics.  In particular
+        # lambda: True must never authorize a historical admission. Until an
+        # independent, verified simulation ingress/coverage adapter exists,
+        # the canonical PAPER_AUTO policy receives UNKNOWN.
+        if protection_healthy is not None:
+            raise SimulationExecutionNotConnected(
+                "historical protection witness unavailable; arbitrary callback refused"
+            )
+        health = lambda: None
         prepared = prepare_arrival_portfolio(
             self._store_path, self.account_id, source=SOURCE_BOX_PLAN,
             candidate_ref=source_id, clock_ms=self.virtual_clock_ms,
@@ -910,6 +917,10 @@ class ConnectedSimulationRobot:
         or occupied candidate never becomes a virtual exchange order.
         """
         self._require_open()
+        if protection_healthy is not None:
+            raise SimulationExecutionNotConnected(
+                "historical protection witness unavailable; arbitrary callback refused"
+            )
         clock = self.virtual_clock_ms()
         scanner = self.session.ikigai_scanner
         if scanner is None or self.session.last_committed_minute is None:
