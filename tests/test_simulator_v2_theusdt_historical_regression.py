@@ -150,6 +150,7 @@ class TheusdtHistoricalAutoAdmissionAuditTests(unittest.TestCase):
         self.assertEqual(report["market_preflight"], "UNAVAILABLE")
         self.assertNotIn("ALLOW", report["auto_outcomes"])
         self.assertTrue(report["l2_is_not_protection_health"])
+        self.assertTrue(report["l2_delivered_to_native_exchange"])
         self.assertGreater(report["l2_archive_frames_validated"], 0)
         self.assertIsInstance(report["first_l2_ms"], int)
         self.assertEqual(
