@@ -378,6 +378,8 @@ class ConnectedSimulationRobot:
             release_entry_coverage=lambda _symbol: None,
             incident_dir=Path(self._temporary.name) / "incidents",
         )
+        if self._instrument is not None:
+            self._monitor.bind_wedge_native_first_entry()
 
     def _require_open(self) -> None:
         if self._closed:
