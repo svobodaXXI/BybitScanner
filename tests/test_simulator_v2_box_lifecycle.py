@@ -242,6 +242,14 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.exchange.robot_limits, ())
             self.assertEqual(session.exchange.robot_markets, ())
             self.assertIsNone(session.exchange.robot_stop)
+            robot.arm_historical_paper_auto()
+            decision = robot.decide_staged_box_paper_auto()
+            self.assertIsNotNone(decision)
+            self.assertEqual(decision.result.outcome, "WAIT")
+            self.assertEqual(decision.result.reason_code, "PROTECTION_HEALTH_UNKNOWN")
+            self.assertIsNone(decision.candidate)
+            self.assertEqual(robot._store.count_robot_auto_decisions(robot.account_id), 1)
+            self.assertEqual(session.account.fills, ())
             with self.assertRaisesRegex(ValueError, "forced historical admission"):
                 robot.prepare_candidate(
                     observation, source_only=True,
