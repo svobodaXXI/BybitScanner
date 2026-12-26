@@ -99,7 +99,7 @@ def _request(payload: dict, audience: str, now: int) -> None:
     if type(payload) is not dict:
         raise ValueError("invalid diagnostic request")
     operation = payload.get("operation")
-    if operation in ("observe", "paper_activity"):
+    if operation in ("observe", "paper_activity", "palantir_box_summary"):
         fields = _REQUEST_FIELDS
     elif operation == "owner_status" and _owner_identity(payload):
         fields = _REQUEST_FIELDS | OWNER_STATUS_FIELDS
@@ -196,11 +196,47 @@ def _safe_paper_activity(raw, request, observed_at):
     return raw
 
 
+def _safe_palantir_box_summary(raw):
+    """Public aggregate only: no candidate identifiers or raw fields."""
+    if type(raw) is dict and raw == {"state": "UNKNOWN"}:
+        return raw
+    expected = {"state", "pattern", "scanned_all_patterns", "counts", "admission"}
+    if (type(raw) is not dict or set(raw) != expected
+            or raw["state"] != "OBSERVED" or raw["pattern"] != "IKIGAI_BOX"
+            or type(raw["scanned_all_patterns"]) is not int or not 0 <= raw["scanned_all_patterns"] <= 2000
+            or type(raw["counts"]) is not dict or len(raw["counts"]) > 16):
+        raise ValueError("unsafe Palantir summary")
+    total = 0
+    for status, count in raw["counts"].items():
+        if (type(status) is not str or re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", status) is None
+                or type(count) is not int or not 1 <= count <= 2000):
+            raise ValueError("unsafe Palantir status count")
+        total += count
+    if total > raw["scanned_all_patterns"]:
+        raise ValueError("inconsistent Palantir summary")
+    admission = raw["admission"]
+    if (type(admission) is not dict
+            or set(admission) != {"scope", "sample_count", "truncated", "wait_reasons"}
+            or admission["scope"] != "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT"
+            or type(admission["sample_count"]) is not int
+            or not 0 <= admission["sample_count"] <= 1000
+            or type(admission["truncated"]) is not bool
+            or type(admission["wait_reasons"]) is not dict
+            or not set(admission["wait_reasons"]) <= {
+                "PORTFOLIO_AGGREGATE_CAP", "REENTRY_THESIS_UNPROVEN", "SYMBOL_OWNED"}
+            or any(type(n) is not int or n < 1 for n in admission["wait_reasons"].values())
+            or sum(admission["wait_reasons"].values()) > admission["sample_count"]):
+        raise ValueError("unsafe Palantir admission aggregate")
+    return raw
+
+
 def _safe_reply(snapshot, request, observed_at=None):
     if request["operation"] == "observe":
         return _safe_snapshot(snapshot)
     if request["operation"] == "paper_activity":
         return _safe_paper_activity(snapshot, request, observed_at)
+    if request["operation"] == "palantir_box_summary":
+        return _safe_palantir_box_summary(snapshot)
     return _safe_owner_snapshot(snapshot, request)
 
 
@@ -213,7 +249,7 @@ def sign_request(payload: dict, *, issuer_key: EccKey, audience: str, now: int) 
 def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey,
                     audience: str, clock: Callable[[], int],
                     reserve: Callable[[str, str], bool], fetch: Callable[[str], dict],
-                    owner_status=None, paper_activity=None) -> bytes:
+                    owner_status=None, paper_activity=None, palantir_box_summary=None) -> bytes:
     """Verify before even reading a local API. No automatic runtime action.
 
     reserve must atomically/durably consume the ID+digest (including across
@@ -236,6 +272,10 @@ def process_request(wire: bytes, *, issuer_public: EccKey, responder_key: EccKey
         if paper_activity is None:
             raise ValueError("PAPER activity reader unavailable")
         snapshot = paper_activity()
+    elif request["operation"] == "palantir_box_summary":
+        if palantir_box_summary is None:
+            raise ValueError("Palantir reader unavailable")
+        snapshot = _safe_palantir_box_summary(palantir_box_summary())
     else:
         if owner_status is None:
             raise ValueError("owner status reader unavailable")
