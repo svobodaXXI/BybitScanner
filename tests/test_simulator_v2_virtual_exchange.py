@@ -286,6 +286,43 @@ class VirtualExchangeTests(unittest.TestCase):
         self.assertEqual([e.kind for e in exchange.events],
                          ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"])
 
+    def test_historical_wedge_unfilled_expiry_across_minute(self):
+        from research.simulator_v2.virtual_exchange import (
+            LimitRequest, ProtectedLimitRequest,
+        )
+        exchange = VirtualExchange(
+            account=self.setup_exchange().account,
+            execution_mode="HISTORICAL_L2",
+        )
+        exchange.on_closed_minute(bar(0))
+        stamp = 2 * MINUTE_MS - 10
+        bids, asks = ((D("99"), D("38")),), ((D("100"), D("38")),)
+        exchange.on_historical_book(BookState(
+            "BTCUSDT", stamp, stamp, 1, 1, bids, asks))
+        request = ProtectedLimitRequest(
+            LimitRequest(order_id="wedge_unfilled", side="BUY",
+                         quantity=D("1"), limit_price=D("98")),
+            D("95"), D("105"),
+        )
+        exchange.submit_protected_limit(request, submitted_at_ms=stamp + 1)
+        self.assertIsNone(exchange.match_historical_wedge_submission(
+            request.entry.order_id))
+        expiry = stamp + 5000
+        exchange.set_historical_entry_expiry(request.entry.order_id, expiry)
+        exchange.on_closed_minute(bar(1))
+        self.assertIsNotNone(exchange.pending)
+        for seq, at in ((2, expiry), (3, expiry + 1)):
+            self.assertIsNone(exchange.on_historical_book(BookState(
+                "BTCUSDT", at, at, seq, seq, bids, asks)))
+            if at == expiry:
+                self.assertIsNotNone(exchange.pending)
+        self.assertIsNone(exchange.pending)
+        self.assertIsNone(exchange._pending_protection)
+        self.assertIsNone(exchange._active_protection)
+        self.assertFalse(exchange.account.fills)
+        self.assertEqual([e.kind for e in exchange.events],
+                         ["SUBMITTED", "CANCELLED"])
+
     def test_historical_residual_depth_rejects_reuse(self):
         levels = ((D("100"), D("1")), (D("102"), D("3")))
         consumed = ((D("100"), D("1")), (D("102"), D("1")))
