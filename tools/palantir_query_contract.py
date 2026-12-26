@@ -57,7 +57,10 @@ def candidate_status_summary(states, *, pattern="IKIGAI_BOX", max_candidates=200
         scanned += 1
         if scanned > max_candidates:
             raise ValueError("candidate summary exceeds safe bound")
-        candidate_pattern = getattr(candidate, "pattern_type", None)
+        snapshot = getattr(candidate, "signal_snapshot", None)
+        if type(snapshot) is not dict:
+            raise ValueError("verified candidate snapshot unavailable")
+        candidate_pattern = snapshot.get("pattern")
         if type(candidate_pattern) is not str:
             raise ValueError("candidate pattern classification unavailable")
         if candidate_pattern != pattern:
