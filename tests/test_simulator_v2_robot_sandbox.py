@@ -9,7 +9,8 @@ from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, IsolatedSimulationRobot, SimulationExecutionNotConnected, _BlockedExecutionPort,
 )
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import Category, TradingAccountId
+from terminal.exchange.events import InstrumentSnapshot
 
 
 def minute(index, close="100"):
@@ -17,6 +18,16 @@ def minute(index, close="100"):
     return Candle(
         start_ms=index * 60_000, interval_ms=60_000,
         open=c, high=c + 1, low=c - 1, close=c, volume=D("1"),
+    )
+
+
+def _instrument(symbol):
+    # Keep the isolated simulator fixture free of the HTTP runtime dependency.
+    return InstrumentSnapshot(
+        Category.LINEAR, symbol, "LinearPerpetual", "Trading",
+        "ACCEPT", "USDT", "USDT", D("0.1"), D("1000000"),
+        D("0.1"), D("0.001"), D("100"), D("50"),
+        D("0.001"), D("5"),
     )
 
 
@@ -81,7 +92,6 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_historical_wedge_adapter(self):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
-        from tests.test_robot_paper_acceptance import _instrument
         from research.simulator_v2.causal_ingress import CausalIngress
         from research.simulator_v2.causal_timeline import MarketEvent
         from research.simulator_v2.virtual_exchange import BookState
@@ -217,7 +227,6 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def _verify_wedge_lifecycle(self, exit_kind, *, partial=False):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
-        from tests.test_robot_paper_acceptance import _instrument
         from research.simulator_v2.causal_ingress import CausalIngress
         from research.simulator_v2.causal_timeline import MarketEvent
         from research.simulator_v2.virtual_exchange import BookState
