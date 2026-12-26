@@ -26,7 +26,7 @@ class PalantirQueryContractTests(unittest.TestCase):
                 SimpleNamespace(signal_snapshot={"pattern": "WEDGE"}, status="APPROVED"),
                 SimpleNamespace(signal_snapshot={"pattern": "IKIGAI_BOX"}, status="WAITING_BREAKOUT")]
         summary = candidate_status_summary(rows)
-        self.assertEqual(summary, {"pattern": "IKIGAI_BOX", "scanned": 3,
+        self.assertEqual(summary, {"pattern": "IKIGAI_BOX", "scanned_all_patterns": 3,
                                    "counts": {"APPROVED": 1, "WAITING_BREAKOUT": 1}})
         self.assertNotIn("DO_NOT_LEAK", repr(summary))
         with self.assertRaises(ValueError):
