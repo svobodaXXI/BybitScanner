@@ -2,7 +2,7 @@
 
 import unittest
 
-from terminal.runtime.native_entry_refusal_monitor import persistent_native_entry_reasons
+from terminal.runtime.native_entry_refusal_monitor import persistent_native_entry_reasons, native_entry_agent_snapshot
 
 
 class PersistentNativeEntryReasonTests(unittest.TestCase):
@@ -40,6 +40,40 @@ class PersistentNativeEntryReasonTests(unittest.TestCase):
     def test_invalid_thresholds_fail_closed(self):
         with self.assertRaises(ValueError):
             persistent_native_entry_reasons((), consecutive=0)
+
+
+    def test_agent_snapshot_top_reasons_persistence_and_freshness(self):
+        history = tuple(
+            (i * 60_000, (i + 1) * 60_000,
+             (("window_unproven", i + 3), ("other", 1)))
+            for i in range(3)
+        )
+        result = native_entry_agent_snapshot(history, now_ms=190_000)
+        self.assertEqual(result["status"], "OBSERVED")
+        self.assertEqual(result["window"]["age_ms"], 10_000)
+        self.assertEqual(result["top_reasons"][0], {"reason": "window_unproven", "count": 12})
+        self.assertEqual(result["persistent_reasons"][0]["total_count"], 12)
+        self.assertEqual(result["evidence_limitations"], [])
+        self.assertEqual(native_entry_agent_snapshot(history, now_ms=400_000)["status"], "STALE")
+
+    def test_agent_snapshot_empty_gapped_and_bounded(self):
+        self.assertEqual(native_entry_agent_snapshot((), now_ms=0)["status"],
+                         "NO_COMPLETED_INTERVALS")
+        history = (
+            (0, 60_000, (("a", 3),)),
+            (120_000, 180_000, (("a", 3),)),
+            (180_000, 240_000, (("a", 3),)),
+        )
+        result = native_entry_agent_snapshot(history, now_ms=240_000)
+        self.assertEqual(result["window"]["gaps"], 1)
+        self.assertIn("interval_gaps", result["evidence_limitations"])
+        self.assertEqual(result["persistent_reasons"], [])
+        many = tuple((i * 60_000, (i + 1) * 60_000,
+                      tuple((f"reason_{j}", 1) for j in range(20)))
+                     for i in range(70))
+        result = native_entry_agent_snapshot(many, now_ms=70 * 60_000)
+        self.assertEqual(result["window"]["completed_intervals"], 60)
+        self.assertEqual(len(result["top_reasons"]), 10)
 
 
 if __name__ == "__main__":
