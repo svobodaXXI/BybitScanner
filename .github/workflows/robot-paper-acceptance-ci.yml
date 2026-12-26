@@ -95,6 +95,8 @@ on:
       - "robot_restart_recovery.py"
       - "tests/test_robot_restart_recovery.py"
       - "tests/test_terminal_paper_http.py"
+      - "tests/test_native_entry_refusal_monitor.py"
+      - "terminal/runtime/native_entry_refusal_monitor.py"
       - "tests/test_terminal_persistence.py"
       - "tests/test_robot_approved_historical_limit_proof.py"
       - "tests/test_terminal_mode_account_preference.py"
@@ -391,6 +393,8 @@ jobs:
           python -m pytest -q
           tests/test_terminal_paper_http.py
           -k "robot_protection_coverage_manager or native_entry_monitoring_get"
+      - name: Verify persistent native ENTRY refusal detection
+        run: python -m unittest -v tests.test_native_entry_refusal_monitor
       - name: Run PAPER shutdown protection evidence acceptance
         run: >-
           python -m pytest -q
