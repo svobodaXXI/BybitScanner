@@ -932,7 +932,7 @@ class ConnectedSimulationRobot:
                 self.prepare_candidate(observation, source_only=True)
             except (ValueError, TypeError) as error:
                 # A non-admissible source never becomes an approved candidate.
-                results.append((observation.formation_id, "REJECT", type(error).__name__))
+                results.append((observation.formation_id, "SOURCE_REFUSED", type(error).__name__))
                 continue
             decision = self.decide_staged_box_paper_auto(
                 protection_healthy=protection_healthy,
