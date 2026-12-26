@@ -219,6 +219,33 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             session.step(last_candle if last_candle is not None else candle(31))
         return session
 
+    def test_closed_historical_box_auto_uses_every_scanner_signal_no_forced_admission(self):
+        session = self._detected_session("historical_auto_all_signals")
+        observation = session.ikigai_scanner.observations[-1]
+        with ConnectedSimulationRobot(
+            session, tick_size=D("0.01"), terms=terms(),
+        ) as robot:
+            robot.arm_historical_paper_auto()
+            decisions = robot.observe_closed_box_paper_auto()
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(decisions[0], (
+                observation.formation_id, "WAIT", "PROTECTION_HEALTH_UNKNOWN",
+            ))
+            source = robot._store.get_robot_candidate(robot.current_candidate_id)
+            self.assertEqual(source.status, "BOX_PLAN_ONLY")
+            self.assertEqual(
+                source.signal_snapshot["decision_time_ms"],
+                observation.available_at_ms - 60_000,
+            )
+            self.assertEqual(robot.observe_closed_box_paper_auto(), decisions)
+            self.assertEqual(robot._store.count_robot_auto_decisions(robot.account_id), 1)
+            self.assertEqual(
+                [c for c in robot._store.load_robot_candidates(robot.account_id)
+                 if c.status in ("APPROVED", "OPEN")], [],
+            )
+            self.assertEqual(session.account.fills, ())
+            self.assertFalse(session.exchange.events)
+
     def test_native_box_source_only_never_shortcuts_paper_auto(self):
         session = self._detected_session("box_source_only_auto")
         observation = session.ikigai_scanner.observations[-1]
