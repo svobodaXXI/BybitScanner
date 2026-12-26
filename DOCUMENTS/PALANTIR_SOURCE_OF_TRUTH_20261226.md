@@ -22,6 +22,13 @@
 | Текущий процесс и идентичность | `/api/health` и существующий `tools/github_diagnostic_runtime.py` | Проверять release SHA, process instance, DB identity до и после чтения |
 | Подписанный транспорт | `tools/github_diagnostic_protocol.py`, `github_diagnostic_journal.py`, `github_diagnostic_transport.py` | Не создавать второй транспорт, очередь или протокол авторизации |
 
+## Семантика сверки: не подменять доказательства
+
+- `terminal/application/reconciliation.py:ReconciliationCoordinator` владеет восстановлением по нормализованным биржевым свидетельствам. Его `TrustState.CONVERGED` — результат процедуры, не автоматическая гарантия свежести на момент диагностического запроса.
+- `SQLiteStore.begin_reconciliation` записывает `outcome='in_progress'` и `completed_at_ms=NULL`. Наличие checkpoint **само по себе не подтверждает** завершённую сверку.
+- Палантир должен использовать `get_reconciliation_checkpoint(position_key)` для конкретного счёта/категории/символа/индекса, а не сопоставлять записи по одному символу. `sync_state`, `updated_at_ms`, `outcome`, `completed_at_ms` и `exchange_snapshot_at_ms` — отдельные факты с разной семантикой.
+- До установления действующего в Роботе правила свежести и доказанной связи checkpoint с текущей projection **не вводить собственный TTL, эвристику CONVERGED или статус «позиция синхронизирована»**. Возвращать UNKNOWN; не выдавать пустой набор за доказанный FLAT.
+
 ## Граница и пробелы
 
 - Название «дневник» не означает, что он авторитетен для **текущей открытой позиции**: D1 реконструирует эпизоды по исполнениям. Авторитетная локальная позиционная проекция доступна через `SQLiteStore.load_open_position_projections`, но без проверки свежести сверки её нельзя выдавать за подтверждённое биржевое состояние.
