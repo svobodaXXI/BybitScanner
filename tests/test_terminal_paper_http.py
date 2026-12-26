@@ -1480,6 +1480,38 @@ def test_health_get_unimportable_config_is_not_acceptance_ready_and_stays_200():
     assert body["paper_live_safe"] is True
 
 
+def test_native_entry_monitoring_get_returns_immutable_interval_counts():
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.native_entry_monitoring_observer = SimpleNamespace(
+        _native_stage_history=((1000, 61000, (("window_unproven", 3),)),)
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/robot/native-entry-monitoring"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert json.load(response) == {
+                "ok": True, "intervals": [
+                    {"start_ms": 1000, "end_ms": 61000, "counts": {"window_unproven": 3}}
+                ],
+            }
+        server.native_entry_monitoring_observer = None
+        try:
+            urllib.request.urlopen(url, timeout=5)
+        except HTTPError as error:
+            assert error.code == 503
+            assert json.load(error)["error"] == "native_entry_monitoring_disabled"
+        else:
+            raise AssertionError("disabled monitoring returned success")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_robot_protection_health_get_returns_ingress_diagnostics():
     class CoverageHealth:
         def health(self):
