@@ -34,6 +34,33 @@ class TrustedPalantirIssuerTests(unittest.TestCase):
             responder_public=self.responder.public_key(), audience=self.audience,
             now=1800000003), {"state": "UNKNOWN"})
 
+    def test_observed_aggregate_is_signed_and_private_fields_rejected(self):
+        wire = make_request(self.public, self.request, self.issuer.seed.hex(), 1800000001)
+        aggregate = {
+            "state": "OBSERVED", "pattern": "IKIGAI_BOX",
+            "scanned_all_patterns": 3, "counts": {"APPROVED": 2},
+            "admission": {
+                "scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
+                "sample_count": 2, "truncated": False,
+                "wait_reasons": {"SYMBOL_OWNED": 1}}}
+        def respond(snapshot):
+            return protocol.process_request(
+                wire, issuer_public=self.issuer.public_key(), responder_key=self.responder,
+                audience=self.audience, clock=lambda: 1800000002,
+                reserve=lambda *_: True, fetch=lambda *_: {},
+                palantir_box_summary=lambda: snapshot)
+        reply = respond(aggregate)
+        self.assertEqual(protocol.verify_response(
+            reply, expected_request=wire, issuer_public=self.issuer.public_key(),
+            responder_public=self.responder.public_key(), audience=self.audience,
+            now=1800000003), aggregate)
+        for unsafe in ({**aggregate, "candidate_id": "private"},
+                       {**aggregate, "counts": {"APPROVED": 4}},
+                       {**aggregate, "admission": {
+                           **aggregate["admission"], "wait_reasons": {"SYMBOL_OWNED": 3}}}):
+            with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
+                respond(unsafe)
+
     def test_rejects_commands_and_unbounded_query(self):
         for operation in ("start", "sql", "owner_status"):
             with self.subTest(operation=operation), self.assertRaises(ValueError):
