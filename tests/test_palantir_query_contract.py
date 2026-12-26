@@ -22,9 +22,9 @@ class PalantirQueryContractTests(unittest.TestCase):
         self.assertEqual(self.query, original)
 
     def test_candidate_projection_is_bounded_and_excludes_private_data(self):
-        rows = [SimpleNamespace(pattern_type="IKIGAI_BOX", status="APPROVED", secret="DO_NOT_LEAK"),
-                SimpleNamespace(pattern_type="WEDGE", status="APPROVED"),
-                SimpleNamespace(pattern_type="IKIGAI_BOX", status="WAITING_BREAKOUT")]
+        rows = [SimpleNamespace(signal_snapshot={"pattern": "IKIGAI_BOX", "secret": "DO_NOT_LEAK"}, status="APPROVED"),
+                SimpleNamespace(signal_snapshot={"pattern": "WEDGE"}, status="APPROVED"),
+                SimpleNamespace(signal_snapshot={"pattern": "IKIGAI_BOX"}, status="WAITING_BREAKOUT")]
         summary = candidate_status_summary(rows)
         self.assertEqual(summary, {"pattern": "IKIGAI_BOX", "scanned": 3,
                                    "counts": {"APPROVED": 1, "WAITING_BREAKOUT": 1}})
@@ -32,7 +32,7 @@ class PalantirQueryContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             candidate_status_summary(rows, max_candidates=2)
         with self.assertRaises(ValueError):
-            candidate_status_summary([SimpleNamespace(pattern_type="IKIGAI_BOX", status="private")])
+            candidate_status_summary([SimpleNamespace(signal_snapshot={"pattern": "IKIGAI_BOX"}, status="private")])
 
     def test_runtime_address_must_match_local_owner(self):
         self.assertEqual(validate_query(self.query, expected_runtime_id="a" * 32), self.query)
