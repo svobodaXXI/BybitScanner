@@ -151,6 +151,15 @@ class TheusdtHistoricalAutoAdmissionAuditTests(unittest.TestCase):
         self.assertNotIn("ALLOW", report["auto_outcomes"])
         self.assertTrue(report["l2_is_not_protection_health"])
         self.assertGreater(report["l2_archive_frames_validated"], 0)
+        self.assertIsInstance(report["first_l2_ms"], int)
+        self.assertEqual(
+            sum(report["l2_arrival_status_counts"].values()),
+            sum(report["auto_outcomes"].values()),
+        )
+        self.assertEqual(
+            report["l2_arrival_status_counts"],
+            {"BEFORE_ARCHIVE_L2": 4, "L2_FRESH": 1},
+        )
         self.assertEqual(
             len(report["l2_arrival_evidence"]),
             sum(report["auto_outcomes"].values()),
