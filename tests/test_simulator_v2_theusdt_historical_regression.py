@@ -1,5 +1,6 @@
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -110,6 +111,46 @@ class TheusdtHistoricalBoxRegressionTests(unittest.TestCase):
                 "l2_stop_pending": False,
             },
         )
+
+
+@unittest.skipUnless(
+    os.environ.get("BYBITSCANNER_RUN_THEUSDT_AUTO_AUDIT") == "1"
+    and all((DATA / name).is_file() for name in (
+        "THEUSDT_kline_1m_2026-11-27_2026-11-30.csv",
+        "THEUSDT2026-11-29.csv.gz",
+        "2026-11-29_THEUSDT_ob200.data.zip",
+    )),
+    "Explicit archive-backed PAPER_AUTO audit opt-in required",
+)
+class TheusdtHistoricalAutoAdmissionAuditTests(unittest.TestCase):
+    def test_scanner_arrivals_do_not_force_entry_or_forge_protection(self):
+        completed = subprocess.run(
+            [sys.executable, "-m",
+             "research.simulator_v2.theusdt_box_historical_regression",
+             "--auto-admission-audit"],
+            cwd=ROOT, capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(
+            completed.returncode, 0,
+            (completed.stdout + "\\n" + completed.stderr)[-6000:],
+        )
+        lines = completed.stdout.splitlines()
+        self.assertIn("AUTO_ADMISSION_AUDIT_ONLY_NO_TRADE_PARITY", lines)
+        reports = [
+            json.loads(line) for line in lines
+            if line.startswith("{") and '"auto_outcomes"' in line
+        ]
+        self.assertEqual(len(reports), 1)
+        report = reports[0]
+        self.assertEqual(report["contour"],
+                         "HISTORICAL_SCANNER_TO_PAPER_AUTO_ADMISSION_AUDIT")
+        self.assertTrue(report["not_trade_parity"])
+        self.assertEqual(report["closed_m1"], 1980)
+        self.assertEqual(report["protection_evidence"], "UNAVAILABLE")
+        self.assertEqual(report["market_preflight"], "UNAVAILABLE")
+        self.assertNotIn("ALLOW", report["auto_outcomes"])
+        self.assertEqual(report["fills"], 0)
+        self.assertEqual(report["venue_events"], 0)
 
 
 class TheusdtPaperAutoParityGateTests(unittest.TestCase):
