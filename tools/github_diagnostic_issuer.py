@@ -36,7 +36,7 @@ def make_request(public, request, seed, now):
                                     {"request_id", "issued_at", "expires_at"} | protocol.OWNER_STATUS_FIELDS,
                                     {"request_id", "issued_at", "expires_at", "operation"})):
         raise ValueError("invalid issuer configuration")
-    if "operation" in request and request["operation"] != "paper_activity":
+    if "operation" in request and request["operation"] not in ("paper_activity", "palantir_box_summary"):
         raise ValueError("invalid issuer configuration")
     key = eddsa.import_private_key(bytes.fromhex(seed))
     if key.public_key().export_key(format="raw").hex() != public["issuer_public"]:
