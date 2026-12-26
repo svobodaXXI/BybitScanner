@@ -64,11 +64,10 @@ class PalantirQueryContractTests(unittest.TestCase):
 class PalantirIssuerIntegrationTests(unittest.TestCase):
     def test_trusted_issuer_signs_fixed_box_operation_and_rejects_commands(self):
         from Crypto.PublicKey import ECC
-        from Crypto.Signature import eddsa
         from tools.github_diagnostic_issuer import make_request
         issuer = ECC.generate(curve="Ed25519")
         responder = ECC.generate(curve="Ed25519")
-        seed = eddsa.export_private_key(issuer, format="raw").hex()
+        seed = issuer.seed.hex()
         public = {"audience": "a" * 32,
                   "issuer_public": issuer.public_key().export_key(format="raw").hex(),
                   "responder_public": responder.public_key().export_key(format="raw").hex()}
