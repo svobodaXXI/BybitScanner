@@ -156,7 +156,8 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
                 wire, issuer_public=issuer.public_key(), responder_key=responder,
                 audience=audience, clock=lambda: now, reserve=lambda rid, digest: True,
                 fetch=lambda url: (_ for _ in ()).throw(AssertionError("unexpected network")),
-                palantir_box_summary=lambda: _palantir_box_snapshot(self.store))
+                palantir_box_summary=lambda: _palantir_box_snapshot(
+                    self.store, since_ms=1, until_ms=4))
         observed = protocol.verify_response(
             reply, expected_request=wire, issuer_public=issuer.public_key(),
             responder_public=responder.public_key(), audience=audience, now=now)
