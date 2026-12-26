@@ -57,7 +57,10 @@ def candidate_status_summary(states, *, pattern="IKIGAI_BOX", max_candidates=200
         scanned += 1
         if scanned > max_candidates:
             raise ValueError("candidate summary exceeds safe bound")
-        if getattr(candidate, "pattern_type", None) != pattern:
+        candidate_pattern = getattr(candidate, "pattern_type", None)
+        if type(candidate_pattern) is not str:
+            raise ValueError("candidate pattern classification unavailable")
+        if candidate_pattern != pattern:
             continue
         status = getattr(candidate, "status", None)
         if type(status) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", status):
