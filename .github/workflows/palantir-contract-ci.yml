@@ -8,6 +8,7 @@ on:
       - 'tools/github_diagnostic_issuer.py'
       - 'tools/github_diagnostic_journal.py'
       - 'tools/github_diagnostic_runtime.py'
+      - 'terminal/persistence/sqlite_store.py'
       - 'tests/test_github_diagnostic_protocol.py'
       - 'tests/test_palantir_runtime_snapshot.py'
       - 'tests/test_palantir_query_contract.py'
