@@ -6,6 +6,8 @@ on:
     paths:
       - "telegram_review.py"
       - "telegram_monitoring.py"
+      - "native_entry_telegram_alerts.py"
+      - "tests/test_native_entry_telegram_alerts.py"
       - "robot_telegram_feed.py"
       - "terminal/application/robot_control.py"
       - "terminal/runtime/paper_http_server.py"
@@ -47,6 +49,8 @@ jobs:
           tests/test_telegram_robot_control.py
           tests/test_robot_telegram_feed.py
           tests/test_robot_close_all_state_authority.py
+          native_entry_telegram_alerts.py
+          tests/test_native_entry_telegram_alerts.py
       - name: Existing Telegram Robot transport contract
         run: >-
           python -m unittest -v
@@ -55,3 +59,5 @@ jobs:
           tests.test_robot_telegram_feed
           tests.test_robot_close_all_state_authority
           tests.test_robot_control
+      - name: Native ENTRY Telegram alert deduplication
+        run: python -m unittest -v tests.test_native_entry_telegram_alerts

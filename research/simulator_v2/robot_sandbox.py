@@ -346,6 +346,7 @@ class ConnectedSimulationRobot:
         self._source_candidate_ids: list[str] = []
         self._completed_market_ids: set[str] = set()
         self._historical_event_clock_ms: int | None = None
+        self._historical_cancel_event_index = 0
         self._temporary = TemporaryDirectory(prefix="bybitscanner-simulation-box-")
         self._store_path = Path(self._temporary.name) / "simulation.sqlite3"
         self._store = SQLiteStore.open(
@@ -378,6 +379,8 @@ class ConnectedSimulationRobot:
             release_entry_coverage=lambda _symbol: None,
             incident_dir=Path(self._temporary.name) / "incidents",
         )
+        if self._instrument is not None:
+            self._monitor.bind_wedge_native_first_entry()
 
     def _require_open(self) -> None:
         if self._closed:
@@ -1688,6 +1691,41 @@ class ConnectedSimulationRobot:
         if self._source_candidate_id is None:
             return
         venue = self.session.exchange
+        if venue.execution_mode == "HISTORICAL_L2":
+            events = venue.events
+            for event in events[self._historical_cancel_event_index:]:
+                if event.kind != "CANCELLED":
+                    continue
+                candidate = self._store.get_robot_candidate(self._source_candidate_id)
+                if (candidate is not None and candidate.status == "OPEN"
+                        and (candidate.robot_state or {}).get("execution", {}).get("limit_order_id") == event.order_id
+                        and venue._active_protection is not None
+                        and venue._active_protection.entry.order_id == event.order_id
+                        and not self._store.load_active_paper_limits_for_account(self.account_id)):
+                    continue  # remainder retired after an authoritative partial fill
+                if (candidate is None or candidate.signal_snapshot.get("pattern")
+                        not in ("Falling Wedge", "Rising Wedge")
+                        or candidate.status != "APPROVED"
+                        or event.virtual_time_ms > self.virtual_clock_ms()):
+                    raise SimulationExecutionNotConnected(
+                        "historical Wedge cancellation ownership mismatch")
+                active = self._store.load_active_paper_limits_for_account(self.account_id)
+                if len(active) != 1 or active[0].order_id.value != event.order_id:
+                    raise SimulationExecutionNotConnected(
+                        "historical Wedge cancellation order mismatch")
+                digest = hashlib.sha256(
+                    f"{self._source_candidate_id}\\0historical-wedge-ttl\\0{event.order_id}".encode()
+                ).hexdigest()[:32]
+                self._store.cancel_paper_limit(
+                    client_action_id=f"wedge-ttl-cancel-{digest}",
+                    request_fingerprint=hashlib.sha256(
+                        f"{self.account_id.value}\\0{event.order_id}\\0{event.virtual_time_ms}".encode()
+                    ).hexdigest(),
+                    order_id=OrderId(event.order_id),
+                    trading_account_id=self.account_id,
+                    updated_at_ms=event.virtual_time_ms,
+                )
+            self._historical_cancel_event_index = len(events)
         plan = venue._active_protection
         if venue.execution_mode == "HISTORICAL_L2" and plan is not None:
             candidate = self._store.get_robot_candidate(self._source_candidate_id)
@@ -1739,6 +1777,16 @@ class ConnectedSimulationRobot:
                 ):
                     raise SimulationExecutionNotConnected(
                         "historical Wedge protection ownership mismatch")
+                return
+        if venue.execution_mode == "HISTORICAL_L2" and venue.pending is not None:
+            candidate = self._store.get_robot_candidate(self._source_candidate_id)
+            if (candidate is not None and candidate.signal_snapshot.get("pattern")
+                    in ("Falling Wedge", "Rising Wedge")):
+                active = self._store.load_active_paper_limits_for_account(self.account_id)
+                if (candidate.status != "APPROVED" or len(active) != 1
+                        or active[0].order_id.value != venue.pending.order_id):
+                    raise SimulationExecutionNotConnected(
+                        "historical Wedge pending ownership mismatch")
                 return
         ownership = self._store.load_box_order_ownership(self._source_candidate_id)
         roles = {item.order_id.value: item.role for item in ownership}

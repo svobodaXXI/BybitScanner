@@ -842,6 +842,14 @@ class PatternFlowObserver:
             self._native_stage_log_ms = now
         if now - self._native_stage_log_ms < 60_000:
             return
+        # Publish immutable interval snapshots; readers never touch live counters.
+        try:
+            history = getattr(self, "_native_stage_history", ())
+            interval = (self._native_stage_log_ms, now,
+                        tuple(sorted(self._native_stage_counts.items())))
+            self._native_stage_history = (*history[-59:], interval)
+        except Exception:
+            pass  # Diagnostics must not affect entry decisions.
         LOGGER.info("Native PAPER entry stages: %s", json.dumps(self._native_stage_counts, sort_keys=True))
         samples = getattr(self, "_native_window_samples", [])
         if samples:

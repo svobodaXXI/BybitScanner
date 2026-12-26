@@ -1480,6 +1480,97 @@ def test_health_get_unimportable_config_is_not_acceptance_ready_and_stays_200():
     assert body["paper_live_safe"] is True
 
 
+def test_native_entry_monitoring_get_returns_immutable_interval_counts():
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.native_entry_monitoring_observer = SimpleNamespace(
+        _native_stage_history=((1000, 61000, (("window_unproven", 3),)),)
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/robot/native-entry-monitoring"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            assert json.load(response) == {
+                "ok": True, "persistent_reasons": [], "intervals": [
+                    {"start_ms": 1000, "end_ms": 61000, "counts": {"window_unproven": 3}}
+                ],
+            }
+        server.native_entry_monitoring_observer = None
+        try:
+            urllib.request.urlopen(url, timeout=5)
+        except HTTPError as error:
+            assert error.code == 503
+            assert json.load(error)["error"] == "native_entry_monitoring_disabled"
+        else:
+            raise AssertionError("disabled monitoring returned success")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+
+
+def test_native_entry_agent_snapshot_get_returns_compact_evidence():
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+
+    now_ms = int(time.time() * 1000)
+    history = ((now_ms - 60_000, now_ms - 1_000,
+                (("window_unproven", 4),)),)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.native_entry_monitoring_observer = SimpleNamespace(_native_stage_history=history)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/robot/native-entry-agent-snapshot"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            result = json.load(response)
+        assert result["ok"] is True
+        assert result["schema"] == "NATIVE_ENTRY_AGENT_SNAPSHOT_V1"
+        assert result["status"] == "OBSERVED"
+        assert result["top_reasons"] == [{"reason": "window_unproven", "count": 4}]
+        assert result["persistent_reasons"] == []
+        server.native_entry_monitoring_observer = None
+        with pytest.raises(HTTPError) as error:
+            urllib.request.urlopen(url, timeout=5)
+        assert error.value.code == 503
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_native_entry_monitoring_get_reports_persistent_reason():
+    from types import SimpleNamespace
+
+    history = tuple(
+        (i * 60_000, (i + 1) * 60_000,
+         (("window_unproven", 3 + i), ("isolated", 1)))
+        for i in range(3)
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaperHttpHandler)
+    server.native_entry_monitoring_observer = SimpleNamespace(_native_stage_history=history)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/api/robot/native-entry-monitoring"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            result = json.load(response)
+        assert result["persistent_reasons"] == [
+            {"reason": "window_unproven", "intervals": 3, "total_count": 12,
+             "start_ms": 0, "end_ms": 180_000}
+        ]
+        assert len(result["intervals"]) == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_robot_protection_health_get_returns_ingress_diagnostics():
     class CoverageHealth:
         def health(self):

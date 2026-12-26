@@ -9,7 +9,8 @@ from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.robot_sandbox import (
     ConnectedSimulationRobot, IsolatedSimulationRobot, SimulationExecutionNotConnected, _BlockedExecutionPort,
 )
-from terminal.domain.models import TradingAccountId
+from terminal.domain.models import Category, TradingAccountId
+from terminal.exchange.events import InstrumentSnapshot
 
 
 def minute(index, close="100"):
@@ -17,6 +18,16 @@ def minute(index, close="100"):
     return Candle(
         start_ms=index * 60_000, interval_ms=60_000,
         open=c, high=c + 1, low=c - 1, close=c, volume=D("1"),
+    )
+
+
+def _instrument(symbol):
+    # Keep the isolated simulator fixture free of the HTTP runtime dependency.
+    return InstrumentSnapshot(
+        Category.LINEAR, symbol, "LinearPerpetual", "Trading",
+        "ACCEPT", "USDT", "USDT", D("0.1"), D("1000000"),
+        D("0.1"), D("0.001"), D("100"), D("50"),
+        D("0.001"), D("5"),
     )
 
 
@@ -78,10 +89,15 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def test_wedge_simulation_take_lifecycle(self):
         self._verify_wedge_lifecycle("TAKE")
 
+    def test_historical_rising_wedge_adapter(self):
+        self._verify_historical_wedge_adapter("Rising Wedge")
+
     def test_historical_wedge_adapter(self):
+        self._verify_historical_wedge_adapter("Falling Wedge")
+
+    def _verify_historical_wedge_adapter(self, pattern):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
-        from tests.test_robot_paper_acceptance import _instrument
         from research.simulator_v2.causal_ingress import CausalIngress
         from research.simulator_v2.causal_timeline import MarketEvent
         from research.simulator_v2.virtual_exchange import BookState
@@ -114,7 +130,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual(runtime.mode, "ROBOT_RUNNING")
             self.assertEqual(runtime.recovery_status, "READY")
             snapshot = {
-                "pattern": "Falling Wedge",
+                "pattern": pattern,
                 "geometry": {
                     "current_index": 100,
                     "upper_line": {"slope": -2, "intercept": 303},
@@ -164,7 +180,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
             observation = SimpleNamespace(
                 simulation_run_id="wedge-candidate",
                 symbol=raw.symbol.value,
-                pattern="Falling Wedge",
+                pattern=pattern,
                 formation_id="historical-wedge-test",
                 scanner_filter_approved=True,
                 robot_geometry_ready=True,
@@ -187,6 +203,26 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertEqual(saved.signal_snapshot["geometry"], geometry)
                 with self.assertRaises(ValueError):
                     robot.prepare_wedge_candidate(observation)
+                self.assertTrue(robot._monitor._wedge_first_targeting(saved))
+                retired_state = dict(saved.robot_state)
+                retired_state["phase"] = "RETEST_DETECTED"
+                robot._store.save_robot_candidate_state(
+                    saved.candidate_id, status="APPROVED",
+                    robot_state=retired_state, expected_revision=saved.state_revision,
+                    updated_at_ms=observation.available_at_ms,
+                )
+                robot._monitor.tick()
+                retired = robot._store.get_robot_candidate(saved.candidate_id)
+                self.assertEqual(retired.status, "INVALIDATED")
+                self.assertEqual(
+                    retired.robot_state["execution"]["stopped_without_entry_reason"],
+                    "WEDGE_LEGACY_UNOWNED_ENTRY_RETIRED",
+                )
+                self.assertEqual(session.account.fills, ())
+                self.assertFalse(session.exchange.events)
+
+    def test_wedge_unfilled_native_order_ownership(self):
+        self._verify_wedge_lifecycle("UNFILLED")
 
     def test_wedge_partial_stop_lifecycle(self):
         self._verify_wedge_lifecycle("STOP", partial=True)
@@ -197,7 +233,6 @@ class NativeRobotSandboxTests(unittest.TestCase):
     def _verify_wedge_lifecycle(self, exit_kind, *, partial=False):
         from terminal.domain.models import Symbol
         from dataclasses import replace as replace_fields
-        from tests.test_robot_paper_acceptance import _instrument
         from research.simulator_v2.causal_ingress import CausalIngress
         from research.simulator_v2.causal_timeline import MarketEvent
         from research.simulator_v2.virtual_exchange import BookState
@@ -370,6 +405,25 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 ((D("102"), depth), (D("103"), D("1000"))),
             ))
             ingress.advance_decision_cut(now)
+            if exit_kind == "UNFILLED":
+                venue = session.exchange
+                with patch.object(venue, "match_historical_wedge_submission",
+                                  return_value=None):
+                    self.assertTrue(robot._dispatch_simulation_wedge(
+                        observer, saved, runtime.version,
+                    ))
+                committed = robot._store.get_robot_candidate(saved.candidate_id)
+                intent = committed.robot_state["execution"]["wedge_impulse_intent"]
+                self.assertIsNotNone(venue.pending)
+                self.assertEqual(venue.pending.order_id, intent["order_id"])
+                self.assertEqual(len(robot._store.load_active_paper_limits_for_account(
+                    robot.account_id)), 1)
+                robot._synchronize_exchange()
+                self.assertIsNotNone(venue.pending)
+                self.assertEqual(venue.pending.order_id, intent["order_id"])
+                self.assertFalse(venue._robot_limits)
+                self.assertEqual(session.account.fills, ())
+                return
             self.assertTrue(robot._dispatch_simulation_wedge(
                 observer, saved, runtime.version,
             ))
@@ -391,6 +445,8 @@ class NativeRobotSandboxTests(unittest.TestCase):
             self.assertEqual([e.kind for e in venue.events],
                 ["SUBMITTED", "PARTIALLY_FILLED", "CANCELLED"] if partial
                 else ["SUBMITTED", "FILLED"])
+            if partial:
+                robot.after_committed_minute()
 
             opened = robot._store.get_robot_candidate(saved.candidate_id)
             self.assertEqual(opened.status, "OPEN")
