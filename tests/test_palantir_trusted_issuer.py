@@ -71,5 +71,28 @@ class TrustedPalantirIssuerTests(unittest.TestCase):
                          self.issuer.seed.hex(), 1800000001)
 
 
+
+    def test_signed_pin_status_and_rejects_private_fields(self):
+        request = {**self.request, "operation": "palantir_pin_status"}
+        wire = make_request(self.public, request, self.issuer.seed.hex(), 1800000001)
+        for state in ("MATCHED", "MISMATCH", "DISABLED", "UNCONFIGURED", "UNPROVEN"):
+            with self.subTest(state=state):
+                reply = protocol.process_request(
+                    wire, issuer_public=self.issuer.public_key(), responder_key=self.responder,
+                    audience=self.audience, clock=lambda: 1800000002,
+                    reserve=lambda *_: True, fetch=lambda *_: {},
+                    palantir_pin_status=lambda: {"state": state})
+                self.assertEqual(protocol.verify_response(
+                    reply, expected_request=wire, issuer_public=self.issuer.public_key(),
+                    responder_public=self.responder.public_key(), audience=self.audience,
+                    now=1800000002), {"state": state})
+        with self.assertRaises(ValueError):
+            protocol.process_request(
+                wire, issuer_public=self.issuer.public_key(), responder_key=self.responder,
+                audience=self.audience, clock=lambda: 1800000002,
+                reserve=lambda *_: True, fetch=lambda *_: {},
+                palantir_pin_status=lambda: {"state": "MATCHED", "config": "SECRET"})
+
+
 if __name__ == "__main__":
     unittest.main()
