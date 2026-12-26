@@ -26,6 +26,27 @@ TARGET = 1792878600000  # 2026-10-24 21:50 UTC
 FIRST_DAY_END = 1792886400000  # 2026-10-25 00:00 UTC
 DAY_END = 1792972800000  # 2026-10-26 00:00 UTC
 REPLAY_END = 1792972740000  # 2026-10-25 23:59 UTC
+TRADE_WINDOW_MS = 60 * 60_000  # bounded one-hour taker windows
+
+
+
+def iter_hourly_taker_events(path, *, symbol, sha256, start_ms, end_ms):
+    """Reuse pinned trade windows rather than materializing an entire day.
+
+    Original archives may be reverse chronological. Each half-open window
+    preserves the existing source validation and bounded trade budget.
+    """
+    day_ms = 24 * TRADE_WINDOW_MS
+    if not 0 <= start_ms < end_ms or start_ms // day_ms != (end_ms - 1) // day_ms:
+        raise ValueError("one UTC-day trade range required")
+    cursor = start_ms
+    while cursor < end_ms:
+        boundary = min(end_ms, (cursor // TRADE_WINDOW_MS + 1) * TRADE_WINDOW_MS)
+        yield from iter_pinned_taker_events(
+            path, symbol=symbol, sha256=sha256,
+            start_ms=cursor, end_ms=boundary,
+        )
+        cursor = boundary
 
 
 
@@ -116,12 +137,12 @@ def main():
             ),
         )
         trades = chain(
-            iter_pinned_taker_events(
+            iter_hourly_taker_events(
                 root / "AXISUSDT2026-10-24.csv.gz",
                 symbol=SYMBOL, sha256=args.trade_sha256,
                 start_ms=TARGET - 300000, end_ms=FIRST_DAY_END,
             ),
-            iter_pinned_taker_events(
+            iter_hourly_taker_events(
                 root / "AXISUSDT2026-10-25.csv.gz",
                 symbol=SYMBOL, sha256=args.trade_sha256_next,
                 start_ms=FIRST_DAY_END, end_ms=REPLAY_END,
