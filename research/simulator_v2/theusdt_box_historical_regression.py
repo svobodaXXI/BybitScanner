@@ -155,6 +155,7 @@ try:
             last_book = None
             event_count = 0
             next_event = next(l2_source, None)
+            first_l2_ms = next_event.available_ms if next_event is not None else None
             l2_arrivals = []
             for at_ms, formation_id in sorted(decision_stamps):
                 while next_event is not None and next_event.available_ms <= at_ms:
@@ -166,11 +167,19 @@ try:
                     if last_book is not None and last_book.available_at_ms <= at_ms
                     else None
                 )
+                status = (
+                    "BEFORE_ARCHIVE_L2" if (
+                        first_l2_ms is not None and at_ms < first_l2_ms
+                    ) else "NO_PROVEN_L2" if age_ms is None
+                    else "L2_STALE" if age_ms > 2000
+                    else "L2_FRESH"
+                )
                 l2_arrivals.append({
                     "formation_id": formation_id,
                     "at_ms": at_ms,
                     "l2_age_ms": age_ms,
-                    "l2_within_2000ms": age_ms is not None and age_ms <= 2000,
+                    "l2_within_2000ms": status == "L2_FRESH",
+                    "source_status": status,
                 })
             # Consume and validate the rest of the selected L200 window too;
             # otherwise a late gap could be hidden from the archive audit.
@@ -202,6 +211,10 @@ try:
                 "auto_outcomes": dict(sorted(counts.items())),
                 "auto_reason_codes": dict(sorted(reasons.items())),
                 "l2_archive_frames_validated": event_count,
+                "first_l2_ms": first_l2_ms,
+                "l2_arrival_status_counts": dict(sorted(Counter(
+                    item["source_status"] for item in l2_arrivals
+                ).items())),
                 "l2_arrival_evidence": l2_arrivals,
                 "l2_is_not_protection_health": True,
                 "source_refusals": [
