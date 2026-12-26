@@ -1105,7 +1105,7 @@ class L200WindowTests(unittest.TestCase):
 
                     crossing = simulated.boundary_crossing
                     prints = data["tape"]["prints"]
-                    stamp = crossing.book_event_at_ms + 1
+                    stamp = crossing.book_event_at_ms
                     self.assertLess(stamp, window[1])
                     extra = replace(
                         prints[-2], trade_id="continuation",
@@ -1131,7 +1131,7 @@ class L200WindowTests(unittest.TestCase):
                     self.assertIsNotNone(continued.boundary_crossing)
                     self.assertEqual(
                         continued.boundary_crossing.last_outside_print_at_ms, stamp)
-                    self.assertLess(
+                    self.assertEqual(
                         continued.boundary_crossing.book_event_at_ms, stamp)
                     record.trading_account_id = paper_account
                     strict = join_wedge_recent_prints(
