@@ -65,7 +65,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
             result = _palantir_box_snapshot(self.store, since_ms=3, until_ms=4)
         self.assertEqual(result["scanned"], 1)
-        self.assertEqual(result["counts"], {})
+        self.assertEqual(result["counts"], {"OPEN": 1})
 
     def test_invalid_window_rejected_before_database_read(self):
         for since, until in [(1, 1), (-1, 2), (1, 86_400_002),
