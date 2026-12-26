@@ -52,6 +52,21 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result["scanned"], 3)
         self.assertEqual(result["counts"], {"APPROVED": 1, "OPEN": 1})
 
+    def test_old_closed_excluded_but_old_open_retained(self):
+        self.db.execute("PRAGMA query_only=OFF")
+        self.db.execute("UPDATE robot_candidates SET status='CLOSED' WHERE candidate_id='a'")
+        self.db.execute("UPDATE robot_candidates SET status='CLOSED' WHERE candidate_id='b'")
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        def decode(row):
+            import json
+            return SimpleNamespace(signal_snapshot=json.loads(row["signal_snapshot_json"]),
+                                   status=row["status"])
+        with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
+            result = _palantir_box_snapshot(self.store, since_ms=2, until_ms=3)
+        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["counts"], {})
+
     def test_invalid_window_rejected_before_database_read(self):
         for since, until in [(1, 1), (-1, 2), (1, 86_400_002),
                              (True, 5), (1, None)]:
