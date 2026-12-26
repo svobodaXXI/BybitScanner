@@ -223,7 +223,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
                         other._store.get_robot_candidate(saved.candidate_id)
                     )
                     with self.assertRaises(ValueError):
-                    robot.prepare_wedge_candidate(observation)
+                        robot.prepare_wedge_candidate(observation)
                 self.assertTrue(robot._monitor._wedge_first_targeting(saved))
                 retired_state = dict(saved.robot_state)
                 retired_state["phase"] = "RETEST_DETECTED"
@@ -439,6 +439,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
                 self.assertEqual(venue.pending.order_id, intent["order_id"])
                 self.assertEqual(len(robot._store.load_active_paper_limits_for_account(
                     robot.account_id)), 1)
+                self.assertEqual(robot.robot_protection_coverage_roles(), {raw.symbol.value: "ENTRY_PENDING"})
                 robot._synchronize_exchange()
                 self.assertIsNotNone(venue.pending)
                 self.assertEqual(venue.pending.order_id, intent["order_id"])
@@ -471,6 +472,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
 
             opened = robot._store.get_robot_candidate(saved.candidate_id)
             self.assertEqual(opened.status, "OPEN")
+            self.assertEqual(robot.robot_protection_coverage_roles(), {raw.symbol.value: "EXPOSURE"})
             trade = robot._store.get_robot_trade(
                 "robot-trade-" + saved.candidate_id
             )
@@ -566,6 +568,7 @@ class NativeRobotSandboxTests(unittest.TestCase):
                     robot.account_id
                 )
             )
+            self.assertEqual(robot.robot_protection_coverage_roles(), {})
             print("SIMULATION_WEDGE_" + exit_kind + "_CLOSED", closed)
 
 

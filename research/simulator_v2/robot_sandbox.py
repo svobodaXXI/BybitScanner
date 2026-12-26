@@ -37,6 +37,7 @@ from terminal.application.box_protection_finalizer import (
     finalize_box_protection_obligation,
 )
 from terminal.application.robot_breakout_monitor import RobotBreakoutMonitor
+from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
 from terminal.domain.models import (
     Category, Execution, ExecutionDedupKey, ExecutionId, Notional, OrderId,
     OrderSide, PositionKey, PositionSide, Price, Quantity, Symbol,
@@ -385,6 +386,11 @@ class ConnectedSimulationRobot:
     def _require_open(self) -> None:
         if self._closed:
             raise RuntimeError("SIMULATION Robot adapter is closed")
+
+    def robot_protection_coverage_roles(self) -> dict[str, str]:
+        """Native durable coverage targets, not a protection-health certificate."""
+        self._require_open()
+        return robot_protection_coverage_roles(self._store, self.account_id)
 
     @property
     def can_admit(self) -> bool:

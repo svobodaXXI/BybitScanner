@@ -29,6 +29,7 @@ from research.simulator_v2.robot_sandbox import (
 )
 from research.simulator_v2.session import VirtualReplaySession
 from research.simulator_v2.simulation_flow_driver import SimulationFlowDriver
+from terminal.application.robot_protection_coverage import robot_protection_coverage_roles
 from terminal.domain.models import OrderSide, Symbol, TradingAccountId
 from terminal.persistence.sqlite_store import SQLiteStore
 from tests.test_box_plan_persistence import snapshot
@@ -513,7 +514,9 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
         with ConnectedSimulationRobot(
             session, tick_size=D("0.01"), terms=terms(),
         ) as robot:
+            self.assertEqual(robot.robot_protection_coverage_roles(), {})
             preview = robot.admit(observation)
+            self.assertEqual(robot.robot_protection_coverage_roles(), {"BTCUSDT": "ENTRY_PENDING"})
             visual.record_admitted_box(robot, observation)
             visual.record(session, robot, session.last_committed_minute)
             self.assertEqual(preview.plan.limit_prices,
@@ -537,6 +540,11 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
                 robot.after_committed_minute()
                 visual.record(session, robot, session.last_committed_minute)
                 if index == 1:
+                    self.assertEqual(robot.robot_protection_coverage_roles(), {"BTCUSDT": "EXPOSURE"})
+                    for other in ("paper", "simulation:other-run"):
+                        self.assertEqual(robot_protection_coverage_roles(
+                            robot._store, TradingAccountId(other),
+                        ), {})
                     projected = session.exchange.robot_limits
                     self.assertEqual(sum(not item.reduce_only for item in projected), 3)
                     self.assertEqual(sum(item.reduce_only for item in projected), 1)
@@ -575,6 +583,8 @@ class NativeBoxSimulationLifecycleTests(unittest.TestCase):
             self.assertEqual(session.exchange.robot_limits, ())
             self.assertIsNone(session.exchange.robot_stop)
             self.assertTrue(robot.can_admit)
+
+            self.assertEqual(robot.robot_protection_coverage_roles(), {})
 
             # A completed campaign releases the same native one-symbol owner;
             # the isolated ledger and exchange are reused for a later signal.
