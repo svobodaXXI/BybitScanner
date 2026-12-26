@@ -41,3 +41,26 @@ def validate_query(query, *, expected_runtime_id=None):
                                or _HEX32.fullmatch(cursor) is None):
         raise ValueError("invalid diagnostic cursor")
     return dict(query)
+
+
+def candidate_status_summary(states, *, pattern="IKIGAI_BOX", max_candidates=2000):
+    """Bounded local projection; never expose raw candidate objects or secrets.
+
+    This is not a remote operation. Caller must first prove database/runtime
+    ownership and acquire a consistent read-only snapshot.
+    """
+    if pattern != "IKIGAI_BOX" or type(max_candidates) is not int or not 1 <= max_candidates <= 2000:
+        raise ValueError("invalid candidate summary scope")
+    counts = {}
+    scanned = 0
+    for candidate in states:
+        scanned += 1
+        if scanned > max_candidates:
+            raise ValueError("candidate summary exceeds safe bound")
+        if getattr(candidate, "pattern_type", None) != pattern:
+            continue
+        status = getattr(candidate, "status", None)
+        if type(status) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", status):
+            raise ValueError("invalid candidate status")
+        counts[status] = counts.get(status, 0) + 1
+    return {"pattern": pattern, "scanned": scanned, "counts": dict(sorted(counts.items()))}
