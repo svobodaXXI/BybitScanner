@@ -22,6 +22,13 @@
 | Текущий процесс и идентичность | `/api/health` и существующий `tools/github_diagnostic_runtime.py` | Проверять release SHA, process instance, DB identity до и после чтения |
 | Подписанный транспорт | `tools/github_diagnostic_protocol.py`, `github_diagnostic_journal.py`, `github_diagnostic_transport.py` | Не создавать второй транспорт, очередь или протокол авторизации |
 
+## Проверенная область агрегатов первого среза
+
+- `SQLiteStore.summarize_recent_robot_auto_decisions(..., pattern="IKIGAI_BOX")` **фильтрует паттерн и счёт PAPER в SQL**, но **не фильтрует mode**: `sample_count` — количество всех выбранных решений IKIGAI_BOX, включая не-`PAPER_AUTO` и не-`WAIT`. `paper_wait_reason_summary` фильтрует `PAPER_AUTO + WAIT` уже при проекции `wait_reasons`. Поэтому `scope="IKIGAI_BOX_PAPER_AUTO"` относится **только к `wait_reasons`**, а не к `sample_count`. При `truncated=True` выборка неполная.
+- `candidate_status_summary` возвращает `scanned` как количество **всех** декодированных кандидатов PAPER в ограниченном SQL-срезе, включая другие паттерны. `counts` относится только к IKIGAI_BOX. `scanned` **нельзя представлять как число IKIGAI_BOX-кандидатов**; для него следует использовать сумму `counts` в пределах среза, не выдавая её за полное число кандидатов за день.
+- Подписанный `OBSERVED` теперь требует `admission`, однако локальный внутренний вызов `_palantir_box_snapshot(store)` без временного окна его не формирует. Для внешнего подписанного пути используется ограниченное окно; внутренний no-window вызов не должен подаваться как полноценный подписанный ответ.
+- Прежде чем расширять ответ, устранить семантическую неоднозначность полей без новых таблиц, параллельных журналов или альтернативного подсчёта событий.
+
 ## Семантика сверки: не подменять доказательства
 
 - `terminal/application/reconciliation.py:ReconciliationCoordinator` владеет восстановлением по нормализованным биржевым свидетельствам. Его `TrustState.CONVERGED` — результат процедуры, не автоматическая гарантия свежести на момент диагностического запроса.
