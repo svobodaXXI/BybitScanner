@@ -1007,7 +1007,7 @@ def test_palantir_signed_aggregate_roundtrip_and_replay(context):
     payload, _, kw, _, issuer, responder, claims, reads = context
     wire = protocol.sign_request(dict(payload, operation="palantir_box_summary"),
                                  issuer_key=issuer, audience=AUDIENCE, now=NOW)
-    snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 4,
+    snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned_all_patterns": 4,
                 "counts": {"APPROVED": 2, "OPEN": 1},
                 "admission": {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
                               "sample_count": 0, "truncated": False,
@@ -1028,11 +1028,11 @@ def test_palantir_rejects_unavailable_reader_and_private_fields(context):
     with pytest.raises(ValueError, match="unavailable"):
         protocol.process_request(wire, **kw)
     # Separate reservation state for each invalid response attempt.
-    for raw in ({"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 1,
+    for raw in ({"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned_all_patterns": 1,
                  "counts": {"APPROVED": 1}, "symbol": "PRIVATEUSDT"},
-                {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 1,
+                {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned_all_patterns": 1,
                  "counts": {"APPROVED": True}},
-                {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 1,
+                {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned_all_patterns": 1,
                  "counts": {"APPROVED": 2}}):
         local = dict(kw, reserve=lambda rid, digest: True)
         with pytest.raises(ValueError):
@@ -1043,7 +1043,7 @@ def test_palantir_signed_wait_reasons_and_rejects_raw_decisions(context):
     payload, _, kw, _, issuer, responder, _, _ = context
     wire = protocol.sign_request(dict(payload, operation="palantir_box_summary"),
                                  issuer_key=issuer, audience=AUDIENCE, now=NOW)
-    snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned": 2,
+    snapshot = {"state": "OBSERVED", "pattern": "IKIGAI_BOX", "scanned_all_patterns": 2,
                 "counts": {"APPROVED": 1},
                 "admission": {"scope": "IKIGAI_BOX_ALL_MODES_SAMPLED_PAPER_AUTO_WAIT",
                               "sample_count": 3, "truncated": True,
