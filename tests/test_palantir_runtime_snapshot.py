@@ -44,7 +44,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
             result = _palantir_box_snapshot(self.store)
         self.assertEqual(result, {"state": "OBSERVED", "pattern": "IKIGAI_BOX",
-                                  "scanned": 3, "counts": {"APPROVED": 1, "OPEN": 1}})
+                                  "scanned_all_patterns": 3, "counts": {"APPROVED": 1, "OPEN": 1}})
 
     def test_recent_window_excludes_historical_rows(self):
         def decode(row):
@@ -53,7 +53,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
                                    status=row["status"])
         with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
             result = _palantir_box_snapshot(self.store, since_ms=2, until_ms=4)
-        self.assertEqual(result["scanned"], 3)
+        self.assertEqual(result["scanned_all_patterns"], 3)
         self.assertEqual(result["counts"], {"APPROVED": 1, "OPEN": 1})
 
     def test_old_closed_excluded_but_old_open_retained(self):
@@ -68,7 +68,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
                                    status=row["status"])
         with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
             result = _palantir_box_snapshot(self.store, since_ms=3, until_ms=4)
-        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["scanned_all_patterns"], 1)
         self.assertEqual(result["counts"], {"OPEN": 1})
 
     def test_admission_sampler_is_pattern_scoped(self):
@@ -162,7 +162,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
             reply, expected_request=wire, issuer_public=issuer.public_key(),
             responder_public=responder.public_key(), audience=audience, now=now)
         self.assertEqual(observed["counts"], {"APPROVED": 1, "OPEN": 1})
-        self.assertEqual(observed["scanned"], 3)
+        self.assertEqual(observed["scanned_all_patterns"], 3)
         self.assertNotIn("candidate_id", repr(observed))
 
     def test_real_candidate_decoder_validates_hash(self):
@@ -209,7 +209,7 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
                                    status=row["status"])
         with patch("terminal.persistence.sqlite_store._robot_candidate_from_row", decode):
             result = _palantir_box_snapshot(self.store)
-        self.assertEqual(result["scanned"], 2000)
+        self.assertEqual(result["scanned_all_patterns"], 2000)
         self.assertEqual(result["counts"], {"APPROVED": 1, "OPEN": 1})
 
     def test_missing_pattern_rejects_partial_aggregate(self):
