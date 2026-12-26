@@ -149,6 +149,11 @@ class TheusdtHistoricalAutoAdmissionAuditTests(unittest.TestCase):
         self.assertEqual(report["protection_evidence"], "UNAVAILABLE")
         self.assertEqual(report["market_preflight"], "UNAVAILABLE")
         self.assertNotIn("ALLOW", report["auto_outcomes"])
+        self.assertEqual(
+            sum(report["auto_reason_codes"].values()),
+            sum(report["auto_outcomes"].values()),
+        )
+        self.assertTrue(report["auto_reason_codes"])
         self.assertEqual(report["fills"], 0)
         self.assertEqual(report["venue_events"], 0)
 
