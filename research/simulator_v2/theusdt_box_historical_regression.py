@@ -93,6 +93,13 @@ try:
         raise ValueError("Research BOX slot below instrument minimum")
 
     if _MODE == ["--auto-admission-audit"]:
+        if (
+            hashlib.sha256(csv_path.read_bytes()).hexdigest()
+            != "c92298067811e9f5437ea3887e7ee6a2e1361241f3c45f7ee65c2e0fb5c70fbd"
+            or tick != Decimal("0.00001")
+            or quantity != Decimal("3024")
+        ):
+            raise ValueError("THEUSDT_AUTO_AUDIT_ARCHIVE_OR_INSTRUMENT_CHANGED")
         # This is the first causal admission slice, NOT a trade simulation.
         # It deliberately does not supply a protection HEALTHY witness or
         # MARKET preflight. Unknown evidence remains WAIT; no virtual orders.
