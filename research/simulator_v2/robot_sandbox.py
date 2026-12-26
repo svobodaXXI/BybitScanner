@@ -902,6 +902,55 @@ class ConnectedSimulationRobot:
         finally:
             prepared.close()
 
+    def observe_closed_box_paper_auto(self, *, protection_healthy=None):
+        """Route every NEW committed BOX source through actual PAPER_AUTO.
+
+        Call after each successful session.step(M1). No caller-chosen pattern,
+        formation ID, approval time or ALLOW is accepted. A refused, invalid
+        or occupied candidate never becomes a virtual exchange order.
+        """
+        self._require_open()
+        clock = self.virtual_clock_ms()
+        scanner = self.session.ikigai_scanner
+        if scanner is None or self.session.last_committed_minute is None:
+            raise SimulationExecutionNotConnected("committed native Box Scanner required")
+        if self.session.last_committed_minute.end_ms != clock:
+            raise SimulationExecutionNotConnected("historical closed-M1 clock diverged")
+        state = self._store.get_robot_autopilot_state(self.account_id)
+        if state is None or state.mode != "PAPER_AUTO":
+            raise SimulationExecutionNotConnected("historical PAPER_AUTO not armed")
+        fresh = tuple(
+            observation for observation in scanner.observations
+            if observation.available_at_ms == clock
+        )
+        results = []
+        for observation in fresh:
+            if not self.can_admit:
+                results.append((observation.formation_id, "WAIT", "SYMBOL_OWNED"))
+                continue
+            try:
+                self.prepare_candidate(observation, source_only=True)
+            except (ValueError, TypeError) as error:
+                # A non-admissible source never becomes an approved candidate.
+                results.append((observation.formation_id, "REJECT", type(error).__name__))
+                continue
+            decision = self.decide_staged_box_paper_auto(
+                protection_healthy=protection_healthy,
+            )
+            if decision is None:
+                raise SimulationExecutionNotConnected(
+                    "historical PAPER_AUTO arrival not evaluated"
+                )
+            results.append((
+                observation.formation_id,
+                decision.result.outcome,
+                decision.result.reason_code,
+            ))
+            if decision.candidate_created:
+                self._drive_robot()
+                self._synchronize_exchange()
+        return tuple(results)
+
     def admit(
         self, observation: IkigaiObservation, *,
         decision_time_ms: int | None = None,
