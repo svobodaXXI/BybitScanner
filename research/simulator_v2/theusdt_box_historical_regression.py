@@ -127,6 +127,7 @@ try:
             additional_cost_allowance_usdt=Decimal("0"),
         )
         decisions = []
+        decision_stamps = []
         robot = None
         try:
             for candle in candles:
@@ -136,7 +137,47 @@ try:
                         session, tick_size=tick, terms=terms,
                     )
                     robot.arm_historical_paper_auto()
-                decisions.extend(robot.observe_closed_box_paper_auto())
+                arrivals = robot.observe_closed_box_paper_auto()
+                decisions.extend(arrivals)
+                decision_stamps.extend((candle.end_ms, row[0]) for row in arrivals)
+            # Archive-backed source evidence only. This is NOT a substitute for
+            # the real protection coverage manager or its ingress-load metrics.
+            from research.simulator_v2.historical_orderbook import (
+                iter_pinned_orderbook_events, HistoricalBybitOrderBook,
+            )
+            pin = "c62dee895804ef27325141c2f29a671c805328ad60ac91119d81d5bceeb2d11f"
+            l2_source = iter_pinned_orderbook_events(
+                root / "2026-11-29_THEUSDT_ob200.data.zip",
+                symbol=symbol, depth=200, sha256=pin,
+                end_exclusive_ms=ms(29, 9),
+            )
+            reconstructor = HistoricalBybitOrderBook(symbol=symbol, depth=200)
+            last_book = None
+            event_count = 0
+            next_event = next(l2_source, None)
+            l2_arrivals = []
+            for at_ms, formation_id in sorted(decision_stamps):
+                while next_event is not None and next_event.available_ms <= at_ms:
+                    last_book = reconstructor.apply(next_event.payload)
+                    event_count += 1
+                    next_event = next(l2_source, None)
+                age_ms = (
+                    at_ms - last_book.available_at_ms
+                    if last_book is not None and last_book.available_at_ms <= at_ms
+                    else None
+                )
+                l2_arrivals.append({
+                    "formation_id": formation_id,
+                    "at_ms": at_ms,
+                    "l2_age_ms": age_ms,
+                    "l2_within_2000ms": age_ms is not None and age_ms <= 2000,
+                })
+            # Consume and validate the rest of the selected L200 window too;
+            # otherwise a late gap could be hidden from the archive audit.
+            while next_event is not None:
+                last_book = reconstructor.apply(next_event.payload)
+                event_count += 1
+                next_event = next(l2_source, None)
             counts = Counter(outcome for _, outcome, _ in decisions)
             reasons = Counter(
                 reason for _, outcome, reason in decisions
@@ -160,6 +201,9 @@ try:
                 "official_m1_sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
                 "auto_outcomes": dict(sorted(counts.items())),
                 "auto_reason_codes": dict(sorted(reasons.items())),
+                "l2_archive_frames_validated": event_count,
+                "l2_arrival_evidence": l2_arrivals,
+                "l2_is_not_protection_health": True,
                 "source_refusals": [
                     {"formation_id": fid, "reason": why}
                     for fid, outcome, why in decisions
