@@ -63,3 +63,26 @@ class PalantirQueryContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PalantirWaitReasonsTests(unittest.TestCase):
+    def test_only_allowlisted_paper_wait_reasons(self):
+        from tools.palantir_query_contract import paper_wait_reason_summary
+        source = {"sample_count": 4, "truncated": True, "counts": [
+            {"mode": "PAPER_AUTO", "outcome": "WAIT",
+             "reason_code": "SYMBOL_OWNED", "count": 2},
+            {"mode": "MANUAL", "outcome": "WAIT",
+             "reason_code": "PORTFOLIO_AGGREGATE_CAP", "count": 1},
+            {"mode": "PAPER_AUTO", "outcome": "ALLOW",
+             "reason_code": "OTHER", "count": 1}]}
+        self.assertEqual(paper_wait_reason_summary(source),
+                         {"sample_count": 4, "truncated": True,
+                          "wait_reasons": {"SYMBOL_OWNED": 2}})
+
+    def test_rejects_inconsistent_or_boolean_counts(self):
+        from tools.palantir_query_contract import paper_wait_reason_summary
+        for count in (True, 3):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                paper_wait_reason_summary({"sample_count": 2, "truncated": False,
+                    "counts": [{"mode": "PAPER_AUTO", "outcome": "WAIT",
+                                "reason_code": "SYMBOL_OWNED", "count": count}]})
