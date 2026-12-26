@@ -71,6 +71,19 @@ class PalantirRuntimeSnapshotTests(unittest.TestCase):
         self.assertEqual(result["scanned_all_patterns"], 1)
         self.assertEqual(result["counts"], {"OPEN": 1})
 
+    def test_missing_paper_runtime_history_cannot_be_reported_as_zero(self):
+        for missing in ("runtime", "autopilot"):
+            with self.subTest(missing=missing):
+                store = SimpleNamespace(
+                    _connection=self.db,
+                    read_snapshot=lambda: contextlib.nullcontext(),
+                    get_robot_runtime_state=lambda account: None if missing == "runtime" else object(),
+                    get_robot_autopilot_state=lambda account: None if missing == "autopilot" else object(),
+                    summarize_recent_robot_auto_decisions=lambda *args, **kwargs: (
+                        self.fail("admission must not be sampled without runtime history")))
+                with self.assertRaisesRegex(ValueError, "runtime history unavailable"):
+                    _palantir_box_snapshot(store, since_ms=2, until_ms=4)
+
     def test_admission_sampler_is_pattern_scoped(self):
         calls = []
         def sampled(account, **kwargs):
