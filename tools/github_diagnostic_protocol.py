@@ -255,7 +255,8 @@ def _safe_palantir_box_summary(raw):
     if "admission" in raw:
         admission = raw["admission"]
         if (type(admission) is not dict
-                or set(admission) != {"sample_count", "truncated", "wait_reasons"}
+                or set(admission) != {"scope", "sample_count", "truncated", "wait_reasons"}
+                or admission["scope"] != "ALL_PATTERNS_PAPER_AUTO"
                 or type(admission["sample_count"]) is not int
                 or not 0 <= admission["sample_count"] <= 1000
                 or type(admission["truncated"]) is not bool
